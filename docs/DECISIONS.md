@@ -42942,6 +42942,73 @@ quarantined replica is moved off its node (Q33), before any other move". It is t
 tie-break draws from a named rebalancer stream" is gone there, in Q42 and in §12, since there is none. Q42's "a step
 always" is "if they differ by at least two".
 
+## D-MMM — Balance is judged in windows, each one bound after the last change and the last fault (SHARD.md §7, §8, §12, Q30; Stage E, R2; decided under the owner's delegation)
+
+**Question.** SPEC §4 asks for a cluster of a thousand ranges that is "balanced within 10 % after node add and
+remove". SHARD.md §8 made that a check of the *trace*, the list of records that a simulated run leaves: from a bound
+after the last add or remove to the end of the run, each node's replicas and leaders are within 10 % of their means.
+Built like that, the check would fail a correct cluster. One crash hands the leaders of its node to others, about a
+hundred of them at that size, whatever the rebalancer (D-NNN) does. It would also never look at the cluster between
+the add and the remove.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). The check is
+`ananke_shard::invariants::balance::Balance`. It reads one record at a time and judges only in *windows*.
+
+| Rule | Why | Test in `invariants::balance::tests` |
+|---|---|---|
+| A window opens one bound after the later of its change and the end of the last fault. The next change or fault ends it | The policy needs time to repair what either did | `a_window_waits_for_the_later_of_its_change_and_the_last_fault`, `a_fault_closes_the_window_and_the_next_opens_one_bound_after_its_end` |
+| The scenario names the changes: a node added, a node removed, or an instant. No window follows another change | A run that only evens out leaders adds and removes nothing (R4). Seven of the ten nodes are added before the run begins in earnest | `no_window_follows_a_change_that_the_scenario_did_not_name`, `a_window_follows_each_instant_that_was_named` |
+| The first record of a change counts. What stands as the window opens is judged, though no record says so | Every replica of range 0 traces each addition and removal | `a_window_opens_one_bound_after_the_first_record_of_its_change` |
+| Both edges are inside, in whole numbers: 9 × total ≤ 10 × count × nodes ≤ 11 × total | A fraction that is rounded moves the edge | `a_tenth_of_the_mean_is_within_the_band_and_more_is_not` |
+| The means are over nodes that are registered, not removed, and did not lose their store | Every replica on an engine that was built anew is quarantined and is to leave it (Q33) | `a_node_that_lost_its_store_is_in_no_mean` |
+| A removed node has neither replica nor leader. Once it has none, its end is no fault | It is not missed | `a_removed_node_has_neither_replica_nor_leader`, `the_end_of_an_empty_removed_node_is_no_fault` |
+| A start's list of replicas replaces what was counted | A crash can cut the record of a deletion | `a_start_says_which_replicas_a_node_has` |
+| A range is led by the leader of its highest term, until that one stands down, crashes, recovers or deletes the replica | A leader of an older term can take office late | `an_office_ends_with_its_leader_and_belongs_to_the_highest_term` |
+| A cluster with no replica at all, or no leader, is not balanced | A mean of zero would pass a check that was told nothing | `a_cluster_without_replicas_or_leaders_is_not_balanced` |
+
+**A trace without a window passes.** So the scenario asserts that it had each window it named (`Balance::windows`).
+**It is asked of uniform seeds only**, as every check about time is (§8). The exit criterion's "on every seed" holds for the
+checks of safety.
+
+**What holds it.** Every short trace in the tests is read twice, by the check and by a second reading that takes each
+state anew from all the records before it, and the two agree after every record. That goes for the traces written by
+hand, for four thousand random ones and for one of the model's. The model of D-NNN writes the trace that its nodes would,
+with crashes, moves that fail and deletions whose record is lost. On it the policy passes with two windows, at ten nodes
+and a thousand ranges and at the small sizes below. The policy that ignores leaders is caught in each of six runs, two at each size.
+Thirty-four breaks of the check, one at a time, each failed the test beside its rule.
+
+**The small scenario's size.** `sim/balance.rs` is to start with five nodes, add a sixth and remove one, with 58 or 118
+user ranges. The policy lets two nodes stay two leaders apart if they have no range in common that would even them out,
+so its rest could have been outside the band. In 2 000 seeds of each size, with a crash after each change, none was:
+
+| User ranges | After | Band of leaders | Leaders at rest | Rests with two nodes exactly two apart |
+|---|---|---|---|---|
+| 58 | the add | 9 to 11 | 9 to 11 | 1 965 of 2 000 |
+| 58 | the remove | 11 to 13 | 11 to 13 | 10 of 2 000 |
+| 118 | the add | 18 to 22 | 19 to 21 | 1 880 of 2 000 |
+| 118 | the remove | 22 to 26 | 24 | none |
+
+So the band and the policy fit. But at 58 ranges nothing is to spare after the add: one node is at each edge, and a single
+election that no fault caused puts the cluster outside until the policy has repaired it. At 118 one is to spare. X1 should take 118,
+or show that no such election comes in its windows. The band stays SPEC's.
+
+**Not chosen.** *Only the end of the run*: it says nothing about the add. *A wider band for few ranges*: SPEC gives the
+number. *No window while a range has no leader*: a leader that is missing for good would then never be seen.
+
+**Not covered.** The check is not part of the checker that every run has (`Fold`) until X1 joins it, and no run of the real
+node has met it. The bound is the scenario's to measure (Q39): the model's ticks are no time. In the model the policy was
+at rest at most 102 and 198 ticks after the last fault at the small sizes, and 736 with a thousand ranges, on two seeds. A disk that was made slow is no fault
+here, since no record says that it is fast again. A node that is registered again after its removal is still taken for a
+removed one, and the check fails: no scenario does that.
+
+**SHARD.md.** §8's paragraph began "In the balance scenario, after the last `NodeAdded` or `NodeRemoved` plus a bound",
+judged once to the run's end, "over live nodes, quarantined replicas counted apart", with a replica quarantined "from its
+`RaftReseeded`" and a leader counted "while no later `RaftTerm` of that range on that server ends its office". It is the
+rules above now. §7 and Q30 said "over live nodes, quarantined replicas counted apart" and "after a bound from the last add
+or remove", and point to them. §12 asked the balance check "on every seed of every tier", and now on the uniform ones. Its
+equivalence test lists the check against `RebalancerIgnoresLeaders`, which was missing.
+
 ---
 
 _Next entry: D-223. Add one before implementing anything not covered above._

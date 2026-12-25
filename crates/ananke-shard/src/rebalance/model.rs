@@ -1,23 +1,33 @@
 //! A model of a cluster under the rebalancer's policy: what a move, a hand-over, a crash and a
 //! lost store do to the [`View`] that the policy reads. The tests of [`super`] run it in two
 //! ways. [`every_order`] takes a small cluster through every order of events. [`Run`] takes a
-//! cluster of any size through time, with moves that last, fail and are given up.
+//! cluster of any size through time, with moves that last, fail and are given up. It writes the
+//! records that the nodes of such a cluster would trace, for the check of the balance.
 // D-NNN
+// D-MMM: the trace.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ananke_env::sim::{Sim, SimConfig, SimEnv};
-use ananke_env::{Environment, Rng};
+use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
+use ananke_env::{Environment, Instant, NodeId, RangeCause, RangeRemovedCause, Rng, TraceEvent};
 use ananke_raft::ServerId;
+use bytes::Bytes;
 
 use super::{APART, Action, NodeView, Pending, RangeView, Settings, View, step};
 use crate::range::RangeId;
 
 /// The nodes that ranges 0 and 1 stay on.
-const BOOTSTRAP: u64 = 3;
+pub(crate) const BOOTSTRAP: u64 = 3;
+
+/// How long a tick of a [`Run`] is in its trace.
+pub(crate) const TICK: u64 = 1_000_000;
 
 fn node(id: u64) -> ServerId {
     ServerId(id)
+}
+
+fn node_id(id: ServerId) -> NodeId {
+    NodeId::new(u32::try_from(id.0).expect("few nodes"))
 }
 
 /// `nodes` nodes, and `user` ranges beside ranges 0 and 1. All of them are on the three bootstrap
@@ -413,23 +423,75 @@ pub(crate) struct Run {
     down: Option<(ServerId, u64)>,
     /// How many moves the policy began, and how many transfers it asked for.
     pub(crate) begun: (usize, usize),
+    /// The latest term in which each range had a leader.
+    terms: BTreeMap<RangeId, u64>,
+    /// What the nodes traced, and one record more a tick.
+    pub(crate) trace: Vec<TraceRecord>,
 }
 
 impl Run {
     pub(crate) fn new(view: View, settings: Settings, pace: Pace, seed: u64) -> Self {
         let mut sim = Sim::new(SimConfig::new(seed));
-        let node = sim.add_node();
-        Self {
+        let on = sim.add_node();
+        let mut run = Self {
             view,
             settings,
             pace,
-            env: sim.env(node),
+            env: sim.env(on),
             tick: 0,
             ends: BTreeMap::new(),
             deletions: BTreeMap::new(),
             down: None,
             begun: (0, 0),
+            terms: BTreeMap::new(),
+            trace: Vec::new(),
+        };
+        for id in BOOTSTRAP + 1..=run.view.nodes.len() as u64 {
+            run.registers(TraceEvent::NodeAdded { node: id });
         }
+        for (id, range) in run.view.ranges.clone() {
+            for voter in range.voters {
+                run.creates(id, voter);
+            }
+            if let Some(leader) = range.leader {
+                run.elect(id, None, leader);
+            }
+        }
+        run
+    }
+
+    fn traces(&mut self, on: Option<ServerId>, event: TraceEvent) {
+        let at = Instant::from_nanos(self.tick * TICK);
+        self.trace.push(TraceRecord {
+            at,
+            decided: at,
+            node: on.map(node_id),
+            event,
+        });
+    }
+
+    /// Every replica of range 0 applies a registration, and each of them traces it.
+    fn registers(&mut self, event: TraceEvent) {
+        for id in 1..=BOOTSTRAP {
+            self.traces(Some(node(id)), event.clone());
+        }
+    }
+
+    fn creates(&mut self, id: RangeId, on: ServerId) {
+        let voters = self.view.ranges[&id].voters.iter();
+        let event = TraceEvent::RangeCreated {
+            range: id.get(),
+            cause: RangeCause::Snapshot,
+            parent: None,
+            start: Bytes::new(),
+            end: Bytes::new(),
+            generation: 1,
+            voters: voters.map(|voter| voter.0).collect(),
+            floor_index: 0,
+            floor_term: 0,
+            incarnation: 1,
+        };
+        self.traces(Some(on), event);
     }
 
     /// A number from 1 to `most`, from the seed.
@@ -445,11 +507,13 @@ impl Run {
     pub(crate) fn add(&mut self) {
         let id = node(self.view.nodes.len() as u64 + 1);
         self.view.nodes.insert(id, NodeView::default());
+        self.registers(TraceEvent::NodeAdded { node: id.0 });
     }
 
     /// An operator asks for `id`'s removal.
     pub(crate) fn remove(&mut self, id: u64) {
         self.view.nodes.entry(node(id)).or_default().draining = true;
+        self.registers(TraceEvent::NodeRemoved { node: id });
     }
 
     /// `id` crashes and is down for `ticks`. For each range that it leads another voter is
@@ -457,10 +521,14 @@ impl Run {
     pub(crate) fn crash(&mut self, id: u64, ticks: u64) {
         let gone = node(id);
         self.down = Some((gone, self.tick + ticks));
+        let crashed = TraceEvent::NodeCrashed {
+            node: node_id(gone),
+        };
+        self.traces(Some(gone), crashed);
         for range in led_by(&self.view, gone) {
             let others = electable(&self.view, range, gone);
             let heir = others[(self.draw(others.len() as u64) - 1) as usize];
-            self.elect(range, heir);
+            self.elect(range, None, heir);
             // A hand-over that the crashed leader was asked for came to nothing.
             let range = range_of(&mut self.view, range);
             if matches!(range.pending, Some(Pending::Transfer { .. })) {
@@ -471,8 +539,45 @@ impl Run {
         self.ends.retain(|id, _| pending(id));
     }
 
-    fn elect(&mut self, id: RangeId, leader: ServerId) {
+    /// `leader` takes office in the range's next term. `before` led it until then and stands
+    /// down, or nobody did.
+    fn elect(&mut self, id: RangeId, before: Option<ServerId>, leader: ServerId) {
         range_of(&mut self.view, id).leader = Some(leader);
+        let term = self.terms.entry(id).or_default();
+        *term += 1;
+        let (range, term) = (id.get(), *term);
+        if let Some(before) = before {
+            let event = TraceEvent::RaftTerm {
+                server: before.0,
+                range,
+                term,
+                role: "follower",
+                received: None,
+            };
+            self.traces(Some(before), event);
+        }
+        let event = TraceEvent::RaftLeader {
+            server: leader.0,
+            range,
+            term,
+            last_index: term,
+        };
+        self.traces(Some(leader), event);
+    }
+
+    /// The node that was down is back, and states what it holds.
+    fn comes_back(&mut self, id: ServerId) {
+        self.down = None;
+        let restarted = TraceEvent::NodeRestarted { node: node_id(id) };
+        self.traces(Some(id), restarted);
+        let ranges = self.view.ranges.iter();
+        let held = ranges.filter(|(_, range)| holds(range, id));
+        let restated = TraceEvent::RangesRestated {
+            ranges: held.map(|(range, _)| range.get()).collect(),
+            run: 1,
+            departed: Vec::new(),
+        };
+        self.traces(Some(id), restated);
     }
 
     /// One tick: what is due ends, and the policy takes a step. `false` once nothing is under
@@ -480,7 +585,13 @@ impl Run {
     pub(crate) fn go_on(&mut self) -> bool {
         self.tick += 1;
         let now = self.tick;
-        self.down = self.down.filter(|(_, back)| *back > now);
+        let to = Instant::from_nanos(now * TICK);
+        self.traces(None, TraceEvent::TimeAdvanced { to });
+        if let Some((id, back)) = self.down
+            && back <= now
+        {
+            self.comes_back(id);
+        }
         let due = self.ends.iter().filter(|(_, at)| **at <= now);
         for id in due.map(|(id, _)| *id).collect::<Vec<_>>() {
             self.ends.remove(&id);
@@ -490,6 +601,18 @@ impl Run {
         for (id, node) in gone.map(|(which, _)| *which).collect::<Vec<_>>() {
             self.deletions.remove(&(id, node));
             range_of(&mut self.view, id).leftovers.remove(&node);
+            // What falls due while the node is down was done as it crashed, and the crash cut the
+            // record of it: only the next start tells.
+            if !self.is_down(node) {
+                let event = TraceEvent::RangeRemoved {
+                    range: id.get(),
+                    generation: 1,
+                    incarnation: 1,
+                    cause: RangeRemovedCause::Collected,
+                    kept: None,
+                };
+                self.traces(Some(node), event);
+            }
         }
         let actions = checked(&self.view, &self.settings);
         put_under_way(&mut self.view, &actions);
@@ -522,10 +645,22 @@ impl Run {
         let down = self.is_down(to);
         let well = !down && self.draw(100) > self.pace.failing;
         let learner = !down && self.draw(2) == 1;
-        if well && let Pending::Transfer { to } = pending {
-            self.elect(id, to);
-        }
+        let before = self.view.ranges[&id].leader;
         end(&mut self.view, id, well, learner);
+        if matches!(pending, Pending::Move { .. }) && holds(&self.view.ranges[&id], to) {
+            self.creates(id, to);
+        }
+        if self.view.ranges[&id].leader != before {
+            let heir = match pending {
+                Pending::Transfer { to } => to,
+                // The one that left had led. A voter that is down does not follow it.
+                _ => {
+                    let down = self.down.map_or(node(0), |(down, _)| down);
+                    electable(&self.view, id, down)[0]
+                }
+            };
+            self.elect(id, before, heir);
+        }
         for left in self.view.ranges[&id].leftovers.clone() {
             let at = self.tick + self.draw(self.pace.longest);
             self.deletions.entry((id, left)).or_insert(at);

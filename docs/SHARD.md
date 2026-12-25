@@ -1241,8 +1241,8 @@ or until the move bound passes, when it traces the move abandoned (Q29).
 **What it optimises (SPEC §4: "range count and leader count").** For each node in range
 0's node records (Q8), the replicas it holds and the ranges it leads. The goal is SPEC's
 "within 10%": each node's replica count and leader count, separately, within 10 % of
-their means over live nodes, quarantined replicas counted apart, asserted after a bound
-from the last add or remove (Q30). How a step chooses its move is not settled by SPEC,
+their means over the nodes that §8's balance check counts, asserted after a bound from an
+add or a remove (Q30, D-MMM). How a step chooses its move is not settled by SPEC,
 which names only what is balanced (SPEC.md:301-302). Phase 3 starts with the policy
 below (D-NNN), each choice in it open until `sim/balance.rs` has measured move counts
 and convergence (Q42). It is a function of what the rebalancer knows, and draws nothing:
@@ -1794,15 +1794,27 @@ done or abandoned within a bound;
 a subsumed range is merged or unfrozen within a bound (each bound measured on the
 correct system before it is asserted, Q39).
 
-In the balance scenario, after the last `NodeAdded` or `NodeRemoved` plus a bound set
-from the worst gap measured on the correct system plus margin (Q30), every node's
-replica count and leader count, separately, are within 10 % of their means over live
-nodes, quarantined replicas counted apart (Q30). The fold: the nodes, from `NodeAdded`
-and `NodeRemoved`; each node's replica count, from its `RangeCreated` and
-`RangeRemoved`, with a replica counted as quarantined from its `RaftReseeded`; each
-node's leader count, from the latest `RaftLeader` of every range, counted against the
-leader's node while no later `RaftTerm` of that range on that server ends its office;
-evaluated at every event from the bound's end to the run's end.
+In the balance scenario, the balance check judges in windows (D-MMM). One follows the add
+and one the removal. A window opens one bound after the later of its change and the end of
+the last fault, since one crash alone hands the leaders of its node to the others. It ends
+at the next change and at the next fault. A fault here is one that the trace also ends: a
+crash with its restart, a pause, a partition, a link that is blocked or limited, frames that
+are held. The bound is set from the worst gap measured on the correct system plus margin
+(Q30). As a window opens and after every event in it, every node's replica count and leader
+count, separately, are within 10 % of their means, both edges included, asked in whole
+numbers: 9 × total ≤ 10 × count × nodes ≤ 11 × total. The means are over the nodes that are
+registered, are not removed and have an engine that no re-seed built, since every replica on
+a re-seeded engine is quarantined and is to leave it. A removed node has neither replica nor
+leader. The scenario asserts that each window opened, since a trace without one passes.
+
+The fold: the nodes, the bootstrap nodes from the scenario, since they trace no `NodeAdded`,
+and any other from its first `NodeAdded` to its first `NodeRemoved`, since every replica of
+range 0 traces each; the nodes that lost their store, from `RaftRefused` and `RaftReseeded`;
+each node's replicas, from its `RangeCreated`, its `RangeRemoved` and the ranges that its
+`RangesRestated` names, since a crash can cut the record of a deletion; each node's leader
+count, from the `RaftLeader` of the highest term of every range, counted against the leader's
+node until its crash or its refusal, or its next `RaftTerm` in another role, `RaftRecovered`
+or `RangeRemoved` of that range.
 
 In `sim/move.rs`'s shape (a), the hold check: a client write to X invoked after the
 stayer's `NodeCrashed` and before the hold ends completes before the hold ends. It reads
@@ -3303,8 +3315,9 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
 - SPEC §4's second, a 1 000-range cluster in simulation balanced within 10 % after node add
   and remove (SPEC.md:308): `sim/balance.rs`, a thousand ranges made by driver splits
   (Q18) on ten nodes, an eleventh added and a non-bootstrap node removed (Q9), under
-  Phase 2's network faults with every crash restarted, passes the balance check and the
-  checks above, without the timer check (Q39), on every seed of every tier that runs it.
+  Phase 2's network faults with every crash restarted, passes the checks above, without the
+  timer check (Q39), on every seed of every tier that runs it, and the balance check on every
+  one of them that is scheduled uniformly, as every check about time is asked (§8, D-MMM).
   The common rule's every tier does not apply to it. Its tiers are set by its measured
   cost within D-040's budget (Q30): it runs in CI, as D-011 requires of an exit criterion
   (DECISIONS.md:173-174), on the seed count its cost allows there, and at the gate, the
@@ -3326,8 +3339,9 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
 - The equivalence test, each fold against the variant of this stage that trips it:
   check 11 against `MergeDivergentReplicas` and `MergeBeforeRightApplied`; check 12
   against `UnfreezeBeforeAbortCommitted`; check 18's merge clause against
-  `MergeTakesLeftGeneration`; check 22, both clauses, against `ChangeWhileFrozen`; and
-  check 19 as Stage C's question 2 settles.
+  `MergeTakesLeftGeneration`; check 22, both clauses, against `ChangeWhileFrozen`; the
+  balance check against `RebalancerIgnoresLeaders` (D-MMM); and check 19 as Stage C's
+  question 2 settles.
 - Every variant of Stages C and D still caught to its standard, and Phase 2's to Stage B's.
 - The devlog written.
 
@@ -3709,9 +3723,10 @@ the tree does not define, and two rebalancers at once cost liveness, not safety,
 one change is in flight per group (D-029, DECISIONS.md:1099-1104).
 
 **Q30. The rebalancer's goal, and SPEC's 10 %.** _Tunable._ Each node's replica count and
-leader count, separately, within 10 % of their means over live nodes, quarantined
-replicas counted apart; asserted after a bound from the last add or remove, set from the
-worst gap measured on the correct system plus margin; ten nodes, adding an eleventh and
+leader count, separately, within 10 % of their means over the nodes that are registered, not
+removed and not re-seeded; asserted in a window after the add and in one after the remove,
+each a bound after the later of that change and the end of the last fault (§8, D-MMM), the
+bound set from the worst gap measured on the correct system plus margin; ten nodes, adding an eleventh and
 removing a non-bootstrap node; Phase 2's network faults with every crash restarted; at
 most four moves across the cluster and one per range at once; tier chosen by measured
 cost within D-040's budget. Reason: SPEC.md:308 gives the number and nothing else, and a
