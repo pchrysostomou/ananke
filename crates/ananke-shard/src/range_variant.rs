@@ -432,11 +432,11 @@ pub enum RangeVariant {
     /// replica that no configuration names. Its bit is the one that was kept for it.
     // D-228
     SplitCreatesRightOnNonVoter,
-    /// A node drops an answer that it has no route for, as before D-NNN, but for a placeholder's
+    /// A node drops an answer that it has no route for, as before D-230, but for a placeholder's
     /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
     /// arrives, and with range 0 silent nobody is elected (issue #320). It drops the chunks of a
     /// stream that it cannot answer too, as D-180 had it. An instrument outside §10's count.
-    // D-NNN
+    // D-230
     UnroutedAnswerDropped,
 }
 
@@ -788,7 +788,7 @@ mod tests {
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address, and
-        // D-NNN's one for an answer without a route, none of them §10's.
+        // D-230's one for an answer without a route, none of them §10's.
         assert_eq!(RangeVariant::BUGS.len(), 36);
         for variant in RangeVariant::BUGS {
             assert_eq!(
@@ -810,7 +810,7 @@ mod tests {
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
         // client as built and K3 as first ruled, D-214's split as built, D-210's and
         // D-209's, which keep the `meta` task and its commands as they were, D-223's
-        // three for a voter's address, and D-NNN's one for an answer without a route.
+        // three for a voter's address, and D-230's one for an answer without a route.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())

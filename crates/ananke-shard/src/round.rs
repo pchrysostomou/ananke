@@ -65,10 +65,10 @@ pub struct Stamps {
 /// in no frame.
 ///
 /// Work held for a core keeps both ([`Held`]). The sender is where the answer to a request
-/// goes back to if the node has no route to the server that asked (SHARD.md §5; D-NNN), and
+/// goes back to if the node has no route to the server that asked (SHARD.md §5; D-230), and
 /// a held request is answered when it is stepped.
 // D-180
-// D-NNN: an answer without a route goes back to its request's sender.
+// D-230: an answer without a route goes back to its request's sender.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Receipt {
     pub(crate) at: Option<Decision>,
@@ -93,11 +93,11 @@ pub struct Act {
     pub output: Output,
     /// For an [`Output::Send`] that answers the request the step took, the transport sender
     /// of that request's frame: where the answer goes back to if this node has no route to
-    /// the server that asked (SHARD.md §5; D-NNN). It belongs to the output and goes with it,
+    /// the server that asked (SHARD.md §5; D-230). It belongs to the output and goes with it,
     /// so an answer that waits for its core's persist still goes to the sender of its own
     /// request, whatever the node takes in the meantime. `None` for every other output, a
     /// request of this core's own among them.
-    // D-NNN: an answer without a route goes back to its request's sender.
+    // D-230: an answer without a route goes back to its request's sender.
     pub back: Option<SocketAddr>,
     /// For an [`Output::Apply`], the entries the `apply` task's job carries, read
     /// from the core **at the step that produced the output** and not when the node
@@ -146,7 +146,7 @@ pub struct Unheld {
     pub from: ServerId,
     /// The transport sender of the frame it came in, if one brought it: where the
     /// placeholder's answer to it goes back to if the node has no route to `from`
-    /// (SHARD.md §5; D-180, D-NNN).
+    /// (SHARD.md §5; D-180, D-230).
     // D-180
     pub sender: Option<SocketAddr>,
     /// The message.
@@ -772,7 +772,7 @@ impl Cores {
                 }
             }
         }
-        // D-NNN: an answer without a route goes back to its request's sender.
+        // D-230: an answer without a route goes back to its request's sender.
         let asked = match &input {
             Input::Message { from, message, .. } => Asked::of(*from, receipt.sender, message),
             _ => None,

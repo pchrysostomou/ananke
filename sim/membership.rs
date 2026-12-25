@@ -3039,9 +3039,9 @@ mod tests {
     /// The nodes run as they did when the seed was found, which is what
     /// `EntryLeavesOutAddresses` and `UnroutedAnswerDropped` keep. Since D-223 a leader asks
     /// range 0 about servers 4 and 5 before they join, so every run of this scenario is another
-    /// one, and none of a hundred thousand uniform ones has such a range. Since D-NNN servers 4
+    /// one, and none of a hundred thousand uniform ones has such a range. Since D-230 servers 4
     /// and 5 answer a leader that they have no address of.
-    // D-222: a write that no server heard is no evidence. D-223, D-NNN: the run as it was found.
+    // D-222: a write that no server heard is no evidence. D-223, D-230: the run as it was found.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
         const RANGE: u64 = 2;

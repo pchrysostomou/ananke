@@ -117,7 +117,7 @@ pub trait Host {
     /// Puts one frame on the socket, addressed to `to`, and says whether it had an
     /// address to put it to. `false` is a frame dropped for want of a route, as a lost
     /// packet would be (D-159), which the node counts ([`Frames::unrouted`]). An answer never
-    /// comes to that: it goes back to the sender of its request ([`Host::send_back`], D-NNN).
+    /// comes to that: it goes back to the sender of its request ([`Host::send_back`], D-230).
     // D-180: the drop is counted.
     fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, bool>;
 
@@ -129,11 +129,11 @@ pub trait Host {
     fn unrouted(&self, to: ServerId) -> bool;
 
     /// Puts one frame of answers on the socket, back to `sender`, the transport sender of the
-    /// requests they answer (SHARD.md §5; D-180, D-NNN). Every other Raft message the `raft`
+    /// requests they answer (SHARD.md §5; D-180, D-230). Every other Raft message the `raft`
     /// task sends is addressed by a server id ([`Host::ship`]). The address is used for these
     /// answers, where the node has no route to the server that asked, and kept nowhere.
     // D-180
-    // D-NNN: an answer without a route goes back to its request's sender.
+    // D-230: an answer without a route goes back to its request's sender.
     fn send_back(&self, sender: SocketAddr, frame: Bytes) -> Boxed<'_, ()>;
 
     /// A read the core confirmed: serve it from the state machine and trace it
@@ -341,7 +341,7 @@ pub struct NodeConfig {
     pub cores: Variants,
     /// The range layer's. The `raft` task reads one of them here,
     /// [`RangeVariant::UnroutedAnswerDropped`].
-    // D-NNN: an answer without a route goes back to its request's sender.
+    // D-230: an answer without a route goes back to its request's sender.
     pub ranges: RangeVariants,
 }
 
@@ -382,10 +382,10 @@ pub struct Frames {
     // D-180
     pub unrouted: u64,
     /// Frames of answers sent back to the transport sender of the requests they answer
-    /// (SHARD.md §5; D-180, D-NNN), beside `frames`, which counts what left the outbox. Each
+    /// (SHARD.md §5; D-180, D-230), beside `frames`, which counts what left the outbox. Each
     /// answer in one is traced, `AnswerReturned` or `PlaceholderRefusalReturned`.
     // D-180
-    // D-NNN
+    // D-230
     pub returned: u64,
 }
 
@@ -426,7 +426,7 @@ pub struct Node<E: Environment, H: Host> {
     unrouted: BTreeMap<(RangeId, ServerId, bool), Index>,
     /// The answers that have no route, until the flush that comes next: it sends each back to
     /// the sender of its request and leaves nothing here.
-    // D-NNN: an answer without a route goes back to its request's sender.
+    // D-230: an answer without a route goes back to its request's sender.
     returns: Returns,
 }
 
@@ -898,7 +898,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             // (SHARD.md §5; D-180). An answer that waited for its core's persist leaves here
             // too, at that persist's resolution, as it would with a route (D-026).
             // D-180
-            // D-NNN: an answer without a route goes back to its request's sender.
+            // D-230: an answer without a route goes back to its request's sender.
             for (sender, frame) in self.returns.take() {
                 self.frames.returned += 1;
                 self.host.send_back(sender, frame).await;
@@ -971,7 +971,7 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// Its answer goes the way every answer does ([`Node::act`]): over the route to the server
     /// that asked, and back to the sender of the request's frame where there is none.
     // D-180
-    // D-NNN: an answer without a route goes back to its request's sender.
+    // D-230: an answer without a route goes back to its request's sender.
     async fn answer_unheld(&mut self, unheld: Unheld) -> io::Result<bool> {
         let Unheld {
             range,
@@ -1006,10 +1006,10 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// answers, if the node has no route to `to`. A route that exists is preferred, and asking
     /// for it has range 0 asked where there is none, as a dropped frame would.
     ///
-    /// [`RangeVariant::UnroutedAnswerDropped`] is the node before D-NNN, which sent back a
+    /// [`RangeVariant::UnroutedAnswerDropped`] is the node before D-230, which sent back a
     /// placeholder's rejection alone, and [`NodeVariant::PlaceholderRefusalDropped`] the one
     /// that does not send that back.
-    // D-NNN: an answer without a route goes back to its request's sender.
+    // D-230: an answer without a route goes back to its request's sender.
     fn way_back(
         &self,
         to: ServerId,
@@ -1199,7 +1199,7 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// Traces what the frame carried that the node had no route for, once for each range,
     /// server and kind while the range's configuration stays the same. Check 25 of SHARD.md
     /// §8 reads it: a request to a voter always has a route, and an answer is never here, since
-    /// it goes back to the sender of its request (D-NNN).
+    /// it goes back to the sender of its request (D-230).
     ///
     /// A snapshot chunk leaves by the `snapshot` task's own socket call and is not seen here.
     /// It needs no event of its own: the same leader sends the same server heartbeats while a
@@ -2089,7 +2089,7 @@ mod tests {
         // D-180
         unrouted: &'a [ServerId],
         /// The range layer's variants, as the node's configuration has them.
-        // D-NNN
+        // D-230
         ranges: RangeVariants,
         /// How long the node takes to start before its `raft` task first drains the
         /// inbox: what a restarted node spends opening its engine while its `net` task
@@ -4211,7 +4211,7 @@ mod tests {
 
     /// Where the node has no route to the server that asked, every answer goes back to the
     /// transport sender of the request that it answers, once, in a frame of such answers for
-    /// that server alone (SHARD.md §5; D-180, D-NNN). A placeholder's and a core's that
+    /// that server alone (SHARD.md §5; D-180, D-230). A placeholder's and a core's that
     /// persists nothing leave in the round that takes the request, and one that waits for its
     /// core's persist leaves when that resolves (D-026). Where there is a route they go the way
     /// every message goes, and nothing goes back.
@@ -4220,11 +4220,11 @@ mod tests {
     /// appends of ranges the node holds nothing of: three from server 2 and one from
     /// server 4.
     ///
-    /// The pairs: `UnroutedAnswerDropped`, the node before D-NNN, sends back the placeholders'
+    /// The pairs: `UnroutedAnswerDropped`, the node before D-230, sends back the placeholders'
     /// rejections alone. With `PlaceholderRefusalDropped` on too it is the node before D-180:
     /// each goes to the outbox for a server it holds no address for, and the frame is dropped.
     // D-180
-    // D-NNN: an answer without a route goes back to its request's sender.
+    // D-230: an answer without a route goes back to its request's sender.
     #[test]
     fn an_answer_goes_back_to_its_requests_sender_only_without_a_route() {
         const OTHER: ServerId = ServerId(4);
@@ -4320,7 +4320,7 @@ mod tests {
         let frames = neither.frames;
         assert_eq!((frames.returned, frames.frames, frames.unrouted), (3, 0, 0));
 
-        // The node before D-NNN: a rejection for each append, and nothing else goes back.
+        // The node before D-230: a rejection for each append, and nothing else goes back.
         let neither = run_under(
             correct,
             &[RangeVariant::UnroutedAnswerDropped],
@@ -4373,7 +4373,7 @@ mod tests {
         assert_eq!((frames.returned, frames.frames, frames.unrouted), (0, 3, 3));
     }
 
-    /// What goes back is the answer to the request and nothing else (SHARD.md §5; D-NNN):
+    /// What goes back is the answer to the request and nothing else (SHARD.md §5; D-230):
     /// whatever a placeholder answers, right or wrong, it goes to the server that asked. A
     /// message for another server is dropped for want of a route, as every such one is. And one
     /// request sends back one answer, however many its placeholder gives.
@@ -4457,10 +4457,10 @@ mod tests {
     }
 
     /// An answer that waits for its core's persist goes back to the sender of its own request
-    /// (D-NNN). R1 persists an append. Meanwhile the leader asks again from another address,
+    /// (D-230). R1 persists an append. Meanwhile the leader asks again from another address,
     /// where it started again, and that request is held for the core. The first answer goes to
     /// the first address and the second to the second.
-    // D-NNN: an answer without a route goes back to its request's sender.
+    // D-230: an answer without a route goes back to its request's sender.
     #[test]
     fn an_answer_that_waits_for_the_disk_goes_back_to_its_own_requests_sender() {
         let moved = SocketAddr::from(([10, 0, 9, 2], 7000));
@@ -4502,8 +4502,8 @@ mod tests {
     }
 
     /// Two requests that are held for the disk come from two addresses, and each is answered at its
-    /// own (D-NNN).
-    // D-NNN: an answer without a route goes back to its request's sender.
+    /// own (D-230).
+    // D-230: an answer without a route goes back to its request's sender.
     #[test]
     fn requests_that_wait_for_one_core_are_answered_each_at_its_own_sender() {
         let at = |host| SocketAddr::from(([10, 0, 9, host], 7000));

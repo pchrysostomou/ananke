@@ -857,7 +857,7 @@ D-129). A placeholder on a node whose P
 still covers its span has its install refused by the overlap rule until P moves on, so
 such an answer can start streams that are refused; that cost is accepted with Q22.
 
-**Where an answer goes (D-180, D-NNN).** An answer goes to the server that asked, the way
+**Where an answer goes (D-180, D-230).** An answer goes to the server that asked, the way
 every message does: to the address that the node's own file names, or the one that a
 configuration of a range on this node carries (§7, D-223), or the one range 0 registered
 for that server (§2, Q8; D-159). But a server that this node holds no route to can ask it
@@ -1764,7 +1764,7 @@ only when its consequence lands.
     since. Otherwise it is that range's: a replica that its log brought back after a lost
     store is held to no span. Asked at the run's end. Cheap.
 25. **A request to a voter has a route, and no answer is dropped for want of one**
-    (D-223, D-NNN). Fold `RaftConfig` and `FrameUnrouted`. A node that drops a request
+    (D-223, D-230). Fold `RaftConfig` and `FrameUnrouted`. A node that drops a request
     because it has no address of the server that it is for, where its latest configuration
     of the range names that server a voter, in either set while it is joint, is a violation.
     So is an answer that is dropped for that reason, whoever it is for: it could have gone
@@ -3117,7 +3117,7 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   address, traced `NodeAdded` and `NodeRemoved` (Q8); a leader reaches a non-bootstrap
   node through its record, and the configurations of its ranges carry the address from
   there (§7, D-223). An answer reaches a server that its node has no address of through
-  the frame of its request (§5, D-180, D-NNN).
+  the frame of its request (§5, D-180, D-230).
 - A move (§7, steps 1 to 6): one `Change { voters: old − {s} ∪ {d} }`, never a removal and
   then an addition; `d`'s placeholder fed a snapshot through its hint of 1 (Q22), under
   the overlap rule; catch-up by D-029's round as built, a snapshot-fed learner counting

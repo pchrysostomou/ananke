@@ -1284,19 +1284,19 @@ fn cut_off(seeds: u64, arm: Arm) {
 /// it a route it sends that leader nothing but such answers, each to one request, and after that
 /// nothing goes back: it learns the address from no sender. On every seed.
 // D-180
-// D-NNN
+// D-230
 #[test]
 fn a_node_without_a_route_answers_its_leader_and_is_fed_without_range_zero() {
     cut_off(seeds(), Arm::Correct);
 }
 
-/// The pair, `UnroutedAnswerDropped`, the node before D-NNN, in the same cut. Its
+/// The pair, `UnroutedAnswerDropped`, the node before D-230, in the same cut. Its
 /// placeholder's rejections reach the leader, each answering one append, and draw a snapshot
 /// stream inside the cut. Nothing else of the node's goes there: no answer to a chunk, and no
 /// acknowledgement by the replica it holds. The snapshot installs only after range 0 has
 /// answered. Check 25 is the first to say so. On every seed.
 // D-180
-// D-NNN
+// D-230
 #[test]
 fn a_placeholder_that_only_rejects_without_a_route_is_not_fed_before_range_zero_answers() {
     cut_off(share(), Arm::Before);
@@ -1326,7 +1326,7 @@ fn a_placeholder_whose_leader_another_range_names_is_fed_without_range_zero() {
 /// cut: the leader's appends reach it, it sends its leader nothing, and no stream is opened.
 /// Check 25 catches it too. On every seed.
 // D-180
-// D-NNN
+// D-230
 #[test]
 fn a_node_that_drops_a_placeholders_rejection_leaves_its_leader_deaf() {
     cut_off(share(), Arm::Dropped);
@@ -1360,7 +1360,7 @@ fn reads(what: &str, reads: &[placeholder::Reads]) {
 /// the snapshot's chunks go back too, so it is fed and its loss is settled (D-212) while range 0
 /// is silent. On every seed.
 // D-180
-// D-NNN
+// D-230
 #[test]
 fn a_lost_voters_leader_is_told_that_it_can_confirm_no_read() {
     let asked = Asked::default();
@@ -1374,9 +1374,9 @@ fn a_lost_voters_leader_is_told_that_it_can_confirm_no_read() {
     reads("the correct node", &held);
 }
 
-/// The pair, `UnroutedAnswerDropped`, the node before D-NNN: the leader is told all the same, by a
+/// The pair, `UnroutedAnswerDropped`, the node before D-230: the leader is told all the same, by a
 /// node that sends it nothing but rejections, and that is never fed. On every seed.
-// D-NNN
+// D-230
 #[test]
 fn a_lost_voter_that_only_rejects_is_told_of_and_stays_empty() {
     let dropped = RangeVariants::of(&[RangeVariant::UnroutedAnswerDropped]);
@@ -1422,7 +1422,7 @@ fn slots(what: &str, slots: &[placeholder::Slots]) {
 /// two go back to where the chunks came from. So all three are fed, and no stream keeps a slot
 /// from the next. On every seed.
 // D-180
-// D-NNN
+// D-230
 #[test]
 fn streams_without_a_route_are_answered_and_leave_their_receive_slots() {
     let asked = Asked::default();
@@ -1438,7 +1438,7 @@ fn streams_without_a_route_are_answered_and_leave_their_receive_slots() {
 
 /// The same at a receive cap of one. A stream without a route holds the only slot first, and
 /// another waits for it. All three are fed, so it gives the slot back when it ends. On every seed.
-// D-NNN
+// D-230
 #[test]
 fn a_stream_without_a_route_gives_its_receive_slot_back_when_it_ends() {
     let held = each(share(), |seed| {
@@ -1447,11 +1447,11 @@ fn a_stream_without_a_route_gives_its_receive_slot_back_when_it_ends() {
     slots("the correct node at one slot", &held);
 }
 
-/// The pair, `UnroutedAnswerDropped`, the node before D-NNN: no answer to a chunk of the two leaves,
+/// The pair, `UnroutedAnswerDropped`, the node before D-230: no answer to a chunk of the two leaves,
 /// and neither is ever fed. The third is fed whole and never told to wait for a slot, since the
 /// first two take none. On every seed.
 // D-180
-// D-NNN
+// D-230
 #[test]
 fn streams_that_a_node_does_not_answer_are_never_fed() {
     let dropped = RangeVariants::of(&[RangeVariant::UnroutedAnswerDropped]);
@@ -1562,7 +1562,7 @@ fn no_route_between_them(variant: RangeVariant) {
 
 /// A voter that was away while node 4 joined the range answers node 4, though it has no address
 /// of it and range 0 has no leader to ask. So node 4 is elected.
-// D-NNN
+// D-230
 #[test]
 fn a_voter_that_lags_answers_a_voter_that_it_has_no_address_of() {
     let elected = each(share(), |seed| {
@@ -1576,9 +1576,9 @@ fn a_voter_that_lags_answers_a_voter_that_it_has_no_address_of() {
     );
 }
 
-/// The pair, `UnroutedAnswerDropped`, the node before D-NNN: its answers are dropped, and nobody
+/// The pair, `UnroutedAnswerDropped`, the node before D-230: its answers are dropped, and nobody
 /// is elected. On every seed.
-// D-NNN
+// D-230
 #[test]
 fn a_voter_that_lags_elects_nobody_where_its_answers_are_dropped() {
     let words = each(share(), |seed| {
@@ -1639,7 +1639,7 @@ fn a_voter_that_was_fed_while_it_ran_starts_again_with_what_the_install_wrote() 
 /// fell silent. So node 4 asks, is answered where its requests came from, and is elected. On every
 /// seed. Check 25 catches the variant where the other voter stood too.
 // D-223
-// D-NNN
+// D-230
 #[test]
 fn a_voter_that_knows_the_address_of_one_that_was_fed_is_elected_without_an_address_in_the_entry() {
     let words = each(share(), |seed| {
@@ -1656,7 +1656,7 @@ fn a_voter_that_knows_the_address_of_one_that_was_fed_is_elected_without_an_addr
     );
 }
 
-/// The same with `UnroutedAnswerDropped`, so without D-223 and without D-NNN: the voter that was fed
+/// The same with `UnroutedAnswerDropped`, so without D-223 and without D-230: the voter that was fed
 /// drops its requests to node 4 and its answers to it, and nobody is elected. On every seed.
 // D-223
 #[test]

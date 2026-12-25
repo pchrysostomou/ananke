@@ -619,7 +619,7 @@ const CUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arm {
     /// The correct node. It starts with no route to its leader, and answers it where the
-    /// leader's requests came from (D-NNN).
+    /// leader's requests came from (D-230).
     Correct,
     /// The correct node, and node 4 votes in [`HELD`] from before node 5's crash. So the
     /// configuration that node 5 starts with carries the address of its leader (D-223).
@@ -627,7 +627,7 @@ pub enum Arm {
     /// The correct node with its leader's address in its configuration: the control, a node
     /// that has a route.
     Configured,
-    /// [`RangeVariant::UnroutedAnswerDropped`], the node before D-NNN. Of its answers without a
+    /// [`RangeVariant::UnroutedAnswerDropped`], the node before D-230. Of its answers without a
     /// route a placeholder's rejection alone goes back, as D-180 had it.
     Before,
     /// That and [`NodeVariant::PlaceholderRefusalDropped`], the node before D-180.
@@ -642,7 +642,7 @@ impl Arm {
     }
 
     /// Whether node 5 can answer its leader more than a placeholder's rejection inside the cut.
-    // D-NNN
+    // D-230
     fn answers(self) -> bool {
         !matches!(self, Arm::Before | Arm::Dropped)
     }
@@ -676,14 +676,14 @@ pub struct Traffic {
     /// See `streams`.
     pub chunks: usize,
     /// Node 5's answers to those chunks that went back to where the chunks came from.
-    // D-NNN
+    // D-230
     pub chunks_returned: usize,
     /// The leader's appends of [`HELD`] that reached node 5.
     pub held_appends: usize,
     /// Acknowledgements of [`HELD`] that left node 5 for the leader.
     pub held_answers: usize,
     /// Node 5's answers to appends of [`HELD`] that went back to where the appends came from.
-    // D-NNN
+    // D-230
     pub held_returned: usize,
     /// Node 5's requests for its leader's address.
     pub lookups: usize,
@@ -767,7 +767,7 @@ impl Cut {
     /// inside the cut, where range 0 answers nobody. It asks range 0 for the address, and sends
     /// node 4 no message of its own before it has one.
     ///
-    /// The node before D-NNN reaches its leader by no route until range 0's first answer reaches
+    /// The node before D-230 reaches its leader by no route until range 0's first answer reaches
     /// node 5, which is after the heal. All it sends its leader until then is a rejection of
     /// [`JOINED`] for an append it took from it. Its rejections draw a stream, which it leaves
     /// unanswered, and the snapshot installs only after the heal. The replica of [`HELD`]
@@ -865,7 +865,7 @@ impl Cut {
     ///   append with a configuration, or the end of a snapshot's file (D-223);
     /// - once node 5 has a route, by a configuration that names node 4 or by range 0's answer,
     ///   and at all times in the two arms that have one, nothing is sent back for want of it;
-    /// - in the two arms before D-NNN every message is a placeholder's rejection until then.
+    /// - in the two arms before D-230 every message is a placeholder's rejection until then.
     ///
     /// D-127's `Waiting` is held to none of it where it is not traced: the `net` task sends that
     /// one itself, to the chunk's sender, beside the answer that the chunk gets.
@@ -1034,11 +1034,11 @@ impl Cut {
 
 /// An answer that went back to where its request came from: its range and its kind, and of a
 /// placeholder's rejection the term and the previous index of the append that it rejects.
-// D-NNN
+// D-230
 type Returned = (u64, &'static str, Option<(u64, u64)>);
 
 /// Which server sent which one what answer back, if `event` says that.
-// D-NNN
+// D-230
 fn went_back(event: &TraceEvent) -> Option<(u64, u64, Returned)> {
     match *event {
         TraceEvent::PlaceholderRefusalReturned {
@@ -1068,7 +1068,7 @@ fn went_back(event: &TraceEvent) -> Option<(u64, u64, Returned)> {
 /// Whether `message` answers `asked`, a request of the same range: it is of the answer's kind,
 /// and an append's answer names the append's previous index and has no earlier term. A
 /// placeholder has no term of its own, so its rejection has the append's.
-// D-NNN
+// D-230
 fn answers(asked: &Message, message: &Message) -> bool {
     match (asked, message) {
         (
@@ -1108,7 +1108,7 @@ fn says_waiting(message: &Message) -> bool {
 /// # Errors
 ///
 /// What [`sound`] said instead, with the seed.
-// D-NNN
+// D-230
 fn dropped_an_answer(seed: u64, records: &[TraceRecord], voters: usize) -> Result<String, String> {
     let dropped = format!("server {HOLDER} has no address of server {LEADER}, which asked it");
     match sound(seed, records, voters) {
@@ -1161,8 +1161,8 @@ pub struct LostVoter {
     pub from: usize,
     /// Whether a write was still answered after the hold.
     pub committed: bool,
-    /// Whether node 5 was the node before D-NNN.
-    // D-NNN
+    /// Whether node 5 was the node before D-230.
+    // D-230
     only_rejects: bool,
 }
 
@@ -1178,13 +1178,13 @@ pub struct Reads {
     /// The most reads it held registered at once.
     pub outstanding: u64,
     /// From node 5's restart to the install that fed it, and to the end of its loss (D-212).
-    // D-NNN
+    // D-230
     pub fed_after: Duration,
     /// See `fed_after`.
-    // D-NNN
+    // D-230
     pub settled_after: Duration,
     /// The longest that it counted node 5 able to confirm a read after that install.
-    // D-NNN
+    // D-230
     pub able_for: Duration,
 }
 
@@ -1336,7 +1336,7 @@ impl LostVoter {
 
     /// Where node 5's replica of the range was made again from a snapshot, and where its leader
     /// told it that its loss is settled.
-    // D-NNN
+    // D-230
     fn fed(&self) -> (Option<usize>, Option<usize>) {
         let made = installed(&self.records[self.from..], READ);
         let settled = self.first(|event| {
@@ -1390,7 +1390,7 @@ impl LostVoter {
     /// answers reach node 4 9.2 ms apart. The reads that the leader took on in between are
     /// dropped there.
     ///
-    /// The node before D-NNN sends the leader nothing but
+    /// The node before D-230 sends the leader nothing but
     /// rejections and is never fed.
     ///
     /// # Errors
@@ -1598,7 +1598,7 @@ pub struct Slots {
     /// The chunks that reached it of the two streams whose sender it has no route to.
     pub unrouted: usize,
     /// Its answers to those that went back to where the chunks came from.
-    // D-NNN
+    // D-230
     pub returned: usize,
     /// How often it told [`ROUTED`]'s leader to wait for a slot.
     pub waits: usize,
@@ -1636,7 +1636,7 @@ pub fn three_streams(
 /// # Errors
 ///
 /// What of this did not come about, with the seed.
-// D-NNN
+// D-230
 pub fn three_streams_at_one_slot(seed: u64) -> Result<ThreeStreams, String> {
     let correct = (NodeVariants::correct(), RangeVariants::correct());
     streams(seed, correct, Third::NamesAnother, 1)
@@ -1690,7 +1690,7 @@ fn streams(
 }
 
 /// Whether `record` is an answer of node 5 to node 4 that only a route takes there in the node
-/// before D-NNN: one to a snapshot chunk, and no `Waiting`. That node sends two answers back to where
+/// before D-230: one to a snapshot chunk, and no `Waiting`. That node sends two answers back to where
 /// their message came from, so
 /// they are no sign of a route: a placeholder's rejection of an append (D-180), and the
 /// `Waiting` that a node gives every chunk while it makes an install, of whatever range (D-127).
@@ -1745,7 +1745,7 @@ impl ThreeStreams {
     /// # Errors
     ///
     /// Every clause that does not hold, with the seed.
-    // D-NNN
+    // D-230
     pub fn check(&self) -> Result<Slots, String> {
         let seed = self.seed;
         sound(seed, &self.records, 3 * PLACED)?;
@@ -1803,7 +1803,7 @@ impl ThreeStreams {
     /// # Errors
     ///
     /// Every clause that does not hold, with the seed.
-    // D-NNN
+    // D-230
     pub fn one_after_the_other(&self) -> Result<Slots, String> {
         let slots = self.check()?;
         let waited = self.records[self.from..].iter().any(|record| {
@@ -1839,7 +1839,7 @@ impl ThreeStreams {
     /// # Errors
     ///
     /// Every clause that does not hold, with the seed.
-    // D-NNN
+    // D-230
     pub fn unfed(&self) -> Result<Slots, String> {
         let seed = self.seed;
         self.feeds_no_other()?;

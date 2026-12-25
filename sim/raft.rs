@@ -4269,7 +4269,7 @@ impl Report {
     ///   [`crate::shard::RightHalf::excused`] answers for #220's shape in the meta convergence
     ///   bound alone (D-113, D-142). The rule reads no routes, and it needs none. The one that
     ///   stands has the address of every voter of its configuration (D-223), and a voter without
-    ///   the address of the one that stands answers it where its request came from (D-NNN, #320).
+    ///   the address of the one that stands answers it where its request came from (D-230, #320).
     /// - It never excuses a range that a majority could serve. Nobody else can win, but with a
     ///   vote that was given before: a replica that is down or removed does not answer, a
     ///   quarantined one refuses, and so does one with a more up-to-date log. A sitting leader

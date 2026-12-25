@@ -922,7 +922,7 @@ impl NodeVariant {
             NodeVariant::UnheldLocalDropped => 1 << 56,
             // D-180: a placeholder's rejection dropped where it has no route.
             NodeVariant::PlaceholderRefusalDropped => 1 << 57,
-            // Bit 58 was `UnanswerableStreamTakesASlot`, whose rule went with D-NNN: every
+            // Bit 58 was `UnanswerableStreamTakesASlot`, whose rule went with D-230: every
             // stream can be answered now.
             // D-212: a re-seed that ends with no marker and is opened without one.
             NodeVariant::UnfinishedReseedOpened => 1 << 59,
@@ -1126,7 +1126,7 @@ mod tests {
         // D-212
         // D-220
         // D-226
-        // D-NNN: D-180's second one went with its rule.
+        // D-230: D-180's second one went with its rule.
         assert_eq!(NodeVariant::BUGS.len(), 62);
         for variant in NodeVariant::SNAPSHOT
             .iter()

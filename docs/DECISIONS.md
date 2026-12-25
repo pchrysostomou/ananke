@@ -34462,6 +34462,10 @@ approved the entry and named these. No rule changes.
 **Amended by D-223.** A configuration gives a node a route as well, and a frame that is dropped for
 want of a route is traced.
 
+**Amended by D-230.** Every answer that a node has no route for goes back to the sender of its
+request, and not a placeholder's rejection alone. A stream without a route takes a receive slot like
+any other.
+
 ---
 
 ## D-168 — A move keeps three voters, and a range takes a write in the middle of one: check 15, the hold check, `RemoveBeforeCaughtUp` and shape (a) of `sim/move.rs` (SHARD.md §7, §8, §10; Stage D)
@@ -35296,6 +35300,9 @@ configuration leaves out can be elected.
 
 **Amended by D-223.** The second exception stands only for a voter that lags behind the
 configuration.
+
+**Amended by D-230.** The second exception is gone. A voter answers another voter that it has no
+address of.
 
 ---
 
@@ -43499,6 +43506,9 @@ verdict that it had.
   for an answer over a route and so failed on the correct node. Only weights of tests that passed
   are from there.
 
+**Amended by D-230.** That is the second change. An answer without a route goes back to where its
+request came from, a voter that lags lets a new one be elected, and check 25 judges the answers too.
+
 ---
 
 ## D-224 — Checks 9, 10, 18 and 19 wait for a change that only a replica's own statement holds, as check 16 does (SHARD.md §8; follows D-192, amends D-097, D-106 and D-140)
@@ -44707,7 +44717,7 @@ a_host_collects_on_a_durable_append`.
 
 ---
 
-## D-NNN — An answer that a node has no route for goes back to where its request came from (SHARD.md §5, §8, §12; #320; amends D-180 and D-186, follows D-223; decided under the owner's delegation)
+## D-230 — An answer that a node has no route for goes back to where its request came from (SHARD.md §5, §8, §12; #320; amends D-180 and D-186, follows D-223; decided under the owner's delegation)
 
 **Decided 2026-12-25** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). This is the second

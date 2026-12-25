@@ -4831,7 +4831,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 let Ok(decoded) = decode(&bytes) else {
                     continue;
                 };
-                // D-NNN: answers that went back to where a request came from. Another server can
+                // D-230: answers that went back to where a request came from. Another server can
                 // be at that address, and they are not for it.
                 if decoded.to.is_some_and(|to| to != id) {
                     continue;
@@ -4910,7 +4910,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         continue;
                     }
                     // D-180: with the address `recv` gave the frame (D-015), which an answer
-                    // goes back to where the node has no route (D-NNN).
+                    // goes back to where the node has no route (D-230).
                     let admission = inbox.admit(Received::stamped(tagged, from, received));
                     for dropped in admission.dropped() {
                         env.trace(TraceEvent::RaftInboxDropped {
@@ -7977,12 +7977,12 @@ mod tests {
     }
 
     /// A grant that went back to where a request came from counts for the server that its frame
-    /// names, and for no other (SHARD.md §5; D-NNN). Server 1 stands for election, and server 3
+    /// names, and for no other (SHARD.md §5; D-230). Server 1 stands for election, and server 3
     /// grants it each vote: in a frame for server 1, and then in a frame for server 2, as it comes
     /// where an address leads to another server than the one that asked. The first elects it.
     /// With the second it stands again and again and leads nothing. Server 3 grants the
     /// pre-votes in ordinary frames, so that server 1 asks for votes in both.
-    // D-NNN: an answer without a route goes back to its request's sender.
+    // D-230: an answer without a route goes back to its request's sender.
     #[test]
     fn a_returned_grant_elects_only_the_server_that_its_frame_names() {
         use ananke_env::sim::{Sim, SimConfig};
