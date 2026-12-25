@@ -6805,6 +6805,7 @@ fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_th
 ///    ranges and 92 on ranges 0 and 1. "Elected 8 to 12 ms before the cut", which is
 ///    D-119's account of the system ranges' step-downs, holds only for the five seeds at
 ///    one thousand: seeds 2605 and 7195 are 1.1 s.
+///    Since D-212 the scenario cuts later, and the count is 0 at ten thousand seeds.
 ///
 /// **Nothing is lowered.** §10's standard for this pair — caught on every seed at
 /// every tier — is asserted where the pair is caught, `sim/tests/raft.rs`'s four
