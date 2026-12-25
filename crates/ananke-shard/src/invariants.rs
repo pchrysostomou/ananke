@@ -77,6 +77,13 @@
 //! bootstrap's creations made addressable. Its instrument is `SplitLeavesGap`, a right
 //! half written one key short, as the owner ruled on D-093 (PROPOSED D-140).
 //!
+//! **Checks 9, 10, 18 and 19 wait** where a replica had stated a later descriptor of its range
+//! than any that check 7's map has a value of. A node that crashed between a durable apply and
+//! its trace states what it applied, and acts by it. The statement only defers the verdict and
+//! is never the value. What waits is judged by the map once an apply has traced the change, or
+//! where a whole run ends ([`Checker::ended`]). Checks 9 and 10 also hold the replica to its own
+//! statement, at once (D-NNN).
+//!
 //! **Check 14** requires evidence before each removal: for one by merge, the merge it follows;
 //! for a collection, a descriptor that leaves its node out and a leader's answer to that
 //! node's collector which does too. And it requires that no leader answers a node's collector
