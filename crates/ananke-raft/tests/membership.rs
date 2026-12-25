@@ -1640,13 +1640,14 @@ fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
     );
 
     // The new store catches up from nothing. Its first answer carries its own
-    // incarnation, which resets the progress; the round ends on its acknowledgement
-    // of the no-op, and the change completes.
+    // incarnation, which resets the progress. The leader cannot tell which of the two
+    // stores is the later one, so the round starts over behind one more no-op (D-NNN). It
+    // ends on the new store's acknowledgement of that one, and the change completes.
     group.settle();
     assert_eq!(
         group.rounds(3),
-        vec![(0, noop, true)],
-        "one round, from nothing to the no-op"
+        vec![(0, noop + 1, true)],
+        "one round, from nothing to the second no-op"
     );
     let reset = group
         .events
@@ -1793,13 +1794,15 @@ fn a_success_held_past_the_new_stores_first_answer_ends_no_round() {
          raised the match to C_new's index on it"
     );
 
-    // The new store's next answer resets the progress again; the round ends on its
-    // acknowledgement of the no-op, and the change completes.
+    // The new store's next answer resets the progress again. The held success and this answer
+    // each came from another store than the one before, so each has the round start over behind
+    // one more no-op (D-NNN). It ends on the new store's acknowledgement of the last one, and
+    // the change completes.
     group.settle();
     assert_eq!(
         group.rounds(3),
-        vec![(0, noop, true)],
-        "one round, from nothing to the no-op"
+        vec![(0, noop + 2, true)],
+        "one round, from nothing to the third no-op"
     );
     let reset = delivered
         + group.events[delivered..]

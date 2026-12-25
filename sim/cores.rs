@@ -517,12 +517,14 @@ impl Group {
         );
     }
 
-    /// What check 13 says of the run: no joint entry brings in a server that its leader does
-    /// not know to have caught up (SHARD.md §8, D-216).
+    /// What check 13 says of the run: no joint entry brings in a server whose log its leader
+    /// knows to be short of the round's target (SHARD.md §8, D-216). Stores are lost here, so a
+    /// loss that no leader has heard of is not held against it.
     fn check_13(&self) -> Result<(), String> {
         let minimum = self.cores.values().next().expect("a server");
         let minimum = minimum.config().election_ticks.0;
-        let mut checker = invariants::Checker::for_membership(self.voters, minimum);
+        let mut checker = invariants::Checker::for_membership(self.voters, minimum)
+            .learners_can_lose_their_logs();
         let traced = self.tracers.iter().zip(&self.events);
         checker.extend(traced.map(|(&id, event)| invariants::Traced::new(Some(id), event)));
         checker.incoming_voters()
