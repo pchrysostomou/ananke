@@ -39,3 +39,14 @@ pub use message::{Frame, Message};
 pub use node::{NodeConfig, run};
 pub use store::{LostState, RaftStore};
 pub use types::{Configuration, Entry, Index, Payload, ServerId, Term};
+
+/// Trial only.
+pub mod revs {
+    /// The plant.
+    pub static PLANT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Which.
+    #[must_use]
+    pub fn plant() -> u64 {
+        PLANT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}

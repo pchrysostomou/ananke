@@ -2414,8 +2414,8 @@ impl Raft {
                         Learner {
                             round_start: self.ticks,
                             from_index: 0,
-                            target: noop,
-                            caught_up: false,
+                            target: noop - u64::from(crate::revs::plant() == 5),
+                            caught_up: crate::revs::plant() == 3 && learner.0 % 2 == 0,
                         },
                     );
                 }
@@ -2503,7 +2503,7 @@ impl Raft {
         let mut round = None;
         if let Some(learner) = change.learners.get_mut(&from)
             && !learner.caught_up
-            && matched >= learner.target
+            && matched >= learner.target.saturating_sub(match crate::revs::plant() { 1 => 1, 2 => u64::MAX, _ => 0 })
         {
             let caught_up = ticks - learner.round_start < min;
             round = Some(TraceEvent::RaftLearnerRound {
