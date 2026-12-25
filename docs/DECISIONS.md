@@ -44806,8 +44806,12 @@ Each clause has a test and a plant that the test fails. The runs are on GitHub.
 - **A voter that lags** (`sim/ranges/lags.rs`). A voter that was away while a new voter joined is asked for its
   vote by it, while range 0 has no leader. A leader was elected on 20 of 20 seeds, after 145 to 307 ms. On the node before, nobody was, on 20 of 20 (run 51828379909).
 - **A cut** (`sim/ranges/placeholder.rs`). Node 5 can reach its leader, but it has no route to it and none to
-  range 0's leader. It sent 3 to 5 answers of a replica that it holds and 99 to 107 acknowledgements back, and
-  was fed a range's snapshot inside the cut (run 51830019692).
+  range 0's leader. Its placeholder's rejections went back, and so did 2 to 6 answers of a replica that it
+  holds. Then that replica took a configuration that has the leader's address (D-223). From there on every
+  answer took the route, the 98 to 107 acknowledgements among them, and node 5 was fed a range's snapshot inside
+  the cut (1,000 seeds, run 51837517125). So no scenario sends an acknowledgement back. Four tests of the node
+  alone hold that one, `an_answer_goes_back_to_its_requests_sender_only_without_a_route` and the three beside
+  it.
 - **A lost voter.** A follower's store is lost while range 0 has no leader. It is fed after 195 to 226 ms, and
   its loss is settled after 223 to 269 ms (run 51830719766). No read is confirmed, because both followers of
   that range have been re-seeded.
