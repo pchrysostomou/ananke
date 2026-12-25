@@ -892,6 +892,7 @@ R since (D-211, below). It makes no R either, and the exception counts its voter
 
 **The overlap rule (Q27).** A snapshot is installed on a node only if its span overlaps
 no other initialised replica there; otherwise it is refused and asked for again later.
+After a merge there are two exceptions (§6).
 It keeps one owner per key per node (check 8 of §8). Without it, a lagging replica of P
 that still covers `[key, end)` applies P's entries below `s`, which write right-half
 keys over the newer state R's snapshot put there (§10, `SnapshotOverlapsReplica`). The
@@ -1024,9 +1025,9 @@ no read, refuses splits and changes, and answers requests `RangeMismatch` (§3).
 group keeps running, so its lagging replicas still reach `f`. The coordinator then asks
 R's leader how R stands. It goes by that answer and not by the answer to its `Subsume`,
 since a copy of `Subsume` applies as nothing where the first took effect. R's leader
-looks first at whether R is frozen and whether its core has a change in flight. After
-that it reads R's descriptor as it stands, by a linearizable read, and answers with all
-three.
+looks first at whether R is frozen for this attempt and whether its core has a change in
+flight. After that it reads R's descriptor as it stands, by a linearizable read, and
+answers with all three.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
@@ -1079,8 +1080,8 @@ at `f`, and has applied at least `f`. Otherwise one synced batch holds:
   index, log keys, configuration key, snapshot record, incarnation and quarantine flag
   (Q26), which is the one key interval of R's table under tenant 0 (Q5), a range delete
   the engine lacks (§11);
-- the abort records that R's table holds, from merges in which R was the left range,
-  written under L's keys (below);
+- every abort record that R's table holds, also those that R took over from a range
+  which it had merged itself, written under L's keys (below);
 - no user key: R's data is already where L now serves it (Q2).
 
 R ends for good, so before the batch the node's mark of R (§5) is raised, durably, to a
@@ -1117,8 +1118,9 @@ collector could help either: the node is a voter of the new range. So there is a
 exception. A snapshot of any other range that holds R's start key, at a generation above
 that of the node's R, replaces that R too. A range holds its start key as long as it
 lives, so R has ended by then. It does not replace a frozen R that the node's own
-replica of L may still need, which is one below `h` or `Merging` with it. That replica
-applies the merge itself, or gets a snapshot of L first (Q27, D-208).
+initialised replica of L may still need, which is one below `h` or `Merging` with it,
+unless the same snapshot replaces that replica too. That replica applies the merge
+itself, or gets a snapshot of L first (Q27, D-208).
 
 **Abort and unfreeze.** The coordinator proposes `MergeAbort { right: R, begun: h }` to
 L when it has read that R's generation or voters are not those of the attempt, or when
@@ -1142,8 +1144,9 @@ proposed `Merge` proposes no abort of the same attempt in that term (D-208). Thi
 next to nothing, since nothing that a new leader appends commits before the first entry of
 its term. A leader that takes office with a `Merge` in its log has then applied it before
 it proposes anything, so no abort stands above a merge of the same attempt in L's log.
-Every run asserts both rules from its trace. No record tells of a proposal today, and
-`RaftAppend` has only a hash of its entry, so the coordinator's pull request adds one.
+Every run asserts both rules from its trace. No record says today which command a
+proposal is: `RaftProposed` names the client, the request and the entry's place, and
+`RaftAppend` has only a hash of the entry. So the coordinator's pull request adds one.
 The checks at apply do not rest on them: they are the first line, and this is the
 second.
 
@@ -1163,19 +1166,20 @@ from a replica's applied state may propose the unfreeze. Check 12 of §8 folds t
 A new leader of L resumes an attempt that it finds, whether L is `Merging` when it takes
 office or `MergeBegin` applies only later. It asks R's leader, and completes or aborts
 once it may propose. A leader of R whose range has stayed subsumed longer than a bound
-asks L's leader whether there is an abort record of L and `h`. It asks again after every
-such bound, as long as R is frozen: at the first ask the attempt can still be open, and
-it can end in an abort whose coordinator fails before its unfreeze. It finds L's leader
-through meta, which answers by key and not by range id, with the key `into_start`. L's
-start never changes while L lives, and after a merge of L into another range the same
-key finds its heir (D-208). On such a record R's leader proposes `Unfreeze`; this is
-what unfreezes R after a coordinator that saw its abort take effect lost office before
-its unfreeze committed (Q24). The answer can also show that R was merged: the range that
-holds `into_start` covers R's start key at a generation above R's. R's leader may not
-know that. Two nodes can leave L's voters before they have applied `m`. Their replicas
-of R still elect a leader, so neither falls silent, and no collector asks. A replica of
-R that gets this answer takes it as a collector takes its own (§7), by the second proof
-of D-208.
+asks L's leader whether there is an abort record of L and `h`, which any replica of L
+may answer from its applied state. It asks again after every such bound, as long as R is
+frozen: at the first ask the attempt can still be open, and it can end in an abort whose
+coordinator fails before its unfreeze. It finds L's leader through meta, which answers
+by key and not by range id, with the key `into_start`. L's start never changes while L
+lives, and after a merge of L into another range the same key finds its heir (D-208). On
+such a record R's leader proposes `Unfreeze`; this is what unfreezes R after a
+coordinator that saw its abort take effect lost office before its unfreeze committed
+(Q24). It asks with R's own start key too, as a collector does, since after the merge L
+can be split at `k` or below it. That answer can show that R was merged: another range
+covers R's start key at a generation above R's. R's leader may not know that. Two nodes
+can leave L's voters before they have applied `m`. Their replicas of R still elect a
+leader, so neither falls silent, and no collector asks. A replica of R that gets this
+answer takes it as a collector takes its own (§7), by the second proof of D-208.
 
 **Resending range commands.** Every entry of the merge names its attempt and re-checks it
 at apply, so a copy applies as nothing, and the coordinator resends a command whose
@@ -3212,10 +3216,11 @@ workload.
   streamed after the merge; the merged generation max(g_L', g_R) + 1 (Q6); R's table
   range-deleted (Stage A) and R's quarantine not taken (Q26); and Q23's rules for a
   merge, no `Change` from the proposal of `MergeBegin` and none for a range merging or
-  subsumed. R's mark raised to *never* before each of the three switches that can end R
-  on a node (§6, D-208, D-211). And a second proof for a collector: a node that left R
-  before the merge can be fed a late checkpoint of R, and no leader of R is left to tell
-  it that it is out.
+  subsumed. R's mark raised to *never* before each of the four switches that can end R
+  on a node: the merge's apply, the two installs, and a collection on the second proof
+  (§6, D-208, D-211). And a second proof for a collector: a node that left R before the
+  merge can be fed a late checkpoint of R, and no leader of R is left to tell it that it
+  is out.
 - The rebalancer (§7): on the node whose replica of range 0 leads, reading descriptors
   when it takes over (Q29); the goal of Q30; replica sets from meta and counts from each
   node's memory (Q31); quarantined replicas moved off first, one per range (Q33); a
@@ -3664,18 +3669,18 @@ install overlapping an initialised replica is refused with a new `Overlaps` answ
 leader streams again after a minimum election timeout, from a fresh take only if its
 checkpoint predates the range's last split or merge; a snapshot of a merged L at or
 above `m` replaces the R it merged, and so does one of any other range that holds R's
-start key at a higher generation, unless R is frozen and the node's own L is below `h`
-or `Merging` with it (§6, D-208). The leader answers a collector after a round and never
-by its lease, and the node keeps a mark of the range for good, below which it takes no
-state of it (§5, §7; D-211): a late message has no bound on its age. Trigger: after ten
-maximum election timeouts with no message from a leader of its range, the replica asks
-the voters that meta names for the range (unmeasured, open to change). Meta names no
-leader, and of those voters only the range's leader answers (D-166); a replica silent
-that long finds its range's leader only through meta. Reason: D-029 leaves removed
-servers "never told to shut down" (DECISIONS.md:1157-1159), a replica emptied before its
-removal commits forgets what it had promised (§7), and without the overlap rule a
-lagging replica of P writes right-half keys over the newer state R's snapshot put there
-(§5).
+start key at a higher generation, unless R is frozen, the node's own initialised L is
+below `h` or `Merging` with it, and the same snapshot does not replace that L too (§6,
+D-208). The leader answers a collector after a round and never by its lease, and the
+node keeps a mark of the range for good, below which it takes no state of it (§5, §7;
+D-211): a late message has no bound on its age. Trigger: after ten maximum election
+timeouts with no message from a leader of its range, the replica asks the voters that
+meta names for the range (unmeasured, open to change). Meta names no leader, and of
+those voters only the range's leader answers (D-166); a replica silent that long finds
+its range's leader only through meta. Reason: D-029 leaves removed servers "never told
+to shut down" (DECISIONS.md:1157-1159), a replica emptied before its removal commits
+forgets what it had promised (§7), and without the overlap rule a lagging replica of P
+writes right-half keys over the newer state R's snapshot put there (§5).
 
 **Q28. "Caught up" for a move.** _Answered by precedent._ "Caught up" for a move is
 D-029's round as built (RAFT.md:153-156): a snapshot-fed learner counts once an append

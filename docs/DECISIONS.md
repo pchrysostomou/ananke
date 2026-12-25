@@ -42716,14 +42716,20 @@ M2 proposes the rest of section 6's additions, with its model. Six things must b
   alone an heir of L could answer with the record of an attempt of its own at the same index. R would then be
   unfrozen beside the range that holds its keys, and acknowledged writes would be lost.
 - *Who asks for the record, and who answers.* R's leader asks again after every bound, as long as R is frozen.
-  Any replica may answer from its applied state.
+  With one ask R could stay frozen for good: the attempt can still be open then, and end in an abort whose
+  coordinator fails before its unfreeze. Any replica of L may answer from its applied state. R's leader asks
+  the range that holds R's own start key too, since L can be split after the merge. Otherwise it would not
+  learn that R was merged, and two replicas of R could go on without an end.
 - *A second proof for a collector.* A replica is collected on another range's descriptor only when that
   range's leader gave it, its voters leave the node out, and it covers the replica's start key at a higher
   generation than the replica's own. Without the last part a descriptor of any other range would do.
 - *An R that the merge left behind.* L can be split again after the merge, at `k` or below it. A node that was
   cut off meanwhile keeps its frozen R, which overlaps the new right half, and would refuse that range's
   snapshots for good. So a snapshot of any other range that holds R's start key at a higher generation
-  replaces that R. A frozen R that the node's own L may still need stays. M8a brings a run of this order.
+  replaces that R. A frozen R stays if the node's own L has data and may still need it, and the same snapshot
+  does not replace that L too. Without the first condition a placeholder of L that nobody feeds would keep the
+  new range out for good. Without the second an L that ended as well would do so. M8a brings a run of each
+  order.
 
 M2's model runs without each of the six as well, and has to show the harm that is named here.
 
@@ -42751,10 +42757,10 @@ is a replica that has no data yet and waits for a snapshot. A *round* is one of 
 majority has answered.
 
 - **The mark of a range that has left a node** (D-211). A node takes no state of a range from below its mark, and a
-  mark never goes down. Three switches can end R on a node: the apply of `Merge` (M7), the install of L at or
-  above `m` where that apply could not run, and the install of another range over an R that the merge left
-  behind (M8a). Before each the node raises its mark of R to *never*. The mark has no such value yet. An entry
-  that applies as an abort, or as nothing, must raise none, since R lives on.
+  mark never goes down. Four switches can end R on a node: the apply of `Merge` (M7), the install of L at or
+  above `m` where that apply could not run, the install of another range over an R that the merge left behind,
+  and a collection on the second proof (M8a). Before each the node raises its mark of R to *never*. The mark
+  has no such value yet. An entry that applies as an abort, or as nothing, must raise none, since R lives on.
 - **A second proof for a collector** (D-166, D-211). A node that left R before the merge can be fed a late
   checkpoint of R, and no leader of R is left to tell it that it is out. Point 6 gives that proof (M2, M8a). A
   collector takes only a descriptor of its own range today. L's leader must give such an answer after a round
@@ -42820,7 +42826,8 @@ holds no wait, and D-191 says what a node does then.
   has a change in flight". It answers with the descriptor as it stands, and the text says in which order it
   looks. That the coordinator goes on only with the R that was frozen is new, and check 11 (§8) asks it too.
 - **§6, the overlap rule.** It was "the one exception to the overlap rule is made here". They are two, and the
-  paragraph on the second, "A replica of R that the merge left behind", is new.
+  paragraph on the second, "A replica of R that the merge left behind", is new. §5, which states the rule,
+  names them.
 - **§6, abort and unfreeze.** "When a coordinator may propose" is a new paragraph, with the gate. The case of the
   two leaders W and X began "Suppose leader W proposes `Merge` at `m`". It begins "Take a coordinator without the
   rule above". After "passes its bound (Q24)" stands what the bound is (D-191). The first reason for an abort
@@ -42834,8 +42841,8 @@ holds no wait, and D-191 says what a node does then.
   frozen. So it resumes in both cases, and the row of `MergeNotResumed` says so too. It was "and completes or
   aborts. A leader of R whose range has stayed subsumed longer than a bound asks L's leader whether L holds an abort
   record of `h`, and proposes `Unfreeze` on one". It is "and completes or aborts once it may propose". R's
-  leader asks again after every bound now, and the text says how it finds L's, and what it does if the answer
-  shows that R was merged.
+  leader asks again after every bound now, with R's own start key too. The text says how it finds L's, and
+  what it does if an answer shows that R was merged.
 - **§6, identical sets.** It was "Here the rebalancer does that, not the coordinator (Q24)." The operator or the
   scenario does it now, and the reason stands there.
 - **§7.** A paragraph on ranges that are merging or frozen is new, before "At most four moves".
@@ -42852,10 +42859,12 @@ holds no wait, and D-191 says what a node does then.
 - **§10, `sim/balance.rs`,** and Q39. The re-add window assertion joins what it runs.
 - **§12, every stage's exit.** It was "One scenario is excepted by name". They are two.
 - **§12, Stage E.** The entry criterion was "Stage D's exit. Question 1 approved." Point 1's exception stands there
-  now. Question 1 was "If the node cannot set it, (e) cannot be built as written". It is answered. The gate joins
-  what the stage builds. The exit line of (e) was "node 1 appended `MergeAbort` above `m` and applied `m` as a
-  merge". It has the three runs. Of the re-add window stood "this reading of Q26 is put to the owner with the plan".
-  It is settled.
+  now. Question 1 was "If the node cannot set it, (e) cannot be built as written". It is answered. What the
+  stage builds has the gate now, the request and the read by their names, R's leader that asks after every
+  bound, the second exception to the overlap rule, and the mark raised to *never* before each of the four
+  switches. The exit line of (e) was "node 1 appended `MergeAbort` above `m` and applied `m` as a merge". It
+  has the three runs. Of the re-add window stood "this reading of Q26 is put to the owner with the plan". It
+  is settled.
 - **§13, Q24.** It was "the rebalancer makes replica sets equal before a merge". It is "the operator or the
   scenario", and the gate is there too. "Shape (e)'s wait bound stays Stage E's question 1" now says that
   D-191 and this entry answer it. Q24 and Q27 also have the rules of point 6 on how R is read, on who asks
