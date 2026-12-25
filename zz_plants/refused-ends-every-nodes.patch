@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -542,7 +542,7 @@
+                 }
+             }
+             TraceEvent::RaftRefused { .. } => {
+-                self.own.retain(|(of, _), _| Some(*of) != node);
++                self.own.clear();
+             }
+             _ => {}
+         }

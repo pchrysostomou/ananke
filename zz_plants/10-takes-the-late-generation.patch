@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2144,7 +2144,7 @@
+         match self.last.get_mut(key).filter(|_| earlier) {
+             // The later write stays the last, and is of no lower generation than this one.
+             Some(last) => {
+-                last.generation = last.generation.max(generation);
++                last.generation = generation;
+                 last.by_map = last.by_map.max(by_map);
+             }
+             None => {

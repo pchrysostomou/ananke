@@ -1,0 +1,13 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2856,7 +2856,9 @@
+                     },
+                     descriptors,
+                 );
+-                self.check_id(range, index, right, *entry_term, ids);
++                if !self.waiting.iter().any(|change| change.index == index) {
++                    self.check_id(range, index, right, *entry_term, ids);
++                }
+             }
+             _ => {}
+         }

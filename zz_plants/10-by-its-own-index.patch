@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2168,7 +2168,7 @@
+         for write in &mut self.waiting {
+             let (at, generation) = write.stated;
+             let of = write.range == range || write.after.is_some_and(|(by, _)| by == range);
+-            if !of || !descriptors.reaches(write.range, at, generation) {
++            if !of || !descriptors.reaches(write.range, at.max(write.index.saturating_sub(1)), generation) {
+                 continue;
+             }
+             write.at_once = None;

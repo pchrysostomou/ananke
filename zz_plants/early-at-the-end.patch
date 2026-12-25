@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -3016,7 +3016,7 @@
+             ended.violation = ended.violation.or_else(|| change.at_once.clone());
+             ended.judge(change, descriptors);
+         }
+-        for ((parent, index), (right, _)) in &self.splits {
++        for ((parent, index), (right, _)) in self.splits.iter().take(0) {
+             let unreached =
+                 |early: &Early| !descriptors.reaches(*right, early.index, early.generation);
+             if (self.early.get(right)).is_some_and(|had| had.iter().any(unreached)) {

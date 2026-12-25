@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -3922,7 +3922,7 @@
+         if *start > covered {
+             gaps.push((covered.clone(), (*start).clone()));
+         }
+-        covered = (*end).max(covered);
++        covered = *end;
+     }
+     if covered < until {
+         gaps.push((covered.clone(), until.clone()));

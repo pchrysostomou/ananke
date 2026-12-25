@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -4459,7 +4459,7 @@
+     pub fn ended_of(&self, fold: Fold) -> Result<(), String> {
+         match fold {
+             Fold::ServingWithinSpan => self.serving.ended(&self.descriptors),
+-            Fold::GenerationsRise => self.generations.ended(&self.descriptors),
++            Fold::GenerationsRise => self.verdict_of(fold),
+             Fold::MetaNeverGoesBack => self.meta.ended(),
+             Fold::SplitLineage => self.lineage.ended(&self.descriptors),
+             Fold::Tiling => self.tiling.ended(),

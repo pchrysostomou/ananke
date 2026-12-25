@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -334,7 +334,7 @@
+                 .map(|(_, value)| value.generation);
+             statements
+                 .iter()
+-                .filter(move |stated| latest.is_none_or(|latest| stated.held.generation > latest))
++                .filter(move |stated| latest.is_none_or(|latest| stated.held.generation >= latest))
+                 .map(|stated| (*range, stated))
+         })
+     }

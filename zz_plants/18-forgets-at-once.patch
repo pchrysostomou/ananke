@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2520,7 +2520,7 @@
+         } else {
+             let mut now = self.clone();
+             now.judge(&change, descriptors);
+-            change.at_once = now.violation;
++            change.at_once = now.violation.filter(|_| false);
+             self.waiting.push(change);
+             self.waited += 1;
+         }

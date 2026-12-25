@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -1979,7 +1979,7 @@
+         self.verdict()?;
+         (self.waiting.iter())
+             .find_map(|(_, served, at_once)| {
+-                (at_once.clone()).or_else(|| served.fault(served.held(descriptors)))
++                (at_once.clone()).or_else(|| served.fault(served.held(descriptors)).filter(|_| false))
+             })
+             .map_or(Ok(()), |fault| Err(format!("{fault}; {UNTRACED}")))
+     }

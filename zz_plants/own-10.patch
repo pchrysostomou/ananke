@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2124,7 +2124,7 @@
+         let taken = after.map(|last| (last.generation, last.range));
+         let fault = |generation, last| Self::fault(key, (range, index), generation, last);
+         let generation = stated.map(|(_, generation)| generation).or(by_map);
+-        self.violation = fault(generation, taken);
++        self.violation = fault(generation, taken).filter(|_| stated.is_none());
+         let (None, Some(generation)) = (&self.violation, generation) else {
+             return;
+         };

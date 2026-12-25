@@ -1,0 +1,27 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2165,16 +2165,14 @@
+     /// give that one a later generation, for its replica may not have traced a change below it.
+     // D-NNN
+     fn landed(&mut self, range: u64, descriptors: &Descriptors) {
+-        for write in &mut self.waiting {
+-            let (at, generation) = write.stated;
+-            let of = write.range == range || write.after.is_some_and(|(by, _)| by == range);
+-            if !of || !descriptors.reaches(write.range, at, generation) {
+-                continue;
+-            }
+-            write.at_once = None;
+-            let fault = write.fault(descriptors);
+-            self.violation = self.violation.take().or(fault);
+-        }
++        let (landed, waiting): (Vec<Unshown>, Vec<Unshown>) = std::mem::take(&mut self.waiting)
++            .into_iter()
++            .partition(|write| {
++                let (at, generation) = write.stated;
++                write.range == range && descriptors.reaches(range, at, generation)
++            });
++        self.waiting = waiting;
++        self.violation = landed.iter().find_map(|write| write.fault(descriptors));
+     }
+ 
+     /// Check 10's verdict on a whole run: [`GenerationsRise::verdict`], and then what still waits.

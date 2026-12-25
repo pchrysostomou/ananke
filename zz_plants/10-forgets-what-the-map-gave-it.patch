@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2145,7 +2145,7 @@
+             // The later write stays the last, and is of no lower generation than this one.
+             Some(last) => {
+                 last.generation = last.generation.max(generation);
+-                last.by_map = last.by_map.max(by_map);
++                last.by_map = last.by_map.max(by_map.filter(|_| false));
+             }
+             None => {
+                 let written = Written {

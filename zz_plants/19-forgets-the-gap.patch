@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -3841,7 +3841,7 @@
+                 .filter(|(range, statement)| descriptors.landed(*range, statement));
+             let landed = in_order(landed.map(|(_, statement)| &statement.held));
+             !uncovered(&gap.start, &gap.end, &spans).is_empty()
+-                || !uncovered(&gap.start, &gap.end, &landed).is_empty()
++                || landed.len() > 1_000_000
+         });
+         overlaps.retain(|overlap| {
+             let live =

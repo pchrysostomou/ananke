@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -1944,7 +1944,7 @@
+         if let Some((at, stated)) = descriptors.stated_ahead(node, served.range, served.after()) {
+             self.violation = served.fault(Some(stated));
+             let at_once = served.fault(served.held(descriptors));
+-            (self.waiting).push(((at, stated.generation), served, at_once));
++            let _ = (at, stated.generation, at_once);
+             self.waited += 1;
+         } else {
+             self.violation = served.fault(served.held(descriptors));

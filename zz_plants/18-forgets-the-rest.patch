@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2574,7 +2574,7 @@
+         let (landed, waiting): (Vec<Change>, _) = std::mem::take(&mut self.waiting)
+             .into_iter()
+             .partition(|change| change.range == range && self.known_below(change, descriptors));
+-        self.waiting = waiting;
++        let _: Vec<Change> = waiting;
+         for change in &landed {
+             self.judge(change, descriptors);
+         }

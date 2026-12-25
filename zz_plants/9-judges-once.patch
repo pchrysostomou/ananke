@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -1957,7 +1957,7 @@
+     // D-NNN
+     fn landed(&mut self, range: u64, descriptors: &Descriptors) {
+         for ((at, generation), served, at_once) in &mut self.waiting {
+-            if served.range != range || !descriptors.reaches(range, *at, *generation) {
++            if served.range != range || at_once.is_none() || !descriptors.reaches(range, *at, *generation) {
+                 continue;
+             }
+             *at_once = None;

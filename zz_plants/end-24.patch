@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -4444,7 +4444,7 @@
+     pub fn ended_beside_the_readd_window(&self) -> Result<(), String> {
+         (Fold::VERDICT.into_iter()).try_for_each(|fold| self.verdict_of(fold))?;
+         (Fold::ALL.into_iter())
+-            .filter(|fold| *fold != Fold::RightHalf)
++            .filter(|fold| !matches!(fold, Fold::RightHalf | Fold::InstalledState))
+             .try_for_each(|fold| self.ended_of(fold))
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2188,7 +2188,7 @@
+     pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
+         self.verdict()?;
+         (self.waiting.iter())
+-            .find_map(|write| (write.at_once.clone()).or_else(|| write.fault(descriptors)))
++            .find_map(|write| (write.at_once.clone()).or_else(|| write.fault(descriptors).filter(|_| false)))
+             .map_or(Ok(()), |fault| Err(format!("{fault}; {UNTRACED}")))
+     }
+ 

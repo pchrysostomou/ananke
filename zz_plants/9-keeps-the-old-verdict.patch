@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -1960,7 +1960,7 @@
+             if served.range != range || !descriptors.reaches(range, *at, *generation) {
+                 continue;
+             }
+-            *at_once = None;
++            let _ = at_once;
+             let fault = served.fault(served.held(descriptors));
+             self.violation = self.violation.take().or(fault);
+         }

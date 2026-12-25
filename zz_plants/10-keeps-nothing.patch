@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2131,7 +2131,7 @@
+         // D-NNN: by the map alone, and so by the generations that the map gave to both.
+         if let (Some(stated), Some(_)) = (stated, fault(by_map, taken)) {
+             let by_both = after.and_then(|last| Some((last.by_map?, last.range)));
+-            self.waiting.push(Unshown {
++            drop(Unshown {
+                 key: key.clone(),
+                 range,
+                 index,

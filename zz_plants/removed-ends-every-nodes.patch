@@ -1,0 +1,13 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -537,9 +537,7 @@
+             }
+             // D-NNN: what a replica stated of itself ends with it.
+             TraceEvent::RangeRemoved { range, .. } => {
+-                if let Some(node) = node {
+-                    self.own.remove(&(node, *range));
+-                }
++                self.own.retain(|(_, of), _| of != range);
+             }
+             TraceEvent::RaftRefused { .. } => {
+                 self.own.retain(|(of, _), _| Some(*of) != node);

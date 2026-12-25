@@ -1,0 +1,10 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -3667,7 +3667,6 @@
+                     widened = true;
+                 }
+                 self.refresh(*range, descriptors, node, "creation", widened);
+-                self.settle(descriptors);
+             }
+             TraceEvent::RangeDescriptor { range, .. } => {
+                 self.refresh(*range, descriptors, node, "descriptor", false);

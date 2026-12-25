@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2724,7 +2724,7 @@
+                     self.creations
+                         .entry(*range)
+                         .or_insert((*parent, *floor_index, *floor_term));
+-                } else if descriptors.at(*range, *floor_index).is_some() {
++                } else if *floor_index < u64::MAX {
+                     self.named.insert(*range);
+                 } else {
+                     // D-NNN: an install of a range whose own creation is still to be traced.

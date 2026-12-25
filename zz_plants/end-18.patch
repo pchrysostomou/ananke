@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -4461,7 +4461,7 @@
+             Fold::ServingWithinSpan => self.serving.ended(&self.descriptors),
+             Fold::GenerationsRise => self.generations.ended(&self.descriptors),
+             Fold::MetaNeverGoesBack => self.meta.ended(),
+-            Fold::SplitLineage => self.lineage.ended(&self.descriptors),
++            Fold::SplitLineage => self.verdict_of(fold),
+             Fold::Tiling => self.tiling.ended(),
+             Fold::DescriptorAgreement
+             | Fold::ClientRefreshes

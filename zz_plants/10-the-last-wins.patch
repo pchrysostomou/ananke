@@ -1,0 +1,12 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2172,8 +2172,7 @@
+                 continue;
+             }
+             write.at_once = None;
+-            let fault = write.fault(descriptors);
+-            self.violation = self.violation.take().or(fault);
++            self.violation = write.fault(descriptors);
+         }
+     }
+ 

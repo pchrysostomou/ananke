@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2543,7 +2543,7 @@
+     // D-NNN
+     fn known_below(&self, change: &Change, descriptors: &Descriptors) -> bool {
+         let (range, below) = (change.range, change.index.saturating_sub(1));
+-        let unlanded = |(at, generation)| !descriptors.reaches(range, at, generation);
++        let unlanded = |(at, generation)| !descriptors.reaches(range, below.max(at), generation);
+         if change.stated.is_some_and(unlanded) {
+             return false;
+         }

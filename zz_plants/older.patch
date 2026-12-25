@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2767,7 +2767,7 @@
+                 // D-NNN: a replica from below this split is not of the range that it makes.
+                 let older = (self.early.get(right))
+                     .is_some_and(|had| had.iter().any(|early| early.index < *index));
+-                if self.named.contains(right) || older {
++                if self.named.contains(right) || (older && *index == 0) {
+                     self.fail(taken_before(*range, *index, *right));
+                     return;
+                 }

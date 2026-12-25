@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -3820,7 +3820,7 @@
+                 });
+             }
+             self.waited += waits.len();
+-            self.overlaps.extend(waits);
++            drop(waits);
+         }
+         self.gap = self.first_gap();
+     }

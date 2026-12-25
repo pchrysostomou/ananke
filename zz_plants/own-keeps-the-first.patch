@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -384,7 +384,7 @@
+     fn state(&mut self, range: u64, index: u64, held: Held, node: Option<u64>, what: &'static str) {
+         self.stated += 1;
+         if let Some(node) = node {
+-            self.own.insert((node, range), (index, held.clone()));
++            self.own.entry((node, range)).or_insert((index, held.clone()));
+         }
+         self.statements.entry(range).or_default().push(Statement {
+             index,

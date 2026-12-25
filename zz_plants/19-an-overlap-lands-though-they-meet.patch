@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -3849,7 +3849,7 @@
+             let meet = matches!((live(overlap.range), live(overlap.other)), (Some(one), Some(two))
+                 if one.start < two.end && two.start < one.end);
+             let landed = |statement: &Statement| descriptors.landed(overlap.other, statement);
+-            meet || !overlap.clear.iter().any(landed)
++            (meet && overlap.clear.is_empty()) || !overlap.clear.iter().any(landed)
+         });
+         (self.waiting, self.overlaps) = (waiting, overlaps);
+     }

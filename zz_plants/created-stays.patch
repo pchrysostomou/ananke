@@ -1,0 +1,12 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -471,9 +471,6 @@
+                 };
+                 match cause {
+                     RangeCause::Bootstrap | RangeCause::Split => {
+-                        if let Some(node) = node {
+-                            self.own.remove(&(node, *range));
+-                        }
+                         self.put(*range, *floor_index, held, node, "created");
+                     }
+                     // An install: a statement at its floor.

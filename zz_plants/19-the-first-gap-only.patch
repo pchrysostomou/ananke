@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -3698,7 +3698,7 @@
+                 }
+                 let stated: Vec<_> = descriptors.stated_past_the_latest().collect();
+                 let spans = in_order(stated.iter().map(|(_, statement)| &statement.held));
+-                for (start, end) in self.gaps() {
++                for (start, end) in self.gaps().into_iter().take(1) {
+                     let words = format!(
+                         "ranges tile the keyspace: after node {node:?}'s apply of range \
+                          {range}'s index {index}, a range command that applied as {}, no \

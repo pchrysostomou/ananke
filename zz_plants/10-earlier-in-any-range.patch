@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2119,7 +2119,7 @@
+         // An earlier write of the range that wrote the key last, first traced after it.
+         // D-NNN
+         let last = self.last.get(key).copied();
+-        let earlier = last.is_some_and(|last| last.range == range && last.index > index);
++        let earlier = last.is_some_and(|last| last.index > index);
+         let after = last.filter(|_| !earlier);
+         let taken = after.map(|last| (last.generation, last.range));
+         let fault = |generation, last| Self::fault(key, (range, index), generation, last);

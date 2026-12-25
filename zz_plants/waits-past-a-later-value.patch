@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -305,7 +305,7 @@
+     // D-NNN
+     fn stated_ahead(&self, node: Option<u64>, range: u64, index: u64) -> Option<(u64, &Held)> {
+         let (at, held) = self.own.get(&(node?, range))?;
+-        (*at <= index && !self.reaches(range, index, held.generation)).then_some((*at, held))
++        (*at <= index && !self.reaches(range, *at, held.generation)).then_some((*at, held))
+     }
+ 
+     /// Whether the map's value for `range` at `index` is of `generation` or a later one.

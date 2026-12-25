@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2778,7 +2778,7 @@
+                     // that had stated nothing below the index is of no range the map can have.
+                     let below = index.saturating_sub(1);
+                     let (at, generation) = (descriptors.stated_ahead(node, *range, below))
+-                        .map_or((below, u64::MAX), |(at, held)| (at, held.generation));
++                        .map_or((below, 0), |(at, held)| (at, held.generation));
+                     self.had_early(*range, at, generation);
+                 }
+                 self.named.insert(*right);
