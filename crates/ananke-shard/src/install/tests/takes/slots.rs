@@ -120,6 +120,41 @@ fn a_leader_that_hears_no_answer_loses_its_slot_to_the_next_stream_that_asks() {
     }
 }
 
+/// The leader of a range that the node has a replica of begins a stream and is gone. The next
+/// leader's log goes back to where the replica is, so the range goes on by appends, and this task
+/// hears nothing of it any more: neither a chunk of the next leader nor the range's removal. Its
+/// slot goes to the next stream that asks, as soon as it has stood still for longer than it may.
+/// On the node before it is taken for as long as the process runs.
+// D-NNN: a slot whose stream stands still goes to one that asks (#394).
+#[test]
+fn a_slot_whose_range_goes_on_by_the_next_leaders_log_goes_to_a_stream_that_asks() {
+    for (variants, kept) in [
+        (NodeVariants::correct(), None),
+        (
+            NodeVariants::of(&[NodeVariant::StuckSlotIsKept]),
+            Some(Duration::from_secs(5)),
+        ),
+    ] {
+        let (_, trace) = on_a_node(move |env| async move {
+            let (mut receiver, _answered) = capped_with(&env, Has::Replica, 1, variants).await;
+            assert_eq!(first_chunk(&mut receiver, R2).await, (1, 0));
+            env.clock().sleep(receiver.slot_patience()).await;
+            assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (1, 1));
+            let longer = kept.unwrap_or(Duration::from_millis(1));
+            env.clock().sleep(longer).await;
+            let waiting = usize::from(kept.is_some());
+            assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (1, waiting));
+        });
+        let handed_on = ((R2.get(), DEAF.0), (OTHERS[0].get(), DEAF.0));
+        let expected = if kept.is_none() {
+            vec![handed_on]
+        } else {
+            vec![]
+        };
+        assert_eq!(passed(&trace), expected);
+    }
+}
+
 /// The node was too busy to take a stream's next chunk, and it waits in the node's queue. Its
 /// stream did not stand still. If the chunk is a step on, the stream has all its time again.
 // D-NNN: a slot whose stream stands still goes to one that asks.
