@@ -9,22 +9,26 @@ use std::time::Duration;
 use ananke_env::{ApplyEffect, Environment, Instant};
 use ananke_raft::queue::Queue;
 use ananke_raft::store::RaftStore;
-use ananke_raft::types::{Index, ServerId};
+use ananke_raft::types::{Configuration, Index, ServerId};
 use ananke_storage::{Engine, Snapshot, WriteBatch};
 use bytes::Bytes;
 
 use crate::server::MetaJob;
 use crate::{meta, system};
 
-/// The address a frame to `to` goes to: the one configuration names, and otherwise the
-/// one range 0 registered, once this node has looked it up (SHARD.md §2, Q8; D-159).
+/// The address a frame to `to` goes to: the one configuration names, then the one that the
+/// configuration of a range on this node carries, and then the one range 0 registered, once
+/// this node has looked it up (SHARD.md §2, Q8; §7; D-159, D-NNN).
 /// `None` is a node with no route to `to`, and that miss asks for the lookup.
 ///
-/// The three senders that need a route ask here, so none can disagree with another about
+/// The four senders that need a route ask here, so none can disagree with another about
 /// whether there is one: the `raft` task's frames, a placeholder's rejection, which goes
-/// back to its sender only where there is none (§5; D-180), and the `snapshot` task,
-/// which also takes no receive slot for a stream it has no route to answer.
+/// back to its sender only where there is none (§5; D-180), the `snapshot` task, which
+/// also takes no receive slot for a stream it has no route to answer, and the `meta`
+/// task, which asks a range's voters whether the range dropped a replica of this node
+/// (§7; D-166).
 // D-180
+// D-166: the `meta` task's reads.
 pub(crate) fn route(
     configured: &BTreeMap<ServerId, SocketAddr>,
     lookup: Option<&PeerLookup>,
@@ -42,7 +46,8 @@ pub(crate) fn route(
 /// uses the address learned from the root leader.
 ///
 /// This half reads the cache and asks for what it misses. What writes it is
-/// [`RootAnswers`].
+/// [`RootAnswers`], and the configurations of the ranges on this node
+/// ([`PeerLookup::read`]).
 #[derive(Clone)]
 pub(crate) struct PeerLookup {
     cache: Arc<Mutex<Addresses>>,
@@ -51,9 +56,11 @@ pub(crate) struct PeerLookup {
 }
 
 /// The half of [`PeerLookup`] that writes the cache: the `meta` task's, for range 0's
-/// answers to its lookups. There is one, and it is not `Clone`, so nothing else on the
-/// node can teach it an address. The sender of an append teaches it none, although a
-/// placeholder's rejection may go back to that sender's address (SHARD.md §5; D-180).
+/// answers to its lookups. There is one, and it is not `Clone`. What else teaches the node
+/// an address is a range's configuration, and a leader put it there from an answer of this
+/// kind (D-NNN). So every address in the cache is one that range 0 registered. The sender
+/// of an append teaches it none, although a placeholder's rejection may go back to that
+/// sender's address (SHARD.md §5; D-180).
 // D-180
 pub(crate) struct RootAnswers {
     cache: Arc<Mutex<Addresses>>,
@@ -94,15 +101,46 @@ impl PeerLookup {
         self.jobs.push(MetaJob::LookupNode(node));
         None
     }
+
+    /// Keeps the addresses that `config` carries. Its entry may still be taken back, but the
+    /// address stays right: it is in a record that range 0 has committed, and range 0 never
+    /// changes the address of an id or gives it to another ([`registration_effect`]).
+    // D-NNN: a configuration carries its voters' addresses.
+    pub(crate) fn read(&self, config: &Configuration) {
+        if config.addresses.is_empty() {
+            return;
+        }
+        let mut cache = crate::server::lock(&self.cache);
+        for (&node, address) in &config.addresses {
+            if let Some(address) = parse_address(address) {
+                cache.learn(node, address);
+            }
+        }
+    }
+
+    /// The address of `node` that this node has been told, in the form that a configuration
+    /// carries it in. One that only this node's own configuration file names is not among
+    /// them: nobody else has agreed to it.
+    // D-NNN: a configuration carries its voters' addresses.
+    pub(crate) fn told(&self, node: ServerId) -> Option<Bytes> {
+        let cache = crate::server::lock(&self.cache);
+        let address = cache.known.get(&node)?;
+        Some(Bytes::from(address.to_string()))
+    }
+}
+
+impl Addresses {
+    fn learn(&mut self, node: ServerId, address: SocketAddr) {
+        // An answer may arrive after the next lookup interval. The root
+        // preserves the address for this id across removal and re-registration.
+        self.requested.remove(&node);
+        self.known.entry(node).or_insert(address);
+    }
 }
 
 impl RootAnswers {
     pub(crate) fn learn(&self, node: ServerId, address: SocketAddr) {
-        let mut cache = crate::server::lock(&self.cache);
-        // An answer may arrive after the next lookup interval. The root
-        // preserves the address for this id across removal and re-registration.
-        cache.requested.remove(&node);
-        cache.known.entry(node).or_insert(address);
+        crate::server::lock(&self.cache).learn(node, address);
     }
 }
 
