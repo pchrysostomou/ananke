@@ -2578,7 +2578,7 @@ fn a_right_half_installed_before_its_parent(report: &shard::Report) -> bool {
 /// configuration's `[k, l)` and took 19's keys with it, so node 2 later led 19's right half and
 /// answered `k15` with nothing. Since #200 the switch replaces the snapshot's span and the run is
 /// green (D-128). The pin runs the node as it was found, whose re-seed makes range 2
-/// (`ReseedMakesUserRanges`, in [`node_as_found`]). The correct node's makes no user range (D-NNN).
+/// (`ReseedMakesUserRanges`, in [`node_as_found`]). The correct node's makes no user range (D-225).
 /// The case `Worse` of `ranges::ways` has an install that removes a right half's keys, and check
 /// 8's install clause names it there. Since D-130 a right half made on a quarantined parent is
 /// quarantined, which moved this seed's schedule: a second store, node 1's, is refused after node
@@ -2633,7 +2633,7 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
 /// a right half made on a quarantined parent now quarantined, it has one store refused where it had
 /// two. So no leader on any of the three is left unable to confirm a read, and
 /// `UnconfirmableReadKept` has nothing to keep. The situation is absent, asserted, with those
-/// reasons; seed 463 carried it until PROPOSED D-127, seed 1068 until D-NNN, and seed 657 carries
+/// reasons; seed 463 carried it until PROPOSED D-127, seed 1068 until D-225, and seed 657 carries
 /// it now.
 ///
 /// PROPOSED D-127 moved all three again: with the node answering the chunks it holds, none of
@@ -2678,7 +2678,7 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
     }
 }
 
-/// Seed 657, D-113's (b) where it stands since a re-seed makes no user range (D-NNN): two stores
+/// Seed 657, D-113's (b) where it stands since a re-seed makes no user range (D-225): two stores
 /// refused and a leader left unable to confirm a read, which it refuses at the step and drops
 /// (D-129). Under `UnconfirmableReadKept` nothing answers them, the clients' retries pile up and
 /// the node fails itself at `READS_OUTSTANDING`. Seed 657 is the lowest of the plain schedules with
@@ -2687,7 +2687,7 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
 /// Seeds 128, 643, 986, 463 and 1068 were it before. D-195 had moved the last one off the shape,
 /// and the pin ran it as it was found.
 // PROPOSED(D-127): re-pinned from seed 463, whose schedule D-127 moved.
-// D-NNN: re-pinned from seed 1068, and on the correct node again.
+// D-225: re-pinned from seed 1068, and on the correct node again.
 #[test]
 fn seed_657_a_leader_refuses_the_reads_it_can_never_confirm() {
     let seed = 657;
@@ -2934,14 +2934,14 @@ fn an_install_decided_inside_an_isolation_and_traced_after_it(report: &shard::Re
 /// run on the same schedule, so that the day that run reaches it again this says so and the pin is
 /// upgraded back to it (CLAUDE.md).
 ///
-/// **No other seed takes its place yet** (D-NNN). The correct node was searched for the same
+/// **No other seed takes its place yet** (D-225). The correct node was searched for the same
 /// situation on the first 17,000 seeds, each on the plain schedule and on the sweep's, and not one
 /// has it (runs 51805921695 and 51808735074). So the seed stays as it was found, on a node that
 /// makes the user ranges again (`ReseedMakesUserRanges`, in [`node_as_found`]). The reading itself
 /// is held without a seed by the unit test of `created_term_by`.
 // PROPOSED(D-127): a creation inside the window, by the reading's clock, starts it.
 // D-195: run as found; the situation asserted absent from the correct node's run.
-// D-NNN: how far another seed was looked for.
+// D-225: how far another seed was looked for.
 #[test]
 fn seed_2147_an_install_decided_inside_an_isolation_begins_it_at_the_term_it_wrote() {
     let (seed, node, range) = (2147, 3, 30);
@@ -3537,12 +3537,12 @@ fn caught_by_its_vote(report: &shard::Report, node: u64, range: u64) {
 /// so. Under `SplitLeavesQuarantineBehind` the same restart states range 13 with no quarantine,
 /// and the replica has already voted (D-130).
 ///
-/// It was pinned on seed 2097 until PROPOSED D-127 and on seed 329 until D-NNN. D-195 had moved
+/// It was pinned on seed 2097 until PROPOSED D-127 and on seed 329 until D-225. D-195 had moved
 /// that one off the shape, and the pin ran it as it was found. Of the first 5,000 plain schedules
 /// 56 have the situation, and seed 313 is the lowest whose variant is caught by the replica's vote.
 // D-130
 // PROPOSED(D-127): re-pinned from seed 2097, whose schedule D-127 moved.
-// D-NNN: re-pinned from seed 329, and on the correct node again.
+// D-225: re-pinned from seed 329, and on the correct node again.
 #[test]
 fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
     let (seed, node, parent, right, split) = (313, 3, 2, 13, 101);
@@ -3653,7 +3653,7 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 
 /// Seed 300: a right half made on a quarantined right half takes the quarantine too, so a chain of
 /// splits carries it down. Node 2 is refused, and an install makes its replica of range 2 again,
-/// quarantined (D-NNN). It applies range 2's split at 112 and range 35 takes the quarantine. A live
+/// quarantined (D-225). It applies range 2's split at 112 and range 35 takes the quarantine. A live
 /// install on range 35 builds no new store and leaves it quarantined. It applies range 35's split
 /// at 214 and range 19, the second generation, takes the quarantine from a parent a split made; and
 /// it applies range 19's at 245 and range 20 takes it from a parent that took no install. Each is stated quarantined
@@ -3664,14 +3664,14 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 /// Under `SplitLeavesQuarantineBehind` the first link's replica has no quarantine, and votes,
 /// and no right half the node makes by a split after its refusal is quarantined (D-130).
 ///
-/// It was pinned on seed 9 until PROPOSED D-127 and on seed 68 until D-NNN. D-195 had moved that one
+/// It was pinned on seed 9 until PROPOSED D-127 and on seed 68 until D-225. D-195 had moved that one
 /// off the shape, and the pin ran it as it was found. Seed 300 is the lowest plain schedule with a
 /// chain of three, a live install of the first link and none of the second, whose variant is caught
 /// by the first link's vote. That vote moves the variant's run, so the variant's half asserts the
 /// first link and every right half after.
 // D-130
 // PROPOSED(D-127): re-pinned from seed 9, whose schedule D-127 moved.
-// D-NNN: re-pinned from seed 68, and on the correct node again.
+// D-225: re-pinned from seed 68, and on the correct node again.
 #[test]
 fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too() {
     let (seed, node) = (300, 2);
@@ -4148,7 +4148,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 /// there on stated quarantined, a range 51 among them, of range 36 at 131; but nodes 1 and 2 make
 /// that range 51 by the same split, and no right half is excused by the quarantine.
 ///
-/// **No other seed takes its place yet** (D-NNN). The correct node was searched on the first 17,000
+/// **No other seed takes its place yet** (D-225). The correct node was searched on the first 17,000
 /// seeds, each on the plain schedule and on the sweep's, for a right half that only a voter's
 /// quarantine under D-130 excuses (run 51814950202). 27 of these 34,000 runs have one, 31 ranges in
 /// all. But meta had named each of them within the bound, so the bound holds there without the
@@ -4157,7 +4157,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 /// in [`node_as_found`]).
 // D-142
 // D-195: run as found; the situation asserted absent from the correct node's run.
-// D-NNN: how far another seed was looked for.
+// D-225: how far another seed was looked for.
 #[test]
 fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound() {
     use shard::Stuck::ParentPastTheSplit as Past;
@@ -4638,11 +4638,11 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
 /// correct node the same asker's retry is proposed and applied, and the split had applied when it
 /// was answered.
 ///
-/// Until D-NNN it was seed 992, on the schedule before `Fault::MetaReorder` and, since D-195, as it
+/// Until D-225 it was seed 992, on the schedule before `Fault::MetaReorder` and, since D-195, as it
 /// was found. Seed 156 is the lowest with it on the sweep's own schedule, so both halves run what
 /// the sweep runs.
 // PROPOSED(D-137)
-// D-NNN: re-pinned from seed 992, on the sweep's schedule and the correct node.
+// D-225: re-pinned from seed 992, on the sweep's schedule and the correct node.
 #[test]
 fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
     let seed = 156;

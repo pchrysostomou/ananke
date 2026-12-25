@@ -9489,7 +9489,7 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
 /// [`crate::quorum::NODE_SNAPSHOT_THRESHOLD`], `1 << 30`, so that no leader there compacts of
 /// itself: ranges 0 and 1 of its refused node are filled from the log, as PROPOSED D-085 and
 /// D-087 measured them, and the only streams are the ones that the placeholders of the node's
-/// user ranges ask for (D-NNN). That scenario asserts both, and the stream
+/// user ranges ask for (D-225). That scenario asserts both, and the stream
 /// path is this sweep's to measure (D-082, D-086).
 ///
 /// The disk does not rot on this cluster ([`Cluster::bitrot`]), which is the other

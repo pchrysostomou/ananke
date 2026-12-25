@@ -41,7 +41,7 @@
 //! What this module does *not* decide is the order of the re-seed itself — the fresh
 //! engine opened at once, ranges 0 and 1 made in it, the durable refused mark of each
 //! written before it serves, the directory's own marker written after the last of them,
-//! each user range installed live as its stream completes (D-NNN). That is
+//! each user range installed live as its stream completes (D-225). That is
 //! [`mod@crate::server`]'s, where the disks and the sockets are.
 
 use std::path::{Path, PathBuf};

@@ -43,17 +43,17 @@ const TRANSFERS: u64 = 40;
 
 /// How often P's leader takes a snapshot in [`Back::Snapshot`]'s runs. Once before the split, and
 /// after it P's log grows by less than this.
-// D-NNN
+// D-225
 const TAKEN_AT: u64 = 16;
 
 /// How P comes back to the node.
-// D-NNN
+// D-225
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Back {
     /// The correct node: by a snapshot that P's leader took before the split. P's log goes on
     /// from there.
     Snapshot,
-    /// The node before D-NNN, as in [`super::held`]: by its log from the first entry.
+    /// The node before D-225, as in [`super::held`]: by its log from the first entry.
     Log,
 }
 
@@ -167,7 +167,7 @@ pub fn split_after(seed: u64, range: RangeVariants, back: Back) -> Result<Left, 
 }
 
 /// Writes to P until `leader` has taken a snapshot of it.
-// D-NNN
+// D-225
 fn takes_a_snapshot(run: &mut Run, leader: u64) -> Result<(), String> {
     let taken = |record: &TraceRecord| {
         on(record, leader)

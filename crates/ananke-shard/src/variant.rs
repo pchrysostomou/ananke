@@ -452,7 +452,7 @@ pub enum NodeVariant {
     /// span stepped after the first's `Switched` (#215), then has it remove the keys of a
     /// right half the node holds, with every descriptor right. Check 8's install clause sees
     /// the switch's spans (D-132). D-128's variant did the same to a replica with no
-    /// descriptor. The correct node has no such replica any more, so it went (D-NNN).
+    /// descriptor. The correct node has no such replica any more, so it went (D-225).
     ///
     /// Its store can then stand at or past the snapshot when the switch is numbered, with
     /// what it applied there overwritten by the switch. The `snapshot` task's restatement
@@ -502,19 +502,19 @@ pub enum NodeVariant {
     // PROPOSED(D-126)
     // D-220
     SwitchForgetsLateApplies,
-    /// The node before D-NNN: a re-seed makes every range that configuration names, the user
+    /// The node before D-225: a re-seed makes every range that configuration names, the user
     /// ranges with a refused mark and no descriptor, and a user range comes back by its log
     /// where its leader still has the first entry. The overlap rule reads descriptors, so it
     /// lets the range's right half in beside it. The replay then writes old values over that
     /// right half's keys, leaves keys outside its next snapshot, or gives the range a
     /// descriptor over the right half, and an install can then remove the right half's keys
     /// (#248, #372). The four cases of `sim/ranges/ways.rs` catch it.
-    // D-NNN
+    // D-225
     ReseedMakesUserRanges,
     /// A later start on a directory that a re-seed built makes the user ranges that
     /// configuration names. Nothing marked them there, so each opens as a first start and votes
     /// on the store that the node lost. `no_vote_after_a_loss` names it.
-    // D-NNN
+    // D-225
     LaterStartMakesUserRanges,
     /// The node as it stood before D-127: a stream it holds and has not finished with
     /// is answered nothing. Its last chunk goes unanswered until the install it
@@ -897,7 +897,7 @@ impl NodeVariant {
             // to 53 are free, and sixteen bits are left.
             // D-117: bit 25 taken above; the free bits are named below.
             NodeVariant::RetakeNeverAfterOverlap => 1 << 48,
-            // Bit 49 was D-128's variant, which went with D-NNN. It is free.
+            // Bit 49 was D-128's variant, which went with D-225. It is free.
             // D-130: a right half made on a quarantined parent with no
             // quarantine. Bits 51 to 53 are free, and thirteen bits are left.
             NodeVariant::SplitLeavesQuarantineBehind => 1 << 50,
@@ -910,7 +910,7 @@ impl NodeVariant {
             // bit 52 on a tree without D-133, which took it too and merged first, and was
             // renumbered at the Stage C integration.
             NodeVariant::SwitchForgetsLateApplies => 1 << 53,
-            // D-NNN: the bit of D-138's variant, which went with the replay, and the last one
+            // D-225: the bit of D-138's variant, which went with the replay, and the last one
             // that is free beside #381's.
             NodeVariant::ReseedMakesUserRanges => 1 << 54,
             NodeVariant::LaterStartMakesUserRanges => 1 << 63,
@@ -1093,13 +1093,13 @@ mod tests {
         // variant of §10 is a node variant; D-077's sixth and D-096's one, range-layer
         // instruments outside §10's count, are the range layer's since PROPOSED D-108.
         // D-110's one is the overlap rule's fresh take never made. D-128's one went with
-        // D-NNN, as D-138's did.
+        // D-225, as D-138's did.
         // D-117's one, the start's tasks on the refused directory, is Q15's sixth. D-130's
         // one is a right half made on a quarantined parent with no quarantine. D-132's one
         // is an initialised replica's install replacing the plan's copy of its spans, and
         // D-133's one a split's apply landing inside its range's switch.
         // D-126's one is the shape's fourth, a late job's applies a switch forgot. D-138's
-        // one went with the replay, and D-NNN has two in its place: a re-seed and a later start
+        // one went with the replay, and D-225 has two in its place: a re-seed and a later start
         // that make the user ranges. D-127's
         // one, the bounds' third, a receiver silent while it installs. D-195's one is a
         // request for a range with no core dropped instead of answered. D-180's two are a

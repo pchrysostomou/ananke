@@ -14,7 +14,7 @@
 //!   root and the meta range every bootstrap node hosts: six replicas, refused
 //!   together. The re-seed makes the two system ranges again, each marked, and they take
 //!   the log from its first entry, since nothing writes to them here; (a) asserts that
-//!   ([`Report::log_ranges`]). It makes no user range (D-NNN): a placeholder answers for
+//!   ([`Report::log_ranges`]). It makes no user range (D-225): a placeholder answers for
 //!   each, until a stream's install makes the replica, marked;
 //! - the node refused by its store's lost mark at a restart, as `sim/quorum.rs`
 //!   refuses a server (D-049): it is crashed, its directory's marker is written, and
@@ -26,7 +26,7 @@
 //!   refused node on the trace event of the last refused mark that the re-seed writes —
 //!   after that mark is written into the new engine and before that replica answers
 //!   anything — and restarts it, and does the same once more on the first mark that an
-//!   install writes, since a user range has none before (D-NNN).
+//!   install writes, since a user range has none before (D-225).
 //!
 //! **What it asserts, per seed, on the correct system** ([`Report::check`]), in this
 //! order:
@@ -36,7 +36,7 @@
 //! - **(c), first half**: no replica answered anything other than its own re-seed stream
 //!   before its refused mark was durable. First, because it is an ordering, and because
 //!   `ServeBeforeRefusedMark` is its plant and was caught by (a) while (a) came first.
-//!   Every answer says that the store was lost until that loss is settled (D-NNN): a
+//!   Every answer says that the store was lost until that loss is settled (D-225): a
 //!   placeholder's rejects and carries the refused mark and the re-seeded one, and a
 //!   replica's carries the re-seeded one until its leader's word (D-212), and the refused
 //!   one while nothing of the log is there;
@@ -65,7 +65,7 @@
 //!   the refusal: an audit costs simulated disk time, and one taken at the refusal would
 //!   push the arm's crash past the syncs D-067 requires it to precede;
 //! - after them, the two nodes that kept their stores compacted their logs of all four ranges,
-//!   as followers too (D-065, D-NNN).
+//!   as followers too (D-065, D-225).
 //!
 //! The arm's firing is asserted on every seed. `NodeVariant::ReseedMarkNotSynced` (D-067)
 //! is caught at 48 % of a hundred seeds, so at every tier, and the rate is printed.
@@ -187,7 +187,7 @@ pub const ARM_WAIT_BUDGET: Duration = Duration::from_millis(4000);
 const ARM_STEP: Duration = Duration::from_millis(1);
 /// The longest the run waits, after the first crash, for an install to make a user range's
 /// replica: the second crash falls on its refused mark.
-// D-NNN
+// D-225
 pub const INSTALL_ARM_BUDGET: Duration = Duration::from_millis(4000);
 /// The slice an audit of a directory advances in, and the longest it is given.
 ///
@@ -215,8 +215,8 @@ pub struct Report {
     /// What the arm did.
     pub arm: Arm,
     /// What the second crash did: the arm's again, on the first refused mark that an install
-    /// wrote. A user range has no mark before (D-NNN), so the first crash says nothing of one.
-    // D-NNN
+    /// wrote. A user range has no mark before (D-225), so the first crash says nothing of one.
+    // D-225
     pub install_arm: Arm,
     /// The refused directory as the node's second life found it, or `None` if the
     /// audit did not finish.
@@ -290,7 +290,7 @@ impl Report {
     }
 
     /// The starts of the node that the arm's two crashes ask for before `at` in the trace.
-    // D-NNN
+    // D-225
     fn starts_of_the_arm_before(&self, at: usize) -> usize {
         [self.arm, self.install_arm]
             .iter()
@@ -386,7 +386,7 @@ impl Report {
                  nothing"
             ));
         }
-        // D-NNN
+        // D-225
         if !self.install_arm.fired {
             return Err(format!(
                 "seed {seed}: no install made a user range's replica with its refused mark within \
@@ -441,7 +441,7 @@ impl Report {
                 read.served_before_the_mark
             ));
         }
-        // D-NNN: until an install makes a user range's replica, its placeholder answers, and
+        // D-225: until an install makes a user range's replica, its placeholder answers, and
         // those answers are all that says that this node lost a store. The replica's own answers
         // are asked after (d).
         if let Some((range, why)) = read.placeholder_unmarked.first_key_value() {
@@ -485,7 +485,7 @@ impl Report {
                 streamed.len()
             ));
         }
-        // D-NNN: once each. The replica that the second crash fell on is on the disk with its
+        // D-225: once each. The replica that the second crash fell on is on the disk with its
         // mark, so the start opens it, and no second install makes it again.
         if let Some((range, times)) = read.made_by_installs.iter().find(|(_, times)| **times != 1) {
             return Err(format!(
@@ -497,7 +497,7 @@ impl Report {
         //     the restart. Its first half is asked here, before the next sentence of (a): a
         //     replica that lost its mark comes back as a first start, and on most seeds no
         //     append reaches it then, so (a) took 34 of the 48 catches of `ReseedMarkNotSynced`
-        //     on a hundred seeds and said nothing of the mark (D-NNN).
+        //     on a hundred seeds and said nothing of the mark (D-225).
         let marked = self
             .arm
             .marked
@@ -598,7 +598,7 @@ impl Report {
         // And they shared the node's slots. Two things are asserted, because the first
         // is structural and the second is not: the four re-seeds were *owed* at once —
         // the node is refused whole, so the placeholder of each has asked for its stream
-        // before the first install (D-NNN; a mark per user range said it before) — and
+        // before the first install (D-225; a mark per user range said it before) — and
         // more than [`RECEIVE_CAP`] of them were in flight at once, which is the cap
         // actually holding a stream back rather than four streams arriving to an idle
         // receiver. Raise the cap to the range count and the second fails, which is
@@ -688,7 +688,7 @@ impl Report {
         }
 
         // (d) The rest of it; its sentence on the mark stands in (a), before what a lost mark does.
-        // D-NNN: and the user range whose install wrote the mark that drew the second crash
+        // D-225: and the user range whose install wrote the mark that drew the second crash
         // comes back with that mark, off the disk, as the start states it. Before the next
         // sentence, which asks less and of every range.
         let installed = self.install_arm.marked.ok_or_else(|| {
@@ -720,7 +720,7 @@ impl Report {
                  quarantined until its node is re-seeded (D-067)"
             ));
         }
-        // The mark is a system range's, which the log rebuilds (D-NNN; a user range's before,
+        // The mark is a system range's, which the log rebuilds (D-225; a user range's before,
         // whose install had to land after the restart, as all four do now).
         let reseeded_after = read
             .first_appended_at
@@ -746,7 +746,7 @@ impl Report {
             ));
         }
 
-        // (c) again, of the replicas' answers (D-NNN). After (d), so that a replica whose mark the
+        // (c) again, of the replicas' answers (D-225). After (d), so that a replica whose mark the
         //     crash took is named there, by what it restates, as D-067 asked: such a one also
         //     answers without the marks.
         if let Some((range, why)) = read.replica_unmarked.first_key_value() {
@@ -782,7 +782,7 @@ impl Report {
                  never written to again (D-041, D-044)"
             ));
         }
-        // D-NNN: the nodes that kept their stores compacted their logs of every user range, as
+        // D-225: the nodes that kept their stores compacted their logs of every user range, as
         // followers too (D-065). A follower whose record goes nowhere never does. (a) sees that
         // only where such a follower takes office, since it can then stream no snapshot: where
         // node VICTIM led one of the ranges.
@@ -831,42 +831,42 @@ pub struct Read {
     /// asks for the range's stream: a rejection of store incarnation 0 before the range's
     /// refused mark. After the mark that number can be the replica's own, answering an append
     /// of an earlier term.
-    // D-NNN
+    // D-225
     pub asked_at: BTreeMap<u64, usize>,
     /// The answers that each user range's placeholder sent.
-    // D-NNN
+    // D-225
     pub placeholder_answers: BTreeMap<u64, usize>,
     /// The first answer of a placeholder, per range, that acknowledged something or left out
     /// the refused mark or the re-seeded one, and what was wrong with it: what (c) forbids.
-    // D-NNN
+    // D-225
     pub placeholder_unmarked: BTreeMap<u64, String>,
     /// The first answer of a replica, per range, that left out a mark which it owed, and which:
     /// the re-seeded one from its refused mark until its leader's word that the loss is settled
     /// (D-212), and the refused one on a rejection exactly while nothing of the log is there
     /// (D-049). What (c) forbids.
-    // D-NNN
+    // D-225
     pub replica_unmarked: BTreeMap<u64, String>,
     /// The answers that each range's replica sent while it owed the re-seeded mark.
-    // D-NNN
+    // D-225
     pub replica_answers: BTreeMap<u64, usize>,
     /// The ranges in which the node sent something other than the re-seed stream after the
     /// refusal, a placeholder or a replica.
-    // D-NNN
+    // D-225
     pub answered_after_the_refusal: BTreeSet<u64>,
     /// How often an install made each range's replica on the victim.
-    // D-NNN
+    // D-225
     pub made_by_installs: BTreeMap<u64, usize>,
     /// The replicas that compacted their logs, on any node: `(server, range)`.
-    // D-NNN
+    // D-225
     pub compacted: BTreeSet<(u64, u64)>,
     /// Where the append of [`Read::first_appended_after_the_mark`] stands in the trace.
-    // D-NNN
+    // D-225
     pub first_appended_at: BTreeMap<u64, usize>,
     /// The ranges whose replica sent something other than its re-seed stream after
     /// its mark was durable.
     ///
     /// Of a user range this is what [`Read::answered_after_the_install`] is, since its
-    /// install writes the mark (D-NNN). For the two ranges the log rebuilds it says nothing
+    /// install writes the mark (D-225). For the two ranges the log rebuilds it says nothing
     /// of the log: an empty replica answers with rejections. (a) reads their appends.
     pub answered_after_the_mark: BTreeSet<u64>,
     /// The ranges whose replica sent something other than its re-seed stream **after
@@ -928,7 +928,7 @@ impl Read {
         for range in self.installed_at.keys() {
             // From the placeholder's first answer, not from the stream's opening: a
             // leader that opened a stream while the node was down opened it before the
-            // refusal, and a re-seed is owed from the moment the node asks for it (D-NNN; from
+            // refusal, and a re-seed is owed from the moment the node asks for it (D-225; from
             // the refused mark while the re-seed made the replica).
             let from = self
                 .stream_opened_at
@@ -957,7 +957,7 @@ impl Read {
 
 /// What an answer of a node that lost its store gets wrong, if anything: it acknowledged
 /// something, or it left out a mark that it owed.
-// D-NNN
+// D-225
 fn left_out(acknowledged: bool, refused: bool, reseeded: bool) -> Option<String> {
     let wrong: Vec<&str> = [
         (acknowledged, "acknowledges something"),
@@ -987,7 +987,7 @@ pub fn read(records: &[TraceRecord], victim: u64, node_of: BTreeMap<NodeId, u64>
     // Of the store that the node runs on now: the ranges with their mark, those whose leader
     // has settled the loss, and those that hold something of the log, as far as the answers
     // sent can tell.
-    // D-NNN
+    // D-225
     let mut stands: BTreeSet<u64> = BTreeSet::new();
     let mut settled: BTreeSet<u64> = BTreeSet::new();
     let mut filled: BTreeSet<u64> = BTreeSet::new();
@@ -1110,7 +1110,7 @@ pub fn read(records: &[TraceRecord], victim: u64, node_of: BTreeMap<NodeId, u64>
                         _ => None,
                     };
                     if !stands.contains(&range) {
-                        // D-NNN: a placeholder has no store to name. Whatever else the node
+                        // D-225: a placeholder has no store to name. Whatever else the node
                         // sends in a range is a replica's, and it has no mark yet.
                         let of_a_user_range = !by_log.contains(&range);
                         let Some((success, 0, says_refused, says_lost)) =
@@ -1397,7 +1397,7 @@ pub fn run_restarted_again(
 /// replica that the crash fell on, which an install had made, is lost, and an install makes it
 /// again. [`Report::check`] says so in (a), and nothing else does: a refusal ends what the
 /// library's checks hold a node to, and the replica comes back quarantined, as (d) asks.
-// D-NNN
+// D-225
 #[must_use]
 pub fn run_forgetting_the_end(seed: u64) -> Report {
     shape(
@@ -1409,7 +1409,7 @@ pub fn run_forgetting_the_end(seed: u64) -> Report {
 }
 
 /// What a run does beyond the shape.
-// D-NNN
+// D-225
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Beyond {
     Nothing,
@@ -1420,7 +1420,7 @@ enum Beyond {
 }
 
 /// Takes the marker of the newest of node `at`'s engine directories away.
-// D-NNN
+// D-225
 fn unmark_the_newest(sim: &mut Sim, at: NodeId) {
     let done: Arc<Mutex<bool>> = Arc::default();
     let out = done.clone();
@@ -1499,7 +1499,7 @@ fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, beyond: Bey
     // four marks inside a few milliseconds: the second watch would then crash on a
     // *later* `RaftReseeded` — an install's restatement of a replica's quarantine,
     // which is the same event — and the arm would be aimed at something else entirely.
-    // D-NNN: the re-seed writes two marks, ranges 0's and 1's, and the second watch below is
+    // D-225: the re-seed writes two marks, ranges 0's and 1's, and the second watch below is
     // meant for an install's.
     let mut arm = Arm::default();
     let mut refused_at_refusal = None;
@@ -1521,7 +1521,7 @@ fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, beyond: Bey
                     }
                     // The meta range's mark, the last that the re-seed writes: nothing
                     // syncs the engine's log after it, where range 0's is synced by the
-                    // state that range 1 starts with (D-NNN). Both are written inside one
+                    // state that range 1 starts with (D-225). Both are written inside one
                     // arm step.
                     TraceEvent::RaftReseeded { server, range }
                         if *server == VICTIM && refused && *range == crate::ranges::META_RANGE =>
@@ -1570,7 +1570,7 @@ fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, beyond: Bey
     // The second crash, on the first refused mark that an install wrote: a user range's mark is
     // in the batch that makes its replica, and this is what asks for it on the disk. It draws
     // nothing either.
-    // D-NNN
+    // D-225
     let mut install_arm = Arm::default();
     if arm.marked.is_some() {
         let mut scanned = arm.crashed_after;
@@ -3083,7 +3083,7 @@ pub fn run_split_after_reseed(seed: u64, node_variants: NodeVariants) -> AfterSp
 /// holds configuration's descriptor from its bootstrap and takes the split. The run asks for
 /// the split once the re-seed's start has run `SPLIT_AFTER`, waits up to
 /// `SECOND_SPLIT_BUDGET` for `x` to apply it, and gives every replica `SECOND_SPLIT_SETTLE`
-/// more. A replay is `NodeVariant::ReseedMakesUserRanges`'s alone (D-NNN).
+/// more. A replay is `NodeVariant::ReseedMakesUserRanges`'s alone (D-225).
 // PROPOSED(D-138)
 #[must_use]
 pub fn run_split_of_a_replayed_range(seed: u64, node_variants: NodeVariants) -> AfterSplit {
@@ -3885,7 +3885,7 @@ fn unconfirmable_reads(seed: u64, variants: Variants, stall: bool) -> Unconfirma
     // seeds 0, 4, 5, 6, 15 and 16 of the first twenty, when the run waited for a fixed time
     // here. Its own commit says that its log goes on from the leader's. It comes 0.9 s after
     // the match on the median of forty seeds, and 1.3 s after it at most.
-    // D-NNN
+    // D-225
     let commits = |record: &TraceRecord| {
         matches!(record.event, TraceEvent::RaftCommit { server, range, .. }
             if server == first && range == READS_RANGE)

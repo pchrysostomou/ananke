@@ -1064,7 +1064,7 @@ pub fn refused_whole_restarted(
 
 /// [`refused_whole_restarted`], where the store that the re-seed built is lost too before the
 /// node starts again. The trace begins at that second start.
-// D-NNN
+// D-225
 #[must_use]
 pub fn refused_whole_twice(
     seed: u64,

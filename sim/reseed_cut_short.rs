@@ -59,9 +59,9 @@ const SLICE: Duration = Duration::from_micros(20);
 const BUDGET: Duration = Duration::from_secs(4);
 /// The moments after the refusal at which [`Crash::of`] crashes the victim. The re-seed makes
 /// the two system ranges' replicas and takes 34 to 53 ms over the first hundred seeds, so every
-/// one of them falls inside it. It made all six before D-NNN, took 47 to 71 ms, and the moments
+/// one of them falls inside it. It made all six before D-225, took 47 to 71 ms, and the moments
 /// went up to 44 ms.
-// D-NNN: 4, 14, 24, 34 and 44 before.
+// D-225: 4, 14, 24, 34 and 44 before.
 const MOMENTS: [Duration; 5] = [
     Duration::from_millis(4),
     Duration::from_millis(11),
@@ -112,7 +112,7 @@ pub struct CutShort {
     /// there, and neither whole nor lost ([`Marker::of`]). The re-seed did not finish then
     /// either, and the start that finds the directory alone names the marker and not
     /// [`UNFINISHED_RESEED`].
-    // D-NNN
+    // D-225
     pub torn: Option<String>,
     /// Why the start after the crash refused the node again, if it did.
     pub refused_again: Option<String>,

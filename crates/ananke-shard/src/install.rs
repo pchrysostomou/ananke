@@ -703,15 +703,15 @@ pub(crate) fn admission(
 /// Q27). [`NodeVariant::InstallReplacesCopiedSpan`] replaces the copy (D-132).
 ///
 /// **A replica with none** is not the correct node's: a bootstrap, a split's batch and an
-/// install each write a descriptor, and a re-seed makes no user range (D-NNN). Only
+/// install each write a descriptor, and a re-seed makes no user range (D-225). Only
 /// [`NodeVariant::ReseedMakesUserRanges`] makes one, hosted at configuration's span, and the
 /// branch for it is there for that variant alone. It replaces the snapshot's span, as D-128 had
-/// it, so that the variant is the node as it was before D-NNN.
+/// it, so that the variant is the node as it was before D-225.
 ///
 /// A free function for the reason [`admission`] is: inside `finish` this was one field
 /// of the install read at one call, and no run of the tree told the two apart until the
 /// sharded sweep linearized a key that span had removed.
-// D-128: a span-less replica's install replaces the snapshot's span alone. The variant's, D-NNN.
+// D-128: a span-less replica's install replaces the snapshot's span alone. The variant's, D-225.
 // D-132: an initialised replica's, the host's descriptor's span at the switch.
 fn switched_spans(
     prefix: &KeyPrefix,
@@ -8343,7 +8343,7 @@ pub(crate) mod tests {
     /// On the correct node the switch replaces `[k0, k1)`: R9's key is there after it, the
     /// plan hosts R2 at the snapshot's span and the host's table has its descriptor from the
     /// switch, and the state read back is traced, over the snapshot's span. Only
-    /// `ReseedMakesUserRanges` makes such a replica (D-NNN). Under `JobsRunInsideTheSwitch` the table has no descriptor of R2
+    /// `ReseedMakesUserRanges` makes such a replica (D-225). Under `JobsRunInsideTheSwitch` the table has no descriptor of R2
     /// until `Switched`, and the read-back is over the snapshot's span all the same.
     // D-128
     // D-220: the table.

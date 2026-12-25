@@ -681,7 +681,7 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
 
     // The re-seed makes ranges 0 and 1 alone, each with its durable refused mark in the new
     // engine, and neither traced anything of its own before its mark was durable. A user range
-    // comes back by an install (D-NNN), and this node is alone, so it has none here.
+    // comes back by an install (D-225), and this node is alone, so it has none here.
     let made = BTreeSet::from([ranges::ROOT_RANGE, ranges::META_RANGE]);
     assert_eq!(
         read.marked, made,
@@ -756,7 +756,7 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
         "the re-seed built the generation beside it: {dirs:?}"
     );
 
-    // D-NNN: the re-seed that makes the user ranges too is seen by both clauses.
+    // D-225: the re-seed that makes the user ranges too is seen by both clauses.
     let makes_all = ranges::refusal(&ranges::refused_whole(
         1,
         for_,
@@ -847,7 +847,7 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
     // range layer's set since PROPOSED D-108, which moved it out of the node's set
     // and measured the move: this run's incarnations and trace unchanged.
     // PROPOSED(D-108)
-    // D-NNN: on the correct node for the two ranges that the re-seed makes, and beside the
+    // D-225: on the correct node for the two ranges that the re-seed makes, and beside the
     // re-seed that makes the user ranges too for all six, as before.
     let all = NodeVariants::of(&[NodeVariant::ReseedMakesUserRanges]);
     for (node, by_the_node, ranges_made) in [
@@ -1028,7 +1028,7 @@ fn a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_agai
     );
     // The marks the re-seed made durable are what the restart read back: each replica that it
     // made is restated quarantined, on the disk's word rather than on the re-seed's. The start
-    // makes no user range either (D-NNN), and the variant that does is seen here.
+    // makes no user range either (D-225), and the variant that does is seen here.
     let made = BTreeSet::from([ranges::ROOT_RANGE, ranges::META_RANGE]);
     let stated =
         |read: &ranges::Refusal| -> BTreeSet<u64> { read.incarnations.keys().copied().collect() };
@@ -1059,8 +1059,8 @@ fn a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_agai
 
 /// A node that loses the new store too names every range that configuration places on it when it
 /// refuses to start, the user ranges as well, though a start on a new store makes none of them
-/// (D-NNN). The re-seed that follows makes ranges 0 and 1 again, and no other.
-// D-NNN
+/// (D-225). The re-seed that follows makes ranges 0 and 1 again, and no other.
+// D-225
 #[test]
 fn a_second_loss_names_every_range_and_makes_ranges_0_and_1_again() {
     let for_ = std::time::Duration::from_secs(2);
@@ -1716,9 +1716,9 @@ fn a_split_that_ignores_a_right_half_removes_its_keys() {
 /// node left it. Check 23 names that, and no other fold does. On every seed.
 ///
 /// Both on the correct node, whose parent range comes back by a snapshot from before the split,
-/// and on the node before D-NNN, whose parent comes back by its log alone.
+/// and on the node before D-225, whose parent comes back by its log alone.
 // D-211
-// D-NNN: on the correct node too.
+// D-225: on the correct node too.
 #[test]
 fn a_split_makes_no_right_half_that_its_node_left_since_it_started() {
     for back in [Back::Snapshot, Back::Log] {
@@ -1913,7 +1913,7 @@ fn comes_back(case: Way) {
 }
 
 /// The log of the range holds old values of the right half's keys ([`Way::Values`]).
-// D-NNN
+// D-225
 #[test]
 fn a_range_that_comes_back_puts_no_old_value_over_its_right_half() {
     comes_back(Way::Values);
@@ -1921,7 +1921,7 @@ fn a_range_that_comes_back_puts_no_old_value_over_its_right_half() {
 
 /// A part of the log would be replayed below the split, and a snapshot brings the rest
 /// ([`Way::Outside`]).
-// D-NNN
+// D-225
 #[test]
 fn a_range_that_comes_back_leaves_no_key_outside_every_range() {
     comes_back(Way::Outside);
@@ -1929,14 +1929,14 @@ fn a_range_that_comes_back_leaves_no_key_outside_every_range() {
 
 /// An earlier split in the log would give the range a descriptor over its right half
 /// ([`Way::Described`]).
-// D-NNN
+// D-225
 #[test]
 fn a_range_that_comes_back_claims_no_span_of_its_right_half() {
     comes_back(Way::Described);
 }
 
 /// The node stops after that split, and the range comes by a snapshot ([`Way::Worse`]).
-// D-NNN
+// D-225
 #[test]
 fn a_range_that_comes_back_removes_no_key_of_its_right_half() {
     comes_back(Way::Worse);
@@ -1944,16 +1944,16 @@ fn a_range_that_comes_back_removes_no_key_of_its_right_half() {
 
 /// The node starts twice more on the store that a re-seed built, before any stream, and the
 /// range's leader is gone ([`Way::Later`]).
-// D-NNN
+// D-225
 #[test]
 fn a_node_that_starts_again_on_a_new_store_votes_in_no_range_it_lost() {
     comes_back(Way::Later);
 }
 
-/// The pair, `ReseedMakesUserRanges`, the node before D-NNN: the log of the range writes old
+/// The pair, `ReseedMakesUserRanges`, the node before D-225: the log of the range writes old
 /// values over the right half's keys, or leaves keys that no range holds, or gives the range a
 /// descriptor over the right half, whose keys a later install then removes. On every seed.
-// D-NNN
+// D-225
 #[test]
 fn a_range_that_comes_back_by_its_log_harms_its_right_half() {
     let replay = NodeVariants::of(&[NodeVariant::ReseedMakesUserRanges]);
@@ -1970,7 +1970,7 @@ fn a_range_that_comes_back_by_its_log_harms_its_right_half() {
 /// The pair, `LaterStartMakesUserRanges`: a later start on the store that a re-seed built makes
 /// the user ranges as first starts, and one of them votes. `no_vote_after_a_loss` names it. On
 /// every seed.
-// D-NNN
+// D-225
 #[test]
 fn a_later_start_that_makes_the_user_ranges_votes_on_a_lost_store() {
     let later = NodeVariants::of(&[NodeVariant::LaterStartMakesUserRanges]);

@@ -29,10 +29,10 @@
 //! - the same run's install of the parent is created at the split's generation and agrees
 //!   with check 7's map at its floor (issue #172; D-107 §2, D-115);
 //! - the same run's right half keeps its keys, whichever of the node's two installs lands
-//!   first, off the node's disk (D-128); `ranges::ways` has the node that loses them (D-NNN);
+//!   first, off the node's disk (D-128); `ranges::ways` has the node that loses them (D-225);
 //! - a range that a node's log alone brought back takes its split, though no stream gave it a
 //!   descriptor (`reseed::run_split_of_a_replayed_range`, #199, D-138). Only
-//!   `ReseedMakesUserRanges` makes such a range now (D-NNN);
+//!   `ReseedMakesUserRanges` makes such a range now (D-225);
 //! - a leader with both followers re-seeded refuses the reads it can never confirm and goes
 //!   on committing, and the leader as it was is caught by the read bound
 //!   (`reseed::run_unconfirmable_reads`, D-129);
@@ -241,7 +241,7 @@ fn the_shape_reaches_its_situation_and_says_what_it_saw() {
 /// What a crash keeps of an unsynced write is the disk's draw, so the mark survives on
 /// some seeds and not on others; where it does not, the replica opens fresh — no mark, no
 /// quarantine, incarnation 1 — and (d) sees it restate as `Neither` where it must restate
-/// as `Refused`. Measured at 48 % of a hundred seeds, before D-NNN and since: range 1 comes back
+/// as `Refused`. Measured at 48 % of a hundred seeds, before D-225 and since: range 1 comes back
 /// as `Neither` on the 48 and as `Refused` on the other 52. So the catch is asserted at every
 /// tier. The rate depends on the arm landing on the mark's own trace event, before
 /// anything else syncs the new engine's log (D-067): with an audit of the refused
@@ -250,7 +250,7 @@ fn the_shape_reaches_its_situation_and_says_what_it_saw() {
 #[test]
 fn a_refused_mark_written_unsynced_is_caught() {
     let whys = caught(NodeVariant::ReseedMarkNotSynced, HIGH_RATE_SHARE);
-    // D-NNN: every catch by (d) and in its own words, and none by what the replica then does.
+    // D-225: every catch by (d) and in its own words, and none by what the replica then does.
     let by_d = whys
         .iter()
         .filter(|(_, why)| why.contains("(d)") && why.contains("Neither"))
@@ -268,7 +268,7 @@ fn a_refused_mark_written_unsynced_is_caught() {
 /// compacts and — once it takes office over a range it had been following — never takes a
 /// snapshot, and the re-seed it owes that range's replica never streams.
 ///
-/// Caught on every seed (D-NNN). On 79 of a hundred seeds the node that loses its store led one of
+/// Caught on every seed (D-225). On 79 of a hundred seeds the node that loses its store led one of
 /// the four ranges, so a follower takes office there and has nothing to stream. (a) misses the
 /// stream on 78 of them. On the other one no install made a user range's replica in time, so the
 /// second crash fell on none, and `reached` says that. On the remaining 21 seeds the node led none
@@ -302,7 +302,7 @@ fn a_node_that_queues_no_compaction_record_is_caught() {
 /// hold a node to, and each of them passes. The replicas come back quarantined, so (d) is content
 /// too. (a) alone counts the installs. [`the_reseed_shape_holds_on_every_seed`] is the other
 /// half: with the marker on the disk, each replica is made once.
-// D-NNN
+// D-225
 #[test]
 fn a_replica_that_an_install_made_and_that_is_lost_again_is_caught() {
     let run = HIGH_RATE_SHARE;
@@ -359,7 +359,7 @@ fn a_node_that_serves_before_its_refused_mark_is_caught_by_the_order() {
 /// Keyed on an answer alone it was: the node answers AppendEntries with rejections whether or
 /// not a range's re-seed ever completed, so every run had all four ranges in it — including
 /// runs where a range was never installed at all. The answers were an empty replica's until
-/// D-NNN and are a placeholder's since. Keyed on each range's *own* install it tracks the
+/// D-225 and are a placeholder's since. Keyed on each range's *own* install it tracks the
 /// installs, which is what it is evidence of.
 #[test]
 fn an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer() {
@@ -373,7 +373,7 @@ fn an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer() {
         "the plant leaves at least one range un-installed: {:?}",
         read.installs
     );
-    // D-NNN: a range without an install has a placeholder alone, which has no mark of its own
+    // D-225: a range without an install has a placeholder alone, which has no mark of its own
     // and answers all the same.
     assert_eq!(
         read.answered_after_the_refusal, every,
@@ -998,7 +998,7 @@ fn seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shap
 /// it a descriptor (#199, D-138): `reseed::run_split_of_a_replayed_range`, on every seed of the
 /// tier.
 ///
-/// The correct node makes no such replica any more (D-NNN). `ReseedMakesUserRanges`, the node
+/// The correct node makes no such replica any more (D-225). `ReseedMakesUserRanges`, the node
 /// before that, does, and the pins that run as their seeds were found run on it, so its rule for
 /// that split is held here. Its re-seed makes range 3 with no descriptor. No writer writes the
 /// range, so its leader never compacts, and the log brings it back to `x` from the first entry.
@@ -1011,7 +1011,7 @@ fn seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shap
 /// that it was not the log alone. `x` applies the split there too, from the descriptor that the
 /// install wrote, and every check passes.
 // PROPOSED(D-138)
-// D-NNN: on the node that replays, and beside it the correct node, which does not.
+// D-225: on the node that replays, and beside it the correct node, which does not.
 #[test]
 fn a_range_that_only_its_log_brought_back_takes_its_split() {
     let run = shape_seeds();
@@ -1098,8 +1098,8 @@ fn no_millisecond_of_a_reseed_is_a_bad_moment_to_crash() {
 /// Seed 0 at 39 ms is the lowest seed and moment with it. Over the first hundred seeds and the
 /// milliseconds 20 to 64 it is 78 of 4,500 runs, 76 of them in the four milliseconds before the
 /// first at which the directory is whole. The sweep's moments fell on it, on seed 99, when the
-/// re-seed of two replicas had become shorter than that of six (D-NNN).
-// D-NNN
+/// re-seed of two replicas had become shorter than that of six (D-225).
+// D-225
 #[test]
 fn seed_0_a_crash_inside_the_write_that_ends_a_reseed_refuses_the_node_by_its_marker() {
     let crash = Crash {

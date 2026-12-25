@@ -2829,7 +2829,7 @@ struct ServerApplier<E: Environment> {
     /// Empty but under `ReseedMakesUserRanges`: the descriptor that each range of configuration
     /// starts with on a bootstrap node (SHARD.md §2, [`bootstrap_descriptor`]). Under that
     /// variant a split's apply reads it on a user range that the re-seed made without one.
-    // D-NNN
+    // D-225
     configured: Arc<BTreeMap<RangeId, RangeDescriptor>>,
 }
 
@@ -2895,7 +2895,7 @@ impl<E: Environment> ServerApplier<E> {
         let mut descriptor = match store.engine().get(&key).await? {
             Some(bytes) => RangeDescriptor::decode(bytes)?,
             // `ReseedMakesUserRanges` alone has a replica without one, and then its first.
-            // D-NNN
+            // D-225
             None => self.configured.get(&range).cloned().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -3031,10 +3031,10 @@ impl<E: Environment> ServerApplier<E> {
             .and_then(|bytes| RangeDescriptor::decode(bytes).ok());
         let refuse = |reason: SplitRefusal| (ApplyEffect::Refused, Outcome::Refused(reason));
         // A bootstrap, a split's batch and an install each write a descriptor, and the re-seed
-        // makes no user range (D-NNN), so every replica of the correct node holds one.
+        // makes no user range (D-225), so every replica of the correct node holds one.
         // `ReseedMakesUserRanges` makes user ranges without one, and their first split applies
         // from the one that configuration names (D-138). A replica with neither refuses.
-        // D-NNN
+        // D-225
         let held = held.or_else(|| self.configured.get(&range).cloned());
         let Some(parent) = held else {
             store.apply(index, WriteBatch::new()).await?;
@@ -4681,7 +4681,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // For `ReseedMakesUserRanges` alone: the descriptors those ranges start with. Its re-seed
     // makes a user range without one, and the first split that the range's log brings applies
     // from these, as D-138 had it. Every replica of the correct node has a descriptor from the
-    // moment it is made (D-NNN).
+    // moment it is made (D-225).
     let configured: Arc<BTreeMap<RangeId, RangeDescriptor>> = Arc::new(
         hosted
             .iter()
@@ -4893,7 +4893,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         path: dir,
         unfinished,
     } = start_dir(&base_dir, &present, node_variants);
-    // D-NNN: on an engine that a re-seed built, configuration makes the system ranges alone. A
+    // D-225: on an engine that a re-seed built, configuration makes the system ranges alone. A
     // user range is there once an install has made it, and `discover_ranges` finds its keys. Made
     // from configuration here it would open as a first start, with no refused mark, and vote on
     // the store that the node lost. A refusal of this start still names every range that
@@ -4965,7 +4965,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             )
             .await?;
             reseeded_meta = reseeded.meta;
-            // The node hosts what the re-seed made, and no more (D-NNN). It would do the same with
+            // The node hosts what the re-seed made, and no more (D-225). It would do the same with
             // the longer list: whoever reads it below asks a range's mark or its descriptor first.
             hosted = reseeded
                 .opened
@@ -5540,7 +5540,7 @@ async fn generations<E: Environment>(
 ///    re-seed can install into it.
 /// 4. **The stores of ranges 0 and 1 are created in the new engine, and the durable refused
 ///    mark of each is written before that replica serves anything.** The user ranges are not
-///    made here: each comes back through a placeholder (D-NNN). A store created in a fresh
+///    made here: each comes back through a placeholder (D-225). A store created in a fresh
 ///    engine opens as a first start — quarantine clear, incarnation 1 — and a replica
 ///    that serves in that state votes again on state its node lost (D-035) and lets
 ///    its leader keep a `matched` the rebuilt log cannot honour (D-042). The mark is
@@ -5612,7 +5612,7 @@ async fn reseed<E: Environment>(
         });
     }
 
-    // D-NNN: of the refused ranges only the system ones are made here, from configuration's
+    // D-225: of the refused ranges only the system ones are made here, from configuration's
     // index-0 state, which is in no log. A user range comes back through a placeholder, by a
     // snapshot that brings its descriptor, and never by its log: a replica that replays has no
     // descriptor at first, so the overlap rule lets its right half in beside it, and the replay
@@ -8964,7 +8964,7 @@ mod tests {
     /// writes P's left half and R at the next generation, and puts both in the host's table. The
     /// correct node has no such replica, and names nothing here: a replica with neither
     /// descriptor refuses the split, `NotLive`, and writes nothing but the applied index.
-    // D-NNN
+    // D-225
     #[test]
     fn a_replica_with_no_descriptor_takes_a_split_from_the_descriptor_configuration_names() {
         let case = split_case();

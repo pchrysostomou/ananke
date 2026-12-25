@@ -11031,6 +11031,9 @@ is issue #165.
 
 **Amended by D-212.** A start opens a later generation only if it is marked whole.
 
+**Amended by D-225.** A re-seed makes ranges 0 and 1 alone. Every user range comes back by a
+snapshot.
+
 ---
 
 ## PROPOSED D-078 — Follower compaction as D-065 decided it: a record at the applied index, no checkpoint under it, and the follower log bounded at 64 × `snapshot_threshold`
@@ -27035,6 +27038,9 @@ The outcome is settled by the documents, as above, so what is the owner's is the
    `snapshot` task's use of its plan as `InstallWrongRangesSpans` does.
 4. The hosting at the Raft interval not taken (section 6).
 
+**Amended by D-225.** Only the node before that entry re-seeds a user range without a descriptor.
+`InstallReplacesHostedSpan` is gone, since `InstallReplacesCopiedSpan` does all that it did.
+
 ---
 
 ## D-129 — A leader refuses a read it can never confirm, and drops the ones it holds; READS_OUTSTANDING stays 38
@@ -28584,6 +28590,9 @@ The outcome is settled by the documents, as above, so what is the owner's is the
    `HIGH_RATE_SHARE`, as `TasksOnTheRefusedDir` is run (D-115's cap, still the owner's).
 
 **Amended by D-214.** The split's apply asks first whether the right half is there (#248, window 1).
+
+**Amended by D-225.** The correct node has no such range any more. The rule stays for the node
+before that entry, on which some pinned seeds run. `ReplayedRangeRefusesItsSplit` is gone.
 
 ---
 
@@ -30610,6 +30619,9 @@ kept all 20 hashes and its 64 acceptances. With Q23 in place neither
 server accepted a change before its leader's first apply in that term.
 
 **Amended by D-220.** The `apply` task's loop holds the range for a change of voters.
+
+**Amended by D-225.** On the correct node every replica of a user range has a descriptor before its
+first change of voters. The one that configuration names serves the node before that entry alone.
 
 ---
 
@@ -36749,6 +36761,9 @@ install replaces no key that another range of its node holds. Neither is built h
 Replay with `cargo test --profile sweep -p ananke-sim --test ranges -- a_split_`,
 `cargo test -p ananke-shard --lib -- server::tests install::tests invariants::tests` and
 `cargo test -p ananke-sim --lib -- shard::tests`.
+
+**Amended by D-225.** On the correct node P's own claim keeps R out until the split, so the case is
+reached only on the node before that entry. A merge could bring it back.
 
 ---
 
@@ -43708,7 +43723,7 @@ Replay: `cargo test --profile sweep -p ananke-sim --lib ranges::untraced -- --no
 
 ---
 
-## D-NNN — A node that lost its store gets every user range back by a snapshot, and never by its log (SHARD.md §5, §11, §12; #372, #248; amends D-077, D-128, D-138, D-160 and D-214; decided under the owner's delegation)
+## D-225 — A node that lost its store gets every user range back by a snapshot, and never by its log (SHARD.md §5, §11, §12; #372, #248; amends D-077, D-128, D-138, D-160 and D-214; decided under the owner's delegation)
 
 **Decided 2026-12-25** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)), in

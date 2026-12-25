@@ -4217,13 +4217,13 @@ fn the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_snapshot_over
     }
 }
 
-/// Check 8's install clause against `ReseedMakesUserRanges` (D-NNN), compared on the case `Worse`
+/// Check 8's install clause against `ReseedMakesUserRanges` (D-225), compared on the case `Worse`
 /// of `ranges::ways`: the log of a range gives it a descriptor over its right half, which the node
 /// has already, and the range's next install removes the right half's keys. The overlap clause
 /// names the descriptor, and the install clause the switch, on every seed, and no other fold that
 /// stops a run is in violation. On every compared seed the folds agree fold by fold.
 // D-128
-// D-NNN: `InstallReplacesHostedSpan`, on the re-seed after a split, until then.
+// D-225: `InstallReplacesHostedSpan`, on the re-seed after a split, until then.
 #[test]
 fn the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_reseed_makes_user_ranges() {
     use ananke_sim::ranges::ways;
@@ -6041,7 +6041,7 @@ struct QuorumNodeFigures {
     /// The answers of the victim's placeholders, which have no store: what a user range's
     /// leader hears until an install makes the replica again. And those of them that
     /// acknowledged something or lacked one of the two marks of the loss: 0, and
-    /// `NodeReport::check` fails the seed on it (D-NNN).
+    /// `NodeReport::check` fails the seed on it (D-225).
     placeholder_answers: usize,
     placeholder_without_a_mark: usize,
     /// The victim's replicas that an install made: one for each user range of each seed.
@@ -6223,7 +6223,7 @@ fn the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node()
         "the one refusal did not fan out to every range on every seed"
     );
     assert_eq!(figures.ranges_reseeded as u64, figures.seeds * ranges);
-    // D-NNN: each user range came back by one install, and its placeholder was heard before.
+    // D-225: each user range came back by one install, and its placeholder was heard before.
     let user_ranges = u64::try_from(Cluster::Node.ranges().len()).expect("small");
     assert_eq!(
         figures.made_by_an_install as u64,
@@ -6642,7 +6642,7 @@ fn leader_completeness_group(verdict: &str) -> Option<u64> {
 /// below both say so, and the pin can go back to asserting it.
 ///
 /// The correct node on the same seed is the other half: the same victim, its replica of the range
-/// refused with its node, made again by the install of a stream and quarantined there (D-NNN),
+/// refused with its node, made again by the install of a stream and quarantined there (D-225),
 /// asked for votes and granting none (D-035), and the seed green.
 ///
 /// **D-209 and D-212 moved the run** (D-221), and it keeps the shape with other numbers. The victim is
@@ -6827,7 +6827,7 @@ fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_th
         "seed {seed}: the correct node's replica of group {group} restated as {restated:?}, \
          not quarantined on an incarnation of its own"
     );
-    // D-NNN: an install made it. The node makes no replica of a user range itself.
+    // D-225: an install made it. The node makes no replica of a user range itself.
     assert!(
         after[..at].iter().any(|r| matches!(
             r.event,
@@ -6894,7 +6894,7 @@ fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_th
 ///    refusal and before it did — which fail the seed naming the range, and which the
 ///    figures `marked_after_filled` and `unmarked_before_filled` print at every tier.
 ///    Both are 0 here.
-/// 3. **And the node answers from no store only as a placeholder** (D-NNN):
+/// 3. **And the node answers from no store only as a placeholder** (D-225):
 ///    `store_less_answers` is 0, which counts such answers of ranges 0 and 1, and of a user
 ///    range once its replica has answered. That half of D-085's finding stands for the
 ///    replicas that the re-seed builds. A user range has no replica until an install makes one,
@@ -6906,7 +6906,7 @@ fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_th
 ///    rejection and then a success **inside the same check-quorum window**, and `active` settles
 ///    the window whichever way the variant counts the rejection. A user range's placeholder
 ///    answers nothing but refused rejections for as long as its stream runs, but the third
-///    server is there meanwhile: the cut waits until every replica is back (D-NNN).
+///    server is there meanwhile: the cut waits until every replica is back (D-225).
 ///
 /// **Nothing is lowered.** §10's standard for this pair — caught on every seed at
 /// every tier — is asserted where the pair is caught, `sim/tests/raft.rs`'s four
@@ -6918,7 +6918,7 @@ fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_th
 /// answers a refused rejection on a store of its own. This test fails the day the scenario cuts
 /// there, and says so.
 // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
-// D-NNN: the user ranges' streams, which the cut waits for.
+// D-225: the user ranges' streams, which the cut waits for.
 #[test]
 fn d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold() {
     // Every replica the node hosts, the system ranges' with the user ranges'
@@ -6949,7 +6949,7 @@ fn d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_ow
              site here after all: PROPOSED D-087's key is not reaching the leader, and \
              the entry's claim that it does is wrong"
         );
-        // Its replicas say it on a store of their own, and its placeholders have none (D-NNN).
+        // Its replicas say it on a store of their own, and its placeholders have none (D-225).
         assert_eq!(
             figures.store_less_answers, 0,
             "the node answered from no store where only a store can: D-077 rebuilds those of \

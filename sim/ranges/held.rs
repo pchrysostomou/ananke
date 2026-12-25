@@ -10,7 +10,7 @@
 //! right half and no R.
 //!
 //! The correct node makes no such replica of P any more: a user range comes back to it by a
-//! snapshot, which brings a descriptor (D-NNN). So these runs are of the node before that,
+//! snapshot, which brings a descriptor (D-225). So these runs are of the node before that,
 //! `ReseedMakesUserRanges`. They keep D-214's rule tested for the day when a log can again give P
 //! a span that another range holds, as a merge will (SHARD.md §12, Stage E).
 //!
@@ -18,7 +18,7 @@
 //! as in `super::placeholder` and for its reason. Duplicates, delays, reordering and the disk's
 //! latency stay.
 // D-214
-// D-NNN: on the node that replays.
+// D-225: on the node that replays.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -158,10 +158,10 @@ pub struct Found {
     pub follows: bool,
 }
 
-/// The node of these runs: `ReseedMakesUserRanges`, the node before D-NNN, whose range P comes
+/// The node of these runs: `ReseedMakesUserRanges`, the node before D-225, whose range P comes
 /// back by its log. On the correct node P comes back with a descriptor over R's span, the overlap
 /// rule keeps R out until P has applied the split, and no split finds R there.
-// D-NNN
+// D-225
 pub(super) fn replays() -> NodeVariants {
     NodeVariants::of(&[NodeVariant::ReseedMakesUserRanges])
 }

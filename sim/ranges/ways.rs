@@ -1,8 +1,8 @@
-//! A user range comes back to a node that lost its store by a snapshot, never by its log (D-NNN).
+//! A user range comes back to a node that lost its store by a snapshot, never by its log (D-225).
 //!
 //! The four cases in which a replay of the parent P meets a right half R that the node got back
 //! first (#248, #372). On the correct node none of them can begin. `ReseedMakesUserRanges`, the
-//! node before D-NNN, fails each on every seed. A fifth starts the node twice more before any
+//! node before D-225, fails each on every seed. A fifth starts the node twice more before any
 //! stream: `LaterStartMakesUserRanges` has it vote on the store that it lost.
 
 use std::collections::{BTreeMap, BTreeSet};

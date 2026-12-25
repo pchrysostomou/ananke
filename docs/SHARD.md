@@ -889,7 +889,7 @@ D-130, one a split's apply made on a quarantined replica of P, as one that canno
 counts such a placeholder, where the voters able to vote and the placeholders are a majority.
 The third is a replica of P that applies `s` on a node which holds a range that R has split
 into, and no R (D-214). That apply makes no R, so there too only R's leader can bring one. Since
-D-NNN no node comes to that: its P has a descriptor from the start, which keeps such a range out,
+D-225 no node comes to that: its P has a descriptor from the start, which keeps such a range out,
 and only a merge could bring the case back. Where
 that replica of P is quarantined, the exception counts the voter as it counts one that holds an
 R quarantined under D-130. The fourth is a replica of P that applies `s` on a node which has left
@@ -925,7 +925,7 @@ entry that the snapshot covers is not applied, and one past it is applied once. 
 a collected replica (§7) is such a switch too. From the switch on the host's descriptor is the
 one installed (D-220). Every replica of a user range has a descriptor from the moment it is
 made: a bootstrap, a split's batch or an install writes one, and a node that lost its store
-makes no user range from configuration (D-NNN). So the table names every span that a range of
+makes no user range from configuration (D-225). So the table names every span that a range of
 the node claims, and the rule keeps R out until P has applied `s`. A node's replica of P that
 already applied past a snapshot answers it installed without switching
 ([RAFT.md:288–290][raft-installed-without-switching]), asked at the switch as well
@@ -2284,7 +2284,7 @@ tree stands. A node has one engine (Q2).
    it serves (Q15). Every other range comes back through a placeholder (§5), by a snapshot
    that brings its descriptor, installed live (item 5) with the same mark in its batch, and
    never by its log alone. A later start on that directory makes no user range from
-   configuration either (D-NNN). None of these exists today: not the new directory beside a
+   configuration either (D-225). None of these exists today: not the new directory beside a
    refused one, not the live install, not the mark. Since D-212 the new directory is marked
    whole once the marks of ranges 0 and 1 are durable. A start looks at the newest directory
    alone, and opens one that a re-seed built only if it is marked so. Otherwise the node is
@@ -2720,7 +2720,7 @@ the membership scenario's extension, with what it found (Q34).
 - A loss in the shared engine (Q15; §11, storage 8): the whole node refused; its re-seed
   into a fresh engine in a new directory beside the refused one, which stays marked lost
   and quiesced, opened at once, ranges 0 and 1 made in it and each user range installed live
-  as its stream completes (D-NNN), and a durable per-replica refused mark written into the new
+  as its stream completes (D-225), and a durable per-replica refused mark written into the new
   engine before it serves; and, since D-212, the new directory marked whole after the marks of
   ranges 0 and 1, without which no
   start opens it.
@@ -2735,7 +2735,7 @@ the membership scenario's extension, with what it found (Q34).
   one another; and a crash arm on a stream of its own, `reseed-crash` (D-031), that
   crashes the refused node after one replica's refused mark is written into the new
   engine and before that replica answers anything other than its re-seed stream, then
-  restarts it. Since D-NNN that replica is range 1's, and a second crash falls on the first
+  restarts it. Since D-225 that replica is range 1's, and a second crash falls on the first
   mark that an install writes.
 - Leader-relative fault arms choose their range from their own stream (§11, env 8).
 
@@ -2763,7 +2763,7 @@ Q13's method under the cores' seeds; and questions 1 to 3 approved.
   (SHARD.md:573-576); (c) traces each replica's refused mark durable before that replica's
   first answer other than its re-seed stream, the event that records the mark named in the
   node's entry, and has a user range's placeholder answer nothing before that mark but
-  rejections that carry the refused and the re-seeded mark (D-NNN); (d) after the arm's
+  rejections that carry the refused and the re-seeded mark (D-225); (d) after the arm's
   crash, restarts the replica whose mark was written as refused, and re-seeds it; and (e)
   ends the run with the refused directory still marked lost and no file in it changed after
   the refusal, so it never opened fresh (D-041). The arm's firing is asserted on every seed.
@@ -3604,7 +3604,7 @@ item 11), and D-043 streams to every designated follower at once.
 its shared engine. Re-seed into a fresh engine in a new directory beside the refused one
 (which stays marked lost and quiesced), opened at once. Ranges 0 and 1 are made in it, and
 every user range comes back by a snapshot that brings its descriptor, installed live as its
-stream completes (D-NNN). Each replica has a durable refused mark in the new engine before it
+stream completes (D-225). Each replica has a durable refused mark in the new engine before it
 serves, and the new directory is marked whole after those of ranges 0 and 1, without which no
 start opens it (#99, D-212).
 Issue #45 records the "wrong if": revisit whole-node refusal if losses
