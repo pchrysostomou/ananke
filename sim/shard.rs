@@ -4184,10 +4184,23 @@ impl Report {
         Ok(())
     }
 
+    /// The drawn moves that have no end in this run, which was not stopped, each with its reason:
+    /// too few voters of its range can elect a leader, or the run was over inside the bound on a
+    /// move, or its operator had no time to begin it.
+    ///
+    /// # Errors
+    ///
+    /// The first that was begun and has no such reason.
+    // D-NNN
+    pub fn moves_without_an_end(&self) -> Result<Vec<moves::Unended>, String> {
+        moves::unended(self).map_err(|why| format!("seed {}: {why}", self.seed))
+    }
+
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
-    /// meta convergence bound, D-092's retries and #45's kinds, and last that no server voted
-    /// after it lost its store (`raft::Report::no_vote_after_a_loss`, D-212).
+    /// meta convergence bound, D-092's retries, a reason for each move without an end and #45's
+    /// kinds, and last that no server voted after it lost its store
+    /// (`raft::Report::no_vote_after_a_loss`, D-212).
     ///
     /// # Errors
     ///
@@ -4199,6 +4212,7 @@ impl Report {
         if self.checked.stopped.is_none() {
             self.meta_converges()?;
             self.retries_take_effect()?;
+            self.moves_without_an_end()?;
         }
         self.losses_are_named()?;
         self.checked.no_vote_after_a_loss()

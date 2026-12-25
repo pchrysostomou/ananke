@@ -109,6 +109,19 @@ pub enum Last {
     Failed(String),
 }
 
+/// Why a drawn move has no end when its run is over.
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Unended {
+    /// Too few of its range's voters can elect a leader, so nobody can say how it stands.
+    Leaderless,
+    /// The run was over within [`MOVE_BOUND`] of the move's beginning, or of the last fault that
+    /// touched it.
+    InsideTheBound,
+    /// Its operator had no time to begin it, or to begin it again.
+    OutOfTime,
+}
+
 /// One beginning of a move, on the operator's clock.
 // D-NNN
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,6 +259,131 @@ async fn carry_out<E: Environment>(
         *fate.refused.entry(refusal).or_default() += 1;
         env.clock().sleep(LOOKS).await;
     }
+}
+
+/// A move that was begun, as the whole trace has it.
+struct Begun {
+    at: Instant,
+    /// The operator's node, the voters that the range had, and the node that comes.
+    parties: BTreeSet<u64>,
+    /// When a fault last came to one of them or left it.
+    touched: Option<Instant>,
+}
+
+/// The nodes of the simulator's record of a fault that comes or goes. A partition is a fault of
+/// every node.
+fn faulted(event: &TraceEvent) -> Option<BTreeSet<u64>> {
+    let nodes = match event {
+        TraceEvent::NodeCrashed { node }
+        | TraceEvent::NodeRestarted { node }
+        | TraceEvent::NodePaused { node }
+        | TraceEvent::NodeResumed { node } => vec![*node],
+        TraceEvent::LinkBlocked { from, to }
+        | TraceEvent::LinkUnblocked { from, to }
+        | TraceEvent::LinkLimited { from, to, .. }
+        | TraceEvent::LinkUnlimited { from, to }
+        | TraceEvent::FramesHeld { from, to, .. }
+        | TraceEvent::FramesReleased { from, to, .. } => vec![*from, *to],
+        TraceEvent::PartitionStarted { .. } | TraceEvent::PartitionHealed { .. } => {
+            return Some((1..=NODES).collect());
+        }
+        _ => return None,
+    };
+    Some(nodes.iter().map(|node| u64::from(node.get())).collect())
+}
+
+/// The moves that have no end in the run of `report`, which is over, each with its reason.
+///
+/// This holds the bound on a move ([`MOVE_BOUND`]) from its other side. The bound follows the run
+/// record by record, and a move's time stands still while it finds that too few voters could elect
+/// a leader. Where it finds that of a healthy range, it says nothing for ever. This rule reads the
+/// run once it is over and takes nothing from the bound. Who can vote is
+/// `raft::Report::ranges_excused`'s word. A move's time runs from the last fault that came to one
+/// of its parties or left it: its operator, the voters that its range had, and the node that
+/// comes.
+///
+/// # Errors
+///
+/// A move that was begun, that has no end, and for which neither is a reason.
+// D-NNN
+pub(super) fn unended(report: &Report) -> Result<Vec<Unended>, String> {
+    let over = report.checked.ended;
+    let leaderless = report.checked.ranges_excused();
+    let mut voters: BTreeMap<u64, (u64, &[u64])> = BTreeMap::new();
+    let mut open: BTreeMap<(u64, u64, u64), Begun> = BTreeMap::new();
+    for record in report.records() {
+        if let Some(nodes) = faulted(&record.event) {
+            for one in open.values_mut() {
+                if !one.parties.is_disjoint(&nodes) {
+                    one.touched = Some(record.at);
+                }
+            }
+        }
+        match &record.event {
+            TraceEvent::RangeCreated {
+                range,
+                generation,
+                voters: named,
+                ..
+            }
+            | TraceEvent::RangeDescriptor {
+                range,
+                generation,
+                voters: named,
+                ..
+            } if voters.get(range).is_none_or(|(at, _)| at < generation) => {
+                voters.insert(*range, (*generation, named.as_slice()));
+            }
+            TraceEvent::RebalanceMove {
+                range,
+                from,
+                to,
+                phase: RebalancePhase::Began,
+            } => {
+                let mut parties: BTreeSet<u64> = voters
+                    .get(range)
+                    .map(|(_, named)| named.iter().copied().collect())
+                    .unwrap_or_default();
+                parties.insert(*to);
+                parties.extend(record.node.map(|node| u64::from(node.get())));
+                let begun = Begun {
+                    at: record.at,
+                    parties,
+                    touched: None,
+                };
+                open.insert((*range, *from, *to), begun);
+            }
+            TraceEvent::RebalanceMove {
+                range, from, to, ..
+            } => {
+                open.remove(&(*range, *from, *to));
+            }
+            _ => {}
+        }
+    }
+    let mut reasons = Vec::new();
+    for ((range, from, to), begun) in &open {
+        let since = begun.touched.unwrap_or(begun.at);
+        reasons.push(if leaderless.contains_key(range) {
+            Unended::Leaderless
+        } else if over <= since + MOVE_BOUND {
+            Unended::InsideTheBound
+        } else {
+            return Err(format!(
+                "the move of range {range} from node {from} to node {to} began at {:?} and has no \
+                 end in a run that was over at {over:?}. No fault has touched it since {since:?}, \
+                 a majority of the range's voters can elect a leader, and the bound of \
+                 {MOVE_BOUND:?} on a move has not said that it is late",
+                begun.at
+            ));
+        });
+    }
+    // An operator that is still at work has said nothing, and its move is open or never began.
+    let said = |fate: &&Fate| !matches!(fate.last, Last::Open | Last::OutOfTime);
+    let ended = report.driver.moves.iter().filter(said).count();
+    let idle = (report.schedule.moves.len()).saturating_sub(ended + open.len());
+    reasons.extend(std::iter::repeat_n(Unended::OutOfTime, idle));
+    Ok(reasons)
 }
 
 /// The voter that goes and the node that comes, of the range that `descriptor` says.
@@ -582,6 +720,79 @@ mod tests {
         let mut unregistered = moved();
         unregistered.remove(1);
         says(&unregistered, "which range 0 never took in");
+    }
+
+    /// A move that has no end when its run is over has a reason that the run shows. A healthy
+    /// range's move has none once the bound on a move has passed since the last fault ended.
+    #[test]
+    fn a_move_without_an_end_has_a_reason() {
+        let drawn = Move {
+            at: Duration::ZERO,
+            kind: Kind::Replace,
+            key: 0,
+            from: 0,
+            to: 0,
+        };
+        let fate = |last| Fate {
+            drawn,
+            what: None,
+            attempts: Vec::new(),
+            refused: BTreeMap::new(),
+            last,
+        };
+        let healed = Instant::from_nanos(1_000_000_000);
+        let back = |ms, node| {
+            let event = TraceEvent::NodeRestarted {
+                node: node_id(node),
+            };
+            record(ms, node, event)
+        };
+        let mut report = run(0);
+        report.schedule.moves = vec![drawn];
+        report.driver.moves = vec![fate(Last::Open)];
+        report.checked.records = moved();
+        // Node 3 is a voter of the range as the move begins, and node 5 has nothing to do with it.
+        report
+            .checked
+            .records
+            .extend([back(1_000, 3), back(2_000, 5)]);
+        report.checked.ended = healed + MOVE_BOUND;
+        assert_eq!(
+            report.moves_without_an_end(),
+            Ok(vec![Unended::InsideTheBound])
+        );
+        report.checked.ended = healed + MOVE_BOUND + Duration::from_nanos(1);
+        let said = report
+            .moves_without_an_end()
+            .expect_err("nothing keeps the operator from the range's leader");
+        assert!(
+            said.contains("the move of range 2 from node 3 to node 4 began"),
+            "{said}"
+        );
+        // One voter of three cannot vote: the other two elect a leader.
+        let refused = |server| TraceEvent::RaftReplicaRefused { server, range: 2 };
+        report.checked.records.push(record(500, 1, refused(1)));
+        assert!(report.moves_without_an_end().is_err());
+        report.checked.records.push(record(500, 2, refused(2)));
+        assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::Leaderless]));
+        // The same run with the move's end, and with an operator that never began one.
+        let mut records = moved();
+        let done = TraceEvent::RebalanceMove {
+            range: 2,
+            from: 3,
+            to: 4,
+            phase: RebalancePhase::Done,
+        };
+        records.push(record(110, 1, done));
+        report.checked.records = records;
+        report.driver.moves = vec![fate(Last::Done)];
+        assert_eq!(report.moves_without_an_end(), Ok(Vec::new()));
+        report.checked.records.clear();
+        report.driver.moves = vec![fate(Last::OutOfTime)];
+        assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::OutOfTime]));
+        // One that is still at work when the run is over has said nothing at all.
+        report.driver.moves.clear();
+        assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::OutOfTime]));
     }
 
     /// A joiner's address is in no node's configuration on a schedule that moves.

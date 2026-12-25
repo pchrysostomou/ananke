@@ -47,6 +47,8 @@ struct Seen {
     // D-NNN
     moves: shard::moves::Figures,
     fates: Vec<shard::moves::Fate>,
+    /// Why the moves without an end have none.
+    unended: Vec<shard::moves::Unended>,
     /// The ranges that the checks about time ask nothing of, with the reasons.
     excused: BTreeMap<u64, BTreeMap<u64, &'static str>>,
     verdict: Result<(), String>,
@@ -465,6 +467,7 @@ fn seen_of(seed: u64) -> Seen {
         waits: SwitchWaits::of(&checked.records),
         moves: shard::moves::Figures::of(&checked.records),
         fates: report.driver.moves.clone(),
+        unended: report.moves_without_an_end().unwrap_or_default(),
         excused: checked.ranges_excused(),
         seed,
         verdict,
@@ -479,8 +482,12 @@ fn print_moves(seen: &[Seen]) {
     let mut ends: BTreeMap<String, usize> = BTreeMap::new();
     let mut refusals: BTreeMap<&str, u64> = BTreeMap::new();
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unended: BTreeMap<shard::moves::Unended, usize> = BTreeMap::new();
     for s in seen {
         to_done.extend(&s.moves.to_done);
+        for why in &s.unended {
+            *unended.entry(*why).or_default() += 1;
+        }
         for fate in &s.fates {
             *ends.entry(format!("{:?}", fate.last)).or_default() += 1;
             for (refusal, n) in &fate.refused {
@@ -533,6 +540,10 @@ fn print_moves(seen: &[Seen]) {
          split, {collected} replicas removed, {returned} answers sent back for want of a route; \
          ranges without a majority up, by the reasons of their voters: {reasons:?}"
     );
+    println!(
+        "shard moves: the drawn moves without an end when their run was over, by the reason: \
+         {unended:?}"
+    );
     if seen.len() >= 100 {
         assert!(done > 0, "no move of the sweep was seen done");
     }
@@ -550,6 +561,12 @@ fn print_moves(seen: &[Seen]) {
 #[test]
 fn every_seed_passes_on_the_correct_sharded_sweep() {
     let seen = sweep(seeds(), seen_of);
+    // The assertion at the end names the first red seed alone.
+    for s in &seen {
+        if let Err(why) = &s.verdict {
+            println!("shard: red: {why}");
+        }
+    }
     print_moves(&seen);
     let count = seen.len();
     let splits: usize = seen.iter().map(|s| s.splits).sum();
