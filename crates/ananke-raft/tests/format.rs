@@ -168,6 +168,7 @@ async fn build_store(env: &SimEnv, dir: &str) -> Arc<RaftStore<SimEnv>> {
             append: (1..=4u64).map(|i| entry(3, i, &format!("e{i}"))).collect(),
             config: None,
             compact_to: None,
+            settled: false,
         })
         .await
         .unwrap();
@@ -1090,6 +1091,7 @@ async fn build_leader(env: &SimEnv) -> (Arc<RaftStore<SimEnv>>, PathBuf) {
             append: (1..=3u64).map(|i| entry(2, i, &format!("l{i}"))).collect(),
             config: None,
             compact_to: None,
+            settled: false,
         })
         .await
         .unwrap();
@@ -1127,6 +1129,7 @@ async fn stream(env: &SimEnv, dir: &Path, assembler: &mut Assembler<SimEnv>) -> 
             term,
             last_index,
             last_term,
+            take,
             file,
             offset,
             total,
@@ -1142,6 +1145,7 @@ async fn stream(env: &SimEnv, dir: &Path, assembler: &mut Assembler<SimEnv>) -> 
                 term,
                 last_index,
                 last_term,
+                take,
                 file,
                 offset,
                 total,
@@ -1228,6 +1232,7 @@ fn an_unreadable_record_beside_a_store_is_lost_state_and_the_adoption_rewrites_i
                         tail: Vec::new(),
                         quarantined: true,
                         incarnation: 77,
+                        settled: false,
                     },
                 )
                 .await
@@ -1288,6 +1293,7 @@ fn an_unreadable_record_beside_a_store_is_lost_state_and_the_adoption_rewrites_i
                             tail: Vec::new(),
                             quarantined: true,
                             incarnation: 77,
+                            settled: false,
                         },
                     )
                     .await
@@ -1462,6 +1468,7 @@ fn the_format_record_survives_the_engine_the_adoptions_and_the_sweeps() {
                             tail: Vec::new(),
                             quarantined: false,
                             incarnation: 5,
+                            settled: false,
                         },
                     )
                     .await
@@ -1572,6 +1579,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                     term,
                     last_index,
                     last_term,
+                    take,
                     file,
                     offset,
                     total,
@@ -1587,6 +1595,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                         term,
                         last_index,
                         last_term,
+                        take,
                         file,
                         offset,
                         total,
@@ -1636,6 +1645,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                         term,
                         last_index,
                         last_term,
+                        take,
                         file,
                         offset,
                         total,
@@ -1681,6 +1691,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                             term,
                             last_index,
                             last_term,
+                            take,
                             file,
                             offset,
                             total,
@@ -1759,6 +1770,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                             tail: Vec::new(),
                             quarantined: false,
                             incarnation: 5,
+                            settled: false,
                         },
                     )
                     .await
@@ -1832,6 +1844,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                         tail: Vec::new(),
                         quarantined: false,
                         incarnation: 5,
+                        settled: false,
                     },
                 )
                 .await

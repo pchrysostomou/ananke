@@ -551,6 +551,7 @@ fn a_quarantined_server_grants_nothing_campaigns_never_and_promises_nothing() {
             entries: vec![entry(2, 6, "x")],
             commit: 5,
             sent: 987_654,
+            settled: false,
         },
         now: 0,
     });
@@ -590,6 +591,7 @@ fn an_append_reaching_below_the_prefix_is_answered_for_its_suffix() {
             entries: vec![entry(1, 5, "e5"), entry(1, 6, "e6")],
             commit: 6,
             sent: 0,
+            settled: false,
         },
         now: 0,
     });
@@ -621,6 +623,7 @@ fn an_append_reaching_below_the_prefix_is_answered_for_its_suffix() {
             entries: vec![entry(1, 9, "e9"), entry(1, 10, "e10"), entry(1, 11, "e11")],
             commit: 11,
             sent: 0,
+            settled: false,
         },
         now: 0,
     });
@@ -675,6 +678,7 @@ fn an_append_must_agree_with_the_last_included_term() {
                 entries,
                 commit: 10,
                 sent: 123,
+                settled: false,
             },
             now: 0,
         });
@@ -758,6 +762,7 @@ async fn build_leader(env: &SimEnv) -> (Arc<RaftStore<SimEnv>>, PathBuf) {
             append: entries,
             config: Some((6, grown)),
             compact_to: None,
+            settled: false,
         })
         .await
         .unwrap();
@@ -790,6 +795,7 @@ async fn stream(
             term,
             last_index,
             last_term,
+            take,
             file,
             offset,
             total,
@@ -828,6 +834,7 @@ async fn stream(
                             term,
                             last_index,
                             last_term,
+                            take,
                             file,
                             offset,
                             total,
@@ -894,6 +901,7 @@ fn an_install_carries_the_receivers_identity_and_is_adopted_at_open() {
                 tail: vec![entry(1, 6, "tail6"), entry(1, 7, "tail7")],
                 quarantined: true,
                 incarnation: 9,
+                settled: true,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             assert!(adopt_staged(&env, Path::new("/follower")).await.unwrap());
@@ -926,6 +934,10 @@ fn an_install_carries_the_receivers_identity_and_is_adopted_at_open() {
             );
             assert!(record.dir.is_empty(), "an installed snapshot has no dir");
             assert!(recovered.quarantined, "the quarantine survives the switch");
+            assert!(
+                recovered.settled,
+                "and so does the word that its loss is settled (D-212)"
+            );
             // The open above is itself the config-key check (RAFT.md §3, D-029):
             // the leader's checkpoint carried a `<prefix> / 2 / config` naming its
             // entry 6, which this store's log does not hold — had the repair not
@@ -1013,6 +1025,7 @@ async fn build_follower(env: &SimEnv) {
                 .collect(),
             config: None,
             compact_to: None,
+            settled: false,
         })
         .await
         .unwrap();
@@ -1089,6 +1102,7 @@ fn a_crash_inside_the_adoption_leaves_a_store_and_the_next_start_adopts() {
                     // The receiver's own, as an install into a live store carries
                     // (D-042).
                     incarnation: 1,
+                    settled: false,
                 };
                 assembler.finish(&staged, &repair).await.unwrap();
             })
@@ -1202,6 +1216,7 @@ fn a_damaged_staging_current_is_refused_and_not_swept() {
                 // The receiver's own, as an install into a live store carries
                 // (D-042).
                 incarnation: 1,
+                settled: false,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             let staging = staging_dir(Path::new("/follower"));
@@ -1311,6 +1326,7 @@ fn an_abandoned_staging_keeps_its_current_so_no_start_opens_the_old_store() {
                 // The receiver's own, as an install into a live store carries
                 // (D-042).
                 incarnation: 1,
+                settled: false,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             let staging = staging_dir(Path::new("/follower"));
@@ -1614,6 +1630,7 @@ async fn stream_to_end(
             term,
             last_index,
             last_term,
+            take: 0,
             file,
             offset,
             total,
@@ -1629,6 +1646,7 @@ async fn stream_to_end(
                 term,
                 last_index,
                 last_term,
+                take,
                 file,
                 offset,
                 total,
@@ -2032,6 +2050,7 @@ fn an_install_clears_the_lost_mark() {
                 tail: Vec::new(),
                 quarantined: true,
                 incarnation: 9,
+                settled: false,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             let (adopted, term, vote) = open_follower(&env)
@@ -2044,6 +2063,12 @@ fn an_install_clears_the_lost_mark() {
                 .await
                 .expect("the adopted store is whole");
             open_follower(&env).await.expect("and stays whole");
+            // The repair held no word that the loss is settled, so the store has none.
+            let (_store, recovered) =
+                RaftStore::open_dir(env.clone(), engine_config("/follower"), prefix())
+                    .await
+                    .unwrap();
+            assert!(recovered.quarantined && !recovered.settled, "D-212");
         })
     });
 }
