@@ -98,6 +98,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
+use ananke_storage::engine::Variant as EngineVariant;
 use bytes::Bytes;
 use moirae_sched::Policy;
 
@@ -432,21 +433,36 @@ impl Cluster {
         node: NodeVariants,
         range: RangeVariants,
     ) {
+        self.spawn_on(EngineVariant::Correct, sim, id, variants, node, range);
+    }
+
+    /// [`Cluster::spawn`], with the server's storage engine under `engine` ([`run_on_engine`]).
+    // D-233
+    fn spawn_on(
+        self,
+        engine: EngineVariant,
+        sim: &Sim,
+        id: u64,
+        variants: Variants,
+        node: NodeVariants,
+        range: RangeVariants,
+    ) {
         let env = sim.env(node_of_server(id));
         let inner = env.clone();
         match self {
             Self::OneGroup => {
                 env.spawn("raft", async move {
-                    let _ = run_server(inner, node_config(id, variants)).await;
+                    let mut config = node_config(id, variants);
+                    config.engine.variant = engine;
+                    let _ = run_server(inner, config).await;
                 });
             }
             Self::Node => {
                 env.spawn("node", async move {
-                    let _ = ananke_shard::server::run(
-                        inner,
-                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD),
-                    )
-                    .await;
+                    let mut config =
+                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD);
+                    config.engine.variant = engine;
+                    let _ = ananke_shard::server::run(inner, config).await;
                 });
             }
         }
@@ -4254,23 +4270,22 @@ impl Report {
     /// configuration, a majority of voters that are able and whose logs are no more up to date
     /// than its own. Whether that server is itself a voter makes no difference (D-213).
     ///
-    /// - It never calls a range live that could elect nobody, with two exceptions. Take the
+    /// - It never calls a range live that could elect nobody, with one exception. Take the
     ///   server it finds. If that server may stand, its timer fires, and each of those voters
     ///   grants, since a vote looks at the log and never at who is a member. The same voters
     ///   then acknowledge its entries. If it may not, its configuration leaves it out, and it
     ///   knows two entries to be committed: the one of that configuration, and one of the last
     ///   term in its log. Then one of those voters holds both. Of all of them the one with the
-    ///   best log has the same configuration, may stand and wins (D-213). The first exception is
+    ///   best log has the same configuration, may stand and wins (D-213). The exception is
     ///   a right half that needs the vote of a placeholder, which grants nothing (Q22). SHARD.md
     ///   §5 says where no apply ends it: an install put that voter's replica of the parent past
     ///   the split, or it has no replica of the parent (#220), or the parent left its node first.
     ///   Only a leader of the right half could then install it there, and nobody is elected. The
     ///   range is called live all the same, as it was before.
     ///   [`crate::shard::RightHalf::excused`] answers for #220's shape in the meta convergence
-    ///   bound alone (D-113, D-142). The second is a voter that has no address of another one
-    ///   while range 0 has no leader to give it (#320). The rule reads no routes, so it counts
-    ///   the two as able to elect each other. No sweep on main reaches that: every node there has
-    ///   every address in its configuration.
+    ///   bound alone (D-113, D-142). The rule reads no routes, and it needs none. The one that
+    ///   stands has the address of every voter of its configuration (D-223), and a voter without
+    ///   the address of the one that stands answers it where its request came from (D-230, #320).
     /// - It never excuses a range that a majority could serve. Nobody else can win, but with a
     ///   vote that was given before: a replica that is down or removed does not answer, a
     ///   quarantined one refuses, and so does one with a more up-to-date log. A sitting leader
@@ -10942,6 +10957,36 @@ pub fn run_on(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
+    run_on_engine(
+        |_| EngineVariant::Correct,
+        cluster,
+        seed,
+        schedule,
+        variants,
+        node_variants,
+        range_variants,
+    )
+}
+
+/// [`run_on`], with the storage engine of server `id` under `engines(id)`. It is for a pin of a
+/// broken server whose fault reached a store before the engine compared each table with its
+/// entry in the manifest: with [`EngineVariant::OpenIgnoresEntry`] beside the server's own
+/// variant the wrong table is installed as it was. No sweep draws it from a seed, and
+/// [`run_on`] runs the correct engine.
+///
+/// On one group this is the engine alone. The end of a snapshot's stream compares there
+/// whatever the engine does (`Assembler::verify`).
+// D-233
+#[must_use]
+pub fn run_on_engine(
+    engines: impl Fn(u64) -> EngineVariant,
+    cluster: Cluster,
+    seed: u64,
+    schedule: Schedule,
+    variants: impl Into<Variants>,
+    node_variants: NodeVariants,
+    range_variants: RangeVariants,
+) -> Report {
     let variants = variants.into();
     let mut sim = Sim::with_panic_decoder(config_on(cluster, seed, &schedule), cluster.decoder());
     let servers: Vec<NodeId> = (0..SERVERS as usize)
@@ -10951,7 +10996,14 @@ pub fn run_on(
     let admin = sim.add_node();
     let stats: Vec<SharedStats> = (0..CLIENTS).map(|_| SharedStats::default()).collect();
     for id in 1..=SERVERS {
-        cluster.spawn(&sim, id, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(id),
+            &sim,
+            id,
+            variants,
+            node_variants,
+            range_variants,
+        );
     }
     for (i, &node) in clients.iter().enumerate() {
         let env = sim.env(node);
@@ -10988,7 +11040,14 @@ pub fn run_on(
     advance(&mut sim, schedule.warmup, &mut watch);
     let restart = |sim: &mut Sim, server: u64| {
         sim.restart(node_of_server(server));
-        cluster.spawn(sim, server, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(server),
+            sim,
+            server,
+            variants,
+            node_variants,
+            range_variants,
+        );
     };
     // The lease trials: the operator hands leadership to the slowest clock, which
     // leads for a while and is then cut off with client 1; twice, so the variant's

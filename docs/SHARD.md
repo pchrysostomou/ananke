@@ -857,21 +857,33 @@ D-129). A placeholder on a node whose P
 still covers its span has its install refused by the overlap rule until P moves on, so
 such an answer can start streams that are refused; that cost is accepted with Q22.
 
-**Where the rejection goes (D-180).** A placeholder's rejection goes to the leader the
-way every message does: to the address that the node's own file names, or the one that a
+**Where an answer goes (D-180, D-230).** An answer goes to the server that asked, the way
+every message does: to the address that the node's own file names, or the one that a
 configuration of a range on this node carries (§7, D-223), or the one range 0 registered
-for the leader's node (§2, Q8; D-159). But a node can be reachable by a leader it holds
-no route to. It may have restarted or lost its store while range 0 had no leader to
-answer its lookup, or it may be cut off from every replica of range 0. Its placeholder
-would then be silent, which asks for nothing, and the leader would count it able to
-confirm reads it never can (D-129). So where the node has no route to the leader, the
-rejection goes to the transport sender of the frame that carried the AppendEntries: the
-address `recv` gave that frame (D-015) or, once Phase 6 authenticates peers, that peer.
-It leaves from the round that takes the append, in a frame of such rejections to that
-sender alone, and is never kept or sent again. Nothing is learned from it. No other Raft
-message goes that way except D-127's `Waiting`, because an acknowledgement or a chunk
-answer would let the leader count as able a replica it cannot hear from. A snapshot
-stream the node cannot answer takes no receive slot.
+for that server (§2, Q8; D-159). But a server that this node holds no route to can ask it
+something. The node may have been away while that server joined the range, it may hold only
+a placeholder of the range, or it may be cut off from every replica of range 0. If it then
+kept the answer back, a voter's grant would never reach the candidate, and with range 0
+silent nobody would be elected (#320). A placeholder would be silent, and the leader would
+count it able to confirm reads it never can (D-129). So where the node has no route to the
+server that asked, the answer to a pre-vote, a vote, an AppendEntries or a snapshot chunk
+goes to the transport sender of the frame that carried the request: the address `recv` gave
+that frame (D-015) or, once Phase 6 authenticates peers, that peer.
+
+A route is preferred where there is one, and looking for it has range 0 asked, so later
+answers take the route. The sender's address goes with the one answer and with nothing
+else: no request of this node's own goes there, and nothing is learned from it. An answer
+that waits for the disk (D-026) or for an install goes back to the sender of its own
+request, whatever came meanwhile. A snapshot stream from a server without a route is
+answered chunk by chunk like any other, and takes and gives back a receive slot like any
+other. The `Waiting` that the `net` task gives a chunk while an install is made (D-127)
+always goes to the sender of the chunk, in an ordinary frame. At another server it ends
+no stream and moves none.
+
+Every other frame that goes back says which server it is for, and a server drops one
+that is for another. A route is one server's address, and a sender's address has no such
+promise: another server may have it by now. If two candidates of one term both counted
+one vote, one of them could lead without an entry that is committed.
 
 R can still elect: R's voters are P's, P's leader keeps bringing P's replicas up to date,
 and each of them applies `s`. There are four exceptions. The first is a
@@ -1534,7 +1546,10 @@ only when its consequence lands.
    that replica past `s`. A voter whose replica an install put there owes R from the
    moment it holds it (D-107, D-141). A node that gets R again after a `RangeRemoved` owes
    it again (D-218). A node that is not a voter there traces no
-   `RangeCreated { cause: split }` of R. And the spans an
+   `RangeCreated { cause: split }` of R. P's configuration at `s` is the committed one that
+   check 18 reads. Where a later one at or below `s` was appended and no apply of it has
+   been traced, the creation is judged once one has, and else at the run's end, by what
+   has been traced by then (D-228). And the spans an
    install replaces, `SpanInstalled`, overlap no span the node holds of a replica other
    than the one installed, which its Raft keys among the spans name: a descriptor says
    what a replica claims and a switch what it removes (D-128). Nor do they overlap the span
@@ -1748,11 +1763,13 @@ only when its consequence lands.
     range named it later than that, or if no entry of another range on that node has named it
     since. Otherwise it is that range's: a replica that its log brought back after a lost
     store is held to no span. Asked at the run's end. Cheap.
-25. **A request to a voter has a route** (D-223). Fold `RaftConfig` and `FrameUnrouted`.
-    A node that drops a request because it has no address of the server that it is for,
-    where its latest configuration of the range names that server a voter, in either set
-    while it is joint, is a violation. A request to a server that is catching up, and an
-    answer, are counted and not judged. Cheap.
+25. **A request to a voter has a route, and no answer is dropped for want of one**
+    (D-223, D-230). Fold `RaftConfig` and `FrameUnrouted`. A node that drops a request
+    because it has no address of the server that it is for, where its latest configuration
+    of the range names that server a voter, in either set while it is joint, is a violation.
+    So is an answer that is dropped for that reason, whoever it is for: it could have gone
+    back to its request's sender (§5). A request to a server that is catching up is counted
+    and not judged. Cheap.
 
 **The re-add window: a named sweep assertion, the "wrong if" of Q26.** A replica is
 (range, node) and `ServerId` stays the node (Q26), so a range collected from a node and
@@ -2165,9 +2182,14 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   force on X's leader, a stayer crashes and a frame-length limit toward node 4 holds
   snapshot chunks, over a hold; the scenario asserts per seed that the limit and the crash
   were in place, and in `JointBeforeCaughtUp`'s run that node 4's chunks were dropped while
-  X's appends to node 4 were delivered; (b) X's leader cut off with `C_new` appended on
-  node 3 and not committed, and a new leader elected without it, as the membership
-  scenario's partition phase is built (sim/membership.rs:565-614); (c) the move
+  X's appends to node 4 were delivered; (b) node 3 leads X and is cut off when it has
+  `C_new` on its disk and nobody else does, so that an entry of a later leader's commits in
+  that place. The cut lasts half a second longer than the ten timeouts after which node 3
+  asks whether it is out (§7, step 5), and the run goes on for as long after it. The
+  scenario asserts per seed that the cut was whole, that the entry was replaced and never
+  committed, that node 3 asked in the cut, and that the correct node 3 deleted its replica
+  once, after the heal and after some replica had applied a descriptor that leaves it out;
+  (c) the move
   completed, once with node 3 cut off through it, so that only a descriptor of a higher
   generation proves that it is out, and once with node 3 connected, so that the one it
   applied itself does (§7, step 5). No range on node 3 takes writes around its collection,
@@ -2177,7 +2199,11 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   fired. The correct run asserts too that the record is at the instant of its switch, that
   the switch deleted X's Raft state and X's span and nothing else, and that node 3 restates
   the mark of X and no X. The catch is asserted on some seeds, since what the crash keeps of
-  an unsynced write is the disk's draw.
+  an unsynced write is the disk's draw. And the replayed split (D-228): X's leader takes a
+  checkpoint, X splits, and the left half moves from node 3 to node 4 at once. Node 4
+  installs the checkpoint from before the split, with a key of the right half in it, and
+  applies the split, at whose index it is no voter yet. The correct node deletes the right
+  half's keys and makes no replica of it.
 - `sim/collection.rs`, directed, every seed, on four nodes: what a range's leader answers a
   collector while the range changes (D-166), and how a range comes back to a node that left
   it (D-211): from a checkpoint of before the removal, which a leader that adds the node
@@ -2203,7 +2229,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `SnapshotOverlapsReplica` | §5: a snapshot installs on a node only where it overlaps no other initialised replica; the variant installs every one | check 8 at the install's `RangeCreated { cause: snapshot }` | `sim/split.rs` (i) |
 | `UninitialisedReplicaVotes` | §5: a placeholder grants no vote or pre-vote (Q22); the variant grants them from a placeholder, with nothing durable | check 20 at the first grant | `sim/split.rs` (ii) |
 | `PlaceholderAcknowledges` | §5: a placeholder acknowledges no append (Q22); the variant answers an AppendEntries at its `next` as matched, with nothing in any log | commit by majority, check 3: a commit counted node 4, which traced no `RaftAppend` of the entry; and check 13 at the joint entry: node 4's log never reached the target of the round that its answer ended | `sim/move.rs` (a) |
-| `SplitCreatesRightOnNonVoter` | §5: R's state is written only on a voter of P's configuration at `s`, and a learner gets a range delete; the variant writes R on every replica that applies `s` | check 8's clause that a node that is not a voter of P's configuration at `s` traces no `RangeCreated { cause: split }` of R | the sharded sweep's move just after a split |
+| `SplitCreatesRightOnNonVoter` | §5: R's state is written only on a voter of P's configuration at `s`, and a learner gets a range delete; the variant writes R on every replica that applies `s` | check 8's clause that a node that is not a voter of P's configuration at `s` traces no `RangeCreated { cause: split }` of R | `sim/move.rs`, the replayed split (D-228); the sharded sweep's move just after a split |
 | `IdBlockResumed` | §5 and Q17: a node adopts only a block of range ids granted to its current run, so no id is taken twice; the variant's node adopts, at its start, the block its lease record names, whatever run it was granted to, and takes ids from that block's first | check 18 at the first apply of a split whose `right` a `RangeCreated` or `RangeSplit` named before it, or whose `right` lies in a block of another run of the node that led it (D-137) | the sharded sweep's crash and restart of a node that has taken an id from its block, followed by a split led from that node |
 | `MergeDivergentReplicas` | SPEC §4 and §6: identical replica sets. The variant drops every voter-set check — the coordinator's, `MergeBegin`'s and `Subsume`'s `voters` re-checks, and `Merge`'s check that L's configuration has R's voters — and keeps adjacency, the states, the wait for every replica of R and each node's own check | check 11 at the first `RangeMerged` anywhere, on a node that holds both: L's configuration at `m − 1` and R's at `f` differ. Not linearizability: each node's own check stalls a replica of L with no R and re-seeds it with the merged range's data | `sim/merge.rs` (a) |
 | `MergeBeforeRightApplied` | §6: the coordinator waits for every replica of R to apply `Subsume`, and `Merge`'s apply checks its own node's; the variant keeps every voter-set check, waits for a majority and checks nothing on the node | check 11: `right_applied` below `f`; linearizability: that node's L lacks writes R committed below `f` and serves reads without them once it leads | `sim/merge.rs` (b) |
@@ -2214,7 +2240,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `ChangeWhileFrozen` | §6: a node refuses `Change` for a range that is merging or subsumed, and a leader accepts none before it has applied its term's first entry; the variant accepts one whenever its core has none in flight, as today | check 22 at the acceptance | the sharded sweep's `Change` to a range it is merging |
 | `RemoveBeforeCaughtUp` | §7 and D-029: a move is one change whose joint entry waits for the incoming replica's catch-up; the variant's rebalancer removes the outgoing replica and then adds the incoming one | check 15 at the removal's configuration; the hold check of §8: the correct move commits through the other stayer and the caught-up node 4, and the variant, on nodes 1 and 2 with one crashed, commits nothing until the crashed one restarts | `sim/move.rs` (a) |
 | `JointBeforeCaughtUp` | D-029, RAFT.md §1: learners first, the joint entry once a round to each is shorter than a minimum election timeout; the variant proposes the joint entry at once | check 13; the hold check of §8: node 4 holds nothing when the stayer crashes and its snapshot is held, so the range commits nothing where the correct move's node 4 already holds the log | `sim/move.rs` (a) |
-| `GcBeforeRemovalCommitted` | §7 and D-033: a removed replica is collected only once a descriptor that excludes it is applied, one at a higher generation than its own or its own (D-166), since until then it can be the server that has to finish the change (D-213), and a truncation reverting `C_new` makes it a voter again; the variant collects when the replica appends `C_new` | check 14 | `sim/move.rs` (b) |
+| `GcBeforeRemovalCommitted` | §7 and D-033: a removed replica is collected only once a descriptor that excludes it is applied, one at a higher generation than its own or its own (D-166), since until then it can be the server that has to finish the change (D-213), and a truncation reverting `C_new` makes it a voter again; the variant collects when the replica has made `C_new` durable | check 14 at the removal, and check 23's second clause, since what the node keeps is no answer's | `sim/move.rs` (b) |
 | `RemovalNotDurable` | §7, step 5: a collection's deletion is durable before it is traced; the variant writes a tombstone for each key of the same two spans in one batch, does not sync it, and traces the removal | check 21 at the restart: the node restates the collected replica | `sim/move.rs` (c), `Fault::CrashCollecting` |
 | `CollectionAnswersNamedAsker` | §7, step 5 (D-166): a leader refuses the question of a node that its configuration in force or its change in flight names; the variant answers it from its descriptor, which can still leave out a node that is being added | check 14 at the answer | `sim/collection.rs` |
 | `LeaseAnswersACollector` | §7, step 5 (D-211): a leader answers a collector only once a round sent at or after the question has a majority; the variant answers by its lease | check 23 at the first removal that rests on such an answer; leader completeness where the leader's clock stood still | `sim/collection.rs`, and the core's directed schedules in `sim/returning.rs` |
@@ -3090,8 +3116,8 @@ shipped (Q38). Check 19's variant as question 2 settles it.
 - The operator's `AddNode` and `RemoveNode`, writes to range 0 carrying the node's id and
   address, traced `NodeAdded` and `NodeRemoved` (Q8); a leader reaches a non-bootstrap
   node through its record, and the configurations of its ranges carry the address from
-  there (§7, D-223). A placeholder's rejection reaches a leader its node has no address
-  of through the frame it answers (§5, D-180).
+  there (§7, D-223). An answer reaches a server that its node has no address of through
+  the frame of its request (§5, D-180, D-230).
 - A move (§7, steps 1 to 6): one `Change { voters: old − {s} ∪ {d} }`, never a removal and
   then an addition; `d`'s placeholder fed a snapshot through its hint of 1 (Q22), under
   the overlap rule; catch-up by D-029's round as built, a snapshot-fed learner counting
@@ -3131,10 +3157,13 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   configuration is in force, between the joint entry's append and `C_new`'s, so that
   Q23's refusal at apply is reached; and a move back onto a node whose replica of the
   range was collected, so that the re-add window's shape is drawn rather than hoped for.
-- `sim/move.rs` (a), (b) and (c), with `Fault::CrashCollecting` on stream `collect-crash`
-  (§10).
+- `sim/move.rs` (a), (b) and (c), with `Fault::CrashCollecting` on stream `collect-crash`,
+  and the replayed split (§10).
 - `sim/split.rs` (iii), with `Fault::CrashSplitting` on stream `split-crash`, which first
   moves P onto nodes 2 to 4 (§10).
+- `sim/split/restated.rs`: P's leader crashes between the sync of a split's batch and the trace
+  of the split, with both followers down, and comes back to vote in the right half and to tell
+  the meta range of the left one, which checks 20 and 16 have to let pass (D-232).
 
 **Entry criteria.** Q34: `sim/membership.rs` crosses the snapshot threshold, issue #46,
 resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 approved.
@@ -3158,7 +3187,8 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   D-042 names the step — a total order on incarnations or a per-follower set of retired
   ones (DECISIONS.md:2059-2064) — not a bound to widen.
 - `sim/move.rs`: the correct system passes every seed; per seed, in (a) the frame-length
-  limit and the stayer's crash were in place, and in (c) `Fault::CrashCollecting` fired, in
+  limit and the stayer's crash were in place, in (b) node 3's `C_new` was replaced and
+  node 3 asked in the cut whether it is out, and in (c) `Fault::CrashCollecting` fired, in
   both ways to the proof (§10).
 - `sim/split.rs` (iii): on every seed the arm fired at the victim's first `WalSynced`
   after its `RaftCommit` reaching `s`; how often the restart shows the variant's state is
@@ -3197,8 +3227,8 @@ hashes in Stage B and move none here.
   voters (a)'s crash leaves its leader and node 4, so what commits in the hold counts it.
 - `SplitCreatesRightOnNonVoter` — breaks §5's rule, Q23's, that only a voter of P at `s`
   writes R and a learner range-deletes the right span; caught by check 8's non-voter
-  clause; the sharded sweep's move just after a split; *rate*. No learner replays `s`
-  before this stage's moves.
+  clause; `sim/move.rs`, the replayed split, *every seed* (D-228); the sharded sweep's move
+  just after a split, *rate*. No learner replays `s` before this stage's moves.
 - `SplitNotAtomicWithDescriptor` — breaks §5's single apply batch; caught at the restart
   by check 7 and check 8, and by checks 4 and 9 and linearizability at the right-half
   write that the node takes as P's leader (§9); `sim/split.rs` (iii) with
@@ -3216,8 +3246,8 @@ hashes in Stage B and move none here.
 - `GcBeforeRemovalCommitted` — breaks §7's rule, D-033's, that a removed replica is
   collected only on an applied descriptor that excludes it, one at a higher generation than
   its own or its own (D-166); caught
-  by check 14; `sim/move.rs` (b); *every seed*. Not by linearizability: the shape that
-  carries it to a client is issue #47 (§9).
+  by check 14, and by check 23's clause on what a node keeps; `sim/move.rs` (b); *every
+  seed*. Not by linearizability: the shape that carries it to a client is issue #47 (§9).
 - `RemovalNotDurable` — breaks §7's synced deletion; caught by check 21 at the restart;
   `sim/move.rs` (c) with `Fault::CrashCollecting`; *rate*, about half of the runs, since what
   the crash keeps of an unsynced write is the disk's draw (§10).
