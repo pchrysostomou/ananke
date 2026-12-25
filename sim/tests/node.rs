@@ -147,6 +147,19 @@ fn found_after_d195(
     )
 }
 
+/// The cores of a pin's run whose seed was found before D-231, and on all that came before it: what
+/// D-231 changed is off, and nothing else.
+// D-231
+fn before_d231(cores: impl Into<Variants>) -> Variants {
+    [
+        Variant::ConfirmedReadWaitsForSuccess,
+        Variant::JointEntryBesideAnOpenFence,
+        Variant::LostStoreEndsTheOpenRound,
+    ]
+    .iter()
+    .fold(cores.into(), |set, variant| set.with(*variant))
+}
+
 /// A pin's situation, which D-195's answers moved seed `seed` off: `found` is the pin's run as
 /// its seed was found ([`as_found`]), where the pin asserts its mechanism and `reaches` must hold
 /// first, since a predicate false there would assert no absence at all; `now` is the same run on
@@ -7151,8 +7164,6 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
 fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it()
 {
     const SEED: u64 = 12;
-    const SERVER: u64 = 2;
-    const RANGE: u64 = 22;
     let report = buggy_as_found(SEED, Variant::SnapshotWithoutCurrentLast);
     // D-195: the situation, absent from the node as it stands.
     let now = buggy(SEED, Variant::SnapshotWithoutCurrentLast);
@@ -7170,55 +7181,106 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
             })
         },
     );
-    let violation = checked(&report).expect_err(
+    restarts_onto_a_switch_without_its_repair(
+        &report,
+        SwitchWithoutRepair {
+            server: 2,
+            range: 22,
+            crashed: 12_789_000_000,
+            before: (50, 50),
+            after: (59, 59),
+            unheld: 51,
+            others: &[(1, (40, false)), (3, (54, true))],
+        },
+    );
+
+    // The pair.
+    checked(&correct(SEED)).expect("the correct node passes the seed the variant is caught on");
+}
+
+/// The numbers of a run that has seed 12's shape: a server crashed between the durability of one
+/// range's switch and its trace, under `SnapshotWithoutCurrentLast`.
+// D-118
+#[derive(Clone, Copy, Debug)]
+struct SwitchWithoutRepair {
+    /// The server, and the range whose switch it is.
+    server: u64,
+    range: u64,
+    /// The crash, in nanoseconds.
+    crashed: u64,
+    /// The range's applied index and last index at the start before the crash, and at the one after.
+    before: (u64, u64),
+    after: (u64, u64),
+    /// The index that the restated log does not hold.
+    unheld: u64,
+    /// Other ranges of the server, with the record that each restates at that start: its index and
+    /// whether the replica took it itself.
+    others: &'static [(u64, (u64, bool))],
+}
+
+/// The mechanism of seed 12's pin, on a run with these numbers.
+// PROPOSED(D-118)
+fn restarts_onto_a_switch_without_its_repair(report: &raft::Report, pin: SwitchWithoutRepair) {
+    let seed = report.seed;
+    let SwitchWithoutRepair {
+        server,
+        range,
+        crashed,
+        before,
+        after,
+        unheld,
+        others,
+    } = pin;
+    let violation = checked(report).expect_err(
         "the variant's switch is restated as the record says, a taken snapshot and an applied \
          index past its log",
     );
     assert_eq!(mechanism(&violation), "state machine safety", "{violation}");
     assert!(
-        violation.contains(
-            "server 2 recovered an applied index of 59 in group 22 but its log does not hold \
-             index 51"
-        ),
-        "seed {SEED}: the catch moved, so re-audit the pin: {violation}"
+        violation.contains(&format!(
+            "server {server} recovered an applied index of {} in group {range} but its log does \
+             not hold index {unheld}",
+            after.0
+        )),
+        "seed {seed}: the catch moved, so re-audit the pin: {violation}"
     );
     assert_eq!(
         report.aimed_installs, 1,
-        "seed {SEED}: the arm no longer reaches the final chunk of the range it aims at, so \
+        "seed {seed}: the arm no longer reaches the final chunk of the range it aims at, so \
          re-audit the pin"
     );
 
     // The crash and the two starts around it, in record order.
-    let on = |record: &&TraceRecord| record.node.is_some_and(|n| u64::from(n.get()) == SERVER);
+    let on = |record: &&TraceRecord| record.node.is_some_and(|n| u64::from(n.get()) == server);
     let crash = report
         .records
         .iter()
         .position(|record| {
-            matches!(record.event, TraceEvent::NodeCrashed { node } if u64::from(node.get()) == SERVER)
-                && record.at == ananke_env::Instant::from_nanos(12_789_000_000)
+            matches!(record.event, TraceEvent::NodeCrashed { node } if u64::from(node.get()) == server)
+                && record.at == ananke_env::Instant::from_nanos(crashed)
         })
-        .unwrap_or_else(|| panic!("seed {SEED}: node {SERVER} did not crash at 12.789 s"));
+        .unwrap_or_else(|| panic!("seed {seed}: node {server} did not crash at {crashed} ns"));
     let recovered = |records: &[TraceRecord]| {
         records.iter().rev().find_map(|record| match record.event {
             TraceEvent::RaftRecovered {
-                server,
-                range,
+                server: s,
+                range: g,
                 applied,
                 last_index,
                 ..
-            } if (server, range) == (SERVER, RANGE) => Some((applied, last_index)),
+            } if (s, g) == (server, range) => Some((applied, last_index)),
             _ => None,
         })
     };
     assert_eq!(
         recovered(&report.records[..crash]),
-        Some((50, 50)),
-        "seed {SEED}: the incarnation the arm crashed did not start range {RANGE} at 50"
+        Some(before),
+        "seed {seed}: the incarnation the arm crashed did not start range {range} at {before:?}"
     );
     assert_eq!(
         recovered(&report.records[crash..]),
-        Some((59, 59)),
-        "seed {SEED}: the restart did not come back at the leader's applied index"
+        Some(after),
+        "seed {seed}: the restart did not come back at the leader's applied index"
     );
 
     // No record of the switch is traced before the crash, which is the window: the store
@@ -7226,19 +7288,19 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
     let started = report.records[..crash]
         .iter()
         .rposition(|record| {
-            matches!(record.event, TraceEvent::RaftRecovered { server, range, .. }
-                if (server, range) == (SERVER, RANGE))
+            matches!(record.event, TraceEvent::RaftRecovered { server: s, range: g, .. }
+                if (s, g) == (server, range))
         })
         .expect("the incarnation the arm crashed started this range");
     let incarnation = &report.records[started..crash];
     assert!(
         !incarnation.iter().any(|record| matches!(
             record.event,
-            TraceEvent::RaftSnapshot { server, range, .. }
-                | TraceEvent::RaftApply { server, range, .. }
-                if (server, range) == (SERVER, RANGE)
+            TraceEvent::RaftSnapshot { server: s, range: g, .. }
+                | TraceEvent::RaftApply { server: s, range: g, .. }
+                if (s, g) == (server, range)
         )),
-        "seed {SEED}: range {RANGE}'s switch was traced before the crash, so the crash did not \
+        "seed {seed}: range {range}'s switch was traced before the crash, so the crash did not \
          land between its durability and its trace"
     );
     // The ranges beside it are live: the node went on applying its other ranges in that
@@ -7247,50 +7309,44 @@ fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_
         .iter()
         .filter(on)
         .filter_map(|record| match record.event {
-            TraceEvent::RaftApply { range, .. } if range != RANGE => Some(range),
+            TraceEvent::RaftApply { range: g, .. } if g != range => Some(g),
             _ => None,
         })
         .collect();
     assert!(
         beside.len() >= 2,
-        "seed {SEED}: node {SERVER} applied only {beside:?} beside range {RANGE} before the \
+        "seed {seed}: node {server} applied only {beside:?} beside range {range} before the \
          crash, so the install was not of one range among live ones"
     );
 
     // The restart restates each range's record as that range's store holds it.
-    let restated = |range: u64| {
+    let restated = |of: u64| {
         report.records[crash..]
             .iter()
             .find_map(|record| match record.event {
                 TraceEvent::RaftSnapshot {
-                    server,
-                    range: r,
+                    server: s,
+                    range: g,
                     last_index,
                     taken,
                     ..
-                } if (server, r) == (SERVER, range) => Some((last_index, taken)),
+                } if (s, g) == (server, of) => Some((last_index, taken)),
                 _ => None,
             })
     };
     assert_eq!(
-        restated(RANGE),
-        Some((59, true)),
-        "seed {SEED}: range {RANGE} did not restate the leader's record as the record says"
+        restated(range),
+        Some((after.0, true)),
+        "seed {seed}: range {range} did not restate the leader's record as the record says"
     );
-    assert_eq!(
-        restated(1),
-        Some((40, false)),
-        "seed {SEED}: range 1's record, `taken: false`, was not restated as such: one flag for \
-         the node reads every range's store through one range's"
-    );
-    assert_eq!(
-        restated(3),
-        Some((54, true)),
-        "seed {SEED}: range 3's record, `taken: true`, was not restated as such"
-    );
-
-    // The pair.
-    checked(&correct(SEED)).expect("the correct node passes the seed the variant is caught on");
+    for (other, record) in others {
+        assert_eq!(
+            restated(*other),
+            Some(*record),
+            "seed {seed}: range {other}'s record was not restated as its own store holds it: one \
+             flag for the node reads every range's store through one range's"
+        );
+    }
 }
 
 /// **Seed 358 of the correct node: a term taken from a frame received before an isolation
@@ -7894,7 +7950,6 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 // D-226: seeds 20 and 52, where the second was seed 204.
 #[test]
 fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse() {
-    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
     let as_found = |seed| {
         let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
         found_after_d195(seed, Variant::SharedSnapshotDir, node, ranges)
@@ -7908,76 +7963,16 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
         (&seventy_six[0], &["k2"][..], 3),
         (&seventy_six[1], &["k2"][..], 3),
     ] {
-        let seed = report.seed;
-        assert!(report.uniform(), "seed {seed} is a uniform schedule");
-        // The masking shape: every post-heal write to the wedged keys is pending and
-        // was called inside the bound of the end.
-        let tails = keys_with_only_a_tail(report);
-        assert!(
-            keys.iter().all(|key| tails.contains(&(*key).to_owned())),
-            "seed {seed}: the post-heal writes to {keys:?} are not all pending inside the \
-             bound of the end, so the true end alone would not excuse them: {tails:?}"
-        );
-        // The range serving them committed nothing for longer than the bound.
-        let last = last_commit_of(report, range).expect("the range committed once");
-        let stalled = report.ended.duration_since(last);
-        println!(
-            "seed {seed}: range {range}, serving {keys:?}, last committed {stalled:?} before \
-             the end"
-        );
-        assert!(
-            stalled > bound,
-            "seed {seed}: range {range} last committed {stalled:?} before the end, inside the \
-             bound: not the wedge this pin is for"
-        );
-        assert_eq!(
-            report.liveness(),
-            Err(format!(
-                "liveness: no client write to {} completed after the last heal at {:?}",
-                keys[0], report.last_heal
-            )),
-            "seed {seed}: the wedge is not reported"
-        );
-        assert!(wedged(report), "seed {seed}: the wedge is not attributed");
+        is_a_wedge_the_true_end_alone_would_excuse(report, keys, range);
     }
     // The first shape: the read bound reports first, and the attribution reads the wedge. No split
     // cut the range.
     for (report, range) in twelve.iter().zip([2u64, 5]) {
-        let seed = report.seed;
-        let violation = report
-            .check()
-            .expect_err("the seed fails under the variant");
-        assert!(
-            read_bound_reports_a_wedge(report, &violation),
-            "seed {seed}'s read-bound trip is not attributed to the wedge: {violation}"
-        );
-        assert_eq!(
-            splits_of(report, range),
-            Vec::<String>::new(),
-            "seed {seed}"
-        );
+        the_read_bound_reports_the_wedge_of_a_whole_range(report, range);
     }
     // The second: the split, and the sibling that the starting map would have counted.
     for (report, (range, at)) in seventy_six.iter().zip([(3u64, "k3"), (3, "k3")]) {
-        let seed = report.seed;
-        assert_eq!(
-            splits_of(report, range),
-            [at],
-            "seed {seed}: range {range}'s splits"
-        );
-        assert!(
-            a_sibling_wrote_after_the_heal(report, at),
-            "seed {seed}'s right half completed no post-heal write to {at}, so the starting map \
-             had nothing to excuse the wedge with"
-        );
-        let violation = report
-            .check()
-            .expect_err("the seed fails under the variant");
-        assert_eq!(
-            mechanism(&violation),
-            "liveness",
-            "seed {seed} fails first on something else: {violation}"
-        );
+        a_live_sibling_would_have_excused_the_wedge(report, range, at);
     }
     // D-221, D-226: seeds 8 and 204 on the node as it stands: what is wedged there no split cut.
     for seed in [8, 204] {
@@ -8003,6 +7998,87 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
              variant: its shape may be back, so re-audit the pin"
         );
     }
+}
+
+/// The post-heal writes to `keys` are all pending inside the bound of the run's end, the range that
+/// serves them is wedged for longer than that, and the wedge is reported.
+// PROPOSED(D-102)
+fn is_a_wedge_the_true_end_alone_would_excuse(report: &raft::Report, keys: &[&str], range: u64) {
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let seed = report.seed;
+    assert!(report.uniform(), "seed {seed} is a uniform schedule");
+    // The masking shape: every post-heal write to the wedged keys is pending and
+    // was called inside the bound of the end.
+    let tails = keys_with_only_a_tail(report);
+    assert!(
+        keys.iter().all(|key| tails.contains(&(*key).to_owned())),
+        "seed {seed}: the post-heal writes to {keys:?} are not all pending inside the \
+         bound of the end, so the true end alone would not excuse them: {tails:?}"
+    );
+    // The range serving them committed nothing for longer than the bound.
+    let last = last_commit_of(report, range).expect("the range committed once");
+    let stalled = report.ended.duration_since(last);
+    println!(
+        "seed {seed}: range {range}, serving {keys:?}, last committed {stalled:?} before \
+         the end"
+    );
+    assert!(
+        stalled > bound,
+        "seed {seed}: range {range} last committed {stalled:?} before the end, inside the \
+         bound: not the wedge this pin is for"
+    );
+    assert_eq!(
+        report.liveness(),
+        Err(format!(
+            "liveness: no client write to {} completed after the last heal at {:?}",
+            keys[0], report.last_heal
+        )),
+        "seed {seed}: the wedge is not reported"
+    );
+    assert!(wedged(report), "seed {seed}: the wedge is not attributed");
+}
+
+/// The read bound reports the run first, it is attributed to the wedge, and no split cut `range`.
+// PROPOSED(D-102)
+fn the_read_bound_reports_the_wedge_of_a_whole_range(report: &raft::Report, range: u64) {
+    let seed = report.seed;
+    let violation = report
+        .check()
+        .expect_err("the seed fails under the variant");
+    assert!(
+        read_bound_reports_a_wedge(report, &violation),
+        "seed {seed}'s read-bound trip is not attributed to the wedge: {violation}"
+    );
+    assert_eq!(
+        splits_of(report, range),
+        Vec::<String>::new(),
+        "seed {seed}"
+    );
+}
+
+/// The one split of `range` is at `at`, whose right half completes writes after the heal, and the
+/// liveness clause reports the run first.
+// PROPOSED(D-102)
+fn a_live_sibling_would_have_excused_the_wedge(report: &raft::Report, range: u64, at: &str) {
+    let seed = report.seed;
+    assert_eq!(
+        splits_of(report, range),
+        [at],
+        "seed {seed}: range {range}'s splits"
+    );
+    assert!(
+        a_sibling_wrote_after_the_heal(report, at),
+        "seed {seed}'s right half completed no post-heal write to {at}, so the starting map \
+         had nothing to excuse the wedge with"
+    );
+    let violation = report
+        .check()
+        .expect_err("the seed fails under the variant");
+    assert_eq!(
+        mechanism(&violation),
+        "liveness",
+        "seed {seed} fails first on something else: {violation}"
+    );
 }
 
 /// The keys at which `range` split on the run.
@@ -8370,6 +8446,59 @@ fn older_table(report: &raft::Report) -> Option<OlderTable> {
     })
 }
 
+/// The mechanism of seed 1684's pin: an install of the snapshot `(node, range, index)` puts down the
+/// table of the one at `older`, check 24 names the run, and without the record in which the node says
+/// what it holds nothing but this variant's load does. `(term, keys)` are in check 24's words.
+// D-216
+// D-221
+fn check_24_names_an_older_table(
+    report: &mut raft::Report,
+    (node, range, index): (u64, u64, u64),
+    older: u64,
+    (term, keys): (u64, u64),
+) {
+    let seed = report.seed;
+    let shape = older_table(report)
+        .unwrap_or_else(|| panic!("seed {seed}: no install holds an older snapshot's table"));
+    assert_eq!(
+        (shape.install, shape.older),
+        ((node, range, index), older),
+        "seed {seed}: {shape:?}"
+    );
+    assert!(
+        shape.takes.len() == 2 && shape.takes[0] == shape.takes[1],
+        "seed {seed}: the takes at {index} before the stream: {shape:?}"
+    );
+
+    // Check 24 names the run.
+    let why = report.check().expect_err("the install is wrong");
+    assert_eq!(mechanism(&why), "installed state", "seed {seed}: {why}");
+    assert!(
+        why.contains(&format!(
+            "node {node} installed range {range}'s snapshot at index {index} of term {term} and \
+             holds {keys} user"
+        )),
+        "{why}"
+    );
+    println!("seed {seed}: {why}");
+
+    // Without the record in which node 3 says what it holds, the read bound speaks, as the
+    // variant's load: the clients' writes complete, and the correct node passes the seed (below).
+    // Without the records of that too, the run passes every check.
+    report.records.remove(shape.installed);
+    let load = report.check().expect_err("a node fails on the read bound");
+    assert!(
+        read_bound_is_the_variants_load(report, &load),
+        "another check sees seed {seed}: {load}"
+    );
+    report
+        .records
+        .retain(|record| !matches!(record.event, TraceEvent::RaftServerFailed { .. }));
+    report
+        .check()
+        .unwrap_or_else(|violation| panic!("another check sees seed {seed}: {violation}"));
+}
+
 /// Seed 1684 under `SharedSnapshotDir`: **an install puts down an older snapshot's table, and
 /// check 24 names it** (#364, D-216).
 ///
@@ -8412,48 +8541,11 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
     const SEED: u64 = 1684;
     let mut report = raft::run_on_the_node(
         SEED,
-        Variant::SharedSnapshotDir,
+        before_d231(Variant::SharedSnapshotDir),
         NodeVariants::of(&[NodeVariant::StreamOfNoTake]),
         RangeVariants::correct(),
     );
-    let shape = older_table(&report)
-        .unwrap_or_else(|| panic!("seed {SEED}: no install holds an older snapshot's table"));
-    assert_eq!(
-        (shape.install, shape.older),
-        ((3, 3, 227), 209),
-        "seed {SEED}: {shape:?}"
-    );
-    assert!(
-        shape.takes.len() == 2 && shape.takes[0] == shape.takes[1],
-        "seed {SEED}: the takes at 227 before the stream: {shape:?}"
-    );
-
-    // Check 24 names the run.
-    let why = report.check().expect_err("the install is wrong");
-    assert_eq!(mechanism(&why), "installed state", "seed {SEED}: {why}");
-    assert!(
-        why.contains(
-            "node 3 installed range 3's snapshot at index 227 of term 13 and holds 2 user"
-        ),
-        "{why}"
-    );
-    println!("seed {SEED}: {why}");
-
-    // Without the record in which node 3 says what it holds, the read bound speaks, as the
-    // variant's load: the clients' writes complete, and the correct node passes the seed (below).
-    // Without the records of that too, the run passes every check.
-    report.records.remove(shape.installed);
-    let load = report.check().expect_err("node 2 fails on the read bound");
-    assert!(
-        read_bound_is_the_variants_load(&report, &load),
-        "another check sees seed {SEED}: {load}"
-    );
-    report
-        .records
-        .retain(|record| !matches!(record.event, TraceEvent::RaftServerFailed { .. }));
-    report
-        .check()
-        .unwrap_or_else(|violation| panic!("another check sees seed {SEED}: {violation}"));
+    check_24_names_an_older_table(&mut report, (3, 3, 227), 209, (13, 2));
 
     // The correct node installs on the seed as well, and passes it.
     let stands = correct(SEED);
@@ -8524,112 +8616,7 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
         (3, 0usize, found_after_d195(32, cores, node, ranges)),
         (30, 0, correct(612)),
     ] {
-        let seed = report.seed;
-        assert!(report.uniform(), "seed {seed} is a uniform schedule");
-        report
-            .check()
-            .unwrap_or_else(|violation| panic!("the correct node fails: {violation}"));
-        // The range is one a split cut, and it serves one key the clients wrote after the heal.
-        assert!(
-            report.records.iter().any(|r| matches!(
-                &r.event,
-                TraceEvent::RangeSplit { range: parent, right, .. }
-                    if *parent == range || *right == range
-            )),
-            "seed {seed}: no split cut range {range}"
-        );
-        let writes: Vec<&ananke_sim::lin::Op> = report
-            .history
-            .ops
-            .iter()
-            .filter(|op| {
-                op.op.is_write()
-                    && op.call >= report.last_heal
-                    && report.final_range_of(op.op.key()) == range
-            })
-            .collect();
-        let keys: BTreeSet<&[u8]> = writes.iter().map(|op| op.op.key().as_ref()).collect();
-        assert_eq!(
-            keys.len(),
-            1,
-            "seed {seed}: range {range} does not serve one key written after the heal"
-        );
-        // Its first completed write is past the bound of the heal: from the heal it fails.
-        let first_return = writes
-            .iter()
-            .filter_map(|op| op.ret)
-            .min()
-            .expect("the half completes a post-heal write");
-        let from_heal = first_return.duration_since(report.last_heal);
-        assert!(
-            from_heal > bound,
-            "seed {seed}: range {range}'s first write returned {from_heal:?} after the heal, \
-             inside the bound: not the shape this pin is for"
-        );
-        // Each write asked of it that no leader proposed is an invocation and not in the
-        // history. Read from those, seed 300 fails the bound.
-        let asked: Vec<(u64, u64, ananke_env::Instant)> = report
-            .records
-            .iter()
-            .filter(|r| r.at >= report.last_heal && r.at < first_return)
-            .filter_map(|r| match &r.event {
-                TraceEvent::ClientInvoke { client, seq, op }
-                    if op.is_write() && report.final_range_of(op.key()) == range =>
-                {
-                    Some((*client, *seq, r.at))
-                }
-                _ => None,
-            })
-            .collect();
-        let unproposed = asked
-            .iter()
-            .filter(|(client, seq, _)| {
-                !report
-                    .history
-                    .ops
-                    .iter()
-                    .any(|op| op.process == *client && op.seq == *seq)
-            })
-            .count();
-        assert_eq!(
-            unproposed, lost,
-            "seed {seed}: the writes no leader proposed before the first return moved: {asked:?}"
-        );
-        let first_asked = asked.iter().map(|(_, _, at)| *at).min().expect("asked");
-        let from_asked = first_return.duration_since(first_asked);
-        // What the reading says: the half answered within the bound of its first write in
-        // the history.
-        let recovery = report.recoveries_by_final_range()[&range];
-        let took = recovery
-            .first_completed
-            .expect("the half completed a write")
-            .duration_since(recovery.first_call.max(report.last_heal));
-        println!(
-            "seed {seed}: range {range}: {from_heal:?} from the heal, {from_asked:?} from the \
-             first write asked of it, {took:?} from its first write in the history"
-        );
-        assert!(took <= bound, "seed {seed}: the half reads {took:?}");
-        assert_eq!(
-            from_asked > bound,
-            lost > 0,
-            "seed {seed}: read from the invocations, {from_asked:?}"
-        );
-        if lost > 0 {
-            let reads = report
-                .records
-                .iter()
-                .filter(|r| r.at >= first_asked && r.at < first_return)
-                .filter(|r| match &r.event {
-                    TraceEvent::RaftRead { range: read, .. } => *read == range,
-                    _ => false,
-                })
-                .count();
-            assert!(
-                reads > 0,
-                "seed {seed}: range {range} served no read between the lost write and the first \
-                 return, so nothing here says it was live"
-            );
-        }
+        is_a_half_past_the_bound_of_the_heal(&report, range, lost);
     }
     // Seed 300's shape, and seed 105's, absent from seeds 32, 300 and 468 now: no range a split cut serves one
     // key written after the heal and returns its first post-heal write past the bound of the heal.
@@ -8670,6 +8657,120 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
              of the heal again: upgrade the pin back to its mechanism (PROPOSED D-121)"
             );
         }
+    }
+}
+
+/// The mechanism of seed 32's pin: `range` is a half of a split that answers its first write after the
+/// heal past the bound of the heal, and inside the bound of that write. `lost` writes to it were
+/// proposed by no leader before.
+// PROPOSED(D-121)
+fn is_a_half_past_the_bound_of_the_heal(report: &raft::Report, range: u64, lost: usize) {
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let seed = report.seed;
+    assert!(report.uniform(), "seed {seed} is a uniform schedule");
+    report
+        .check()
+        .unwrap_or_else(|violation| panic!("the correct node fails: {violation}"));
+    // The range is one a split cut, and it serves one key the clients wrote after the heal.
+    assert!(
+        report.records.iter().any(|r| matches!(
+            &r.event,
+            TraceEvent::RangeSplit { range: parent, right, .. }
+                if *parent == range || *right == range
+        )),
+        "seed {seed}: no split cut range {range}"
+    );
+    let writes: Vec<&ananke_sim::lin::Op> = report
+        .history
+        .ops
+        .iter()
+        .filter(|op| {
+            op.op.is_write()
+                && op.call >= report.last_heal
+                && report.final_range_of(op.op.key()) == range
+        })
+        .collect();
+    let keys: BTreeSet<&[u8]> = writes.iter().map(|op| op.op.key().as_ref()).collect();
+    assert_eq!(
+        keys.len(),
+        1,
+        "seed {seed}: range {range} does not serve one key written after the heal"
+    );
+    // Its first completed write is past the bound of the heal: from the heal it fails.
+    let first_return = writes
+        .iter()
+        .filter_map(|op| op.ret)
+        .min()
+        .expect("the half completes a post-heal write");
+    let from_heal = first_return.duration_since(report.last_heal);
+    assert!(
+        from_heal > bound,
+        "seed {seed}: range {range}'s first write returned {from_heal:?} after the heal, \
+         inside the bound: not the shape this pin is for"
+    );
+    // Each write asked of it that no leader proposed is an invocation and not in the
+    // history. Read from those, seed 300 fails the bound.
+    let asked: Vec<(u64, u64, ananke_env::Instant)> = report
+        .records
+        .iter()
+        .filter(|r| r.at >= report.last_heal && r.at < first_return)
+        .filter_map(|r| match &r.event {
+            TraceEvent::ClientInvoke { client, seq, op }
+                if op.is_write() && report.final_range_of(op.key()) == range =>
+            {
+                Some((*client, *seq, r.at))
+            }
+            _ => None,
+        })
+        .collect();
+    let unproposed = asked
+        .iter()
+        .filter(|(client, seq, _)| {
+            !report
+                .history
+                .ops
+                .iter()
+                .any(|op| op.process == *client && op.seq == *seq)
+        })
+        .count();
+    assert_eq!(
+        unproposed, lost,
+        "seed {seed}: the writes no leader proposed before the first return moved: {asked:?}"
+    );
+    let first_asked = asked.iter().map(|(_, _, at)| *at).min().expect("asked");
+    let from_asked = first_return.duration_since(first_asked);
+    // What the reading says: the half answered within the bound of its first write in
+    // the history.
+    let recovery = report.recoveries_by_final_range()[&range];
+    let took = recovery
+        .first_completed
+        .expect("the half completed a write")
+        .duration_since(recovery.first_call.max(report.last_heal));
+    println!(
+        "seed {seed}: range {range}: {from_heal:?} from the heal, {from_asked:?} from the \
+         first write asked of it, {took:?} from its first write in the history"
+    );
+    assert!(took <= bound, "seed {seed}: the half reads {took:?}");
+    assert_eq!(
+        from_asked > bound,
+        lost > 0,
+        "seed {seed}: read from the invocations, {from_asked:?}"
+    );
+    if lost > 0 {
+        let reads = report
+            .records
+            .iter()
+            .filter(|r| r.at >= first_asked && r.at < first_return)
+            .filter(|r| match &r.event {
+                TraceEvent::RaftRead { range: read, .. } => *read == range,
+                _ => false,
+            })
+            .count();
+        assert!(
+            reads > 0,
+            "seed {seed}: range {range} served no read between the lost write and the first \
+             return, so nothing here says it was live"
+        );
     }
 }
 
@@ -11067,6 +11168,7 @@ fn a_node_changes_two_of_its_ranges_at_once() {
 }
 
 use ananke_sim::r#move::collecting::{self, Leaves, Window};
+use ananke_sim::r#move::superseded::{self, Gone, Replaced};
 use ananke_sim::r#move::{self, HeldMove};
 use ananke_sim::ranges::FIRST_RANGE;
 
@@ -11086,12 +11188,12 @@ fn accepted_changes(records: &[TraceRecord]) -> Vec<Vec<u64>> {
 }
 
 /// Compares the range layer's folds over one arm of a move, check 15 among them, as
-/// [`range_folds_for_moves`] does over a sweep's. `tripped` is the one violation the arm may
-/// hold, with its words, and `None` on the correct arm.
-fn compare_moves_folds(
+/// [`range_folds_for_moves`] does over a sweep's. `tripped` are the violations that the arm has to
+/// hold, with their words, and none on the correct arm.
+fn compare_moves_folds<'a>(
     system: &str,
     (seed, records): (u64, &[TraceRecord]),
-    tripped: Option<(Fold, &str)>,
+    tripped: impl IntoIterator<Item = (Fold, &'a str)>,
 ) -> Result<(), String> {
     let found = compare_range_folds_with(seed, system, records, invariants::folded_for_moves)?;
     let expected: BTreeMap<Fold, String> = tripped
@@ -11342,7 +11444,7 @@ fn the_removal_first_move_is_caught(seed: u64, compare: bool) -> Result<(usize, 
         compare_moves_folds(
             system,
             (seed, &run.records),
-            Some((Fold::ReplicationFactor, &words)),
+            Some((Fold::ReplicationFactor, &words[..])),
         )?;
     }
     run.incoming_traffic()
@@ -11565,6 +11667,158 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
     );
 }
 
+/// What one seed of shape (b) leaves to print: what became of node 3's last configuration, and how
+/// long after the heal node 3 deleted its replica. What the checks had to judge is with it, check
+/// 13 last.
+type OutlivedCut = (Replaced, Duration, (Judged, IncomingJudged));
+
+/// Shape (b) of `sim/move.rs` on one seed, on the correct node. Node 3 asked in the cut whether it
+/// is out, and heard nothing. It kept its replica, whatever its log says. After the heal it
+/// deleted the replica once, after a majority had committed the change. Every check passed to the
+/// run's end. With `compare` the folds are compared too, and none is in violation.
+// D-229
+fn a_replaced_configuration_takes_no_replica(
+    seed: u64,
+    compare: bool,
+) -> Result<OutlivedCut, String> {
+    let system = "the correct node";
+    let run = superseded::cut_off_leader(seed, RangeVariants::correct());
+    let replaced = run.replaced()?;
+    let Gone::AfterTheHeal(late) = run.removed()? else {
+        return Err(format!(
+            "seed {seed}: node 3 deleted its replica in the cut"
+        ));
+    };
+    if replaced.asked.is_none() {
+        return Err(format!(
+            "seed {seed}: node 3 asked nobody in the cut whether it is out, so that it kept its \
+             replica says nothing"
+        ));
+    }
+    let incoming = run.checked()?;
+    if compare {
+        compare_moves_folds(system, (seed, &run.records), None)?;
+        compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
+    }
+    let judged = invariants::judged(&run.records);
+    Ok((replaced, late, (judged, incoming)))
+}
+
+/// The same under `GcBeforeRemovalCommitted`: node 3 deletes its replica in the cut, and never
+/// again. Check 14 is the verdict.
+/// Check 23 says a word too, since what the node keeps is no answer's. No other fold of the range
+/// layer does, and no Raft check. Check 14 asks for a descriptor that leaves the node out first,
+/// and then for a leader's answer. The others can have applied such a descriptor by then. So its
+/// words are the ones that the order of the two calls for, and the answer is missing on every
+/// seed. How long before the first such descriptor the deletion came, if it did.
+// D-229
+fn a_collection_on_an_append_is_caught(
+    seed: u64,
+    compare: bool,
+) -> Result<Option<Duration>, String> {
+    let system = "GcBeforeRemovalCommitted";
+    let variants = RangeVariants::of(&[RangeVariant::GcBeforeRemovalCommitted]);
+    let run = superseded::cut_off_leader(seed, variants);
+    run.replaced()?;
+    let Gone::InTheCut(early) = run.removed()? else {
+        return Err(format!(
+            "seed {seed}: under {system} node 3 kept its replica through the cut"
+        ));
+    };
+    let missing = match early {
+        Some(_) => "its preceding evidence",
+        None => "its leader's answer",
+    };
+    let evidence = format!(
+        "removal proof: node 3 removed range {FIRST_RANGE} at generation 1 as collected without \
+         {missing}"
+    );
+    let kept = format!(
+        "return after removal: node 3 left range {FIRST_RANGE} at generation 1, which no leader \
+         answered its read 0"
+    );
+    let words = [
+        (Fold::RemovalProof, &evidence[..]),
+        (Fold::ReturnAfterRemoval, &kept[..]),
+    ];
+    let said: Vec<(Fold, String)> = invariants::folded_for_moves(&run.records)
+        .ends()
+        .into_iter()
+        .filter_map(|(fold, verdict)| verdict.err().map(|words| (fold, words)))
+        .collect();
+    let expected = words.map(|(fold, words)| (fold, words.to_owned()));
+    let raft = run.raft_checks().verdict();
+    let verdict = run.check();
+    if said != expected || raft.is_err() || verdict != Err(format!("seed {seed}: {evidence}")) {
+        return Err(format!(
+            "seed {seed}: under {system} the folds in violation are {said:?}, the Raft checks \
+             said {raft:?} and the run's verdict is {verdict:?}"
+        ));
+    }
+    if compare {
+        compare_moves_folds(system, (seed, &run.records), words)?;
+        compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
+    }
+    Ok(early)
+}
+
+/// Shape (b) of `sim/move.rs` (SHARD.md §10) on every seed. X moves from node 3, its leader, to
+/// node 4. Node 3 is cut off while it alone has the configuration that leaves it out, and another
+/// leader's entry commits in that place. The correct node keeps its replica through the cut, though
+/// it asks, and deletes it once after the heal, on an answer. `GcBeforeRemovalCommitted` deletes it
+/// at once: check 14, on every seed. So the variant runs [`high_rate_share`] of the seeds and the
+/// correct node all of them. On the seeds the tier compares, each arm compares every fold of the
+/// range layer at eight prefixes, and the Raft checks too.
+// D-229
+#[test]
+fn a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told() {
+    let (seeds, share) = (seeds(), high_rate_share());
+    let compared = range_folds_compared();
+    type Early = Option<Option<Duration>>;
+    let outcomes: Vec<Result<(OutlivedCut, Early), String>> = sweep(seeds, |seed| {
+        let compare = seed < compared;
+        let kept = a_replaced_configuration_takes_no_replica(seed, compare)?;
+        let early = (seed < share).then(|| a_collection_on_an_append_is_caught(seed, compare));
+        Ok((kept, early.transpose()?))
+    });
+    let failed: Vec<Result<(), String>> = outcomes
+        .iter()
+        .map(|outcome| outcome.as_ref().map(|_| ()).map_err(Clone::clone))
+        .collect();
+    if let Err(violation) = verdict(&failed) {
+        panic!("{violation}");
+    }
+    let runs: Vec<(OutlivedCut, Early)> = outcomes.into_iter().flatten().collect();
+    let shapes = || runs.iter().map(|((replaced, ..), _)| replaced);
+    println!(
+        "move (b): {seeds} seeds, a cut of {:?}: node 3 led on for {}. The entry in the place of \
+         its own committed {} after the cut, on {} seeds by the first leader after it. Node 3 \
+         asked whether it is out {} after the cut, and deleted its replica {} after the heal",
+        superseded::stretch(),
+        spread(shapes().filter_map(|replaced| replaced.led_on)),
+        spread(shapes().map(|replaced| replaced.after)),
+        shapes().filter(|replaced| replaced.by_the_first).count(),
+        spread(shapes().filter_map(|replaced| replaced.asked)),
+        spread(runs.iter().map(|((_, late, _), _)| *late)),
+    );
+    let (mut judged, mut incoming) = (Judged::default(), IncomingJudged::default());
+    for ((.., judged_here), _) in &runs {
+        judged += judged_here.0;
+        incoming += judged_here.1;
+    }
+    println!("move (b): the correct node: {judged}");
+    println!("move (b): the correct node: {incoming}");
+    let early: Vec<Duration> = runs.iter().filter_map(|(_, early)| (*early)?).collect();
+    println!(
+        "move (b): GcBeforeRemovalCommitted: check 14 on all of {share} seeds, and check 23. On {} \
+         node 3 deleted its replica before any replica applied a descriptor that leaves it out, by \
+         {}. On the other {} only the answer was missing",
+        early.len(),
+        spread(early.iter().copied()),
+        share.min(seeds) - early.len() as u64,
+    );
+}
+
 /// Shape (c) of `sim/move.rs` on one seed, on the correct node: what the crash's window held,
 /// once every check passed to the run's end, the removal was traced at its switch and the start
 /// after the crash stated no replica of X. What the checks had to judge is with it, check 13
@@ -11741,4 +11995,556 @@ fn both_ways(traffic: impl Iterator<Item = (usize, usize)>) -> usize {
     traffic
         .filter(|(dropped, delivered)| *dropped > 0 && *delivered > 0)
         .count()
+}
+
+use ananke_sim::r#move::replaying::{Did, ReplayedSplit, replay_a_split};
+
+/// What check 8 says of node 4's right half in `run`, up to the reference: node 4 was no voter of
+/// X at the split.
+// D-228
+fn made_by_no_voter(run: &ReplayedSplit) -> Result<String, String> {
+    let learner = run.learner()?;
+    Ok(format!(
+        "one owner per key: node 4 made right half {} at range {FIRST_RANGE}'s split at index {}, \
+         where the voters of range {FIRST_RANGE} were [1, 2, 3] (",
+        learner.right, learner.split
+    ))
+}
+
+/// A move of X just after X has split (`sim/move.rs`): node 4 is fed a checkpoint from before the
+/// split and applies the split, at whose index it is no voter yet. The correct node deletes the
+/// right half's keys there and makes no replica, and passes every check. The range layer's folds
+/// are compared one by one too, on [`range_folds_compared`]'s seeds, and none is in violation.
+// D-228
+#[test]
+fn a_learner_that_replays_a_split_deletes_the_right_half_and_makes_none() {
+    let (seeds, compared) = (seeds(), range_folds_compared());
+    let outcomes = sweep(seeds, |seed| -> Result<IncomingJudged, String> {
+        let run = replay_a_split(seed, RangeVariants::correct());
+        let incoming = run.check()?;
+        let learner = run.learner()?;
+        let right = Did {
+            deleted: true,
+            made: false,
+        };
+        if learner.did != right || incoming.voters != 1 {
+            return Err(format!("seed {seed}: node 4: {learner:?}, and {incoming}"));
+        }
+        if seed < compared {
+            let system = "the correct node on a replayed split";
+            compare_moves_folds(system, (seed, &run.records), None)?;
+        }
+        Ok(incoming)
+    });
+    let mut incoming = IncomingJudged::default();
+    for outcome in outcomes {
+        incoming += outcome.unwrap_or_else(|why| panic!("{why}"));
+    }
+    println!("move, the replayed split: {seeds} seeds, node 4 made no right half; {incoming}");
+}
+
+/// Check 8's clause on a node that is no voter, against `SplitCreatesRightOnNonVoter` (SHARD.md
+/// §10, §12) on the same run: node 4 makes the right half and deletes nothing. The clause is the
+/// first violation of the run on every seed, and on [`range_folds_compared`]'s seeds the only fold
+/// of the range layer in violation.
+// D-228
+#[test]
+fn a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8() {
+    let (seeds, compared) = (high_rate_share(), range_folds_compared());
+    let variant = RangeVariants::of(&[RangeVariant::SplitCreatesRightOnNonVoter]);
+    let outcomes = sweep(seeds, |seed| -> Result<(), String> {
+        let system = "SplitCreatesRightOnNonVoter";
+        let run = replay_a_split(seed, variant);
+        let learner = run.learner()?;
+        let wrong = Did {
+            deleted: false,
+            made: true,
+        };
+        let caught = format!("seed {seed}: {}", made_by_no_voter(&run)?);
+        let said = run.check().map(|_| ());
+        let words = match &said {
+            Err(why) if learner.did == wrong && why.starts_with(&caught) => {
+                why.trim_start_matches(&format!("seed {seed}: ")).to_owned()
+            }
+            _ => return Err(format!("seed {seed}: {system}: {learner:?}, and {said:?}")),
+        };
+        if seed < compared {
+            let tripped = Some((Fold::NonVoterSplit, words.as_str()));
+            compare_moves_folds(system, (seed, &run.records), tripped)?;
+        }
+        Ok(())
+    });
+    if let Err(violation) = verdict(&outcomes) {
+        panic!("{violation}");
+    }
+    println!("move, the replayed split: {seeds} seeds, the variant caught by check 8 on every one");
+}
+
+// --- Trial only, never merged: the searches of the audit of the pins (group B).
+
+fn pins_number(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |n| n.parse().expect("a number"))
+}
+
+fn pins_cut(text: &str, most: usize) -> String {
+    text.chars()
+        .take(most)
+        .collect::<String>()
+        .replace('\n', " ")
+}
+
+/// Nothing where `what` runs to its end, and what it said where it panics.
+fn pins_fails(what: impl FnOnce()) -> Option<String> {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(what)).err()?;
+    let said = caught
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| caught.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    Some(pins_cut(&said, 260))
+}
+
+fn pins_search(what: &str, count: u64, run: impl Fn(u64) -> Vec<String> + Sync + Send) {
+    let from = pins_number("FROM", 0);
+    std::panic::set_hook(Box::new(|_| {}));
+    let found = sweep(count, |n| (from + n, run(from + n)));
+    for (seed, said) in &found {
+        for line in said {
+            println!("PIN|{what}|{seed}|{line}");
+        }
+    }
+    println!("PIN|{what}|runs {} from {from}", found.len());
+}
+
+/// The first record that differs, with the one before it.
+fn pins_first(what: &str, seed: u64, before: &[TraceRecord], now: &[TraceRecord]) {
+    let show = |r: Option<&TraceRecord>| {
+        r.map_or("the end".to_owned(), |r| {
+            format!(
+                "{:?} {:?} {}",
+                r.at,
+                r.node,
+                pins_cut(&format!("{:?}", r.event), 170)
+            )
+        })
+    };
+    match before.iter().zip(now).position(|(a, b)| a != b) {
+        None => println!(
+            "PIN|first|{what} {seed}|the same run, {} and {} records",
+            before.len(),
+            now.len()
+        ),
+        Some(at) => println!(
+            "PIN|first|{what} {seed}|record {at} of {} and {}; both had {}; BEFORE {}; NOW {}",
+            before.len(),
+            now.len(),
+            show(at.checked_sub(1).and_then(|at| before.get(at))),
+            show(before.get(at)),
+            show(now.get(at))
+        ),
+    }
+}
+
+fn pins_splits(records: &[TraceRecord]) -> BTreeSet<(u64, u64, u64)> {
+    records
+        .iter()
+        .filter_map(|r| match r.event {
+            TraceEvent::RangeSplit {
+                range,
+                right,
+                index,
+                ..
+            } => Some((range, right, index)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pins_said_of_a_correct(report: &raft::Report) -> Vec<String> {
+    let mut said = Vec::new();
+    let seed = report.seed;
+    if let Err(why) = checked(report) {
+        said.push(format!("FAILS {}", pins_cut(&why, 300)));
+    }
+    let checker = invariants::folded(&report.records);
+    for voter in checker.owners().installed_voters() {
+        let node = u32::try_from(voter.node).expect("small");
+        let pin: RightHalfPin = (seed, node, voter.parent, voter.index, voter.right);
+        match pins_fails(|| gets_its_right_half_through_its_placeholder(pin, report)) {
+            None => {
+                let planted =
+                    without_the_right_half(&report.records, node, voter.parent, voter.right);
+                let words = invariants::folded(&planted).verdict_of(Fold::RightHalf);
+                said.push(format!(
+                    "RIGHT {pin:?}, planted as pinned: {}",
+                    words == Err(right_half_pinned_words(pin))
+                ));
+            }
+            Some(why) => said.push(format!("RIGHT-NOT {pin:?} {why}")),
+        }
+    }
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let cut: BTreeSet<u64> = pins_splits(&report.records)
+        .into_iter()
+        .flat_map(|(range, right, _)| [range, right])
+        .collect();
+    for range in cut {
+        let first = report
+            .history
+            .ops
+            .iter()
+            .filter(|op| {
+                op.op.is_write()
+                    && op.call >= report.last_heal
+                    && report.final_range_of(op.op.key()) == range
+            })
+            .filter_map(|op| op.ret)
+            .min();
+        let late = first.is_some_and(|first| first.duration_since(report.last_heal) > bound);
+        if !late || !report.uniform() {
+            continue;
+        }
+        let mut why = None;
+        for lost in 0..3 {
+            why = pins_fails(|| is_a_half_past_the_bound_of_the_heal(report, range, lost));
+            if why.is_none() {
+                said.push(format!("IDLE range {range} lost {lost}"));
+                break;
+            }
+        }
+        if let Some(why) = why {
+            said.push(format!("IDLE-NOT range {range} {why}"));
+        }
+    }
+    let held = report.timer_gaps_held_by_a_live_install();
+    if !held.is_empty() {
+        let why = pins_fails(|| is_a_live_installs_hold(report));
+        said.push(format!(
+            "{} {} held, server {} range {} since {:?} at {:?} {}",
+            if why.is_none() { "HOLD" } else { "HOLD-NOT" },
+            held.len(),
+            held[0].server,
+            held[0].range,
+            held[0].since,
+            held[0].at,
+            why.unwrap_or_default()
+        ));
+    }
+    for (node, right) in refused_beside_a_split(report) {
+        for after in [false, true] {
+            let mut found = None;
+            let why =
+                pins_fails(|| found = Some(made_once_beside_a_refusal(report, node, right, after)));
+            if let (None, Some((at, index))) = (why, found) {
+                said.push(format!(
+                    "REFUSED node {node} range {right} {} its split at {index}, at {at:?}",
+                    if after { "after" } else { "before" }
+                ));
+            }
+        }
+    }
+    said
+}
+
+fn pins_said_of_a_shared(report: &raft::Report, all: bool) -> Vec<String> {
+    let mut said = Vec::new();
+    if let Err(why) = invariants::folded(&report.records).verdict_of(Fold::InstalledState) {
+        said.push(format!("CHECK24 {}", pins_cut(&why, 300)));
+    }
+    let tails = keys_with_only_a_tail(report);
+    let mut by_range: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+    for key in &tails {
+        let range = report.final_range_of(&bytes::Bytes::from(key.clone().into_bytes()));
+        by_range.entry(range).or_default().push(key);
+    }
+    if all {
+        said.push(format!(
+            "TAILS {by_range:?} uniform {} wedged {} splits {:?} verdict {}",
+            report.uniform(),
+            wedged(report),
+            pins_splits(&report.records),
+            pins_cut(&format!("{:?}", report.check()), 200)
+        ));
+    }
+    if !report.uniform() || tails.is_empty() || !wedged(report) {
+        return said;
+    }
+    for (range, keys) in &by_range {
+        if pins_fails(|| is_a_wedge_the_true_end_alone_would_excuse(report, keys, *range)).is_some()
+        {
+            continue;
+        }
+        if pins_fails(|| the_read_bound_reports_the_wedge_of_a_whole_range(report, *range))
+            .is_none()
+        {
+            said.push(format!("WHOLE range {range} keys {keys:?}"));
+        }
+        for at in splits_of(report, *range) {
+            if pins_fails(|| a_live_sibling_would_have_excused_the_wedge(report, *range, &at))
+                .is_none()
+            {
+                said.push(format!("HALF range {range} at {at} keys {keys:?}"));
+            }
+        }
+    }
+    said
+}
+
+fn pins_shared_run(seed: u64, cores: Variants, node: NodeVariants) -> raft::Report {
+    raft::run_on_the_node(seed, cores, node, RangeVariants::correct())
+}
+
+fn pins_number_after(words: &str, after: &str) -> Option<u64> {
+    let (_, rest) = words.split_once(after)?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn pins_said_of_an_older(mut report: raft::Report) -> Vec<String> {
+    let Some(shape) = older_table(&report) else {
+        return Vec::new();
+    };
+    let words = invariants::folded(&report.records)
+        .verdict_of(Fold::InstalledState)
+        .expect_err("the shape has a verdict");
+    let (term, keys) = (
+        pins_number_after(&words, " of term ").unwrap_or(0),
+        pins_number_after(&words, " and holds ").unwrap_or(0),
+    );
+    let seed = report.seed;
+    let why = pins_fails(|| {
+        check_24_names_an_older_table(&mut report, shape.install, shape.older, (term, keys));
+    });
+    let stands = correct(seed);
+    vec![format!(
+        "OLDER {:?} older {} takes {:?} term {term} keys {keys} holds {why:?}, the correct node {:?} with {} installs compared; {}",
+        shape.install,
+        shape.older,
+        shape.takes,
+        stands.check().err().map(|why| pins_cut(&why, 100)),
+        invariants::installs_compared(&stands.records).len(),
+        pins_cut(&words, 200)
+    )]
+}
+
+fn pins_said_of_the_last(report: &raft::Report) -> Vec<String> {
+    let Err(words) = checked(report) else {
+        return Vec::new();
+    };
+    if mechanism(&words) != "state machine safety"
+        || !words.contains("recovered an applied index")
+        || !words.contains("its log does not hold")
+    {
+        return vec![format!("OTHER {}", pins_cut(&words, 200))];
+    }
+    let number = |after: &str| pins_number_after(&words, after).unwrap_or(0);
+    let (server, applied) = (number("server "), number("applied index of "));
+    let (range, unheld) = (number("in group "), number("does not hold index "));
+    let recovered = |records: &[TraceRecord]| {
+        records.iter().rev().find_map(|record| match record.event {
+            TraceEvent::RaftRecovered {
+                server: s,
+                range: g,
+                applied,
+                last_index,
+                ..
+            } if (s, g) == (server, range) => Some((applied, last_index)),
+            _ => None,
+        })
+    };
+    let Some(crash) = report.records.iter().rposition(|record| {
+        matches!(record.event, TraceEvent::NodeCrashed { node } if u64::from(node.get()) == server)
+    }) else {
+        return vec![format!("LAST-NOT no crash {}", pins_cut(&words, 200))];
+    };
+    let (before, after) = (
+        recovered(&report.records[..crash]).unwrap_or((0, 0)),
+        recovered(&report.records[crash..]).unwrap_or((0, 0)),
+    );
+    let mut others: BTreeMap<u64, (u64, bool)> = BTreeMap::new();
+    for record in &report.records[crash..] {
+        if let TraceEvent::RaftSnapshot {
+            server: s,
+            range: g,
+            last_index,
+            taken,
+            ..
+        } = record.event
+            && s == server
+            && g != range
+        {
+            others.entry(g).or_insert((last_index, taken));
+        }
+    }
+    let crashed = report.records[crash].at.as_nanos();
+    let crashed = u64::try_from(crashed).expect("a run is short");
+    let pin = SwitchWithoutRepair {
+        server,
+        range,
+        crashed,
+        before,
+        after,
+        unheld,
+        others: &[],
+    };
+    let why = pins_fails(|| restarts_onto_a_switch_without_its_repair(report, pin));
+    vec![format!(
+        "LAST {pin:?} others {others:?} applied {applied} aimed {} holds {why:?}",
+        report.aimed_installs
+    )]
+}
+
+#[test]
+fn pins_correct_search() {
+    pins_search("correct", pins_number("COUNT", 5000), |seed| {
+        pins_said_of_a_correct(&correct(seed))
+    });
+}
+
+#[test]
+fn pins_shared_search() {
+    pins_search("shared", pins_number("COUNT", 3000), |seed| {
+        pins_said_of_a_shared(&buggy(seed, Variant::SharedSnapshotDir), false)
+    });
+}
+
+#[test]
+fn pins_older_search() {
+    pins_search("older", pins_number("OLDER", 5000), |seed| {
+        let node = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
+        pins_said_of_an_older(pins_shared_run(
+            seed,
+            Variant::SharedSnapshotDir.into(),
+            node,
+        ))
+    });
+}
+
+#[test]
+fn pins_meta_search() {
+    pins_search("meta", pins_number("COUNT", 1000), |seed| {
+        let records = node_records(seed, &[RangeVariant::MetaOverwritesByArrival]);
+        let words = invariants::folded(&records).verdict_of(Fold::MetaNeverGoesBack);
+        words
+            .err()
+            .map(|why| format!("CHECK16 {}", pins_cut(&why, 260)))
+            .into_iter()
+            .collect()
+    });
+}
+
+#[test]
+fn pins_last_search() {
+    pins_search("last", pins_number("COUNT", 1000), |seed| {
+        pins_said_of_the_last(&buggy(seed, Variant::SnapshotWithoutCurrentLast))
+    });
+}
+
+/// What the old seeds do now, and the first record that differs from the run before D-231.
+#[test]
+fn pins_old_node() {
+    std::panic::set_hook(Box::new(|_| {}));
+    for seed in [
+        2388, 538, 32, 300, 468, 612, 8, 47, 568, 89, 394, 604, 12, 1684, 3478,
+    ] {
+        let now = correct(seed);
+        println!(
+            "PIN|old correct|{seed}|splits {:?}|{:?}",
+            pins_splits(&now.records),
+            pins_said_of_a_correct(&now)
+        );
+        let before = buggy(seed, before_d231(Variants::default()));
+        println!(
+            "PIN|before correct|{seed}|splits {:?}|{:?}",
+            pins_splits(&before.records),
+            pins_said_of_a_correct(&before)
+        );
+        pins_first("correct", seed, &before.records, &now.records);
+    }
+    let created: Vec<String> = correct(47)
+        .records
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.event,
+                TraceEvent::RangeCreated { .. } | TraceEvent::RaftSnapshotStartOver { .. }
+            )
+        })
+        .map(|r| {
+            format!(
+                "{:?} {:?} {}",
+                r.at,
+                r.node,
+                pins_cut(&format!("{:?}", r.event), 130)
+            )
+        })
+        .collect();
+    println!("PIN|old 47|{created:?}");
+    let shared: Variants = Variant::SharedSnapshotDir.into();
+    for seed in [204, 8, 20, 52, 12, 76] {
+        let now = buggy(seed, shared);
+        println!(
+            "PIN|old shared|{seed}|{:?}",
+            pins_said_of_a_shared(&now, true)
+        );
+        let before = buggy(seed, before_d231(shared));
+        println!(
+            "PIN|before shared|{seed}|{:?}",
+            pins_said_of_a_shared(&before, true)
+        );
+        pins_first("shared", seed, &before.records, &now.records);
+    }
+    let old = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
+    for seed in [1684, 1959, 3478] {
+        let (now, before) = (
+            pins_shared_run(seed, shared, old),
+            pins_shared_run(seed, before_d231(shared), old),
+        );
+        println!(
+            "PIN|old older|{seed}|{:?}|{}",
+            older_table(&now),
+            pins_cut(&format!("{:?}", now.check()), 200)
+        );
+        println!(
+            "PIN|before older|{seed}|{:?}|{}",
+            older_table(&before),
+            pins_cut(&format!("{:?}", before.check()), 200)
+        );
+        pins_first("older", seed, &before.records, &now.records);
+    }
+    for seed in [15, 327, 12, 30, 20] {
+        let taken = RangeVariants::of(&[RangeVariant::MetaOverwritesByArrival]);
+        let run = |cores: Variants| {
+            raft::run_on_the_node(seed, cores, NodeVariants::correct(), taken).records
+        };
+        let (now, before) = (
+            run(Variants::default()),
+            run(before_d231(Variants::default())),
+        );
+        for (when, records) in [("old", &now), ("before", &before)] {
+            println!(
+                "PIN|{when} meta|{seed}|splits {:?}|{}",
+                pins_splits(records),
+                pins_cut(
+                    &format!(
+                        "{:?}",
+                        invariants::folded(records).verdict_of(Fold::MetaNeverGoesBack)
+                    ),
+                    260
+                )
+            );
+        }
+        pins_first("meta", seed, &before, &now);
+    }
+    let last: Variants = Variant::SnapshotWithoutCurrentLast.into();
+    let (now, before) = (buggy(12, last), buggy(12, before_d231(last)));
+    println!("PIN|old last|12|{:?}", pins_said_of_the_last(&now));
+    println!(
+        "PIN|before last|12|{:?}|{}",
+        pins_said_of_the_last(&before),
+        pins_cut(&format!("{:?}", checked(&before)), 200)
+    );
+    pins_first("last", 12, &before.records, &now.records);
 }

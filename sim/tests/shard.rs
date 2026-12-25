@@ -1183,6 +1183,25 @@ const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client wri
 const UNWRITTEN_PINNED: u64 = 868;
 const LATE_PINNED: u64 = 925;
 
+/// Whether the seed's schedule is uniform, and what the write bound says of such a run under
+/// `ClientIgnoresMismatch`, taken to its end.
+// D-113
+fn write_bound_under_a_client_that_ignores_a_mismatch(seed: u64) -> (bool, Option<String>) {
+    let report = shard::run_to_the_end(
+        seed,
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::of(&[RangeVariant::ClientIgnoresMismatch]),
+    );
+    let uniform = report.checked.uniform();
+    (
+        uniform,
+        uniform
+            .then(|| report.checked.liveness_by_final_range().err())
+            .flatten(),
+    )
+}
+
 /// §10's second catch of `ClientIgnoresMismatch`, "the liveness bound a client that never
 /// converges": the write bound read on the uniform seeds, each run taken to its end since check
 /// 17 would otherwise stop it first. A client that resends to the range it knew gets nothing
@@ -1210,21 +1229,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
     } else {
         share()
     };
-    let bound = |seed| {
-        let report = shard::run_to_the_end(
-            seed,
-            Variants::default(),
-            NodeVariants::correct(),
-            RangeVariants::of(&[RangeVariant::ClientIgnoresMismatch]),
-        );
-        let uniform = report.checked.uniform();
-        (
-            uniform,
-            uniform
-                .then(|| report.checked.liveness_by_final_range().err())
-                .flatten(),
-        )
-    };
+    let bound = write_bound_under_a_client_that_ignores_a_mismatch;
     // D-221: each arm on its pin, at every tier.
     for (seed, words) in [
         (UNWRITTEN_PINNED, NO_WRITE_COMPLETED),
@@ -2372,6 +2377,19 @@ fn pinned_of(
     )
 }
 
+/// The cores of a pin's run whose seed was found before D-231, and on all that came before it: what
+/// D-231 changed is off, and nothing else.
+// D-231
+fn before_d231(cores: impl Into<Variants>) -> Variants {
+    [
+        Variant::ConfirmedReadWaitsForSuccess,
+        Variant::JointEntryBesideAnOpenFence,
+        Variant::LostStoreEndsTheOpenRound,
+    ]
+    .iter()
+    .fold(cores.into(), |set, variant| set.with(*variant))
+}
+
 /// D-195: the node set a pin's seed was found on: a node with no replica of a range drops a
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
@@ -2507,12 +2525,19 @@ fn seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands() {
                     .any(|empty| empty.restarted.is_some())
         },
     );
+    a_new_runs_empty_block_refuses_a_split(&report, 1);
+}
+
+/// The mechanism of seed 286's pin: the one `NoRangeId` of the run is `node`'s, on a new run of it
+/// that no block was granted to yet.
+// D-113
+fn a_new_runs_empty_block_refuses_a_split(report: &shard::Report, node: u64) {
     report.check().unwrap();
     assert!(report.refusals().is_empty(), "no store refused");
     let empties = report.no_range_ids();
     assert_eq!(empties.len(), 1, "one `NoRangeId`: {empties:?}");
     let empty = empties[0];
-    assert_eq!(empty.node, 1);
+    assert_eq!(empty.node, node);
     assert!(empty.restarted.is_some(), "its node restarted before it");
     assert!(!empty.leased_since_restart, "no block granted since then");
     assert!(
@@ -3562,8 +3587,24 @@ fn caught_by_its_vote(report: &shard::Report, node: u64, range: u64) {
 // D-225: re-pinned from seed 329, and on the correct node again.
 #[test]
 fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
-    let (seed, node, parent, right, split) = (313, 3, 2, 13, 101);
-    let correct = pinned(seed);
+    a_restart_restates_a_quarantine_taken_at_a_split(313, Variants::default(), 3, (2, 13, 101));
+}
+
+/// The mechanism of seed 313's pin, on a run with these numbers: the node, and the split of `parent`
+/// at `split` that makes `right`.
+// D-130
+fn a_restart_restates_a_quarantine_taken_at_a_split(
+    seed: u64,
+    cores: Variants,
+    node: u64,
+    (parent, right, split): (u64, u64, u64),
+) {
+    let correct = pinned_of(
+        seed,
+        cores,
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -3638,7 +3679,7 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 
     let variant = pinned_of(
         seed,
-        Variants::default(),
+        cores,
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
         RangeVariants::correct(),
     );
@@ -3691,9 +3732,19 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 // D-225: re-pinned from seed 68, and on the correct node again.
 #[test]
 fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too() {
-    let (seed, node) = (300, 2);
-    // The links, in order: the parent on the node, the right half it makes and the split's index.
     let chain = [(2, 35, 112), (35, 19, 214), (19, 20, 245)];
+    a_chain_of_splits_carries_a_quarantine_down(300, Variants::default(), 2, chain);
+}
+
+/// The mechanism of seed 300's pin, on a run with these numbers: the node, and the links in order,
+/// each the parent on the node, the right half it makes and the split's index.
+// D-130
+fn a_chain_of_splits_carries_a_quarantine_down(
+    seed: u64,
+    cores: Variants,
+    node: u64,
+    chain: [(u64, u64, u64); 3],
+) {
     let made_on = |record: &TraceRecord, parent: u64, right: u64, split: u64| {
         node_of(record) == Some(node)
             && matches!(record.event, TraceEvent::RangeCreated {
@@ -3708,7 +3759,12 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
         matches!(record.event, TraceEvent::RaftVote { server, range, granted: true, .. }
             if server == node && range == right)
     };
-    let correct = pinned(seed);
+    let correct = pinned_of(
+        seed,
+        cores,
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -3727,8 +3783,8 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
     );
     let reseeded = at(
         refused,
-        "range 2 marked again",
-        &|record| matches!(record.event, TraceEvent::RaftReseeded { server, range: 2 } if server == node),
+        "the first parent marked again",
+        &|record| matches!(record.event, TraceEvent::RaftReseeded { server, range } if server == node && range == chain[0].0),
     );
     let mut from = reseeded;
     let mut made_at = Vec::new();
@@ -3799,7 +3855,7 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
 
     let variant = pinned_of(
         seed,
-        Variants::default(),
+        cores,
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
         RangeVariants::correct(),
     );
@@ -4662,8 +4718,13 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
 // D-225: re-pinned from seed 992, on the sweep's schedule and the correct node.
 #[test]
 fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
-    let seed = 156;
-    let on = |range| shard::run_of(seed, Variants::default(), NodeVariants::correct(), range);
+    a_retry_refused_once_the_refill_lands_takes_no_effect(156, Variants::default());
+}
+
+/// The mechanism of seed 156's pin, on `seed` with these cores.
+// PROPOSED(D-137)
+fn a_retry_refused_once_the_refill_lands_takes_no_effect(seed: u64, cores: Variants) {
+    let on = |range| shard::run_of(seed, cores, NodeVariants::correct(), range);
     let report = on(RangeVariants::of(&[RangeVariant::RefusedAfterRefill]));
     let asked = report.retries_asked();
     let retried = asked
@@ -5233,4 +5294,284 @@ fn seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replic
 
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+// --- Trial only, never merged: the searches of the audit of the pins (group B).
+
+fn pins_number(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |n| n.parse().expect("a number"))
+}
+
+fn pins_cut(text: &str, most: usize) -> String {
+    text.chars()
+        .take(most)
+        .collect::<String>()
+        .replace('\n', " ")
+}
+
+/// Nothing where `what` runs to its end, and what it said where it panics.
+fn pins_fails(what: impl FnOnce()) -> Option<String> {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(what)).err()?;
+    let said = caught
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| caught.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    Some(pins_cut(&said, 260))
+}
+
+fn pins_search(what: &str, count: u64, run: impl Fn(u64) -> Vec<String> + Sync + Send) {
+    let from = pins_number("FROM", 0);
+    std::panic::set_hook(Box::new(|_| {}));
+    let found = sweep(count, |n| (from + n, run(from + n)));
+    for (seed, said) in &found {
+        for line in said {
+            println!("PIN|{what}|{seed}|{line}");
+        }
+    }
+    println!("PIN|{what}|runs {} from {from}", found.len());
+}
+
+/// The first record that differs, with the one before it.
+fn pins_first(what: &str, seed: u64, before: &[TraceRecord], now: &[TraceRecord]) {
+    let show = |r: Option<&TraceRecord>| {
+        r.map_or("the end".to_owned(), |r| {
+            format!(
+                "{:?} {:?} {}",
+                r.at,
+                r.node,
+                pins_cut(&format!("{:?}", r.event), 170)
+            )
+        })
+    };
+    match before.iter().zip(now).position(|(a, b)| a != b) {
+        None => println!(
+            "PIN|first|{what} {seed}|the same run, {} and {} records",
+            before.len(),
+            now.len()
+        ),
+        Some(at) => println!(
+            "PIN|first|{what} {seed}|record {at} of {} and {}; both had {}; BEFORE {}; NOW {}",
+            before.len(),
+            now.len(),
+            show(at.checked_sub(1).and_then(|at| before.get(at))),
+            show(before.get(at)),
+            show(now.get(at))
+        ),
+    }
+}
+
+fn pins_said_of_a_plain(report: &shard::Report) -> Vec<String> {
+    let mut said = Vec::new();
+    let seed = report.seed;
+    let cores = Variants::default();
+    if let Err(why) = report.check() {
+        said.push(format!("FAILS {}", pins_cut(&why, 300)));
+    }
+    let empties = report.no_range_ids();
+    if report.refusals().is_empty() && empties.iter().any(|empty| empty.restarted.is_some()) {
+        let why = pins_fails(|| a_new_runs_empty_block_refuses_a_split(report, empties[0].node));
+        said.push(format!(
+            "EMPTY {} on node {} holds {why:?}",
+            empties.len(),
+            empties[0].node
+        ));
+    }
+    let excused = report.meta_lags_excused();
+    if !excused.is_empty() {
+        let halves = report.right_halves();
+        let decides = report.meta_converges_without_the_exception().err();
+        said.push(format!(
+            "EXCUSED decides {:?} refused {:?} {}",
+            decides.map(|why| pins_cut(&why, 160)),
+            report
+                .refusals()
+                .iter()
+                .map(|(node, _)| *node)
+                .collect::<Vec<_>>(),
+            excused
+                .iter()
+                .map(|lag| format!("{lag:?} {:?}", halves[&lag.range]))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    // The splits' applies on the node whose store was refused, after that.
+    let records = report.records();
+    let refused = report.refusals();
+    let [(node, _)] = refused[..] else {
+        return said;
+    };
+    let lost = records
+        .iter()
+        .position(|r| matches!(r.event, TraceEvent::RaftRefused { server, .. } if server == node))
+        .expect("the refusal is traced");
+    let crashes: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .skip(lost)
+        .filter(|(_, r)| matches!(r.event, TraceEvent::NodeCrashed { node: gone } if u64::from(gone.get()) == node))
+        .map(|(at, _)| at)
+        .collect();
+    let made: Vec<(usize, (u64, u64, u64))> = records
+        .iter()
+        .enumerate()
+        .skip(lost)
+        .filter(|(_, r)| node_of(r) == Some(node))
+        .filter_map(|(at, r)| match r.event {
+            TraceEvent::RangeCreated {
+                range,
+                cause: RangeCause::Split,
+                parent: Some(of),
+                floor_index,
+                ..
+            } => Some((at, (of, range, floor_index))),
+            _ => None,
+        })
+        .collect();
+    let quarantined = |at: usize, right: u64, split: u64| {
+        records[at..].iter().any(|r| {
+            matches!(r.event, TraceEvent::RaftRecovered { server, range, applied, state: RecoveredAs::Quarantined, .. }
+                if server == node && range == right && applied == split)
+        })
+    };
+    let made: Vec<_> = made
+        .into_iter()
+        .filter(|(at, (_, right, split))| quarantined(*at, *right, *split))
+        .collect();
+    if !made.is_empty() {
+        said.push(format!(
+            "QUARANTINED node {node} made {:?} crashes after {}",
+            made.iter().map(|m| m.1).collect::<Vec<_>>(),
+            crashes.len()
+        ));
+    }
+    for (at, split) in &made {
+        if crashes.iter().any(|crash| crash > at) {
+            let why = pins_fails(|| {
+                a_restart_restates_a_quarantine_taken_at_a_split(seed, cores, node, *split)
+            });
+            said.push(format!(
+                "RESTATES node {node} split {split:?} holds {why:?}"
+            ));
+        }
+    }
+    for (_, first) in &made {
+        for (_, second) in made.iter().filter(|(_, second)| second.0 == first.1) {
+            for (_, third) in made.iter().filter(|(_, third)| third.0 == second.1) {
+                let chain = [*first, *second, *third];
+                let why = pins_fails(|| {
+                    a_chain_of_splits_carries_a_quarantine_down(seed, cores, node, chain)
+                });
+                said.push(format!("CHAIN node {node} {chain:?} holds {why:?}"));
+            }
+        }
+    }
+    said
+}
+
+#[test]
+fn pins_plain_search() {
+    pins_search("plain", pins_number("COUNT", 8000), |seed| {
+        pins_said_of_a_plain(&pinned(seed))
+    });
+}
+
+#[test]
+fn pins_refill_search() {
+    pins_search("refill", pins_number("COUNT", 5000), |seed| {
+        let ranges = RangeVariants::of(&[RangeVariant::RefusedAfterRefill]);
+        let report = shard::run_of(seed, Variants::default(), NodeVariants::correct(), ranges);
+        let asked = report.retries_asked();
+        let Some(retried) = asked
+            .iter()
+            .find(|r| r.refusal == Some(SplitRefusal::NotLive))
+        else {
+            return Vec::new();
+        };
+        let why = pins_fails(|| {
+            a_retry_refused_once_the_refill_lands_takes_no_effect(seed, Variants::default())
+        });
+        vec![format!(
+            "REFILL range {} key {:?} refused {:?} ended {:?} holds {why:?}",
+            retried.range, retried.key, retried.refused, retried.ended
+        )]
+    });
+}
+
+#[test]
+fn pins_bound_search() {
+    pins_search("bound", pins_number("COUNT", 3000), |seed| {
+        let (uniform, why) = write_bound_under_a_client_that_ignores_a_mismatch(seed);
+        let mut said: Vec<String> = why
+            .map(|why| format!("BOUND {}", pins_cut(&why, 200)))
+            .into_iter()
+            .collect();
+        if uniform && said.is_empty() && [257, 868, 925].contains(&seed) {
+            said.push("BOUND-NOT".to_owned());
+        }
+        said
+    });
+}
+
+/// What the old seeds do now, and the first record that differs from the run before D-231.
+#[test]
+fn pins_old_shard() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let correct = || (NodeVariants::correct(), RangeVariants::correct());
+    for seed in [286, 300, 313, 2272, 7949] {
+        let (node, range) = correct();
+        let now = pinned(seed);
+        let before = pinned_of(seed, before_d231(Variants::default()), node, range);
+        for (when, report) in [("old", &now), ("before", &before)] {
+            println!(
+                "PIN|{when} plain|{seed}|refused {:?} empties {:?} retried {:?} without {:?}|{:?}",
+                report
+                    .refusals()
+                    .iter()
+                    .map(|(node, why)| (*node, pins_cut(why, 60)))
+                    .collect::<Vec<_>>(),
+                report.no_range_ids(),
+                report.driver.retried,
+                report.meta_converges_without_the_exception(),
+                pins_said_of_a_plain(report)
+            );
+        }
+        pins_first("plain", seed, before.records(), now.records());
+    }
+    let refill = RangeVariants::of(&[RangeVariant::RefusedAfterRefill]);
+    for range in [refill, RangeVariants::correct()] {
+        let now = shard::run_of(156, Variants::default(), NodeVariants::correct(), range);
+        let before = shard::run_of(
+            156,
+            before_d231(Variants::default()),
+            NodeVariants::correct(),
+            range,
+        );
+        for (when, report) in [("old", &now), ("before", &before)] {
+            println!(
+                "PIN|{when} refill|156|{:?}|asked {:?}|{}",
+                report.driver.retried,
+                report.retries_asked(),
+                pins_cut(&format!("{:?}", report.check()), 200)
+            );
+        }
+        pins_first("refill", 156, before.records(), now.records());
+    }
+    let ignores = RangeVariants::of(&[RangeVariant::ClientIgnoresMismatch]);
+    for seed in [868, 925, 257] {
+        let run =
+            |cores: Variants| shard::run_to_the_end(seed, cores, NodeVariants::correct(), ignores);
+        let (now, before) = (
+            run(Variants::default()),
+            run(before_d231(Variants::default())),
+        );
+        for (when, report) in [("old", &now), ("before", &before)] {
+            println!(
+                "PIN|{when} bound|{seed}|{:?}",
+                report.checked.liveness_by_final_range()
+            );
+        }
+        pins_first("bound", seed, before.records(), now.records());
+    }
 }
