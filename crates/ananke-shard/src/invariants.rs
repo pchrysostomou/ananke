@@ -2253,7 +2253,7 @@ struct Candidate {
 /// P's voters; R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with the voters
 /// of P's plain configuration in force at `s`, floor index `s` and floor term 1 (Q20);
 /// R is fresh — nothing had taken R's id before that split's first `RangeSplit`, and what a
-/// node had of R before it can come of that split ([`Early`]) — and R lies in a block a
+/// node had of R before it can come of that split (`Early`) — and R lies in a block a
 /// `RangeIdsLeased` traced before it
 /// granted to the node that led P in the split entry's term, under the run that node was
 /// in when it took office (Q17). Every replica's `RangeSplit` of (P, `s`) names the same
