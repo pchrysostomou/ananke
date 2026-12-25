@@ -24,7 +24,7 @@
 //! Duplicates, delays, reordering and the disk's latency stay.
 // D-180
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -40,7 +40,7 @@ use ananke_raft::message::{Message, SnapshotStatus};
 use ananke_raft::store::mark_store_lost;
 use ananke_raft::types::Payload;
 use ananke_shard::client::{RangedRequest, RangedResponse};
-use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use bytes::Bytes;
@@ -618,7 +618,8 @@ const CUT: Duration = Duration::from_secs(2);
 /// Node 5 inside [`cut`]'s cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arm {
-    /// The correct node, which has no route to its leader.
+    /// The correct node. It starts with no route to its leader, and answers it where the
+    /// leader's requests came from (D-NNN).
     Correct,
     /// The correct node, and node 4 votes in [`HELD`] from before node 5's crash. So the
     /// configuration that node 5 starts with carries the address of its leader (D-223).
@@ -626,7 +627,10 @@ pub enum Arm {
     /// The correct node with its leader's address in its configuration: the control, a node
     /// that has a route.
     Configured,
-    /// [`NodeVariant::PlaceholderRefusalDropped`], the node before D-180.
+    /// [`RangeVariant::UnroutedAnswerDropped`], the node before D-NNN. Of its answers without a
+    /// route a placeholder's rejection alone goes back, as D-180 had it.
+    Before,
+    /// That and [`NodeVariant::PlaceholderRefusalDropped`], the node before D-180.
     Dropped,
 }
 
@@ -635,6 +639,12 @@ impl Arm {
     // D-223
     fn has_a_route(self) -> bool {
         matches!(self, Arm::Named | Arm::Configured)
+    }
+
+    /// Whether node 5 can answer its leader more than a placeholder's rejection inside the cut.
+    // D-NNN
+    fn answers(self) -> bool {
+        !matches!(self, Arm::Before | Arm::Dropped)
     }
 }
 
@@ -665,10 +675,16 @@ pub struct Traffic {
     pub streams: usize,
     /// See `streams`.
     pub chunks: usize,
+    /// Node 5's answers to those chunks that went back to where the chunks came from.
+    // D-NNN
+    pub chunks_returned: usize,
     /// The leader's appends of [`HELD`] that reached node 5.
     pub held_appends: usize,
     /// Acknowledgements of [`HELD`] that left node 5 for the leader.
     pub held_answers: usize,
+    /// Node 5's answers to appends of [`HELD`] that went back to where the appends came from.
+    // D-NNN
+    pub held_returned: usize,
     /// Node 5's requests for its leader's address.
     pub lookups: usize,
 }
@@ -712,10 +728,16 @@ pub fn cut(seed: u64, arm: Arm) -> Result<Cut, String> {
     let cut_off = run.node(HOLDER);
     let bootstrap: Vec<NodeId> = (1..=NODES).map(|id| run.node(id)).collect();
     run.sim().partition(&[cut_off], &bootstrap);
-    let from = run.restart(HOLDER, false, |config| match arm {
-        Arm::Correct | Arm::Named => {}
-        Arm::Configured => config.servers.push((ServerId(LEADER), server_addr(LEADER))),
-        Arm::Dropped => config.node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]),
+    let from = run.restart(HOLDER, false, |config| {
+        if arm == Arm::Configured {
+            config.servers.push((ServerId(LEADER), server_addr(LEADER)));
+        }
+        if !arm.answers() {
+            config.range_variants = RangeVariants::of(&[RangeVariant::UnroutedAnswerDropped]);
+        }
+        if arm == Arm::Dropped {
+            config.node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
+        }
     });
     let voters = vec![stay, LEADER, HOLDER];
     run.done(JOINED, Command::Change { voters })?;
@@ -738,14 +760,22 @@ pub fn cut(seed: u64, arm: Arm) -> Result<Cut, String> {
 impl Cut {
     /// The run's verdict: sound as a whole, and node 5 what its arm says.
     ///
-    /// The correct node and the variant reach their leader by no route from the restart until
-    /// range 0's first answer reaches node 5, which is after the heal. All the correct node
-    /// sends its leader until then is a rejection of [`JOINED`] for an append it took from
-    /// it. Its rejections draw a stream, which it leaves unanswered, and the snapshot installs
-    /// only after the heal. The replica of [`HELD`] acknowledges nothing until then either. The
-    /// variant sends nothing at all, and no stream is opened. The control sends all of it,
-    /// and is fed inside the cut. So does the correct node under [`Arm::Named`], and it asks
-    /// range 0 for nothing.
+    /// The correct node starts without a route to its leader and answers it all the same: each
+    /// answer goes back to where its request came from, until node 5 has a route. So the replica
+    /// of [`HELD`] answers node 4's appends, the first one before anything can have brought it a
+    /// route, and acknowledges them. The rejections of [`JOINED`] draw a stream, and node 5 is fed
+    /// inside the cut, where range 0 answers nobody. It asks range 0 for the address, and sends
+    /// node 4 no message of its own before it has one.
+    ///
+    /// The node before D-NNN reaches its leader by no route until range 0's first answer reaches
+    /// node 5, which is after the heal. All it sends its leader until then is a rejection of
+    /// [`JOINED`] for an append it took from it. Its rejections draw a stream, which it leaves
+    /// unanswered, and the snapshot installs only after the heal. The replica of [`HELD`]
+    /// acknowledges nothing until then either. The node before D-180 sends nothing at all, and no
+    /// stream is opened. Check 25 catches both, at an answer that node 5 dropped.
+    ///
+    /// The two arms with a route from the start send all of it over that route, are fed inside
+    /// the cut, and ask range 0 for nothing.
     ///
     /// # Errors
     ///
@@ -753,11 +783,16 @@ impl Cut {
     pub fn check(&self) -> Result<Traffic, String> {
         let Self { seed, arm, .. } = *self;
         // Two in [`HELD`], and two more in [`JOINED`], by a change each.
-        sound(seed, &self.records, PLACED + 2)?;
+        let voters = PLACED + 2;
+        if arm.answers() {
+            sound(seed, &self.records, voters)?;
+        } else {
+            dropped_an_answer(seed, &self.records, voters)?;
+        }
         let mut wrong: Vec<String> = Vec::new();
         let created = installed(&self.records, JOINED);
         let fed_inside = created.is_some_and(|at| self.inside.contains(&at));
-        if fed_inside != arm.has_a_route() {
+        if fed_inside != arm.answers() {
             wrong.push(format!(
                 "node 5 was fed range {JOINED} inside the cut: {fed_inside}"
             ));
@@ -775,8 +810,10 @@ impl Cut {
             received,
             streams,
             chunks,
+            chunks_returned: _,
             held_appends,
             held_answers,
+            held_returned,
             lookups,
         } = traffic;
         let mut hold = |clause: bool, what: &str| {
@@ -794,8 +831,12 @@ impl Cut {
             "node 5 asks for an address it was not given",
         );
         hold(
-            (held_answers > 0) == routed,
-            "a replica answers its leader where there is a route",
+            (held_answers > 0) == arm.answers(),
+            "a replica acknowledges its leader's appends",
+        );
+        hold(
+            (held_returned > 0) == (arm == Arm::Correct),
+            "a replica's answers go back where there is no route",
         );
         let heard = arm != Arm::Dropped;
         hold(
@@ -817,23 +858,26 @@ impl Cut {
     /// What the wire carried inside the cut, with every message node 5 sent its leader from
     /// its restart on held to the arm's rule:
     ///
-    /// - each rejection answers one append of its range, term and previous index that had
-    ///   reached node 5, and no append is answered twice;
-    /// - until range 0 answers node 5, every message is a rejection, traced at the time its
-    ///   frame left. D-127's `Waiting` may leave without a route too, but none does here: the
-    ///   `net` task sends it only while the node makes an install, and node 5 takes no chunk
-    ///   before it has a route. So a `Waiting` is held to the rule as any answer to a chunk
-    ///   is;
-    /// - once range 0 has answered, and at all times in the two arms that have a route,
-    ///   nothing is sent back for want of one.
+    /// - each answer is to one request of its range that had reached node 5, and no request is
+    ///   answered twice ([`answers`]);
+    /// - until something can have brought node 5 a route, every message is such an answer and is
+    ///   traced as one that goes back, at the time its frame left. The first that can is an
+    ///   append with a configuration, or the end of a snapshot's file (D-223);
+    /// - once node 5 has a route, by a configuration that names node 4 or by range 0's answer,
+    ///   and at all times in the two arms that have one, nothing is sent back for want of it;
+    /// - in the two arms before D-NNN every message is a placeholder's rejection until then.
+    ///
+    /// D-127's `Waiting` is held to none of it where it is not traced: the `net` task sends that
+    /// one itself, to the chunk's sender, beside the answer that the chunk gets.
     fn traffic(&self) -> Result<Traffic, String> {
         let (leader, holder) = (server_addr(LEADER), server_addr(HOLDER));
         let mut traffic = Traffic::default();
         let mut frames = BTreeMap::new();
-        let mut answers = BTreeSet::new();
-        let mut unanswered: BTreeMap<(u64, u64, u64), usize> = BTreeMap::new();
-        let mut returned: VecDeque<(Instant, (u64, u64, u64))> = VecDeque::new();
+        let mut addresses = BTreeSet::new();
+        let mut unanswered: Vec<(u64, Message)> = Vec::new();
+        let mut returned: Vec<(Instant, Returned)> = Vec::new();
         let mut routed = self.arm.has_a_route().then(Instant::default);
+        let mut may_have_a_route = routed.is_some();
         let mut heard = false;
         for (i, record) in self.records.iter().enumerate() {
             // A frame may be sent before the restart and arrive after it.
@@ -851,22 +895,16 @@ impl Cut {
                 continue;
             }
             let inside = usize::from(self.inside.contains(&i));
-            match &record.event {
-                TraceEvent::PlaceholderRefusalReturned {
-                    server,
-                    leader: to,
-                    range,
-                    term,
-                    prev_index,
-                } => {
-                    if (*server, *to, *range) != (HOLDER, LEADER, JOINED) {
-                        return Err(format!("a rejection nobody here sends: {record:?}"));
-                    }
-                    if routed.is_some_and(|since| record.at > since) {
-                        return Err(format!("a rejection sent back past a route: {record:?}"));
-                    }
-                    returned.push_back((record.at, (*range, *term, *prev_index)));
+            if let Some((server, to, answer)) = went_back(&record.event) {
+                if (server, to) != (HOLDER, LEADER) {
+                    return Err(format!("an answer nobody here sends back: {record:?}"));
                 }
+                if routed.is_some_and(|since| record.at > since) {
+                    return Err(format!("an answer sent back past a route: {record:?}"));
+                }
+                returned.push((record.at, answer));
+            }
+            match &record.event {
                 TraceEvent::MessageSent {
                     id,
                     from,
@@ -879,34 +917,43 @@ impl Cut {
                     }
                     for (range, message) in &messages {
                         // Node 5 has lost no store here, so its rejections carry no mark.
-                        if let Some((term, prev_index)) = rejected(message, false) {
-                            traffic.rejections += inside;
-                            let append = (*range, term, prev_index);
-                            let taken = unanswered.entry(append).or_default();
-                            if *taken == 0 {
-                                return Err(format!("no append was rejected by {append:?}"));
-                            }
-                            *taken -= 1;
-                            if returned.front() == Some(&(record.at, append)) {
-                                returned.pop_front();
-                            } else if routed.is_none() {
-                                return Err(format!("not traced as it left: {append:?}"));
-                            }
+                        let rejection = rejected(message, false);
+                        let answer = (*range, message.kind(), rejection);
+                        let back = returned.iter().position(|b| *b == (record.at, answer));
+                        if let Some(back) = back {
+                            returned.remove(back);
+                        } else if says_waiting(message) {
                             continue;
                         }
-                        if routed.is_none() {
+                        let back = back.is_some();
+                        let request = unanswered
+                            .iter()
+                            .position(|(of, asked)| of == range && answers(asked, message));
+                        if let Some(request) = request {
+                            unanswered.swap_remove(request);
+                        } else if !may_have_a_route || back || rejection.is_some() {
+                            return Err(format!(
+                                "node 5 sent node 4 a message of range {range} that answers \
+                                 nothing: {message:?}"
+                            ));
+                        }
+                        let before = !self.arm.answers() && routed.is_none();
+                        if (!back && !may_have_a_route) || (before && rejection.is_none()) {
                             return Err(format!(
                                 "node 5 sent node 4 a message of range {range} by no route: \
                                  {message:?}"
                             ));
                         }
-                        if *range == HELD
-                            && matches!(
-                                message,
-                                Message::AppendEntriesResponse { success: true, .. }
-                            )
-                        {
-                            traffic.held_answers += inside;
+                        traffic.rejections += inside * usize::from(rejection.is_some());
+                        match message {
+                            Message::AppendEntriesResponse { success, .. } if *range == HELD => {
+                                traffic.held_answers += inside * usize::from(*success);
+                                traffic.held_returned += inside * usize::from(back);
+                            }
+                            Message::InstallSnapshotResponse { .. } if *range == JOINED => {
+                                traffic.chunks_returned += inside * usize::from(back);
+                            }
+                            _ => {}
                         }
                     }
                     frames.insert(*id, messages);
@@ -914,35 +961,46 @@ impl Cut {
                 TraceEvent::MessageSent {
                     id, to, payload, ..
                 } if *to == holder && names_the_leader(payload) => {
-                    answers.insert(*id);
+                    addresses.insert(*id);
                 }
                 TraceEvent::MessageSent { from, payload, .. }
                     if *from == holder && asks_for(payload, LEADER) =>
                 {
                     traffic.lookups += inside;
                 }
-                TraceEvent::MessageDelivered { id, .. } if answers.contains(id) => {
+                TraceEvent::MessageDelivered { id, .. } if addresses.contains(id) => {
                     routed.get_or_insert(record.at);
+                    may_have_a_route = true;
+                }
+                TraceEvent::RaftConfig {
+                    server: HOLDER,
+                    old,
+                    new,
+                    ..
+                } if old.iter().chain(new).any(|voter| *voter == LEADER) => {
+                    routed.get_or_insert(record.at);
+                    may_have_a_route = true;
                 }
                 TraceEvent::MessageDelivered { id, to, .. } if *to == holder => {
                     for (range, message) in frames.get(id).into_iter().flatten() {
                         match message {
-                            Message::AppendEntries {
-                                term, prev_index, ..
-                            } => {
-                                let append = (*range, *term, *prev_index);
-                                *unanswered.entry(append).or_default() += 1;
+                            Message::AppendEntries { entries, .. } => {
+                                may_have_a_route |= entries
+                                    .iter()
+                                    .any(|entry| matches!(entry.payload, Payload::Config(_)));
                                 match *range {
                                     JOINED => traffic.appends += inside,
                                     HELD => traffic.held_appends += inside,
                                     _ => {}
                                 }
                             }
-                            Message::InstallSnapshot { .. } if *range == JOINED => {
-                                traffic.chunks += inside;
+                            Message::InstallSnapshot { done, .. } => {
+                                may_have_a_route |= *done;
+                                traffic.chunks += inside * usize::from(*range == JOINED);
                             }
                             _ => {}
                         }
+                        unanswered.push((*range, message.clone()));
                     }
                 }
                 TraceEvent::MessageDelivered { id, to, .. } if *to == leader => {
@@ -971,6 +1029,93 @@ impl Cut {
             return Err(format!("traced, and in no frame: {returned:?}"));
         }
         Ok(traffic)
+    }
+}
+
+/// An answer that went back to where its request came from: its range and its kind, and of a
+/// placeholder's rejection the term and the previous index of the append that it rejects.
+// D-NNN
+type Returned = (u64, &'static str, Option<(u64, u64)>);
+
+/// Which server sent which one what answer back, if `event` says that.
+// D-NNN
+fn went_back(event: &TraceEvent) -> Option<(u64, u64, Returned)> {
+    match *event {
+        TraceEvent::PlaceholderRefusalReturned {
+            server,
+            leader,
+            range,
+            term,
+            prev_index,
+        } => {
+            let rejection = Some((term, prev_index));
+            Some((
+                server,
+                leader,
+                (range, "append-entries-response", rejection),
+            ))
+        }
+        TraceEvent::AnswerReturned {
+            server,
+            range,
+            to,
+            kind,
+        } => Some((server, to, (range, kind, None))),
+        _ => None,
+    }
+}
+
+/// Whether `message` answers `asked`, a request of the same range: it is of the answer's kind,
+/// and an append's answer names the append's previous index and has no earlier term. A
+/// placeholder has no term of its own, so its rejection has the append's.
+// D-NNN
+fn answers(asked: &Message, message: &Message) -> bool {
+    match (asked, message) {
+        (
+            Message::AppendEntries {
+                term: asked,
+                prev_index: at,
+                ..
+            },
+            Message::AppendEntriesResponse {
+                term, prev_index, ..
+            },
+        ) => {
+            let of_a_placeholder = rejected(message, false).is_some();
+            at == prev_index && asked <= term && (asked == term || !of_a_placeholder)
+        }
+        (Message::PreVote { .. }, Message::PreVoteResponse { .. })
+        | (Message::RequestVote { .. }, Message::RequestVoteResponse { .. })
+        | (Message::InstallSnapshot { .. }, Message::InstallSnapshotResponse { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Whether `message` tells a snapshot's sender to wait.
+fn says_waiting(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::InstallSnapshotResponse {
+            status: SnapshotStatus::Waiting,
+            ..
+        }
+    )
+}
+
+/// What a run of a node that drops an answer for want of a route is caught at: check 25 is the
+/// first check to fail, at an answer to node 4 that node 5 dropped. Its words.
+///
+/// # Errors
+///
+/// What [`sound`] said instead, with the seed.
+// D-NNN
+fn dropped_an_answer(seed: u64, records: &[TraceRecord], voters: usize) -> Result<String, String> {
+    let dropped = format!("server {HOLDER} has no address of server {LEADER}, which asked it");
+    match sound(seed, records, voters) {
+        Err(why) if why.contains(&dropped) && why.contains("it dropped the answer") => Ok(why),
+        other => Err(format!(
+            "seed {seed}: check 25 did not come first: {other:?}"
+        )),
     }
 }
 

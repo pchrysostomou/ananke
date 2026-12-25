@@ -1196,35 +1196,51 @@ fn cut_off(seeds: u64, arm: Arm) {
     let of = |figure: fn(&Traffic) -> usize| spread(&traffic, |t| figure(t) as u64);
     println!(
         "ranges: node 5 cut off from range 0, {arm:?}, on {seeds} seeds, least and most a seed: \
-         appends {:?}, rejections {:?}, received {:?}, streams {:?}, chunks {:?}; of the \
-         replica it held, appends {:?} and answers {:?}; lookups {:?}",
+         appends {:?}, rejections {:?}, received {:?}, streams {:?}, chunks {:?} and {:?} of \
+         their answers sent back; of the replica it held, appends {:?}, acknowledgements {:?} \
+         and answers sent back {:?}; lookups {:?}",
         of(|t| t.appends),
         of(|t| t.rejections),
         of(|t| t.received),
         of(|t| t.streams),
         of(|t| t.chunks),
+        of(|t| t.chunks_returned),
         of(|t| t.held_appends),
         of(|t| t.held_answers),
+        of(|t| t.held_returned),
         of(|t| t.lookups),
     );
 }
 
 /// A node cut off from every replica of range 0, with no address for the leader that takes
-/// it into a range (`placeholder::cut`): its placeholder's rejections reach that leader,
-/// each answering one append, and draw a snapshot stream inside the cut. Nothing else of the
-/// node's goes there: no answer to a chunk, and no acknowledgement by the replica it holds of
-/// another range the same leader leads. The snapshot installs only after range 0 has
-/// answered: the node learned the address from nobody else. On every seed.
+/// it into a range (`placeholder::cut`). Each answer of the node's goes back to where the
+/// request came from: its placeholder's rejections, and the answers of the replica that it holds
+/// of another range the same leader leads. So it is fed inside the cut. Before something brings
+/// it a route it sends that leader nothing but such answers, each to one request, and after that
+/// nothing goes back: it learns the address from no sender. On every seed.
 // D-180
+// D-NNN
 #[test]
-fn a_placeholder_without_a_route_is_heard_and_its_node_learns_none() {
+fn a_node_without_a_route_answers_its_leader_and_is_fed_without_range_zero() {
     cut_off(seeds(), Arm::Correct);
+}
+
+/// The pair, `UnroutedAnswerDropped`, the node before D-NNN, in the same cut. Its
+/// placeholder's rejections reach the leader, each answering one append, and draw a snapshot
+/// stream inside the cut. Nothing else of the node's goes there: no answer to a chunk, and no
+/// acknowledgement by the replica it holds. The snapshot installs only after range 0 has
+/// answered. Check 25 is the first to say so. On every seed.
+// D-180
+// D-NNN
+#[test]
+fn a_placeholder_that_only_rejects_without_a_route_is_not_fed_before_range_zero_answers() {
+    cut_off(share(), Arm::Before);
 }
 
 /// The same cut with the leader's address in the node's configuration, the control: every
 /// answer has a route, so nothing goes back to a sender, the replica acknowledges, and the
-/// range is fed inside the cut. Without it the test above could not tell a node that learns
-/// nothing from a cut too short to feed any node.
+/// range is fed inside the cut. Without it the test above could not tell a node that has no
+/// route from a cut too short to feed any node.
 // D-180
 #[test]
 fn a_placeholder_with_a_configured_route_is_fed_without_range_zero() {
@@ -1241,10 +1257,11 @@ fn a_placeholder_whose_leader_another_range_names_is_fed_without_range_zero() {
     cut_off(share(), Arm::Named);
 }
 
-/// The pair, `PlaceholderRefusalDropped`, the node before D-180, in the same cut: the
-/// leader's appends reach it, it sends its leader nothing, and no stream is opened. On every
-/// seed.
+/// `UnroutedAnswerDropped` and `PlaceholderRefusalDropped`, the node before D-180, in the same
+/// cut: the leader's appends reach it, it sends its leader nothing, and no stream is opened.
+/// Check 25 catches it too. On every seed.
 // D-180
+// D-NNN
 #[test]
 fn a_node_that_drops_a_placeholders_rejection_leaves_its_leader_deaf() {
     cut_off(share(), Arm::Dropped);

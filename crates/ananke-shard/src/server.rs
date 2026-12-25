@@ -7923,7 +7923,9 @@ mod tests {
                 async move {
                     let socket = env.net().bind(at(3)).await.expect("a bind");
                     while let Ok((from, frame)) = socket.recv().await {
-                        for asked in decode(&frame).expect("a batch frame").messages {
+                        // A question to range 0 is no batch frame.
+                        let frame = decode(&frame).unwrap_or_default();
+                        for asked in frame.messages {
                             let cap = ananke_env::MAX_FRAME_LEN;
                             let granted = true;
                             let (mut answer, message) = match asked.frame.message {
