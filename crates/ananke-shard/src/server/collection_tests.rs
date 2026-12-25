@@ -1719,12 +1719,12 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
     });
     let removed = |record: &TraceRecord| matches!(record.event, TraceEvent::RangeRemoved { .. });
     for _ in 0..20_000 {
-        if sim.trace().last().is_some_and(removed) {
+        if sim.trace().iter().any(removed) {
             break;
         }
         sim.run_for(Duration::from_micros(50));
     }
-    assert!(sim.trace().last().is_some_and(removed), "a collection");
+    assert!(sim.trace().iter().any(removed), "a collection");
     sim.crash(node);
     sim.restart(node);
 

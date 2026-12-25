@@ -997,6 +997,7 @@ fn gives_up(behind: &'static [(RangeId, Names)], variants: NodeVariants) -> Give
             }
         };
         finished_with(&mut snapshot, X, TERM, beside).await;
+        env.clock().sleep(STEP).await;
     });
     // The check judges a read once its instant is over: a later record says that it is.
     sim.crash(node);

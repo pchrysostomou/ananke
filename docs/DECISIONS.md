@@ -35437,7 +35437,11 @@ split and checks the span against the other local descriptors. Stage A's
 synced multi-span delete removes its Raft prefix and its user interval in
 one manifest switch. A switch that quiesces the shared engine stops the
 node for recovery. The node traces collection after the switch. Any old
-checkpoints left by a crash are swept at restart.
+checkpoints left by a crash are swept at restart
+(`a_start_empties_the_checkpoint_that_a_cut_collection_left`, SWEPT_RUN). They
+are copies of all that the range held, on a node that has left it, and no take of the range comes
+there to empty them. The sweep goes by the names of checkpoints. A stream's staging directory that such a crash
+leaves stays on the disk (open).
 
 After a restart the volatile commit index starts at the snapshot floor. The engine can already have applied
 entries beyond that floor. Only committed work above the durable applied index needs to drain before a proved
@@ -37769,10 +37773,28 @@ The node read five keys where the take held four. The key is a leftover of G's t
 
 So the state is of the installed span, and the node names each key that it reads in the rest, in a
 record of its own: `RaftSnapshotLeft`, decided where the switch was numbered. A run without such a key
-has no such record. A key there is a violation: the switch left it, or a job of P wrote it inside the
-switch. It is none only if the last entry of that node that names the key is another range's, and was
-applied no earlier than the numbering. Such keys are counted. This asks more than the first form in one
-place: a key left there is named without a take in the trace as well.
+has no such record. It has them in two lists, by the number of the write that the engine serves each
+from (`Engine::scan_numbered`):
+
+- **Keys numbered no later than the switch and its repair.** The switch left them. Each is a violation,
+  whichever entry has named it since.
+- **Keys written since.** One is a violation if an entry of P itself named it later than the numbering,
+  whoever named it after that, or if no other range's entry has named it since the numbering. Otherwise
+  it is another range's, and is counted.
+
+The trace says that an entry named a key, and not that it wrote it. `RaftApply` says `Applied` of a
+logged read too, and of a compare-and-set whose compare fails. The first form of this rule took the last
+entry that named a key for its writer, so such an entry of another range hid what the switch or a job of
+P had left. Two reviews showed it ([51646721183](https://github.com/pchrysostomou/ananke/actions/runs/51646721183), [51760450811](https://github.com/pchrysostomou/ananke/actions/runs/51760450811)).
+The rule asks more than the check's first form in one place: a key left there is named without a take in
+the trace as well.
+
+**What it does not see**, each time beside a replica that window 2 of #248 brought back:
+
+- a late write of P that names no key in the trace, with another range's entry on the same key behind it.
+  The key passes for that entry's;
+- what the switch left of a key that another range has written since. The engine serves the newest write
+  alone, and the older one is hidden behind it.
 
 The installed span has no exception. An entry of G there puts an older value over P's, and that
 replica is wrong. That is window 2 itself, which stays open (D-214).
@@ -38030,13 +38052,17 @@ traces is one by a merge, of which a node keeps nothing. What a collection keeps
   every history of up to three takes and installs of one range at two indexes, with every read and
   every state of the replica. Of 81,650 histories 9,564 fail, and the counts agree on the others.
 - `a_key_in_the_span_that_an_install_gave_up_is_caught_but_for_another_ranges_entry` has the lines of
-  the part given up. `the_last_entry_that_names_a_key_says_whose_it_is` goes through every history of
-  up to three entries that name one key, of the range and of another, before the numbering and up to
-  after the read. Of 351 histories 200 fail.
+  the part given up. `the_last_entry_of_each_range_that_names_a_key_says_whose_it_is` goes through every
+  history of up to three entries that name one key, of the range and of two others, before the numbering
+  and up to after the read. Of 1,096 histories 538 fail if the key was written since the numbering, and
+  all of them if the switch left it.
 - `a_key_that_an_install_left_is_told_from_one_that_an_older_range_wrote`
   (`server/switch_tests.rs`) is the schedule above through the node's own `apply` and `snapshot`
   tasks. The correct node passes and the older range's key is counted. A job of the range itself waits
-  there. Under `JobsRunInsideTheSwitch` it runs, and the check names its key.
+  there. Under `JobsRunInsideTheSwitch` it runs, and the check names its key. Under
+  `InstallReplacesCopiedSpan`, with a copy of the installed span alone, the switch leaves the key, and the
+  check names that. A read of the older range behind either key hides nothing, and neither does a
+  compare-and-set that misses.
 - `seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it`
   (`sim/tests/node.rs`) is the pin, on the node as it stands (D-221). It asserts the older table, and
   that without this install the run fails on the read bound alone. That is the variant's load, and it
@@ -38220,9 +38246,13 @@ The older runs had the tests without the records put in, and the tests have only
 | the run's end does not ask it, or asks it before the start's clause, or it stops a run | `check_24_is_asked_…` |
 | the fold sees no record | four of them, and the pin |
 | the state is of the whole span again, as at first | `a_key_that_an_install_left_…`, on the correct node, and `an_installs_read_back_…` (`install.rs`) |
-| the switch replaces the installed span alone | `a_key_that_an_install_left_…` |
-| the range's own entry excuses a key, or no entry does, or a key needs none; or the keys are not counted | `a_key_in_the_span_…`, `the_last_entry_…`, `a_key_that_an_install_left_…` |
-| an entry of before the numbering excuses one, or the keys are judged at the read | `a_key_in_the_span_…`, `the_last_entry_…` |
+| the switch replaces the installed span alone | `an_installs_read_back_…`, `a_key_that_an_install_left_…` |
+| a key that the switch left can be excused, or the range's own late entry is not asked | `a_key_in_the_span_…`, `the_last_entry_…`, `a_key_that_an_install_left_…` |
+| no entry excuses a later key, or it needs none; or the keys are not counted | the same three |
+| the range's own entry of before the numbering counts against a key, or the one at that instant | `a_key_in_the_span_…`, `the_last_entry_…` |
+| another range's entry of before the numbering excuses one, or the one at that instant does not; or the keys are judged at the read | `a_key_in_the_span_…`, `the_last_entry_…` |
+| the node calls every key older than the switch, or none | `an_installs_read_back_…`, `a_key_that_an_install_left_…` |
+| a numbered scan says its snapshot's number for each key | `a_snapshot_pins_what_a_read_or_scan_sees` (`ananke-storage`) |
 | a refused entry excuses one, or a crash at the read does not end it | `a_key_in_the_span_…` |
 | another node's entry excuses one | `a_key_in_the_span_…`, `a_key_that_an_install_left_…` |
 | the node does not name the keys, or dates them at the read | `an_installs_read_back_…`, `a_key_that_an_install_left_…` |
@@ -38391,6 +38421,14 @@ above were made in that fold.
 **Corrected on 2026-12-24 for D-220**, before this entry reached main. Check 24 named a correct node for a
 key that another range's entry had put into the part of a span that an install gave up. Section 4 says
 what it asks of such a key now.
+
+**Corrected on 2026-12-25**, before this entry reached main. The rule for such a key asked only for the last
+entry that named it. The node now says which keys the switch left, and the check asks for the range's own
+late entry wherever it stands (section 4). The plants of that clause were made again
+(PLANTS_RUNS). The scan reads and awaits what it did, so no run moves: at 100 seeds the
+traces of the node, membership, sharded, one-group, `ranges`, split, install, re-seed, quorum, move and collection
+scenarios are the same without that record as before this change (HASH_RUNS). The correct node passes
+check 24 on 1,000 seeds as before (SWEEP_RUNS).
 
 Replay with `cargo test -p ananke-raft --test invariants`,
 `cargo test -p ananke-shard --lib -- invariants::` and `cargo test -p ananke-sim --test node --
