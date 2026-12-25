@@ -25,7 +25,7 @@ fn probe() {
                 Ok(run) => run,
                 Err(why) => {
                     let why = why.downcast_ref::<String>().cloned().unwrap_or_else(|| "?".into());
-                    return (vec![format!("PANIC {}", why.chars().take(160).collect::<String>())], seed);
+                    return (vec![format!("PANIC {}", why.chars().filter(|c| !c.is_ascii_digit()).take(200).collect::<String>().replace('\n', " "))], seed);
                 }
             };
             let mut keys = Vec::new();

@@ -2319,7 +2319,7 @@ async fn operate<E: Environment>(
         let (range, generation) = route(&state);
         let target = first
             .or_else(|| state.cache.hint(RangeId(range)).map(|leader| leader.0))
-            .unwrap_or(1);
+            .unwrap_or(who.servers[0]);
         (state.seq, (range, generation), target)
     };
     env.trace(TraceEvent::ClientInvoke {
@@ -2420,17 +2420,18 @@ async fn operate<E: Environment>(
                 });
                 let mut state = lock(shared);
                 state.seq = seq + 1;
-                if decoded.is_empty() {
-                    state.cache.evict(&encoded);
-                }
                 for descriptor in &decoded {
                     state.cache.learn(descriptor);
                 }
                 (range, generation) = route(&state);
-                target = state
-                    .cache
-                    .hint(RangeId(range))
-                    .map_or(target, |leader| leader.0);
+                // A refusal that carries nothing is that of a node with no replica of the range:
+                // the route stays as it is, and the next server is asked (D-195).
+                target = if decoded.is_empty() {
+                    who.after(target)
+                } else {
+                    let hint = state.cache.hint(RangeId(range));
+                    hint.map_or(target, |leader| leader.0)
+                };
             }
         }
         if env.clock().now() >= deadline {
