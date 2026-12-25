@@ -38433,6 +38433,27 @@ one of them now. Each was caught
 ([51765754741](https://github.com/pchrysostomou/ananke/actions/runs/51765754741), and another node's entry in
 [51766486485](https://github.com/pchrysostomou/ananke/actions/runs/51766486485)).
 
+No run moves by it. The node reads and awaits what it did before, and the traces of 14,100 runs are the same,
+seed for seed and record for record, on the tree before this change
+([51766370761](https://github.com/pchrysostomou/ananke/actions/runs/51766370761)) and with it
+([51766731372](https://github.com/pchrysostomou/ananke/actions/runs/51766731372)). They are
+1,000 runs each of the node, sharded, `ranges`, split (i), re-seed and install scenarios, of membership on both
+clusters and of the one-group sweep. 300 each are of six other scenarios of the node, 200 each of the two
+halves of the one-group quorum scenario, and 100 of each of the collector's 29 shapes. None has a
+`RaftSnapshotLeft`.
+
+At the tier of 1,000 seeds the correct node passes check 24 in every sweep and scenario that asks it
+([51768437272](https://github.com/pchrysostomou/ananke/actions/runs/51768437272)). The tests of the
+simulation print 94,149 installs compared, 15,085 in the node sweep, 11,081 in the sharded one and 10,247 in
+membership on the node. The tables above have the numbers of older trees. These runs too had no key in a part
+that an install gave up, of either kind.
+
+So the directed tests show what the check asks of such a key, and the runs of a node whose switch replaces the
+installed span alone
+([51771752568](https://github.com/pchrysostomou/ananke/actions/runs/51771752568)). Of 500 runs each of
+the node, sharded and split (i) scenarios, 3, 259 and all 500 had keys there. They were 1,937 keys, and the node
+said of each that the switch had left it. The check names every one of these 762 runs. No other check names one.
+
 Replay with `cargo test -p ananke-raft --test invariants`,
 `cargo test -p ananke-shard --lib -- invariants::` and `cargo test -p ananke-sim --test node --
 seed_1684_ a_node_that_a_move_put`.
