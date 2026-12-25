@@ -954,8 +954,11 @@ pub fn send_to(output: &Output) -> Option<ServerId> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use ananke_env::sim::{Sim, SimConfig, SimEnv};
     use ananke_raft::message::Message;
+    use ananke_raft::queue::Queue;
     use ananke_raft::types::{Configuration, Entry, Payload};
     use ananke_raft::{Index, RaftConfig};
     use bytes::Bytes;
@@ -1540,5 +1543,66 @@ mod tests {
         let round = cores.messages(&env, [(R1, append(1, 1), None, 64)]);
         assert_eq!(round.persists.len(), 1, "the fresh core steps: {round:?}");
         assert_eq!(cores.held_bytes(), 0);
+    }
+
+    /// The server that joined, and where it is.
+    // D-NNN: a configuration carries its voters' addresses.
+    const JOINED: ServerId = ServerId(4);
+    const JOINED_AT: &[u8] = b"10.0.0.4:7000";
+
+    /// A node's cores, R1's and R2's on it, and the addresses that the node has been told: none.
+    // D-NNN: a configuration carries its voters' addresses.
+    fn cores_that_share() -> (Cores, PeerLookup) {
+        let (told, _) = PeerLookup::new(Queue::new(), Duration::from_millis(100));
+        let mut cores = cores(NodeVariants::correct());
+        cores.share_addresses(told.clone(), true);
+        assert_eq!(told.told(JOINED), None);
+        (cores, told)
+    }
+
+    /// `range`'s core as a snapshot at 40 makes it, whose configuration says where
+    /// [`JOINED`] is. Its log is empty past the snapshot, so nothing else says it.
+    // D-NNN: a configuration carries its voters' addresses.
+    fn of_a_snapshot(range: RangeId) -> Raft {
+        let voters = Configuration::of(&[ME, LEADER, JOINED]);
+        let config = RaftConfig {
+            range: range.get(),
+            ..RaftConfig::default()
+        };
+        Raft::restore_compacted(
+            ME,
+            voters.with_addresses(&BTreeMap::from([(JOINED, Bytes::from_static(JOINED_AT))])),
+            config,
+            7,
+            2,
+            None,
+            40,
+            2,
+            None,
+            Vec::new(),
+            false,
+        )
+    }
+
+    /// A replica that is put on the running node brings the addresses of its voters: one that a
+    /// placeholder's snapshot made, or a split. No step of the core has to bring them.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_replica_put_on_the_node_brings_its_voters_addresses() {
+        let (mut cores, told) = cores_that_share();
+        cores.insert(RangeId(3), of_a_snapshot(RangeId(3)));
+        assert_eq!(told.told(JOINED).as_deref(), Some(JOINED_AT));
+    }
+
+    /// A live install brings the addresses that the snapshot's configuration carries: the core
+    /// that it replaces had none of them. The node has them before it steps what it held.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_live_install_brings_its_voters_addresses() {
+        let (mut cores, told) = cores_that_share();
+        cores.hold_for_install(R1);
+        assert_eq!(told.told(JOINED), None, "the snapshot is not switched to");
+        cores.installed(&env(), R1, of_a_snapshot(R1));
+        assert_eq!(told.told(JOINED).as_deref(), Some(JOINED_AT));
     }
 }

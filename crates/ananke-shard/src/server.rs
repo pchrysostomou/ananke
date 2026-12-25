@@ -9633,6 +9633,35 @@ mod tests {
         assert_eq!(found.table, case.after);
     }
 
+    /// The right half has its voters' addresses from the split on (SHARD.md §7). Server 3 of
+    /// {1, 2, 3} joined, and P's configuration says where it is. The split writes that into both
+    /// of R's keys that hold a configuration, the configuration's own and the snapshot record's.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_split_writes_its_voters_addresses_into_the_right_half() {
+        use ananke_raft::store::PURPOSE_SNAPSHOT;
+
+        let address = Bytes::from_static(b"10.0.0.3:7000");
+        let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)])
+            .with_addresses(&BTreeMap::from([(ServerId(3), address.clone())]));
+        let found = split_on(ServerId(1), config);
+        assert_eq!(found.answered, Some((ApplyEffect::Took, Outcome::Done)));
+        let prefix = KeyPrefix::group(split_case().r.get());
+        let mut holds = vec![
+            prefix.key(PURPOSE_CONFIG, b"config"),
+            prefix.key(PURPOSE_SNAPSHOT, b"snapshot"),
+        ];
+        holds.sort();
+        let has_it = |value: &Bytes| value.windows(address.len()).any(|at| at == address);
+        let keys: Vec<Bytes> = found
+            .right_state
+            .iter()
+            .filter(|(_, value)| has_it(value))
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert_eq!(keys, holds, "R's keys that say where server 3 is");
+    }
+
     /// A split leaves what its node holds of its right half already as it is (D-214): on node 1,
     /// a voter of {1, 2, 3} at the split, and on node 4, which is none. The node holds R, by an
     /// install at 20 while P held no descriptor, or only the right half of a later split of R.

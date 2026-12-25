@@ -821,6 +821,42 @@ fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
     }
 }
 
+/// A right half's store gives back the addresses of its voters, as the split wrote them and
+/// after a restart. The open holds the configuration's key against the snapshot record, so both
+/// have them.
+// D-NNN: a configuration carries its voters' addresses.
+#[test]
+fn a_right_half_is_opened_with_its_voters_addresses() {
+    use ananke_raft::store::split_state_into;
+    use ananke_raft::types::Configuration;
+    use ananke_storage::WriteBatch;
+
+    const RIGHT: u64 = 19;
+    let known = [(4, "10.0.0.4:7000"), (5, "10.0.0.5:7000")]
+        .map(|(id, at)| (ServerId(id), Bytes::from_static(at.as_bytes())));
+    let voters = Configuration::of(&[ServerId(1), ServerId(4), ServerId(5)])
+        .with_addresses(&known.into_iter().collect());
+    assert_eq!(voters.addresses.len(), 2);
+    let mut sim = Sim::new(SimConfig::new(33));
+    let node = sim.add_node();
+    for splits in [true, false] {
+        let voters = voters.clone();
+        on_node(&mut sim, node, move |env| {
+            Box::pin(async move {
+                let (parent, _) = RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+                if splits {
+                    let mut batch = WriteBatch::new();
+                    split_state_into(&KeyPrefix::group(RIGHT), &voters, 40, 9, false, &mut batch);
+                    parent.engine().write(batch, true).await.unwrap();
+                }
+                let (_, right) = parent.open_sibling(KeyPrefix::group(RIGHT)).await.unwrap();
+                let floor = right.snapshot.expect("the split's floor");
+                assert_eq!(floor.config, voters, "opened in the split's run: {splits}");
+            })
+        });
+    }
+}
+
 /// The persist of a step that took a leader's word in `term` (D-212).
 fn told(term: u64) -> Persist {
     Persist {
