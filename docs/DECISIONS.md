@@ -38179,8 +38179,8 @@ The older runs had the tests without the records put in, and the tests have only
 
 | Check 13 | Tests that failed |
 |---|---|
-| the strict question is not asked by default, or its name does not leave it out ([51785139187](https://github.com/pchrysostomou/ananke/actions/runs/51785139187)) | `a_cut_under_…`, `check_13_reads_…`, `check_13_counts_…`, `a_new_voter_whose_empty_store_…`, `a_new_voter_whose_loss_…`, `a_new_voter_whose_answer_from_before_…` |
-| the strict question does not count a snapshot's floor (the same run) | `an_incoming_…`, `check_13_reads_…` |
+| the strict question is not asked by default, or its name does not leave it out ([51794618829](https://github.com/pchrysostomou/ananke/actions/runs/51794618829)) | `a_cut_under_…`, `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…`, `a_new_voter_whose_empty_store_…`, `a_new_voter_whose_loss_…`, `a_new_voter_whose_answer_from_before_…` |
+| the strict question does not count a snapshot's floor (the same run) | `an_incoming_…`, `check_13_reads_…`, `check_13_agrees_…` |
 | an acceptance forgets nothing, or not the store that is there | `check_13_names_…`, `a_round_counts_…`, `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…` |
 | the later of two stores is the one with the higher number ([51635576795](https://github.com/pchrysostomou/ananke/actions/runs/51635576795)) | `check_13_counts_…` |
 | it does not forget the stores that ended, or the last of them alone | `check_13_names_…`, `check_13_reads_…`, `check_13_agrees_…` |
@@ -38252,6 +38252,11 @@ The older runs had the tests without the records put in, and the tests have only
 | **in the simulator:** the runs of D-180 ask check 13 nothing, or owe one voter more | the eight tests that count the voters |
 | **in the walks:** a store's end leaves nothing | 232 of 100,000 right walks fail where leaders stand still, and 3 where they do not |
 | an acceptance forgets nothing | the leader from before D-196 is caught on none of 200,000 |
+| the walks whose leaders stand still ask the strict question too ([51794618829](https://github.com/pchrysostomou/ananke/actions/runs/51794618829)) | `a_learner_that_lost_its_log_…`, `a_walk_whose_leaders_…` |
+| no walk asks it (the same run) | `a_learner_that_lost_its_log_…`, `a_walk_whose_leaders_…` |
+| the other walks do not ask it (the same run) | `a_walk_whose_leaders_…` |
+| leaders stand still in the other walks too (the same run) | `a_server_that_comes_back_…` |
+| check 13 fails every schedule of `sim/returning.rs` (the same run) | the seven tests of `sim/tests/returning.rs`, and the two above |
 | those runs do not ask for the count | `a_runs_verdict_asks_for_every_voter_…` |
 | the logs compared are not counted | the eight, `a_voter_that_went_on_…` and 2 more |
 | those of a learner at a later term are not | `a_voter_that_went_on_…` |
