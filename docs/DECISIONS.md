@@ -35253,6 +35253,11 @@ pinned seed waits for the moves workload.
 
 ## D-218 — Check 8 owes a right half until its node removes it, and asks every start as it stood (SHARD.md §8; amends D-107 and D-141; decided under the owner's delegation)
 
+**Amended by D-167, D-211 and D-216.** A start that names R among the ranges that its node has left
+ends the debt too, so a removal that a crash cut from the trace is no loss any more. And a start has
+to state every replica that its node has, right half or not, so #360 is answered. D-166 says what
+else the last review of this entry asked for (#366).
+
 SHARD.md §8 says that a voter that has applied a split holds the right half "from then until
 a `RangeRemoved` of R or a `RaftRefused` on that node". Check 8's fold judged otherwise in two
 ways. Neither matters while no node removes a replica and no split stays unknown across a
@@ -36132,6 +36137,13 @@ that is there. The rule below goes further than the ruling in two places, and sa
    numbers its switch, and asks the overlap rule once more under it. If the rule refuses now, the install
    is refused as an overlap. If not, it keeps the hold until its range is in the table.
 
+**Corrected for D-211 and D-220**, which land with this entry. Since D-220 the switch itself puts the
+installed descriptor into the host's table. So the exception in 1 is gone, and with it the host's step as
+a way to bring P's descriptor late: P's log is the only one left. And 3 does not make R on every voter
+now. A node that has left R at a later generation than the split gives it makes none, whether it has a
+vote or not. It removes R's span, and owes no R in check 8 (D-211). The places below say what was so
+before those two.
+
 ### Where it goes further than the ruling
 
 **The question is about R's span, not about R's id.** R can split too. Its right half D then holds keys
@@ -36523,7 +36535,7 @@ Replay with `cargo test --profile sweep -p ananke-sim --test ranges -- a_split_`
 
 ---
 
-## D-211 — A replica comes back only at or above its removal, and only a majority may tell a node that it is out (SHARD.md §5, §7, §8; #346; corrects D-165; amends D-109 and D-142; decided under the owner's delegation)
+## D-211 — A replica comes back only at or above its removal, and only a majority may tell a node that it is out (SHARD.md §5, §7, §8; #346; corrects D-165; amends D-109, D-142 and D-214; decided under the owner's delegation)
 
 **Question.** A node deletes its replica of a range that has dropped it (D-166). It can get the range back
 later: the range takes the node in again (Q26), or an old message reaches the node. How old may the state be
@@ -38628,8 +38640,8 @@ The node was searched for a list or a record that is older than what it decides 
 - **A stream's open** reads the record and then looks for its version. It takes a version only once
   it has found it complete, so an old record costs a retake.
 - **The staging clean-up after an install**, the search for the newest engine directory at a start,
-  and the search for the ranges on the disk each decide on one read, and no other task writes what
-  they read.
+  and the search for the ranges on the disk decide on what they read there and then, and no other task
+  writes that. The second reads a marker in each directory too (D-212), before any other task runs.
 - **A stream that finds no version while a take of the range is in flight asks for one more.** The
   one-group server has it wait for that take (D-043), and the node has no such line. It costs a
   take. In 1,000 runs of the node sweep 1,049 of 44,118 takes were at the index of the range's take
@@ -38644,20 +38656,25 @@ The last two are not repaired here. They are points 1 and 2 of [#373](https://gi
 
 ### With D-211
 
-A node can remove a replica while a clean-up of it waits in the queue, and the range can come back to
-that node (D-211). Three things hold then.
+A node can remove a replica, and the range can come back to that node (D-211). A clean-up of a replica
+has run before its removal, since the `apply` task queues both for the `snapshot` task, and the removal
+last. Three things hold then, and the third would hold if that order did not.
 
 - *The removal empties every version of the range* (`Task::collect`). The directories stay, so they stay
   in the listing.
-- *No name of a version comes back.* The new replica counts its takes from its install on, where the
-  number starts at 0 again, and that install is above every take of the removed one. So no take writes
-  into a directory of the old replica, and no clean-up empties one under a take. The runs agree
+- *A name can come back in one case, and does no harm.* The new replica counts its takes from its
+  install on, where the number starts at 0 again. That install has the removal in it (D-211), but the old
+  replica can have applied entries past the removal, and taken there. Then a new take can get an old
+  name. The removal has emptied that version by then, or the node's start has after a crash that cut the
+  removal, and a take empties its directory before it writes. In the runs no take came at or below a
+  version of the old replica
   ([51462281777](https://github.com/pchrysostomou/ananke/actions/runs/51462281777)).
 - *The install that makes a replica is remembered as well* (`Task::installed`), like one onto a replica.
   So a clean-up behind a take of the removed replica counts from that install on and keeps nothing older.
-  By reading, that matters only for a version that the removal could not empty: every other one is empty
-  by then. `a_clean_up_of_a_removed_replica_behind_the_install_that_makes_it_again_empties_its_version`
-  has such a version. Without the line it stays until the next take's clean-up
+  By reading, no run reaches it. It would matter only for a version that the removal could not empty:
+  every other one is empty by then.
+  `a_clean_up_of_a_removed_replica_behind_the_install_that_makes_it_again_empties_its_version` runs the
+  jobs in that order itself, and has such a version. Without the line it stays until the next take's clean-up
   ([51635212843](https://github.com/pchrysostomou/ananke/actions/runs/51635212843)).
 
 ---
@@ -38964,10 +38981,10 @@ moves. Of the 4,100, all but one differ within their first 150 ms, and that one,
 [51402551264](https://github.com/pchrysostomou/ananke/actions/runs/51402551264)). Without the patch
 every sweep of the correct node passes at 1,000 seeds, and 15 tests fail
 ([51402463681](https://github.com/pchrysostomou/ananke/actions/runs/51402463681)). 14 of them pin a
-seed, and the last is the one that D-210 speaks of. They are repaired in the one audit of the batch
-that these two decisions land in. A pin that was found before them runs as it was found with
-`ranges_as_found` (`sim/lib.rs`), and a part of the batch that has a variant of its own adds it
-there.
+seed, and the last is the one that D-210 speaks of. The 14 are repaired in the one audit of the batch
+that these two decisions land in, and the last passes again there (D-221). A pin that was found
+before them runs as it was found with `ranges_as_found` (`sim/lib.rs`), and a part of the batch that
+has a variant of its own adds it there.
 
 The nodes wait less. The splits refused for want of an id fell from 164 to 78 on the node sweep, of
 about 1,950 asked, and from 69 to 48 on the sharded sweep, of about 5,150. From an update's first
@@ -41175,7 +41192,7 @@ Replay with `cargo test -p ananke-raft --test lease` and
 
 ---
 
-## D-220 — Every job of a range and that range's install exclude each other, and the host's table has the installed descriptor from the switch on (SHARD.md §4, §5, §8; #225; amends D-126, D-132 and D-133; decided under the owner's delegation)
+## D-220 — Every job of a range and that range's install exclude each other, and the host's table has the installed descriptor from the switch on (SHARD.md §4, §5, §8; #225; amends D-126, D-132, D-133, D-160 and D-214; decided under the owner's delegation)
 
 A node installs a snapshot of a range into its running engine. The engine gives the install its number
 when it is asked for it, and makes the switch tens of milliseconds later. A write between the two has a
@@ -41284,7 +41301,8 @@ install.
   what the engine has.
 - **The read-back is over what the switch replaced.** An install reads back the span that the range had in the
   table until the switch, and the snapshot's where it had none, as it did before this entry. So a key that a
-  switch leaves in a part that the range gave up shows in the record of the install.
+  switch leaves in a part that the range gave up shows in the trace, since the join in a record of its own
+  (`RaftSnapshotLeft`; D-216, section 4).
 - **The host's step is as it was.** The host still learns what the table held before, from the `snapshot`
   task's message, and creates a replica or states a new descriptor by that as it did.
 
@@ -41305,8 +41323,8 @@ of voters and a registration still did, but no install held the range against th
 ### Cost
 
 A hold that is free is taken without an await, and no number is drawn. So a run of the correct node moves only
-where a job and an install of one range meet, where a placeholder's install meets the span that an install
-gave up, or where something reads the table between the switch and `Switched`.
+where a job of a range meets that range's install or its collection, where a placeholder's install meets the
+span that an install gave up, or where something reads the table between the switch and `Switched`.
 
 **How often.** Seeds 0 to 9,999 of the node sweep make 154,555 installs, and those of the sharded sweep
 105,818 ([51595548291](https://github.com/pchrysostomou/ananke/actions/runs/51595548291),
