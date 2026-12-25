@@ -8,7 +8,7 @@ use ananke_sim::{membership, seeds, sweep};
 
 #[test]
 fn chase() {
-    let runs = sweep(seeds(), |seed| {
+    let runs = sweep(seeds() * 5, |seed| {
         let run = membership::run_on(Cluster::OneGroup, seed, Variants::correct());
         let mut worst = (0.0_f64, 0_usize, 0_u64);
         for joiner in [4_u64, 5] {
