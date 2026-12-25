@@ -14,10 +14,27 @@ async fn capped<E: Environment>(
     cap: usize,
     variants: NodeVariants,
 ) -> (Task<E>, Follower<E>) {
-    let (mut receiver, _, _, answered) = receiver_at(env, 7000, Has::Placeholder).await;
+    capped_with(env, Has::Placeholder, cap, variants).await
+}
+
+/// The same, and `has` says what it has of the range that [`Fed`] streams.
+async fn capped_with<E: Environment>(
+    env: &E,
+    has: Has,
+    cap: usize,
+    variants: NodeVariants,
+) -> (Task<E>, Follower<E>) {
+    let (mut receiver, _, _, answered) = receiver_at(env, 7000, has).await;
     lock(&receiver.placeholders).extend(OTHERS);
     receiver.variants = variants;
     receiver.plan = Snapshots::new("/n1", ServerId(1), cap, variants);
+    if matches!(has, Has::Replica) {
+        let spans = vec![
+            KeyPrefix::group(R2.get()).span(),
+            range().start..range().end,
+        ];
+        receiver.plan.host(R2, spans);
+    }
     (receiver, answered)
 }
 
@@ -138,12 +155,21 @@ fn a_chunk_in_the_nodes_queue_keeps_the_slot_of_its_stream() {
 
 /// The task makes an install that takes longer than a stream may stand still. It takes in nothing
 /// meanwhile, and another stream was in the middle. That one keeps its slot behind the install,
-/// whoever asks first, and has as much time left as it had.
+/// whoever asks first, and has as much time left as it had. So it is behind an install that makes
+/// a replica, and behind one onto a replica, which the task makes once the `raft` task has given
+/// it the repair.
 // D-NNN: a slot whose stream stands still goes to one that asks.
 #[test]
 fn a_long_install_costs_no_other_stream_its_slot() {
-    let (_, trace) = on_a_node(|env| async move {
-        let (mut receiver, answered) = capped(&env, 2, NodeVariants::correct()).await;
+    for has in [Has::Placeholder, Has::Replica] {
+        behind_a_long_install(has);
+    }
+}
+
+fn behind_a_long_install(has: Has) {
+    let (_, trace) = on_a_node(move |env| async move {
+        let correct = NodeVariants::correct();
+        let (mut receiver, answered) = capped_with(&env, has, 2, correct).await;
         let patience = receiver.slot_patience();
         let mut fed = Fed::open(&env).await;
         let clock = env.clone();
@@ -159,8 +185,18 @@ fn a_long_install_costs_no_other_stream_its_slot() {
         }
         assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (2, 0));
         let began = env.clock().now();
-        let (last, step) = fed.step(&env, (&mut receiver, &answered), false).await;
-        assert_eq!((last, step), (true, Step::Done));
+        let last = fed.sender.chunk(&env, 700).await.expect("the last chunk");
+        receiver.chunk(R2, asker(FOLLOWER), last).await;
+        if matches!(has, Has::Replica) {
+            let finish = SnapJob::Finish {
+                range: R2,
+                from: FOLLOWER,
+                repair: Box::new(r2_repair()),
+                held: env.decision(),
+            };
+            receiver.job(finish).await;
+        }
+        assert_eq!(installed(&receiver).await, Some((AT.0, KEYS)));
         assert!(env.clock().now().duration_since(began) > patience * 2);
         // One stream takes the slot that the install gave back, and the next one asks for more.
         assert_eq!(first_chunk(&mut receiver, OTHERS[1]).await, (2, 0));
