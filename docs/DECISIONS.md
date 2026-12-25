@@ -44382,7 +44382,11 @@ entries from the same six values, so a store of theirs opens as before.
 
 **2. What it costs.** No read. `SstReader::verify` already read every block of every table at a start
 (D-022). It now returns what it read. That is a look at the last eight bytes of each key, and for each
-table two keys decoded and six comparisons. The runs of the storage sweeps are the same, byte for byte, with the comparison and without it.
+table two keys decoded and six comparisons. The storage sweeps' runs are the same, byte for byte, with the comparison and without it: 9,000 runs of 1,000 seeds,
+of the correct engine on five schedules and of four broken ones
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51838433182),
+[now](https://github.com/pchrysostomou/ananke/actions/runs/51838445816)). In none of them was a table dropped for
+its entry.
 
 **3. Each place that takes a table for an entry.**
 
@@ -44402,6 +44406,9 @@ table two keys decoded and six comparisons. The runs of the storage sweeps are t
 keys. The comparison refuses that table now, and the server asks for the stream again. So the tests assert the
 refusal where they asserted the lost keys: the broken server ends with a wrong table and is refused for it,
 and the correct server never has one. No store without keys is installed by either.
+On the code of before, 18 of the test's 266 places ended in a store that lacks keys
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51839935396)). Now none does, and the comparison refuses
+a wrong table in 28 of them ([run](https://github.com/pchrysostomou/ananke/actions/runs/51839447928)).
 
 **5. What holds each rule.** `Variant::OpenIgnoresEntry` is the broken engine, which leaves the comparison out.
 Each test runs it beside the correct one, but for the two of the last lines. A plant is one line of the code
