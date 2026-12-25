@@ -11000,6 +11000,26 @@ fn compare_moves_raft_checks(
     ))
 }
 
+/// Check 13 says the same `words` of a variant's arm with its strict question left out, so what
+/// is left of the check names the arm's joint entry too.
+// D-216
+fn named_without_the_strict_question(
+    system: &str,
+    run: &HeldMove,
+    words: &str,
+) -> Result<(), String> {
+    let mut checker = r#move::raft_checker().learners_can_lose_their_logs();
+    checker.extend(ananke_sim::traced(&run.records));
+    match checker.incoming_voters() {
+        Err(same) if same == words => Ok(()),
+        other => Err(format!(
+            "seed {}: under {system} check 13 without its strict question said {other:?}, not \
+             {words}",
+            run.seed
+        )),
+    }
+}
+
 /// That the operator's driver asked X's leader for these voter sets, in this order.
 fn asked_for(system: &str, run: &HeldMove, expected: &[&[u64]]) -> Result<(), String> {
     let changes = accepted_changes(&run.records);
@@ -11204,6 +11224,7 @@ fn the_early_joint_move_is_caught(seed: u64, compare: bool) -> Result<(), String
     if !words.ends_with(" without a completed catch-up round") {
         return Err(format!("seed {seed}: node 4 had a round: {words}"));
     }
+    named_without_the_strict_question(system, &run, &words)?;
     if compare {
         compare_moves_folds(system, (seed, &run.records), None)?;
         compare_moves_raft_checks(
@@ -11267,6 +11288,7 @@ fn the_acknowledging_placeholder_is_caught(
             ));
         }
     };
+    named_without_the_strict_question(system, &run, &joint)?;
     if compare {
         compare_moves_folds(system, (seed, &run.records), None)?;
         compare_moves_raft_checks(

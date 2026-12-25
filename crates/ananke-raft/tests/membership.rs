@@ -223,13 +223,22 @@ impl Group {
         })
     }
 
-    /// What check 13 says of the trace. The records that name no server are leader 1's.
-    fn check_13(&self) -> Result<(), String> {
+    /// A checker that asks check 13, with both its questions.
+    fn checker(&self) -> invariants::Checker {
         let minimum = self.cores[&s(1)].config().election_ticks.0;
-        let mut checker = invariants::Checker::for_membership(3, minimum);
+        invariants::Checker::for_membership(3, minimum)
+    }
+
+    /// `checker` over the trace. The records that name no server are leader 1's.
+    fn checked(&self, mut checker: invariants::Checker) -> invariants::Checker {
         let traced = |event| invariants::Traced::new(Some(1), event);
         checker.extend(self.events.iter().map(traced));
-        checker.incoming_voters()
+        checker
+    }
+
+    /// What check 13 says of the trace.
+    fn check_13(&self) -> Result<(), String> {
+        self.checked(self.checker()).incoming_voters()
     }
 
     /// The catch-up rounds the trace shows ending for `learner`: each round's
@@ -1127,15 +1136,39 @@ fn names_4_once_it_is_filled(mut group: Group) {
     assert_eq!(group.check_13(), Ok(()));
 }
 
+/// Leader 1's joint entry names server 4, whose own log does not hold the target. The leader has
+/// not said that it heard another store. So only the strict question names the entry, and with it
+/// the verdict of all checks does.
+// D-216
+fn the_strict_question_alone_names_4(group: &Group, target: Index) {
+    assert!(group.takes_on(4));
+    assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
+    let without = group.checker().learners_can_lose_their_logs();
+    assert_eq!(group.checked(without).verdict(), Ok(()));
+    let why = format!("when the learner's own log no longer held its round target {target}");
+    let verdict = group.checked(group.checker()).verdict();
+    assert!(
+        verdict.as_ref().is_err_and(|said| said.ends_with(&why)),
+        "{verdict:?}"
+    );
+}
+
 /// Two servers join in one change. Server 4 ends its round, and then its store is lost. The
 /// leader hears the next one, which is empty, and forgets the server's progress (D-042). The
 /// leader before D-212 keeps the round. So once 5 has ended its own, the joint entry names 4
 /// too, whose leader knows that it holds nothing. The check names the entry. The correct leader
 /// takes the round back.
+///
+/// A leader that ignores the answer of another store names 4 as well, and it never says that it
+/// has heard one. The check names that entry by its strict question alone.
 // D-216
 #[test]
 fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
-    for leader in [Variant::ReseededCountsAtOnce, Variant::Correct] {
+    for leader in [
+        Variant::ReseededCountsAtOnce,
+        Variant::IgnoreIncarnation,
+        Variant::Correct,
+    ] {
         let (mut group, target) = adding(&[4, 5], &config(leader));
         let of_5 = |from: ServerId, to: ServerId| from == s(5) || to == s(5);
         group.settle_where(|from, to, _| !of_5(from, to));
@@ -1145,12 +1178,22 @@ fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
         // What the leader sends to fill the next store stays on its way.
         group.tick(s(1), 2);
         group.settle_where(|from, to, message| !of_5(from, to) && !fills_4(to, message));
-        assert_eq!(group.resets(4), 1, "the leader has heard the next store");
+        let says_so = leader != Variant::IgnoreIncarnation;
+        let resets = usize::from(says_so);
+        assert_eq!(
+            group.resets(4),
+            resets,
+            "{leader:?} has heard the next store"
+        );
         assert_eq!(group.check_13(), Ok(()), "no joint entry yet");
         group.settle_where(|_, to, message| !fills_4(to, message));
 
         if leader == Variant::Correct {
             names_4_once_it_is_filled(group);
+            continue;
+        }
+        if !says_so {
+            the_strict_question_alone_names_4(&group, target);
             continue;
         }
         assert!(group.takes_on(4));
@@ -1203,10 +1246,10 @@ fn a_lost_stores_answer_comes_behind_the_next_ones(leader: Variant) {
 /// The same leader after server 4 has lost two stores. It heard the first one, which was empty.
 /// The second took the change's no-op, and is lost too before the leader hears it. By its
 /// answers the leader learns that the first is gone, and nothing of what came after. So the
-/// joint entry rests on what the leader knows, and the check passes it.
+/// joint entry rests on what the leader knows, and the strict question alone names it.
 // D-216
 #[test]
-fn a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13() {
+fn a_new_voter_whose_loss_its_leader_has_not_heard_fails_the_strict_question_alone() {
     let whole = RaftConfig {
         max_batch: 8,
         ..config(Variant::ReseededCountsAtOnce)
@@ -1229,13 +1272,7 @@ fn a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13() {
     group.settle_where(|_, to, _| to != s(4));
     assert_eq!(group.resets(4), 1, "the leader has heard the second");
     assert_eq!(group.rounds(4), [(0, target, true)]);
-    assert!(group.takes_on(4));
-    assert_eq!(
-        group.cores[&s(4)].last_index(),
-        0,
-        "the third holds nothing"
-    );
-    assert_eq!(group.check_13(), Ok(()));
+    the_strict_question_alone_names_4(&group, target);
 }
 
 /// What server 4 answers leader 1 while it has no store, as a placeholder does or a refused
@@ -1292,10 +1329,10 @@ fn a_new_voter_that_has_said_that_it_has_no_store_fails_check_13() {
 /// Server 4 joins alone, and an answer from before it had a store comes late: behind the first
 /// answer of the store that it has now, and before the one that ends the round. That store is
 /// lost by then, and the leader has not heard so. Its joint entry rests on what it knows, and
-/// the check passes it.
+/// the strict question alone names it.
 // D-216
 #[test]
-fn a_new_voter_whose_answer_from_before_its_store_comes_late_passes_check_13() {
+fn a_new_voter_whose_answer_from_before_its_store_comes_late_fails_the_strict_question_alone() {
     let whole = RaftConfig {
         max_batch: 8,
         ..config(Variant::ReseededCountsAtOnce)
@@ -1319,9 +1356,7 @@ fn a_new_voter_whose_answer_from_before_its_store_comes_late_passes_check_13() {
 
     assert_eq!(group.resets(4), 2, "then it has heard the store");
     assert_eq!(group.rounds(4), [(0, target, true)]);
-    assert!(group.takes_on(4));
-    assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
-    assert_eq!(group.check_13(), Ok(()));
+    the_strict_question_alone_names_4(&group, target);
 }
 
 /// A success from a removed replica's old store, held on the wire while the replica
