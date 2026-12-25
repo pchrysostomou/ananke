@@ -6,8 +6,10 @@
 //! log and are most of its voters, so they elect a leader, if each can reach the other. All
 //! that says where a node is then is the configuration on the two.
 //!
-//! In [`fed_a_live_install`] neither of the two starts again. One of them is a bootstrap node,
-//! which was down while node 4 joined and learns of it from a snapshot.
+//! In [`fed_a_live_install`] one of the two is a bootstrap node, which was down while node 4
+//! joined and learns of it from a snapshot. The two run on, or they start again as well: the
+//! running node has the address from the snapshot, and one that starts has it from what the
+//! install wrote to its disk.
 //!
 //! No message is lost at random, as in [`super::placeholder`].
 // D-NNN
@@ -51,6 +53,15 @@ pub enum Outage {
     RightHalfAlone,
 }
 
+/// What the two voters of [`fed_a_live_install`] do when the others go down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TheTwo {
+    /// Neither starts again, so nobody reads what the install wrote to the disk.
+    RunOn,
+    /// Both start again. What the install wrote is all that names node 4 on the one it fed.
+    StartAgain,
+}
+
 /// One run: two voters of a range have to elect a leader while range 0 has none.
 #[derive(Clone, Debug)]
 pub struct Restarted {
@@ -58,7 +69,7 @@ pub struct Restarted {
     pub seed: u64,
     /// The run's trace.
     pub records: Vec<TraceRecord>,
-    /// Where the two start again, or where the others go down in [`fed_a_live_install`].
+    /// Where the two start again, or where the others go down if the two run on.
     from: usize,
     /// The two.
     up: [u64; 2],
@@ -127,7 +138,17 @@ fn restarted_on(
             (1..=NODES).for_each(|id| run.crash(id));
         }
     }
-    let run = start_again(run, seed, [LEADER, HOLDER], ranges, taken_on);
+    let up = [LEADER, HOLDER];
+    let from = start_again(&mut run, up);
+    run.sim().run_for(HOLD);
+    let run = Restarted {
+        seed,
+        records: run.sim().trace(),
+        from,
+        up,
+        ranges,
+        taken_on,
+    };
     if outage == Outage::RightHalfAlone {
         run.one_configuration_names_node_5()?;
     }
@@ -138,12 +159,16 @@ fn restarted_on(
 /// own store once the leader has compacted its log past the change. So its replica runs on the
 /// configuration from before, and a snapshot replaces it where it runs. Then the other two
 /// bootstrap nodes crash. The one that was fed and node 4 are most of the range's voters, and
-/// neither starts again: a start would read the disk.
+/// `the_two` says whether they start again.
 ///
 /// # Errors
 ///
 /// What of this did not come about, with the seed.
-pub fn fed_a_live_install(seed: u64, variants: RangeVariants) -> Result<Restarted, String> {
+pub fn fed_a_live_install(
+    seed: u64,
+    the_two: TheTwo,
+    variants: RangeVariants,
+) -> Result<Restarted, String> {
     let mut run = Run::fed_by_snapshots(seed, LEADER, variants)?;
     let stay = raft::leader_of_range(&run.cluster.sim, RANGE);
     let behind = stay % NODES + 1;
@@ -157,8 +182,12 @@ pub fn fed_a_live_install(seed: u64, variants: RangeVariants) -> Result<Restarte
         } if server == behind && last_index >= changed)
     })?;
     run.sim().run_for(SETTLES);
-    let from = run.sim().trace_len();
+    let up = [behind, LEADER];
+    let mut from = run.sim().trace_len();
     run.root_outage(behind);
+    if the_two == TheTwo::StartAgain {
+        from = start_again(&mut run, up);
+    }
     run.sim().run_for(HOLD);
     let records = run.sim().trace();
     told_by_a_snapshot_alone(&records, back, (stay, behind), RANGE)
@@ -181,35 +210,22 @@ pub fn fed_a_live_install(seed: u64, variants: RangeVariants) -> Result<Restarte
         seed,
         records,
         from,
-        up: [behind, LEADER],
+        up,
         ranges: vec![RANGE],
         taken_on: 1,
     })
 }
 
-/// Crashes the nodes of `up`, starts them again and gives them [`HOLD`].
-fn start_again(
-    mut run: Run,
-    seed: u64,
-    up: [u64; 2],
-    ranges: Vec<u64>,
-    taken_on: usize,
-) -> Restarted {
+/// Crashes the nodes of `up` and starts them again, each on its own store. Where the trace stood
+/// when the first one started.
+fn start_again(run: &mut Run, up: [u64; 2]) -> usize {
     up.into_iter().for_each(|id| run.crash(id));
     run.sim().run_for(DOWN);
     let from = run.sim().trace_len();
     for id in up {
         run.restart(id, false, |_| {});
     }
-    run.sim().run_for(HOLD);
-    Restarted {
-        seed,
-        records: run.sim().trace(),
-        from,
-        up,
-        ranges,
-        taken_on,
-    }
+    from
 }
 
 impl Restarted {

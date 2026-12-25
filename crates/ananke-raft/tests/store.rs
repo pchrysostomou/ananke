@@ -821,40 +821,74 @@ fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
     }
 }
 
-/// A right half's store gives back the addresses of its voters, as the split wrote them and
-/// after a restart. The open holds the configuration's key against the snapshot record, so both
-/// have them.
+/// Voters 1, 4 and 5, with the addresses of 4 and 5.
 // D-NNN: a configuration carries its voters' addresses.
-#[test]
-fn a_right_half_is_opened_with_its_voters_addresses() {
-    use ananke_raft::store::split_state_into;
-    use ananke_raft::types::Configuration;
-    use ananke_storage::WriteBatch;
-
-    const RIGHT: u64 = 19;
+fn voters_with_addresses() -> ananke_raft::types::Configuration {
     let known = [(4, "10.0.0.4:7000"), (5, "10.0.0.5:7000")]
         .map(|(id, at)| (ServerId(id), Bytes::from_static(at.as_bytes())));
-    let voters = Configuration::of(&[ServerId(1), ServerId(4), ServerId(5)])
+    let voters = ananke_raft::types::Configuration::of(&[ServerId(1), ServerId(4), ServerId(5)])
         .with_addresses(&known.into_iter().collect());
     assert_eq!(voters.addresses.len(), 2);
+    voters
+}
+
+/// Group `range` begins with `writes`, on a node that holds another group. Its store gives back
+/// [`voters_with_addresses`] in the run that writes them and after a restart. The open holds the
+/// configuration's key against the snapshot record, so both have the addresses.
+// D-NNN: a configuration carries its voters' addresses.
+fn opens_with_the_addresses(range: u64, writes: ananke_storage::WriteBatch) {
     let mut sim = Sim::new(SimConfig::new(33));
     let node = sim.add_node();
-    for splits in [true, false] {
-        let voters = voters.clone();
+    for writes in [Some(writes), None] {
         on_node(&mut sim, node, move |env| {
             Box::pin(async move {
-                let (parent, _) = RaftStore::open_dir(env, config(), prefix()).await.unwrap();
-                if splits {
-                    let mut batch = WriteBatch::new();
-                    split_state_into(&KeyPrefix::group(RIGHT), &voters, 40, 9, false, &mut batch);
-                    parent.engine().write(batch, true).await.unwrap();
+                let (beside, _) = RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+                let first = writes.is_some();
+                if let Some(writes) = writes {
+                    beside.engine().write(writes, true).await.unwrap();
                 }
-                let (_, right) = parent.open_sibling(KeyPrefix::group(RIGHT)).await.unwrap();
-                let floor = right.snapshot.expect("the split's floor");
-                assert_eq!(floor.config, voters, "opened in the split's run: {splits}");
+                let (_, opened) = beside.open_sibling(KeyPrefix::group(range)).await.unwrap();
+                let floor = opened.snapshot.expect("the group's floor");
+                let voters = voters_with_addresses();
+                assert_eq!(
+                    floor.config, voters,
+                    "opened in the run that writes: {first}"
+                );
             })
         });
     }
+}
+
+/// A right half's store gives back the addresses of its voters as the split wrote them.
+// D-NNN: a configuration carries its voters' addresses.
+#[test]
+fn a_right_half_is_opened_with_its_voters_addresses() {
+    let mut writes = ananke_storage::WriteBatch::new();
+    let (right, voters) = (KeyPrefix::group(19), voters_with_addresses());
+    ananke_raft::store::split_state_into(&right, &voters, 40, 9, false, &mut writes);
+    opens_with_the_addresses(19, writes);
+}
+
+/// And an installed replica's store as the install wrote them, whether a snapshot made the
+/// replica or replaced it. The core that an install hands the node reads the snapshot itself,
+/// so only a node that starts again reads these.
+// D-NNN: a configuration carries its voters' addresses.
+#[test]
+fn an_installed_replica_is_opened_with_its_voters_addresses() {
+    use ananke_raft::snapshot::{Repair, repair_writes};
+    use std::collections::BTreeSet;
+
+    let repair = Repair {
+        term: 9,
+        vote: None,
+        tail: Vec::new(),
+        quarantined: false,
+        incarnation: 5,
+        settled: false,
+    };
+    let (installed, voters) = (KeyPrefix::group(20), voters_with_addresses());
+    let writes = repair_writes(&installed, &repair, 40, 9, &voters, &BTreeSet::new());
+    opens_with_the_addresses(20, writes);
 }
 
 /// The persist of a step that took a leader's word in `term` (D-212).

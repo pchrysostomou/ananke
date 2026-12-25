@@ -47,7 +47,7 @@ use ananke_shard::invariants::{self, Judged};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::ranges::addresses::{self, Outage, Restarted};
+use ananke_sim::ranges::addresses::{self, Outage, Restarted, TheTwo};
 use ananke_sim::ranges::held::{self, Beside, Case, Found};
 use ananke_sim::ranges::left;
 use ananke_sim::ranges::placeholder::{self, Arm, Third, Traffic};
@@ -1464,7 +1464,20 @@ fn a_voter_that_was_fed_while_it_ran_reaches_the_server_that_joined_meanwhile() 
     elect_again(
         "a voter fed a live install, range 0 without a leader",
         share(),
-        |seed| addresses::fed_a_live_install(seed, RangeVariants::correct()),
+        |seed| addresses::fed_a_live_install(seed, TheTwo::RunOn, RangeVariants::correct()),
+    );
+}
+
+/// The same, and the two start again when the others go down. The voter that was fed has node
+/// 4's address from what the install wrote to its disk, and from nothing else: its log begins
+/// after the change. On every seed.
+// D-NNN
+#[test]
+fn a_voter_that_was_fed_while_it_ran_starts_again_with_what_the_install_wrote() {
+    elect_again(
+        "a voter fed a live install starts again, range 0 without a leader",
+        share(),
+        |seed| addresses::fed_a_live_install(seed, TheTwo::StartAgain, RangeVariants::correct()),
     );
 }
 
@@ -1475,7 +1488,7 @@ fn a_voter_that_was_fed_while_it_ran_reaches_the_server_that_joined_meanwhile() 
 fn a_voter_that_was_fed_while_it_ran_elects_nobody_where_the_entry_leaves_addresses_out() {
     let words = each(share(), |seed| {
         let leaves_out = RangeVariants::of(&[RangeVariant::EntryLeavesOutAddresses]);
-        addresses::fed_a_live_install(seed, leaves_out)?.caught()
+        addresses::fed_a_live_install(seed, TheTwo::RunOn, leaves_out)?.caught()
     });
     println!(
         "ranges: EntryLeavesOutAddresses, a live install: on {} seeds: {}",

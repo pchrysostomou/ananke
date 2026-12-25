@@ -954,9 +954,11 @@ pub fn send_to(output: &Output) -> Option<ServerId> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use ananke_env::sim::{Sim, SimConfig, SimEnv};
+    use ananke_raft::core::Role;
     use ananke_raft::message::Message;
     use ananke_raft::queue::Queue;
     use ananke_raft::types::{Configuration, Entry, Payload};
@@ -964,6 +966,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::server::MetaJob;
     use crate::variant::NodeVariants;
 
     const R1: RangeId = RangeId(1);
@@ -1604,5 +1607,75 @@ mod tests {
         assert_eq!(told.told(JOINED), None, "the snapshot is not switched to");
         cores.installed(&env(), R1, of_a_snapshot(R1));
         assert_eq!(told.told(JOINED).as_deref(), Some(JOINED_AT));
+    }
+
+    /// That range 0 has no record of a server stands for the change that asked, and no longer.
+    /// The next change that adds the server asks for itself: the operator may have registered it
+    /// since.
+    ///
+    /// The node leads a range alone, and twice it is asked to take in a server that its own file
+    /// names. The first change ends with the lead, as an answer of a later term deposes the node.
+    /// It wins the next election.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn no_record_of_a_joining_server_stands_for_one_change() {
+        let env = env();
+        let jobs = Queue::new();
+        let (told, _) = PeerLookup::new(jobs.clone(), Duration::from_millis(100));
+        let mut cores = Cores::new(NodeVariants::correct());
+        let config = RaftConfig {
+            range: R1.get(),
+            host_tells_addresses: true,
+            ..RaftConfig::default()
+        };
+        cores.insert(R1, Raft::new(ME, Configuration::of(&[ME]), config, 7));
+        cores.share_addresses(told.naming([ME], [ME, JOINED]), true);
+        let step = |cores: &mut Cores, input: Input| {
+            cores.messages(&env, [(R1, input, None, 0)]);
+            while cores.persisting(R1) {
+                cores.resolved(&env, R1);
+            }
+        };
+        let asks = |cores: &mut Cores| {
+            while cores.core(R1).expect("r1").role() != Role::Leader {
+                step(cores, Input::Tick);
+            }
+            let last = cores.core(R1).expect("r1").last_index();
+            step(cores, Input::Applied(last));
+            step(cores, Input::Change(vec![ME, JOINED]));
+            let core = cores.core(R1).expect("r1");
+            assert!(core.change_in_flight().is_some(), "the change is let in");
+            step(cores, Input::Tick);
+            match jobs.remove_first(|_| true) {
+                Some(MetaJob::LookupJoining { node, no_record }) if node == JOINED => no_record,
+                _ => panic!("the change did not ask range 0 for the server that joins"),
+            }
+        };
+
+        asks(&mut cores).store(true, Ordering::Relaxed);
+        step(&mut cores, Input::Tick);
+        let core = cores.core(R1).expect("r1");
+        assert_eq!(core.addresses_wanted().count(), 0, "it waits for no word");
+        let deposes = Message::AppendEntriesResponse {
+            term: core.term() + 1,
+            success: false,
+            prev_index: 0,
+            match_index: 0,
+            hint: 0,
+            echo: 0,
+            local: 0,
+            incarnation: 1,
+            refused: false,
+            reseeded: false,
+        };
+        let from = Input::Message {
+            from: JOINED,
+            message: deposes,
+            now: 0,
+        };
+        step(&mut cores, from);
+        let core = cores.core(R1).expect("r1");
+        assert!(core.change_in_flight().is_none(), "it ends with the lead");
+        assert!(!asks(&mut cores).load(Ordering::Relaxed));
     }
 }

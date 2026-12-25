@@ -5018,7 +5018,7 @@ impl Report {
         if let Err(violation) = crate::raft_checks(&self.records, SERVERS, self.variants) {
             return fail(violation);
         }
-        // SHARD.md §8's checks 7 to 10 and 14 to 24, those of them `range_layer` asks,
+        // SHARD.md §8's checks 7 to 10 and 14 to 25, those of them `range_layer` asks,
         // folded over the whole trace of a run that traces descriptors: the node's. One
         // group traces none (Q40).
         // D-097
