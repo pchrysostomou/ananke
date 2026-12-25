@@ -1688,7 +1688,7 @@ fn a_later_start_that_makes_the_user_ranges_votes_on_a_lost_store() {
 // D-NNN
 #[test]
 fn a_second_loss_names_every_range_and_makes_ranges_0_and_1_again() {
-    let records = ranges::refused_whole_twice(1, Duration::from_secs(2), NodeVariants::correct());
+    let records = ranges::refused_whole_twice(1, std::time::Duration::from_secs(2), NodeVariants::correct());
     let read = ranges::refusal(&records);
     let every: BTreeSet<u64> = [ranges::ROOT_RANGE, ranges::META_RANGE]
         .into_iter()
