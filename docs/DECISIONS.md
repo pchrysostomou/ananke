@@ -45362,6 +45362,10 @@ of them with the old asker, where the refused retry took no effect, and 14 with 
 them, where the asker had no answer by the end of its window. It catches more because an asker that met the
 refusal before the last fault's end goes on asking now, so the check has something to ask of it.
 
+**What it lets go.** A retry that met a change of the voters, where the change then ended. In 1,000 seeds of
+the correct sweep, and in 10,000, that is no run. What a server can still not get away with is the window's
+end: the broken one above is named on each seed on which it was named before.
+
 **What is not covered.** No sweep changes the voters of a range that it splits yet, so no run has a real
 change under way at a retry. The correct system's sweep has met no such refusal in 10,000 seeds, and its
 1,000 traces are the same to the byte with the old asker and the new one. Seed 896 has to be looked at again
@@ -45409,11 +45413,14 @@ cannot stand, and the check leaves it out (D-091, D-134). That left two holes, o
 
 **The bound.** A hold lasts as long as the installs before it in the node's queue and the disk under them, so
 the check's own 400 ms does not fit. The longest hold of a correct node was 966 ms in 1,000 seeds of the node's
-sweep, and HOLD-FIGURES in 10,000 of the sharded one ([run](https://github.com/pchrysostomou/ananke/actions/runs/51838101013),
-[run](https://github.com/pchrysostomou/ananke/actions/runs/51846911167)). So 2 s is SOME times the longest that was
+sweep, and 1.184 s in 10,000 of the sharded one, which took 82,894 holds
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51838101013),
+[run](https://github.com/pchrysostomou/ananke/actions/runs/51846911167)). So 2 s is 1.7 times the longest that was
 seen. Each sweep whose nodes install a state prints its longest hold beside the bound: the sharded one, the
 node's, the membership scenario on the node, each shape of the collection scenario, the two correct moves and the
-re-seed. FOUR-SWEEPS-FIGURES.
+re-seed. In 1,000 seeds each the longest was 134 ms in the membership scenario, 124 ms in the correct move and
+271 ms in the re-seed ([run](https://github.com/pchrysostomou/ananke/actions/runs/51847827500)),
+and COLLECTION-HOLDS-FIGURES ([run](https://github.com/pchrysostomou/ananke/actions/runs/51856397994)).
 
 **No weaker.** Broken nodes on 500 seeds of the sharded sweep, before and after, with the same traces for both
 readings. Half of the seeds have a uniform schedule, and only there is the timer check asked ([run](https://github.com/pchrysostomou/ananke/actions/runs/51838101013)):
@@ -45434,7 +45441,14 @@ A node that lets the core go after 0.25 s and takes it again, over and over, was
 time in that same way. The first form of this change named it on 2. A clause that kept the old reading for a
 second hold in one silence was tried and is gone: it brought back none of the 11
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51841146114)), and it would have named the correct
-node with two streams. Point 4 names that node for what it does: AGAIN-FIGURES.
+node with two streams. Point 4 names that node for what it does, on 228 of the 250
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51847827500)). Ten of the 11 are among them. The
+eleventh is seed 485 again.
+
+**What it lets go.** A hold that a crash or the run's end cuts after 0.4 s and before 2 s. The old check named
+that on no seed of the correct node: 0 of the 5,000 uniform ones among 10,000 of the sharded sweep, and 0 of
+500 of the node's (the runs of the bound). Of the broken nodes in the table it is one seed in 250. A node
+that never gives a core back is named by the length of the hold instead.
 
 *Not chosen:* to take the core as held only while the node's queue has work. The trace does not show the queue,
 and a node that loses a job there would then write its own excuse.
@@ -45443,10 +45457,8 @@ and a node that loses a job there would then write its own excuse.
 of five ends; holds that follow each other at once, of a
 correct node and of a broken one; a term that was decided as the hold began and written inside it; a replica that led when it
 was held; and the shapes of point 4. The sharded sweep asserts that every install that replaced a replica, and
-every release, ends a hold that began where that install was decided. Twelve
-changes, one at a time, are built against these tests
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51839152761),
-[run](https://github.com/pchrysostomou/ananke/actions/runs/51841125681)).
+every release, ends a hold that began where that install was decided. HOLD-PLANTS
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51856167354)).
 
 **What is not covered.** A release without a switch gives the replica a fresh clock, as before (D-134). So a
 node that takes the hold again and again, and leaves the core the minimum election timeout in between each time,
@@ -45480,21 +45492,44 @@ the caller has the answers. There are two callers:
 
 - *The simulator's reader* (`sim/answers.rs`). The simulator records every delivery itself
   (`MessageDelivered`), whatever the server says. The reader takes the message's bytes and looks for answers
-  to appends in them. The scenarios of whole nodes that ask check 13 go through this reader. One test of a
-  split (`sim/tests/split.rs`) does not, and still asks the strict question. The reader hands a leader's
-  answers out at that leader's own joint entry, so one that says that there is no store waits until then for
-  the answer of a store that takes it back.
+  to appends in them. The scenarios of whole nodes that ask check 13 go through this reader, each of them.
 - *The harnesses on bare cores* (`sim/returning.rs`, `sim/cores.rs` and the tests of the Raft crate). They
   have no simulator.
   A core steps there as the message is delivered, so they give each answer at that moment.
+
+Two things would blame a correct leader, so the reader does neither.
+
+- *To hand every answer out at the joint entry of any range.* An answer that says that there is no store could
+  then reach the check early, at another range's joint entry. The answer of a store that came behind it, and
+  takes it back, could still be younger than the margin at the entry that is judged. So a leader's answers go
+  out at its own joint entry (`another_ranges_joint_entry_hands_out_no_answer_of_this_one`).
+- *To keep the answers from before a change while another change is under way.* The leader's record of a learner
+  begins anew with each change that it accepts, and what came before says nothing of it. So they are forgotten
+  there, unless the request asks for the same voters again (D-029;
+  `an_answer_from_before_the_change_says_nothing`).
 
 **The margin.** On a node a delivered message waits before the leader's core steps on it. So a correct leader
 can append its joint entry while the answer that would have stopped it is already in the queue. An answer
 counts only once it was delivered one maximum election timeout (`election_max`, 200 ms) before the leader
 *decided* on the joint entry. The decision is the time that the record carries, so the entry's own sync takes
 nothing from the margin. Measured on correct runs, from the delivery of an answer to the step that takes it
-in: MARGIN-FIGURES. The time in which the leader's process stood still is not counted, since a node that
+in: 32.9 ms at most in the sharded sweep, 27.7 ms in the membership scenario on the node, 11.9 ms in the
+collection's 29 shapes and 9.4 ms in the membership scenario of one group. That is 1,000 seeds of each and 69
+million answers ([run](https://github.com/pchrysostomou/ananke/actions/runs/51846911167)). The time in which the leader's process stood still is not counted, since a node that
 stands still takes nothing in.
+
+What became of each answer of an incoming server that had reached the leader's node before the joint entry was
+decided, in 250 seeds of the membership scenario ([run](https://github.com/pchrysostomou/ananke/actions/runs/51854471799)):
+
+| The leader's core | Node | One group | The check |
+|---|---|---|---|
+| took it before the entry | 73,284 | 110,285 | counts the 5,780 and 19,972 that came the margin before |
+| took it before it accepted the change | 87 | 0 | forgets it at the acceptance |
+| led no more when it met it | 527 | 1,977 | does not count it: no leader of the answer's term met it |
+| takes it only after the entry | 15 | 214 | does not count it: it came less than the margin before |
+
+No answer was lost between the node and its core. The first line also says how much the check does not see:
+most answers come less than the margin before the joint entry.
 
 **What is no answer.**
 
@@ -45509,25 +45544,32 @@ stands still takes nothing in.
   `snapshot` task, which can be busy with another stream for as long as the disk takes. The next answer to an
   append says the same.
 
-**The strict question stays where the check is not given the deliveries:** traces written by hand, two harnesses
-on bare cores (`sim/cores/tests.rs`, `sim/left_out.rs`) and the test of a split named above. They ask what they
-asked before. The name by which a scenario left it out, `Checker::learners_can_lose_their_logs`, is gone.
+**The strict question stays where the check is not given the deliveries:** traces written by hand, and the bare
+cores of `sim/left_out.rs`. They ask what they asked before. The name by which a scenario left it out, `Checker::learners_can_lose_their_logs`, is gone.
 
 **What holds it.**
 
-- *The leader that ignores a new store* (`IgnoreIncarnation`), in the random worlds of the issue: servers 4 and
-  5 join in one change, and 4 loses its store at a random step. HARNESS-FIGURES. In every world that the strict
-  question names and the check passes, no answer of the new store had come by the joint entry. The test shows
-  it: the correct leader's run of that world is the same, record for record, through the same joint entry. So
-  nothing in the trace could tell the two leaders apart, and the strict question named the correct one there
-  too (`check_13_names_exactly_the_worlds_whose_leader_had_a_later_stores_answer`).
+- *The random worlds of the issue.* Servers 4 and 5 join in one change, and 4 loses its store at a random step.
+  Of 20,000 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51854471799)) the check names the
+  correct leader in none, the one that ignores a new store (`IgnoreIncarnation`) in 2,207, the one before D-212
+  in 941, and the one before D-231, which lets a late answer of the lost store end the round, in 57. The strict
+  question names 1,645 more for each of them, the correct leader too. There no answer of the new store had come
+  by the joint entry, and the run is the correct leader's, record for record, through that entry. So nothing in
+  the trace could tell the leaders apart
+  (`check_13_names_exactly_the_worlds_whose_leader_had_a_later_stores_answer`).
+- *The leader that ignores a new store, on the cores of `sim/cores.rs`.* CORES-FINDING.
 - *Two correct walks* of `sim/returning.rs` that the strict question fails, 44,239 and 2,581,982, pass. Both have
   a test.
 - *Walk 885,718* with the rule taken out that a node takes no checkpoint from before its removal. The strict
   question named it, and blamed the leader. The leader had no answer of the replica that came after, so it was
   right. The fault is the node's, and check 23 names it there (the test asks that).
 - The rule's lines have a case each (`check_13_goes_by_the_answers_that_were_delivered_to_the_leader`), and so
-  do the reader's (`sim/answers.rs`). PLANTS-RUN.
+  do the reader's (`sim/answers.rs`). ANSWER-PLANTS ([run](https://github.com/pchrysostomou/ananke/actions/runs/51856167354)).
+
+**What it lets go.** A joint entry whose server had lost its log, where the leader had no answer that says so. In
+the worlds above that is 82 of 1,000, and no check has to keep them, since the correct leader's run is the
+same. On whole nodes: NODE-LETS-GO-FIGURES. Where a server's own fault lost the log, check 23 names it (walk
+885,718).
 
 **docs/SHARD.md §8, check 13.** Before: "A second question, the strict one, believes no leader: as the
 `RaftConfig` is traced, `d`'s replayed log, entries or floor, still reaches that `to_index`. A scenario in which

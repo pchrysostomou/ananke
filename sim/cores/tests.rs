@@ -27,6 +27,11 @@ fn keeps_the_round() -> Variants {
     Variants::of(&[Variant::LostStoreEndsTheOpenRound])
 }
 
+/// The leader before D-042, which ignores that another store answers it.
+fn ignores_a_new_store() -> Variants {
+    Variants::of(&[Variant::IgnoreIncarnation])
+}
+
 /// Whether a message belongs to an election. What a new leader sends as it takes office does
 /// not.
 fn election(message: &Message) -> bool {
@@ -1300,7 +1305,9 @@ fn joining_on_a_told_store(variants: Variants) -> (Group, Vec<Late>) {
 /// `late`, one of the lost store. The late answer ends no round, and server 4 joins once it holds
 /// the log. Under the leader before D-231 it ends the round, which runs to `target`. The joint
 /// entry then names a server that holds nothing, and commits. No entry is lost by that, and check
-/// 13 names the joint entry.
+/// 13 names the joint entry. It ends the round under the leader that ignores a new store too, which
+/// never says that it has heard one. Check 13 names that one by the answer that was delivered.
+// D-NNN: by the answers that were delivered.
 fn an_empty_server_may_join(
     group: &mut Group,
     leader: u64,
@@ -1319,7 +1326,9 @@ fn an_empty_server_may_join(
             TraceEvent::RaftProgressReset { server, follower: 4, .. } if *server == leader
         )
     };
-    assert_eq!(group.events[heard_from..].iter().filter(resets).count(), 1);
+    let says_so = group.variants != ignores_a_new_store();
+    let resets = group.events[heard_from..].iter().filter(resets).count();
+    assert_eq!(resets, usize::from(says_so));
     // What would fill the next store arrives after the change.
     group.hold(leader, 4);
     let joint = |group: &Group| group.core(leader).membership().new_voters.is_some();
@@ -1341,7 +1350,14 @@ fn an_empty_server_may_join(
     assert!(group.has_changed_to(leader, voters), "{}", group.show());
     assert!(group.has_committed_all(leader), "{}", group.show());
     assert_eq!(group.core(4).last_index(), 0, "server 4 holds nothing");
-    let why = format!("before the learner's log reached its round target {target}");
+    let why = if says_so {
+        format!("before the learner's log reached its round target {target}")
+    } else {
+        format!(
+            "though it had the learner's answer that the store which reached its round target \
+             {target} was gone"
+        )
+    };
     let said = group.verdict().unwrap_err();
     assert!(said.ends_with(&why), "{said}");
 }
@@ -1354,7 +1370,11 @@ fn an_empty_server_may_join(
 // D-212, D-216, D-231
 #[test]
 fn a_store_told_before_its_first_answer_ends_no_round_of_the_lost_one() {
-    for variants in [Variants::default(), keeps_the_round()] {
+    for variants in [
+        Variants::default(),
+        keeps_the_round(),
+        ignores_a_new_store(),
+    ] {
         told_before_its_first_answer(variants);
     }
 }
@@ -1385,7 +1405,11 @@ fn told_before_its_first_answer(variants: Variants) {
 // D-212, D-216, D-231
 #[test]
 fn a_store_told_by_a_replaced_leader_ends_no_round_of_the_lost_one() {
-    for variants in [Variants::default(), keeps_the_round()] {
+    for variants in [
+        Variants::default(),
+        keeps_the_round(),
+        ignores_a_new_store(),
+    ] {
         told_by_a_replaced_leader(variants);
     }
 }
