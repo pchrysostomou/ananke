@@ -378,8 +378,11 @@ impl Group {
         (self.at[0].desc.voters, 0)
     }
 
+    /// Whether a change is in flight, as the core says it (`Raft::changing`): from its acceptance until
+    /// the last entry of it has committed.
     fn changing(&self) -> bool {
-        self.change != 0 || self.config(self.len).1 != 0
+        let changes = |entry: &Entry| matches!(entry, Entry::Joint { .. } | Entry::Final { .. });
+        self.change != 0 || self.config(self.len).1 != 0 || self.tail().iter().any(changes)
     }
 
     fn tail(&self) -> &[Entry] {
@@ -1418,17 +1421,18 @@ impl World {
         };
         if let Some(Act::Unfreeze(unfreeze)) = acts.last() {
             let entry = Entry::unfreeze(unfreeze);
-            let frozen = matches!(self.led(right), Some((_, state))
-                if matches!(state.desc.state, State::Frozen { index, .. } if index == coord.index));
+            let frozen_at =
+                |state: State| matches!(state, State::Frozen { index, .. } if index == coord.index);
+            // Once it has committed a copy would apply as nothing, even if the leader applies late.
+            let frozen = self
+                .led(right)
+                .is_some_and(|(_, state)| frozen_at(state.desc.state))
+                && frozen_at(self.groups[right].now().desc.state);
             if frozen && !self.groups[right].tail().contains(&entry) {
                 world.groups[right].push(entry);
             } else if step == Step::Unfreeze(range) {
                 return;
             }
-        }
-        if rules.hold(Rule::Gate) || !matches!(step, Step::GiveUp(_)) || !coord.merge {
-            out.push((step, world));
-            return;
         }
         out.push((step, world));
     }
@@ -1512,7 +1516,10 @@ impl World {
         };
         // An R that is no longer as named ends the attempt, whatever the looks said.
         if (useful && look == LookAt::Descriptor) || (first && !as_named) {
-            if rules.hold(Rule::ConfirmedRead) && !self.own_term(right) {
+            // A linearizable read waits until the leader has applied what had committed.
+            let applied = self.replicas[usize::from(self.groups[right].leader)][right].applied;
+            let read = self.own_term(right) && applied == self.groups[right].committed;
+            if rules.hold(Rule::ConfirmedRead) && !read {
                 return;
             }
             let shown = if rules.hold(Rule::ReadLast) || frozen_at == 0 {

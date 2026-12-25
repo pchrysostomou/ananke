@@ -308,11 +308,26 @@ fn a_placeholder_of_l_needs_no_r() {
     shows(left_behind(1, 1), Rule::NeedyHasData, Harm::NeverInstalled);
 }
 
+/// The second of D-208's three conditions is what holds where the fourth is missing.
 #[test]
 fn a_collectors_proof_leaves_its_node_out() {
-    shows(
-        one_merge([0, 0, 1, 0, 0]),
-        Rule::ProofLeavesNodeOut,
-        Harm::NeedlessStall,
-    );
+    let three = Rules::without(Rule::ProofSparesNeeded);
+    holds(one_merge([0, 0, 1, 0, 0]), three);
+    let two = three.and_without(Rule::ProofLeavesNodeOut);
+    let run = Model {
+        rules: two,
+        setting: one_merge([0, 0, 1, 0, 0]),
+    }
+    .run(Some(Harm::NeedlessStall));
+    assert!(run.found.is_some(), "a voter keeps the R that it needs");
+}
+
+#[test]
+fn a_collectors_proof_covers_the_start_key() {
+    let ranges = [(K, (0, 2), 9, 0b11100, 3), TWO[0], TWO[1]];
+    let setting = Setting {
+        start: World::new(&ranges, Budget::default()),
+        ..records()
+    };
+    shows(setting, Rule::ProofCovers, Harm::VoterDeleted);
 }

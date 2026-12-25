@@ -554,7 +554,8 @@ pub fn records_after_split(
 pub enum LookAt {
     /// R's applied descriptor on the leader's node: [`Question::saw_freeze`].
     Freeze,
-    /// Whether the leader's core has a change in flight, caught up or not: [`Question::saw_change`].
+    /// Whether the leader's core has a change in flight, from its acceptance until `C_new` has
+    /// committed (`Raft::changing`): [`Question::saw_change`].
     Change,
     /// R's descriptor as it stands, by a linearizable read, for [`Question::answer`].
     Descriptor,
