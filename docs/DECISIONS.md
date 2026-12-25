@@ -45609,11 +45609,21 @@ read to its end that node 4 is never told and registers a 39th read.
 
 ### What was measured
 
-[[HOLE: run 51857357615, the sweep at 1,000 seeds on this head]]
+At 1,000 seeds (run 51857357615) the operators began 931 moves, 109 of them a second time. 739 were
+done, after 0.53 s at the median, 1.05 s on 95 of 100 and 2.30 s at most, and 179 were given up. 13 had
+no end for want of voters, and 89 operators had no time to begin, or to begin again. Nodes 4 and 5 made
+866 replicas from a snapshot and 539 by a split. The same sweep without its moves ran beside it:
 
 | at 1,000 seeds | without a move | with moves |
 | --- | --- | --- |
-| [[HOLE]] |  |  |
+| splits that took effect | 4,884 | 4,759 |
+| seeds without a split | 6 | 12 |
+| second splits that meta applied under `Fault::MetaReorder` | 350 | 329 |
+| installs | 10,875 | 11,788 |
+| placeholders made | 9,026 | 9,623 |
+| replicas removed by their nodes | 0 | 557 |
+| stores refused, on how many seeds | 512, 428 | 539, 438 |
+| crashes | 2,997 | 2,990 |
 
 [[HOLE: run 51857357615, the variants with the moves and without]]
 
