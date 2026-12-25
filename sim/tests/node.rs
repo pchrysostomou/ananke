@@ -3535,8 +3535,8 @@ fn node_records(seed: u64, taken: &[RangeVariant]) -> Vec<TraceRecord> {
 ///
 /// **Check 8** runs here and under every pair below too, its clauses a fold each
 /// (D-107, D-116, D-128). Its install clause trips on no run of the correct node; its
-/// tripping variant is `InstallReplacesHostedSpan`, on the re-seed after a split
-/// (`the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_replaces_hosted_span`).
+/// tripping variant is `ReseedMakesUserRanges`, on a directed case of `ranges::ways`
+/// (`the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_reseed_makes_user_ranges`).
 /// Its created-twice clause stops a run and is asserted absent
 /// here with the others ([`Fold::VERDICT`]), and its comparison in violation comes with
 /// `IdBlockResumed`
@@ -4214,32 +4214,31 @@ fn the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_snapshot_over
     }
 }
 
-/// Check 8's install clause against `InstallReplacesHostedSpan` (D-128), compared
-/// on `reseed::run_after_split`, where the right half's install lands before P's on about a
-/// third of seeds, so at every tier (D-061). The node sweep refuses a store on about one
-/// seed in ten thousand, so it almost never makes a span-less replica. On every compared seed the folds agree fold by
-/// fold; on a seed the clause trips, every descriptor is right and it alone of the folds
-/// that stop a run is in violation. The correct node's run holds the clause green on the
-/// same seeds through its verdict (`sim/tests/reseed.rs`).
+/// Check 8's install clause against `ReseedMakesUserRanges` (D-NNN), compared on the case `Worse`
+/// of `ranges::ways`: the log of a range gives it a descriptor over its right half, which the node
+/// has already, and the range's next install removes the right half's keys. The overlap clause
+/// names the descriptor, and the install clause the switch, on every seed, and no other fold that
+/// stops a run is in violation. On every compared seed the folds agree fold by fold.
 // D-128
+// D-NNN: `InstallReplacesHostedSpan`, on the re-seed after a split, until then.
 #[test]
-fn the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_replaces_hosted_span() {
+fn the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_reseed_makes_user_ranges() {
+    use ananke_sim::ranges::ways;
+
     let compared = range_folds_compared();
     let found = range_folds_under(
-        "InstallReplacesHostedSpan on the re-seed after a split",
+        "ReseedMakesUserRanges, a range's install over its right half",
         compared,
         |seed| {
-            ananke_sim::reseed::run_after_split_under(
-                seed,
-                NodeVariants::of(&[NodeVariant::InstallReplacesHostedSpan]),
-            )
-            .records
+            let replays = NodeVariants::of(&[NodeVariant::ReseedMakesUserRanges]);
+            let (_, records) = ways::traced(seed, ways::Case::Worse, replays).expect("is built");
+            records
         },
     );
-    assert!(
-        tripped_on(&found, Fold::InstallSpan) > 0,
-        "check 8's install clause did not trip on any compared seed of \
-         InstallReplacesHostedSpan"
+    assert_eq!(
+        tripped_on(&found, Fold::InstallSpan),
+        found.len(),
+        "check 8's install clause trips on every compared seed"
     );
     for (seed, outcome) in found.iter().enumerate() {
         let stopping = stopping_folds(outcome);
@@ -4250,8 +4249,10 @@ fn the_range_layers_folds_agree_one_by_one_and_check_8_trips_under_install_repla
             );
         }
         assert!(
-            stopping.keys().all(|fold| *fold == Fold::InstallSpan),
-            "seed {seed}: a fold other than check 8's install clause tripped: {stopping:?}"
+            stopping
+                .keys()
+                .all(|fold| matches!(fold, Fold::InstallSpan | Fold::Overlap)),
+            "seed {seed}: a fold other than check 8's two clauses tripped: {stopping:?}"
         );
     }
 }

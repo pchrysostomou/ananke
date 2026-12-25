@@ -11,6 +11,8 @@
 //! node in again, and its leader feeds it. Where the node starts between the removal and the
 //! split, it reads the mark back first: `Back::SplitAgain` of [`crate::collection`] has that.
 //!
+//! The node of these runs is that of `super::held`, before D-NNN: the log alone brings P back.
+//!
 //! No message is lost at random, as in `super::held`.
 // D-211
 
@@ -73,7 +75,11 @@ pub struct Left {
 ///
 /// What of this did not come about, with the seed.
 pub fn split_after(seed: u64, range: RangeVariants) -> Result<Left, String> {
-    let mut run = Run::of(seed, JOINER, |config| config.range_variants = range)?;
+    let mut run = Run::of(seed, JOINER, |config| {
+        config.range_variants = range;
+        // P comes back by its log, as the correct node's does not any more (D-NNN).
+        config.node = super::held::replays();
+    })?;
     let first = raft::leader_of_range(&run.cluster.sim, PARENT);
     let second = first % NODES + 1;
     let node = (1..=NODES).sum::<u64>() - first - second;

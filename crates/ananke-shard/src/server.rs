@@ -5312,8 +5312,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         // without a descriptor — a node not named at bootstrap, or a re-seeded user
         // range, before its install — is hosted at configuration's span, which its
         // install does not replace (`install::switched_spans`, D-128): the
-        // plan's copy is what `InstallReplacesHostedSpan` and `InstallReplacesCopiedSpan`
-        // read, and a chunk's check that the range is hosted here (D-132).
+        // plan's copy is what `InstallReplacesCopiedSpan`
+        // reads, and a chunk's check that the range is hosted here (D-132).
         let span = lock(&descriptors)
             .get(&range.id)
             .map_or_else(|| range.span(), |d| d.start.clone()..d.end.clone());

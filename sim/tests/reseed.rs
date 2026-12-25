@@ -28,8 +28,7 @@
 //! - the same run's install of the parent is created at the split's generation and agrees
 //!   with check 7's map at its floor (issue #172; D-107 §2, D-115);
 //! - the same run's right half keeps its keys, whichever of the node's two installs lands
-//!   first, off the node's disk, and `InstallReplacesHostedSpan` loses them exactly where
-//!   the right half's lands first (D-128);
+//!   first, off the node's disk (D-128); `ranges::ways` has the node that loses them (D-NNN);
 //! - a leader with both followers re-seeded refuses the reads it can never confirm and goes
 //!   on committing, and the leader as it was is caught by the read bound
 //!   (`reseed::run_unconfirmable_reads`, D-129);
@@ -46,9 +45,9 @@
 
 use std::time::Duration;
 
-use ananke_env::{ApplyEffect, RecoveredAs, TraceEvent};
+use ananke_env::{RecoveredAs, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
-use ananke_shard::invariants::{self, Fold, Judged};
+use ananke_shard::invariants::{self, Judged};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::far_behind::{self, Order};
 use ananke_sim::reseed::{self, Report};
@@ -713,76 +712,6 @@ fn a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first() {
         !first.is_empty(),
         "the right half's install landed before P's on no seed of {run}: this test saw only \
          the order that loses nothing"
-    );
-}
-
-/// The pair's buggy half (CLAUDE.md; D-128): `InstallReplacesHostedSpan` on
-/// `reseed::run_after_split`, the same seeds as the correct node's test above.
-///
-/// On every seed where the right half's install lands before P's the switch of P replaces
-/// configuration's span. The right half's keys go from `x`'s engine, every descriptor
-/// traced is as it was, and check 8's install clause is the fold that sees it; the overlap
-/// clause and check 7 stay green. On a seed where P's lands first the variant is the
-/// correct node, and all of them hold. Measured on the tier's seeds, about a third, so
-/// asserted at every tier (D-061).
-// D-128
-#[test]
-fn a_span_less_install_that_replaces_its_hosted_span_loses_the_right_half_and_check_8_says_so() {
-    let run = shape_seeds();
-    tier("the re-seed after a split, InstallReplacesHostedSpan", run);
-    let variant = NodeVariants::of(&[NodeVariant::InstallReplacesHostedSpan]);
-    let outcomes = sweep(run, |seed| {
-        let report = reseed::run_after_split_under(seed, variant);
-        report.reached()?;
-        let checker = ananke_shard::invariants::folded(&report.records);
-        let clause = checker.verdict_of(Fold::InstallSpan);
-        let keys = report.right_keys_survive();
-        if let Err(words) = checker.verdict_of(Fold::Overlap) {
-            return Err(format!(
-                "seed {seed}: the overlap clause tripped, on a variant no descriptor shows: \
-                 {words}"
-            ));
-        }
-        if let Err(words) = checker.verdict_of(Fold::DescriptorAgreement) {
-            return Err(format!("seed {seed}: check 7 tripped: {words}"));
-        }
-        let first = report.right_installed_first();
-        match (first, clause, keys) {
-            (true, Err(words), Err(lost)) => {
-                if words.starts_with(Fold::InstallSpan.words())
-                    && lost.contains("before P")
-                    && lost.contains("lost")
-                {
-                    Ok(true)
-                } else {
-                    Err(format!(
-                        "seed {seed}: caught in other words: {words}; {lost}"
-                    ))
-                }
-            }
-            (false, Ok(()), Ok(())) => Ok(false),
-            (first, clause, keys) => Err(format!(
-                "seed {seed}: the right half installed first: {first}, and check 8's install \
-                 clause said {clause:?} and its keys {keys:?}"
-            )),
-        }
-    });
-    let caught = outcomes
-        .iter()
-        .filter(|outcome| matches!(outcome, Ok(true)))
-        .count();
-    println!(
-        "reseed: InstallReplacesHostedSpan lost the right half's keys and tripped check 8's \
-         install clause on {caught} of {run} seeds, and on the others neither"
-    );
-    let verdicts: Vec<Result<(), String>> = outcomes
-        .into_iter()
-        .map(|outcome| outcome.map(|_| ()))
-        .collect();
-    verdict(&verdicts).expect("the variant is caught exactly where the order reaches it");
-    assert!(
-        caught > 0,
-        "InstallReplacesHostedSpan was caught on no seed of {run}"
     );
 }
 

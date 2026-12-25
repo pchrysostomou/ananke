@@ -179,9 +179,8 @@ pub enum NodeVariant {
     /// with no descriptor replacing the snapshot's span (D-128) and one with a descriptor
     /// its descriptor's (D-132). So it changes [`Snapshots::on_chunk`]'s output, which is
     /// what its test asserts (`snapshot.rs`), and no switch; `sim/` does not run it.
-    /// [`InstallReplacesHostedSpan`](Self::InstallReplacesHostedSpan) and
-    /// [`InstallReplacesCopiedSpan`](Self::InstallReplacesCopiedSpan) are what keep a
-    /// switch's wrong span beside the fix, and check 8's install clause what catches them.
+    /// [`InstallReplacesCopiedSpan`](Self::InstallReplacesCopiedSpan) is what keeps a
+    /// switch's wrong span beside the fix, and check 8's install clause what catches it.
     ///
     /// [`Snapshots::on_chunk`]: crate::snapshot::Snapshots::on_chunk
     // D-132: what it no longer reaches, corrected.
@@ -438,17 +437,6 @@ pub enum NodeVariant {
     /// it by its liveness: the node never makes R (D-110, #185's review, NB2).
     // D-110: the fresh take's variant.
     RetakeNeverAfterOverlap,
-    /// An install onto a replica with no descriptor replaces every span its plan hosts it
-    /// at, configuration's, where SHARD.md §11 (storage 5) has an install remove "the
-    /// span's keys" and a span-less replica's span is the snapshot's, as a placeholder's
-    /// is (D-109 §2). The overlap rule lets the install in: it compares the snapshot's
-    /// span with the node's initialised replicas, and the snapshot's span overlaps none.
-    /// Then the switch removes the keys of a right half the node got back through its
-    /// placeholder first, and nothing traced says so, since every descriptor is right.
-    /// Check 8's install clause sees the switch's spans, and `reseed::run_after_split`
-    /// the keys gone from the engine (D-128).
-    // D-128
-    InstallReplacesHostedSpan,
     /// A split's apply on a quarantined replica of its parent makes the right half with
     /// no quarantine, the node as it stood before D-130. The node re-seeded from a
     /// checkpoint below a split it had already applied replays that split, makes the
@@ -463,8 +451,8 @@ pub enum NodeVariant {
     /// applied through the log after that chunk, or a second stream's copy of configuration's
     /// span stepped after the first's `Switched` (#215), then has it remove the keys of a
     /// right half the node holds, with every descriptor right. Check 8's install clause sees
-    /// the switch's spans (D-132). A replica with no descriptor is D-128's and
-    /// unchanged: [`InstallReplacesHostedSpan`](Self::InstallReplacesHostedSpan) is that one.
+    /// the switch's spans (D-132). D-128's variant did the same to a replica with no
+    /// descriptor. The correct node has no such replica any more, so it went (D-NNN).
     ///
     /// Its store can then stand at or past the snapshot when the switch is numbered, with
     /// what it applied there overwritten by the switch. The `snapshot` task's restatement
@@ -681,7 +669,6 @@ impl NodeVariant {
         NodeVariant::OneSeedForEveryCore,
         NodeVariant::ApplyWaitsForEveryRange,
         NodeVariant::RetakeNeverAfterOverlap,
-        NodeVariant::InstallReplacesHostedSpan,
         NodeVariant::SplitLeavesQuarantineBehind,
         NodeVariant::InstallReplacesCopiedSpan,
         NodeVariant::SplitAppliesInsideTheSwitch,
@@ -910,10 +897,7 @@ impl NodeVariant {
             // to 53 are free, and sixteen bits are left.
             // D-117: bit 25 taken above; the free bits are named below.
             NodeVariant::RetakeNeverAfterOverlap => 1 << 48,
-            // D-128: a span-less replica's install replacing what it is hosted
-            // at. Bit 25 is D-117's, above; bits 50 to 53 are free, and fourteen bits are
-            // left.
-            NodeVariant::InstallReplacesHostedSpan => 1 << 49,
+            // Bit 49 was D-128's variant, which went with D-NNN. It is free.
             // D-130: a right half made on a quarantined parent with no
             // quarantine. Bits 51 to 53 are free, and thirteen bits are left.
             NodeVariant::SplitLeavesQuarantineBehind => 1 << 50,
@@ -1002,7 +986,6 @@ impl NodeVariant {
             NodeVariant::OneSeedForEveryCore => "OneSeedForEveryCore",
             NodeVariant::ApplyWaitsForEveryRange => "ApplyWaitsForEveryRange",
             NodeVariant::RetakeNeverAfterOverlap => "RetakeNeverAfterOverlap",
-            NodeVariant::InstallReplacesHostedSpan => "InstallReplacesHostedSpan",
             NodeVariant::SplitLeavesQuarantineBehind => "SplitLeavesQuarantineBehind",
             NodeVariant::InstallReplacesCopiedSpan => "InstallReplacesCopiedSpan",
             NodeVariant::SplitAppliesInsideTheSwitch => "SplitAppliesInsideTheSwitch",
@@ -1109,8 +1092,8 @@ mod tests {
         // the range layer's since D-105 (`crate::range_variant`), and no
         // variant of §10 is a node variant; D-077's sixth and D-096's one, range-layer
         // instruments outside §10's count, are the range layer's since PROPOSED D-108.
-        // D-110's one is the overlap rule's fresh take never made, and D-128's one a
-        // replica with no descriptor whose install replaces what it is hosted at.
+        // D-110's one is the overlap rule's fresh take never made. D-128's one went with
+        // D-NNN, as D-138's did.
         // D-117's one, the start's tasks on the refused directory, is Q15's sixth. D-130's
         // one is a right half made on a quarantined parent with no quarantine. D-132's one
         // is an initialised replica's install replacing the plan's copy of its spans, and
@@ -1140,7 +1123,7 @@ mod tests {
         // D-217
         // D-212
         // D-220
-        assert_eq!(NodeVariant::BUGS.len(), 63);
+        assert_eq!(NodeVariant::BUGS.len(), 62);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)

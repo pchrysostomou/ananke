@@ -44,6 +44,9 @@ pub enum Case {
     Later,
 }
 
+/// What a case says ([`way`]), and the trace of its run.
+pub type Traced = Result<(String, Vec<TraceRecord>), String>;
+
 /// The cases that begin with a replay of the parent's log.
 pub const REPLAYS: [Case; 4] = [Case::Values, Case::Outside, Case::Described, Case::Worse];
 
@@ -212,7 +215,7 @@ impl World {
     }
 
     /// The end: what fails, and what the node's disk holds beside what it should.
-    fn judge(mut self, losses: u64, want: &BTreeMap<&str, &str>) -> Result<String, String> {
+    fn judge(mut self, losses: u64, want: &BTreeMap<&str, &str>) -> Traced {
         self.run.sim().run_for(ms(700));
         let records = self.run.sim().trace();
         let folds = invariants::folded_for_moves(&records);
@@ -293,7 +296,7 @@ impl World {
             && missing.is_empty()
             && stale.is_empty()
             && extra.is_empty());
-        Ok(format!(
+        let said = format!(
             "{} beside {} overlaps {refused} fails {failing:?} missing {missing:?} stale {stale:?} \
              extra {extra:?} votes {} sound {sound:?} {}{}",
             if bad { "BAD" } else { "GOOD" },
@@ -301,7 +304,8 @@ impl World {
             if votes.is_some() { "BROKEN" } else { "ok" },
             self.held,
             self.note
-        ))
+        );
+        Ok((said, records))
     }
 }
 
@@ -311,6 +315,15 @@ impl World {
 ///
 /// The run was not built, with the seed.
 pub fn way(seed: u64, case: Case, variants: NodeVariants) -> Result<String, String> {
+    traced(seed, case, variants).map(|(said, _)| said)
+}
+
+/// [`way`], with the trace of the run.
+///
+/// # Errors
+///
+/// The run was not built, with the seed.
+pub fn traced(seed: u64, case: Case, variants: NodeVariants) -> Traced {
     let new: BTreeMap<&str, &str> = KEYS.iter().map(|key| (*key, "new")).collect();
     match case {
         Case::Values => {

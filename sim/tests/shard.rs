@@ -2609,8 +2609,9 @@ fn a_right_half_installed_before_its_parent(report: &shard::Report) -> bool {
 /// of the right half 19 is installed, and then its re-seeded range 2 is, whose switch replaced
 /// configuration's `[k, l)` and took 19's keys with it, so node 2 later led 19's right half and
 /// answered `k15` with nothing. Since #200 the switch replaces the snapshot's span and the run
-/// is green; under `InstallReplacesHostedSpan` check 8's install clause names that switch
-/// (D-128). Since D-130 a right half made on a quarantined parent is quarantined, which
+/// is green (D-128). Since D-NNN no re-seed makes range 2, and it comes back through a placeholder
+/// too, still after 19, and over the snapshot's span. The case `Worse` of `ranges::ways` has an
+/// install that removes a right half's keys, and check 8's install clause names it there. Since D-130 a right half made on a quarantined parent is quarantined, which
 /// moved this seed's schedule: a second store, node 1's, is refused after node 2's, and node 2's
 /// is the first and the one this pins.
 ///
@@ -2653,18 +2654,6 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
     assert!(
         right.is_some() && right < parent,
         "the right half's install comes first: {right:?}, {parent:?}"
-    );
-    let why = pinned_to_the_end_as_found(
-        41,
-        Variants::default(),
-        NodeVariants::of(&[NodeVariant::InstallReplacesHostedSpan]),
-        RangeVariants::correct(),
-    )
-    .check()
-    .expect_err("the variant fails seed 41");
-    assert!(
-        why.contains("one owner per key") && why.contains("overlaps its replica of range 19"),
-        "the violation seed 41 is pinned for: {why}"
     );
 }
 
