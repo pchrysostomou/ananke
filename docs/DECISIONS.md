@@ -40895,6 +40895,10 @@ Replay with `cargo test -p ananke-raft --test fence --test invariants`,
   serve a read by its lease, a follower that restarted forgot the promise which a lease rests on,
   and the mark of a hand-over outlived the election it was made for.
 
+**Amended by D-231.** The joint entry waits for every open fence, and an answer from another store takes
+back a round that is still open too. So what "A round that is still open", *Cost* and *Not chosen* say
+of the two is as it was before, and two tests named there have new names. D-231 lists them.
+
 ---
 
 ## D-215 — When a lease ends, what keeps the promise behind it, and which answers a leader counts (RAFT.md §1; #361, #362, #367, #374; amends D-028; decided under the owner's delegation)
@@ -44864,4 +44868,225 @@ an identity, and a returned answer then goes to that peer.
 
 ---
 
-_Next entry: D-231. Add one before implementing anything not covered above._
+## D-231 — Three rules of the leader before replicas move: a rejection serves the reads that it confirms, the joint entry waits for every open fence, and a late answer of a lost store ends no round (RAFT.md §1; #375, #377; amends D-196, D-212 and D-223; decided under the owner's delegation)
+
+The sweeps are about to move replicas from node to node. A move is a change of a group's voters. Its
+leader first feeds the server that arrives, a *learner*, until that one has caught up, and then
+appends the *joint entry*, the configuration that names the old voters and the new ones. Three rules
+of the leader were known to be short of what moves ask. None of them loses a committed entry or
+serves a stale read.
+
+**1. A read waited although it was confirmed (#375).** A leader without a lease serves a read once a
+majority has answered an append that it sent after the read came. A rejection is such an answer. The
+leader counted it, and did not serve the reads that it had just confirmed. They waited for the next
+success. While the one follower that is up is being fed a snapshot it rejects every heartbeat, and
+the reads waited until the install had ended.
+
+**2. A joint entry went in beside an open fence (#377).** A *fence* is the entry that a leader puts
+behind the loss of a server's store. The server is in no majority until the fence is committed
+(D-212). The joint entry waited for the fence of a server that arrives, and not for the fence of a
+voter that stays. With the joint entry in force that fence needs a majority of the new voters too. In
+two schedules too few of those count, and the group stops for good with every server up: two stores
+are lost while the third server is away, and a change to fewer voters.
+
+**3. A late answer of a lost store ended a round (#377).** A learner has caught up when it
+acknowledges a *target*, a no-op that the leader appended for it, within one election timeout. That
+is a *round* (D-196). The learner takes the target, and its answer is on the way for a long time. It
+loses that store, and the leader hears the next one, which is empty. Then the late answer comes. The
+round was still open, so the answer ended it, and the joint entry named a voter that holds nothing.
+D-212 names four ways for a node to come to this.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rules
+
+1. **The leader serves its confirmed reads after a rejection as after a success.** It does so before
+   it asks whether the rejection is of its latest probe, for an older one confirms a read as well.
+2. **The joint entry waits for every open fence of its leader**, whoever it stands behind. A change
+   that brings nobody in waits too. It is a change under way until then, and another one is refused.
+   The commit of the fence brings the entry in on the same step. Since D-223 the entry also waits
+   for range 0's word on where a new server is. One place asks all of it (`Raft::propose_joint`), so
+   no wait hides another, and the one that ends last brings the entry in.
+3. **An answer from another store than the last one takes a catch-up back, whether its round had
+   ended or not.** Every store has a number (D-042), and the numbers have no order. So the leader
+   cannot tell which of two stores is the later one. The next success starts the catch-up over behind
+   a new no-op, which only a store that is there still can acknowledge. Where the late answer is that
+   success, it ends no round.
+   - An answer with number 0 says that the server has no store. Without the re-seeded mark (D-212) it
+     has lost none: it is a placeholder that waits for its first store, or its node has collected a
+     replica that an earlier change took out. So a store that the leader hears for the first time after a
+     0 takes nothing back.
+   - A store that it has heard before is a lost one there, and its answer is late. It does take the round
+     back. For that the leader keeps the number of every store that it has heard the learner on since the
+     change began, and not of the last one alone.
+   - A learner that had caught up already is taken back at the 0 itself, as before.
+
+### Which form of rule 3, and why
+
+Three forms were compared, each on the same thirteen rows of answers and on the directed schedules of
+the cores ([51831889823](https://github.com/pchrysostomou/ananke/actions/runs/51831889823)). D-212's
+four ways differ in how the next store came about. To the leader they are one order of answers: it
+hears another store, whose answer has no mark, and then the late one. Each of the three forms closes
+that order.
+
+- **The narrower one**: only a success from another store than the last one takes the open round
+  back. A late answer still ends the round after three of the rows. In the first the leader hears the
+  next store, then a late rejection of the lost one, which puts that store's number back, and then
+  its late success, which comes from the store heard last. In the second the answer of a snapshot's
+  install does what the rejection did. In the third the server has said that it has no store, and the
+  success is of the store before that. So this form was not taken. The first two take one late
+  message more than the four ways.
+- **The wider one**: each change of the number takes the round back, a change to 0 too. No late answer
+  ends a round. But it takes the round back after the answers of D-211's re-add as well: a late one of
+  the replica that was removed, one that says 0, and the install. Nothing was lost there.
+- **The one that was taken** is the wider one with the 0 read as above. No late answer of a store
+  that the leader has heard before ends a round, and the round of that re-add goes on. One order is
+  left. The leader hears the next store, then a late 0 from before the lost one, and then, for the
+  first time, the lost one's late answer. To the leader that is a re-add, so the round ends. It
+  takes one of D-212's four ways and a late 0 more, and it costs what D-212 says: a voter that holds
+  nothing yet.
+
+At first the leader kept the number of the last store alone. The review of this change found the
+order in which one number is not enough: the lost store, a 0, the next store, another 0, and then
+the lost store's late answer. The round ended, and check 13 named the joint entry ([run](https://github.com/pchrysostomou/ananke/actions/runs/51846093582), red where
+the author's leader is asked). Four rows of such orders stand in the table now.
+
+### What it costs
+
+- *Rule 1:* nothing. A read can be served earlier.
+- *Rule 2:* one round trip at most where a fence can be committed. The joint entry needs a majority of
+  the same voters for its own commit, so the wait holds nothing up that could have gone on. A learner
+  that has caught up is not asked again after a long wait for a fence, as it is after the wait for an
+  address (D-223). The wait is long only where the voter that the fence needs is being fed a snapshot.
+- *Rule 3:* one more no-op and one more round trip for each change of the store behind a learner. It
+  costs that in two cases where nothing was lost. In a re-add the leader hears a late answer of the
+  replica that was removed, and no 0 after it. Or the late answer is the 0 itself: the learner had no
+  store, got its first one and answered, and an older answer with 0 comes behind that. The leader
+  cannot tell it from a node that has just collected its replica. In the walks below this second case
+  is nine in ten of the rule's acts.
+
+### What holds each rule
+
+- `a_rejection_that_confirms_a_read_serves_it` (`sim/cores/tests.rs`), on the rejection of the latest
+  append and on that of an older probe. Every run of the cores is asked it too: a read that a majority
+  has confirmed waits no longer than the answer that confirms it.
+- `the_joint_entry_waits_for_a_voters_fence_and_for_the_address_at_once` (`membership.rs` of
+  `ananke-raft`): the learner's round, the host's word and the voter's fence end in each of their six
+  orders, and the entry comes with the last. `a_change_that_only_removes_waits_for_an_open_fence`, the
+  same file. `two_losses_while_the_third_server_is_away_are_settled_before_the_joint_entry` and
+  `a_change_to_fewer_voters_waits_for_the_open_fence_of_a_voter_that_stays` (`sim/cores/tests.rs`) are
+  the two schedules of #377.
+- `a_late_answer_of_a_lost_store_ends_no_round` (`membership.rs`) gives the leader seventeen rows of
+  answers before the one that acknowledges the target, the fifth way among them.
+  `a_lost_store_is_known_again_behind_two_late_answers_of_none` runs the review's order on real cores.
+  `an_install_on_another_store_takes_back_a_server_that_waits_for_a_fence` asks the answer of an
+  install, where the round has ended and the joint entry waits.
+  `a_store_told_before_its_first_answer_ends_no_round_of_the_lost_one`,
+  `a_store_told_by_a_replaced_leader_ends_no_round_of_the_lost_one` and
+  `a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13` asserted the case as it
+  stood, and are turned round.
+- The random schedules of the cores ask check 13 now: a joint entry names no server that its leader
+  knows to be short of the round's target. Their question about a joint entry asks for every open
+  fence, and no longer for that of an arriving server alone.
+
+Thirteen breaks of the rules and three of the harness, one at a time, each fail the tests that they
+are about, beside two controls that pass ([51831214467](https://github.com/pchrysostomou/ananke/actions/runs/51831214467)).
+
+The three old behaviours are variants of the core: `ConfirmedReadWaitsForSuccess`,
+`JointEntryBesideAnOpenFence` and `LostStoreEndsTheOpenRound` (bits 34 to 36). Each is on in a run as
+its seed was found (`raft_as_found`).
+
+The random schedules of the cores catch the first two on each of twenty seeds
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51838860120)).
+A read waits on 505 of 6,000 schedules with three voters and on 892 with five. A joint entry goes in
+beside an open fence on 128 and on 216. The two tests weigh 12.8 and 12.9 CPU seconds and run the same
+seeds at every tier
+([two machines](https://github.com/pchrysostomou/ananke/actions/runs/51839253281)).
+
+The third came once in two and a half million worlds of a harness that is not in the repository
+(#377). That world, number 51000155309, fails check 13 on this core with the third variant on, and
+passes without it, whatever the other two are
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51837610565)).
+
+### What the rules move
+
+77 sweeps and shapes ran on 1,000 seeds, once for each set of the three rules
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51835591324)), and on the tree before them
+([one](https://github.com/pchrysostomou/ananke/actions/runs/51837099917),
+[two](https://github.com/pchrysostomou/ananke/actions/runs/51837072317)).
+
+- **With the three variants on each run is the one from before, record for record.** So a pin that
+  runs as its seed was found has its mechanism.
+- **Rule 1 moves nearly every sweep of whole servers.** All 1,000 runs of the sharded sweep, of the
+  node under the Raft sweep's arms and of one group move, 710 and 997 of the two membership scenarios,
+  and 656 of the restarts of many ranges. No run of the splits, of the leases and of the servers that
+  are left out moves, and of 20 of D-211's 29 shapes none does.
+- **Rules 2 and 3 move no run of whole servers.** They act in the harnesses that step the cores. Rule 2
+  moves 323 and 483 of 1,000 seeds of the two worlds that change, at 20 schedules a seed. Rule 3 moves
+  272 and 256 of 1,000 seeds of D-211's walks, at ten walks a seed.
+- `collection-held-success` stays as it is on all 1,000 seeds, which is what decided the form of rule 3.
+- No run moved in which the rule had not acted.
+
+*Rule 1, five runs followed* (the sharded sweep, seeds 0, 1, 2, 250 and 251). In each the first record
+that differs is a read that the leader serves in the step in which a follower rejected its append. As
+found, the leader goes on in that step and serves the read later. *Rule 3, five seeds of the walks
+followed* (2, 3, 4, 6 and 11, [run](https://github.com/pchrysostomou/ananke/actions/runs/51839047453)). In each the learner said that it has no store,
+then answered from its first one, a late answer with 0 came, and the next answer of the store took the
+round back. One more no-op follows.
+
+*How long a confirmed read waited* before rule 1: in the sharded sweep a rejection had confirmed 25,783
+reads that the leader did not serve then. One in a hundred waited 30 ms or more, one in a thousand
+290 ms, the longest 620 ms, and 94 were never served. On the node 10,088, and 710 ms. With the rule
+none waits.
+
+*How long a change takes* from its acceptance to its joint entry: with rule 2 a mean of 89.7 ms and not
+87.8 in the world of three voters, and 68.6 and not 66.1 with five. Of the changes that came to
+their joint entry in these schedules one in 31 does not any more, and one in 24 with five voters. Their
+leader was gone, or the schedule over, before the fence was committed. With rule 3 it is 131.9 ms and not 131.6 over all changes of the walks.
+
+*The pinned seeds.* 35 tests with a pin are red with the rules on. All 35 pass with the three variants
+on, all 35 fail with rule 1 alone, and none fails with rule 2 or with rule 3 alone
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51838004142)). They are settled in one audit with the other changes that move runs.
+
+### What it changes in earlier entries
+
+- **D-212, "A round that is still open"**: a late answer ends such a round only in the one order that
+  "Which form of rule 3" names. Its three schedules are tests of the opposite now. Two of them have a new name: `a_store_told_before_its_first_answer_ends_no_round_of_the_lost_one`
+  and `a_store_told_by_a_replaced_leader_ends_no_round_of_the_lost_one`. The third,
+  `a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`, still fails check 13, on
+  the leader with the variant.
+- **D-212, *Cost*, "A change to fewer voters, beside the open fence of a voter that stays"**: the joint
+  entry waits for that fence, and the group settles the loss first.
+- **D-212, *Cost*, two stores lost with no fence committed**: while the voters before the change can
+  still settle the losses, they do, and the joint entry comes after that.
+- **D-212, *Not chosen*, "To hold the joint entry for the fence of a voter that stays as well"**: it is
+  chosen now. The reason against it was that no range makes the change that needs it. A move whose
+  arriving server loses its store as well does need it, and the sweeps are about to draw moves.
+- **D-196**: a learner whose round is open can need one no-op more for each change of its store.
+- **D-223**, rules 3 and 4: the wait for an address is as it was. It shares its place in the code with
+  the other two waits.
+
+### The sentences changed in RAFT.md §1
+
+1. *Old:* "confirms it is still leader by receiving heartbeat acknowledgements from a majority sent
+   after the read arrived". *New:* "confirms it is still leader by receiving answers from a majority to
+   appends that it sent after the read arrived". Added: "A rejection is such an answer as much as a
+   success is, and a read that it confirms is served on it".
+2. *Old:* "at which point the leader proposes the joint entry." *New:* "at which point the leader
+   proposes the joint entry, if every fence that it raised (above) is committed."
+3. *Old:* "A learner that lost its store holds the joint entry back until its fence (above) is
+   committed and it has the leader's word of that (D-212)." *New:* "The joint entry waits until every
+   fence (above) of its leader is committed, whether it stands behind a learner or behind a voter that
+   stays, and a change that brings nobody in waits as well (D-212, D-231)." The learner's wait for the
+   word has a paragraph of its own.
+4. *Old:* "A learner that had caught up and then answers from another store starts over in the same way,
+   whether it gives the mark or not. One that is still catching up, and whose next store gives no mark,
+   keeps its round, and a late answer of the lost store can end it. That is open (D-212, "A round that
+   is still open")." *New:* "So an answer from another store than the one that it heard before starts
+   the learner's catch-up over in the same way, whether its round had ended or not (D-231)." It goes on
+   with the numbers, the late answer and the 0.
+
+---
+
+_Next entry: D-232. Add one before implementing anything not covered above._
