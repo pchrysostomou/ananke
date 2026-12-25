@@ -300,7 +300,8 @@ fn faulted(event: &TraceEvent) -> Option<BTreeSet<u64>> {
 /// run once it is over and takes nothing from the bound. Who can vote is
 /// `raft::Report::ranges_excused`'s word. A move's time runs from the last fault that came to one
 /// of its parties or left it: its operator, the voters that its range had, and the node that
-/// comes.
+/// comes. The range can lack a majority then and get one back later, with a replica that a
+/// snapshot makes again. The time runs from that record on, as the bound's does.
 ///
 /// # Errors
 ///
@@ -366,7 +367,10 @@ pub(super) fn unended(report: &Report) -> Result<Vec<Unended>, String> {
         let since = begun.touched.unwrap_or(begun.at);
         reasons.push(if leaderless.contains_key(range) {
             Unended::Leaderless
-        } else if over <= since + MOVE_BOUND {
+        } else if over <= since + MOVE_BOUND
+            || (report.checked.majority_back_since(*range, since))
+                .is_some_and(|back| over <= back + MOVE_BOUND)
+        {
             Unended::InsideTheBound
         } else {
             return Err(format!(
@@ -783,6 +787,25 @@ mod tests {
         assert!(report.moves_without_an_end().is_err());
         report.checked.records.push(record(500, 2, refused(2)));
         assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::Leaderless]));
+        // Voter 2 is back long after the last fault, and the bound's time runs from there.
+        let back = Instant::from_nanos(3_000_000_000);
+        let recovered = TraceEvent::RaftRecovered {
+            server: 2,
+            range: 2,
+            term: 1,
+            applied: 0,
+            last_index: 0,
+            incarnation: 1,
+            state: ananke_env::RecoveredAs::Neither,
+        };
+        report.checked.records.push(record(3_000, 2, recovered));
+        report.checked.ended = back + MOVE_BOUND;
+        assert_eq!(
+            report.moves_without_an_end(),
+            Ok(vec![Unended::InsideTheBound])
+        );
+        report.checked.ended = back + MOVE_BOUND + Duration::from_nanos(1);
+        assert!(report.moves_without_an_end().is_err());
         // The same run with the move's end, and with an operator that never began one.
         let mut records = moved();
         let done = TraceEvent::RebalanceMove {
