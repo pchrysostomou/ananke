@@ -342,6 +342,8 @@ fn figure_7_votes_follow_last_term_then_length() {
     for variant in [Variant::Correct, Variant::IndexFirstElectionRestriction] {
         let mut granted = Vec::new();
         for (name, terms) in logs.iter().skip(1) {
+            // A server of the figure and not one that has just started, so it has no
+            // promise from before its start to keep (D-215).
             let mut voter = Raft::restore(
                 s(2),
                 Configuration::of(&[s(1), s(2)]),
@@ -350,7 +352,8 @@ fn figure_7_votes_follow_last_term_then_length() {
                 7,
                 None,
                 log_of(terms),
-            );
+            )
+            .promised_nothing();
             let out = voter.step(Input::Message {
                 now: 0,
                 from: s(1),
@@ -391,7 +394,8 @@ fn figure_7_votes_follow_last_term_then_length() {
             7,
             None,
             log_of(&leader_terms),
-        );
+        )
+        .promised_nothing();
         let f = &logs[6].1;
         let out = voter.step(Input::Message {
             now: 0,
@@ -669,6 +673,7 @@ fn a_duplicated_older_append_does_not_truncate() {
 #[test]
 fn stale_requests_do_not_reset_the_election_timer() {
     for variant in [Variant::Correct, Variant::ResetTimerOnAnyRpc] {
+        // One that keeps a promise ignores even a stale request, and this one keeps none.
         let mut follower = Raft::restore(
             s(2),
             Configuration::of(&[s(1), s(2), s(3)]),
@@ -677,7 +682,8 @@ fn stale_requests_do_not_reset_the_election_timer() {
             5,
             None,
             Vec::new(),
-        );
+        )
+        .promised_nothing();
         let mut started = false;
         for _ in 0..100 {
             let out = follower.step(Input::Message {
@@ -748,6 +754,7 @@ fn a_higher_term_steps_a_leader_down_and_a_stale_response_is_ignored() {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                reseeded: false,
             },
         },
     );
@@ -784,6 +791,7 @@ fn a_higher_term_steps_a_leader_down_and_a_stale_response_is_ignored() {
                 entries: Vec::new(),
                 commit: 0,
                 sent: 0,
+                settled: false,
             },
         },
     );
@@ -828,6 +836,7 @@ fn a_replayed_success_response_does_not_move_match_index_back() {
                 local: 0,
                 incarnation: 0,
                 refused: false,
+                reseeded: false,
             },
         },
     );
@@ -869,7 +878,8 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
         let term = cluster.term(s(1));
         // Server 2 acknowledged everything through 6 on the incarnation the
         // harness stamps, 0. It now answers as a re-seeded store whose log ends
-        // at 2: a rejection of the probe at 6, hint 3, a new incarnation.
+        // at 2: a rejection of the probe at 6, hint 3, a new incarnation and the
+        // re-seeded mark (D-212).
         let outputs = cluster.step(
             s(1),
             Input::Message {
@@ -885,6 +895,7 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
                     local: 0,
                     incarnation: 7,
                     refused: false,
+                    reseeded: true,
                 },
             },
         );
@@ -923,19 +934,22 @@ fn a_follower_with_a_new_incarnation_is_probed_from_its_hint() {
             );
         } else {
             assert!(!reset, "the leader as built forgets nothing");
-            assert!(
-                probes.is_empty(),
+            // What it sends is the fence it has just appended, from its stale match on.
+            assert_eq!(
+                probes,
+                vec![6],
                 "the leader as built probes only above its stale match: {outputs:?}"
             );
         }
         // Replication goes on: the harness's server 2 still holds the log and
         // answers the probe on its own incarnation, so the leader settles again.
+        // Entry 7 is the no-op it appended when it heard of the lost store (D-212).
         cluster.propose(s(1), "after");
         for _ in 0..4 {
             cluster.tick(s(1), 2);
             cluster.settle();
         }
-        assert_eq!(cluster.commit(s(1)), 7);
+        assert_eq!(cluster.commit(s(1)), 8);
         invariants::all(&cluster.events).unwrap();
     }
 }
@@ -1030,6 +1044,7 @@ fn a_read_index_read_needs_acknowledgements_sent_after_it() {
         Input::Read {
             id: 7,
             now: cluster.now,
+            by_lease: true,
         },
     );
     assert!(
@@ -1078,6 +1093,7 @@ fn a_lease_read_is_served_within_the_promise_and_not_after() {
         Input::Read {
             id: 1,
             now: cluster.now,
+            by_lease: true,
         },
     );
     // PROPOSED(D-069): `lease: true` is on the output the core hands the server,
@@ -1099,6 +1115,7 @@ fn a_lease_read_is_served_within_the_promise_and_not_after() {
         Input::Read {
             id: 2,
             now: cluster.now,
+            by_lease: true,
         },
     );
     assert!(
@@ -1114,6 +1131,209 @@ fn a_lease_read_is_served_within_the_promise_and_not_after() {
             }
         )),
         "a round was started instead"
+    );
+}
+
+/// A read that the lease may not answer, at `now` by the leader's clock.
+// D-211
+fn ask_for_a_round(cluster: &mut Cluster, leader: ServerId, id: u64, now: u64) -> Vec<Output> {
+    cluster.step(
+        leader,
+        Input::Read {
+            id,
+            now,
+            by_lease: false,
+        },
+    )
+}
+
+/// A read that the lease may not answer waits for a round of its own, though the lease
+/// holds (RAFT.md §1).
+// D-211: only a majority may tell a node that it is out.
+#[test]
+fn a_read_that_asks_for_a_round_is_not_served_by_the_lease() {
+    let members = vec![s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    leader_with_lease(&mut cluster, s(1));
+    let commit = cluster.commit(s(1));
+    let now = cluster.now;
+    assert!(cluster.cores[&s(1)].lease_holds(now), "the lease holds");
+    let out = ask_for_a_round(&mut cluster, s(1), 3, now);
+    assert!(
+        !out.iter().any(|o| matches!(o, Output::ReadReady { .. })),
+        "the lease answered it: {out:?}"
+    );
+    cluster.settle();
+    assert_eq!(
+        cluster.reads,
+        vec![(s(1), 3, commit, false)],
+        "the round answers it, once"
+    );
+}
+
+/// The only voter of a group is a majority by itself. Nobody acknowledges anything to it, so
+/// it confirms such a read at once (RAFT.md §1).
+// D-211: only a majority may tell a node that it is out.
+#[test]
+fn a_group_of_one_answers_a_read_that_asks_for_a_round_at_once() {
+    let mut cluster = Cluster::new(&[s(1)], &config(Variant::Correct), &[]);
+    cluster.elect(s(1));
+    cluster.settle();
+    let commit = cluster.commit(s(1));
+    cluster.step(s(1), Input::Applied(commit));
+    let now = cluster.now;
+    ask_for_a_round(&mut cluster, s(1), 4, now);
+    assert_eq!(cluster.reads, vec![(s(1), 4, commit, false)]);
+}
+
+/// The same for any read, once the leader has handed over in its term. Server 2 never hears that
+/// it was asked, and a change leaves the leader alone. As the only voter it has its lease again
+/// (D-215), so the read needs no round, for which there would be nobody to answer.
+// D-211, D-215
+#[test]
+fn a_group_of_one_answers_every_read_at_once_after_a_hand_over() {
+    let members = [s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    leader_with_lease(&mut cluster, s(1));
+    cluster.isolate(s(2), &members);
+    cluster.step(s(1), Input::Transfer(s(2)));
+    cluster.settle();
+    cluster.heal();
+    cluster.step(s(1), Input::Change(vec![s(1)]));
+    cluster.settle();
+    let core = &cluster.cores[&s(1)];
+    assert_eq!(core.membership(), &Configuration::of(&[s(1)]));
+    assert_eq!((core.role(), core.lease_end()), (Role::Leader, u64::MAX));
+    let commit = cluster.commit(s(1));
+    cluster.step(s(1), Input::Applied(commit));
+    let now = cluster.now;
+    cluster.step(
+        s(1),
+        Input::Read {
+            id: 5,
+            now,
+            by_lease: true,
+        },
+    );
+    assert_eq!(cluster.reads, vec![(s(1), 5, commit, true)]);
+}
+
+/// A leader of `{1, 2, 3}` with a lease goes to sleep, as a suspended machine does, and the
+/// other two elect a new leader that commits. Returns when it fell asleep, by its own clock,
+/// and what it had committed. Nothing reaches it and nothing leaves it until `heal`.
+// D-211
+fn asleep_while_the_others_commit(cluster: &mut Cluster, members: &[ServerId]) -> (u64, Index) {
+    let old_commit = cluster.commit(s(1));
+    let asleep = cluster.now;
+    assert!(
+        cluster.cores[&s(1)].lease_end() > asleep + 1,
+        "it falls asleep with a lease"
+    );
+    cluster.isolate(s(1), members);
+    for _ in 0..400 {
+        cluster.tick(s(2), 1);
+        cluster.tick(s(3), 1);
+        cluster.settle();
+        if [s(2), s(3)]
+            .map(|id| cluster.role(id))
+            .contains(&Role::Leader)
+        {
+            break;
+        }
+    }
+    let new = if cluster.role(s(2)) == Role::Leader {
+        s(2)
+    } else {
+        s(3)
+    };
+    assert_eq!(cluster.role(new), Role::Leader, "the others have a leader");
+    assert!(cluster.term(new) > cluster.term(s(1)));
+    cluster.propose(new, "written while the old leader slept");
+    cluster.settle();
+    assert!(cluster.commit(new) > old_commit, "and it commits");
+    assert_eq!(cluster.role(s(1)), Role::Leader, "server 1 knows nothing");
+    (asleep, old_commit)
+}
+
+/// The harm that a round prevents (RAFT.md §1). A leader whose clock stood still while its
+/// machine was suspended finds its lease good when it wakes, whatever the others committed
+/// since. By the lease it answers from its old state. A read that asks for a round is never
+/// answered: the first word that reaches it says that it leads no more.
+// D-211: only a majority may tell a node that it is out.
+#[test]
+fn a_leader_whose_clock_stood_still_answers_by_its_lease_and_not_by_a_round() {
+    let members = vec![s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    leader_with_lease(&mut cluster, s(1));
+    let (asleep, old_commit) = asleep_while_the_others_commit(&mut cluster, &members);
+    // It wakes a nanosecond later, by its own clock.
+    cluster.reads.clear();
+    cluster.step(
+        s(1),
+        Input::Read {
+            id: 1,
+            now: asleep + 1,
+            by_lease: true,
+        },
+    );
+    ask_for_a_round(&mut cluster, s(1), 2, asleep + 1);
+    assert_eq!(
+        cluster.reads,
+        vec![(s(1), 1, old_commit, true)],
+        "the lease answers from the old state, and the round has not been heard"
+    );
+    cluster.heal();
+    cluster.settle();
+    for _ in 0..50 {
+        for id in [s(1), s(2), s(3)] {
+            cluster.tick(id, 1);
+        }
+        cluster.settle();
+    }
+    assert_ne!(cluster.role(s(1)), Role::Leader, "it has heard");
+    assert_eq!(
+        cluster.reads,
+        vec![(s(1), 1, old_commit, true)],
+        "the read that asked for a round was served"
+    );
+}
+
+/// The round is judged by the leader's own clock: sent at or after the read's reading (RAFT.md
+/// §1). Answers to a heartbeat from before the leader slept do not confirm a read that comes a
+/// nanosecond later. They do confirm one that comes at the same reading, so a clock that has
+/// not moved by the time the read arrives is the one thing a round does not see through.
+// D-211: only a majority may tell a node that it is out.
+#[test]
+fn answers_from_before_the_sleep_confirm_only_a_read_at_the_same_reading() {
+    let members = vec![s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    leader_with_lease(&mut cluster, s(1));
+    // One more heartbeat, whose answers stay on the wire.
+    cluster.inbox.clear();
+    while cluster.inbox.is_empty() {
+        cluster.tick(s(1), 1);
+    }
+    for (from, to, message) in std::mem::take(&mut cluster.inbox) {
+        cluster.deliver(from, to, message);
+    }
+    let late = std::mem::take(&mut cluster.inbox);
+    assert_eq!(late.len(), 2, "both followers have answered");
+    let (asleep, old_commit) = asleep_while_the_others_commit(&mut cluster, &members);
+    // It wakes. The read's own round reaches nobody, and the old answers arrive.
+    let mut served = Vec::new();
+    for (id, now) in [(1, asleep + 1), (2, asleep)] {
+        cluster.reads.clear();
+        ask_for_a_round(&mut cluster, s(1), id, now);
+        cluster.inbox.clear();
+        for (from, to, message) in late.clone() {
+            cluster.step(to, Input::Message { from, message, now });
+        }
+        served.push(cluster.reads.clone());
+    }
+    assert_eq!(
+        served,
+        vec![Vec::new(), vec![(s(1), 2, old_commit, false)]],
+        "a nanosecond later the read waits for its own round"
     );
 }
 
@@ -1185,6 +1405,7 @@ fn check_quorum_steps_a_leader_down_that_hears_from_no_majority() {
         Input::Read {
             id: 9,
             now: cluster.now,
+            by_lease: true,
         },
     );
     let min = cluster.cores[&s(1)].config().election_ticks.0;
@@ -1213,6 +1434,11 @@ fn check_quorum_steps_a_leader_down_that_hears_from_no_majority() {
 /// stops leading, with the snapshot stream to server 2 acknowledged at the ticks
 /// `acked` says. The harness stands in for server 2, so nothing else answers.
 ///
+/// Whatever the answer is, it comes from a store that lost its state, so it carries the
+/// re-seeded mark (D-212). The leader hears the first one while server 3 is still there and
+/// commits its fence with it. Server 3 goes away after that. A cut before the commit is
+/// `Half::Early` of `sim/quorum.rs`.
+///
 /// The two are independent, which is the whole of PROPOSED D-087. The one-group
 /// server's store-less re-seed loop sends `(0, true)` and a quarantined follower on
 /// its own store sends `(n, false)`; **a node's re-seeded replica sends `(n, true)`**
@@ -1232,34 +1458,46 @@ fn leader_beside_a_follower_answering_as(
     let mut cluster = Cluster::new(&members, &config(variants), &[]);
     cluster.elect(s(1));
     cluster.settle();
-    cluster.isolate(s(3), &members);
+    let rejection = |cluster: &mut Cluster, prev_index: Index| {
+        let term = cluster.term(s(1));
+        let now = cluster.local_clock(s(1));
+        cluster.step(
+            s(1),
+            Input::Message {
+                from: s(2),
+                message: Message::AppendEntriesResponse {
+                    term,
+                    success: false,
+                    prev_index,
+                    match_index: 0,
+                    hint: 1,
+                    echo: 0,
+                    local: 0,
+                    incarnation,
+                    refused,
+                    reseeded: true,
+                },
+                now,
+            },
+        );
+    };
+    let last = cluster.log(s(1)).last().map_or(0, |entry| entry.index);
+    rejection(&mut cluster, last);
     cluster.down.push(s(2));
+    cluster.settle();
+    assert_eq!(
+        cluster.commit(s(1)),
+        last + 1,
+        "the fence is committed with server 3"
+    );
+    cluster.isolate(s(3), &members);
     for tick in 0..ticks {
         cluster.tick(s(1), 1);
-        let term = cluster.term(s(1));
         for (from, to, message) in std::mem::take(&mut cluster.inbox) {
             if let (true, Message::AppendEntries { prev_index, .. }) =
                 (answers && from == s(1) && to == s(2), message)
             {
-                let now = cluster.local_clock(s(1));
-                cluster.step(
-                    s(1),
-                    Input::Message {
-                        from: s(2),
-                        message: Message::AppendEntriesResponse {
-                            term,
-                            success: false,
-                            prev_index,
-                            match_index: 0,
-                            hint: 1,
-                            echo: 0,
-                            local: 0,
-                            incarnation,
-                            refused,
-                        },
-                        now,
-                    },
-                );
+                rejection(&mut cluster, prev_index);
             }
         }
         cluster.inbox.clear();
@@ -1292,9 +1530,9 @@ fn quorum_lost(cluster: &Cluster) -> Option<Vec<u64>> {
 /// makes none steps down within two windows, naming the follower it did not
 /// count; progress in one window does not carry into the next; and progress with
 /// no answer is no answer. A quarantined follower, echo 0 on its own store, is
-/// not a refused one and counts as any follower does — **and a refused one on a
-/// store of its own, which is what a node's re-seed builds, is refused and does
-/// not** (PROPOSED D-087). The leader as built
+/// not a refused one and counts as any follower does, once its fence is committed
+/// (D-212) — **and a refused one on a store of its own, which is what a node's
+/// re-seed builds, is refused and does not** (PROPOSED D-087). The leader as built
 /// (`RefusedCountsForQuorum`) keeps its office on the rejections alone; the
 /// rejected alternative (`RefusedNeverCounts`) steps down though the stream
 /// progresses.
@@ -1520,6 +1758,7 @@ fn a_refused_server_is_a_quarantined_one_with_nothing_of_this_log_in_it() {
                 entries,
                 commit: 0,
                 sent: 0,
+                settled: false,
             },
         })
         .iter()
@@ -1677,9 +1916,23 @@ fn reading_leader(variants: impl Into<Variants>) -> Cluster {
 }
 
 /// What a follower says of an AppendEntries that left it holding everything the
-/// leader has: a success from `incarnation`'s store with `echo`.
+/// leader has: a success from `incarnation`'s store with `echo`. A follower that echoes 0
+/// is a quarantined one, on a store that a re-seed built, and here nobody has told that
+/// store yet that its loss is settled (D-212).
 // D-129
 fn answered(cluster: &mut Cluster, from: ServerId, echo: u64, incarnation: u64) -> Vec<Output> {
+    holds_all(cluster, from, echo, incarnation, echo == 0)
+}
+
+/// [`answered`], with the re-seeded mark as the caller says.
+// D-212
+fn holds_all(
+    cluster: &mut Cluster,
+    from: ServerId,
+    echo: u64,
+    incarnation: u64,
+    reseeded: bool,
+) -> Vec<Output> {
     let term = cluster.term(s(1));
     let now = cluster.local_clock(s(1));
     let match_index = cluster.log(s(1)).last().map_or(0, |entry| entry.index);
@@ -1698,13 +1951,15 @@ fn answered(cluster: &mut Cluster, from: ServerId, echo: u64, incarnation: u64) 
                 local: 0,
                 incarnation,
                 refused: false,
+                reseeded,
             },
         },
     )
 }
 
-/// What a refused server or a placeholder says of every AppendEntries (RAFT.md §3): a
-/// rejection, an echo of 0, a hint of 1 and the mark.
+/// What a refused server says of every AppendEntries (RAFT.md §3): a rejection, an echo of
+/// 0, a hint of 1, the refused mark, and the re-seeded one (D-212). A placeholder says the
+/// same, the last mark only where its node's engine is a re-seed's.
 // D-129
 fn answered_refused(cluster: &mut Cluster, from: ServerId) -> Vec<Output> {
     let term = cluster.term(s(1));
@@ -1725,6 +1980,7 @@ fn answered_refused(cluster: &mut Cluster, from: ServerId) -> Vec<Output> {
                 local: 0,
                 incarnation: 0,
                 refused: true,
+                reseeded: true,
             },
         },
     )
@@ -1734,7 +1990,14 @@ fn answered_refused(cluster: &mut Cluster, from: ServerId) -> Vec<Output> {
 // D-129
 fn read(cluster: &mut Cluster, id: u64) -> Vec<Output> {
     let now = cluster.local_clock(s(1));
-    cluster.step(s(1), Input::Read { id, now })
+    cluster.step(
+        s(1),
+        Input::Read {
+            id,
+            now,
+            by_lease: true,
+        },
+    )
 }
 
 /// Whether the step refused the read, naming nobody.
@@ -1769,6 +2032,11 @@ fn sides(cluster: &Cluster) -> Vec<(bool, u64, u64)> {
 /// no registration, no round. Naming itself would send a hint-following client straight
 /// back with no sleep. Writes still commit and check quorum still holds, which is what
 /// D-035's asymmetry leaves standing, and that is the state nothing else ends.
+///
+/// The two stores went one after the other, with each loss settled before the next (D-212):
+/// server 3 holds server 2's fence when its own store goes, and server 2, which counts from
+/// then on, takes server 3's. Two losses that no leader has settled leave a group which
+/// commits nothing either.
 // D-129: a leader refuses a read it can never confirm.
 #[test]
 fn a_leader_refuses_a_read_it_can_never_confirm_and_names_nobody() {
@@ -1779,12 +2047,17 @@ fn a_leader_refuses_a_read_it_can_never_confirm_and_names_nobody() {
         Vec::new(),
         "one follower left is a majority"
     );
+    let echo = cluster.local_clock(s(1));
+    answered(&mut cluster, s(3), echo, 0);
     answered(&mut cluster, s(3), 0, 0);
     assert_eq!(
         sides(&cluster),
         vec![(false, 3, 0)],
         "the second one shows it"
     );
+    answered(&mut cluster, s(2), 0, 0);
+    let last = cluster.log(s(1)).last().map_or(0, |entry| entry.index);
+    assert_eq!(cluster.commit(s(1)), last, "both fences are committed");
 
     cluster.inbox.clear();
     let out = read(&mut cluster, 1);
@@ -1909,10 +2182,9 @@ fn an_echo_that_is_not_zero_makes_a_follower_able_again() {
     );
 }
 
-/// A new store forgets what the old one said (D-042), which is what lets a store an
-/// operator replaces confirm again. On an AppendEntries answer the answer itself decides
-/// straight after, so an install's answer is the case the reset is for: it carries an
-/// incarnation and no echo, and the follower counts as able until it next answers.
+/// A new store forgets what the old one said (D-042). On an AppendEntries answer the answer
+/// itself decides straight after, so an install's answer is the case the reset is for: it
+/// carries an incarnation and no echo, and the follower counts as able until it next answers.
 ///
 /// The install is a change of side like an answer's and is traced like one (#198's
 /// review, B1): `sides()` below is the whole sequence, and the install's `true` is the
@@ -1965,17 +2237,20 @@ fn a_new_incarnation_forgets_what_the_old_store_said() {
     assert_eq!(cluster.dropped, vec![(s(1), 2)]);
     assert!(refused(&read(&mut cluster, 3)));
 
-    // An operator's replacement answers with a new number and a promise.
+    // A store with a new number answers, and promises.
     cluster.inbox.clear();
     let echo = cluster.local_clock(s(1));
     answered(&mut cluster, s(3), echo, 11);
     let out = read(&mut cluster, 4);
-    assert!(!refused(&out), "the replaced store can confirm: {out:?}");
+    assert!(
+        !refused(&out),
+        "the store with a new number can confirm: {out:?}"
+    );
     assert_eq!(
         sides(&cluster),
         vec![(false, 3, 0), (true, 3, 0), (false, 3, 1), (true, 3, 0)],
         "every edge of the window is traced: refused, the install, quarantined again \
-         with read 2 dropped, and the replacement"
+         with read 2 dropped, and the store with a new number"
     );
 }
 
@@ -2068,6 +2343,8 @@ fn the_drop_takes_only_a_read_no_round_can_confirm() {
     read(&mut cluster, 1);
     cluster.inbox.clear();
     cluster.now += 1_000_000;
+    // Server 3 answers as a node that never had the range, and lost no store. Server 2 loses
+    // its own after it has confirmed read 1.
     let rejection = |cluster: &mut Cluster, from: ServerId, echo: u64| {
         let term = cluster.term(s(1));
         let now = cluster.local_clock(s(1));
@@ -2086,6 +2363,7 @@ fn the_drop_takes_only_a_read_no_round_can_confirm() {
                     local: 0,
                     incarnation: 0,
                     refused: false,
+                    reseeded: echo == 0 && from == s(2),
                 },
             },
         );
@@ -2101,8 +2379,8 @@ fn the_drop_takes_only_a_read_no_round_can_confirm() {
         vec![(s(1), 2)],
         "server 2 confirmed read 1 while it could, and only the no-op stands in its way"
     );
-    // Commit the no-op through the same two followers.
-    answered(&mut cluster, s(2), 0, 0);
+    // Commit the no-op, and server 2's fence with it, through server 3 (D-212).
+    holds_all(&mut cluster, s(3), 0, 0, false);
     let commit = cluster.commit(s(1));
     assert!(commit >= 1);
     cluster.step(s(1), Input::Applied(commit));
@@ -2124,7 +2402,7 @@ fn while_joint_each_voter_set_must_be_able_to_confirm() {
         let membership = Configuration {
             voters: vec![s(1), s(2), s(3)],
             new_voters: Some(new.iter().map(|&n| s(n)).collect()),
-            learners: Vec::new(),
+            ..Configuration::default()
         };
         for &id in &members {
             cluster.cores.insert(
