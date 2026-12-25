@@ -1356,17 +1356,26 @@ impl NodeReport {
             other,
             ..
         } = *cast;
-        if let Some(record) = self.records.iter().find(|r| {
-            matches!(&r.event, TraceEvent::RangeCreated { cause, .. } if *cause == RangeCause::Snapshot)
+        // D-NNN: the refused node's user ranges come back through placeholders, so each is created
+        // there by an install once the node has refused. No other replica is.
+        let lost = self.records.iter().position(
+            |r| matches!(&r.event, TraceEvent::RaftRefused { server, .. } if *server == victim),
+        );
+        if let Some((_, record)) = self.records.iter().enumerate().find(|(at, r)| {
+            let TraceEvent::RangeCreated { range, cause, .. } = &r.event else {
+                return false;
+            };
+            let on_victim = r.node.is_some_and(|node| u64::from(node.get()) == victim);
+            let comes_back =
+                on_victim && lost.is_some_and(|lost| lost < *at) && !RangeId(*range).is_system();
+            *cause == RangeCause::Snapshot && !comes_back
         }) {
             return fail(format!(
-                "a replica was created by a snapshot install ({:?}), where this scenario's \
+                "a replica was created by a snapshot install ({:?}), where only the refused \
+                 node's user ranges are, after its refusal (D-NNN): this scenario's \
                  `snapshot_threshold` of {NODE_SNAPSHOT_THRESHOLD} keeps every leader from \
-                 compacting: the threshold has been lowered, so the open half of D-049 — the \
-                 stream whose acknowledgements make a refused follower count — can be asked of \
-                 the node; ask also whether a re-seeded replica the leader can no longer feed \
-                 from its log is still counted, which is the finding in PROPOSED D-085, and \
-                 re-measure D-085's and D-087's figures with it",
+                 compacting, so no other replica needs a stream. If the threshold has been \
+                 lowered, re-measure D-085's and D-087's figures with it",
                 record.event
             ));
         }
