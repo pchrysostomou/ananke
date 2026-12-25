@@ -36,7 +36,7 @@ use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::invariants::{Checker, IncomingJudged};
-use ananke_raft::message::Message;
+use ananke_raft::message::{Message, SnapshotStatus};
 use ananke_raft::store::mark_store_lost;
 use ananke_raft::types::Payload;
 use ananke_shard::client::{RangedRequest, RangedResponse};
@@ -1362,20 +1362,6 @@ pub struct Slots {
     pub fed_after: Option<Duration>,
 }
 
-/// Which snapshot of [`ROUTED`] gave node 5 its route to node 4, as far as a run shows it.
-// D-NNN
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToldBy {
-    /// The one that made the replica: node 5 answered a chunk of node 4 before it installed
-    /// another.
-    TheFirst,
-    /// One of two. Node 1 compacted its log again while it sent the first, so it sent a second,
-    /// and node 5 had installed both when it first answered a chunk of node 4. The second goes
-    /// onto a replica that is there, and the node reads the addresses of that one in another
-    /// place.
-    OneOfTwo,
-}
-
 /// Two streams that node 5 cannot answer, and then a third that it can, for `seed`.
 ///
 /// The voters of the two of [`UNROUTED`] are node 1 and nodes 4 and 5, and node 4 leads them.
@@ -1432,17 +1418,21 @@ pub fn three_streams(seed: u64, node: NodeVariants, third: Third) -> Result<Thre
     })
 }
 
-/// Whether `record` is node 5's answer to a snapshot chunk of node 4, which only a route takes
-/// there. A placeholder's rejection is no sign of one: it goes back to where the append came
-/// from (D-180).
+/// Whether `record` is an answer of node 5 to node 4 that only a route takes there: one to a
+/// snapshot chunk, and no `Waiting`. Two answers go back to where their message came from, so
+/// they are no sign of a route: a placeholder's rejection of an append (D-180), and the
+/// `Waiting` that a node gives every chunk while it makes an install, of whatever range (D-127).
 // D-NNN
-fn answers_a_chunk_of_the_leader(record: &TraceRecord) -> bool {
+fn answers_by_a_route(record: &TraceRecord) -> bool {
     match &record.event {
         TraceEvent::MessageSent {
             from, to, payload, ..
-        } if (*from, *to) == (server_addr(HOLDER), server_addr(LEADER)) => messages_of(payload)
-            .iter()
-            .any(|(_, message)| matches!(message, Message::InstallSnapshotResponse { .. })),
+        } if (*from, *to) == (server_addr(HOLDER), server_addr(LEADER)) => {
+            messages_of(payload).iter().any(|(_, message)| {
+                matches!(message, Message::InstallSnapshotResponse { status, .. }
+                    if *status != SnapshotStatus::Waiting)
+            })
+        }
         _ => false,
     }
 }
@@ -1515,14 +1505,17 @@ impl ThreeStreams {
     /// address of node 4. No append of [`ROUTED`] brings node 5 a configuration, and range 0
     /// has told it nothing. The other two follow.
     ///
-    /// Node 5 answers no chunk of node 4 until that snapshot is there. Which one its first
-    /// answer followed comes back too, since only [`ToldBy::TheFirst`] is about a new replica.
+    /// No answer of node 5 takes a route to node 4 until that snapshot is there, and one does
+    /// before another is. Node 1 may compact its log again while it sends the first, and then
+    /// it sends a second. That one goes onto a replica that is there, and the node reads its
+    /// addresses in another place. So a run in which it may have been the route would say
+    /// nothing about the snapshot that made the replica.
     ///
     /// # Errors
     ///
     /// Every clause that does not hold, with the seed.
     // D-NNN: a snapshot's configuration carries its voters' addresses.
-    pub fn told_by_a_snapshot(&self) -> Result<(Slots, ToldBy), String> {
+    pub fn told_by_a_snapshot(&self) -> Result<Slots, String> {
         let seed = self.seed;
         sound(seed, &self.records, 3 * PLACED)?;
         let slots = self.slots();
@@ -1544,8 +1537,7 @@ impl ThreeStreams {
                 ));
             }
         };
-        let answered = records.iter().position(answers_a_chunk_of_the_leader);
-        let Some(answered) = answered else {
+        let Some(answered) = records.iter().position(answers_by_a_route) else {
             return Err(format!("seed {seed}: node 5 answered no chunk of node 4"));
         };
         if answered < made {
@@ -1568,16 +1560,25 @@ impl ThreeStreams {
                 )
             })
             .nth(1);
-        let by = match again {
-            Some((again, _)) if again < answered => ToldBy::OneOfTwo,
-            _ => ToldBy::TheFirst,
-        };
-        Ok((slots, by))
+        if again.is_some_and(|(again, _)| again < answered) {
+            return Err(format!(
+                "seed {seed}: no answer of node 5 took a route to node 4 before a second snapshot \
+                 of range {ROUTED} was there"
+            ));
+        }
+        Ok(slots)
     }
 
-    /// That node 5 was fed neither range whose leader it has no route to.
+    /// That node 5 was fed neither range whose leader it has no route to, and that none of its
+    /// answers took one there ([`answers_by_a_route`]).
     fn feeds_no_other(&self) -> Result<(), String> {
         let records = &self.records[self.from..];
+        if records.iter().any(answers_by_a_route) {
+            return Err(format!(
+                "seed {}: an answer of node 5 took a route to node 4, and it has none",
+                self.seed
+            ));
+        }
         UNROUTED.into_iter().try_for_each(|range| {
             installed(records, range).map_or(Ok(()), |_| {
                 Err(format!(
