@@ -2660,6 +2660,12 @@ impl<E: Environment> ServerApplier<E> {
             state: RangeState::Live,
         };
         let voter = config.voters.contains(&self.id);
+        let (kind, arg) = ananke_raft::trial::plant();
+        let skips = kind == 81 && self.id.0 == arg;
+        if voter && skips {
+            ananke_raft::trial::act();
+        }
+        let voter = voter && !skips;
         // R's incarnation, from the node's generator and never from R's stream
         // (Q26); `IncarnationPerRangeStream` draws it from the stream.
         // PROPOSED(D-108): the instrument read from the range layer's set.
@@ -3708,6 +3714,11 @@ async fn meta_sender<E: Environment>(
                 }
             }
             Either::Left(Either::Left(Some(MetaJob::Send { range, descriptor }))) => {
+                let (kind, arg) = ananke_raft::trial::plant();
+                if kind == 22 && range.get() >= arg {
+                    ananke_raft::trial::act();
+                    continue;
+                }
                 seq = seq.wrapping_add(1);
                 pending.insert(range, (descriptor, seq));
                 to_send.push(range);

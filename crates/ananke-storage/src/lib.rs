@@ -23,6 +23,45 @@ pub mod sst;
 pub mod turnstile;
 pub mod wal;
 
+/// Trial only.
+#[allow(missing_docs)]
+pub mod trial {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    static KIND: AtomicU64 = AtomicU64::new(0);
+    static ARG: AtomicU64 = AtomicU64::new(0);
+    static PREFIX: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    std::thread_local! {
+        static RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    pub fn set(kind: u64, arg: u64, prefix: &[u8]) {
+        KIND.store(kind, SeqCst);
+        ARG.store(arg, SeqCst);
+        *PREFIX.lock().unwrap() = prefix.to_vec();
+    }
+    pub fn start_run() {
+        RUN.set(0);
+    }
+    #[must_use]
+    pub fn run_acts() -> u64 {
+        RUN.get()
+    }
+    /// Whether the plant takes the user key `user`, which is number `seen` of its install, and
+    /// whether it loses it (and does not change it).
+    pub fn takes(user: &[u8], seen: &mut u64) -> Option<bool> {
+        let kind = KIND.load(SeqCst);
+        if !(101..=104).contains(&kind) || !user.starts_with(&PREFIX.lock().unwrap()) {
+            return None;
+        }
+        *seen += 1;
+        if *seen != ARG.load(SeqCst) + 1 || (kind >= 103 && RUN.get() > 0) {
+            return None;
+        }
+        RUN.set(RUN.get() + 1);
+        Some(kind % 2 == 1)
+    }
+}
+
 pub use compaction::Compaction;
 pub use engine::{
     CheckpointInfo, Engine, EngineConfig, EngineRecovery, InstallInfo, InstallRefused, OpenRefused,
