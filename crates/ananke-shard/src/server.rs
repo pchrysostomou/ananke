@@ -8332,11 +8332,13 @@ mod tests {
     /// configuration is in force, committed or not, and while the configuration in force is
     /// not committed as the leader knows it: `C_new` appended and uncommitted, whether or
     /// not a later entry follows it or the leader is in it, or an earlier term's `C_new` that
-    /// a newly elected leader has not yet seen commit (`Raft::changing`). The test drives the
-    /// host's own `local_input` with a core in each state, beside two leaders with no change
-    /// under way, whose splits take an id and are proposed: one before any change, and the
-    /// newly elected leader once its first commit covers `C_new`. No schedule reaches this
-    /// refusal: no scenario of the tree both changes a range's configuration and splits it.
+    /// a newly elected leader has not yet seen commit (`Raft::changing`). It is under way too
+    /// while the leader waits for range 0's word on a server that has caught up (D-NNN). The
+    /// test drives the host's own `local_input` with a core in each state, beside two leaders
+    /// with no change under way, whose splits take an id and are proposed: one before any
+    /// change, and the newly elected leader once its first commit covers `C_new`. No schedule
+    /// of the tree reaches this refusal: a scenario that both changes a range's configuration
+    /// and splits it waits for the change to end first.
     ///
     /// The block holds ids throughout, so "no id taken" reads the ids left, not an empty
     /// block's zero. Each answer is read before `changing()` is asked, so a core that stops
@@ -8785,6 +8787,36 @@ mod tests {
              refused at once, and takes no id"
         );
         assert!(core.changing());
+
+        // D-NNN
+        // (h) A leader of one adds server 2, which has caught up, and waits for range 0's word
+        // on where it is. The configuration in force is plain and committed, and the word is
+        // all that the joint entry waits for: with it the next answer brings the entry.
+        let told = RaftConfig {
+            host_tells_addresses: true,
+            ..config.clone()
+        };
+        let mut core = Raft::new(ServerId(1), Configuration::of(&[ServerId(1)]), told, 7);
+        core.step(Input::Campaign);
+        core.step(Input::Applied(1));
+        let outputs = core.step(Input::Change(vec![ServerId(1), ServerId(2)]));
+        assert!(!rejected(&outputs), "the change is accepted");
+        ack(&mut core, 1, 1, 2);
+        assert_eq!(
+            core.membership(),
+            &Configuration::of(&[ServerId(1)]),
+            "no joint entry without the word"
+        );
+        assert_eq!(
+            ask(&core, 10),
+            (None, Some(refused(10)), 8),
+            "a split asked while a change waits for an address is refused at once, and takes no \
+             id"
+        );
+        assert!(core.changing());
+        core.tell_address(ServerId(2), None);
+        ack(&mut core, 1, 2, 2);
+        assert!(core.membership().new_voters.is_some(), "the word was all");
     }
 
     /// What [`split_with_no_descriptor`] found once the split's apply was done: its effect

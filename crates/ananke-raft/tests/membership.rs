@@ -1830,6 +1830,53 @@ fn a_learner_that_fell_behind_in_the_wait_for_its_address_catches_up_again() {
     group.check_13().unwrap();
 }
 
+/// A change that waits for the word on a server that joins refuses every other change, also one
+/// that only removes a voter, and the range counts as one that changes, which is what a split is
+/// refused under (`Raft::changing`). The same change is not refused, and a write commits. The
+/// wait ends with the lead: server 2 takes it over and brings another change to its end, though
+/// nobody has said a word about the server that was to join.
+// D-NNN: a configuration carries its voters' addresses.
+#[test]
+fn a_change_that_waits_for_an_address_refuses_every_other_until_the_lead_moves() {
+    let mut group = group_that_is_told();
+    let before = group.membership(s(1)).clone();
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let noop = group.cores[&s(1)].last_index();
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    assert_eq!(group.rounds(4), [(0, noop, true)], "4 caught up");
+
+    let others: [&[u64]; 4] = [&[1, 2], &[1, 2, 5], &[1, 2, 3], &[1, 2, 3, 4]];
+    for other in others {
+        let outputs = group.step(s(1), Input::Change(ids(other)));
+        assert!(rejected(&outputs), "{other:?} was let in");
+    }
+    assert!(group.cores[&s(1)].changing(), "a split would be let in");
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    assert!(!rejected(&outputs), "the change under way");
+    group.step(s(1), Input::Propose(Bytes::from_static(b"in the wait")));
+    group.settle();
+    assert_eq!(group.commit(s(1)), noop + 1, "the write commits");
+    assert_eq!(group.membership(s(1)), &before, "the entry waits");
+
+    group.step(s(1), Input::Transfer(s(2)));
+    group.settle();
+    assert_eq!(group.cores[&s(2)].role(), Role::Leader, "the lead moved");
+    assert!(group.cores[&s(1)].change_in_flight().is_none());
+    group.apply_committed(s(2));
+    let outputs = group.step(s(2), Input::Change(ids(&[1, 2])));
+    assert!(!rejected(&outputs), "another change is let in");
+    group.settle();
+    group.tick(s(2), 4);
+    group.settle();
+    for n in [1, 2] {
+        assert_eq!(group.membership(s(n)), &Configuration::of(&ids(&[1, 2])));
+    }
+    invariants::all(&group.events).unwrap();
+}
+
 /// A joint entry that is taken back takes its addresses along, and the ones of the
 /// configuration before it are in force again.
 ///
