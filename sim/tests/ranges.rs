@@ -48,7 +48,7 @@ use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::ranges::held::{self, Beside, Case, Found};
-use ananke_sim::ranges::left;
+use ananke_sim::ranges::left::{self, Back};
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
 use ananke_sim::ranges::queued;
 use ananke_sim::ranges::ways::{self, Case as Way};
@@ -1495,26 +1495,34 @@ fn a_split_that_ignores_a_right_half_removes_its_keys() {
 ///
 /// The pair, `ReturnsBelowRemoval`: the split asks no mark and makes the right half of before the
 /// node left it. Check 23 names that, and no other fold does. On every seed.
+///
+/// Both on the correct node, whose parent range comes back by a snapshot from before the split,
+/// and on the node before D-NNN, whose parent comes back by its log alone.
 // D-211
+// D-NNN: on the correct node too.
 #[test]
 fn a_split_makes_no_right_half_that_its_node_left_since_it_started() {
-    let asked = Asked::default();
-    let after = each(share(), |seed| {
-        let run = left::split_after(seed, RangeVariants::correct())?;
-        asked.add(&run.records);
-        run.check()
-    });
-    asked.print("a split after its right half was left, the correct node");
-    println!(
-        "ranges: a split after its right half was left, on {} seeds, least and most a seed: \
-         {:?} ms after the removal",
-        after.len(),
-        spread(&after, |after| after.as_millis() as u64),
-    );
-    let asks_no_mark = RangeVariants::of(&[RangeVariant::ReturnsBelowRemoval]);
-    each(share(), |seed| {
-        left::split_after(seed, asks_no_mark)?.caught()
-    });
+    for back in [Back::Snapshot, Back::Log] {
+        let asked = Asked::default();
+        let after = each(share(), |seed| {
+            let run = left::split_after(seed, RangeVariants::correct(), back)?;
+            asked.add(&run.records);
+            run.check()
+        });
+        asked.print(&format!(
+            "a split after its right half was left, its parent back by {back:?}"
+        ));
+        println!(
+            "ranges: a split after its right half was left, its parent back by {back:?}, on {} \
+             seeds, least and most a seed: {:?} ms after the removal",
+            after.len(),
+            spread(&after, |after| after.as_millis() as u64),
+        );
+        let asks_no_mark = RangeVariants::of(&[RangeVariant::ReturnsBelowRemoval]);
+        each(share(), |seed| {
+            left::split_after(seed, asks_no_mark, back)?.caught()
+        });
+    }
 }
 
 /// Prints what the installs left whose nodes still had deletes of their range to apply, and
