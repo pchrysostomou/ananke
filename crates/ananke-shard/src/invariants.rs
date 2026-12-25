@@ -82,7 +82,8 @@
 //! its trace states what it applied, and acts by it. The statement only defers the verdict and
 //! is never the value. What waits is judged by the map once an apply has traced the change, or
 //! where a whole run ends ([`Checker::ended`]). Checks 9 and 10 also hold the replica to its own
-//! statement, at once (D-NNN).
+//! statement, at once. Check 18 also waits for a configuration that no apply has traced yet, and
+//! for the split that makes a range which a node already has (D-NNN).
 //!
 //! **Check 14** requires evidence before each removal: for one by merge, the merge it follows;
 //! for a collection, a descriptor that leaves its node out and a leader's answer to that
@@ -2235,8 +2236,9 @@ struct Candidate {
 /// P's descriptor before `s` `[x, y)` at g, P's value at `s` is `[x, k)` at g + 1 with
 /// P's voters; R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with the voters
 /// of P's plain configuration in force at `s`, floor index `s` and floor term 1 (Q20);
-/// R is fresh — no `RangeCreated` of R and no `RangeSplit` naming R before that split's
-/// first `RangeSplit` — and R lies in a block a `RangeIdsLeased` traced before it
+/// R is fresh — nothing had taken R's id before that split's first `RangeSplit`, and what a
+/// node had of R before it can come of that split ([`Early`]) — and R lies in a block a
+/// `RangeIdsLeased` traced before it
 /// granted to the node that led P in the split entry's term, under the run that node was
 /// in when it took office (Q17). Every replica's `RangeSplit` of (P, `s`) names the same
 /// right half and key.
@@ -2297,8 +2299,12 @@ pub struct SplitLineage {
     /// Each node's run, as its last `RangesRestated` stated it, until its `NodeCrashed`.
     // PROPOSED(D-137): the run stated at the node's start.
     runs: BTreeMap<u64, u64>,
-    /// Ranges a `RangeCreated` or a `RangeSplit` has named.
+    /// The ids that are taken: of each right half that a split named, of each range made at the
+    /// bootstrap, and of each that was installed or split where check 7's map had a value of it.
     named: BTreeSet<u64>,
+    /// What nodes had of ranges whose ids were not taken yet.
+    // D-NNN
+    early: BTreeMap<u64, Vec<Early>>,
     /// The first `RangeSplit` of each (parent, index): the right half and the key.
     splits: BTreeMap<(u64, u64), (u64, Bytes)>,
     /// Splits whose values await the first `RaftApply` of (parent, index), which
@@ -2335,7 +2341,37 @@ enum ChangeOf {
     Configuration(Candidate),
 }
 
+/// A replica that a node had, by an install or as the parent of a split, before the trace had
+/// any split that makes its range. That split is at or below `index`, and check 7's map comes to
+/// `generation` there once every change is traced. Where either is not so, the replica is of
+/// another range, and the split took its id a second time.
+// D-NNN
+#[derive(Clone, Copy, Debug)]
+struct Early {
+    index: u64,
+    generation: u64,
+}
+
+/// What is wrong with a split whose right half's id was taken before it.
+fn taken_before(range: u64, index: u64, right: u64) -> String {
+    format!(
+        "range {range}'s split at index {index} names right half {right}, which a creation or a \
+         split had named before it (SHARD.md §5, Q17: the right half's id is fresh)"
+    )
+}
+
 impl SplitLineage {
+    /// Notes that a node had `range` at `index` with no value of it in check 7's map. An id that
+    /// is taken already has nothing to wait for.
+    // D-NNN
+    fn had_early(&mut self, range: u64, index: u64, generation: u64) {
+        if !self.named.contains(&range) {
+            let early = self.early.entry(range).or_default();
+            early.push(Early { index, generation });
+            self.waited += 1;
+        }
+    }
+
     fn fail(&mut self, what: String) {
         if self.violation.is_none() {
             self.violation = Some(format!("descriptor lineage: {what}"));
@@ -2560,6 +2596,7 @@ impl SplitLineage {
                 range,
                 cause,
                 parent,
+                generation,
                 voters,
                 floor_index,
                 floor_term,
@@ -2570,9 +2607,10 @@ impl SplitLineage {
                         .entry(*range)
                         .or_insert((*parent, *floor_index, *floor_term));
                 } else if descriptors.at(*range, *floor_index).is_some() {
-                    // D-NNN: an install names no range whose own creation is still to be
-                    // traced.
                     self.named.insert(*range);
+                } else {
+                    // D-NNN: an install of a range whose own creation is still to be traced.
+                    self.had_early(*range, *floor_index, *generation);
                 }
                 // A bootstrap's configuration at index 0 and a right half's at its
                 // floor are in force by the creation, and no entry carries them; an
@@ -2608,18 +2646,19 @@ impl SplitLineage {
                     }
                     return;
                 }
-                if self.named.contains(right) {
-                    self.fail(format!(
-                        "range {range}'s split at index {index} names right half {right}, \
-                         which a creation or a split had named before it (SHARD.md §5, Q17: \
-                         the right half's id is fresh)"
-                    ));
+                // D-NNN: a replica from below this split is not of the range that it makes.
+                let older = (self.early.get(right))
+                    .is_some_and(|had| had.iter().any(|early| early.index < *index));
+                if self.named.contains(right) || older {
+                    self.fail(taken_before(*range, *index, *right));
                     return;
                 }
-                // D-NNN: a range that splits before any replica has traced its creation is not
-                // named by that. The split that makes it is still to be traced.
                 if descriptors.before(*range, *index).is_some() {
                     self.named.insert(*range);
+                } else {
+                    // D-NNN: the split that makes this range is still to be traced. Its
+                    // generation is the change's own to wait for.
+                    self.had_early(*range, index.saturating_sub(1), 0);
                 }
                 self.named.insert(*right);
                 self.splits.insert((*range, *index), (*right, key.clone()));
@@ -2843,12 +2882,19 @@ impl SplitLineage {
     // D-NNN
     pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
         self.verdict()?;
-        if self.waiting.is_empty() {
+        if self.waiting.is_empty() && self.early.is_empty() {
             return Ok(());
         }
         let mut ended = self.clone();
         for change in &self.waiting {
             ended.judge(change, descriptors);
+        }
+        for ((parent, index), (right, _)) in &self.splits {
+            let unreached =
+                |early: &Early| !descriptors.reaches(*right, early.index, early.generation);
+            if (self.early.get(right)).is_some_and(|had| had.iter().any(unreached)) {
+                ended.fail(taken_before(*parent, *index, *right));
+            }
         }
         (ended.verdict()).map_err(|fault| format!("{fault}; {UNTRACED}"))
     }
@@ -4196,12 +4242,60 @@ impl Checker {
     // D-216: check 24.
     pub fn ended(&self) -> Result<(), String> {
         self.verdict()
-            .and_then(|()| self.serving.ended(&self.descriptors))
-            .and_then(|()| self.generations.ended())
-            .and_then(|()| self.meta.ended())
-            .and_then(|()| self.lineage.ended(&self.descriptors))
-            .and_then(|()| self.tiling.ended())
-            .and_then(|()| self.verdict_of(Fold::InstalledState))
+            .and_then(|()| self.ended_beside_the_readd_window())
+    }
+
+    /// [`Checker::ended`] without the re-add window's verdict, for a run that is built to trip
+    /// that window. Every fold is asked its end but check 8's right half's clause, which is read
+    /// apart (PROPOSED D-141). So a fold that is added is asked here too.
+    ///
+    /// # Errors
+    ///
+    /// The first violation.
+    // D-NNN
+    pub fn ended_beside_the_readd_window(&self) -> Result<(), String> {
+        (Fold::VERDICT.into_iter()).try_for_each(|fold| self.verdict_of(fold))?;
+        (Fold::ALL.into_iter())
+            .filter(|fold| *fold != Fold::RightHalf)
+            .try_for_each(|fold| self.ended_of(fold))
+    }
+
+    /// `fold`'s own verdict on a whole run: [`Checker::verdict_of`], and then what it asks only
+    /// where a run ends. Never asked of a prefix (D-192). Every fold is named here, so one that
+    /// is added has to say what it asks at the end.
+    ///
+    /// # Errors
+    ///
+    /// The fold's violation, in words naming it.
+    // D-NNN
+    pub fn ended_of(&self, fold: Fold) -> Result<(), String> {
+        match fold {
+            Fold::ServingWithinSpan => self.serving.ended(&self.descriptors),
+            Fold::GenerationsRise => self.generations.ended(),
+            Fold::MetaNeverGoesBack => self.meta.ended(),
+            Fold::SplitLineage => self.lineage.ended(&self.descriptors),
+            Fold::Tiling => self.tiling.ended(),
+            Fold::DescriptorAgreement
+            | Fold::ClientRefreshes
+            | Fold::RangeIds
+            | Fold::Overlap
+            | Fold::RightHalf
+            | Fold::InstallSpan
+            | Fold::CreatedTwice
+            | Fold::PlaceholderGrants
+            | Fold::ChangeAfterFirstApply
+            | Fold::RemovalProof
+            | Fold::ReplicationFactor
+            | Fold::RemovalDurability
+            | Fold::ReturnAfterRemoval
+            | Fold::InstalledState => self.verdict_of(fold),
+        }
+    }
+
+    /// Every fold's own verdict on a whole run, in [`Fold::ALL`]'s order.
+    // D-NNN
+    pub fn ends(&self) -> [(Fold, Result<(), String>); 19] {
+        Fold::ALL.map(|fold| (fold, self.ended_of(fold)))
     }
 }
 

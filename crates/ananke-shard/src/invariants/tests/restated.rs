@@ -430,3 +430,148 @@ fn a_change_above_an_untraced_configuration_waits_for_it() {
         assert_eq!(judged.is_ok(), voters == [1, 2, 4], "{judged:?}");
     }
 }
+
+/// [`started`] with range 3 `[z, zz)` on nodes 4, 5 and 7, and then `more`.
+fn beside_range_3(more: &[Vec<TraceRecord>]) -> Vec<TraceRecord> {
+    let mut records: Vec<_> = [4, 5, 7]
+        .map(|node| created(node, 3, b"z", b"zz", 1, &[4, 5, 7]))
+        .to_vec();
+    records.extend(started(b"m", 2));
+    records.extend(more.concat());
+    records
+}
+
+/// Range 3's split at index 50, whose right half takes range 6's id.
+fn split_with_the_same_id() -> Vec<TraceRecord> {
+    split_records(4, 3, 50, 2, b"zm", b"z", b"zz", 1, 6)
+}
+
+/// What a node had of a range before any split that makes it was traced does not free the
+/// range's id. The replica is from a split at or below it, and no other split takes the id.
+#[test]
+fn an_id_that_a_node_had_before_its_split_is_taken_once() {
+    let on_node_9 =
+        |floor, generation| vec![installed_as_created(9, 6, floor, b"m", b"z", generation)];
+    let mut split_itself = vec![leader(3, 6, 2, 5)];
+    split_itself.extend(split_records(3, 6, 8, 2, b"t", b"m", b"z", 2, 11));
+    // Each fails at the split that takes the id, at once.
+    for (what, splits, records) in [
+        (
+            "an install below the split",
+            2,
+            vec![on_node_9(3, 2), split_traced()],
+        ),
+        (
+            "two splits",
+            3,
+            vec![on_node_9(6, 2), split_with_the_same_id()],
+        ),
+        (
+            "two splits, and the first is traced after",
+            3,
+            vec![on_node_9(6, 2), split_with_the_same_id(), split_traced()],
+        ),
+        (
+            "a range that split before its own split was traced",
+            3,
+            vec![split_itself, split_with_the_same_id()],
+        ),
+    ] {
+        let records = beside_range_3(&records);
+        let at = records.iter().position(|record| {
+            matches!(record.event, TraceEvent::RangeSplit { range, right: 6, .. } if range == splits)
+        });
+        let at = at.expect("the split that takes the id");
+        assert_eq!(folded(&records[..at]).verdict(), Ok(()), "{what}");
+        let twice = folded(&records[..=at]).verdict().expect_err(what);
+        assert!(twice.contains("names right half 6, which"), "{twice}");
+        assert!(all(&records).is_err(), "{what}");
+    }
+    // The split made range 6 at a generation that the installed replica is not of.
+    let records = beside_range_3(&[on_node_9(100, 5), split_traced()]);
+    passes_at_every_prefix(&records);
+    ends_with(
+        &records,
+        "descriptor lineage: range 2's split at index 5 names right half 6, which",
+    );
+    // The right one.
+    let records = beside_range_3(&[on_node_9(6, 2), split_traced()]);
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+}
+
+/// Every check that waits is asked its end through the checker, with the re-add window and
+/// beside it.
+#[test]
+fn each_end_is_asked_of_a_whole_run() {
+    // A generation that nobody commits: the write at 7 is below the one at 6 by the map alone.
+    let mut lower = started(b"z", 2);
+    lower.retain(|record| !matches!(record.event, TraceEvent::RangeDescriptor { range: 6, .. }));
+    lower.extend([6, 7].map(|index| applied(3, 2, index, b"b", ApplyEffect::Applied)));
+    // The parent gives up `[m, z)`, and only node 3's statement holds it.
+    let mut gap = started(b"m", 2);
+    gap.extend(split_traced().into_iter().filter(|record| {
+        !matches!(
+            record.event,
+            TraceEvent::RangeSplit { .. } | TraceEvent::RangeCreated { .. }
+        )
+    }));
+    let mut refused = started(b"k", 2);
+    refused.push(applied(3, 2, 6, b"l", ApplyEffect::OutOfSpan));
+    let mut second = started(b"m", 2);
+    second.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10));
+    let installed = vec![installed_as_created(9, 6, 100, b"m", b"z", 5)];
+    let grown = vec![stated(4, 3, 5, b"m", b"zz", 2)];
+    for (fold, words, records) in [
+        (Fold::ServingWithinSpan, "server 3 refused index 6", refused),
+        (Fold::GenerationsRise, "range 2 wrote", lower),
+        (Fold::SplitLineage, "range 2's value at its split's", second),
+        (
+            Fold::SplitLineage,
+            "range 2's split at index 5 names",
+            beside_range_3(&[installed, split_traced()]),
+        ),
+        (Fold::Tiling, "after node Some(1)'s apply of range 2's", gap),
+        (
+            Fold::Tiling,
+            "range 3's latest span",
+            beside_range_3(&[grown]),
+        ),
+    ] {
+        let checker = folded(&records);
+        assert_eq!(checker.verdict(), Ok(()), "{fold}");
+        for ended in [
+            checker.ended(),
+            checker.ended_beside_the_readd_window(),
+            checker.ended_of(fold),
+        ] {
+            let ended = ended.expect_err(words);
+            let begins = format!("{} {words}", fold.words());
+            assert!(ended.starts_with(&begins), "{ended}");
+            assert!(ended.ends_with(UNTRACED), "{ended}");
+        }
+    }
+}
+
+/// Check 10 takes the order of one range's writes from the log. A server that applies its log
+/// out of order is Raft's check 4 to name.
+#[test]
+fn a_server_that_applies_out_of_order_is_check_4s() {
+    let mut records = started(b"m", 2)[..7].to_vec();
+    records.extend([1, 2, 3, 5].map(|index| applied(1, 2, index, b"c", ApplyEffect::Applied)));
+    records.extend(split_records(1, 2, 6, 2, b"m", b"a", b"z", 1, 6));
+    records.extend([7, 4].map(|index| applied(1, 2, index, b"b", ApplyEffect::Applied)));
+    assert_eq!(all(&records), Ok(()));
+    let mut raft = ananke_raft::invariants::Checker::new(3);
+    raft.extend(
+        records
+            .iter()
+            .map(|record| &record.event)
+            .filter(|event| matches!(event, TraceEvent::RaftApply { .. })),
+    );
+    let order = raft.verdict().expect_err("index 5 comes after 3");
+    assert!(
+        order.starts_with("state machine safety: server 1 applied index"),
+        "{order}"
+    );
+}

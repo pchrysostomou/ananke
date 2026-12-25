@@ -1036,13 +1036,14 @@ fn under(
         let folded = invariants::folded(report.records());
         Under {
             outcome: VariantOutcome::reported(report.check()),
+            // D-NNN: with what waited until the run's end.
             tripped: folded
-                .verdicts()
+                .ends()
                 .into_iter()
                 .filter_map(|(fold, verdict)| verdict.is_err().then_some(fold))
                 .collect(),
-            lineage: folded.verdict_of(Fold::SplitLineage).err(),
-            tiling: folded.verdict_of(Fold::Tiling).err(),
+            lineage: folded.ended_of(Fold::SplitLineage).err(),
+            tiling: folded.ended_of(Fold::Tiling).err(),
             splits: report.splits(),
             from_an_earlier_run: shard::splits_from_a_block_of_an_earlier_run_of(report.records()),
             released: released.then(|| released_of(&report)),
