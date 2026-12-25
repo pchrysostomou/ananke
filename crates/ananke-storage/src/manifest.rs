@@ -26,6 +26,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::Seq;
 use crate::crc32c;
+use crate::sst::Contents;
 
 /// The on-disk format version: 2 since tables carry a level, a key range and a size.
 pub const FORMAT_VERSION: u32 = 2;
@@ -68,6 +69,42 @@ impl SstMeta {
     #[must_use]
     pub fn contains(&self, key: &[u8]) -> bool {
         self.first_key[..] <= *key && *key <= self.last_key[..]
+    }
+
+    /// Whether `found`, read out of the file that this entry's number names, is another
+    /// table than the one the entry describes: the first field that differs, worded as
+    /// the reason for which recovery drops the table, or `None` when all agree.
+    ///
+    /// The fields are asked in the order size, number of writes, first key, last key,
+    /// lowest and highest sequence number. The level is not asked, since the file does
+    /// not say it. A table without a write has neither keys nor sequence numbers, and
+    /// its number of writes says so.
+    // D-NNN: a table is compared with its entry in the manifest.
+    #[must_use]
+    pub fn differs_from(&self, found: &Contents) -> Option<&'static str> {
+        if found.bytes != self.bytes {
+            return Some("size differs from the manifest");
+        }
+        if found.entries != self.entries {
+            return Some("number of writes differs from the manifest");
+        }
+        if let Some((first, last)) = &found.key_range {
+            if *first != self.first_key {
+                return Some("first key differs from the manifest");
+            }
+            if *last != self.last_key {
+                return Some("last key differs from the manifest");
+            }
+        }
+        if let Some((lowest, highest)) = found.seq_range {
+            if lowest != self.first_seq {
+                return Some("lowest sequence number differs from the manifest");
+            }
+            if highest != self.max_seq {
+                return Some("highest sequence number differs from the manifest");
+            }
+        }
+        None
     }
 }
 
