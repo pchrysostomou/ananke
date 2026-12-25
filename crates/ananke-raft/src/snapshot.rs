@@ -17,7 +17,10 @@
 //! in the order the checkpoint directory lists them. [`Sender`] is the leader's
 //! bookkeeping: one chunk outstanding, the receiver's acknowledgement naming the
 //! next byte it wants, so a resend after loss resumes from the last acknowledged
-//! offset of the last file rather than from zero (RAFT.md §1). [`Assembler`] is the
+//! offset of the last file rather than from zero (RAFT.md §1). Each chunk has a
+//! number, and an acknowledgement names the number of the chunk that it answers, so
+//! the stream makes one step for one answer, and none for a copy of it or for an old
+//! one ([`Sender::asks`], D-NNN). [`Assembler`] is the
 //! receiver's: chunks land in the staging directory, a well-known path under the
 //! server's data directory, and the streamed `CURRENT` is held aside in memory so
 //! the staging directory is never a complete store while the stream runs. The
@@ -89,7 +92,7 @@ use bytes::{Bytes, BytesMut};
 
 use crate::core::{Variant, Variants};
 use crate::format;
-use crate::message::{Message, SnapshotStatus};
+use crate::message::{CHUNK_NUMBERS, Message, SIZE_LIMIT, SnapshotStatus, take_mark};
 use crate::store::{self, Damage, KeyPrefix, LostState, RaftStore, SnapshotRecord};
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 
@@ -707,6 +710,10 @@ pub struct Sender {
     /// The leader's term when the stream began: part of the stream's identity,
     /// stamped on every chunk.
     pub term: Term,
+    /// The mark of the take that is streamed, part of the identity as well; 0 until
+    /// [`of_take`](Self::of_take) names one.
+    // D-226: a stream is known by its take as well.
+    pub take: u32,
     dir: PathBuf,
     /// The checkpoint's files in directory order, each with its size.
     files: Vec<(Bytes, u64)>,
@@ -714,6 +721,13 @@ pub struct Sender {
     /// once everything was sent and the final acknowledgement is awaited.
     file: usize,
     offset: u64,
+    /// The number of the chunk outstanding, counted from 1 at the stream's first one; 0 for a
+    /// stream whose chunks have none ([`numbered`](Self::numbered)).
+    // D-NNN: an answer is known by the chunk that it answers.
+    number: u64,
+    /// The number of the first chunk since the stream opened or last went back.
+    // D-NNN
+    pass: u64,
 }
 
 impl Sender {
@@ -723,7 +737,8 @@ impl Sender {
     ///
     /// The filesystem's, or `InvalidData` for an empty checkpoint directory: the
     /// checkpoint recorded was never completed, and the caller should take a
-    /// fresh one.
+    /// fresh one. `InvalidData` too for a file of [`SIZE_LIMIT`] bytes or more, whose
+    /// size no frame can name.
     pub async fn open<E: Environment>(
         env: &E,
         dir: &Path,
@@ -752,7 +767,7 @@ impl Sender {
             let file = fs
                 .open(&dir.join(&name), OpenOptions::new().read(true))
                 .await?;
-            let size = file.size().await?;
+            let size = nameable(file.size().await?)?;
             let text = name.to_str().ok_or_else(|| bad("checkpoint file name"))?;
             files.push((Bytes::copy_from_slice(text.as_bytes()), size));
         }
@@ -764,11 +779,88 @@ impl Sender {
             last_index,
             last_term,
             term,
+            take: 0,
             dir: dir.to_path_buf(),
             files,
             file: 0,
             offset: 0,
+            number: 0,
+            pass: 0,
         })
+    }
+
+    /// The same stream, whose chunks are numbered. A chunk has one number more than the one
+    /// before it, and keeps it when it is sent again; an answer names the number of the chunk
+    /// that it answers. So [`asks`](Self::asks) can tell a late copy of an answer from what the
+    /// follower says now.
+    // D-NNN: an answer is known by the chunk that it answers.
+    #[must_use]
+    pub fn numbered(mut self) -> Self {
+        (self.number, self.pass) = (1, 1);
+        self
+    }
+
+    /// Whether an answer asks something of this stream now. The leader does nothing with one
+    /// that does not: a stream sends a chunk for each step that it makes, and none for a copy.
+    ///
+    /// `More` asks for the next chunk where it takes the stream onward, if it answers a chunk
+    /// sent since the stream last went back: what the follower had before that, it may have
+    /// lost. It asks the leader to go back where it names an earlier place and answers the
+    /// chunk outstanding: that chunk was sent after the follower had said that it was there, so
+    /// a follower that gets it and is not there has started over. An earlier place in an answer
+    /// to any other chunk is an old one. `Restart` counts for the chunk outstanding alone, so a
+    /// copy of it is no second ask. `Installed`, `Waiting` and `Overlaps` name no place.
+    ///
+    /// An answer that names no number is taken for one to the chunk outstanding: it is from a
+    /// follower that does not know the numbers.
+    // D-NNN: a stream sends one chunk for each step, not for each copy of an answer.
+    #[must_use]
+    pub fn asks(&self, status: SnapshotStatus, file: &[u8], offset: u64, answers: u32) -> bool {
+        // How many steps ago the chunk that it answers was sent.
+        let ago = if answers == 0 {
+            0
+        } else {
+            (u64::from(self.chunk_number()) + CHUNK_NUMBERS - u64::from(answers)) % CHUNK_NUMBERS
+        };
+        match status {
+            SnapshotStatus::Installed | SnapshotStatus::Waiting | SnapshotStatus::Overlaps => true,
+            SnapshotStatus::Restart => ago == 0,
+            SnapshotStatus::More => match self.place(file, offset) {
+                Some(place) if place > (self.file, self.offset) => ago <= self.number - self.pass,
+                Some(place) if place < (self.file, self.offset) => ago == 0,
+                _ => false,
+            },
+        }
+    }
+
+    /// The number that the chunk outstanding has in its frame, which has 24 bits for it.
+    // D-NNN
+    fn chunk_number(&self) -> u32 {
+        match self.number.checked_sub(1) {
+            Some(before) => u32::try_from(before % CHUNK_NUMBERS + 1).expect("24 bits fit 32"),
+            None => 0,
+        }
+    }
+
+    /// The stream takes one step: the next chunk has a number of its own, and is the first of a
+    /// pass if the step was `back`.
+    // D-NNN
+    fn step(&mut self, back: bool) {
+        if self.number != 0 {
+            self.number += 1;
+            if back {
+                self.pass = self.number;
+            }
+        }
+    }
+
+    /// The same stream, whose every chunk says that it is of the take numbered `take`: the
+    /// receiver then takes no file of another take at this index and term for one of this.
+    // D-226: a stream is known by its take as well.
+    #[must_use]
+    pub fn of_take(mut self, take: u64) -> Self {
+        self.take = take_mark(take);
+        self
     }
 
     /// The chunk to send now: at the current position, or the final chunk again
@@ -797,11 +889,13 @@ impl Sender {
             term: self.term,
             last_index: self.last_index,
             last_term: self.last_term,
+            take: self.take,
             file: name.clone(),
             offset,
             total: *total,
             done,
             data,
+            number: self.chunk_number(),
         })
     }
 
@@ -858,26 +952,35 @@ impl Sender {
     /// worth a trace (RAFT.md §1). An acknowledgement naming no known file is
     /// stale and moves nothing.
     pub fn on_more(&mut self, file: &[u8], offset: u64) -> bool {
-        let target = if file.is_empty() {
-            (0, 0)
-        } else {
-            let Some(index) = self.files.iter().position(|(name, _)| name == file) else {
-                return false;
-            };
-            if offset >= self.files[index].1 && self.files[index].1 > 0 || self.files[index].1 == 0
-            {
-                (index + 1, 0)
-            } else {
-                (index, offset)
-            }
+        let Some(target) = self.place(file, offset) else {
+            return false;
         };
         let rewound = target < (self.file, self.offset);
+        if target != (self.file, self.offset) {
+            self.step(rewound);
+        }
         (self.file, self.offset) = target;
         rewound
     }
 
+    /// The place that an answer names, as (file position, offset): the start of the next file
+    /// where it has the whole of one, and `None` for a file that the stream does not have.
+    fn place(&self, file: &[u8], offset: u64) -> Option<(usize, u64)> {
+        if file.is_empty() {
+            return Some((0, 0));
+        }
+        let index = self.files.iter().position(|(name, _)| name == file)?;
+        let size = self.files[index].1;
+        Some(if offset >= size {
+            (index + 1, 0)
+        } else {
+            (index, offset)
+        })
+    }
+
     /// Starts the stream over from the first byte: the receiver asked.
     pub fn restart(&mut self) {
+        self.step(true);
         self.file = 0;
         self.offset = 0;
     }
@@ -1214,10 +1317,25 @@ pub struct Staged {
     pub last_term: Term,
     /// The sender's term: the stream's, for the response.
     pub term: Term,
+    /// The mark of the stream's take, for the response.
+    pub take: u32,
+    /// The number of the stream's last chunk, for the response. The caller, which has the
+    /// chunk, sets it.
+    // D-NNN: an answer is known by the chunk that it answers.
+    pub number: u32,
     /// The configuration at the snapshot, from its record.
     pub config: Configuration,
     /// The staged store's manifest, as streamed.
     manifest: Manifest,
+}
+
+impl Staged {
+    /// What an answer to this stream echoes of it.
+    // D-226: a stream is known by its take as well.
+    #[must_use]
+    pub const fn echoed(&self) -> Echoed {
+        (self.last_index, self.last_term, self.take, self.number)
+    }
 }
 
 /// What feeding one chunk to the [`Assembler`] asks the caller to send back.
@@ -1242,6 +1360,7 @@ struct Stream {
     last_index: Index,
     last_term: Term,
     term: Term,
+    take: u32,
     /// Files fully received, with their sizes.
     done: BTreeMap<Bytes, u64>,
     /// The file arriving now: name, bytes received, total.
@@ -1289,8 +1408,12 @@ impl<E: Environment> Assembler<E> {
     }
 
     /// Feeds one chunk. The identity is (sender, leader term, last index, last
-    /// term): a chunk of a different identity starts the staging directory over
-    /// if it starts a stream (offset 0), and asks for a restart otherwise. A
+    /// term, take): a chunk of a different identity starts the staging directory over
+    /// if it starts a stream (offset 0), and asks for a restart otherwise. The take is
+    /// part of it because two takes at one index and term can hold other files, and
+    /// other contents under one name: a receiver that took the second's chunks for the
+    /// first's would answer with a place that the second does not have, for ever, or
+    /// install a store of files that never stood together (D-226). A
     /// duplicate or out-of-order chunk is answered with where the stream stands,
     /// which is what lets the sender resume after loss.
     ///
@@ -1306,6 +1429,7 @@ impl<E: Environment> Assembler<E> {
         term: Term,
         last_index: Index,
         last_term: Term,
+        take: u32,
         file: Bytes,
         offset: u64,
         total: u64,
@@ -1320,6 +1444,8 @@ impl<E: Environment> Assembler<E> {
                 && s.term == term
                 && s.last_index == last_index
                 && s.last_term == last_term
+                // D-226: a stream is known by its take as well.
+                && s.take == take
         });
         if !matches {
             self.abandon().await;
@@ -1332,6 +1458,7 @@ impl<E: Environment> Assembler<E> {
                 last_index,
                 last_term,
                 term,
+                take,
                 done: BTreeMap::new(),
                 current: None,
                 last_done: None,
@@ -1451,6 +1578,8 @@ impl<E: Environment> Assembler<E> {
             last_index: stream.last_index,
             last_term: stream.last_term,
             term: stream.term,
+            take: stream.take,
+            number: 0,
             config: record.config,
             manifest: staged,
         })
@@ -1594,45 +1723,68 @@ impl<E: Environment> Assembler<E> {
     }
 }
 
+/// The size of a checkpoint's file, where a frame can name it. A longer file is refused as
+/// the stream opens, and never sent under a size that was cut.
+// D-226: the bits above a size carry the take's mark.
+fn nameable(size: u64) -> io::Result<u64> {
+    if size < SIZE_LIMIT {
+        Ok(size)
+    } else {
+        Err(bad("a checkpoint file of 2^40 bytes or more"))
+    }
+}
+
+/// What an answer echoes of the chunk that it answers: the snapshot's last index, that
+/// entry's term, the mark of the take, and the chunk's number. The sender knows by the first
+/// three which of its streams the answer is to (D-226), and by the last which chunk of it.
+// D-NNN: an answer is known by the chunk that it answers.
+pub type Echoed = (Index, Term, u32, u32);
+
 /// The receiver's acknowledgement of a chunk, ready to send.
 #[must_use]
-pub fn ack(term: Term, staged: (Index, Term), file: Bytes, offset: u64) -> Message {
+pub fn ack(term: Term, staged: Echoed, file: Bytes, offset: u64) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
+        take: staged.2,
         file,
         offset,
         status: SnapshotStatus::More,
         incarnation: 0,
+        answers: staged.3,
     }
 }
 
 /// The receiver's answer that the install is complete, or was already held.
 #[must_use]
-pub fn installed(term: Term, staged: (Index, Term)) -> Message {
+pub fn installed(term: Term, staged: Echoed) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
+        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Installed,
         incarnation: 0,
+        answers: 0,
     }
 }
 
 /// The receiver's answer that the stream must start over.
 #[must_use]
-pub fn start_over(term: Term, staged: (Index, Term)) -> Message {
+pub fn start_over(term: Term, staged: Echoed) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
+        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Restart,
         incarnation: 0,
+        answers: staged.3,
     }
 }
 
@@ -1645,15 +1797,17 @@ pub fn start_over(term: Term, staged: (Index, Term)) -> Message {
 /// counts a start-over and not a stream waiting its turn (D-090).
 // PROPOSED(D-090): a cap-wait is answered as a wait, not as a start-over.
 #[must_use]
-pub fn waiting(term: Term, staged: (Index, Term)) -> Message {
+pub fn waiting(term: Term, staged: Echoed) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
+        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Waiting,
         incarnation: 0,
+        answers: staged.3,
     }
 }
 
@@ -1667,15 +1821,17 @@ pub fn waiting(term: Term, staged: (Index, Term)) -> Message {
 // D-110: the overlap rule's refusal is its own status.
 // D-211: the same answer to a node that comes back.
 #[must_use]
-pub fn overlaps(term: Term, staged: (Index, Term)) -> Message {
+pub fn overlaps(term: Term, staged: Echoed) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
+        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Overlaps,
         incarnation: 0,
+        answers: staged.3,
     }
 }
 
@@ -1691,6 +1847,58 @@ mod tests {
 
     /// A table's entries, in key order: (user key, sequence number, value).
     type Table = Vec<(Bytes, u64, Value)>;
+
+    /// A file is refused from 2^40 bytes on, and one byte less is named whole.
+    // D-226: the bits above a size carry the take's mark.
+    #[test]
+    fn a_file_that_no_frame_can_name_is_refused() {
+        assert_eq!(nameable(SIZE_LIMIT - 1).expect("it fits"), SIZE_LIMIT - 1);
+        for size in [SIZE_LIMIT, SIZE_LIMIT + 1, u64::MAX] {
+            let refused = nameable(size).expect_err("it does not fit");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    /// Every answer to a chunk echoes the identity of the chunk's stream.
+    // D-226: a stream is known by its take as well.
+    #[test]
+    fn every_answer_echoes_its_streams_identity() {
+        let at: Echoed = (30, 2, 7, 5);
+        let place = (Bytes::from_static(b"000001.sst"), 512);
+        for (answer, says) in [
+            (ack(4, at, place.0, place.1), SnapshotStatus::More),
+            (installed(4, at), SnapshotStatus::Installed),
+            (start_over(4, at), SnapshotStatus::Restart),
+            (waiting(4, at), SnapshotStatus::Waiting),
+            (overlaps(4, at), SnapshotStatus::Overlaps),
+        ] {
+            let Message::InstallSnapshotResponse {
+                term,
+                last_index,
+                last_term,
+                take,
+                status,
+                answers,
+                ..
+            } = answer
+            else {
+                unreachable!("an answer to a chunk")
+            };
+            assert_eq!((term, status), (4, says));
+            // D-NNN: and the number of its chunk, but for `Installed`, which is true whichever
+            // chunk it came to.
+            let number = if says == SnapshotStatus::Installed {
+                0
+            } else {
+                5
+            };
+            assert_eq!(
+                (last_index, last_term, take, answers),
+                (at.0, at.1, at.2, number),
+                "{says:?}"
+            );
+        }
+    }
 
     /// Writes `tables` into `dir` as a checkpoint directory: each a table of its own,
     /// numbered from 1, one manifest listing them oldest first, and `CURRENT` last.
@@ -1906,5 +2114,181 @@ mod tests {
                 .map_err(|error| error.kind())
         });
         assert_eq!(refused, Err(io::ErrorKind::InvalidInput));
+    }
+
+    /// A stream of three files, `a` of 2,500 bytes, `b` of none and `c` of 1,000, whose first
+    /// chunk is outstanding.
+    // D-NNN: a stream sends one chunk for each step, not for each copy of an answer.
+    fn a_numbered_stream() -> Sender {
+        let file = |name: &'static str, size| (Bytes::from_static(name.as_bytes()), size);
+        let sender = Sender {
+            to: ServerId(2),
+            last_index: 40,
+            last_term: 3,
+            term: 4,
+            take: 7,
+            dir: PathBuf::new(),
+            files: vec![file("a", 2500), file("b", 0), file("c", 1000)],
+            file: 0,
+            offset: 0,
+            number: 0,
+            pass: 0,
+        };
+        sender.numbered()
+    }
+
+    /// Whether `More` of `file` at `offset`, in answer to the chunk `answers`, asks something of
+    /// the stream. The stream does it if so, as both servers' tasks do.
+    fn hears(sender: &mut Sender, file: &str, offset: u64, answers: u32) -> bool {
+        let asks = sender.asks(SnapshotStatus::More, file.as_bytes(), offset, answers);
+        if asks {
+            sender.on_more(file.as_bytes(), offset);
+        }
+        asks
+    }
+
+    /// A stream goes on once for each step of the follower. A copy of an answer names the place
+    /// where the stream stands or an earlier one, and asks for nothing, however late it comes.
+    // D-NNN
+    #[test]
+    fn a_copy_of_an_answer_asks_for_no_chunk() {
+        let mut sender = a_numbered_stream();
+        assert!(hears(&mut sender, "a", 1000, 1));
+        assert_eq!(sender.chunk_number(), 2);
+        assert!(
+            !hears(&mut sender, "a", 1000, 1),
+            "a copy of the first answer"
+        );
+        assert!(hears(&mut sender, "a", 2000, 2));
+        for (offset, answers) in [(1000, 1), (2000, 2), (1000, 2)] {
+            assert!(!hears(&mut sender, "a", offset, answers), "{offset}");
+        }
+        assert_eq!(sender.acknowledged(), (0, 2000));
+        // The answer to the chunk outstanding was lost, and one to a copy of the first chunk
+        // says where the follower stands now. It takes the stream onward.
+        assert!(hears(&mut sender, "a", 2500, 1));
+        assert_eq!((sender.acknowledged(), sender.chunk_number()), ((1, 0), 4));
+        // `b` holds nothing, so an answer that names it has the whole of it.
+        assert!(hears(&mut sender, "b", 0, 4));
+        assert!(hears(&mut sender, "c", 1000, 5));
+        assert!(sender.at_end());
+        assert!(!hears(&mut sender, "c", 1000, 5), "a copy at the end");
+        assert!(
+            !hears(&mut sender, "d", 10, 6),
+            "a file that the stream does not have"
+        );
+    }
+
+    /// A follower that has started over names an earlier place in its answer to the chunk
+    /// outstanding, and the stream goes back there once. An older answer that names the same
+    /// place moves nothing, before the step back or after the follower has gone on. Nor does one
+    /// from before the step back that names a later place: the follower has lost what it tells of.
+    // D-NNN
+    #[test]
+    fn a_stream_goes_back_for_the_chunk_outstanding_alone() {
+        let mut sender = a_numbered_stream();
+        assert!(hears(&mut sender, "a", 1000, 1));
+        assert!(hears(&mut sender, "a", 2000, 2));
+        assert!(!hears(&mut sender, "a", 1000, 1), "an old answer");
+        assert!(
+            hears(&mut sender, "a", 1000, 3),
+            "the follower stands there"
+        );
+        assert_eq!(
+            (sender.acknowledged(), sender.chunk_number()),
+            ((0, 1000), 4)
+        );
+        assert!(!hears(&mut sender, "a", 1000, 3), "its copy");
+        assert!(
+            !hears(&mut sender, "a", 2500, 3),
+            "from before the step back"
+        );
+        assert!(hears(&mut sender, "a", 2000, 4), "the follower goes on");
+        assert!(
+            !hears(&mut sender, "a", 1000, 3),
+            "the copy comes after that"
+        );
+        assert!(
+            !hears(&mut sender, "a", 2500, 3),
+            "still from before the step back"
+        );
+        assert_eq!(
+            (sender.acknowledged(), sender.chunk_number()),
+            ((0, 2000), 5)
+        );
+        assert!(hears(&mut sender, "a", 2500, 5));
+    }
+
+    /// An ask to start over counts for the chunk outstanding alone. So a copy of it neither
+    /// sends the first chunk again nor spends the bound on restarts.
+    // D-NNN
+    #[test]
+    fn a_copy_of_an_ask_to_start_over_is_no_second_ask() {
+        let mut sender = a_numbered_stream();
+        assert!(hears(&mut sender, "a", 1000, 1));
+        let again =
+            |sender: &Sender, answers| sender.asks(SnapshotStatus::Restart, b"", 0, answers);
+        assert!(!again(&sender, 1), "to a chunk before the one outstanding");
+        assert!(again(&sender, 2));
+        sender.restart();
+        assert_eq!((sender.acknowledged(), sender.chunk_number()), ((0, 0), 3));
+        assert!(!again(&sender, 2), "a copy");
+        assert!(
+            !hears(&mut sender, "a", 1000, 1),
+            "a place from before the restart"
+        );
+        assert!(again(&sender, 3), "the follower asks once more");
+        for status in [
+            SnapshotStatus::Installed,
+            SnapshotStatus::Waiting,
+            SnapshotStatus::Overlaps,
+        ] {
+            assert!(
+                sender.asks(status, b"", 0, 1),
+                "{} names no place",
+                status.name()
+            );
+        }
+        // A follower that names no chunk is taken at its word.
+        assert!(again(&sender, 0));
+        assert!(sender.asks(SnapshotStatus::More, b"a", 1000, 0));
+        assert!(
+            !sender.asks(SnapshotStatus::More, b"", 0, 0),
+            "where the stream stands"
+        );
+    }
+
+    /// The number behind the largest one that a frame can carry is 1, and an answer to the
+    /// chunk before it is still known for an old one.
+    // D-NNN
+    #[test]
+    fn the_numbers_of_a_streams_chunks_go_round() {
+        let mut sender = a_numbered_stream();
+        (sender.number, sender.pass) = (CHUNK_NUMBERS, CHUNK_NUMBERS - 5);
+        let last = sender.chunk_number();
+        assert_eq!(last, 0xff_ffff);
+        assert!(hears(&mut sender, "a", 1000, last));
+        assert_eq!(sender.chunk_number(), 1);
+        assert!(
+            !hears(&mut sender, "", 0, last),
+            "an earlier place in an old answer"
+        );
+        assert!(hears(&mut sender, "a", 2000, last), "a later one");
+        assert!(
+            !hears(&mut sender, "a", 2500, last - 6),
+            "from before the pass"
+        );
+        assert!(hears(&mut sender, "a", 1000, 2), "the chunk outstanding");
+    }
+
+    /// The stream of the variant numbers nothing, so its chunks are the ones of before.
+    // D-NNN
+    #[test]
+    fn a_stream_that_is_not_numbered_stays_so() {
+        let mut sender = a_numbered_stream();
+        (sender.number, sender.pass) = (0, 0);
+        sender.on_more(b"a", 1000);
+        sender.restart();
+        assert_eq!(sender.chunk_number(), 0);
     }
 }

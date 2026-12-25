@@ -1076,7 +1076,9 @@ pub enum TraceEvent {
         install: bool,
     },
     /// A snapshot stream was resumed (RAFT.md §1): the sender re-sent from the last
-    /// acknowledged offset of the last file after loss, rather than from zero.
+    /// acknowledged offset of the last file after loss, rather than from zero. Or it went back to
+    /// an earlier place, which its receiver named because it had started over.
+    // D-NNN: the node traces a step back too.
     RaftSnapshotResumed {
         /// The sending server.
         server: u64,
@@ -1372,6 +1374,23 @@ pub enum TraceEvent {
         term: u64,
         /// The append's previous index, which the rejection repeats.
         prev_index: u64,
+    },
+    /// A node dropped a Raft message because it has no route to the server it is for: no
+    /// address in configuration, none in the configuration of a range on the node, and none
+    /// range 0 registered that the node has looked up (SHARD.md §2, Q8; §7). Traced at the
+    /// first such drop for a range, a server and a kind, and again once the range's
+    /// configuration has changed.
+    // D-223
+    FrameUnrouted {
+        /// The node that dropped it.
+        server: u64,
+        /// The range the message is about.
+        range: u64,
+        /// The server the message was for.
+        to: u64,
+        /// Whether it answers a message of that server's. A request asks for a vote, sends
+        /// entries or a snapshot, or tells a follower to campaign.
+        answer: bool,
     },
     /// A replica applied a split that took effect (SHARD.md §5).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
