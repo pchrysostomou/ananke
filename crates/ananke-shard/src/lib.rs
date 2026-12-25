@@ -74,6 +74,12 @@
 //! [`mod@meta`], [`mod@ids`], [`mod@registry`], [`mod@movement`] and [`mod@system`]. A split
 //! is applied in [`mod@server`]. Merge and the rebalancer are each a later slice's.
 
+/// MARK-rd171: the plant that this process carries, never committed.
+pub fn rd171(plant: u32) -> bool {
+    static CARRIED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CARRIED.get_or_init(|| std::env::var("RD171").ok().and_then(|n| n.parse().ok()).unwrap_or(0)) == plant
+}
+
 pub mod client;
 pub mod collection;
 pub mod descriptor;
@@ -118,3 +124,22 @@ pub use snapshot::{
     staging_name, version_name,
 };
 pub use variant::{NodeVariant, NodeVariants};
+
+#[cfg(test)]
+mod rd171_tests {
+    #[test]
+    fn rd171_drive() {
+        for plant in [0, 6, 11, 12, 13, 14, 15, 16, 17, 18] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("RD171", plant.to_string())
+                .args(["--skip", "rd171_drive"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            println!("RD171-PLANT {plant}: {}", if out.status.success() { "GREEN" } else { "red" });
+            for line in text.lines().filter(|line| line.ends_with("FAILED") || line.starts_with("test result")) {
+                println!("  {}", line.chars().take(330).collect::<String>());
+            }
+        }
+    }
+    }

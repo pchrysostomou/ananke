@@ -256,6 +256,7 @@ impl RemovalEvidence {
     ) -> Option<String> {
         let (node, range) = replica;
         let evidence = match cause {
+            RangeRemovedCause::Collected if crate::rd171(1) => true,
             RangeRemovedCause::Collected => {
                 let later = (Excluded((range, generation)), Included((range, u64::MAX)));
                 self.own.get(&replica) == Some(&generation)

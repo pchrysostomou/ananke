@@ -13,10 +13,11 @@ use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
+use ananke_sim::r#move::superseded;
 use ananke_sim::raft::Cluster;
 use ananke_sim::ranges::held::{self, Case};
-use ananke_sim::ranges::left;
-use ananke_sim::ranges::placeholder::{self, Arm};
+use ananke_sim::ranges::left::{self, Back};
+use ananke_sim::ranges::placeholder::{self, Arm, Third};
 use ananke_sim::{
     collection, echo, engine, install, lease, left_out, membership, r#move, quorum, raft, ranges,
     reseed, shard, split, sweep, wal,
@@ -179,7 +180,8 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
         format!("{:?}", run.records)
     });
     same_inside_the_driver("three streams at two receive slots", |seed| {
-        let run = placeholder::three_streams(seed, node).expect("the streams are opened");
+        let run = placeholder::three_streams(seed, node, Third::NamesAnother)
+            .expect("the streams are opened");
         format!("{:?}", run.records)
     });
     // D-214
@@ -190,10 +192,12 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
         });
     }
     // D-211
-    same_inside_the_driver("a split after its right half was left", |seed| {
-        let run = left::split_after(seed, range).expect("the split is built");
-        format!("{:?}", run.records)
-    });
+    for back in [Back::Snapshot, Back::Log] {
+        same_inside_the_driver("a split after its right half was left", |seed| {
+            let run = left::split_after(seed, range, back).expect("the split is built");
+            format!("{:?}", run.records)
+        });
+    }
     same_inside_the_driver("membership on the node", |seed| {
         membership::run_on_node(Cluster::Node, seed, cores, node, range).jsonl()
     });
@@ -310,6 +314,10 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     // D-168: a move with a stayer down.
     same_inside_the_driver("the move's hold", |seed| {
         format!("{:?}", r#move::crash_stayer(seed, range).records)
+    });
+    // D-NNN: a move whose outgoing node leads, and is cut off with an entry that is replaced.
+    same_inside_the_driver("the move's leader cut off", |seed| {
+        format!("{:?}", superseded::cut_off_leader(seed, range).records)
     });
     // D-167: a move whose outgoing node crashes at its collection, by both ways to its proof.
     for leaves in Leaves::ALL {
