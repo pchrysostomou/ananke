@@ -31,6 +31,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{
     self, Abandoned, Back, Collection, Dropped, JOINER, Mark, Moved, Report, Shape, SplitBorn,
 };
+use ananke_sim::r#move::{departed, departures};
 use ananke_sim::raft::Judged;
 use ananke_sim::{
     VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, tally, verdict, write_trace,
@@ -63,8 +64,10 @@ fn correct<T: Send>(
 
 /// [`correct`] with `check` for the run's checks. The timer check and the majority rule are asked
 /// of every run after them. What they had to judge in the shape is printed, and what the other
-/// checks had that can have nothing to judge: check 13, and the range layer's.
+/// checks had that can have nothing to judge: check 13, and the range layer's. So is how long the
+/// nodes that a change left out kept their replicas.
 // D-216
+// D-234: how long.
 fn correct_by<T: Send>(
     shape: Shape,
     holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
@@ -72,11 +75,13 @@ fn correct_by<T: Send>(
 ) -> Vec<T> {
     let incoming = std::sync::Mutex::new(IncomingJudged::default());
     let ranges = std::sync::Mutex::new(invariants::Judged::default());
+    let all_departed = std::sync::Mutex::new(Vec::new());
     let (judged, held): (Vec<Judged>, Vec<T>) = swept(shape, RangeVariants::correct(), |report| {
         report.built()?;
         let (voters, folds) = (check(report)?, invariants::judged(&report.records));
         *tally(&incoming) += voters;
         *tally(&ranges) += folds;
+        tally(&all_departed).extend(departed(&report.records));
         Ok((report.judged()?, holds(report)?))
     })
     .into_iter()
@@ -85,6 +90,8 @@ fn correct_by<T: Send>(
     println!("{name}: {}", judged.into_iter().sum::<Judged>());
     println!("{name}: {}", ranges.into_inner().unwrap());
     println!("{name}: {}", incoming.into_inner().unwrap());
+    let departed = all_departed.into_inner().unwrap();
+    println!("{}", departures(name, departed.iter()));
     held
 }
 
