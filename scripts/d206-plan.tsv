@@ -1,0 +1,6 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	shard	every_seed_passes_on_the_correct_sharded_sweep	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	shard	every_seed_passes_on_the_correct_sharded_sweep	1000	100
+3	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+3	1	N	shard	every_seed_passes_on_the_correct_sharded_sweep	1000	100
