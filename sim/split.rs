@@ -71,13 +71,19 @@
 //! run on the file's lossless network and on the sweeps' (1 to 10 ms, 5 % dropped and 5 %
 //! duplicated); T1 also runs with every message duplicated. T5, T6 and T7 ([`ClientCase`])
 //! are the writer alone and a second delivery of one of its sends, on the lossless network.
+//!
+//! Two shapes have files of their own and start with a move of P: [`crash`], shape (iii), whose
+//! follower crashes at its apply of the split, and [`restated`], whose leader crashes between the
+//! sync of that apply and the trace of it.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
 // D-116: the run cut off from the first start.
 // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
 // D-179: shape (iii).
+// D-232: the leader that comes back with a split no node has traced.
 
 pub mod crash;
+pub mod restated;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
