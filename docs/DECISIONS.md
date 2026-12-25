@@ -43312,12 +43312,14 @@ asked for 13 writes after the heal, and each reaches a server
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51806245220)). No other seed was found
 that shows the case: in 100,000 runs, all the uniform ones of seeds 0 to 199,999, each range that
 was asked for a write after the heal completed one
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51827137276)). So the test
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51827137276)). On `main` before this
+entry the same search finds seed 4088
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51828277664)). So the test
 `seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal` runs the seed with
 `EntryLeavesOutAddresses`, which is the server before this entry, and asks what it asked before. The
 five breaks that D-222 says it catches are caught
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51828554696)),
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51828715206)).
+([four](https://github.com/pchrysostomou/ananke/actions/runs/51828554696), [the
+fifth](https://github.com/pchrysostomou/ananke/actions/runs/51828715206)).
 
 **D-180's directed runs have new shapes.** They need a node that has no address of a leader. In the
 old shapes another range on that node named the leader, so by rule 5 the node now knows it. In
