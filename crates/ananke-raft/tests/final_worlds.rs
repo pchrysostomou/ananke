@@ -536,6 +536,9 @@ impl Group {
 
     /// What the trace says goes to Raft's own checks.
     fn tell(&mut self, id: u64, event: &TraceEvent) {
+        if self.say && (1100..1152).contains(&self.now) {
+            self.note(|| format!("EV s{id} {event:?}"));
+        }
         if let Some(checker) = &mut self.checker {
             checker.push(Traced::new(Some(id), event));
         }
@@ -2507,4 +2510,4 @@ fn z_one_world() {
 }
 
 /// Filled in by a patch when a world is to be told.
-const WORLDS_TO_TELL: &[u64] = &[];
+const WORLDS_TO_TELL: &[u64] = &[51_000_155_309];
