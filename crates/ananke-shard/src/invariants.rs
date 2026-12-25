@@ -113,7 +113,7 @@
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
-//! check 8's overlap, install and created-twice clauses, checks 22, 14, 15, 21 and 23, and check 19, which comes
+//! check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, and check 19, which comes
 //! after every other so that a violation another fold names on the same records stays
 //! that fold's (PROPOSED D-140); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
@@ -137,11 +137,16 @@
 // D-214: a part of a right half, in check 8.
 // D-216: check 21 by the incarnation, and check 24.
 // D-218: check 8's right halves, owed until their node removes them.
+// D-228: check 8's clause on a node that is no voter at a split.
 
+mod configurations;
+use configurations::{Candidate, Configurations};
 mod durable;
 mod factor;
 mod installed;
 mod judged;
+mod nonvoter;
+use nonvoter::NonVoters;
 mod readd;
 pub use installed::{InstallCounts, Installed, installs_compared};
 pub use judged::{Judged, judged};
@@ -848,9 +853,9 @@ pub struct Excused {
 /// plain configuration at `s`, whichever comes first (check 18 holds the two equal) — so the first voter to
 /// apply it is asked at its own apply, R created or not, and a node that restated P at
 /// or past `s` before any replica traced the split owes R from the moment one does:
-/// one whose restatement closed without R is a violation then. The clause for a node
-/// that is not a voter there, that it traces no creation of R, is Stage D's (SHARD.md
-/// §12).
+/// one whose restatement closed without R is a violation then. A node that is not a voter
+/// there makes no R: that clause is [`Fold::NonVoterSplit`]'s, for it needs the history of
+/// configurations that check 18 reads.
 ///
 /// A node owes the R it has until it removes it. P stays past `s` for good, so every later
 /// start states it there, long after a move took R off the node, and such a start asks for
@@ -2331,21 +2336,6 @@ impl IdsUnique {
     }
 }
 
-/// One configuration a range may have had in force from an index, as check 18's
-/// history holds it (SHARD.md §8, check 11's history, which check 18 folds).
-// D-106: check 18's configuration history keyed on the configuration in force.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Candidate {
-    /// The configuration entry's term and payload hash, as the `RaftAppend` that put it
-    /// in the log traced them; `None` for a configuration in force by construction, a
-    /// range's creation at its floor, which no entry carries.
-    entry: Option<(u64, u64)>,
-    /// Whether it is joint.
-    joint: bool,
-    /// The voters, or the old voters while joint.
-    voters: Vec<u64>,
-}
-
 /// Check 18's split clause (SHARD.md §8; §5), at the first apply of each split: with
 /// P's descriptor before `s` `[x, y)` at g, P's value at `s` is `[x, k)` at g + 1 with
 /// P's voters; R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with the voters
@@ -2367,23 +2357,8 @@ struct Candidate {
 /// alone, a split out of a block of that node's earlier run passed unless an id was then
 /// taken twice.
 ///
-/// **The configuration in force at `s`** is the one the committed log puts there: the
-/// latest configuration at or below `s` that the range committed. The core traces a
-/// `RaftConfig` when it *appends* a configuration entry (`Raft::adopt`, RAFT.md §1), so
-/// an entry that is later truncated and replaced at the same index was traced too, and
-/// the first `RaftConfig` traced at an index is not the one in force (issue #138). So a
-/// configuration is held with the entry that carried it — the term and hash of the
-/// `RaftAppend` its own server traced just before it — and counts at an index only when
-/// the range's first `RaftApply` there applied that entry. A `RaftConfig` traced with no
-/// such append adds nothing. It can restate the configuration at startup, after
-/// truncation, or after an install. An install replaces the replica's log and
-/// ends any pairing with its previous append. On the correct node the install hold
-/// prevents the old core from appending between snapshot read-back and recovery.
-/// A snapshot take replaces no entry, so the pairing survives it. The configurations
-/// no entry carries are a creation's: a
-/// bootstrap's at index 0 and a right half's at its floor `s`, where its core starts from
-/// P's configuration and traces none (`restore_compacted`), so a split of a right half
-/// reads the configuration its creation names (issue #138).
+/// **The configuration in force at `s`** is the latest at or below `s` that the range
+/// committed (`Configurations`).
 ///
 /// **A change on top of one that no replica has traced waits.** A leader whose node crashed
 /// between a durable apply and its trace splits or moves the range again from what it
@@ -2396,15 +2371,10 @@ struct Candidate {
 // D-224: a change that waits for the one before it.
 #[derive(Clone, Debug, Default)]
 pub struct SplitLineage {
-    /// Each range's configurations by the index they are in force from, every one
-    /// traced there, with the entry that carried it.
-    configs: BTreeMap<u64, BTreeMap<u64, Vec<Candidate>>>,
-    /// The entry each (range, server)'s last `RaftAppend` traced, until its next
-    /// record of that replica's log or configuration: index, term and hash.
-    appended: BTreeMap<(u64, u64), (u64, u64, u64)>,
-    /// The entry each (range, index) holding a configuration was first applied as:
-    /// its term and hash, the committed entry there (check 4).
-    committed: BTreeMap<(u64, u64), (u64, u64)>,
+    /// The configurations of each range, which check 8's clause on a node that is no voter
+    /// reads too ([`Fold::NonVoterSplit`]).
+    // D-228
+    history: Configurations,
     /// The leader of each (range, term), and the run it was in when it took office, as
     /// its node's last `RangesRestated` stated it; `None` where no start of that node had
     /// stated one.
@@ -2491,26 +2461,6 @@ impl SplitLineage {
         }
     }
 
-    /// The voters of `range`'s configuration in force at `index`, and whether it is
-    /// joint: the latest at or below it that the range committed — carried by the entry
-    /// the range first applied at its index, or in force by a creation.
-    // D-106: check 18's configuration history keyed on the configuration in force.
-    fn config_at(&self, range: u64, index: u64) -> Option<(bool, Vec<u64>)> {
-        self.configs
-            .get(&range)?
-            .range(..=index)
-            .rev()
-            .find_map(|(at, candidates)| {
-                let committed = self.committed.get(&(range, *at));
-                candidates
-                    .iter()
-                    .find(|candidate| {
-                        candidate.entry.is_none() || candidate.entry.as_ref() == committed
-                    })
-                    .map(|candidate| (candidate.joint, candidate.voters.clone()))
-            })
-    }
-
     /// Judges `change`, or has it wait where the trace does not say yet what it starts from.
     // D-224
     fn judge_or_wait(&mut self, mut change: Change, descriptors: &Descriptors) {
@@ -2546,22 +2496,7 @@ impl SplitLineage {
         if change.stated.is_some_and(unlanded) {
             return false;
         }
-        let Some(history) = self.configs.get(&range) else {
-            return true;
-        };
-        for (at, candidates) in history.range(..=below).rev() {
-            if candidates.iter().any(|candidate| candidate.entry.is_none()) {
-                return true;
-            }
-            match self.committed.get(&(range, *at)) {
-                None => return false,
-                Some(entry) if candidates.iter().any(|c| c.entry.as_ref() == Some(entry)) => {
-                    return true;
-                }
-                Some(_) => {}
-            }
-        }
-        true
+        self.history.applied_to(range, below)
     }
 
     /// Judges the changes of `range` that waited and wait no longer.
@@ -2597,8 +2532,8 @@ impl SplitLineage {
         let follows_joint = !configuration.joint
             && index
                 .checked_sub(1)
-                .and_then(|prior| self.config_at(range, prior))
-                .is_some_and(|(joint, _)| joint);
+                .and_then(|prior| self.history.at(range, prior))
+                .is_some_and(|before| before.joint);
         if !follows_joint {
             if at != previous {
                 self.fail(format!("range {range}'s configuration at index {index} changed its descriptor before the final plain configuration"));
@@ -2624,70 +2559,17 @@ impl SplitLineage {
         }
     }
 
-    /// Holds `candidate` as one of `range`'s configurations from `index`.
-    fn hold(&mut self, range: u64, index: u64, candidate: Candidate) {
-        let held = self
-            .configs
-            .entry(range)
-            .or_default()
-            .entry(index)
-            .or_default();
-        if !held.contains(&candidate) {
-            held.push(candidate);
-        }
-    }
-
     /// Folds one record against check 7's map and check 18's range-id clause as they
     /// stand.
     pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors, ids: &IdsUnique) {
+        // D-228: before the return, for check 8 reads the history on past a violation of this
+        // check.
+        let configuration = self.history.push(&record.event);
         if self.violation.is_some() {
             return;
         }
         let node = record.node.map(|node| u64::from(node.get()));
         match &record.event {
-            // D-106: the configuration history keyed on the configuration in
-            // force — each configuration held with the entry its own append traced.
-            TraceEvent::RaftAppend {
-                server,
-                range,
-                index,
-                entry_term,
-                hash,
-            } => {
-                self.appended
-                    .insert((*range, *server), (*index, *entry_term, *hash));
-            }
-            TraceEvent::RaftTruncate { server, range, .. }
-            | TraceEvent::RaftSnapshot {
-                server,
-                range,
-                taken: false,
-                ..
-            } => {
-                self.appended.remove(&(*range, *server));
-            }
-            TraceEvent::RaftConfig {
-                server,
-                range,
-                index,
-                old,
-                joint,
-                ..
-            } => {
-                if let Some((appended, term, hash)) = self.appended.remove(&(*range, *server))
-                    && appended == *index
-                {
-                    self.hold(
-                        *range,
-                        *index,
-                        Candidate {
-                            entry: Some((term, hash)),
-                            joint: *joint,
-                            voters: old.clone(),
-                        },
-                    );
-                }
-            }
             TraceEvent::RaftLeader {
                 server,
                 range,
@@ -2714,7 +2596,6 @@ impl SplitLineage {
                 cause,
                 parent,
                 generation,
-                voters,
                 floor_index,
                 floor_term,
                 ..
@@ -2728,22 +2609,6 @@ impl SplitLineage {
                 } else {
                     // D-224: an install of a range whose own creation is still to be traced.
                     self.had_early(*range, *floor_index, *generation);
-                }
-                // A bootstrap's configuration at index 0 and a right half's at its
-                // floor are in force by the creation, and no entry carries them; an
-                // install's is its snapshot's, whose entries their own appends traced,
-                // and a creation names no joint configuration's other half.
-                // D-106: a right half's history seeded from its creation.
-                if matches!(cause, RangeCause::Bootstrap | RangeCause::Split) {
-                    self.hold(
-                        *range,
-                        *floor_index,
-                        Candidate {
-                            entry: None,
-                            joint: false,
-                            voters: voters.clone(),
-                        },
-                    );
                 }
                 self.landed(*range, descriptors);
             }
@@ -2788,7 +2653,6 @@ impl SplitLineage {
                 range,
                 index,
                 entry_term,
-                hash,
                 effect,
                 ..
             } => {
@@ -2796,35 +2660,19 @@ impl SplitLineage {
                 let stated = descriptors
                     .stated_ahead(node, *range, index.saturating_sub(1))
                     .map(|(at, held)| (at, held.generation));
-                // The entry a range first applied at an index holding a configuration
-                // is the committed one there (check 4 holds every later apply to it).
-                // D-106: the configuration history keyed on the one in force.
-                if let Some(candidates) = self
-                    .configs
-                    .get(range)
-                    .and_then(|history| history.get(index))
-                    && let std::collections::btree_map::Entry::Vacant(slot) =
-                        self.committed.entry((*range, *index))
-                {
-                    slot.insert((*entry_term, *hash));
-                    if let Some(configuration) = candidates
-                        .iter()
-                        .find(|candidate| candidate.entry == Some((*entry_term, *hash)))
-                        .cloned()
-                    {
-                        let what = ChangeOf::Configuration(configuration);
-                        let (range, index) = (*range, *index);
-                        self.judge_or_wait(
-                            Change {
-                                range,
-                                index,
-                                stated,
-                                what,
-                                at_once: None,
-                            },
-                            descriptors,
-                        );
-                    }
+                if let Some(configuration) = configuration {
+                    let what = ChangeOf::Configuration(configuration);
+                    let (range, index) = (*range, *index);
+                    self.judge_or_wait(
+                        Change {
+                            range,
+                            index,
+                            stated,
+                            what,
+                            at_once: None,
+                        },
+                        descriptors,
+                    );
                 }
                 self.landed(*range, descriptors);
                 let Some(right) = self.pending.remove(&(*range, *index)) else {
@@ -2898,18 +2746,14 @@ impl SplitLineage {
             ));
             return;
         }
-        let Some((plain, voters)) = self
-            .config_at(parent, index)
-            .filter(|(joint, _)| !joint)
-            .map(|(joint, voters)| (!joint, voters))
-        else {
+        let in_force = self.history.at(parent, index).filter(|held| !held.joint);
+        let Some(voters) = in_force.map(|held| held.voters.clone()) else {
             self.fail(format!(
                 "range {parent}'s split at index {index} took effect with no plain \
                  configuration in force at or below it (Q23)"
             ));
             return;
         };
-        debug_assert!(plain);
         let Some(created) = descriptors.at(right, index).cloned() else {
             self.fail(format!(
                 "range {parent}'s split at index {index} traced no creation of its right \
@@ -4009,7 +3853,7 @@ impl ChangeAfterFirstApply {
 }
 
 /// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 14 to 17 and
-/// 19 to 24, check 18's two clauses and check 8's four, each with a verdict of its own
+/// 19 to 24, check 18's two clauses and check 8's five, each with a verdict of its own
 /// in [`Checker`]. Check 25 has its own fold ([`Routes`]).
 // D-106: a verdict per fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -4044,9 +3888,13 @@ pub enum Fold {
     // D-128, D-220
     InstallSpan,
     /// Check 8's created-twice clause ([`OneOwnerPerKey::created_twice_verdict`]): asked
-    /// by [`Checker::verdict`] after the overlap and install clauses, last.
+    /// by [`Checker::verdict`] after the overlap and install clauses.
     // D-116
     CreatedTwice,
+    /// Check 8's clause on a node that is no voter of the range that splits (`NonVoters`):
+    /// asked by [`Checker::verdict`] of every run, last of check 8's.
+    // D-228
+    NonVoterSplit,
     /// Check 20, a placeholder grants nothing ([`PlaceholderGrantsNothing`]).
     // D-109
     PlaceholderGrants,
@@ -4078,11 +3926,12 @@ pub enum Fold {
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
-    /// check 8's overlap, install and created-twice clauses, checks 22, 14, 15, 21 and 23, then check 19 — and then check
+    /// check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, then check 19 — and then check
     /// 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
     // D-216: check 24.
-    pub const ALL: [Self; 19] = [
+    // D-228: check 8's clause on a non-voter.
+    pub const ALL: [Self; 20] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4094,6 +3943,7 @@ impl Fold {
         Self::Overlap,
         Self::InstallSpan,
         Self::CreatedTwice,
+        Self::NonVoterSplit,
         Self::ChangeAfterFirstApply,
         Self::RemovalProof,
         Self::ReplicationFactor,
@@ -4105,7 +3955,7 @@ impl Fold {
     ];
 
     /// The folds [`Checker::verdict`] asks, in its order: check 8's overlap clause and
-    /// then its install clause and its created-twice clause last, so that no violation a
+    /// then its install clause, its created-twice clause and its clause on a non-voter, so that no violation a
     /// fold before them reports moves to them — check 18's reused id, which the
     /// created-twice clause also sees at the second split's creation, stays check 18's
     /// (D-116) — and check 8's right half's clause and check 24 not at all
@@ -4115,9 +3965,10 @@ impl Fold {
     /// short — the verdict names the other, and check 19 is named only where no other
     /// fold sees anything (PROPOSED D-140).
     // D-107
-    // D-116: the created-twice clause, last of check 8's.
+    // D-116: the created-twice clause.
+    // D-228: the clause on a non-voter, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 17] = [
+    pub const VERDICT: [Self; 18] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4129,6 +3980,7 @@ impl Fold {
         Self::Overlap,
         Self::InstallSpan,
         Self::CreatedTwice,
+        Self::NonVoterSplit,
         Self::ChangeAfterFirstApply,
         Self::RemovalProof,
         Self::ReplicationFactor,
@@ -4137,12 +3989,16 @@ impl Fold {
         Self::Tiling,
     ];
 
-    /// The check of SHARD.md §8 the fold is; check 8 is four folds and check 18 two.
+    /// The check of SHARD.md §8 the fold is; check 8 is five folds and check 18 two.
     #[must_use]
     pub const fn check(self) -> u32 {
         match self {
             Self::DescriptorAgreement => 7,
-            Self::Overlap | Self::RightHalf | Self::InstallSpan | Self::CreatedTwice => 8,
+            Self::Overlap
+            | Self::RightHalf
+            | Self::InstallSpan
+            | Self::CreatedTwice
+            | Self::NonVoterSplit => 8,
             Self::ServingWithinSpan => 9,
             Self::GenerationsRise => 10,
             Self::MetaNeverGoesBack => 16,
@@ -4159,7 +4015,7 @@ impl Fold {
         }
     }
 
-    /// The words every violation of the fold begins with: check 8's four clauses share
+    /// The words every violation of the fold begins with: check 8's five clauses share
     /// theirs, and [`Fold`]'s `Display` tells them apart.
     #[must_use]
     pub const fn words(self) -> &'static str {
@@ -4171,9 +4027,11 @@ impl Fold {
             Self::ClientRefreshes => "client refreshes:",
             Self::RangeIds => "range ids:",
             Self::SplitLineage => "descriptor lineage:",
-            Self::Overlap | Self::RightHalf | Self::InstallSpan | Self::CreatedTwice => {
-                "one owner per key:"
-            }
+            Self::Overlap
+            | Self::RightHalf
+            | Self::InstallSpan
+            | Self::CreatedTwice
+            | Self::NonVoterSplit => "one owner per key:",
             Self::PlaceholderGrants => "placeholder grants nothing:",
             Self::Tiling => "ranges tile the keyspace:",
             Self::ChangeAfterFirstApply => "membership change before first apply:",
@@ -4194,6 +4052,7 @@ impl std::fmt::Display for Fold {
             Self::RightHalf => ", the right half's clause",
             Self::InstallSpan => ", the install clause",
             Self::CreatedTwice => ", the created-twice clause",
+            Self::NonVoterSplit => ", the non-voter's clause",
             _ => "",
         };
         write!(
@@ -4224,6 +4083,8 @@ pub struct Checker {
     refreshes: ClientRefreshes,
     ids: IdsUnique,
     lineage: SplitLineage,
+    // D-228
+    nonvoters: NonVoters,
     // D-109
     placeholders: PlaceholderGrantsNothing,
     // PROPOSED(D-140)
@@ -4287,6 +4148,7 @@ impl Checker {
         self.refreshes.push(record);
         self.ids.push(record);
         self.lineage.push(record, &self.descriptors, &self.ids);
+        self.nonvoters.push(record, &self.lineage.history);
         self.placeholders.push(record);
         self.tiling.push(record, &self.descriptors);
         self.changes.push(record);
@@ -4339,7 +4201,8 @@ impl Checker {
     /// latches its message and stops judging at its violation; one whose state another
     /// fold reads goes on folding that state — check 7's map, which every fold here
     /// reads, and check 18's grants, which the split clause reads ([`IdsUnique`]). Check
-    /// 8's four clauses are one fold's ([`OneOwnerPerKey`]), each latching its own.
+    /// 8's first four clauses are one fold's ([`OneOwnerPerKey`]), each latching its own, and its
+    /// clause on a non-voter reads check 18's history of configurations.
     ///
     /// # Errors
     ///
@@ -4361,6 +4224,7 @@ impl Checker {
             Fold::RightHalf => self.owners.right_half_verdict(),
             Fold::InstallSpan => self.owners.install_verdict(),
             Fold::CreatedTwice => self.owners.created_twice_verdict(),
+            Fold::NonVoterSplit => self.nonvoters.verdict(),
             Fold::PlaceholderGrants => self.placeholders.verdict(),
             Fold::Tiling => self.tiling.verdict(),
             Fold::ChangeAfterFirstApply => self.changes.violation.clone().map_or(Ok(()), Err),
@@ -4379,12 +4243,12 @@ impl Checker {
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 19] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 20] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
     /// The first violation, in [`Fold::VERDICT`]'s order: 7, 9, 10, 16, 17, 18, 20, then
-    /// check 8's overlap clause, its install clause and its created-twice clause, so that
+    /// check 8's overlap clause, its install, created-twice and non-voter's clauses, so that
     /// earlier violations keep their order, followed by checks 22, 14, 15, 21 and 23, and check 19 last, for the
     /// same reason (PROPOSED D-140). This is what stops a run, and it names one fold where several may
     /// be in violation: read [`Checker::verdict_of`] for what each fold found. Check 8's
@@ -4414,15 +4278,16 @@ impl Checker {
     }
 
     /// How often each of checks 9, 10, 18 and 19 waited for a value that a replica had only
-    /// stated.
+    /// stated, and check 8's clause on a non-voter for a configuration that nobody had traced.
     // D-224
     #[must_use]
-    pub const fn waited(&self) -> [(Fold, usize); 4] {
+    pub const fn waited(&self) -> [(Fold, usize); 5] {
         [
             (Fold::ServingWithinSpan, self.serving.waited),
             (Fold::GenerationsRise, self.generations.waited),
             (Fold::SplitLineage, self.lineage.waited),
             (Fold::Tiling, self.tiling.waited),
+            (Fold::NonVoterSplit, self.nonvoters.waited),
         ]
     }
 
@@ -4473,6 +4338,7 @@ impl Checker {
             Fold::MetaNeverGoesBack => self.meta.ended(),
             Fold::SplitLineage => self.lineage.ended(&self.descriptors),
             Fold::Tiling => self.tiling.ended(),
+            Fold::NonVoterSplit => self.nonvoters.ended(&self.lineage.history),
             Fold::DescriptorAgreement
             | Fold::ClientRefreshes
             | Fold::RangeIds
@@ -4492,7 +4358,7 @@ impl Checker {
 
     /// Every fold's own verdict on a whole run, in [`Fold::ALL`]'s order.
     // D-224
-    pub fn ends(&self) -> [(Fold, Result<(), String>); 19] {
+    pub fn ends(&self) -> [(Fold, Result<(), String>); 20] {
         Fold::ALL.map(|fold| (fold, self.ended_of(fold)))
     }
 }
@@ -4552,6 +4418,7 @@ mod tests {
 
     mod durable;
     mod installed;
+    mod nonvoter;
     mod removal;
     mod restated;
     mod returning;
@@ -8157,7 +8024,14 @@ mod tests {
         checker.push(&snapshot_installed(1, 3, 5));
         checker.push(&snapshot_installed(2, 2, 5));
         checker.extend(&entry[1..]);
-        assert_eq!(checker.lineage.config_at(2, 9), Some((true, vec![1, 2, 3])));
+        assert_eq!(
+            checker
+                .lineage
+                .history
+                .at(2, 9)
+                .map(|held| (held.joint, held.voters.clone())),
+            Some((true, vec![1, 2, 3]))
+        );
     }
 
     /// The records of a configuration entry of range 2 that node 1 appends and applies at
@@ -8437,14 +8311,14 @@ mod tests {
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 23, 19
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 19
             ],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 23, 19, 8, 24
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 19, 8, 24
             ],
             "every fold: the verdict's, check 8's right half's clause, check 24"
         );
