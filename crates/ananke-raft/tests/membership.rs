@@ -83,6 +83,10 @@ struct Group {
     /// What the cores have asked of their snapshot tasks, oldest first. The harness
     /// has no such task: a test that needs one answers for it.
     asked: Vec<(ServerId, SnapshotAction)>,
+    /// The answers that were delivered: before which record of the trace, to whom, and what they
+    /// say to check 13. A core here steps with the delivery.
+    // D-NNN
+    answers: Vec<(usize, ServerId, invariants::Answer)>,
 }
 
 impl Group {
@@ -121,10 +125,17 @@ impl Group {
             ready: Vec::new(),
             now: 0,
             asked: Vec::new(),
+            answers: Vec::new(),
         }
     }
 
     fn step(&mut self, id: ServerId, input: Input) -> Vec<Output> {
+        if let Input::Message { from, message, .. } = &input {
+            let range = self.cores[&id].config().range;
+            let answer = invariants::Answer::of(range, from.0, message);
+            let at = self.events.len();
+            self.answers.extend(answer.map(|answer| (at, id, answer)));
+        }
         let outputs = self.cores.get_mut(&id).expect("a member").step(input);
         for output in &outputs {
             match output {
@@ -223,16 +234,28 @@ impl Group {
         })
     }
 
-    /// A checker that asks check 13, with both its questions.
+    /// A checker that asks check 13 by the answers that were delivered.
     fn checker(&self) -> invariants::Checker {
+        self.strict().with_deliveries()
+    }
+
+    /// A checker that asks check 13 with its strict question.
+    // D-NNN
+    fn strict(&self) -> invariants::Checker {
         let minimum = self.cores[&s(1)].config().election_ticks.0;
         invariants::Checker::for_membership(3, minimum)
     }
 
-    /// `checker` over the trace. The records that name no server are leader 1's.
+    /// `checker` over the trace, and over the answers where they were delivered. The records that
+    /// name no server are leader 1's.
     fn checked(&self, mut checker: invariants::Checker) -> invariants::Checker {
-        let traced = |event| invariants::Traced::new(Some(1), event);
-        checker.extend(self.events.iter().map(traced));
+        let mut answers = self.answers.iter().peekable();
+        for (at, event) in self.events.iter().enumerate() {
+            while let Some((_, to, answer)) = answers.next_if(|(before, ..)| *before <= at) {
+                checker.delivered(to.0, *answer);
+            }
+            checker.push(invariants::Traced::new(Some(1), event));
+        }
         checker
     }
 
@@ -1111,6 +1134,17 @@ fn adding(learners: &[u64], config: &RaftConfig) -> (Group, Index) {
     let mut members = vec![(1, voters), (2, voters), (3, voters)];
     members.extend(learners.iter().map(|id| (*id, &[][..])));
     let mut group = Group::with_config(&members, config);
+    // A node's start states which store it has.
+    let starts = learners.iter().map(|id| TraceEvent::RaftRecovered {
+        server: *id,
+        range: config.range,
+        term: 0,
+        applied: 0,
+        last_index: 0,
+        incarnation: 1,
+        state: RecoveredAs::Neither,
+    });
+    group.events.extend(starts);
     group.elect(s(1));
     group.settle();
     group.apply_committed(s(1));
@@ -1136,21 +1170,31 @@ fn names_4_once_it_is_filled(mut group: Group) {
     assert_eq!(group.check_13(), Ok(()));
 }
 
-/// Leader 1's joint entry names server 4, whose own log does not hold the target. The leader has
-/// not said that it heard another store. So only the strict question names the entry, and with it
-/// the verdict of all checks does.
+/// Leader 1's joint entry names server 4, whose own log does not hold the target. No answer that
+/// the leader had says so, and it went by all of them. So check 13 passes the entry, and the
+/// strict question alone names it.
 // D-216
+// D-NNN: by the answers that were delivered.
 fn the_strict_question_alone_names_4(group: &Group, target: Index) {
     assert!(group.takes_on(4));
     assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
-    let without = group.checker().learners_can_lose_their_logs();
-    assert_eq!(group.checked(without).verdict(), Ok(()));
+    assert_eq!(group.checked(group.checker()).verdict(), Ok(()));
     let why = format!("when the learner's own log no longer held its round target {target}");
-    let verdict = group.checked(group.checker()).verdict();
+    let verdict = group.checked(group.strict()).verdict();
     assert!(
         verdict.as_ref().is_err_and(|said| said.ends_with(&why)),
         "{verdict:?}"
     );
+}
+
+/// What check 13 says of a joint entry of a leader that had the answer of a later store and did
+/// not go by it.
+// D-NNN
+fn had_the_answer(target: Index) -> String {
+    format!(
+        "though it had the learner's answer that the store which reached its round target {target} \
+         was gone"
+    )
 }
 
 /// Two servers join in one change. Server 4 ends its round, and then its store is lost. The
@@ -1160,8 +1204,10 @@ fn the_strict_question_alone_names_4(group: &Group, target: Index) {
 /// takes the round back.
 ///
 /// A leader that ignores the answer of another store names 4 as well, and it never says that it
-/// has heard one. The check names that entry by its strict question alone.
+/// has heard one. By its word alone the entry passes. The check names it by the answer that was
+/// delivered.
 // D-216
+// D-NNN: by the answers that were delivered.
 #[test]
 fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
     for leader in [
@@ -1193,7 +1239,13 @@ fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
             continue;
         }
         if !says_so {
-            the_strict_question_alone_names_4(&group, target);
+            assert!(group.takes_on(4));
+            let mut believing = group.checker();
+            let traced = |event| invariants::Traced::new(Some(1), event);
+            believing.extend(group.events.iter().map(traced));
+            assert_eq!(believing.verdict(), Ok(()), "by the leader's word");
+            let why = group.check_13().unwrap_err();
+            assert!(why.ends_with(&had_the_answer(target)), "{why}");
             continue;
         }
         assert!(group.takes_on(4));
@@ -1273,6 +1325,111 @@ fn a_new_voter_whose_loss_its_leader_has_not_heard_fails_the_strict_question_alo
     assert_eq!(group.resets(4), 1, "the leader has heard the second");
     assert_eq!(group.rounds(4), [(0, target, true)]);
     the_strict_question_alone_names_4(&group, target);
+}
+
+/// A random world: servers 4 and 5 join in one change of leader 1, over deliveries that `seed`
+/// draws, and 4 loses its store at a random step. The world is the same for every leader up to
+/// the first step in which two leaders differ.
+// #386
+fn world(seed: u64, leader: Variant) -> Group {
+    let state = std::cell::Cell::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let draw = |below: u64| {
+        let mut x = state.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        state.set(x);
+        (x >> 20) % below
+    };
+    let (mut group, _) = adding(&[4, 5], &config(leader));
+    let lose = draw(24);
+    let (of_4, of_5) = (30 + draw(70), 5 + draw(95));
+    for step in 0..60 {
+        if step == lose {
+            group.lose_store(s(4));
+        }
+        group.deliver_where(&|from, to, _| {
+            let one = |id| from == s(id) || to == s(id);
+            draw(100)
+                < if one(5) {
+                    of_5
+                } else if one(4) {
+                    of_4
+                } else {
+                    80
+                }
+        });
+        if step % 3 == 0 {
+            group.tick(s(1), 1);
+        }
+        if step % 5 == 0 && group.cores[&s(1)].role() == Role::Leader {
+            group.propose(s(1), "w");
+        }
+    }
+    group
+}
+
+/// How many worlds [`every_world_whose_leader_ignored_an_answer_it_had_fails_check_13`] draws.
+// #386: 20,000 in the runs that D-NNN names.
+const WORLDS: u64 = 2_000;
+
+/// In random worlds the check names a leader that ignores the answer of a new store wherever it
+/// had one by its joint entry. The strict question names more of its worlds. In each of those
+/// the leader had no such answer, and the correct leader's run is the same, record for record,
+/// through the same joint entry. So nothing there tells the two leaders apart.
+///
+/// The correct leader is named only where the late answer of the lost store ended the round
+/// behind an answer of the next one, which is open (D-212;
+/// [`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`]).
+// #386, D-NNN
+#[test]
+fn every_world_whose_leader_ignored_an_answer_it_had_fails_check_13() {
+    let strict = |group: &Group| group.checked(group.strict()).incoming_voters().is_err();
+    let (mut named, mut alike, mut by_the_strict) = (0, 0, 0);
+    let (mut correct_named, mut correct_strict) = (0, 0);
+    for seed in 0..WORLDS {
+        let ignores = world(seed, Variant::IgnoreIncarnation);
+        let correct = world(seed, Variant::Correct);
+        let verdict = ignores.check_13();
+        assert!(verdict.is_ok() || strict(&ignores), "world {seed}");
+        by_the_strict += usize::from(strict(&ignores));
+        named += usize::from(verdict.is_err());
+        if strict(&ignores) && verdict.is_ok() {
+            let joint = |event: &TraceEvent| {
+                matches!(
+                    event,
+                    TraceEvent::RaftConfig {
+                        server: 1,
+                        joint: true,
+                        ..
+                    }
+                )
+            };
+            let joint = ignores
+                .events
+                .iter()
+                .position(joint)
+                .expect("a joint entry");
+            assert_eq!(
+                ignores.events[..=joint],
+                correct.events[..=joint],
+                "world {seed}"
+            );
+            alike += 1;
+        }
+        correct_strict += usize::from(strict(&correct));
+        if let Err(why) = correct.check_13() {
+            correct_named += 1;
+            assert!(correct.resets(4) > 0, "world {seed}: {why}");
+        }
+    }
+    println!(
+        "{WORLDS} worlds: a leader that ignores a new store is named in {named}, and by the strict \
+         question in {by_the_strict}, of which {alike} have the correct leader's run; the correct \
+         leader is named in {correct_named}, and by the strict question in {correct_strict}"
+    );
+    assert_eq!(named + alike, by_the_strict);
+    assert!(named > 0 && alike > 0);
 }
 
 /// What server 4 answers leader 1 while it has no store, as a placeholder does or a refused
@@ -1707,6 +1864,260 @@ fn a_change_asked_again_appends_a_no_op_only_when_taken_on_anew() {
     );
     invariants::all(&group.events).unwrap();
     invariants::commit_majority(&group.events, 3).unwrap();
+}
+
+/// Servers 1 to 3, and 4 and 5 beside them, on cores that wait for the host to say where a
+/// server is that joins. Server 1 leads.
+// D-223: a configuration carries its voters' addresses.
+fn group_that_is_told() -> Group {
+    let told = RaftConfig {
+        host_tells_addresses: true,
+        ..config(Variant::Correct)
+    };
+    let three: &[u64] = &[1, 2, 3];
+    let members = [(1, three), (2, three), (3, three), (4, &[]), (5, &[])];
+    let mut group = Group::with_config(&members, &told);
+    group.elect(s(1));
+    group.settle();
+    group.apply_committed(s(1));
+    group
+}
+
+/// The addresses of servers 4 and 5 that are in `of`. Nobody has a record of the others.
+fn addresses(of: &[u64]) -> BTreeMap<ServerId, Bytes> {
+    let recorded = of.iter().filter(|n| **n > 3);
+    recorded
+        .map(|&n| (s(n), Bytes::from(format!("10.0.0.{n}:7000"))))
+        .collect()
+}
+
+/// Has `leader` take on `voters`. The servers that join, `joins`, catch up, and the leader
+/// waits: it has no joint entry until it has been told of each. Then its heartbeats and what
+/// follows from them go between the servers that `reaches` names.
+// D-223: a configuration carries its voters' addresses.
+fn change_told(
+    group: &mut Group,
+    leader: u64,
+    voters: &[u64],
+    joins: &[u64],
+    reaches: impl Fn(u64) -> bool,
+) {
+    let before = group.membership(s(leader)).clone();
+    let outputs = group.step(s(leader), Input::Change(ids(voters)));
+    assert!(!rejected(&outputs), "{voters:?}: the change was accepted");
+    group.settle();
+    group.tick(s(leader), 4);
+    group.settle();
+    for &n in joins {
+        let last = group.rounds(n).last().copied();
+        assert!(last.is_some_and(|(_, _, done)| done), "{n} caught up");
+    }
+    assert_eq!(group.membership(s(leader)), &before, "the entry waits");
+    let core = group.cores.get_mut(&s(leader)).expect("the leader");
+    assert_eq!(core.addresses_wanted().collect::<Vec<_>>(), ids(joins));
+    for &n in joins {
+        core.tell_address(s(n), addresses(&[n]).remove(&s(n)));
+    }
+    // One that the change does not add is not kept.
+    core.tell_address(s(9), Some(Bytes::from_static(b"10.0.0.9:7000")));
+    assert_eq!(core.addresses_wanted().count(), 0);
+    group.tick(s(leader), 4);
+    group.settle_where(|from, to, _| reaches(from.0) && reaches(to.0));
+}
+
+/// A leader of {1, 2, 3} takes 4 on, later 5, and then has 2 and 3 back. Each joint entry waits
+/// for the word on every server that joins, and the word that nobody has a record of 2 and 3
+/// is one. The joint entry and `C_new` carry each address, on every server that has them, and
+/// `C_new` takes them from the joint entry. A voter that leaves takes its address along, and
+/// with no address left the configuration is the one of a group without any.
+// D-223: a configuration carries its voters' addresses.
+#[test]
+fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
+    type Servers = &'static [u64];
+    let mut group = group_that_is_told();
+    assert_eq!(group.cores[&s(1)].addresses_wanted().count(), 0);
+    let changes: [(Servers, Servers, Servers, Servers); 3] = [
+        (&[1, 2, 4], &[4], &[4], &[4]),
+        (&[1, 4, 5], &[5], &[4, 5], &[4, 5]),
+        (&[1, 2, 3], &[2, 3], &[4, 5], &[]),
+    ];
+    for (voters, joins, in_joint, in_new) in changes {
+        change_told(&mut group, 1, voters, joins, |_| true);
+        group.apply_committed(s(1));
+        for &n in voters {
+            let log = group.cores[&s(n)].log().iter();
+            let configurations: Vec<&Configuration> = log
+                .filter_map(|entry| match &entry.payload {
+                    Payload::Config(config) => Some(config),
+                    _ => None,
+                })
+                .collect();
+            let [.., joint, last] = configurations[..] else {
+                panic!("{voters:?}: server {n} has no joint entry and `C_new`");
+            };
+            let named = format!("{voters:?}: server {n}");
+            assert_eq!(joint.new_voters, Some(ids(voters)), "{named}");
+            assert_eq!(joint.addresses, addresses(in_joint), "{named}");
+            assert_eq!(last.voters, ids(voters), "{named}");
+            assert_eq!(last.addresses, addresses(in_new), "{named}");
+            assert_eq!(group.membership(s(n)), last, "{named}");
+        }
+    }
+    assert_eq!(group.membership(s(1)), &Configuration::of(&ids(&[1, 2, 3])));
+}
+
+/// A server that had caught up and fell behind while its leader waited for the word on it does
+/// not come into force at its first answer (thesis §4.2.1).
+///
+/// Leader 1 takes on 4 and 5 for 2 and 3. Both catch up, and only the word on 4 stays away. In
+/// the wait 4 hears nothing, and the range takes eight writes. With the word both have one round
+/// more to run, to the eighth write. Server 5 ends its round at its next answer, and that brings
+/// no joint entry. The first answer of 4 acknowledges one write of the eight and brings none
+/// either. The entry goes out once 4 has them all.
+// D-223: a configuration carries its voters' addresses.
+#[test]
+fn a_learner_that_fell_behind_in_the_wait_for_its_address_catches_up_again() {
+    let mut group = group_that_is_told();
+    let before = group.membership(s(1)).clone();
+    let tell = |group: &mut Group, n: u64| {
+        let leader = group.cores.get_mut(&s(1)).expect("the leader");
+        leader.tell_address(s(n), addresses(&[n]).remove(&s(n)));
+    };
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 4, 5])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let noop = group.cores[&s(1)].last_index();
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    for n in [4, 5] {
+        assert_eq!(group.rounds(n), [(0, noop, true)], "{n} caught up");
+    }
+    tell(&mut group, 5);
+    for value in 0..8 {
+        group.step(s(1), Input::Propose(Bytes::from(vec![value])));
+    }
+    let without_4 = |from: ServerId, to: ServerId, _: &Message| from != s(4) && to != s(4);
+    group.settle_where(without_4);
+    tell(&mut group, 4);
+
+    let last = group.cores[&s(1)].last_index();
+    assert_eq!(last, noop + 8);
+    group.tick(s(1), 4);
+    group.settle_where(without_4);
+    // The whole configuration: 1, 2, 3 and 5 could take the change to its end without 4.
+    assert_eq!(group.membership(s(1)), &before, "4 has not answered");
+    assert_eq!(group.rounds(5), [(0, noop, true), (noop, last, true)]);
+
+    let first = std::cell::Cell::new(true);
+    group.settle_where(|from, to, _| from == s(4) || to == s(4) && first.replace(false));
+    assert_eq!(group.cores[&s(4)].last_index(), noop + 1, "one write of 8");
+    assert_eq!(group.membership(s(1)), &before, "4 is seven writes behind");
+    assert_eq!(group.rounds(4), [(0, noop, true)], "its round goes on");
+
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    assert_eq!(group.rounds(4), [(0, noop, true), (noop, last, true)]);
+    assert_eq!(group.membership(s(1)).voters, ids(&[1, 4, 5]));
+    assert_eq!(group.membership(s(1)).addresses, addresses(&[4, 5]));
+    group.check_13().unwrap();
+}
+
+/// A change that waits for the word on a server that joins refuses every other change, also one
+/// that only removes a voter, and the range counts as one that changes, which is what a split is
+/// refused under (`Raft::changing`). The same change is not refused, and a write commits. The
+/// wait ends with the lead: server 2 takes it over and brings another change to its end, though
+/// nobody has said a word about the server that was to join.
+// D-223: a configuration carries its voters' addresses.
+#[test]
+fn a_change_that_waits_for_an_address_refuses_every_other_until_the_lead_moves() {
+    let mut group = group_that_is_told();
+    let before = group.membership(s(1)).clone();
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let noop = group.cores[&s(1)].last_index();
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    assert_eq!(group.rounds(4), [(0, noop, true)], "4 caught up");
+
+    let others: [&[u64]; 4] = [&[1, 2], &[1, 2, 5], &[1, 2, 3], &[1, 2, 3, 4]];
+    for other in others {
+        let outputs = group.step(s(1), Input::Change(ids(other)));
+        assert!(rejected(&outputs), "{other:?} was let in");
+    }
+    assert!(group.cores[&s(1)].changing(), "a split would be let in");
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    assert!(!rejected(&outputs), "the change under way");
+    group.step(s(1), Input::Propose(Bytes::from_static(b"in the wait")));
+    group.settle();
+    assert_eq!(group.commit(s(1)), noop + 1, "the write commits");
+    assert_eq!(group.membership(s(1)), &before, "the entry waits");
+
+    group.step(s(1), Input::Transfer(s(2)));
+    group.settle();
+    assert_eq!(group.cores[&s(2)].role(), Role::Leader, "the lead moved");
+    assert!(group.cores[&s(1)].change_in_flight().is_none());
+    group.apply_committed(s(2));
+    let outputs = group.step(s(2), Input::Change(ids(&[1, 2])));
+    assert!(!rejected(&outputs), "another change is let in");
+    group.settle();
+    group.tick(s(2), 4);
+    group.settle();
+    for n in [1, 2] {
+        assert_eq!(group.membership(s(n)), &Configuration::of(&ids(&[1, 2])));
+    }
+    invariants::all(&group.events).unwrap();
+}
+
+/// A joint entry that is taken back takes its addresses along, and the ones of the
+/// configuration before it are in force again.
+///
+/// Servers 1, 2 and 4 are the voters, and 4's address is in force. Server 1 appends the joint
+/// entry for {1, 4, 5}, which reaches server 5 alone. Servers 2 and 4 hear no more of server 1
+/// and elect server 2, whose log takes the entry back on server 1. Server 2 makes the change
+/// again. It asks for itself where server 5 is, and its entries carry both addresses.
+// D-223: a configuration carries its voters' addresses.
+#[test]
+fn a_joint_entry_that_is_taken_back_leaves_the_addresses_in_force_before_it() {
+    let mut group = group_that_is_told();
+    change_told(&mut group, 1, &[1, 2, 4], &[4], |_| true);
+    group.apply_committed(s(1));
+    let in_force = group.membership(s(1)).clone();
+    assert_eq!(in_force.addresses, addresses(&[4]));
+
+    change_told(&mut group, 1, &[1, 4, 5], &[5], |n| n == 1 || n == 5);
+    for n in [1, 5] {
+        let joint = group.membership(s(n));
+        assert_eq!(joint.new_voters, Some(ids(&[1, 4, 5])), "server {n}");
+        assert_eq!(joint.addresses, addresses(&[4, 5]), "server {n}");
+    }
+    group.inbox.clear();
+    group.tick(s(4), 10);
+    group.inbox.clear();
+    for _ in 0..200 {
+        if group.cores[&s(2)].role() == Role::Leader {
+            break;
+        }
+        group.tick(s(2), 1);
+        group.settle_where(|from, to, _| [2, 4].contains(&from.0) && [2, 4].contains(&to.0));
+    }
+    assert_eq!(group.cores[&s(2)].role(), Role::Leader);
+    assert!(group.membership(s(1)).new_voters.is_some(), "still there");
+
+    group.inbox.clear();
+    group.tick(s(2), 4);
+    group.settle();
+    for n in [1, 2, 4] {
+        assert_eq!(group.membership(s(n)), &in_force, "server {n}");
+    }
+    group.apply_committed(s(2));
+    change_told(&mut group, 2, &[1, 4, 5], &[5], |_| true);
+    for n in [1, 4, 5] {
+        let last = group.membership(s(n));
+        assert_eq!((&last.voters, &last.new_voters), (&ids(&[1, 4, 5]), &None));
+        assert_eq!(last.addresses, addresses(&[4, 5]), "server {n}");
+    }
 }
 
 /// The early joint entry (`RaftConfig::joint_before_caught_up`), on and off. The leader
@@ -2192,7 +2603,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
     let joint = Configuration {
         voters: ids(&[1, 2, 3]),
         new_voters: Some(ids(&[1, 2, 3, 4, 5])),
-        learners: Vec::new(),
+        ..Configuration::default()
     };
     let outputs = follower.step(Input::Message {
         from: s(1),
@@ -2261,7 +2672,7 @@ fn a_restart_restores_the_latest_configuration_entry_from_the_log() {
     let joint = Configuration {
         voters: ids(&[1, 2, 3]),
         new_voters: Some(ids(&[1, 2, 3, 4, 5])),
-        learners: Vec::new(),
+        ..Configuration::default()
     };
     let restored = Raft::restore(
         s(2),

@@ -1034,6 +1034,22 @@ pub enum TraceEvent {
         /// Those whose write is numbered after that.
         newer: Vec<Bytes>,
     },
+    /// A node holds the core of its own replica for a live install of the range (D-066): the
+    /// stream is whole, and the core takes no tick, no message and no request until the hold ends.
+    /// It ends at the switch, with the restored replica's `RaftRecovered`, or with no switch, at a
+    /// [`TraceEvent::RaftSnapshotReleased`]. A crash ends it with neither record, and so does the
+    /// run's end.
+    ///
+    /// Traced by the node's `raft` task in the step that takes the hold. The records at the two
+    /// ends are dated back to that step, so they say as much of a hold that ends in one of them.
+    /// Of one that a crash cuts, or that the node never ends, this is the only record.
+    // D-NNN
+    RaftSnapshotHeld {
+        /// The server.
+        server: u64,
+        /// The range whose replica it holds.
+        range: u64,
+    },
     /// A range's live install let the range's hold go with no replica restored
     /// (D-066): the install was abandoned (the staged bytes unusable, the snapshot
     /// overlapping, the store caught up, the stream gone) or its switch rebuilt no
@@ -1047,7 +1063,8 @@ pub enum TraceEvent {
     /// in a switch says the same with two records, the switch's completion
     /// (`RaftSnapshot`, decided at the hold) and the restored replica's
     /// `RaftRecovered`. Without this record a hold that ended with no switch could not
-    /// be told from a core that was running.
+    /// be told from a core that was running. Where the hold begins has a record of its own
+    /// since D-NNN, [`TraceEvent::RaftSnapshotHeld`].
     // PROPOSED(D-134): a hold let go with no switch is traced.
     RaftSnapshotReleased {
         /// The server.
@@ -1372,6 +1389,23 @@ pub enum TraceEvent {
         term: u64,
         /// The append's previous index, which the rejection repeats.
         prev_index: u64,
+    },
+    /// A node dropped a Raft message because it has no route to the server it is for: no
+    /// address in configuration, none in the configuration of a range on the node, and none
+    /// range 0 registered that the node has looked up (SHARD.md §2, Q8; §7). Traced at the
+    /// first such drop for a range, a server and a kind, and again once the range's
+    /// configuration has changed.
+    // D-223
+    FrameUnrouted {
+        /// The node that dropped it.
+        server: u64,
+        /// The range the message is about.
+        range: u64,
+        /// The server the message was for.
+        to: u64,
+        /// Whether it answers a message of that server's. A request asks for a vote, sends
+        /// entries or a snapshot, or tells a follower to campaign.
+        answer: bool,
     },
     /// A replica applied a split that took effect (SHARD.md §5).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
