@@ -98,6 +98,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
+use ananke_storage::engine::Variant as EngineVariant;
 use bytes::Bytes;
 use moirae_sched::Policy;
 
@@ -432,21 +433,36 @@ impl Cluster {
         node: NodeVariants,
         range: RangeVariants,
     ) {
+        self.spawn_on(EngineVariant::Correct, sim, id, variants, node, range);
+    }
+
+    /// [`Cluster::spawn`], with the server's storage engine under `engine` ([`run_on_engine`]).
+    // D-233
+    fn spawn_on(
+        self,
+        engine: EngineVariant,
+        sim: &Sim,
+        id: u64,
+        variants: Variants,
+        node: NodeVariants,
+        range: RangeVariants,
+    ) {
         let env = sim.env(node_of_server(id));
         let inner = env.clone();
         match self {
             Self::OneGroup => {
                 env.spawn("raft", async move {
-                    let _ = run_server(inner, node_config(id, variants)).await;
+                    let mut config = node_config(id, variants);
+                    config.engine.variant = engine;
+                    let _ = run_server(inner, config).await;
                 });
             }
             Self::Node => {
                 env.spawn("node", async move {
-                    let _ = ananke_shard::server::run(
-                        inner,
-                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD),
-                    )
-                    .await;
+                    let mut config =
+                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD);
+                    config.engine.variant = engine;
+                    let _ = ananke_shard::server::run(inner, config).await;
                 });
             }
         }
@@ -3889,6 +3905,9 @@ struct Electorate {
     live: bool,
     /// The voters that could neither be elected nor help elect.
     impaired: BTreeSet<u64>,
+    /// Why each of them could not.
+    // D-NNN
+    why: BTreeMap<u64, &'static str>,
     /// Whether its able servers state different voters, so that their logs were compared.
     // D-166: a report says what the rule had to judge.
     disputed: bool,
@@ -4155,7 +4174,11 @@ impl Report {
     // PROPOSED(D-071): the checks about time are asked per range.
     #[must_use]
     pub fn ranges(&self) -> BTreeSet<u64> {
-        self.records
+        Self::ranges_in(&self.records)
+    }
+
+    fn ranges_in(records: &[TraceRecord]) -> BTreeSet<u64> {
+        records
             .iter()
             .filter_map(|record| match &record.event {
                 TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeRemoved { range, .. } => {
@@ -4254,23 +4277,22 @@ impl Report {
     /// configuration, a majority of voters that are able and whose logs are no more up to date
     /// than its own. Whether that server is itself a voter makes no difference (D-213).
     ///
-    /// - It never calls a range live that could elect nobody, with two exceptions. Take the
+    /// - It never calls a range live that could elect nobody, with one exception. Take the
     ///   server it finds. If that server may stand, its timer fires, and each of those voters
     ///   grants, since a vote looks at the log and never at who is a member. The same voters
     ///   then acknowledge its entries. If it may not, its configuration leaves it out, and it
     ///   knows two entries to be committed: the one of that configuration, and one of the last
     ///   term in its log. Then one of those voters holds both. Of all of them the one with the
-    ///   best log has the same configuration, may stand and wins (D-213). The first exception is
+    ///   best log has the same configuration, may stand and wins (D-213). The exception is
     ///   a right half that needs the vote of a placeholder, which grants nothing (Q22). SHARD.md
     ///   §5 says where no apply ends it: an install put that voter's replica of the parent past
     ///   the split, or it has no replica of the parent (#220), or the parent left its node first.
     ///   Only a leader of the right half could then install it there, and nobody is elected. The
     ///   range is called live all the same, as it was before.
     ///   [`crate::shard::RightHalf::excused`] answers for #220's shape in the meta convergence
-    ///   bound alone (D-113, D-142). The second is a voter that has no address of another one
-    ///   while range 0 has no leader to give it (#320). The rule reads no routes, so it counts
-    ///   the two as able to elect each other. No sweep on main reaches that: every node there has
-    ///   every address in its configuration.
+    ///   bound alone (D-113, D-142). The rule reads no routes, and it needs none. The one that
+    ///   stands has the address of every voter of its configuration (D-223), and a voter without
+    ///   the address of the one that stands answers it where its request came from (D-230, #320).
     /// - It never excuses a range that a majority could serve. Nobody else can win, but with a
     ///   vote that was given before: a replica that is down or removed does not answer, a
     ///   quarantined one refuses, and so does one with a more up-to-date log. A sitting leader
@@ -4321,10 +4343,62 @@ impl Report {
             .collect()
     }
 
+    /// The ranges that the checks about time ask nothing of, since
+    /// [`Report::ranges_with_a_majority_up`] does not name them, each with the voters that could
+    /// not help elect and the reason of each. A figure, which no check reads.
+    // D-NNN
+    #[must_use]
+    pub fn ranges_excused(&self) -> BTreeMap<u64, BTreeMap<u64, &'static str>> {
+        self.electorates()
+            .into_iter()
+            .filter(|(_, electorate)| !electorate.live)
+            .map(|(range, electorate)| (range, electorate.why))
+            .collect()
+    }
+
+    /// When `range`, which has a majority up at the run's end, last got one back that it lacked at
+    /// `from` or later. Each instant is judged as [`Report::ranges_with_a_majority_up`] judges a
+    /// run that was over there. `None` where it had one from `from` on.
+    // D-NNN
+    pub(crate) fn majority_back_since(&self, range: u64, from: Instant) -> Option<Instant> {
+        let up = |records: &[TraceRecord]| {
+            (Self::electorates_in(records).get(&range)).is_some_and(|electorate| electorate.live)
+        };
+        let until = self.records.iter().rposition(|record| record.at <= from);
+        let after = until.map_or(0, |at| at + 1);
+        let mut before = up(&self.records[..after]);
+        let mut back = None;
+        for (at, record) in self.records.iter().enumerate().skip(after) {
+            // What a node says of who can vote in a range, and of who its voters are.
+            let of = match &record.event {
+                TraceEvent::RaftReplicaRefused { range, .. }
+                | TraceEvent::RaftRecovered { range, .. }
+                | TraceEvent::RaftReseeded { range, .. }
+                | TraceEvent::RaftConfig { range, .. }
+                | TraceEvent::RangeCreated { range, .. }
+                | TraceEvent::RangeRemoved { range, .. } => *range,
+                _ => continue,
+            };
+            if of == range {
+                let now = up(&self.records[..=at]);
+                if now && !before {
+                    back = Some(record.at);
+                }
+                before = now;
+            }
+        }
+        back
+    }
+
     /// Per range of the run, the majority rule's answer ([`Report::ranges_with_a_majority_up`],
     /// which argues it) and the voters it found unable ([`Report::impaired_voters`]).
     fn electorates(&self) -> BTreeMap<u64, Electorate> {
-        let ranges = self.ranges();
+        Self::electorates_in(&self.records)
+    }
+
+    /// [`Report::electorates`] of a run that was over after `records`.
+    fn electorates_in(records: &[TraceRecord]) -> BTreeMap<u64, Electorate> {
+        let ranges = Self::ranges_in(records);
         let mut down: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut quarantined: BTreeSet<(u64, u64)> = BTreeSet::new();
         // D-187: by range and node, since a move places a range configuration made on
@@ -4343,7 +4417,7 @@ impl Report {
                 *latest = (generation, named.to_vec());
             }
         };
-        for record in &self.records {
+        for record in records {
             match &record.event {
                 TraceEvent::RaftReplicaRefused { server, range } => {
                     down.insert((*range, *server));
@@ -4443,6 +4517,20 @@ impl Report {
                 || quarantined.contains(&replica)
                 || removed.contains(&replica))
         };
+        // The first reason that holds, for a figure and for no verdict.
+        // D-NNN
+        let unable = |range: u64, server: u64| {
+            let replica = (range, server);
+            if down.contains(&replica) {
+                "refused"
+            } else if quarantined.contains(&replica) {
+                "quarantined"
+            } else if removed.contains(&replica) {
+                "removed"
+            } else {
+                "nothing of it on a re-seeded engine"
+            }
+        };
         // The voters a server that has stated none is read under: the latest descriptor's,
         // and the cluster's where the trace holds no descriptor, as one group's does not.
         let unstated = |range: u64| {
@@ -4483,7 +4571,7 @@ impl Report {
             .filter(|(_, servers)| servers.windows(2).any(|pair| pair[0].1 != pair[1].1))
             .map(|(&range, _)| range)
             .collect();
-        let ends = self.log_ends(&disputed);
+        let ends = Self::log_ends(records, &disputed);
         standing
             .into_iter()
             .map(|(range, servers)| {
@@ -4501,9 +4589,14 @@ impl Report {
                 let mut impaired =
                     first.map_or_else(|| unstated(range).all(), |(_, voters)| voters.all());
                 impaired.retain(|&voter| !able(range, voter));
+                let why = impaired
+                    .iter()
+                    .map(|&voter| (voter, unable(range, voter)))
+                    .collect();
                 let electorate = Electorate {
                     live,
                     impaired,
+                    why,
                     disputed: disputed.contains(&range),
                 };
                 (range, electorate)
@@ -4520,13 +4613,16 @@ impl Report {
     /// itself always finds. The restatement after an install, as at a start, says where the
     /// log ends. A compaction drops a prefix and moves no end.
     // D-186: the majority is the configuration in force's, as an election counts it.
-    fn log_ends(&self, ranges: &BTreeSet<u64>) -> BTreeMap<(u64, u64), (u64, u64)> {
+    fn log_ends(
+        records: &[TraceRecord],
+        ranges: &BTreeSet<u64>,
+    ) -> BTreeMap<(u64, u64), (u64, u64)> {
         if ranges.is_empty() {
             return BTreeMap::new();
         }
         // Each replica's entries: their terms, by index.
         let mut logs: BTreeMap<(u64, u64), BTreeMap<u64, u64>> = BTreeMap::new();
-        for record in &self.records {
+        for record in records {
             match &record.event {
                 TraceEvent::RaftAppend {
                     server,
@@ -10942,6 +11038,36 @@ pub fn run_on(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
+    run_on_engine(
+        |_| EngineVariant::Correct,
+        cluster,
+        seed,
+        schedule,
+        variants,
+        node_variants,
+        range_variants,
+    )
+}
+
+/// [`run_on`], with the storage engine of server `id` under `engines(id)`. It is for a pin of a
+/// broken server whose fault reached a store before the engine compared each table with its
+/// entry in the manifest: with [`EngineVariant::OpenIgnoresEntry`] beside the server's own
+/// variant the wrong table is installed as it was. No sweep draws it from a seed, and
+/// [`run_on`] runs the correct engine.
+///
+/// On one group this is the engine alone. The end of a snapshot's stream compares there
+/// whatever the engine does (`Assembler::verify`).
+// D-233
+#[must_use]
+pub fn run_on_engine(
+    engines: impl Fn(u64) -> EngineVariant,
+    cluster: Cluster,
+    seed: u64,
+    schedule: Schedule,
+    variants: impl Into<Variants>,
+    node_variants: NodeVariants,
+    range_variants: RangeVariants,
+) -> Report {
     let variants = variants.into();
     let mut sim = Sim::with_panic_decoder(config_on(cluster, seed, &schedule), cluster.decoder());
     let servers: Vec<NodeId> = (0..SERVERS as usize)
@@ -10951,7 +11077,14 @@ pub fn run_on(
     let admin = sim.add_node();
     let stats: Vec<SharedStats> = (0..CLIENTS).map(|_| SharedStats::default()).collect();
     for id in 1..=SERVERS {
-        cluster.spawn(&sim, id, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(id),
+            &sim,
+            id,
+            variants,
+            node_variants,
+            range_variants,
+        );
     }
     for (i, &node) in clients.iter().enumerate() {
         let env = sim.env(node);
@@ -10988,7 +11121,14 @@ pub fn run_on(
     advance(&mut sim, schedule.warmup, &mut watch);
     let restart = |sim: &mut Sim, server: u64| {
         sim.restart(node_of_server(server));
-        cluster.spawn(sim, server, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(server),
+            sim,
+            server,
+            variants,
+            node_variants,
+            range_variants,
+        );
     };
     // The lease trials: the operator hands leadership to the slowest clock, which
     // leads for a while and is then cut off with client 1; twice, so the variant's
@@ -17643,7 +17783,7 @@ mod tests {
         for (step, (event, end)) in steps.into_iter().enumerate() {
             events.push((server, event));
             let run = report(traced_by(events.clone()), Vec::new());
-            let ends = run.log_ends(&BTreeSet::from([range]));
+            let ends = Report::log_ends(&run.records, &BTreeSet::from([range]));
             assert_eq!(ends.get(&(range, server)).copied(), end, "step {step}");
         }
     }
@@ -19407,7 +19547,13 @@ pub(crate) mod run_end {
             NodeVariants::correct(),
             RangeVariants::correct(),
         );
-        let mut sharded = crate::shard::run(0);
+        // Without moves: seed 0 is a single seed here, and its run is the one it was written on.
+        let mut sharded = crate::shard::run_without_moves(
+            0,
+            Variants::default(),
+            NodeVariants::correct(),
+            RangeVariants::correct(),
+        );
         assert_eq!(node.check(), Ok(()));
         assert_eq!(sharded.check(), Ok(()));
         let records = sharded.checked.records.clone();
