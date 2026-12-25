@@ -1,0 +1,4 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	node	a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	node	a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told	1000	100

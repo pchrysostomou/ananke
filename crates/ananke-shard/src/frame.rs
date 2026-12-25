@@ -266,17 +266,13 @@ pub fn decode(frame: &Bytes) -> io::Result<Decoded> {
     Ok(decoded)
 }
 
-pub(crate) fn int(v: u64) -> Json {
+fn int(v: u64) -> Json {
     i64::try_from(v).map_or_else(|_| Json::Str(v.to_string()), Json::Int)
 }
 
 /// The studio's view of a frame: an object whose `type` is `shard.batch`, with the
 /// messages it carries in `msgs`, each the object `ananke-raft`'s own decoder makes of
 /// it with its `range` after its `type`. Pass it to `ananke_env::moirae::Export`.
-///
-/// It is the decoder of every packet that a node sends or gets. The ranged packets of the
-/// clients and of the collectors come over the same socket as the frames, and
-/// [`crate::client::studio`] shows those.
 ///
 /// | field | |
 /// |---|---|
@@ -294,10 +290,6 @@ pub(crate) fn int(v: u64) -> Json {
 /// act on it — refuses the frame whole.
 #[must_use]
 pub fn studio(payload: &[u8]) -> Json {
-    // D-166
-    if let Some(packet) = crate::client::studio(payload) {
-        return packet;
-    }
     let Ok(messages) = slices(&Bytes::copy_from_slice(payload)) else {
         return Json::obj(vec![
             ("type", Json::str("shard.malformed")),
@@ -346,7 +338,6 @@ mod tests {
                 entries: Vec::new(),
                 commit: 6,
                 sent: 123_456_789,
-                settled: false,
             },
         }
     }
@@ -364,7 +355,6 @@ mod tests {
                 local: 987_654_321,
                 incarnation: 1,
                 refused: false,
-                reseeded: false,
             },
         }
     }
@@ -662,7 +652,6 @@ mod tests {
                 entries: Vec::new(),
                 commit: big,
                 sent: 123_456_789,
-                settled: false,
             },
         };
         let Json::Object(raft) = ananke_raft::message::studio(&over.encode()) else {
@@ -693,7 +682,6 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
-                settled: false,
             },
         };
         let smallest = TAG_LEN + carrier(b"").encode().len();

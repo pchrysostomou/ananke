@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The pre-merge tier (D-040): every sweep of the current phase at a thousand seeds, and
-# the released phases' at CI's hundred (D-094). Seeds run in parallel in the checked
-# sweep profile (D-197) on the machine in front of you. The gate's twenty seeds catch the
+# the released phases' at CI's hundred (PROPOSED D-094), in release, seeds in parallel,
+# on the machine in front of you. The gate's twenty seeds catch the
 # shallow bugs and CI's hundred the next layer; this is the layer under that, in
 # about a quarter of an hour. Ten thousand seeds are the nightly's on GitHub, not a
-# laptop's job. Every sweep's catch rates are printed (`--nocapture`). Before a merge
-# the same tier runs on GitHub, in the nightly workflow's own jobs with `tier=premerge`
-# or `both` (D-154); a green run of this script on the head counts too.
+# laptop's job. Every sweep's catch rates are printed (`--nocapture`), so the numbers
+# a branch is merged on are in the terminal. Run it on a branch before asking for
+# the merge; the gate still precedes every commit.
 #
 # It prints the machine's state before and after, and its own wall time (D-070): a
 # premerge figure means nothing on its own, and one tree has run in 613 s and in
@@ -19,17 +19,9 @@ export RUSTFLAGS="-D warnings"
 export ANANKE_SEEDS="${ANANKE_SEEDS:-1000}"
 # The released phases' sweeps — Phase 1's storage sweeps and Phase 2's one-group Raft
 # sweeps, each with a ten-thousand-seed nightly of its own — run at CI's hundred here, so
-# the thousand is the current phase's (D-094). Only the premerge sets it, here and in
-# the nightly workflow's premerge tier (D-154): the gate, CI and the nightly tier leave
-# it unset and run those sweeps at their own count.
+# the thousand is the current phase's (PROPOSED D-094). Only this script sets it: the
+# gate, CI and the nightly leave it unset and run those sweeps at their own count.
 export ANANKE_RELEASED_SEEDS="${ANANKE_RELEASED_SEEDS:-100}"
-# With PREMERGE_ENV_RECORD set, scripts/premerge-env.sh records the environment cargo runs
-# in to the file it names, here, after the exports above and before cargo, and a record
-# that cannot be taken or written fails the run (D-154, the proof's step 2). Unset,
-# nothing is recorded.
-if [ -n "${PREMERGE_ENV_RECORD+set}" ]; then
-    scripts/premerge-env.sh > "$PREMERGE_ENV_RECORD"
-fi
 
 # The load, the power source and any thermal pressure, in one line, on macOS or on
 # Linux. Whatever a machine does not report reads `unknown`, never nothing.
@@ -46,7 +38,7 @@ machine_state() {
     elif [ -d /sys/class/power_supply ]; then
         # A machine that lists no supply at all — a container, a VM — reads `unknown`
         # (D-070), not `Battery Power`: the absence of an `online` flag says nothing.
-        # D-094: found by the measurement in this entry.
+        # PROPOSED(D-094): found by the measurement in this entry.
         if ls /sys/class/power_supply/*/online > /dev/null 2>&1; then
             if grep -qs 1 /sys/class/power_supply/A*/online; then power="AC Power"; else power="Battery Power"; fi
         fi
@@ -70,7 +62,7 @@ echo "premerge: before, $(machine_state)"
 # The state after matters most when the run was slow or failed, so the sweeps' status is
 # kept and reported after that line rather than ending the script at the failure.
 status=0
-cargo test --workspace --all-features --profile sweep --all-targets -- --nocapture || status=$?
+cargo test --workspace --all-features --release --all-targets -- --nocapture || status=$?
 echo "premerge: after, $(machine_state)"
 if [ "$status" -ne 0 ]; then
     echo "premerge: FAILED at $ANANKE_SEEDS seeds, the released phases' sweeps at $ANANKE_RELEASED_SEEDS, after $(($(date +%s) - started)) s"

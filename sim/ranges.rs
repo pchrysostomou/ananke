@@ -1,6 +1,6 @@
 //! The node scenario (SHARD.md §2, §4 and §12's Stage B): three nodes, **four user
 //! ranges on every node**, each range placed as today's one group is, and — since
-//! D-096 — the root and the meta range every bootstrap node hosts, so each
+//! PROPOSED D-096 — the root and the meta range every bootstrap node hosts, so each
 //! node runs six replicas and the three are the bootstrap nodes.
 //!
 //! Every other scenario in this directory runs `ananke_raft::run`, one server that is
@@ -47,12 +47,12 @@ use ananke_env::{ClientOp, ClientResult, FileSystem};
 use ananke_env::{
     Clock, Either, Environment, Instant, Network, NodeId, Rng, Socket, TraceEvent, race,
 };
-use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::node::{Start, StartOrder, start_store};
 use ananke_raft::store::{KeyPrefix, is_marked_lost, mark_store_lost};
+use ananke_raft::{ServerId, invariants};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range::RangeId;
@@ -69,15 +69,15 @@ pub const RANGES: u64 = 4;
 /// The first user range's id. SHARD.md §2 keeps range 0 for the root span and range 1
 /// for the meta span, so the keyspace starts at 2 — which is the one group a server
 /// runs today (`SINGLE_GROUP`).
-pub const FIRST_RANGE: u64 = ananke_shard::system::FIRST_USER_RANGE;
+pub const FIRST_RANGE: u64 = 2;
 /// Range 0, the root, which every bootstrap node hosts (SHARD.md §1, §2).
-// D-096
-pub const ROOT_RANGE: u64 = ananke_shard::system::ROOT_RANGE.get();
+// PROPOSED(D-096)
+pub const ROOT_RANGE: u64 = 0;
 /// Range 1, the meta range, which every bootstrap node hosts (SHARD.md §1, §2).
-// D-096
-pub const META_RANGE: u64 = ananke_shard::system::META_RANGE.get();
+// PROPOSED(D-096)
+pub const META_RANGE: u64 = 1;
 /// The ranges a bootstrap node hosts: the two system ranges and [`RANGES`] user ranges.
-// D-096
+// PROPOSED(D-096)
 pub const HOSTED: u64 = RANGES + 2;
 /// The keys the clients draw from: two per range, so a range's liveness is about a
 /// key some client wrote to and not about the one key the cluster has.
@@ -99,16 +99,13 @@ pub const SNAPSHOT_CAP: usize = RANGES as usize;
 
 /// The block of range ids a refill grants a node, and the ids left in its block at
 /// or below which it asks for the next (SHARD.md §5, Q17): tunable, and the same on
-/// every node scenario. Chosen on D-092's measurement, how often a split finds an empty
-/// block in `sim/shard.rs`, printed at every tier there (D-113 §8): at eight and two no
-/// block is spent, each `NoRangeId` being a restarted node's whose refill has not landed, where
-/// four and one spends them. Sixteen and four spends none either, and is refused on 4 seeds of a
-/// thousand against these 6, too few to choose by. A node takes an id only for a
-/// split, which only the node sweep's split arms (`sim/raft.rs`, D-100) and the
-/// sharded sweep's driver ask; in the other node scenarios every node asks once at its start
-/// and at every restart.
-// D-099
-// D-113: the pair measured, and kept.
+/// every node scenario. Eight and two are a first pair, unmeasured: D-092 has the pair
+/// chosen on a measurement in `sim/shard.rs`, how often a split finds an empty block
+/// under Phase 2's network faults, printed at every tier; that scenario does not exist
+/// yet, and D-099 deferred the choice to it (D-104). A node takes an id only for a
+/// split, which only the node sweep's split arms ask (`sim/raft.rs`, PROPOSED D-100);
+/// in the other node scenarios every node asks once at its start and at every restart.
+// PROPOSED(D-099)
 pub const ID_BLOCK: u64 = 8;
 /// See [`ID_BLOCK`].
 pub const REFILL_AT: u64 = 2;
@@ -311,7 +308,7 @@ impl Report {
 
     /// How many replicas were created at bootstrap: three nodes times six ranges — the
     /// two system ranges and the four user ranges — on a run where no node's store
-    /// was replaced (D-096).
+    /// was replaced (PROPOSED D-096).
     #[must_use]
     pub fn bootstrap_creations(&self) -> usize {
         self.records()
@@ -391,10 +388,8 @@ impl Report {
 
     /// The longest a live range took after the last heal to complete a client write:
     /// the recovery time proper, under the same bound and with the same meaning of
-    /// `asked` ([`raft::Report::writes_after_heal_by_starting_range`]). This scenario
-    /// takes no split, so the map it started with is the one it ends with.
+    /// `asked` ([`raft::Report::writes_after_heal_by_range`]).
     // PROPOSED(D-076): the recovery time proper is asked per range.
-    // PROPOSED(D-121): the reading renamed for the map it reads.
     #[must_use]
     pub fn worst_range_recovery(&self, asked: bool) -> Option<Duration> {
         if asked && !self.checked.uniform() {
@@ -402,7 +397,7 @@ impl Report {
         }
         let live = self.checked.ranges_with_a_majority_up();
         self.checked
-            .writes_after_heal_by_starting_range()
+            .writes_after_heal_by_range()
             .into_iter()
             .filter(|(range, _)| live.contains(range))
             .filter_map(|(_, took)| took)
@@ -764,7 +759,7 @@ pub fn server_config_of(
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
         node,
-        // D-105: the range layer's set beside the node's.
+        // PROPOSED(D-105): the range layer's set beside the node's.
         // PROPOSED(D-108): the sweep and the scenarios beside it run none; the
         // refusal scenario runs `IncarnationPerRangeStream` (`refused_whole`).
         range_variants: range,
@@ -852,7 +847,7 @@ pub fn alone_of(
         gaps: Vec::new(),
         settle: Duration::ZERO,
     };
-    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_shard::frame::studio);
+    let mut sim = Sim::new(config(seed, &schedule));
     let at = sim.add_node();
     spawn_node_of(
         &sim,
@@ -923,7 +918,7 @@ fn refused_sim(
         gaps: Vec::new(),
         settle: Duration::ZERO,
     };
-    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_shard::frame::studio);
+    let mut sim = Sim::new(config(seed, &schedule));
     let at = sim.add_node();
     let env = sim.env(at);
     let inner = env.clone();
@@ -1028,9 +1023,9 @@ pub fn refused_whole_dirs(
 /// of directory is made in the run above and read off the names it leaves; which
 /// directory a later start then opens is a second decision, made in `server::run`
 /// before any store opens, and until a node here is restarted nothing in the simulator
-/// asked it — the choice (`start_dir` since D-212) was exercised only by `reseed::tests`
-/// calling it directly, so a `run` that ignored it and opened the configured directory every
-/// time passed the whole tree. A restart is what binds the two: the configured directory is
+/// asked it — `newest_not_lost` was exercised only by `reseed::tests` calling it
+/// directly, so a `run` that ignored it and opened the configured directory every time
+/// passed the whole tree. A restart is what binds the two: the configured directory is
 /// marked lost, so a node that opens it is refused a second time and re-seeds again,
 /// and both the second refusal and the third generation it would build are visible
 /// here.
@@ -1355,7 +1350,7 @@ async fn client<E: Environment>(env: E, n: u64, stats: Arc<Mutex<ClientStats>>) 
                 // moves, so a mismatch is counted and the client tries elsewhere;
                 // the sweep's client (`raft::client_on`) is the one with a cache to
                 // merge it into (SHARD.md §3).
-                // D-097
+                // PROPOSED(D-097)
                 Some(Reply::RangeMismatch { .. }) => {
                     stats.lock().expect("the stats").mismatched += 1;
                     if now >= deadline {
@@ -1393,7 +1388,7 @@ async fn client<E: Environment>(env: E, n: u64, stats: Arc<Mutex<ClientStats>>) 
                         Outcome::Swapped(swapped) => ClientResult::Swapped(swapped),
                         Outcome::Value(value) => ClientResult::Value(value),
                         // A refusal answers a split, which no client sends as an
-                        // operation (SHARD.md §5, §9; D-100).
+                        // operation (SHARD.md §5, §9; PROPOSED D-100).
                         Outcome::Refused(reason) => {
                             unreachable!("a split's refusal, {reason:?}, as an operation")
                         }
@@ -1444,7 +1439,7 @@ pub fn run_with_of(
     snapshot_threshold: u64,
 ) -> Report {
     let variants = variants.into();
-    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_shard::frame::studio);
+    let mut sim = Sim::new(config(seed, &schedule));
     let nodes: Vec<NodeId> = (0..NODES as usize).map(|_| sim.add_node()).collect();
     let clients: Vec<NodeId> = (0..CLIENTS).map(|_| sim.add_node()).collect();
     let stats: Vec<Arc<Mutex<ClientStats>>> = (0..CLIENTS).map(|_| Arc::default()).collect();
@@ -1538,14 +1533,19 @@ pub fn run_with_of(
     if stopped.is_none() {
         advance(&mut sim, schedule.settle, &mut stopped);
     }
-    // Where the run stopped, for the liveness readings' end (D-102): the
+    // Where the run stopped, for the liveness readings' end (PROPOSED D-102): the
     // report this run is checked as carries no schedule of this scenario's.
     let ended = sim.now();
     let records = sim.trace();
     let history = History::from_trace(&records);
     let mut clients_total = ClientStats::default();
     for one in &stats {
-        clients_total.add(&one.lock().expect("the stats"));
+        let one = one.lock().expect("the stats");
+        clients_total.completed += one.completed;
+        clients_total.abandoned += one.abandoned;
+        clients_total.redirected += one.redirected;
+        clients_total.mismatched += one.mismatched;
+        clients_total.lookups += one.lookups;
     }
     let checked = raft::Report::over_a_run(raft::Run {
         seed,
@@ -1574,222 +1574,19 @@ pub fn run_with_of(
     }
 }
 
-pub(crate) mod fixture;
-pub mod held;
-pub mod left;
-pub mod placeholder;
-pub mod queued;
-
-#[cfg(test)]
-mod deposed;
-#[cfg(test)]
-mod meta_task;
-#[cfg(test)]
-mod registration;
+/// The checker's verdict on a run, for a test that wants it apart from the rest.
+///
+/// # Errors
+///
+/// The first violation of checks 1 to 4, keyed by range.
+pub fn invariants_of(records: &[TraceRecord]) -> Result<(), String> {
+    invariants::all(crate::traced(records))?;
+    invariants::commit_majority(crate::traced(records), NODES as usize)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // PROPOSED(D-118), PROPOSED(D-151): the net task stamps each datagram as it receives it.
-    #[test]
-    fn two_datagrams_queued_during_start_keep_their_own_receipt_times() {
-        let mut config = SimConfig::new(7);
-        config.fs.latency_min = Duration::from_millis(1);
-        config.fs.latency_max = Duration::from_millis(1);
-        let mut sim = Sim::new(config);
-        let node = sim.add_node();
-        let peer = sim.add_node();
-        let env = sim.env(node);
-        env.clone().spawn("server", async move {
-            let config = server_config(
-                1,
-                Variants::default(),
-                NodeVariants::correct(),
-                RangeVariants::correct(),
-            );
-            ananke_shard::server::run(env, config)
-                .await
-                .expect("the server runs");
-        });
-        let env = sim.env(peer);
-        env.clone().spawn("sender", async move {
-            let socket = env
-                .net()
-                .bind(server_addr(2))
-                .await
-                .expect("the peer binds");
-            for term in [101, 102] {
-                env.clock().sleep(Duration::from_millis(2)).await;
-                let frame = ananke_raft::Frame {
-                    from: ServerId(2),
-                    message: ananke_raft::Message::AppendEntries {
-                        term,
-                        prev_index: 0,
-                        prev_term: 0,
-                        entries: Vec::new(),
-                        commit: 0,
-                        sent: 0,
-                        settled: false,
-                    },
-                };
-                let mut batch = ananke_shard::frame::Builder::new(1024);
-                batch.push(RangeId(FIRST_RANGE), &frame.encode());
-                socket
-                    .send(server_addr(1), batch.finish())
-                    .await
-                    .expect("the peer sends");
-            }
-        });
-        sim.run_for(Duration::from_secs(1));
-        let trace = sim.trace();
-        let deliveries: Vec<_> = trace
-            .iter()
-            .filter_map(|record| match record.event {
-                TraceEvent::MessageDelivered { from, to, .. }
-                    if from == server_addr(2) && to == server_addr(1) =>
-                {
-                    Some(record.at)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(deliveries.len(), 2);
-        assert!(deliveries[0] < deliveries[1]);
-        let recovered = trace
-            .iter()
-            .find(|record| {
-                matches!(
-                    record.event,
-                    TraceEvent::RaftRecovered {
-                        server: 1,
-                        range: FIRST_RANGE,
-                        ..
-                    }
-                )
-            })
-            .expect("the receiving range recovered during startup");
-        assert!(
-            deliveries[1] < recovered.at,
-            "the second datagram arrived at {:?}, but both must be queued before recovery at {:?}",
-            deliveries[1],
-            recovered.at
-        );
-        for (term, arrival) in [101, 102].into_iter().zip(deliveries) {
-            let change = trace.iter().find(|record| matches!(record.event,
-                TraceEvent::RaftTerm { server: 1, range: FIRST_RANGE, term: seen, received: Some(_), .. } if seen == term
-            )).expect("the peer's append raised the term");
-            assert_eq!(
-                change.received(),
-                Some(arrival),
-                "term {term} carries its own datagram's receipt"
-            );
-            assert!(
-                arrival < change.decided,
-                "the datagram waited in the inbox during startup"
-            );
-        }
-    }
-
-    /// A node knows by the directory it opens that a re-seed built its engine, so every later
-    /// start knows it, and so does every placeholder made there (SHARD.md §5). Server 2 sends
-    /// the node appends of a range that the node holds no replica of, through three lives of
-    /// the node. In the first nothing was lost, and the answers carry no re-seeded mark. The
-    /// second start is refused and re-seeds, and the third opens what the re-seed built. The
-    /// answers of both carry the mark: the engine that is gone may have held a replica of the
-    /// range, and that one may have voted.
-    // D-212: a re-seeded follower counts behind a fence.
-    #[test]
-    fn a_placeholder_keeps_the_mark_of_its_nodes_loss_over_a_restart() {
-        const UNHELD: u64 = FIRST_RANGE + RANGES;
-        let mut sim = Sim::new(SimConfig::new(7));
-        let node = sim.add_node();
-        let peer = sim.add_node();
-        let env = sim.env(peer);
-        env.clone().spawn("server 2", async move {
-            let socket = env
-                .net()
-                .bind(server_addr(2))
-                .await
-                .expect("the peer binds");
-            loop {
-                env.clock().sleep(Duration::from_millis(20)).await;
-                let frame = ananke_raft::Frame {
-                    from: ServerId(2),
-                    message: ananke_raft::Message::AppendEntries {
-                        term: 3,
-                        prev_index: 11,
-                        prev_term: 2,
-                        entries: Vec::new(),
-                        commit: 11,
-                        sent: 0,
-                        settled: false,
-                    },
-                };
-                let mut batch = ananke_shard::frame::Builder::new(1024);
-                batch.push(RangeId(UNHELD), &frame.encode());
-                // The node is down between its lives, and nothing hears it then.
-                let _ = socket.send(server_addr(1), batch.finish()).await;
-            }
-        });
-        let mut lives = Vec::new();
-        for lost in [false, true, false] {
-            let from = sim.trace_len();
-            let env = sim.env(node);
-            env.clone().spawn("node", async move {
-                if lost {
-                    mark_store_lost(&env, Path::new(DIR), "the test lost this store")
-                        .await
-                        .expect("the mark is written");
-                }
-                let config = server_config(
-                    1,
-                    Variants::default(),
-                    NodeVariants::correct(),
-                    RangeVariants::correct(),
-                );
-                let _ = ananke_shard::server::run(env, config).await;
-            });
-            sim.run_for(Duration::from_millis(600));
-            let records = sim.trace_from(from);
-            let marks: BTreeSet<bool> = records
-                .iter()
-                .filter_map(|record| match &record.event {
-                    TraceEvent::MessageSent {
-                        from, to, payload, ..
-                    } if (*from, *to) == (server_addr(1), server_addr(2)) => {
-                        Some(raft::messages_of(payload))
-                    }
-                    _ => None,
-                })
-                .flatten()
-                .filter_map(|(range, message)| match message {
-                    ananke_raft::Message::AppendEntriesResponse {
-                        success: false,
-                        refused: true,
-                        reseeded,
-                        ..
-                    } if range == UNHELD => Some(reseeded),
-                    _ => None,
-                })
-                .collect();
-            lives.push((refusal(&records).refusals, marks));
-            sim.crash(node);
-            sim.restart(node);
-        }
-        assert_eq!(
-            lives,
-            [
-                (0, BTreeSet::from([false])),
-                (1, BTreeSet::from([true])),
-                (0, BTreeSet::from([true])),
-            ]
-        );
-        let records = sim.trace();
-        crate::raft_checks(&records, NODES, Variants::default()).expect("checks 1 to 4");
-        ananke_raft::invariants::no_vote_after_a_loss(crate::traced(&records))
-            .expect("no vote after the loss");
-    }
 
     #[test]
     fn the_map_puts_two_keys_in_each_of_four_contiguous_ranges() {

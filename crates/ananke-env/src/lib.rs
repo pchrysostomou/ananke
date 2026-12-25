@@ -50,7 +50,7 @@ pub use rng::Rng;
 pub use task::{TaskHandle, TaskId};
 pub use time::{Instant, WallTime, WallTimeOutOfRange};
 pub use trace::{
-    ApplyEffect, ClientOp, ClientResult, CollectionRefusal, Decision, DirEntryOp, DropReason,
-    MessageId, MetaDescriptor, MismatchAt, RangeCause, RangeRemovedCause, RangeState,
-    RebalancePhase, RecoveredAs, RemovalKept, StartOver, TraceEvent, WalStop, WalStopReason,
+    ApplyEffect, ClientOp, ClientResult, Decision, DirEntryOp, DropReason, MessageId,
+    MetaDescriptor, MismatchAt, RangeCause, RangeRemovedCause, RangeState, RebalancePhase,
+    RecoveredAs, StartOver, TraceEvent, WalStop, WalStopReason,
 };

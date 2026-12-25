@@ -13,7 +13,6 @@ use std::task::{Wake, Waker};
 
 use moirae_sched::{Pcg32, Policy, Scheduler, stream};
 
-use super::clock::NodeClock;
 use super::fs::NodeFs;
 use super::net::Fabric;
 use super::rng::SimRng;
@@ -53,7 +52,8 @@ impl Shared {
 }
 
 pub(super) struct Node {
-    pub(super) clock: NodeClock,
+    pub(super) skew_nanos: i64,
+    pub(super) drift_ppm: i64,
     /// The node's protocol stream, `n{id}/protocol` (D-017).
     pub(super) protocol: SimRng,
     /// The node's scheduling stream, `n{id}/sched`; what `race` draws from (D-017).
@@ -93,11 +93,6 @@ pub(super) struct State {
     pub(super) tasks: BTreeMap<TaskId, Task>,
     runnable: Vec<TaskId>,
     queued: BTreeSet<TaskId>,
-    /// The nodes whose process stands still ([`super::Sim::pause`]), each with the tasks that
-    /// were woken and wait for it, in the order they were woken. They are `queued` as the
-    /// runnable ones are.
-    // D-215
-    paused: BTreeMap<NodeId, Vec<TaskId>>,
     timers: BTreeMap<(Instant, u64), Waker>,
     pub(super) nodes: BTreeMap<NodeId, Node>,
     pub(super) fabric: Fabric,
@@ -124,7 +119,6 @@ impl State {
             tasks: BTreeMap::new(),
             runnable: Vec::new(),
             queued: BTreeSet::new(),
-            paused: BTreeMap::new(),
             timers: BTreeMap::new(),
             nodes: BTreeMap::new(),
             fabric: Fabric::default(),
@@ -189,7 +183,7 @@ impl State {
         if let Some(rng) = self.nodes.get(&node).and_then(|n| n.ranges.get(&range)) {
             return rng.clone();
         }
-        let rng = self.fresh_range_stream(node, range);
+        let rng = self.node_stream(node, &format!("r{range}/protocol"));
         self.nodes
             .get_mut(&node)
             .unwrap_or_else(|| panic!("unknown node {node}"))
@@ -198,20 +192,26 @@ impl State {
         rng
     }
 
-    pub(super) fn fresh_range_stream(&self, node: NodeId, range: u64) -> SimRng {
-        self.node_stream(node, &format!("r{range}/protocol"))
-    }
-
     // --- node clocks -----------------------------------------------------------------
 
     /// What `node`'s clock reads when global virtual time is `global`.
     pub(super) fn node_time(&self, node: NodeId, global: Instant) -> Instant {
-        self.nodes[&node].clock.reads(global)
+        let n = &self.nodes[&node];
+        let g = i128::from(global.as_nanos());
+        let t = g + (g * i128::from(n.drift_ppm)).div_euclid(1_000_000) + i128::from(n.skew_nanos);
+        Instant::from_nanos(u64::try_from(t.clamp(0, i128::from(u64::MAX))).unwrap_or(u64::MAX))
     }
 
     /// The earliest global time at which `node`'s clock reads at least `local`.
     pub(super) fn global_time(&self, node: NodeId, local: Instant) -> Instant {
-        self.nodes[&node].clock.is_read_at(local)
+        let n = &self.nodes[&node];
+        let t = i128::from(local.as_nanos()) - i128::from(n.skew_nanos);
+        if t <= 0 {
+            return Instant::ZERO;
+        }
+        let den = 1_000_000 + i128::from(n.drift_ppm);
+        let g = (t * 1_000_000 + den - 1) / den;
+        Instant::from_nanos(u64::try_from(g.min(i128::from(u64::MAX))).unwrap_or(u64::MAX))
     }
 
     // --- tasks -----------------------------------------------------------------------
@@ -246,44 +246,10 @@ impl State {
         id
     }
 
-    /// Queues `id` to be polled, once however often it is woken. A task of a node that
-    /// stands still waits until the node runs again.
     pub(super) fn make_runnable(&mut self, id: TaskId) {
-        let Some(node) = self.tasks.get(&id).map(|task| task.node) else {
-            return;
-        };
-        if !self.queued.insert(id) {
-            return;
+        if self.tasks.contains_key(&id) && self.queued.insert(id) {
+            self.runnable.push(id);
         }
-        match self.paused.get_mut(&node) {
-            Some(waiting) => waiting.push(id),
-            None => self.runnable.push(id),
-        }
-    }
-
-    /// Stops `node`'s process: whatever it would run now waits. Whether it ran until now.
-    // D-215
-    pub(super) fn pause(&mut self, node: NodeId) -> bool {
-        if self.paused.contains_key(&node) {
-            return false;
-        }
-        let (waiting, runnable) = std::mem::take(&mut self.runnable)
-            .into_iter()
-            .partition(|id| self.tasks.get(id).is_some_and(|task| task.node == node));
-        self.runnable = runnable;
-        self.paused.insert(node, waiting);
-        true
-    }
-
-    /// Lets `node`'s process run again, with everything that woke meanwhile runnable, in the
-    /// order it woke. Whether it stood still until now.
-    // D-215
-    pub(super) fn resume(&mut self, node: NodeId) -> bool {
-        let Some(waiting) = self.paused.remove(&node) else {
-            return false;
-        };
-        self.runnable.extend(waiting);
-        true
     }
 
     /// Asks the policy which runnable task polls next (D-016).

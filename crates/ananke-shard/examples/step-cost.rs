@@ -174,7 +174,6 @@ fn heartbeat(term: u64, prev: Index, prev_term: u64) -> Message {
         entries: Vec::new(),
         commit: prev,
         sent: 0,
-        settled: false,
     }
 }
 
@@ -189,7 +188,6 @@ fn response(term: u64, prev: Index, matched: Index) -> Message {
         local: 0,
         incarnation: 1,
         refused: false,
-        reseeded: false,
     }
 }
 

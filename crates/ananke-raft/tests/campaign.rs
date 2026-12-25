@@ -1,4 +1,4 @@
-//! `Input::Campaign` (SHARD.md §5, Q21; D-100): a follower with no leader
+//! `Input::Campaign` (SHARD.md §5, Q21; PROPOSED D-100): a follower with no leader
 //! pre-votes at once and again every heartbeat interval until it hears from a leader
 //! or its own timer fires, and a pre-vote changes no term.
 
@@ -51,7 +51,6 @@ fn a_campaign_pre_votes_now_and_every_heartbeat_interval_until_a_leader_is_heard
         entries: Vec::new(),
         commit: 0,
         sent: 0,
-        settled: false,
     };
     core.step(Input::Message {
         from: ServerId(2),
@@ -78,7 +77,6 @@ fn a_campaign_does_nothing_for_a_server_that_knows_a_leader_or_cannot_win() {
             entries: Vec::new(),
             commit: 0,
             sent: 0,
-            settled: false,
         },
         now: 0,
     });
@@ -87,8 +85,7 @@ fn a_campaign_does_nothing_for_a_server_that_knows_a_leader_or_cannot_win() {
         0,
         "a leader is known"
     );
-    // Its configuration leaves this server out, and nothing in its log is uncommitted, so it
-    // campaigns for nothing (D-213).
+    // A learner is not a voter and campaigns for nothing.
     let mut learner = Raft::new(ServerId(9), members, config(), 7);
     assert_eq!(pre_votes(&learner.step(Input::Campaign)), 0);
     assert_eq!(learner.role(), Role::Follower);

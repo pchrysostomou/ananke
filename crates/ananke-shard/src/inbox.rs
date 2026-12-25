@@ -71,12 +71,10 @@
 //! Q41's, a later stage's.
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use ananke_env::Decision;
 use ananke_raft::message::Message;
 use ananke_raft::types::ServerId;
 
@@ -286,20 +284,14 @@ mod slots {
 
 use slots::{Pair, Slots};
 
-/// A message that arrived on the node's socket, with the range it is about, what it
-/// cost the node to receive it and when the `net` task received it.
+/// A message that arrived on the node's socket, with the range it is about and what
+/// it cost the node to receive it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Received {
     /// The range the message is about (Q10).
     pub range: RangeId,
-    /// The sender, as its Raft frame names it.
+    /// The sender.
     pub from: ServerId,
-    /// The transport sender of the frame the message came in: the address `recv`
-    /// returned with it (D-015), and never one a Raft frame carries. A placeholder's
-    /// rejection goes back to it where the node holds no route to `from` (SHARD.md §5;
-    /// D-180). Nothing else reads it, and no other send is addressed by it.
-    // D-180
-    pub sender: SocketAddr,
     /// The message.
     pub message: Message,
     /// The frame bytes it occupied — its tag, its own length, and for the first
@@ -308,38 +300,24 @@ pub struct Received {
     // PROPOSED(D-072): the bound is in wire bytes, not in live heap; see the module
     // documentation.
     pub bytes: usize,
-    /// When the `net` task received the frame the message came in, a decision stamp
-    /// taken as the frame came off the socket and before the message was admitted
-    /// (D-047): the receipt a term change records (D-050). The message may then wait
-    /// here — behind the node's start, a round's flush or a held core — and the round
-    /// that drains it is later by that wait, so the stamp is carried and not taken
-    /// again where the message is stepped.
-    // PROPOSED(D-118): the inbox carries the `net` task's receipt stamp, D-073's owed
-    // half (D-073, item 4).
-    pub received: Decision,
 }
 
 impl Received {
-    /// A message off the wire: `sender` is the address `recv` returned for the frame it
-    /// came in, and `received` the `net` task's stamp for that frame.
-    // PROPOSED(D-118)
-    // D-180: and the frame's sender.
-    #[must_use]
-    pub fn stamped(tagged: Tagged, sender: SocketAddr, received: Decision) -> Self {
-        Self {
-            range: tagged.range,
-            from: tagged.frame.from,
-            sender,
-            message: tagged.frame.message,
-            bytes: tagged.bytes,
-            received,
-        }
-    }
-
     /// What this message is indexed under if it is a heartbeat, and nothing if it is
     /// not.
     fn heartbeat(&self) -> Option<(Pair, usize)> {
         is_heartbeat(&self.message).then_some(((self.from, self.range), self.bytes))
+    }
+}
+
+impl From<Tagged> for Received {
+    fn from(tagged: Tagged) -> Self {
+        Self {
+            range: tagged.range,
+            from: tagged.frame.from,
+            message: tagged.frame.message,
+            bytes: tagged.bytes,
+        }
     }
 }
 
@@ -681,27 +659,8 @@ mod tests {
 
     use super::*;
     use crate::frame::{Builder, HEADER_LEN, TAG_LEN, decode};
-    use ananke_env::Environment;
-    use ananke_env::sim::{Sim, SimConfig};
     use ananke_raft::message::Frame;
     use ananke_raft::types::{Entry, Payload};
-
-    /// A receipt stamp, at the start of a simulation of its own: the inbox carries the
-    /// stamp and never reads it, so every message here carries this one.
-    fn stamp() -> Decision {
-        static STAMP: std::sync::OnceLock<Decision> = std::sync::OnceLock::new();
-        *STAMP.get_or_init(|| {
-            let mut sim = Sim::new(SimConfig::new(0));
-            let node = sim.add_node();
-            sim.env(node).decision()
-        })
-    }
-
-    /// The transport sender every message here carries: the inbox carries it and never
-    /// reads it.
-    fn sender() -> SocketAddr {
-        SocketAddr::from(([10, 0, 0, 1], 7000))
-    }
 
     /// A message of `bytes` bytes against the bound, tagged `range`: neither a
     /// heartbeat nor a carrier, which is the ordinary arrival the bound is about.
@@ -709,10 +668,8 @@ mod tests {
         Received {
             range: RangeId(range),
             from: ServerId(1),
-            sender: sender(),
             message: Message::TimeoutNow { term },
             bytes,
-            received: stamp(),
         }
     }
 
@@ -721,7 +678,6 @@ mod tests {
         Received {
             range: RangeId(range),
             from: ServerId(from),
-            sender: sender(),
             message: Message::AppendEntries {
                 term: 3,
                 prev_index: 7,
@@ -729,10 +685,8 @@ mod tests {
                 entries: Vec::new(),
                 commit: 6,
                 sent: 123_456_789,
-                settled: false,
             },
             bytes,
-            received: stamp(),
         }
     }
 
@@ -742,7 +696,6 @@ mod tests {
         Received {
             range: RangeId(range),
             from: ServerId(from),
-            sender: sender(),
             message: Message::AppendEntries {
                 term: 3,
                 prev_index: 7,
@@ -754,10 +707,8 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
-                settled: false,
             },
             bytes,
-            received: stamp(),
         }
     }
 
@@ -845,7 +796,6 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
-                settled: false,
             },
         };
         let cost = HEADER_LEN + TAG_LEN + frame.encode().len();
@@ -853,14 +803,11 @@ mod tests {
             "an AppendEntries carrying {command} bytes costs {cost} against a bound of {bound}"
         );
         assert!(cost > bound, "{cost} is over the whole bound of {bound}");
-        let received = stamp();
         let big = || Received {
             range: RangeId(9),
             from: ServerId(1),
-            sender: sender(),
             message: frame.message.clone(),
             bytes: cost,
-            received,
         };
         // A thousand retransmissions into an inbox that is empty each time: a
         // thousand admissions, not the thousand refusals refusing the arrival gives.
@@ -926,19 +873,15 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
-                settled: false,
             },
         };
         let cost = HEADER_LEN + TAG_LEN + frame.encode().len();
         assert!(cost > bound, "{cost} is over the whole bound of {bound}");
-        let received = stamp();
         let big = || Received {
             range: RangeId(9),
             from: ServerId(1),
-            sender: sender(),
             message: frame.message.clone(),
             bytes: cost,
-            received,
         };
 
         // The node holds 64 bytes of 16 384 — far under the bound, but not nothing,
@@ -1343,7 +1286,6 @@ mod tests {
                 entries: vec![entry(index)],
                 commit: 6,
                 sent: 1,
-                settled: false,
             },
         };
         let mut builder = Builder::new(ananke_env::MAX_FRAME_LEN);
@@ -1370,7 +1312,7 @@ mod tests {
         let inbox = Inbox::new(room);
         let admitted: Vec<_> = messages
             .into_iter()
-            .map(|tagged| inbox.admit(Received::stamped(tagged, sender(), stamp())))
+            .map(|tagged| inbox.admit(Received::from(tagged)))
             .collect();
         assert!(admitted[0].is_admitted());
         assert!(admitted[1].is_admitted());

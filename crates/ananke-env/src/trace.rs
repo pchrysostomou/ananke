@@ -3,7 +3,6 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -385,11 +384,6 @@ pub enum TraceEvent {
         first_seq: u64,
         /// The highest sequence number it held.
         max_seq: u64,
-        /// The smallest key the manifest says it held: what attributes the loss to the
-        /// ranges whose keys it covers (#45; D-113).
-        first_key: Bytes,
-        /// The largest.
-        last_key: Bytes,
         /// What was wrong with it.
         reason: &'static str,
     },
@@ -542,9 +536,10 @@ pub enum TraceEvent {
         // PROPOSED(D-069): `key` and `effect` on `RaftApply`.
         effect: ApplyEffect,
     },
-    /// The membership in force on a server (RAFT.md §1). A configuration entry
-    /// was appended, a truncation reverted to an earlier configuration, or
-    /// startup or snapshot install restored the core's effective membership.
+    /// A Raft configuration entry took effect on a server (RAFT.md §1): appended
+    /// to its log, restored at a restart, or re-stated after a truncation
+    /// reverted to an earlier entry. The membership in force is the latest
+    /// configuration entry in the log, committed or not.
     RaftConfig {
         /// The server.
         server: u64,
@@ -552,8 +547,7 @@ pub enum TraceEvent {
         /// group and every replica event carries its id.
         // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
         range: u64,
-        /// The latest retained configuration entry's index, the snapshot floor
-        /// when its configuration is in force, or zero for the initial configuration.
+        /// The configuration entry's index; 0 for the initial configuration.
         index: u64,
         /// The voters, or the old voters while joint.
         old: Vec<u64>,
@@ -609,91 +603,6 @@ pub enum TraceEvent {
         // PROPOSED(D-069)
         applied: u64,
     },
-    /// The range leader served its applied descriptor through a confirmed Raft read (Q31), to
-    /// whoever asked under a client's tag: the operator's record. The answer to a node that
-    /// asks about its own replica is [`TraceEvent::RangeCollectionAnswered`].
-    RangeDescriptorRead {
-        /// The serving leader.
-        server: u64,
-        /// The addressed range.
-        range: u64,
-        /// The index confirmed by the lease or heartbeat round.
-        index: u64,
-        /// Whether the lease confirmed the read.
-        lease: bool,
-        /// The applied index of the engine version that supplied the descriptor.
-        applied: u64,
-        /// The returned generation, or none when this version carries no descriptor.
-        generation: Option<u64>,
-        /// The voters in the returned descriptor.
-        voters: Vec<u64>,
-    },
-    /// The range leader served its applied descriptor to the collector of node `asker`, which
-    /// asks whether the range dropped its replica (SHARD.md §7, Q27). Traced in place of
-    /// `RangeDescriptorRead`, where the read is served and before the answer is sent. Voters
-    /// that leave `asker` out are what it can delete that replica on, so check 14 asks of every
-    /// one of these what the leader held then.
-    // D-166
-    RangeCollectionAnswered {
-        /// The serving leader.
-        server: u64,
-        /// The range asked about.
-        range: u64,
-        /// The node whose collector asked.
-        asker: u64,
-        /// The read's number. A run's reads are numbered from the nonce its `RangesRestated`
-        /// states, the first with the number after it, so this says which run of `asker` the
-        /// answer is for.
-        seq: u64,
-        /// The index confirmed by the lease or heartbeat round.
-        index: u64,
-        /// Whether the lease confirmed the read.
-        lease: bool,
-        /// The applied index of the engine version that supplied the descriptor.
-        applied: u64,
-        /// The returned generation, or none when this version carries no descriptor.
-        generation: Option<u64>,
-        /// The voters in the returned descriptor.
-        voters: Vec<u64>,
-    },
-    /// A node refused the descriptor read of `asker`'s collector, or took back one it had
-    /// admitted: the asker hears `NotLeader`, naming nobody (SHARD.md §7, Q27). A core that does
-    /// not lead refuses such a read at its step as it does any other, and that is not one of
-    /// these.
-    // D-166
-    RangeCollectionRefused {
-        /// The refusing server.
-        server: u64,
-        /// The range asked about.
-        range: u64,
-        /// The node the read names as its asker.
-        asker: u64,
-        /// Why.
-        cause: CollectionRefusal,
-    },
-    /// A node holds the core of its own replica, which it is about to delete on a leader's
-    /// answer that the range dropped it (SHARD.md §7, Q27). A held core takes no tick, no
-    /// message and no request. The hold ends at the replica's `RangeRemoved`, at its
-    /// [`TraceEvent::RangeCollectionReleased`], or where the node stops, which has neither
-    /// record: at a crash, or on an error, such as a deletion that quiesces the engine. No other
-    /// record says when it began: the answer comes before it and may be followed by none.
-    // D-166
-    RangeCollectionHeld {
-        /// The server.
-        server: u64,
-        /// The range whose replica it holds.
-        range: u64,
-    },
-    /// A node let the hold of a collection go with nothing deleted: something had changed since
-    /// the leader's answer, or the mark or the deletion failed. The core goes on from where it
-    /// stood.
-    // D-166
-    RangeCollectionReleased {
-        /// The server.
-        server: u64,
-        /// The range whose replica it held.
-        range: u64,
-    },
     /// A Raft leader's drift guard stopped trusting a follower's promise (RAFT.md
     /// §1): the follower's clock moved against the leader's by more than the bound.
     RaftLeaseRevoked {
@@ -730,10 +639,9 @@ pub enum TraceEvent {
         range: u64,
         /// The term it led.
         term: u64,
-        /// The followers that answered in the window and were not counted: those that
-        /// answered only as refused servers, with no chunk of the leader's re-seed stream
-        /// to them acknowledged in it (D-049), and re-seeded ones whose fence was not
-        /// committed yet (D-212). Empty when no answer went uncounted.
+        /// The followers that answered in the window only as refused servers, with
+        /// no chunk of the leader's re-seed stream to them acknowledged in it, and
+        /// so were not counted (D-049); empty when no answer went uncounted.
         uncounted: Vec<u64>,
     },
     /// A Raft server started on what its store held: the term, the applied index
@@ -815,36 +723,6 @@ pub enum TraceEvent {
         /// The reads it holds registered now, more than it ever held before.
         outstanding: u64,
     },
-    /// A leader's reads changed sides, at an answer that showed it (RAFT.md §1): it and
-    /// the followers able to confirm a read stopped, or started again, to form a majority
-    /// of every voter set in force. A follower is able unless its latest AppendEntries
-    /// answer echoed 0. Traced too where the answer dropped reads with no change of side.
-    // D-129: a leader refuses a read it can never confirm.
-    RaftReadsConfirmable {
-        /// The leader.
-        server: u64,
-        /// The range the replica is of.
-        range: u64,
-        /// The leader's term.
-        term: u64,
-        /// Whether the leader can confirm a read now.
-        confirmable: bool,
-        /// The follower whose answer showed it.
-        follower: u64,
-        /// The pending unconfirmed reads this answer dropped.
-        dropped: u64,
-    },
-    /// A leader refused a read no round can ever confirm: no lease held, and it and the
-    /// followers able to confirm form no majority of some voter set in force (RAFT.md §1).
-    // D-129: a leader refuses a read it can never confirm.
-    RaftReadRefused {
-        /// The leader.
-        server: u64,
-        /// The range the replica is of.
-        range: u64,
-        /// The leader's term.
-        term: u64,
-    },
     /// One replica of a node whose shared engine was refused whole (Q15; SHARD.md
     /// §11, storage 8, §12's "A loss in the shared engine").
     ///
@@ -912,9 +790,8 @@ pub enum TraceEvent {
     },
     /// A Raft server that refused to start on a store that lost state is running in
     /// re-seed mode, or serving on a store a re-seed rebuilt (RAFT.md §3): it
-    /// replicates and applies, and counts for commit majorities once its leader has
-    /// committed a fence behind the loss ([`TraceEvent::RaftFenced`]), but grants no vote
-    /// and no pre-vote and makes no lease promise for the rest of its life on that
+    /// replicates, applies and counts for commit majorities, but grants no vote and
+    /// no pre-vote and makes no lease promise for the rest of its life on that
     /// store, because the lost state may have included a vote.
     RaftReseeded {
         /// The server.
@@ -923,40 +800,6 @@ pub enum TraceEvent {
         /// group and every replica event carries its id.
         // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
         range: u64,
-    },
-    /// A Raft leader put a fence behind a follower's loss (RAFT.md §1): the follower
-    /// answered with the re-seeded mark, so the store it lost may have voted for a candidate
-    /// that has not taken office yet. The leader appends a no-op at `index` in the same step,
-    /// traced after this, and counts the follower in no majority until that entry is
-    /// committed without it. Once for a leader's term and a follower, and once more for a
-    /// server that a change of the voters brings back.
-    // D-212: a re-seeded follower counts behind a fence.
-    RaftFenced {
-        /// The leader.
-        server: u64,
-        /// The range the replica is of (SHARD.md §8).
-        range: u64,
-        /// The leader's term.
-        term: u64,
-        /// The follower whose loss it is.
-        follower: u64,
-        /// The index of the leader's no-op.
-        index: u64,
-    },
-    /// A replica on a store a re-seed built took its leader's word that its loss is settled
-    /// (RAFT.md §1): the fence behind the loss is committed, so the vote that the lost store
-    /// may have given can elect nobody any more. The word is durable with the replica's
-    /// quarantine mark, and its answers carry the re-seeded mark no more. It stays
-    /// quarantined. Traced once the word is durable, so at most once for a store. A restart
-    /// does not state it again.
-    // D-212: a re-seeded follower counts behind a fence.
-    RaftReseedSettled {
-        /// The server.
-        server: u64,
-        /// The range the replica is of (SHARD.md §8).
-        range: u64,
-        /// The term of the leader that said so.
-        term: u64,
     },
     /// A receiver told a sender to start its snapshot stream over (RAFT.md:203-212),
     /// and **why**.
@@ -1009,72 +852,6 @@ pub enum TraceEvent {
         /// the kept tail's length and nothing else (D-083).
         log_keys: u64,
     },
-    /// The keys that a node reads, behind an install onto a replica, in the part of the range's
-    /// span that the install gave up: the switch replaced the span that the range had, and the
-    /// snapshot's is less. `RaftSnapshotState` beside it is of the snapshot's span alone. Traced
-    /// only where there is such a key.
-    ///
-    /// **Decided where the engine numbered the switch** (D-047). The keys are of two kinds, by the
-    /// number of the write that the engine serves each from. An older one is a key that the
-    /// switch left. A newer one was written since. It is not the install's if another range's
-    /// entry wrote it, and SHARD.md §8's check 24 asks that.
-    // D-216
-    RaftSnapshotLeft {
-        /// The server.
-        server: u64,
-        /// The range.
-        range: u64,
-        /// The snapshot's last index.
-        last_index: u64,
-        /// That entry's term.
-        last_term: u64,
-        /// The keys, as the engine holds them and in order, whose write is numbered no later than
-        /// the switch and the repair that it carried.
-        older: Vec<Bytes>,
-        /// Those whose write is numbered after that.
-        newer: Vec<Bytes>,
-    },
-    /// A range's live install let the range's hold go with no replica restored
-    /// (D-066): the install was abandoned (the staged bytes unusable, the snapshot
-    /// overlapping, the store caught up, the stream gone) or its switch rebuilt no
-    /// replica, and the range goes on with the core it had, which now steps the work
-    /// held meanwhile.
-    ///
-    /// Traced by the node's `raft` task where it lets the hold go, and **decided at the
-    /// install's decision**, the step that took the hold (D-047). So the one record
-    /// carries both ends of the hold: its decision time is where the core stopped
-    /// taking ticks and its durability time where it took them again. A hold that ends
-    /// in a switch says the same with two records, the switch's completion
-    /// (`RaftSnapshot`, decided at the hold) and the restored replica's
-    /// `RaftRecovered`. Without this record a hold that ended with no switch could not
-    /// be told from a core that was running.
-    // PROPOSED(D-134): a hold let go with no switch is traced.
-    RaftSnapshotReleased {
-        /// The server.
-        server: u64,
-        /// The range whose hold was let go.
-        range: u64,
-    },
-    /// A job of a range waited on its node for the range's install or its collection, or the
-    /// install for a job, and the one that waited goes on (SHARD.md §5). The node's `apply` task
-    /// holds the range for each job of it, an entry, a take or a record. Its `snapshot` task holds
-    /// it from the install's last look at the store until the replica that the switch built is in
-    /// place, and for the whole of a collection. The two never run together. A collection waits
-    /// for no job: it is given up. An install into a placeholder that waits says nothing.
-    ///
-    /// Traced where the wait ended, and **decided where it began** (D-047), so the one record
-    /// says how long it was. Where the range was free nothing is traced, so a run in which the
-    /// two never meet has no such record.
-    // D-220
-    RaftSwitchWaited {
-        /// The server.
-        server: u64,
-        /// The range that was held.
-        range: u64,
-        /// Whether the install waited, for a job. If not, a job waited, for the install or for a
-        /// collection of the range.
-        install: bool,
-    },
     /// A snapshot stream was resumed (RAFT.md §1): the sender re-sent from the last
     /// acknowledged offset of the last file after loss, rather than from zero.
     RaftSnapshotResumed {
@@ -1088,20 +865,6 @@ pub enum TraceEvent {
         to: u64,
         /// The offset within the current file the stream resumed from.
         offset: u64,
-    },
-    /// A leader gave a snapshot stream up on RAFT.md's resend bound: the chunk outstanding
-    /// on it fell due once more than the bound allows with no answer from the follower
-    /// since it was last answered, and the stream ends without asking for a fresh take.
-    /// It is the bound reached, and on a receiver that answers what it holds it means the
-    /// follower went silent or the network lost every exchange in that time.
-    // PROPOSED(D-127): the resend bound's give-up is traced.
-    RaftSnapshotGaveUp {
-        /// The leader.
-        server: u64,
-        /// The range.
-        range: u64,
-        /// The follower.
-        to: u64,
     },
     /// A Raft server adopted a completed snapshot install at its start (RAFT.md
     /// §1): the staged store was copied into the server's store directory and
@@ -1178,14 +941,11 @@ pub enum TraceEvent {
     },
     /// A leader's stream to a follower was answered `Overlaps` (SHARD.md §5's overlap
     /// rule, Q27): the follower's node holds another initialised replica the snapshot's
-    /// span overlaps, so nothing was installed. Or the follower's node has left the range,
-    /// and the snapshot is from before that (SHARD.md §7). The follower's own
-    /// [`TraceEvent::RaftSnapshotStartOver`] says which. The leader ends the stream here and
+    /// span overlaps, so nothing was installed. The leader ends the stream here and
     /// streams again after a minimum election timeout
     /// ([`TraceEvent::RaftSnapshotRestream`]); nothing is counted against RAFT.md's
     /// restart bound.
-    // D-110: the leader's half of the overlap rule.
-    // D-211: and of the rule on a node that comes back.
+    // PROPOSED(D-110): the leader's half of the overlap rule.
     RaftSnapshotOverlapped {
         /// The leader.
         server: u64,
@@ -1198,12 +958,10 @@ pub enum TraceEvent {
     },
     /// The minimum election timeout after a [`TraceEvent::RaftSnapshotOverlapped`] has
     /// passed and the leader lets its range's core stream again: from a fresh take
-    /// when `retake`, because the checkpoint predates the range's last split, merge or change
-    /// of voters and only a newer snapshot can stop overlapping, or can be from after the
-    /// follower's removal, and otherwise from the same checkpoint, the overlap being the
-    /// receiver's to clear (SHARD.md §5, Q27; §7).
-    // D-110: the leader's half of the overlap rule.
-    // D-211: and of the rule on a node that comes back.
+    /// when `retake`, because the checkpoint predates the range's last split or merge
+    /// and only a newer snapshot can stop overlapping, and otherwise from the same
+    /// checkpoint, the overlap being the receiver's to clear (SHARD.md §5, Q27).
+    // PROPOSED(D-110): the leader's half of the overlap rule.
     RaftSnapshotRestream {
         /// The leader.
         server: u64,
@@ -1231,9 +989,8 @@ pub enum TraceEvent {
         /// The match index the rise reached.
         matched: u64,
     },
-    /// A leader ended a catch-up round for a learner (SHARD.md §7, thesis §4.2.1). An
-    /// answer with the re-seeded mark ends none, and none ends while the learner's fence is
-    /// open (D-212). The leader is the record's node.
+    /// A leader ended a catch-up round for a learner (SHARD.md §7, thesis §4.2.1).
+    /// The leader is the record's node.
     // PROPOSED(D-069): SHARD.md §8's event, emitted here; the core already does
     // the work it reports.
     RaftLearnerRound {
@@ -1241,15 +998,10 @@ pub enum TraceEvent {
         range: u64,
         /// The learner.
         learner: u64,
-        /// Where the round started from: 0 for the first round, and for a later one
-        /// the match index of the answer that ended the round before it (D-196). 0 again
-        /// where the learner lost its store and its catch-up started over (D-212).
+        /// The learner's match index when the round started.
         from_index: u64,
-        /// The index the round ran to, which the answer that ends the round
-        /// acknowledges: for the first round, the no-op the leader appended when it
-        /// accepted the change; for a later one, the leader's last index when the
-        /// round started (D-196). For a catch-up that started over, the no-op that the
-        /// leader appended for it (D-212).
+        /// The index the round ran to: the leader's last index when it started,
+        /// which the acknowledgement that ends the round covers.
         to_index: u64,
         /// How many of the leader's ticks the round took.
         ticks: u64,
@@ -1307,7 +1059,7 @@ pub enum TraceEvent {
         range: u64,
         /// The index the descriptor took this value at: the apply's. A restatement
         /// and an install do not keep it and carry the replica's applied index here
-        /// too, as `applied` (D-107).
+        /// too, as `applied` (PROPOSED D-107).
         index: u64,
         /// The replica's applied index: the snapshot's last index for an install,
         /// the replica's own at a restatement.
@@ -1327,25 +1079,11 @@ pub enum TraceEvent {
     /// restatement at a start.
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.
-    // D-107: emitted at every start of a node.
+    // PROPOSED(D-107): emitted at every start of a node.
     RangesRestated {
         /// The ranges restated, sorted: every initialised replica the node holds, one
-        /// with a descriptor (D-107).
+        /// with a descriptor (PROPOSED D-107).
         ranges: Vec<u64>,
-        /// The run nonce this start drew (SHARD.md §5, Q17), which every refill the run
-        /// sends carries and every `RangeIdsLeased` granted to the run names: check 18
-        /// holds a split's right half to a block of the run that led it. The run's collection
-        /// reads are numbered from it too, and check 14 reads which run an answer is for
-        /// (D-166).
-        // PROPOSED(D-137): the run stated at the node's start.
-        run: u64,
-        /// Every range that the node has collected a replica of, sorted, with the generation
-        /// at which it was told that it is out: the marks that the start read back (SHARD.md
-        /// §7). No replica of the range is made on the node from a state below that. The
-        /// deletion that a mark was written for may not have happened, and the node may hold
-        /// the range again since. Then it is in `ranges` too.
-        // D-211
-        departed: Vec<(u64, u64)>,
     },
     /// A node made a placeholder for a range it does not hold (SHARD.md §5).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
@@ -1353,25 +1091,6 @@ pub enum TraceEvent {
     RangeReplicaCreated {
         /// The range the placeholder stands for.
         range: u64,
-    },
-    /// A placeholder's rejection of an AppendEntries went back to the transport sender of
-    /// the frame that carried it, because the node holds no route to the leader it
-    /// answers: no address in configuration, and none range 0 registered that the node
-    /// has looked up (SHARD.md §5; D-180). Traced once per such rejection, as it is put in
-    /// the frame that leaves in the same round, and never where a route exists.
-    // D-180
-    PlaceholderRefusalReturned {
-        /// The node whose placeholder rejected the append.
-        server: u64,
-        /// The leader whose append it rejected, as the Raft frame named it. The rejection
-        /// went to the address that frame came from, which `MessageSent` carries.
-        leader: u64,
-        /// The range the placeholder stands for.
-        range: u64,
-        /// The append's term, which the rejection repeats.
-        term: u64,
-        /// The append's previous index, which the rejection repeats.
-        prev_index: u64,
     },
     /// A replica applied a split that took effect (SHARD.md §5).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
@@ -1463,14 +1182,9 @@ pub enum TraceEvent {
         /// The `Unfreeze` entry's index.
         index: u64,
     },
-    /// A replica's state was deleted (SHARD.md §8). Traced where the deletion is durable, right
-    /// after the [`TraceEvent::CurrentSwitched`] of its switch, by the engine that made it. A
-    /// crash can fall between that switch's rename and the sync of its directory, and leave a
-    /// replica gone with no record of it. The node's next [`TraceEvent::RangesRestated`] says
-    /// then that it has left the range.
+    /// A replica's state was deleted (SHARD.md §8).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.
-    // D-167: traced at the switch.
     RangeRemoved {
         /// The range.
         range: u64,
@@ -1480,13 +1194,8 @@ pub enum TraceEvent {
         incarnation: u64,
         /// Why it went.
         cause: RangeRemovedCause,
-        /// What the node keeps of a collected replica, durable before this. A replica that a
-        /// merge ends leaves nothing.
-        // D-211
-        kept: Option<RemovalKept>,
     },
-    /// A replica answered `RangeMismatch` (SHARD.md §3). A node with no replica of the
-    /// range traces [`TraceEvent::RangeUnheldAnswered`] instead (D-195).
+    /// A server answered `RangeMismatch` (SHARD.md §3).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.
     RangeMismatchSent {
@@ -1499,27 +1208,6 @@ pub enum TraceEvent {
         /// Where the mismatch was seen.
         at: MismatchAt,
         /// The descriptors the answer carried, as (range, generation).
-        descriptors: Vec<(u64, u64)>,
-    },
-    /// A node with no replica of `range` answered a client's request for it at receipt
-    /// (SHARD.md §3; D-195): `NotLeader` with no leader while the range is being
-    /// created here, its descriptor or its store in place and its core not yet, and
-    /// otherwise `RangeMismatch` with `descriptors`. A kind of its own beside a replica's
-    /// `RangeMismatchSent`, whose counts it leaves to replicas' refusals.
-    // D-195
-    RangeUnheldAnswered {
-        /// The range asked for.
-        range: u64,
-        /// The client process.
-        client: u64,
-        /// The operation's number within the process.
-        seq: u64,
-        /// Whether the range was being created here, so the answer was `NotLeader`
-        /// with no leader and carried no descriptor.
-        creating: bool,
-        /// The descriptors the `RangeMismatch` carried, as (range, generation): every
-        /// one the node holds, but a subsumed one, whose span contains the key, often
-        /// none, and none for a command that touches no key.
         descriptors: Vec<(u64, u64)>,
     },
     /// A replica of the meta range applied a `MetaUpdate`, and at bootstrap for
@@ -1603,9 +1291,8 @@ pub enum TraceEvent {
     ClientSend {
         /// The client process.
         client: u64,
-        /// The number this send carries. A resend after a replica's `RangeMismatch` raises
-        /// it, and so does a get's resend after any; a write's resend after a node with no
-        /// replica of the range refused it keeps it (Q10, SHARD.md §9; D-195).
+        /// The number this send carries, which a resend after a definite
+        /// `RangeMismatch` raises (Q10, SHARD.md §9).
         seq: u64,
         /// The range it is addressed to.
         range: u64,
@@ -1613,8 +1300,7 @@ pub enum TraceEvent {
         generation: u64,
         /// The server it is sent to.
         to: u64,
-        /// The `seq` of the operation's `ClientInvoke`, which differs from `seq` on a resend
-        /// that raised the number.
+        /// The `seq` of the operation's `ClientInvoke`.
         invoked: u64,
     },
     /// A client received `RangeMismatch` (SHARD.md §8).
@@ -1645,59 +1331,6 @@ pub enum TraceEvent {
     NodeRestarted {
         /// The node.
         node: NodeId,
-    },
-    /// A node's process stands still from now until `NodeResumed` or `NodeCrashed`: none of
-    /// its tasks runs, while its clock goes on, its timers fall due and what its peers send
-    /// waits at its sockets.
-    // D-215
-    NodePaused {
-        /// The node.
-        node: NodeId,
-    },
-    /// A node's process runs again after `NodePaused`.
-    // D-215
-    NodeResumed {
-        /// The node.
-        node: NodeId,
-    },
-    /// Every filesystem operation that a node issues from now on takes between `min` and
-    /// `max`, whatever the run's configuration says.
-    // D-215
-    DiskDelaySet {
-        /// The node.
-        node: NodeId,
-        /// The least time an operation takes.
-        min: Duration,
-        /// The most time an operation takes.
-        max: Duration,
-    },
-    /// A node's clock starts again from zero, as the clock of a process that starts does
-    /// (D-013). Its wall clock runs on.
-    // D-215
-    ClockStarted {
-        /// The node.
-        node: NodeId,
-    },
-    /// The network keeps what is under way from one node to another there until
-    /// `FramesReleased`. What is sent later passes it.
-    // D-215
-    FramesHeld {
-        /// Frames from this node...
-        from: NodeId,
-        /// ...to this node stay under way.
-        to: NodeId,
-        /// How many there are.
-        frames: usize,
-    },
-    /// What the network held from one node to another arrives now.
-    // D-215
-    FramesReleased {
-        /// The sender.
-        from: NodeId,
-        /// The receiver.
-        to: NodeId,
-        /// How many frames arrive.
-        frames: usize,
     },
     /// A symmetric partition began: the groups cannot reach each other, and together
     /// they cover every node.
@@ -1895,19 +1528,11 @@ pub enum StartOver {
     /// The answer is `SnapshotStatus::Overlaps`, not a start-over: the sender ends the
     /// stream, counts nothing against its restart bound, and streams again after a
     /// minimum election timeout, by when the replica it overlapped may have moved on
-    /// (D-110). Until D-110 it was answered `Restart` (#177).
-    // D-109: a placeholder's install is refused where it would overlap.
-    // D-110: and so is an install onto an initialised replica, with an
+    /// (PROPOSED D-110). Until D-110 it was answered `Restart` (#177).
+    // PROPOSED(D-109): a placeholder's install is refused where it would overlap.
+    // PROPOSED(D-110): and so is an install onto an initialised replica, with an
     // answer of its own.
     Overlaps,
-    /// The stream completed, and its snapshot is of a generation below the one at which this
-    /// node was told that it is out of the range (SHARD.md §7), so no replica is made from it.
-    /// Nothing was installed and the staged bytes are cleared. The answer is
-    /// `SnapshotStatus::Overlaps`, because the sender has to do the same: it ends the stream,
-    /// counts nothing, waits, and takes a new checkpoint where the range's generation has moved
-    /// on. This event alone says which of the two it was.
-    // D-211
-    Outdated,
 }
 
 impl StartOver {
@@ -1920,7 +1545,6 @@ impl StartOver {
             StartOver::Unusable => "unusable",
             StartOver::NotHosted => "not-hosted",
             StartOver::Overlaps => "overlaps",
-            StartOver::Outdated => "outdated",
         }
     }
 }
@@ -1933,8 +1557,7 @@ impl StartOver {
 pub enum RangeRemovedCause {
     /// The range was merged into its left neighbour.
     Merged,
-    /// The replica was collected, once its range's leader answered with a committed descriptor
-    /// that leaves the node out (D-033, D-166).
+    /// The replica was collected once its removal committed (D-033).
     Collected,
 }
 
@@ -1945,56 +1568,6 @@ impl RangeRemovedCause {
         match self {
             RangeRemovedCause::Merged => "merged",
             RangeRemovedCause::Collected => "collected",
-        }
-    }
-}
-
-/// What a node keeps of a replica that it collected (SHARD.md §7): the `kept` of
-/// [`TraceEvent::RangeRemoved`].
-// D-211
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RemovalKept {
-    /// The number of the answer that told the node it was out: the `seq` of the
-    /// [`TraceEvent::RangeCollectionAnswered`] that a leader traced for this node.
-    pub seq: u64,
-    /// The generation of the descriptor in that answer. The node makes no replica of the range
-    /// from a state below it.
-    pub excluded_at: u64,
-    /// The last term that the replica stood in. The next one starts in no lower term.
-    pub term: u64,
-    /// Its vote in that term. The next one gives no other in it.
-    pub vote: Option<u64>,
-}
-
-/// Why a node refused a silent replica's descriptor read (SHARD.md §7, Q27): the `cause` of
-/// [`TraceEvent::RangeCollectionRefused`]. The asker hears the same whatever it is, and asks
-/// again after another ten timeouts.
-// D-166
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-pub enum CollectionRefusal {
-    /// The leader's configuration in force names the asker, on either side of it while it
-    /// is joint.
-    Named,
-    /// The leader's change in flight names the asker: it is one of the learners the change
-    /// adds, and no entry of the log names it yet.
-    InChange,
-    /// The leader had admitted the read and still held it when a change of the range was
-    /// asked, whomever that change names.
-    Voided,
-    /// The request does not carry the asker's collection client.
-    Mismatch,
-}
-
-impl CollectionRefusal {
-    /// The name the moirae bridge writes.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CollectionRefusal::Named => "named",
-            CollectionRefusal::InChange => "in-change",
-            CollectionRefusal::Voided => "voided",
-            CollectionRefusal::Mismatch => "mismatch",
         }
     }
 }

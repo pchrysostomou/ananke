@@ -18,11 +18,7 @@
 //!   tick, stepping the core once per event and executing every output in order,
 //!   awaiting a [`Output::Persist`] before the sends that follow it. That order is
 //!   the persistence discipline of Figure 2; [`Variant::SendBeforePersist`] is the
-//!   server that breaks it. If the loop is late, after a persist that took long or a time
-//!   in which the process did not run, an append of the core's own term or of a later one
-//!   waits until the ticks that were due when the loop took it are stepped, all but one
-//!   ([`crate::ticker`], D-215); [`Variant::LateTicksAfterMessages`] is the server that lets
-//!   no append wait.
+//!   server that breaks it.
 //! - `net` receives frames, decodes, and puts messages on the inbox, which is bounded:
 //!   a full inbox drops the oldest heartbeat first, then the oldest message of the
 //!   same kind from the same sender as the one arriving, which a newer one
@@ -126,7 +122,6 @@ use crate::store::{
     Damage, FIRST_INCARNATION, KeyPrefix, LostState, RaftStore, Recovered, SnapshotRecord,
     mark_store, mark_store_lost, refuse_lost_store,
 };
-use crate::ticker::Ticker;
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 
 /// What one server needs to run.
@@ -921,11 +916,6 @@ async fn incarnation<E: Environment>(
         recovered.log,
         quarantined,
     );
-    // D-212: the word that a re-seeded store's loss is settled belongs to the store, so a
-    // restart keeps it and an adopted install brings it back.
-    if recovered.settled {
-        core.settle();
-    }
     let applied = store.applied();
     core.step(Input::Applied(applied));
     let jobs: Queue<Job> = Queue::new();
@@ -1077,33 +1067,16 @@ async fn incarnation<E: Environment>(
         take_in_flight: false,
         fresh_take: false,
     };
-    let mut ticker = Ticker::new(env.clock().now(), tick, variants);
-    // What the loop has taken from its inbox and steps next.
-    let mut taken = None;
+    let mut next_tick = env.clock().now() + tick;
     let next = loop {
-        let event = if ticker.goes_first() {
-            ticker.step();
-            None
-        } else if let Some(event) = taken.take() {
-            Some(event)
-        } else {
+        let event = {
             let pop = pin!(inbox.pop());
-            let timer = pin!(env.clock().sleep_until(ticker.due()));
+            let timer = pin!(env.clock().sleep_until(next_tick));
             match race(env, pop, timer).await {
-                Either::Left(Some(event)) => {
-                    // D-215: an append of the core's own term or of a later one waits for the
-                    // ticks of a late loop.
-                    if let Event::Message { message, .. } = &event
-                        && Ticker::waits(message, core.term())
-                    {
-                        ticker.took_append(env.clock().now());
-                    }
-                    taken = Some(event);
-                    continue;
-                }
+                Either::Left(Some(event)) => Some(event),
                 Either::Left(None) => break Next::Closed,
                 Either::Right(()) => {
-                    ticker.step();
+                    next_tick += tick;
                     None
                 }
             }
@@ -1242,20 +1215,6 @@ async fn incarnation<E: Environment>(
                     // is a change already in flight (D-029).
                     let voters = voters.iter().copied().map(ServerId).collect();
                     (Input::Change(voters), None, None, Some((from, request)))
-                } else if matches!(
-                    request.command,
-                    Command::DescribeRange | Command::ProbeReplica | Command::MoveReplica { .. }
-                ) {
-                    // The single-group server hosts no range descriptor.
-                    let response = Response {
-                        client: request.client,
-                        seq: request.seq,
-                        reply: Reply::RangeMismatch {
-                            descriptors: Vec::new(),
-                        },
-                    };
-                    let _ = node.sock.send(from, response.encode()).await;
-                    continue;
                 } else if matches!(request.command, Command::Get { .. }) {
                     // A read: served by the lease or after a heartbeat round, never
                     // through the log.
@@ -1266,7 +1225,6 @@ async fn incarnation<E: Environment>(
                         Input::Read {
                             id,
                             now: now_nanos(env),
-                            by_lease: true,
                         },
                         None,
                         Some(id),
@@ -1423,11 +1381,6 @@ async fn install_decision<E: Environment>(
             // history: the vote its lost state may have held is still unknown.
             // D-035: re-seeded servers are quarantined from voting for good.
             quarantined: core.quarantined(),
-            // The word that the loss is settled stays with the store that has it. The core
-            // took it in a step whose persist is durable by now, so the store's term just
-            // above is no older than the word. D-212: a re-seeded follower counts behind a
-            // fence.
-            settled: core.settled(),
             // An install into a live store keeps its incarnation: the kept tail
             // is everything acknowledged past the snapshot, so nothing a leader
             // matched is lost. D-042: store incarnations.
@@ -2210,7 +2163,7 @@ async fn snapshot_task<E: Environment>(
                         // replicates. Unlike the node's sender it does not wait out a
                         // minimum election timeout first: a one-group server has no
                         // other replica a receiver's span could overlap.
-                        // D-110: the overlap rule's refusal is not a restart.
+                        // PROPOSED(D-110): the overlap rule's refusal is not a restart.
                         inbox.push(Event::StreamFailed {
                             to: from,
                             retake: false,
@@ -2353,8 +2306,7 @@ async fn send_chunk<E: Environment>(
 /// When the install completes, the staged store is a complete install carrying the
 /// quarantine flag (D-035) and a fresh store incarnation
 /// (D-042), and the caller adopts it. Its answers carry incarnation 0
-/// until then: a refused server has no store. Every one of them carries the re-seeded mark
-/// too, so the leader puts a fence behind the loss before it counts this server (D-212).
+/// until then: a refused server has no store.
 #[expect(clippy::too_many_arguments, reason = "re-seed mode names its world")]
 async fn reseed<E: Environment>(
     env: &E,
@@ -2390,11 +2342,6 @@ async fn reseed<E: Environment>(
                 // old key worked on this server and on nothing else; a core
                 // answering from a store a re-seed built says it with the mark
                 // alone.
-                //
-                // The re-seeded mark says what the server lost with its store: the vote it
-                // may have given. No leader can settle that here, for there is no store to
-                // keep the word in, so this loop always says it (D-212). The server before
-                // that rule has no such mark.
                 let message = Message::AppendEntriesResponse {
                     term,
                     success: false,
@@ -2405,7 +2352,6 @@ async fn reseed<E: Environment>(
                     local: 0,
                     incarnation: 0,
                     refused: true,
-                    reseeded: !raft.variants.contains(Variant::ReseededCountsAtOnce),
                 };
                 send_message(env, sock, addrs, id, from, message, 0).await;
             }
@@ -2454,9 +2400,6 @@ async fn reseed<E: Environment>(
                             vote: None,
                             tail: Vec::new(),
                             quarantined: true,
-                            // D-212: a store that a re-seed built starts without the word,
-                            // whatever the lost one had been told.
-                            settled: false,
                             incarnation,
                         };
                         let identity = (ready.last_index, ready.last_term);
