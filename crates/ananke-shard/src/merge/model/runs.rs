@@ -301,6 +301,33 @@ fn l_moves_after_the_merge() -> Setting {
     .after(&way(&[&UP_TO_MERGE, &[Step::Commit(L, 3)]]), left)
 }
 
+/// As the test says that uses it. One of L's other voters may go down for good.
+fn joins_again(dead: u8) -> Setting {
+    let begins = [
+        Step::Change(L, 0b1011),
+        Step::Install(L, 3),
+        Step::Lose(L),
+        Step::Elect(L, 0, 1, false),
+        Step::Commit(L, 2),
+        Step::Request(L, R),
+        Step::Commit(L, 3),
+    ];
+    let left = Budget {
+        changes: 1,
+        dead,
+        ..Budget::default()
+    };
+    Setting {
+        name: "a node of a change given up joins after the merge",
+        dead: 0b011,
+        ..left_behind(0, 1)
+    }
+    .after(
+        &way(&[&begins, &UP_TO_MERGE[2..], &[Step::Commit(L, 4)]]),
+        left,
+    )
+}
+
 /// As [`split_after_it`], from `Merge` on, and one node may go down for good.
 fn a_node_dies_after_it() -> Setting {
     let left = Budget {
@@ -510,14 +537,21 @@ fn an_r_from_below_the_freeze_ends_with_the_snapshot_of_l() {
     holds(both_come_back_from_below(0, 2), Rules::ALL);
 }
 
+/// A leader of L began to bring node 3 in and lost office. Node 3 has an L from before the merge, and no
+/// R. After the merge L moves onto it.
 #[test]
-fn l_is_not_fed_from_below_a_merge() {
+fn a_replica_from_before_the_merge_joins_after_it() {
+    let rule = Rule::JoinsPastMerge;
+    shows(joins_again(0), rule, Harm::NeedlessStall);
+    shows(joins_again(1), rule, Harm::NoLeader);
+    holds(joins_again(1), Rules::ALL);
+}
+
+/// Without the rule on takes the new voter stalls while it catches up, and needs a second snapshot.
+#[test]
+fn a_move_of_l_after_the_merge_is_right() {
     holds(l_moves_after_the_merge(), Rules::ALL);
-    shows(
-        l_moves_after_the_merge(),
-        Rule::FreshTake,
-        Harm::NeedlessStall,
-    );
+    holds(l_moves_after_the_merge(), Rules::without(Rule::FreshTake));
 }
 
 #[test]
@@ -526,7 +560,7 @@ fn an_abort_record_names_l() {
     let setting = an_heir_with_a_record_of_its_own(none);
     shows(setting, Rule::RecordNamesLeft, Harm::TwoOwners);
     holds(setting, Rules::ALL);
-    let more = an_heir_with_a_record_of_its_own([1, 1, 1, 0, 0]);
+    let more = an_heir_with_a_record_of_its_own([0, 0, 1, 0, 0]);
     holds_at_night(more, Rules::ALL);
 }
 

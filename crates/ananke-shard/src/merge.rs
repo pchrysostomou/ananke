@@ -19,7 +19,7 @@
 //! - **On R's leader**: [`Question`] is the coordinator's read of R. [`keys_to_ask`], [`ask_is_due`] and
 //!   [`unfreeze_on`] are how a frozen R finds out for itself what became of the attempt.
 //! - **Where a replica of R ends**: [`second_proof`] for a collector, and [`replaced`] for a snapshot.
-//! - **What L's leader feeds a replica after the merge**: [`may_send`].
+//! - **What L's leader asks of a replica after the merge**: [`may_send`] and [`may_join`].
 //! - **Abort records**: [`AbortRecord`], [`records_after_merge`] and [`records_after_split`].
 //!
 //! [`Rule`] names each rule that can be left out, with the harm that follows. `merge/model.rs` runs all
@@ -282,6 +282,11 @@ pub enum Rule {
     /// L's leader sends no snapshot from below a merge that it has applied. Left out, a node that joins
     /// L later comes to `m` without R (SHARD.md §6, what the merged range inherits).
     FreshTake,
+    /// A server that a change adds counts as caught up only once it has *applied* the last merge, and
+    /// not when it has the log. It stands in no approved text yet: see D-NNN. Left out, it can become a
+    /// voter with an L from below `m` and no R, and come to `m` then. With one failure more L can be
+    /// left with no leader for good.
+    JoinsPastMerge,
 }
 
 /// Which rules hold. A node passes [`Rules::ALL`], or leaves one out under a variant.
@@ -995,6 +1000,14 @@ pub fn second_proof(
 #[must_use]
 pub fn may_send(take: u64, merged: Option<u64>, rules: Rules) -> bool {
     !rules.hold(Rule::FreshTake) || merged.is_none_or(|merged| take >= merged)
+}
+
+/// Whether a server that a change adds to a range has come far enough for the joint entry, as far as
+/// merges go. `applied` is how far its replica has applied, and `merged` is as for [`may_send`]. A replica
+/// that a change given up earlier left there is from below the merge, and has no R for it.
+#[must_use]
+pub fn may_join(applied: u64, merged: Option<u64>, rules: Rules) -> bool {
+    !rules.hold(Rule::JoinsPastMerge) || merged.is_none_or(|merged| applied >= merged)
 }
 
 /// The replicas of other ranges that a snapshot of `incoming` ends on a node that holds `held`: each

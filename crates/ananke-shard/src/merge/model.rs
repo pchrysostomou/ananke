@@ -391,6 +391,12 @@ impl Group {
         self.change != 0 || self.config(self.len).1 != 0 || self.tail().iter().any(changes)
     }
 
+    /// The last merge that took effect.
+    fn merged(&self) -> Option<u8> {
+        let ends = |index: u8| self.at[usize::from(index)].desc.end;
+        (1..=self.committed).rfind(|index| ends(*index) > ends(index - 1))
+    }
+
     fn tail(&self) -> &[Entry] {
         &self.log[usize::from(self.committed)..usize::from(self.len)]
     }
@@ -440,7 +446,7 @@ enum Harm {
     TwoOnOneNode,
     /// A voter of a range that lives has deleted its replica.
     VoterDeleted,
-    /// A node that lost no data cannot apply a `Merge`.
+    /// A voter on a node that lost no data cannot apply a `Merge`.
     NeedlessStall,
     /// A split finds a replica in the place of its right half (D-214). That does no harm by itself. D-225
     /// says that no node comes to it, and asks whether a merge changes that.
@@ -720,6 +726,14 @@ impl World {
     /// The range's leader is gone, with all that it kept in memory.
     fn unseat(&mut self, range: usize) {
         let group = &mut self.groups[range];
+        // Nobody else knows of a server that only this leader was catching up.
+        let (old, new) = group.config(group.len);
+        for node in nodes(group.change & !(old | new)) {
+            let replica = &mut self.replicas[node][range];
+            if replica.kind == Kind::Eager {
+                replica.kind = Kind::Slow;
+            }
+        }
         group.leader = NONE;
         group.change = 0;
         group.coord = Coord::default();
@@ -988,7 +1002,9 @@ impl World {
                     if usize::from(group.leader) == node {
                         self.unseat(range);
                     }
-                    if self.lost & bit(node) == 0 {
+                    // One that a change is still catching up costs a snapshot and nothing else.
+                    let (old, new) = group.config(group.len);
+                    if self.lost & bit(node) == 0 && (old | new) & bit(node) != 0 {
                         self.harm(Harm::NeedlessStall);
                     }
                     return;
@@ -1072,7 +1088,7 @@ impl World {
             }
             self.elections(range, model, out);
             self.commits(range, model, out);
-            self.moves(range, out);
+            self.moves(range, model, out);
             self.feeds(range, model, out);
             self.collections(range, model, out);
             self.asks(range, model, out);
@@ -1146,13 +1162,19 @@ impl World {
     }
 
     /// A change goes on once its new voters have data, and meta hears of the range.
-    fn moves(&self, range: usize, out: &mut Vec<(Step, World)>) {
+    fn moves(&self, range: usize, model: &Model, out: &mut Vec<(Step, World)>) {
         let Some((leader, _)) = self.led(range) else {
             return;
         };
         let group = &self.groups[range];
         let (voters, _) = group.config(group.len);
-        let ready = self.with(range, &[Kind::Eager, Kind::Slow]);
+        let merged = group.merged().map(u64::from);
+        let ready = nodes(self.with(range, &[Kind::Eager, Kind::Slow]))
+            .filter(|node| {
+                let applied = self.replicas[*node][range].applied;
+                may_join(applied.into(), merged, model.rules)
+            })
+            .fold(0, |mask, node| mask | bit(node));
         if group.change != 0 && group.change & !voters & !ready == 0 {
             let mut world = *self;
             let group = &mut world.groups[range];
@@ -1180,7 +1202,7 @@ impl World {
     fn feeds(&self, range: usize, model: &Model, out: &mut Vec<(Step, World)>) {
         let group = &self.groups[range];
         let (old, new) = group.config(group.len);
-        for node in nodes(self.up & (old | new)) {
+        for node in nodes(self.up & (old | new | group.change)) {
             if self.replicas[node][range].kind == Kind::Slow {
                 let mut world = *self;
                 world.replicas[node][range].kind = Kind::Eager;
@@ -1744,18 +1766,11 @@ impl World {
             let Some((_, state)) = self.led(range) else {
                 continue;
             };
-            let coming = target & !state.desc.voters;
             if self.left.changes == 0
                 || !self.own_term(range)
                 || self.groups[range].changing()
                 || !may_change(&state.desc.real(), self.begin_pending(range))
                 || target == state.desc.voters
-                || nodes(coming).any(|node| {
-                    !matches!(
-                        self.replicas[node][range].kind,
-                        Kind::Absent | Kind::Placeholder
-                    )
-                })
             {
                 continue;
             }
@@ -1816,8 +1831,7 @@ impl World {
         if !group.born {
             return;
         }
-        let ends = |index: u8| group.at[usize::from(index)].desc.end;
-        let merged = (1..=group.committed).rfind(|index| ends(*index) > ends(index - 1));
+        let merged = group.merged();
         for index in 1..group.committed {
             let state = group.at[usize::from(index)];
             if state == group.at[usize::from(index) + 1] {
