@@ -750,6 +750,24 @@ fn a_late_write_of_a_lower_generation_leaves_the_last_one_as_it_was() {
     let words =
         "owners' generations: range 6 wrote b\"b\" at index 6 at generation 2, after range 2";
     names(Fold::GenerationsRise, &records, words);
+    // The same by the map alone. Range 6 writes by a generation that nobody commits, and takes
+    // generation 3 below that write only later.
+    let mut records = [started(b"m", 2), split_traced()].concat();
+    records.extend([
+        applied(1, 2, 7, b"b", ApplyEffect::Applied),
+        applied(1, 2, 4, b"b", ApplyEffect::Applied),
+        crashed(3),
+        recovered(3, 6, 8),
+        stated(3, 6, 8, b"m", b"z", 9),
+        restated(3, &[6]),
+        applied(3, 6, 9, b"b", ApplyEffect::Applied),
+    ]);
+    records.extend(split_records(1, 6, 7, 2, b"t", b"m", b"z", 2, 11));
+    let words =
+        "owners' generations: range 6 wrote b\"b\" at index 9 at generation 2, after range 2";
+    let ended = folded(&records).ended_of(Fold::GenerationsRise);
+    let ended = ended.expect_err(words);
+    assert!(ended.starts_with(words), "{ended}");
 }
 
 /// A removed replica's statement goes with it. What its node still does for the range is judged by
@@ -939,8 +957,22 @@ fn a_statement_that_lands_excuses_no_span_that_is_still_wrong() {
     // Range 2 is `[a, z)` at index 8, at the generation before the split.
     let whole = vec![stated(1, 2, 8, b"a", b"z", 1)];
     let grown = vec![stated(4, 3, 5, b"m", b"zz", 2)];
-    let overlap = beside_range_3(&[whole, grown, split_traced()[..2].to_vec()]);
+    let mut overlap = beside_range_3(&[whole, grown, split_traced()[..2].to_vec()]);
     ends(&overlap, "ranges tile the keyspace: range 3's latest span");
+    // A merge takes range 3 away, and the overlap with it.
+    overlap.push(record(
+        4,
+        TraceEvent::RangeMerged {
+            range: 1,
+            right: 3,
+            begun: 6,
+            index: 7,
+            right_index: 6,
+            right_generation: 2,
+            right_applied: 6,
+        },
+    ));
+    assert_eq!(folded(&overlap).ended_of(Fold::Tiling), Ok(()));
 }
 
 /// A right run in which what was stated last lands by a change that makes no range, and one in which
@@ -1002,6 +1034,22 @@ fn an_install_of_a_range_beside_its_split_takes_no_id() {
         passes_at_every_prefix(&records);
         assert_eq!(all(&records), Ok(()));
     }
+}
+
+/// Node 9 installs range 6 below the split at index 5, which the trace has. That split did not make
+/// what it installed. The same id is taken twice where the map has a value of range 6 and nobody has
+/// traced its split: an install takes the id, and then the split of range 3 takes it again.
+#[test]
+fn an_install_that_is_of_no_traced_split_is_a_second_use_of_the_id() {
+    let install = |floor| vec![installed_as_created(9, 6, floor, b"m", b"z", 2)];
+    let below = beside_range_3(&[split_traced(), install(3)]);
+    passes_at_every_prefix(&below);
+    let words = "descriptor lineage: range 2's split at index 5 names right half 6, which";
+    ends_with(&below, words);
+    let value = vec![stated(1, 6, 5, b"m", b"z", 2)];
+    let records = beside_range_3(&[value, install(100), split_with_the_same_id()]);
+    let words = "descriptor lineage: range 3's split at index 50 names right half 6, which";
+    names(Fold::SplitLineage, &records, words);
 }
 
 /// Check 10 takes the order of one range's writes from the log. A server that applies its log

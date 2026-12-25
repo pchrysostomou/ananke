@@ -2414,7 +2414,7 @@ pub struct SplitLineage {
     /// The ids that are taken: of each right half that a split named, of each range made at the
     /// bootstrap, and of each that was installed or split where check 7's map had a value of it.
     named: BTreeSet<u64>,
-    /// What nodes had of ranges whose ids were not taken yet.
+    /// What nodes had of ranges that check 7's map had no value of at that index.
     // D-NNN
     early: BTreeMap<u64, Vec<Early>>,
     /// The first `RangeSplit` of each (parent, index): the right half and the key.
@@ -2475,15 +2475,12 @@ fn taken_before(range: u64, index: u64, right: u64) -> String {
 }
 
 impl SplitLineage {
-    /// Notes that a node had `range` at `index` with no value of it in check 7's map. An id that
-    /// is taken already has nothing to wait for.
+    /// Notes that a node had `range` at `index` with no value of it in check 7's map.
     // D-NNN
     fn had_early(&mut self, range: u64, index: u64, generation: u64) {
-        if !self.named.contains(&range) {
-            let early = self.early.entry(range).or_default();
-            early.push(Early { index, generation });
-            self.waited += 1;
-        }
+        let early = self.early.entry(range).or_default();
+        early.push(Early { index, generation });
+        self.waited += 1;
     }
 
     fn fail(&mut self, what: String) {
