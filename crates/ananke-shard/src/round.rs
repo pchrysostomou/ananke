@@ -38,9 +38,11 @@ use std::net::SocketAddr;
 
 use ananke_env::{Decision, Environment};
 use ananke_raft::core::SnapshotAction;
+use ananke_raft::types::Configuration;
 use ananke_raft::{Index, Input, Message, Output, Persist, Raft, ServerId};
 
 use crate::RangeId;
+use crate::registry::{PeerLookup, Question};
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// The stamps a step's outputs carry.
@@ -217,6 +219,10 @@ struct Slot {
     /// The messages and ticks handed to this core while its persist was outstanding,
     /// in the order they arrived or fell due.
     held: VecDeque<Held>,
+    /// What this leader has asked range 0 about the servers that its change in flight adds.
+    /// They go with the change, so the next one asks for itself.
+    // D-NNN: a configuration carries its voters' addresses.
+    questions: BTreeMap<ServerId, Question>,
 }
 
 impl Slot {
@@ -227,6 +233,7 @@ impl Slot {
             installing: false,
             deferred: Vec::new(),
             held: VecDeque::new(),
+            questions: BTreeMap::new(),
         }
     }
 }
@@ -285,6 +292,11 @@ pub struct Cores {
     /// are read at the step that produced it, where `after` has to be known.
     applied: BTreeMap<RangeId, Index>,
     meters: Meters,
+    /// The addresses this node has been told, which its tasks look their routes up in. A
+    /// core's configuration adds to them the moment the core has it, and a leader's change
+    /// takes from them the ones its entries carry ([`Cores::share_addresses`]).
+    // D-NNN: a configuration carries its voters' addresses.
+    addresses: Option<PeerLookup>,
 }
 
 impl Cores {
@@ -297,6 +309,7 @@ impl Cores {
             held_bytes: 0,
             applied: BTreeMap::new(),
             meters: Meters::default(),
+            addresses: None,
         }
     }
 
@@ -360,6 +373,7 @@ impl Cores {
     // PROPOSED(D-086): the applied watermark is the core's at every start, not zero —
     // the same fix, found under `sim/raft.rs`'s arms.
     pub fn insert(&mut self, range: RangeId, core: Raft) {
+        self.read_addresses(core.membership());
         if !self.variants.contains(NodeVariant::RestartAppliesFromZero) {
             self.applied.insert(range, core.applied());
         }
@@ -369,9 +383,49 @@ impl Cores {
         }
     }
 
+    /// Has the cores put what they learn of their voters' addresses into `addresses`, and
+    /// take from there what a change's entries carry. The configurations of the cores that
+    /// are on the node are read at once, so a node that starts has them before it asks for
+    /// its first vote, whether range 0 can answer it or not. `read_those_held` is false for
+    /// [`RangeVariant::StartIgnoresAddresses`](crate::RangeVariant::StartIgnoresAddresses).
+    // D-NNN: a configuration carries its voters' addresses.
+    pub(crate) fn share_addresses(&mut self, addresses: PeerLookup, read_those_held: bool) {
+        self.addresses = Some(addresses);
+        if read_those_held {
+            for slot in self.slots.values() {
+                self.read_addresses(slot.core.membership());
+            }
+        }
+    }
+
+    /// Keeps the addresses that `config` carries, where there is something to keep them in.
+    // D-NNN: a configuration carries its voters' addresses.
+    fn read_addresses(&self, config: &Configuration) {
+        if let Some(addresses) = &self.addresses {
+            addresses.read(config);
+        }
+    }
+
     /// The ranges on the node, in order.
     pub fn ranges(&self) -> impl Iterator<Item = RangeId> + '_ {
         self.slots.keys().copied()
+    }
+
+    /// Retire the held core after the storage switch. Its outstanding inputs
+    /// and applied watermark belong to the old incarnation.
+    ///
+    /// A peer's message held across the switch goes with the core, unanswered, as a lost
+    /// packet does. It keeps no sender ([`Receipt`]), so a rejection of it could not go back
+    /// to a leader the node has no route to (D-180). That leader's next append finds no core
+    /// here and is the placeholder's to answer ([`Unheld`]).
+    pub(crate) fn remove(&mut self, range: RangeId) {
+        if let Some(slot) = self.slots.remove(&range) {
+            debug_assert!(slot.installing && !slot.persisting);
+            self.held_bytes = self
+                .held_bytes
+                .saturating_sub(slot.held.iter().map(|message| message.bytes).sum());
+        }
+        self.applied.remove(&range);
     }
 
     /// How many cores the node holds.
@@ -489,6 +543,10 @@ impl Cores {
         // PROPOSED(D-083): the applied watermark moves with the replica a switch
         // builds.
         self.applied.insert(range, core.applied());
+        // D-NNN: the snapshot's configuration carries its voters' addresses.
+        if let Some(addresses) = &self.addresses {
+            addresses.read(core.membership());
+        }
         slot.core = core;
         slot.installing = false;
         // The outputs of the replaced core's last persist are not the new core's:
@@ -694,7 +752,32 @@ impl Cores {
             .variants
             .contains(ananke_raft::core::Variant::SendBeforePersist);
         let prefix_before = slot.core.snapshot().0;
+        // D-NNN: a configuration carries its voters' addresses. The joint entry waits until
+        // the core has been told of each server that the change adds.
+        if let Some(addresses) = &self.addresses {
+            let wanted: Vec<ServerId> = slot.core.addresses_wanted().collect();
+            slot.questions.retain(|server, _| wanted.contains(server));
+            for server in wanted {
+                let question = slot.questions.entry(server).or_default();
+                let answer = addresses.joining(server, question, env.clock().now());
+                if let Some(address) = answer {
+                    slot.core.tell_address(server, address);
+                }
+            }
+        }
         let outputs = slot.core.step(input);
+        // D-NNN: a configuration is in force from its append, and so are its addresses.
+        if let Some(addresses) = &self.addresses {
+            for output in &outputs {
+                if let Output::Persist(Persist {
+                    config: Some((_, config)),
+                    ..
+                }) = output
+                {
+                    addresses.read(config);
+                }
+            }
+        }
         // A compaction the step took carries the watermark up with it. The indices it
         // drops were applied — a take or a record is written at the `apply` task's own
         // applied index, the rule `RaftStore::open` reads as `applied.max(snap_index)` —
@@ -712,7 +795,9 @@ impl Cores {
         // (`Node::restore`, then its replay). That core compacts past the watermark the
         // switch set to the snapshot, and its next `Apply` named the first index it had
         // compacted away. The entries are not lost — the task applied them — so the
-        // watermark moves to the prefix and nothing is handed out twice.
+        // watermark moves to the prefix and nothing is handed out twice. Since D-220 such a
+        // job waits until the host has stepped `Switched`, so its `SnapshotTaken` comes to the
+        // new replica by itself and not among the held inputs. The rest is as it was.
         //
         // Only a compaction *this step took*: a core put on the node already compacted
         // brings its watermark with it (`insert`, `installed`), and raising it here on
@@ -911,6 +996,7 @@ mod tests {
                 }],
                 commit: 0,
                 sent: 0,
+                settled: false,
             },
             now: 0,
         }
@@ -1078,6 +1164,7 @@ mod tests {
                     entries: Vec::new(),
                     commit: 389,
                     sent: 0,
+                    settled: false,
                 },
                 now: 0,
             };
