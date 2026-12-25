@@ -40,7 +40,7 @@ use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ananke_env::{Clock, Decision, Either, Environment, Rng, race};
+use ananke_env::{Clock, Decision, Either, Environment, Rng, TraceEvent, race};
 use ananke_raft::core::{SnapshotAction, Variants};
 use ananke_raft::queue::Queue;
 use ananke_raft::ticker::Ticker;
@@ -290,7 +290,7 @@ pub trait Applier {
 #[non_exhaustive]
 pub enum ApplyWork {
     /// After earlier entries and takes finish, hand collection to the snapshot task.
-    Collect(crate::collection::RemovalProof),
+    Collect(crate::collection::Collection),
     /// Committed entries to apply in order.
     Entries(Vec<Entry>),
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
@@ -412,6 +412,10 @@ pub struct Node<E: Environment, H: Host> {
     // PROPOSED(D-076): a node-local input is held for a persisting core as a message
     // of its range is.
     resolved_inside: VecDeque<RangeId>,
+    /// The drops for want of a route that this run has traced: by range, server and whether
+    /// the message was an answer, the index of the configuration that was in force.
+    // D-223
+    unrouted: BTreeMap<(RangeId, ServerId, bool), Index>,
 }
 
 impl<E: Environment, H: Host> Node<E, H> {
@@ -428,6 +432,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             frames: Frames::default(),
             deferred: BTreeMap::new(),
             resolved_inside: VecDeque::new(),
+            unrouted: BTreeMap::new(),
         }
     }
 
@@ -1156,12 +1161,46 @@ impl<E: Environment, H: Host> Node<E, H> {
         for (to, frame) in frames {
             *per_peer.entry(to).or_default() += 1;
             self.frames.frames += 1;
-            if !self.host.ship(to, frame).await {
+            if !self.host.ship(to, frame.clone()).await {
                 self.frames.unrouted += 1;
+                self.trace_unrouted(to, &frame);
             }
         }
         self.frames.flushes += 1;
         per_peer
+    }
+
+    /// Traces what the frame carried that the node had no route for, once for each range,
+    /// server and kind while the range's configuration stays the same. Check 25 of SHARD.md
+    /// §8 reads it: a request to a voter always has a route.
+    ///
+    /// A snapshot chunk leaves by the `snapshot` task's own socket call and is not seen here.
+    /// It needs no event of its own: the same leader sends the same server heartbeats while a
+    /// stream runs, and both look the route up in the same place.
+    // D-223: a configuration carries its voters' addresses.
+    fn trace_unrouted(&mut self, to: ServerId, frame: &Bytes) {
+        let Ok(decoded) = crate::frame::decode(frame) else {
+            return;
+        };
+        for tagged in decoded.messages {
+            let range = tagged.range;
+            let answer = matches!(
+                tagged.frame.message,
+                Message::PreVoteResponse { .. }
+                    | Message::RequestVoteResponse { .. }
+                    | Message::AppendEntriesResponse { .. }
+                    | Message::InstallSnapshotResponse { .. }
+            );
+            let in_force = self.cores.core(range).map_or(0, Raft::membership_index);
+            if self.unrouted.insert((range, to, answer), in_force) != Some(in_force) {
+                self.env.trace(TraceEvent::FrameUnrouted {
+                    server: self.config.id.0,
+                    range: range.get(),
+                    to: to.0,
+                    answer,
+                });
+            }
+        }
     }
 
     /// One of round `id`'s persists resolved: add what its later flush cost, and fold
