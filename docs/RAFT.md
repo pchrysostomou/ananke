@@ -308,8 +308,10 @@ the word. But it may be late, from a store that is lost by then. So the leader a
 no-op on it, and the catch-up starts over with a round from 0 to that no-op. An answer that
 acknowledges it was sent after the last mark had arrived. A learner that had caught up and
 then answers from another store starts over in the same way, whether it gives the mark or not.
-If an arriving server loses its store only after the joint entry, the range does wait for a
-voter that stays and is away.
+One that is still catching up, and whose next store gives no mark, keeps its round, and a late
+answer of the lost store can end it. That is open (D-212, "A round that is still open"). If an
+arriving server loses its store only after the joint entry, the range does wait for a voter that
+stays and is away.
 
 **Snapshots (thesis §5, SPEC §3).** A snapshot is an `Engine::checkpoint` of the state
 machine's store at an applied index, with the index, term and configuration at that

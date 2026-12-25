@@ -39982,20 +39982,40 @@ mark or a later one, and it has been told.
 **A round that is still open.** The leader takes a catch-up back where it had ended, or where the
 answer has the mark. Where the round is open and the next store gives no mark, it goes on. An answer
 of the lost store that comes late then ends it, and the joint entry names a server whose log is
-empty. Check 13 fails that run.
-`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13` shows it on the core alone.
-Neither a sweep nor one of 200,000 walks of D-211 comes to it
-([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822)).
+empty. Check 13 fails that run. Three schedules on the cores have it:
 
-On a node no joint entry that commits can come of it, by this argument. The lost store took an entry
-of this leader, so it was there after the leader's election. A store that a re-seed built after that
-has the mark until a leader tells it the word (points 1 and 4), and an older leader cannot commit a
-fence any more. So this leader hears the mark and takes the round back. A store without the mark is a
-replica that its node collected and then got again. By D-211 ("Before n counts again") the old one
-cannot have acknowledged the no-op of a change whose joint entry commits. That leaves a leader that
-has been deposed and does not know it yet. It can still name such a server, in an entry that never
-commits, and check 13 then fails a run of the correct node. No sweep moves replicas so far, and
-[#377](https://github.com/pchrysostomou/ananke/issues/377) is to close the case before one does.
+- `a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`: neither store ever had
+  a mark.
+- `a_store_told_before_its_first_answer_leaves_the_lost_ones_round_open`: one fence serves for every
+  later loss of a server in its leader's term, so the leader goes on saying the word. A server that
+  loses its store again hears it in the first append that reaches its next one, and its first answer
+  has no mark any more.
+- `a_store_told_by_a_replaced_leader_leaves_the_lost_ones_round_open`: a leader that has been
+  replaced, and has not heard of it, says the word of a fence that it committed before.
+
+In the last two the joint entry commits. No committed entry is lost by it and no read is stale,
+since no store after a server's first one votes or promises. But the group has a voter that holds
+nothing yet, so it stands one failure less than it should until that server has the log.
+
+On a node it takes more. This is by reading the code, and no run has it.
+
+- *The first schedule.* A store that never had the mark is followed by another one without it only
+  where a node collected its replica and got it again. By D-211 ("Before n counts again") the old
+  replica cannot have acknowledged the no-op of a change whose joint entry commits. A leader that
+  has been replaced, and does not know it yet, can still name such a server, in an entry that never
+  commits.
+- *The two others.* The next store of a server that is being brought in belongs to a placeholder
+  first. A re-seed makes only the replicas that configuration names, without those that the node has
+  left (D-211). A placeholder on a rebuilt engine gives the mark whatever it is told, for it has no
+  store to keep the word in. So the leader hears the mark before a replica is there that can take
+  the word, but for two ways. A leader that has been replaced can have streamed to the placeholder,
+  and told the replica that came of it. Or the leader streams to a server that it has not heard for
+  a while (D-037), and every answer of the placeholder is lost while the stream gets through. In both
+  the late answer has to outlast all of that.
+
+No sweep moves replicas so far. The random schedules of the cores do not ask check 13, and the walks
+of D-211 lose no store, so neither says anything of this case.
+[#377](https://github.com/pchrysostomou/ananke/issues/377) is to close it before a sweep moves one.
 
 A wider rule closes it: an answer from another store than the one heard before takes the open round
 back as well, but for the first store of a server that had said it has none. It passes its tests,
@@ -40222,9 +40242,10 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
 Every scenario whose servers can be refused asks all three, to the end of the run.
 
 **The cores.** `sim/cores.rs` runs the real cores with stores and a network and no node around them.
-Its 22 directed schedules hold the schedule of #348, each stop under "Cost", a learner that is
-quicker than its fence or than the word, a late answer of a learner's lost store, the word said too
-early, a crash that takes the word, and what a leader may not remember. `sim/tests/cores.rs` adds
+Its 24 directed schedules hold the schedule of #348, each stop under "Cost", a learner that is
+quicker than its fence or than the word, a late answer of a learner's lost store, two rounds that
+such an answer ends all the same ("A round that is still open"), the word said too early, a crash
+that takes the word, and what a leader may not remember. `sim/tests/cores.rs` adds
 random schedules: 300 for each seed in each of six worlds, of three and five voters, with changes to
 as many voters and with reads. Losses, restarts, crashes before a batch, and messages held, lost,
 doubled and overtaken fall anywhere. The variants run on 20 seeds and the correct cores on up to 300
