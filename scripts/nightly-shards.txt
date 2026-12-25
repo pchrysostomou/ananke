@@ -76,7 +76,7 @@
 4	raft	27.8	a_server_that_sends_before_it_persists_is_caught	2
 4	node	27.0	the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep	3
 4	node	25.6	the_range_layers_folds_agree_one_by_one_and_check_20_trips_under_uninitialised_replica_votes	4
-# shard 5: 7666.5 cpu s
+# shard 5: 7667.5 cpu s
 5	node	5674.1	a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node	1
 5	reseed	690.9	a_crash_inside_a_reseed_leaves_no_replica_without_its_mark	2
 5	engine	421.2	an_install_that_switches_one_span_at_a_time_is_caught	4
@@ -90,7 +90,7 @@
 5	reseed	4.9	a_node_whose_tasks_stay_on_the_refused_directory_is_caught	1
 5	node	1.0	a_seed_replays_to_the_same_trace_on_the_node	4
 5	node	0.6	seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse	5
-5	shard	0.5	seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read	3
+5	shard	1.5	seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read	3
 5	shard	0.3	seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands	5
 5	shard	0.2	seed_8934_a_placeholders_answer_overtaken_by_the_new_stores_begins_the_tracking_afresh	5
 # shard 6: 7666.5 cpu s
