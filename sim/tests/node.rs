@@ -6761,7 +6761,7 @@ fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_th
     assert!(
         after[..at].iter().any(|r| matches!(
             r.event,
-            TraceEvent::RangeCreated { range, cause: RangeCause::Snapshot, .. }
+            TraceEvent::RangeCreated { range, cause: ananke_env::RangeCause::Snapshot, .. }
                 if range == group && r.node.is_some_and(|node| u64::from(node.get()) == victim)
         )),
         "seed {seed}: the correct node's replica of group {group} was there before an install \
