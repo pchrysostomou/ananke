@@ -472,6 +472,16 @@ impl Cluster {
         }
     }
 
+    /// The request in a packet that a client of this cluster sent, if it is one: what
+    /// [`Cluster::encode`] put in it.
+    // D-222
+    pub(crate) fn decode_request(self, bytes: Bytes) -> Option<Request> {
+        match self {
+            Self::OneGroup => Request::decode(bytes).ok(),
+            Self::Node => RangedRequest::decode(bytes).ok().map(|r| r.request),
+        }
+    }
+
     /// The answer in a packet a client of this cluster received, if it is one.
     ///
     /// Crate-visible for the same reason as [`Cluster::encode`] (PROPOSED D-084).

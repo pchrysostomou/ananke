@@ -10257,6 +10257,11 @@ struct NodeMembershipCoverage {
     /// at every tier rather than passed over.
     // D-103: a range not asked for a write after the heal is no evidence.
     ranges_not_asked_after_heal: Vec<(u64, u64)>,
+    /// The same for ranges that were asked for a write after the last heal and completed none,
+    /// where no server heard one or its client still waited when the run ended
+    /// ([`membership::Report::write_heard_after_heal_of`]).
+    // D-222: a write that no server heard is no evidence.
+    ranges_not_heard_after_heal: Vec<(u64, u64)>,
     /// The ranges the run's partitions aimed at, over the tier.
     aimed_ranges: BTreeSet<u64>,
     /// The ranges a leadership transfer was asked for, over the tier, and how many of
@@ -10331,6 +10336,12 @@ impl NodeMembershipCoverage {
             }
             if report.uniform() && !report.write_asked_after_heal_of(range) {
                 self.ranges_not_asked_after_heal.push((report.seed, range));
+            } else if report.uniform()
+                && report.time_to_write_after_heal_of(range).is_none()
+                && !report.write_heard_after_heal_of(range)
+            {
+                // D-222
+                self.ranges_not_heard_after_heal.push((report.seed, range));
             }
         }
         if let Some(gap) = report.longest_completion_gap() {
@@ -10393,6 +10404,9 @@ impl NodeMembershipCoverage {
         self.ranges_not_asked_after_heal
             .extend(other.ranges_not_asked_after_heal);
         self.ranges_not_asked_after_heal.sort_unstable();
+        self.ranges_not_heard_after_heal
+            .extend(other.ranges_not_heard_after_heal);
+        self.ranges_not_heard_after_heal.sort_unstable();
         for (range, count) in other.leaders {
             *self.leaders.entry(range).or_default() += count;
         }
