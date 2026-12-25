@@ -171,6 +171,7 @@ impl Desc {
                     begun: small(*begun),
                     index: small(*index),
                 },
+                other => panic!("the model has no state {other:?}"),
             },
         }
     }
@@ -1449,7 +1450,6 @@ impl World {
         model: &Model,
         out: &mut Vec<(Step, World)>,
     ) {
-        let rules = model.rules;
         let mut world = *self;
         world.groups[range].coord = *coord;
         let step = match acts.first() {
