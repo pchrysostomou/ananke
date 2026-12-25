@@ -18,7 +18,11 @@
 //!   tick, stepping the core once per event and executing every output in order,
 //!   awaiting a [`Output::Persist`] before the sends that follow it. That order is
 //!   the persistence discipline of Figure 2; [`Variant::SendBeforePersist`] is the
-//!   server that breaks it.
+//!   server that breaks it. If the loop is late, after a persist that took long or a time
+//!   in which the process did not run, an append of the core's own term or of a later one
+//!   waits until the ticks that were due when the loop took it are stepped, all but one
+//!   ([`crate::ticker`], D-215); [`Variant::LateTicksAfterMessages`] is the server that lets
+//!   no append wait.
 //! - `net` receives frames, decodes, and puts messages on the inbox, which is bounded:
 //!   a full inbox drops the oldest heartbeat first, then the oldest message of the
 //!   same kind from the same sender as the one arriving, which a newer one
@@ -122,6 +126,7 @@ use crate::store::{
     Damage, FIRST_INCARNATION, KeyPrefix, LostState, RaftStore, Recovered, SnapshotRecord,
     mark_store, mark_store_lost, refuse_lost_store,
 };
+use crate::ticker::Ticker;
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 
 /// What one server needs to run.
@@ -716,6 +721,12 @@ pub async fn run<E: Environment>(env: E, config: NodeConfig) -> io::Result<()> {
                     break;
                 };
                 if client::is_client(&bytes) {
+                    let (kind, arg) = crate::trial::plant();
+                    let last = crate::trial::last();
+                    // 32: a leader takes no request while it streams, and for ARG ms after.
+                    if kind == 32 && last > 0 && env.clock().now().as_nanos() < last + arg * 1_000_000 {
+                        continue;
+                    }
                     if let Ok(request) = Request::decode(bytes) {
                         inbox.push(Event::Request { from, request });
                     }
@@ -916,6 +927,11 @@ async fn incarnation<E: Environment>(
         recovered.log,
         quarantined,
     );
+    // D-212: the word that a re-seeded store's loss is settled belongs to the store, so a
+    // restart keeps it and an adopted install brings it back.
+    if recovered.settled {
+        core.settle();
+    }
     let applied = store.applied();
     core.step(Input::Applied(applied));
     let jobs: Queue<Job> = Queue::new();
@@ -974,6 +990,10 @@ async fn incarnation<E: Environment>(
     // and the incarnation starts here: nothing awaits between these records and the
     // loop arming its first tick, which is where the new core's election timer
     // really starts counting. The sweep's await above decides nothing they report.
+    let (kind, arg) = crate::trial::plant();
+    if kind == 25 && quarantined && snap_index > 0 {
+        env.clock().sleep(Duration::from_millis(arg)).await;
+    }
     env.trace(TraceEvent::RaftTruncate {
         server,
         range: SINGLE_GROUP,
@@ -993,6 +1013,9 @@ async fn incarnation<E: Environment>(
             server,
             range: SINGLE_GROUP,
         });
+        if kind == 26 {
+            env.clock().sleep(Duration::from_millis(arg)).await;
+        }
     }
     for entry in core.log() {
         env.trace(TraceEvent::RaftAppend {
@@ -1067,16 +1090,33 @@ async fn incarnation<E: Environment>(
         take_in_flight: false,
         fresh_take: false,
     };
-    let mut next_tick = env.clock().now() + tick;
+    let mut ticker = Ticker::new(env.clock().now(), tick, variants);
+    // What the loop has taken from its inbox and steps next.
+    let mut taken = None;
     let next = loop {
-        let event = {
+        let event = if ticker.goes_first() {
+            ticker.step();
+            None
+        } else if let Some(event) = taken.take() {
+            Some(event)
+        } else {
             let pop = pin!(inbox.pop());
-            let timer = pin!(env.clock().sleep_until(next_tick));
+            let timer = pin!(env.clock().sleep_until(ticker.due()));
             match race(env, pop, timer).await {
-                Either::Left(Some(event)) => Some(event),
+                Either::Left(Some(event)) => {
+                    // D-215: an append of the core's own term or of a later one waits for the
+                    // ticks of a late loop.
+                    if let Event::Message { message, .. } = &event
+                        && Ticker::waits(message, core.term())
+                    {
+                        ticker.took_append(env.clock().now());
+                    }
+                    taken = Some(event);
+                    continue;
+                }
                 Either::Left(None) => break Next::Closed,
                 Either::Right(()) => {
-                    next_tick += tick;
+                    ticker.step();
                     None
                 }
             }
@@ -1239,6 +1279,7 @@ async fn incarnation<E: Environment>(
                         Input::Read {
                             id,
                             now: now_nanos(env),
+                            by_lease: true,
                         },
                         None,
                         Some(id),
@@ -1395,6 +1436,11 @@ async fn install_decision<E: Environment>(
             // history: the vote its lost state may have held is still unknown.
             // D-035: re-seeded servers are quarantined from voting for good.
             quarantined: core.quarantined(),
+            // The word that the loss is settled stays with the store that has it. The core
+            // took it in a step whose persist is durable by now, so the store's term just
+            // above is no older than the word. D-212: a re-seeded follower counts behind a
+            // fence.
+            settled: core.settled(),
             // An install into a live store keeps its incarnation: the kept tail
             // is everything acknowledged past the snapshot, so nothing a leader
             // matched is lost. D-042: store incarnations.
@@ -1993,7 +2039,8 @@ async fn snapshot_task<E: Environment>(
                     // A stale leader's stream: let it time out.
                     continue;
                 }
-                if store.applied() >= last_index {
+                let (kind, arg) = crate::trial::plant();
+                if store.applied() >= last_index || (kind == 29 && crate::trial::count() <= arg) {
                     // Everything the snapshot carries is already here: say so.
                     let message = snapshot::installed(store.term(), (last_index, last_term));
                     send_message(&env, &sock, &addrs, id, from, message, store.incarnation()).await;
@@ -2134,6 +2181,7 @@ async fn snapshot_task<E: Environment>(
                 let mut ended = false;
                 match status {
                     SnapshotStatus::Installed => {
+                        crate::trial::installed();
                         inbox.push(Event::StreamDone {
                             to: from,
                             index: last_index,
@@ -2185,6 +2233,11 @@ async fn snapshot_task<E: Environment>(
                         ended = true;
                     }
                     SnapshotStatus::More => {
+                        let (kind, arg) = crate::trial::plant();
+                        crate::trial::mark(env.clock().now().as_nanos());
+                        if kind == 23 && crate::trial::count().is_multiple_of(arg) {
+                            continue;
+                        }
                         if out.sender.on_more(&file, offset) {
                             env.trace(TraceEvent::RaftSnapshotResumed {
                                 server,
@@ -2239,6 +2292,10 @@ async fn start_stream<E: Environment>(
     term: Term,
 ) -> Option<Outbound> {
     let env = &task.env;
+    let (kind, arg) = crate::trial::plant();
+    if (kind == 21 && crate::trial::done() >= 1) || kind == 22 {
+        env.clock().sleep(Duration::from_millis(arg)).await;
+    }
     let (dir, last_index, last_term) = if task.config.variants.contains(Variant::SharedSnapshotDir)
     {
         match task.store.snapshot_record().await {
@@ -2306,6 +2363,10 @@ async fn send_chunk<E: Environment>(
     out: &mut Outbound,
     chunk_timeout: Duration,
 ) {
+    let (kind, arg) = crate::trial::plant();
+    if kind == 24 {
+        env.clock().sleep(Duration::from_millis(arg)).await;
+    }
     if let Ok(message) = out.sender.chunk(env, config.snapshot_chunk).await {
         // A chunk is no response: nothing to stamp.
         send_message(env, sock, addrs, id, out.sender.to, message, 0).await;
@@ -2320,7 +2381,8 @@ async fn send_chunk<E: Environment>(
 /// When the install completes, the staged store is a complete install carrying the
 /// quarantine flag (D-035) and a fresh store incarnation
 /// (D-042), and the caller adopts it. Its answers carry incarnation 0
-/// until then: a refused server has no store.
+/// until then: a refused server has no store. Every one of them carries the re-seeded mark
+/// too, so the leader puts a fence behind the loss before it counts this server (D-212).
 #[expect(clippy::too_many_arguments, reason = "re-seed mode names its world")]
 async fn reseed<E: Environment>(
     env: &E,
@@ -2356,6 +2418,11 @@ async fn reseed<E: Environment>(
                 // old key worked on this server and on nothing else; a core
                 // answering from a store a re-seed built says it with the mark
                 // alone.
+                //
+                // The re-seeded mark says what the server lost with its store: the vote it
+                // may have given. No leader can settle that here, for there is no store to
+                // keep the word in, so this loop always says it (D-212). The server before
+                // that rule has no such mark.
                 let message = Message::AppendEntriesResponse {
                     term,
                     success: false,
@@ -2366,6 +2433,7 @@ async fn reseed<E: Environment>(
                     local: 0,
                     incarnation: 0,
                     refused: true,
+                    reseeded: !raft.variants.contains(Variant::ReseededCountsAtOnce),
                 };
                 send_message(env, sock, addrs, id, from, message, 0).await;
             }
@@ -2379,6 +2447,12 @@ async fn reseed<E: Environment>(
                 done,
                 data,
             } => {
+                let (kind, arg) = crate::trial::plant();
+                if kind == 30 && crate::trial::count() <= arg {
+                    let message = snapshot::installed(term, (last_index, last_term));
+                    send_message(env, sock, addrs, id, from, message, 7).await;
+                    continue;
+                }
                 let fed = assembler
                     .on_chunk(
                         from, term, last_index, last_term, file, offset, total, done, data,
@@ -2414,6 +2488,9 @@ async fn reseed<E: Environment>(
                             vote: None,
                             tail: Vec::new(),
                             quarantined: true,
+                            // D-212: a store that a re-seed built starts without the word,
+                            // whatever the lost one had been told.
+                            settled: false,
                             incarnation,
                         };
                         let identity = (ready.last_index, ready.last_term);
