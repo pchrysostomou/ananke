@@ -508,8 +508,8 @@ fn g_classes() {
 }
 /// The one history whose named deed is of the node with the fault: what main names, and the range's records.
 #[test]
-fn h_seed_2080() {
-    let (f, _) = mine(2080, Some(10), true);
+fn h_seed_6416252() {
+    let (f, _) = mine(6416252, Some(10), true);
     let (mut x, mut at) = (old::Checker::new(true), None);
     for (i, r) in f.iter().enumerate() {
         x.push(r);
@@ -517,20 +517,34 @@ fn h_seed_2080() {
     }
     let at = at.unwrap();
     println!("one: main at record {at} of {}: {}", f.len(), cut(&x.verdict().unwrap_err(), 120));
-    println!("one: bad node {}; new {:?}; new's own ends {:?}", { let mut g = Rng(2080u64.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ 0x3190); for _ in 0..13 { g.next(); } 0 }, new::all(&f).is_ok(), new::folded(&f).ends().iter().filter(|(_, e)| e.is_err()).count());
+    println!("one: bad node {}; new {:?}; new's own ends {:?}", { let mut g = Rng(6416252u64.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ 0x3190); for _ in 0..13 { g.next(); } 0 }, new::all(&f).is_ok(), new::folded(&f).ends().iter().filter(|(_, e)| e.is_err()).count());
     let TraceEvent::RaftApply { range: of, key: Some(key), .. } = &f[at].event else { panic!() };
     let letter = |b: &Bytes| *b.last().unwrap() as char;
     for (i, r) in f.iter().enumerate() {
         let n = r.node.map_or(0, |n| n.get());
         let line = match &r.event {
             TraceEvent::NodeCrashed { .. } => "crash".to_string(),
-            TraceEvent::RangeDescriptor { range, index, generation, start, end, .. } if range == of => format!("value {index} g{generation} {}..{}", letter(start), letter(end)),
-            TraceEvent::RangeCreated { range, cause, floor_index, generation, start, end, .. } if range == of => format!("created {cause:?} {floor_index} g{generation} {}..{}", letter(start), letter(end)),
-            TraceEvent::RangeSplit { range, right, key, index } if range == of || right == of => format!("split of {range} at {index}, key {}, right {right}", letter(key)),
-            TraceEvent::RaftRecovered { range, applied, .. } if range == of => format!("recovered at {applied}"),
-            TraceEvent::RaftApply { range, index, key: k, effect, .. } if range == of && (k.is_none() || k.as_ref() == Some(key)) => format!("apply {index} {:?} {}", effect, k.as_ref().map_or('-', letter)),
+            TraceEvent::RangeDescriptor { range, index, generation, start, end, .. } if true => format!("value of {range} {index} g{generation} {}..{}", letter(start), letter(end)),
+            TraceEvent::RangeCreated { range, cause, floor_index, generation, start, end, .. } if true => format!("created {range} {cause:?} {floor_index} g{generation} {}..{}", letter(start), letter(end)),
+            TraceEvent::RangeSplit { range, right, key, index } => format!("split of {range} at {index}, key {}, right {right}", letter(key)),
+            TraceEvent::RaftRecovered { range, applied, .. } => format!("recovered {range} at {applied}"),
+            TraceEvent::RaftApply { range, index, key: k, effect, .. } if (k.is_none() || k.as_ref() == Some(key)) => format!("apply {range}@{index} {:?} {}", effect, k.as_ref().map_or('-', letter)),
             _ => continue,
         };
-        if i <= at + 40 { println!("one: {i} node {n} range {of}: {line}"); }
+        if i <= at + 90 { println!("one: {i} node {n} range {of}: {line}"); }
     }
+}
+
+/// Every history that kind 10 lets go where main passes the twin and main names a deed of the wrong node.
+#[test]
+fn i_whose_of_the_wrong_node() {
+    for from in [0u64, 6_400_000, 9_100_000, 9_200_000] { let mut n = [0; 3]; for seed in from..from + 40_000 {
+        let (f, hit) = mine(seed, Some(10), true);
+        let bad = BAD.load(std::sync::atomic::Ordering::SeqCst);
+        if !hit || old::all(&f).is_ok() || new::all(&f).is_err() || old::all(&mine(seed, None, true).0).is_err() { continue; }
+        n[0] += 1;
+        let mut x = old::Checker::new(true);
+        let Some(at) = f.iter().position(|r| { x.push(r); x.verdict().is_err() }) else { n[2] += 1; continue };
+        if f[at].node.map_or(0, |n| u64::from(n.get())) == bad { n[1] += 1; println!("two: seed {seed}, bad node {bad}, record {at} of {}: {}", f.len(), cut(&x.verdict().unwrap_err(), 150)); }
+    } println!("two: from {from}: let go {}, named at the wrong node {}, named at the end only {}", n[0], n[1], n[2]); }
 }
