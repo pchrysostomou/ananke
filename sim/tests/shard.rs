@@ -5438,10 +5438,13 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
     // 5: the node that drops it.
     let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
     let named = shard::run_of(SEED, Variants::default(), node, RangeVariants::correct());
-    assert_eq!(
-        named.check().unwrap_err(),
-        "seed 7745: server 1 has no address of server 4, which asked it about range 28: it \
-         dropped the answer"
+    let why = named.check().unwrap_err();
+    assert!(
+        why.contains(
+            "server 1 has no address of server 4, which asked it about range 28: it dropped the \
+             answer"
+        ),
+        "{why}"
     );
     let unrouted =
         |event: &TraceEvent| matches!(event, TraceEvent::FrameUnrouted { answer: true, .. });

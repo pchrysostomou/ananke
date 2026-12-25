@@ -45529,4 +45529,116 @@ The new row of the shard table costs 2,190 cpu s by its own weighing (run 518489
 
 ---
 
+## D-NNN — The sharded sweep moves a replica from node to node (SHARD.md §10, §12; Stage D; follows D-234)
+
+Decided 2026-12-26 under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Question.** The sharded sweep splits ranges, hands their lead on, and breaks nodes, disks and links.
+Its nodes 4 and 5 held nothing, and replicas moved only in scenarios of their own. Stage D wants them to
+move in the sweep. What does a seed draw, who carries the move out, and what has to hold? No server
+changes.
+
+### What is drawn, and who carries it out
+
+- A seed that draws a shape, seven in eight, draws one move from a stream of its own, `shard-moves`
+  (D-031): an instant in the faults' span, a client's key, the voter that goes and the node that comes.
+  These are numbers. What they name is read when the move fires, so the stream does not depend on the
+  run, and every other draw falls where it fell.
+- `Schedule::without_moves` is the schedule as it was. Every seed that was pinned before runs that one.
+- The operator is a client and reads nothing of the trace. It asks the meta range which range has the
+  key, registers node 4 or 5 in range 0 if that one comes, begins the move, and looks until it has an
+  end. A move that came to nothing is begun once more, with the same range and nodes, and a refusal is
+  obeyed (D-234). It begins none whose bound would pass after the driver's time.
+- Where a seed moves, no node's configuration names node 4 or 5. A range's configuration brings the
+  addresses of its voters (D-223), and range 0 has what the operator wrote there.
+- The run goes on, its clients too, until the operator has finished or its time is up: 2.8 s at most
+  after the liveness window has closed. The window does not wait for a move.
+
+### What is asked of every seed, beside what was asked before
+
+1. **Nodes 4 and 5 hold what a move brought, and nothing else** (`moves::placements`): a range that a
+   move took there, and a half cut from one while the node was its voter. The moves and the descriptors
+   of the whole run are read first. Only then is each replica judged, since a right half's placeholder
+   can come before any record that the half was created.
+2. **The operator could work.** A socket that fails, or an answer that does not decode, fails the run.
+3. **A move without an end has a reason** (`moves::unended`), read when the run is over. Too few of the
+   range's voters can elect a leader. Or the run was over within 4 s, the bound on a move, of the last
+   fault that touched the move, or of the record that gave the range its majority back. Or the operator
+   had no time to begin. This is D-234's bound from its other side. The bound goes along with the run,
+   and waits while it finds that nobody can answer the operator. Where it finds that of a healthy range,
+   it says nothing for ever.
+
+### What it found
+
+- **A bound that failed correct runs.** 13 of 1,000 were red: seeds 42, 95, 159, 338, 361, 392, 467,
+  509, 565, 566, 587, 751 and 933. D-234 has the repair. On the repaired tree the moves without an end
+  for want of voters are on these 13 seeds and no other, and each has two of its range's voters refused
+  or in quarantine (run 51855163824).
+- **A run that was over too early.** `MoveNeverRetried`, an operator that never says how its move ended,
+  left 33 moves of healthy ranges open on 200 seeds, and nothing named it, since each run was over
+  inside the 4 s (run 51854018853). Now that a run waits for its operator all 33 are red, 27 by the
+  bound and 6 by the clause. With the bound made to say nothing the clause names all 33 (run
+  51855163824).
+- **What the clause sees and the bound does not.** On those six, seeds 19, 20, 108, 115, 177 and 195,
+  the move had come to nothing, the node that was to come had removed its replica, and one of the two
+  voters that stay was in quarantine: the bound waits for a majority of the voters that the move would
+  end with, and two of the three that the range still has elect a leader all the while (run
+  51857578187). The bound stays as it is in this change.
+- **A clause that could have failed a correct run**, by reading: one that is over soon after its range
+  got its majority back. Its time starts there now, as the bound's does
+  (`raft::Report::majority_back_since`).
+
+### A placeholder before every record of a creation
+
+In `sim/split/restated.rs` (D-232) P's leader comes back with a split that no node has traced, and asks
+node 4, onto which P has moved, for its vote in the right half. Node 4 makes the half's placeholder
+before any record says that the half was created, on 1,000 of 1,000 seeds, and the first rule above
+holds (run 51857090830).
+
+### The pin that D-180 left to this change
+
+D-180 found its fault on seed 833 of a sweep that moved replicas and was not on `main`, and lists five
+points for a pin. That schedule is gone. Of seeds 0 to 9999 one has all five, seed 7745 (runs
+51856251923 and 51857508356): node 4 leads range 28, and node 1 comes back from the loss of its store
+with no address of it. Node 4 drops 4 reads in the step that takes the first rejection sent back,
+refuses 29 after it, and confirms none. D-180 asked that `PlaceholderRefusalDropped` fail there with
+more registered reads than the bound of 38 allows. Check 25 names a dropped answer at once now (D-223,
+D-230). So the pin asserts check 25's verdict at the first rejection that is dropped, and in the run
+read to its end that node 4 is never told and registers a 39th read.
+
+### What was measured
+
+[[HOLE: run 51857357615, the sweep at 1,000 seeds on this head]]
+
+| at 1,000 seeds | without a move | with moves |
+| --- | --- | --- |
+| [[HOLE]] |  |  |
+
+[[HOLE: run 51857357615, the variants with the moves and without]]
+
+[[HOLE: run 51857822409, the row's weight]]
+
+### What is not covered
+
+- SHARD.md §12 wants four more draws: a move just after a split, a crash of the leader while the new
+  node catches up, a split under a joint configuration, and a move back onto a node that had the range.
+  `Kind` in `sim/shard/moves.rs` is where they go.
+- An operator that never says an end is not named on a range whose leader is still in office while two
+  of its voters are in quarantine.
+- A seed moves one replica, and none of ranges 0 and 1.
+
+### What holds it
+
+| rule | test | plant that it fails under |
+| --- | --- | --- |
+| [[HOLE]] |  |  |
+
+### What changed in SHARD.md
+
+§12, Stage D: after the draws that `sim/shard.rs` is to make stands which of them is built, and what
+such a run is held to.
+
+---
+
 _Next entry: D-235. Add one before implementing anything not covered above._
