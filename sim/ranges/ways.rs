@@ -22,7 +22,7 @@ use bytes::Bytes;
 
 use super::placeholder::{Run, on, sound};
 use super::{FIRST_RANGE, NODES};
-use crate::raft::{self, server_addr};
+use crate::raft;
 
 const P: u64 = FIRST_RANGE;
 const JOINER: u64 = NODES + 1;
