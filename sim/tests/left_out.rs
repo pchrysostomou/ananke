@@ -14,13 +14,16 @@
 //! - The lead handed over with the new leader unheard, on both clusters: it stays where it was
 //!   handed on every seed, and under `DeposedLeaderStandsAtOnce` on no seed.
 
+use std::sync::Mutex;
+
 use ananke_raft::core::{Variant, Variants};
+use ananke_raft::invariants::IncomingJudged;
 use ananke_sim::left_out::{
     AWAY, PATIENCE, Removal, Report, UNHEARD, WORLDS, handed_over, started_again, unfinished,
     worlds,
 };
 use ananke_sim::raft::Cluster;
-use ananke_sim::{seeds, sweep, verdict, write_trace};
+use ananke_sim::{seeds, sweep, tally, verdict, write_trace};
 
 const CLUSTERS: [Cluster; 2] = [Cluster::OneGroup, Cluster::Node];
 
@@ -39,6 +42,9 @@ struct Seed {
     broken: Vec<String>,
     /// The first world that is not as it should be.
     wrong: Option<String>,
+    /// How often check 13 had an incoming voter to judge.
+    // D-216
+    incoming: IncomingJudged,
 }
 
 fn seed_of(seed: u64, variants: impl Into<Variants>) -> Seed {
@@ -49,6 +55,7 @@ fn seed_of(seed: u64, variants: impl Into<Variants>) -> Seed {
         sum.left_out_led += usize::from(world.left_out_led > 0);
         sum.vouched += usize::from(world.vouched.is_some());
         sum.slowest = sum.slowest.max(world.settled_in.unwrap_or(0));
+        sum.incoming += world.incoming;
         if world.dead() {
             sum.dead.push(world.number);
         }
@@ -83,6 +90,9 @@ fn figures(what: &str, sums: &[Seed]) {
         sums.iter().filter(|s| s.vouched > 0).count(),
         sums.iter().map(|s| s.slowest).max().unwrap_or(0),
     );
+    let mut incoming = IncomingJudged::default();
+    sums.iter().for_each(|sum| incoming += sum.incoming);
+    println!("left out, {what}: {incoming}");
 }
 
 /// A world gets a leader exactly where the majority rule calls it live, none breaks a check of
@@ -152,17 +162,29 @@ fn kept(name: &str, report: &Report, result: Result<(), String>) -> Result<(), S
     result
 }
 
+/// The verdict on a run of the correct system. What check 13 had to judge in it goes into
+/// `incoming`, which the sweep prints.
+// D-216
+fn summed(
+    incoming: &Mutex<IncomingJudged>,
+    result: Result<IncomingJudged, String>,
+) -> Result<(), String> {
+    result.map(|judged| *tally(incoming) += judged)
+}
+
 /// The dead end built on purpose: the change ends without its leader on every seed. In the core
 /// as built before D-213 the range has no leader for the whole hold, on every seed.
 // D-213
 #[test]
 fn a_change_whose_leader_is_gone_is_finished_by_the_voter_that_leaves() {
     for cluster in CLUSTERS {
+        let incoming = Mutex::new(IncomingJudged::default());
         let results = sweep(seeds(), |seed| {
             let report = unfinished(cluster, seed, Variants::default());
             let first = report.stood(report.cast.other).first().copied();
             let waited = first.map(|at| at.duration_since(report.hold.0));
-            let correct = kept("left-out-unfinished", &report, report.check_unfinished());
+            let correct = summed(&incoming, report.check_unfinished());
+            let correct = kept("left-out-unfinished", &report, correct);
             let report = unfinished(cluster, seed, Variant::LeftOutNeverStands);
             let built = kept("left-out-never", &report, report.unfinished_was_built());
             (correct, waited, built, report.led())
@@ -181,6 +203,8 @@ fn a_change_whose_leader_is_gone_is_finished_by_the_voter_that_leaves() {
             results.len(),
             results.iter().filter_map(|(_, waited, ..)| *waited).max()
         );
+        let incoming = incoming.into_inner().unwrap();
+        println!("unfinished on {cluster:?}: {incoming}");
         assert_eq!(caught, results.len(), "{cluster:?}: caught on every seed");
     }
 }
@@ -193,10 +217,12 @@ fn a_change_whose_leader_is_gone_is_finished_by_the_voter_that_leaves() {
 #[test]
 fn a_server_that_has_applied_its_removal_asks_for_no_vote_after_a_restart() {
     for cluster in CLUSTERS {
+        let incoming = Mutex::new(IncomingJudged::default());
         let results = sweep(seeds(), |seed| {
             let run = |name: &str, removal: Removal| {
                 let report = started_again(cluster, seed, Variants::default(), removal);
-                let result = kept(name, &report, report.check_started_again(removal));
+                let result = summed(&incoming, report.check_started_again(removal));
+                let result = kept(name, &report, result);
                 (report, result)
             };
             let (_, applied) = run("left-out-applied", Removal::Applied);
@@ -220,6 +246,8 @@ fn a_server_that_has_applied_its_removal_asks_for_no_vote_after_a_restart() {
             results.iter().filter_map(|(_, waited, _)| *waited).max(),
             results.iter().filter(|(.., won)| *won).count()
         );
+        let incoming = incoming.into_inner().unwrap();
+        println!("started again on {cluster:?}: {incoming}");
     }
 }
 
@@ -229,9 +257,11 @@ fn a_server_that_has_applied_its_removal_asks_for_no_vote_after_a_restart() {
 #[test]
 fn a_leader_that_an_answer_deposes_leaves_the_lead_where_it_was_handed() {
     for cluster in CLUSTERS {
+        let incoming = Mutex::new(IncomingJudged::default());
         let results = sweep(seeds(), |seed| {
             let report = handed_over(cluster, seed, Variants::default());
-            let correct = kept("left-out-handed-over", &report, report.check_handed_over());
+            let correct = summed(&incoming, report.check_handed_over());
+            let correct = kept("left-out-handed-over", &report, correct);
             let report = handed_over(cluster, seed, Variant::DeposedLeaderStandsAtOnce);
             let built = kept("left-out-at-once", &report, report.handed_over_was_built());
             let back = report
@@ -253,6 +283,8 @@ fn a_leader_that_an_answer_deposes_leaves_the_lead_where_it_was_handed() {
              DeposedLeaderStandsAtOnce the old leader leads again on {caught}",
             results.len()
         );
+        let incoming = incoming.into_inner().unwrap();
+        println!("handed over on {cluster:?}: {incoming}");
         assert_eq!(caught, results.len(), "{cluster:?}: caught on every seed");
     }
 }

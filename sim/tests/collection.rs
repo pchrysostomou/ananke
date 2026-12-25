@@ -25,6 +25,7 @@
 use ananke_env::sim::TraceRecord;
 use ananke_env::{CollectionRefusal, RebalancePhase, StartOver, TraceEvent};
 use ananke_raft::client::Reply;
+use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{
@@ -32,7 +33,7 @@ use ananke_sim::collection::{
 };
 use ananke_sim::raft::Judged;
 use ananke_sim::{
-    VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, verdict, write_trace,
+    VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, tally, verdict, write_trace,
 };
 
 /// The seeds a shape runs at this tier: a tenth of the tier's, twenty at the least, as the
@@ -61,20 +62,29 @@ fn correct<T: Send>(
 }
 
 /// [`correct`] with `check` for the run's checks. The timer check and the majority rule are asked
-/// of every run after them, and what they had to judge in the shape is printed.
+/// of every run after them. What they had to judge in the shape is printed, and what the other
+/// checks had that can have nothing to judge: check 13, and the range layer's.
+// D-216
 fn correct_by<T: Send>(
     shape: Shape,
     holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
-    check: impl Fn(&Report) -> Result<(), String> + Sync + Send,
+    check: impl Fn(&Report) -> Result<IncomingJudged, String> + Sync + Send,
 ) -> Vec<T> {
+    let incoming = std::sync::Mutex::new(IncomingJudged::default());
+    let ranges = std::sync::Mutex::new(invariants::Judged::default());
     let (judged, held): (Vec<Judged>, Vec<T>) = swept(shape, RangeVariants::correct(), |report| {
         report.built()?;
-        check(report)?;
+        let (voters, folds) = (check(report)?, invariants::judged(&report.records));
+        *tally(&incoming) += voters;
+        *tally(&ranges) += folds;
         Ok((report.judged()?, holds(report)?))
     })
     .into_iter()
     .unzip();
-    println!("{}: {}", shape.name(), judged.into_iter().sum::<Judged>());
+    let name = shape.name();
+    println!("{name}: {}", judged.into_iter().sum::<Judged>());
+    println!("{name}: {}", ranges.into_inner().unwrap());
+    println!("{name}: {}", incoming.into_inner().unwrap());
     held
 }
 
@@ -1398,7 +1408,7 @@ fn a_node_that_asks_no_mark_revives_the_voters_of_before_its_removal() {
             RangeVariant::ReturnsBelowRemoval,
             |report| from_before(report, "snapshot", 1, 2),
             |report| match report.led_alone() {
-                None => report.raft_checks().map(|()| false),
+                None => report.raft_checks().map(|_| false),
                 Some(led) => leads_without_a_committed_entry(report, led).map(|()| true),
             },
         );
