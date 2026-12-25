@@ -677,6 +677,50 @@ fn spans_that_come_right_excuse_no_statement() {
     assert_eq!(all(&right), Ok(()));
 }
 
+/// Node 3's start states what the split at index 5 made, at index 4. That is not what the split's
+/// apply puts, so nothing that node 3 did by it is let go. Check 7 has no value of range 6 at
+/// index 4 or below, and says nothing of it.
+#[test]
+fn a_statement_from_below_its_change_excuses_nothing() {
+    let at_4 = |of: &[u64]| {
+        let mut begun = started(b"m", 2);
+        for record in &mut begun {
+            if let TraceEvent::RangeDescriptor {
+                range,
+                index,
+                applied,
+                ..
+            } = &mut record.event
+                && of.contains(range)
+            {
+                (*index, *applied) = (4, 4);
+            }
+        }
+        begun
+    };
+    let served = vec![applied(3, 6, 6, b"x", ApplyEffect::Applied)];
+    let second = split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10);
+    for (did, folds) in [
+        (
+            served.clone(),
+            vec![Fold::ServingWithinSpan, Fold::GenerationsRise],
+        ),
+        (second, vec![Fold::SplitLineage]),
+    ] {
+        let checker = folded(&[at_4(&[2, 6]), did, split_traced()].concat());
+        for fold in folds {
+            assert_eq!(checker.verdict_of(fold), Ok(()), "{fold}");
+            assert!(checker.ended_of(fold).is_err(), "{fold}");
+        }
+    }
+    let records = [at_4(&[6]), served, split_traced()].concat();
+    passes_at_every_prefix(&records);
+    ends_with(
+        &records,
+        "serving within span: server 3 applied index 6 of range 6",
+    );
+}
+
 /// A start of `node` that states range 6 at `index` and `generation`, with `voters`.
 fn starts_with_6(
     node: u64,
