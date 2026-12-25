@@ -12,6 +12,7 @@
 //! test's hands: it keeps every chunk and every answer of the older stream, and lets one of
 //! them arrive at every place of the newer one.
 
+use ananke_raft::format::FORMAT_FILE;
 use ananke_raft::store::{PURPOSE_CONFIG, PURPOSE_META, SnapshotRecord};
 
 use super::*;
@@ -526,7 +527,13 @@ fn no_refusal_of_another_take_moves_or_ends_a_stream() {
         for number in TAKES {
             let named = (AT.0, AT.1, take_mark(number), 0);
             for answer in [
-                snapshot::ack(AT.1, named, Bytes::new(), 0),
+                // A place that is onward from the stream's start: the end of its first file.
+                snapshot::ack(
+                    AT.1,
+                    named,
+                    Bytes::from_static(FORMAT_FILE.as_bytes()),
+                    4096,
+                ),
                 snapshot::start_over(AT.1, named),
                 snapshot::waiting(AT.1, named),
                 snapshot::overlaps(AT.1, named),
@@ -787,15 +794,18 @@ fn an_assembly_looks_only_where_something_can_lie() {
         let mut took = Vec::new();
         // The third chunk is of another take. It starts the assembly over, which empties the
         // directory, and the stream begins again with the fourth.
-        for (take, file) in [
-            (TAKES[0], "000001.sst"),
-            (TAKES[0], "000002.sst"),
-            (TAKES[1], "000001.sst"),
-            (TAKES[1], "000001.sst"),
-            (TAKES[1], "000002.sst"),
+        for (take, at) in [
+            (TAKES[0], 0),
+            (TAKES[0], 700),
+            (TAKES[1], 0),
+            (TAKES[1], 0),
+            (TAKES[1], 700),
         ] {
             let before = env.clock().now();
-            let chunk = first_of(2, take, file);
+            let mut chunk = first_of(2, take, "000001.sst");
+            if let Message::InstallSnapshot { offset, .. } = &mut chunk {
+                *offset = at;
+            }
             receiver.chunk(R2, FOLLOWER, chunk).await;
             took.push(env.clock().now().duration_since(before));
         }
@@ -948,7 +958,9 @@ fn an_answer_from_before_a_restart_costs_the_install_no_key() {
 fn no_drawn_order_of_late_messages_and_restarts_installs_a_store_without_a_key() {
     let layouts = layouts();
     let moved = layouts.iter().find(|layout| layout.moved).expect("one");
-    let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
+    // The node from before D-226. It staged any chunk of its stream, wherever that belongs. One
+    // that stages only what goes on from where it stands (D-NNN) lost no key here.
+    let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake, NodeVariant::AnswersEveryCopy]);
     let mut lost_by_the_variant = 0;
     for (bytes, seeds) in [(4096, 6000), (300, 1000)] {
         for variants in [NodeVariants::correct(), before] {
@@ -988,7 +1000,9 @@ fn a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key(
         panic!("no layout of each kind: {layouts:?}");
     };
     println!("TAKES| another boundary: {moved:?}; the same: {same:?}");
-    let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
+    // The node from before D-226. It staged any chunk of its stream, wherever that belongs. One
+    // that stages only what goes on from where it stands (D-NNN) lost no key here.
+    let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake, NodeVariant::AnswersEveryCopy]);
     let mut lost_by_the_variant = 0;
     for (layout, chunk) in [(moved, 4096), (moved, 300), (same, 4096), (same, 300)] {
         for variants in [NodeVariants::correct(), before] {

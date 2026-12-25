@@ -1184,7 +1184,12 @@ fn spawn_receiver_of_another_take(sim: &Sim, node: NodeId, seen: Arc<Mutex<Vec<M
                     let mut seen = seen.lock().unwrap();
                     seen.push(frame.message);
                     // The take behind this one, or none where the leader names none.
-                    let other = (last_index, last_term, if take == 0 { 0 } else { take + 1 });
+                    let other = (
+                        last_index,
+                        last_term,
+                        if take == 0 { 0 } else { take + 1 },
+                        0,
+                    );
                     if seen.len() == 1 {
                         snapshot::ack(term, other, file, total)
                     } else {
