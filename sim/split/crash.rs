@@ -275,9 +275,7 @@ impl SplitCrash {
             start: asked,
             end: crash,
         } = window.places.clone();
-        let restated = self.first(crash, "node 4 did not start again", |record| {
-            on_victim(record) && matches!(record.event, TraceEvent::RangesRestated { .. })
-        })?;
+        let restated = self.back_at(&window)?;
         let TraceEvent::RangesRestated { ranges, .. } = &self.records[restated].event else {
             unreachable!("found by its event");
         };
@@ -307,6 +305,17 @@ impl SplitCrash {
              through {applied}, after a split at {}",
             window.split
         )))
+    }
+
+    /// The place among the records at which node 4 had stated what it held when it started again.
+    ///
+    /// # Errors
+    ///
+    /// It did not start again.
+    pub fn back_at(&self, window: &Window) -> Result<usize, String> {
+        self.first(window.places.end, "node 4 did not start again", |record| {
+            on_victim(record) && matches!(record.event, TraceEvent::RangesRestated { .. })
+        })
     }
 
     /// Whether the client with the new routes missed the write of the one with the old route,
