@@ -594,14 +594,17 @@ struct Setting {
     forks: bool,
 }
 
+/// A range as a setting begins: which one, its span, its generation, its voters and its leader.
+type Start = (usize, (u8, u8), u8, u8, usize);
+
 struct Model {
     rules: Rules,
     setting: Setting,
 }
 
 impl World {
-    /// Ranges with a leader that has applied its first entry: range, span, generation, voters, leader.
-    fn new(ranges: &[(usize, (u8, u8), u8, u8, usize)], left: Budget) -> Self {
+    /// Ranges with a leader that has applied its first entry.
+    fn new(ranges: &[Start], left: Budget) -> Self {
         let desc = Desc {
             range: 0,
             start: 0,

@@ -7,8 +7,7 @@
 use super::*;
 
 /// Both ranges on nodes 0 to 2. R's generation is two above L's, as after a move away and back.
-const TWO: [(usize, (u8, u8), u8, u8, usize); 2] =
-    [(L, (2, 4), 1, 0b111, 0), (R, (4, 6), 3, 0b111, 1)];
+const TWO: [Start; 2] = [(L, (2, 4), 1, 0b111, 0), (R, (4, 6), 3, 0b111, 1)];
 
 /// One merge under trouble: offices lost by L and by R, replicas that apply late, copies, splits of L.
 fn one_merge([left, right, slow, copies, splits]: [u8; 5]) -> Setting {
