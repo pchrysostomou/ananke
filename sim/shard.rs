@@ -136,7 +136,7 @@ pub const SNAPSHOT_THRESHOLD: u64 = raft::NODE_SNAPSHOT_THRESHOLD;
 /// The node's cap on snapshot streams received at once (Q14, D-075): at or above the
 /// most replicas a node holds here, the two system ranges and at most
 /// `KEYS / MIN_KEYS` user ranges, so no stream waits by accident.
-pub const SNAPSHOT_CAP: usize = (2 + KEYS / MIN_KEYS) as usize;
+pub const SNAPSHOT_CAP: usize = 2;
 /// How likely a disk block is to rot: Phase 2's figure, the raft sweep's
 /// (`raft::config`).
 pub const BITROT: f64 = 0.02;
