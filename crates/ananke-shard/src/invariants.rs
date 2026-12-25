@@ -155,6 +155,8 @@ use bytes::Bytes;
 
 use crate::range::RangeId;
 
+pub mod merge;
+
 /// A descriptor as check 7 holds it: what a creation or a `RangeDescriptor` carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
@@ -181,7 +183,7 @@ impl Held {
     /// (SHARD.md §3).
     #[must_use]
     pub fn serves(&self, key: &[u8]) -> bool {
-        self.contains(key) && self.state != RangeState::Subsumed
+        self.contains(key) && !self.state.is_subsumed()
     }
 }
 
@@ -435,7 +437,7 @@ impl Descriptors {
                     end: end.clone(),
                     generation: *generation,
                     voters: voters.clone(),
-                    state: *state,
+                    state: state.clone(),
                 };
                 self.stated_voters
                     .entry((*range, *generation))
@@ -2379,7 +2381,7 @@ impl SplitLineage {
             end: key.clone(),
             generation: before.generation + 1,
             voters: before.voters.clone(),
-            state: before.state,
+            state: before.state.clone(),
         };
         if left != expected_left {
             self.fail(format!(
@@ -4001,6 +4003,51 @@ mod tests {
         checker.verdict().unwrap();
         checker.push(&read(1, 2, b"z", 3));
         assert!(checker.verdict().unwrap_err().contains("at serving"));
+    }
+
+    /// A range serves and applies nothing from the index at which a merge froze it, and what it
+    /// had applied below that may still be read there. A merging range goes on with both.
+    // D-NNN
+    #[test]
+    fn a_key_read_or_written_in_a_frozen_range_is_a_violation_and_in_a_merging_one_is_none() {
+        let merging = RangeState::Merging {
+            right: 3,
+            right_generation: 1,
+            begun: 5,
+        };
+        let frozen = RangeState::Subsumed {
+            into: 4,
+            into_start: user_key(b"0"),
+            begun: 5,
+            index: 5,
+        };
+        for (state, serves) in [(merging, true), (frozen, false)] {
+            let mut checker = Checker::new(true);
+            checker.push(&created(1, 2, b"a", b"k", 1, &[1, 2, 3]));
+            checker.push(&record(
+                1,
+                TraceEvent::RangeDescriptor {
+                    range: 2,
+                    index: 5,
+                    applied: 5,
+                    start: user_key(b"a"),
+                    end: user_key(b"k"),
+                    generation: 1,
+                    voters: vec![1, 2, 3],
+                    state: state.clone(),
+                },
+            ));
+            checker.push(&read(1, 2, b"b", 4));
+            checker.verdict().unwrap();
+            for asked in [
+                read(1, 2, b"b", 5),
+                applied(1, 2, 6, b"b", ApplyEffect::Applied),
+            ] {
+                let mut checker = checker.clone();
+                checker.push(&asked);
+                assert_eq!(checker.verdict().is_ok(), serves, "{state:?}: {asked:?}");
+            }
+        }
     }
 
     #[test]
