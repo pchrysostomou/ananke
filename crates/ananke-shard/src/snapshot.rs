@@ -1027,16 +1027,12 @@ impl Snapshots {
             .is_none_or(|assembly| assembly.at.is_none())
     }
 
-    /// Whether `from`'s assembly of `range` is of the stream `at` and still lacks its end.
+    /// Whether `from` has an assembly of `range`, and it is of the stream `at`.
     // D-NNN: a chunk is staged only where the assembly stands.
     pub(crate) fn assembling(&self, range: RangeId, from: ServerId, at: Identity) -> bool {
         self.receiving
             .get(&self.key(range, from))
-            .is_some_and(|assembly| {
-                assembly.from == Some(from)
-                    && assembly.at == Some(at)
-                    && assembly.complete.is_none()
-            })
+            .is_some_and(|assembly| assembly.from == Some(from) && assembly.at == Some(at))
     }
 
     /// Puts the assembly of (range, `from`) back to where no chunk has landed, in the slot

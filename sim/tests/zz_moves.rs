@@ -99,13 +99,17 @@ fn messages(payload: &Bytes, node: bool) -> Vec<(u64, Frame)> {
     }
 }
 
-
 /// Clears what the numbers add to a message, on both sides of the comparison: the number, and the
 /// incarnation of an answer that is not `Installed`, whose place the number has.
 fn clear(frame: &mut Frame) {
     match &mut frame.message {
         Message::InstallSnapshot { number, .. } => *number = 0,
-        Message::InstallSnapshotResponse { status, incarnation, answers, .. } => {
+        Message::InstallSnapshotResponse {
+            status,
+            incarnation,
+            answers,
+            ..
+        } => {
             *answers = 0;
             if *status != SnapshotStatus::Installed {
                 *incarnation = 0;
@@ -119,7 +123,21 @@ fn same(a: &TraceRecord, b: &TraceRecord, node: bool) -> bool {
     if format!("{a:?}") == format!("{b:?}") {
         return true;
     }
-    let (TraceEvent::MessageSent { id, from, to, payload }, TraceEvent::MessageSent { id: i, from: f, to: t, payload: p }) = (&a.event, &b.event) else {
+    let (
+        TraceEvent::MessageSent {
+            id,
+            from,
+            to,
+            payload,
+        },
+        TraceEvent::MessageSent {
+            id: i,
+            from: f,
+            to: t,
+            payload: p,
+        },
+    ) = (&a.event, &b.event)
+    else {
         return false;
     };
     let cleared = |payload: &Bytes| {
@@ -128,7 +146,11 @@ fn same(a: &TraceRecord, b: &TraceRecord, node: bool) -> bool {
         all
     };
     let (x, y) = (cleared(payload), cleared(p));
-    a.at == b.at && (id, from, to) == (i, f, t) && payload.len() == p.len() && !x.is_empty() && x == y
+    a.at == b.at
+        && (id, from, to) == (i, f, t)
+        && payload.len() == p.len()
+        && !x.is_empty()
+        && x == y
 }
 
 /// What a run's streams cost: (streams, places, chunk frames sent, the most frames for one place in a
@@ -140,17 +162,42 @@ fn cost(records: &[TraceRecord], node: bool) -> (usize, usize, usize, usize, u12
     let mut first: BTreeMap<Key, Instant> = BTreeMap::new();
     let mut done: BTreeMap<(String, String, u64, u64, u64, u32), Vec<Instant>> = BTreeMap::new();
     for record in records {
-        let TraceEvent::MessageSent { from, to, payload, .. } = &record.event else { continue };
+        let TraceEvent::MessageSent {
+            from, to, payload, ..
+        } = &record.event
+        else {
+            continue;
+        };
         for (range, frame) in messages(payload, node) {
             let (from, to) = (from.to_string(), to.to_string());
             match frame.message {
-                Message::InstallSnapshot { term, last_index, last_term, take, file, offset, .. } => {
+                Message::InstallSnapshot {
+                    term,
+                    last_index,
+                    last_term,
+                    take,
+                    file,
+                    offset,
+                    ..
+                } => {
                     let key = (from, to, range, term, last_index, last_term, take);
                     first.entry(key.clone()).or_insert(record.at);
-                    *chunks.entry(key).or_default().entry((file, offset)).or_default() += 1;
+                    *chunks
+                        .entry(key)
+                        .or_default()
+                        .entry((file, offset))
+                        .or_default() += 1;
                 }
-                Message::InstallSnapshotResponse { last_index, last_term, take, status: SnapshotStatus::Installed, .. } => {
-                    done.entry((to, from, range, last_index, last_term, take)).or_default().push(record.at);
+                Message::InstallSnapshotResponse {
+                    last_index,
+                    last_term,
+                    take,
+                    status: SnapshotStatus::Installed,
+                    ..
+                } => {
+                    done.entry((to, from, range, last_index, last_term, take))
+                        .or_default()
+                        .push(record.at);
                 }
                 _ => {}
             }
@@ -158,7 +205,9 @@ fn cost(records: &[TraceRecord], node: bool) -> (usize, usize, usize, usize, u12
     }
     let (mut longest, mut open) = (0, 0);
     for ((from, to, range, _, index, term, take), at) in &first {
-        let end = done.get(&(from.clone(), to.clone(), *range, *index, *term, *take)).and_then(|all| all.iter().find(|end| *end >= at));
+        let end = done
+            .get(&(from.clone(), to.clone(), *range, *index, *term, *take))
+            .and_then(|all| all.iter().find(|end| *end >= at));
         match end {
             Some(end) => longest = longest.max(end.duration_since(*at).as_micros()),
             None => open += 1,
@@ -168,14 +217,22 @@ fn cost(records: &[TraceRecord], node: bool) -> (usize, usize, usize, usize, u12
         chunks.len(),
         chunks.values().map(BTreeMap::len).sum(),
         chunks.values().flat_map(BTreeMap::values).sum(),
-        chunks.values().flat_map(BTreeMap::values).copied().max().unwrap_or(0),
+        chunks
+            .values()
+            .flat_map(BTreeMap::values)
+            .copied()
+            .max()
+            .unwrap_or(0),
         longest,
         open,
     )
 }
 
 fn before() -> (Variants, NodeVariants) {
-    (Variants::from(Variant::AnswersEveryCopy), NodeVariants::of(&[NodeVariant::AnswersEveryCopy]))
+    (
+        Variants::from(Variant::AnswersEveryCopy),
+        NodeVariants::of(&[NodeVariant::AnswersEveryCopy]),
+    )
 }
 
 fn judge(family: &str, seed: u64) -> String {
@@ -183,13 +240,27 @@ fn judge(family: &str, seed: u64) -> String {
     let now = run(family, seed, Variants::correct(), NodeVariants::correct());
     let (v, n) = before();
     let was = run(family, seed, v, n);
-    let first = now.iter().zip(&was).position(|(a, b)| !same(a, b, node)).or((now.len() != was.len()).then_some(now.len().min(was.len())));
+    let first = now
+        .iter()
+        .zip(&was)
+        .position(|(a, b)| !same(a, b, node))
+        .or((now.len() != was.len()).then_some(now.len().min(was.len())));
     let how = if first.is_none() { "same" } else { "moved" };
-    let back = now.iter().filter(|r| matches!(r.event, TraceEvent::RaftSnapshotResumed { .. })).count();
-    let was_back = was.iter().filter(|r| matches!(r.event, TraceEvent::RaftSnapshotResumed { .. })).count();
+    let back = now
+        .iter()
+        .filter(|r| matches!(r.event, TraceEvent::RaftSnapshotResumed { .. }))
+        .count();
+    let was_back = was
+        .iter()
+        .filter(|r| matches!(r.event, TraceEvent::RaftSnapshotResumed { .. }))
+        .count();
     format!(
         "{}\nMOVES {family} {seed} {how} now {:?} was {:?} resumed {back} {was_back} records {} {}",
-        raw(family, seed, &was), cost(&now, node), cost(&was, node), now.len(), was.len()
+        raw(family, seed, &was),
+        cost(&now, node),
+        cost(&was, node),
+        now.len(),
+        was.len()
     )
 }
 
@@ -204,12 +275,25 @@ fn times() {
     let asked = std::env::var("MOVES").expect("MOVES says what to run");
     for part in asked.split(',') {
         let (family, seeds) = part.split_once(':').expect("FAMILY:FROM..TO");
-        let to: u64 = seeds.split_once("..").expect("FROM..TO").1.parse().expect("a number");
+        let to: u64 = seeds
+            .split_once("..")
+            .expect("FROM..TO")
+            .1
+            .parse()
+            .expect("a number");
         for round in 0..2 {
-            for (name, (v, n)) in [("now", (Variants::correct(), NodeVariants::correct())), ("was", before())] {
+            for (name, (v, n)) in [
+                ("now", (Variants::correct(), NodeVariants::correct())),
+                ("was", before()),
+            ] {
                 let began = std::time::Instant::now();
-                let records: usize = sweep(to, |seed| run(family, seed, v, n).len()).into_iter().sum();
-                println!("\nTIMES {family} {to} round {round} {name} {:.1} s, {records} records", began.elapsed().as_secs_f64());
+                let records: usize = sweep(to, |seed| run(family, seed, v, n).len())
+                    .into_iter()
+                    .sum();
+                println!(
+                    "\nTIMES {family} {to} round {round} {name} {:.1} s, {records} records",
+                    began.elapsed().as_secs_f64()
+                );
             }
         }
     }

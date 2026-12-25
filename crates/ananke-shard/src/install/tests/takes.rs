@@ -18,20 +18,20 @@ use ananke_raft::store::{PURPOSE_CONFIG, PURPOSE_META, SnapshotRecord};
 use super::*;
 
 /// Where both takes are: the index and its term.
-const AT: (Index, Term) = (30, 2);
+pub(super) const AT: (Index, Term) = (30, 2);
 /// The numbers of the two takes: the second one's directory has a longer name.
-const TAKES: [u64; 2] = [9, 10];
+pub(super) const TAKES: [u64; 2] = [9, 10];
 /// A table is sealed near so many bytes, so a checkpoint here has several.
 const SST_BYTES: u64 = 700;
 /// The leader's engine directory.
-const LEADER_DIR: &str = "/leader";
+pub(super) const LEADER_DIR: &str = "/leader";
 /// How many user keys the range holds.
 const KEYS: usize = 24;
 /// More rounds than any stream here has messages. One that goes on longer never ends.
-const ROUNDS: usize = 120;
+pub(super) const ROUNDS: usize = 120;
 
 /// The range that both nodes hold.
-fn range() -> RangeDescriptor {
+pub(super) fn range() -> RangeDescriptor {
     described(R2, "k0", "k9", 2)
 }
 
@@ -41,7 +41,7 @@ fn name(i: usize) -> String {
 }
 
 /// A leader's engine at `dir`, with small tables.
-fn small_tables(dir: &str) -> ananke_storage::EngineConfig {
+pub(super) fn small_tables(dir: &str) -> ananke_storage::EngineConfig {
     let mut config = ananke_storage::EngineConfig::new(PathBuf::from(dir));
     config.sst_bytes = SST_BYTES;
     config
@@ -49,7 +49,7 @@ fn small_tables(dir: &str) -> ananke_storage::EngineConfig {
 
 /// Fills a leader's store with the range. The first key's value has `first` bytes, which
 /// moves every place behind it where a table can end.
-async fn fill<E: Environment>(store: &RaftStore<E>, first: usize) {
+pub(super) async fn fill<E: Environment>(store: &RaftStore<E>, first: usize) {
     let mut batch = ananke_storage::WriteBatch::new();
     batch.put(store.prefix().descriptor_key(), range().encode());
     for i in 0..KEYS {
@@ -62,7 +62,12 @@ async fn fill<E: Environment>(store: &RaftStore<E>, first: usize) {
 /// Takes the range's snapshot at [`AT`] under `dir` as the server's `apply` task does: the
 /// record, the checkpoint of the range's spans without its log, and the format's record.
 /// The tables, each with its size.
-async fn take<E: Environment>(env: &E, store: &RaftStore<E>, dir: &str, take: u64) -> Vec<u64> {
+pub(super) async fn take<E: Environment>(
+    env: &E,
+    store: &RaftStore<E>,
+    dir: &str,
+    take: u64,
+) -> Vec<u64> {
     let dir = Path::new(dir).join(crate::snapshot::version_name(R2, AT.0, take));
     let record = SnapshotRecord {
         last_index: AT.0,
@@ -139,7 +144,7 @@ fn layouts() -> Vec<Layout> {
 }
 
 /// Every message on its way to `socket`.
-async fn arriving<E: Environment>(env: &E, socket: &Follower<E>) -> Vec<Message> {
+pub(super) async fn arriving<E: Environment>(env: &E, socket: &Follower<E>) -> Vec<Message> {
     let mut all = Vec::new();
     loop {
         let recv = std::pin::pin!(socket.recv());
