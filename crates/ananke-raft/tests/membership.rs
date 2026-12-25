@@ -17,9 +17,10 @@
 //! once it knows that it is out (D-213); until then a removed server can win one term,
 //! also with what was written after its removal; each late copy of a vote request keeps
 //! the name of a leader that is gone for one timeout more; a leader that an answer
-//! deposes waits the election timeout that it had drawn (D-219); and the buggy variant
-//! that counts one merged majority is shown breaking its rule at the core level, before
-//! the simulator sees it (CLAUDE.md, the pair rule).
+//! deposes waits the election timeout that it had drawn, also where its own configuration
+//! leaves it out (D-219); and the buggy variant that counts one merged majority is shown
+//! breaking its rule at the core level, before the simulator sees it (CLAUDE.md, the pair
+//! rule).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -222,13 +223,22 @@ impl Group {
         })
     }
 
-    /// What check 13 says of the trace. The records that name no server are leader 1's.
-    fn check_13(&self) -> Result<(), String> {
+    /// A checker that asks check 13, with both its questions.
+    fn checker(&self) -> invariants::Checker {
         let minimum = self.cores[&s(1)].config().election_ticks.0;
-        let mut checker = invariants::Checker::for_membership(3, minimum);
+        invariants::Checker::for_membership(3, minimum)
+    }
+
+    /// `checker` over the trace. The records that name no server are leader 1's.
+    fn checked(&self, mut checker: invariants::Checker) -> invariants::Checker {
         let traced = |event| invariants::Traced::new(Some(1), event);
         checker.extend(self.events.iter().map(traced));
-        checker.incoming_voters()
+        checker
+    }
+
+    /// What check 13 says of the trace.
+    fn check_13(&self) -> Result<(), String> {
+        self.checked(self.checker()).incoming_voters()
     }
 
     /// The catch-up rounds the trace shows ending for `learner`: each round's
@@ -1126,15 +1136,39 @@ fn names_4_once_it_is_filled(mut group: Group) {
     assert_eq!(group.check_13(), Ok(()));
 }
 
+/// Leader 1's joint entry names server 4, whose own log does not hold the target. The leader has
+/// not said that it heard another store. So only the strict question names the entry, and with it
+/// the verdict of all checks does.
+// D-216
+fn the_strict_question_alone_names_4(group: &Group, target: Index) {
+    assert!(group.takes_on(4));
+    assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
+    let without = group.checker().learners_can_lose_their_logs();
+    assert_eq!(group.checked(without).verdict(), Ok(()));
+    let why = format!("when the learner's own log no longer held its round target {target}");
+    let verdict = group.checked(group.checker()).verdict();
+    assert!(
+        verdict.as_ref().is_err_and(|said| said.ends_with(&why)),
+        "{verdict:?}"
+    );
+}
+
 /// Two servers join in one change. Server 4 ends its round, and then its store is lost. The
 /// leader hears the next one, which is empty, and forgets the server's progress (D-042). The
 /// leader before D-212 keeps the round. So once 5 has ended its own, the joint entry names 4
 /// too, whose leader knows that it holds nothing. The check names the entry. The correct leader
 /// takes the round back.
+///
+/// A leader that ignores the answer of another store names 4 as well, and it never says that it
+/// has heard one. The check names that entry by its strict question alone.
 // D-216
 #[test]
 fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
-    for leader in [Variant::ReseededCountsAtOnce, Variant::Correct] {
+    for leader in [
+        Variant::ReseededCountsAtOnce,
+        Variant::IgnoreIncarnation,
+        Variant::Correct,
+    ] {
         let (mut group, target) = adding(&[4, 5], &config(leader));
         let of_5 = |from: ServerId, to: ServerId| from == s(5) || to == s(5);
         group.settle_where(|from, to, _| !of_5(from, to));
@@ -1144,12 +1178,22 @@ fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
         // What the leader sends to fill the next store stays on its way.
         group.tick(s(1), 2);
         group.settle_where(|from, to, message| !of_5(from, to) && !fills_4(to, message));
-        assert_eq!(group.resets(4), 1, "the leader has heard the next store");
+        let says_so = leader != Variant::IgnoreIncarnation;
+        let resets = usize::from(says_so);
+        assert_eq!(
+            group.resets(4),
+            resets,
+            "{leader:?} has heard the next store"
+        );
         assert_eq!(group.check_13(), Ok(()), "no joint entry yet");
         group.settle_where(|_, to, message| !fills_4(to, message));
 
         if leader == Variant::Correct {
             names_4_once_it_is_filled(group);
+            continue;
+        }
+        if !says_so {
+            the_strict_question_alone_names_4(&group, target);
             continue;
         }
         assert!(group.takes_on(4));
@@ -1202,10 +1246,10 @@ fn a_lost_stores_answer_comes_behind_the_next_ones(leader: Variant) {
 /// The same leader after server 4 has lost two stores. It heard the first one, which was empty.
 /// The second took the change's no-op, and is lost too before the leader hears it. By its
 /// answers the leader learns that the first is gone, and nothing of what came after. So the
-/// joint entry rests on what the leader knows, and the check passes it.
+/// joint entry rests on what the leader knows, and the strict question alone names it.
 // D-216
 #[test]
-fn a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13() {
+fn a_new_voter_whose_loss_its_leader_has_not_heard_fails_the_strict_question_alone() {
     let whole = RaftConfig {
         max_batch: 8,
         ..config(Variant::ReseededCountsAtOnce)
@@ -1228,13 +1272,7 @@ fn a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13() {
     group.settle_where(|_, to, _| to != s(4));
     assert_eq!(group.resets(4), 1, "the leader has heard the second");
     assert_eq!(group.rounds(4), [(0, target, true)]);
-    assert!(group.takes_on(4));
-    assert_eq!(
-        group.cores[&s(4)].last_index(),
-        0,
-        "the third holds nothing"
-    );
-    assert_eq!(group.check_13(), Ok(()));
+    the_strict_question_alone_names_4(&group, target);
 }
 
 /// What server 4 answers leader 1 while it has no store, as a placeholder does or a refused
@@ -1291,10 +1329,10 @@ fn a_new_voter_that_has_said_that_it_has_no_store_fails_check_13() {
 /// Server 4 joins alone, and an answer from before it had a store comes late: behind the first
 /// answer of the store that it has now, and before the one that ends the round. That store is
 /// lost by then, and the leader has not heard so. Its joint entry rests on what it knows, and
-/// the check passes it.
+/// the strict question alone names it.
 // D-216
 #[test]
-fn a_new_voter_whose_answer_from_before_its_store_comes_late_passes_check_13() {
+fn a_new_voter_whose_answer_from_before_its_store_comes_late_fails_the_strict_question_alone() {
     let whole = RaftConfig {
         max_batch: 8,
         ..config(Variant::ReseededCountsAtOnce)
@@ -1318,9 +1356,7 @@ fn a_new_voter_whose_answer_from_before_its_store_comes_late_passes_check_13() {
 
     assert_eq!(group.resets(4), 2, "then it has heard the store");
     assert_eq!(group.rounds(4), [(0, target, true)]);
-    assert!(group.takes_on(4));
-    assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
-    assert_eq!(group.check_13(), Ok(()));
+    the_strict_question_alone_names_4(&group, target);
 }
 
 /// A success from a removed replica's old store, held on the wire while the replica
@@ -3592,6 +3628,86 @@ fn a_leader_that_an_answer_deposes_waits_an_election_timeout() {
             assert_eq!(group.stood_since(1, from), 0);
         }
         invariants::all(&group.events).unwrap();
+    }
+}
+
+/// Server 1 has led for longer than its election timeout. It takes {1, 2, 3} to {2, 3, 4}, and
+/// the last configuration, which leaves it out, reaches server 2 alone. It hands the lead to
+/// server 2. That one asks the voters of that configuration, so not server 1. Servers 3 and 4
+/// have voted, and server 1 hears of the new term from server 3's answer to its heartbeat.
+fn deposed_by_an_answer_and_left_out(variant: Variant) -> Group {
+    let mut group = before_the_change(variant);
+    group.live(&[1, 2, 3], 3 * TIMEOUT);
+    assert!(!rejected(&group.step(s(1), Input::Change(ids(&[2, 3, 4])))));
+    group.settle_where(|_, _, m| !carries_config(m));
+    let joint = group.cores[&s(1)].membership_index();
+    group.settle_where(|_, _, m| !carries_past(m, joint));
+    assert_eq!(group.commit(s(1)), joint);
+    assert_eq!(group.membership(s(1)), &Configuration::of(&ids(&[2, 3, 4])));
+    assert_eq!(group.cores[&s(1)].role(), Role::Leader, "until it commits");
+    group.inbox.retain(|(_, to, _)| *to == s(2));
+    group.settle();
+    group.step(s(1), Input::Transfer(s(2)));
+    group.settle_where(|from, to, m| {
+        matches!(m, Message::TimeoutNow { .. }) || (from == s(2) && to != s(1))
+    });
+    assert!(
+        !group
+            .inbox
+            .iter()
+            .any(|(_, to, m)| *to == s(1) && matches!(m, Message::RequestVote { .. })),
+        "nobody asks server 1"
+    );
+    for id in [3, 4] {
+        assert_eq!(group.cores[&s(id)].vote(), Some(s(2)), "{id} voted for 2");
+    }
+    assert_eq!(
+        group.cores[&s(2)].role(),
+        Role::Candidate,
+        "the votes are under way"
+    );
+    let term = group.cores[&s(3)].term();
+    group.tick_until(
+        s(1),
+        |group| group.cores[&s(1)].role() != Role::Leader,
+        |from, to, _| (from, to) == (s(1), s(3)) || (from, to) == (s(3), s(1)),
+    );
+    assert_eq!(group.cores[&s(1)].term(), term);
+    assert_eq!(group.commit(s(1)), joint, "it does not know that it is out");
+    group
+}
+
+/// A leader that its own configuration leaves out waits as well. It may stand after the wait,
+/// since that configuration is not committed (D-213). At its next tick it would win with the
+/// votes of servers 3 and 4, which have no leader yet, and leave its office as soon as it has
+/// committed. Then the group elects once more, for a lead that server 2 had almost taken.
+// D-213, D-219
+#[test]
+fn a_left_out_leader_that_an_answer_deposes_waits_an_election_timeout() {
+    for variant in [Variant::Correct, Variant::DeposedLeaderStandsAtOnce] {
+        let mut group = deposed_by_an_answer_and_left_out(variant);
+        let from = group.events.len();
+        // The mail of server 2 is slow, for three heartbeats' time of the others.
+        for _ in 0..3 * 2 {
+            group.tick(s(1), 1);
+            group.settle_where(|from, to, _| from != s(2) && to != s(2));
+        }
+        let early = group.stood_since(1, from);
+        // From here every message arrives.
+        group.live(&[1, 2, 3, 4], 10 * TIMEOUT);
+        let led = group.led_since(from);
+        let leader = group.settled_leader(&[2, 3, 4]);
+        if variant == Variant::DeposedLeaderStandsAtOnce {
+            assert!(early > 0, "it stood at once");
+            assert_eq!(led.first(), Some(&1), "and took the lead back: {led:?}");
+            assert!(led.len() > 1 && leader.is_some(), "it is out: {led:?}");
+        } else {
+            assert_eq!(early, 0, "it waits");
+            assert_eq!(led, [2], "one election, and the lead stays");
+            assert_eq!(leader, Some(2));
+        }
+        invariants::all(&group.events).unwrap();
+        invariants::commit_majority(&group.events, 3).unwrap();
     }
 }
 

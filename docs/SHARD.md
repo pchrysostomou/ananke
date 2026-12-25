@@ -1499,7 +1499,10 @@ when its consequence lands.
     names a store of `d` that it has heard, and what the stores before that one took counts no
     more. With the incarnation 0 it says that `d` has no store, and while that is the last the
     leader has heard, no store that has ended counts. A cut at the leader's own term takes it
-    back too (D-216).
+    back too (D-216). A second question, the strict one, believes no leader: as the
+    `RaftConfig` is traced, `d`'s replayed log, entries or floor, still reaches that
+    `to_index`. A scenario in which a correct `d` can have lost its log by then leaves this out
+    by name (D-216).
     A violation otherwise. Cheap.
 14. **A replica is collected only after its removal committed** (a rule fold, D-033, D-213).
     Fold `RangeRemoved` and `RangeCollectionAnswered` with check 7's map and each leader's
@@ -1615,9 +1618,11 @@ when its consequence lands.
     install of the range, says nothing. An install read back at an applied index past the
     snapshot may differ. Such an install, and one whose take was never read back, is counted
     and not judged. A key that the node reads in the part of the range's span that the
-    install gave up is a violation as well, unless the last entry of that node that names it is
-    another range's and was applied since the switch was numbered: a replica that its log
-    brought back after a lost store is held to no span. Asked at the run's end. Cheap.
+    install gave up is a violation as well if the switch left it, which the number of its
+    write says. One written since the switch was numbered is a violation if an entry of the
+    range named it later than that, or if no entry of another range on that node has named it
+    since. Otherwise it is that range's: a replica that its log brought back after a lost
+    store is held to no span. Asked at the run's end. Cheap.
 
 **The re-add window: a named sweep assertion, the "wrong if" of Q26.** A replica is
 (range, node) and `ServerId` stays the node (Q26), so a range collected from a node and
@@ -1722,9 +1727,12 @@ one that its configuration in force leaves out and that knows that entry to be c
 (D-213); a placeholder, from its `RangeReplicaCreated` to its `RangeCreated`; one
 stalled at a merge, from its `RangeMergeStalled`; one whose node holds its core to delete
 it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to
-its `RangeCollectionReleased`, where its clock starts again (D-166); and one after its
-`RangeRemoved`. A hold to delete a replica that neither record ends is a gap itself, once it
-has lasted longer than the bound (D-166). A removed replica that waits ten
+its `RangeCollectionReleased`, where its clock goes on without that time, if the node ends the
+hold within three minimum election timeouts of its clock (D-166); and one after its
+`RangeRemoved`. A longer hold excuses nothing, nor does one that a crash cuts, and a second one
+before the replica campaigned, voted or heard its leader takes the excuse of the first back. A
+hold to delete a replica that neither record ends is a gap itself too, once it has lasted longer
+than the bound (D-166). A removed replica that waits ten
 maximum election timeouts before asking for a newer descriptor (§7) is the first of
 these. While it does not know of the commit it stands for election as well, and an answer to
 that is no message from a leader. The membership scenario on the node, whose servers delete

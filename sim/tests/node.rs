@@ -2927,12 +2927,14 @@ fn a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_spli
 /// generation) and stored by the variant, where check 16 sees the generation fall.
 /// Before the split every update named the first generation and the variant had no
 /// path (D-098). A rate, the schedule's to give, and a low one since check 16
-/// reads "from one meta index to the next" by index (D-109): 0 of 20 at the
-/// gate, 2 of 100 and 19 of 1 000. The trace-order reading before it counted 3, 18 and
-/// 149, most of them a lagging follower's apply of an index below the split's, which
-/// is no fall. So the catch is asserted over a thousand seeds, at the premerge and the
-/// nightly, where at 1.9 % a thousand see none about 5 times in 10^9 (D-061); below the
-/// premerge the test runs the share. The split landing is asserted at every tier, and
+/// reads "from one meta index to the next" by index (D-109). It is lower still since an
+/// update whose answer is lost is answered at the next copy, so that few old ones are on
+/// their way when the split's lands (D-210): 5 of 1 000, where 32 were. So the catch is
+/// asserted over a thousand seeds, at the premerge and the nightly (D-061). At 0.5 %
+/// another thousand would see none about seven times in 1 000. If a change of the schedule
+/// brings that, measure it again and do not drop it. The sharded sweep, which draws the
+/// order as a fault (`Fault::MetaReorder`), asserts the catch at every tier. Below the
+/// premerge this test runs the share. The split landing is asserted at every tier, and
 /// the variant is seen injected by its updates each winning their whole span where the
 /// correct meta range's win nothing but the split's.
 #[test]
@@ -6809,6 +6811,7 @@ fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_th
 ///    ranges and 92 on ranges 0 and 1. "Elected 8 to 12 ms before the cut", which is
 ///    D-119's account of the system ranges' step-downs, holds only for the five seeds at
 ///    one thousand: seeds 2605 and 7195 are 1.1 s.
+///    Since D-212 the scenario cuts later, and the count is 0 at ten thousand seeds.
 ///
 /// **Nothing is lowered.** §10's standard for this pair — caught on every seed at
 /// every tier — is asserted where the pair is caught, `sim/tests/raft.rs`'s four
@@ -11045,6 +11048,26 @@ fn compare_moves_raft_checks(
     ))
 }
 
+/// Check 13 says the same `words` of a variant's arm with its strict question left out, so what
+/// is left of the check names the arm's joint entry too.
+// D-216
+fn named_without_the_strict_question(
+    system: &str,
+    run: &HeldMove,
+    words: &str,
+) -> Result<(), String> {
+    let mut checker = r#move::raft_checker().learners_can_lose_their_logs();
+    checker.extend(ananke_sim::traced(&run.records));
+    match checker.incoming_voters() {
+        Err(same) if same == words => Ok(()),
+        other => Err(format!(
+            "seed {}: under {system} check 13 without its strict question said {other:?}, not \
+             {words}",
+            run.seed
+        )),
+    }
+}
+
 /// That the operator's driver asked X's leader for these voter sets, in this order.
 fn asked_for(system: &str, run: &HeldMove, expected: &[&[u64]]) -> Result<(), String> {
     let changes = accepted_changes(&run.records);
@@ -11249,6 +11272,7 @@ fn the_early_joint_move_is_caught(seed: u64, compare: bool) -> Result<(), String
     if !words.ends_with(" without a completed catch-up round") {
         return Err(format!("seed {seed}: node 4 had a round: {words}"));
     }
+    named_without_the_strict_question(system, &run, &words)?;
     if compare {
         compare_moves_folds(system, (seed, &run.records), None)?;
         compare_moves_raft_checks(
@@ -11312,6 +11336,7 @@ fn the_acknowledging_placeholder_is_caught(
             ));
         }
     };
+    named_without_the_strict_question(system, &run, &joint)?;
     if compare {
         compare_moves_folds(system, (seed, &run.records), None)?;
         compare_moves_raft_checks(

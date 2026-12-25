@@ -903,6 +903,94 @@ fn a_follower_that_restarts_keeps_its_promise() {
     assert!(why.contains("holds at commit 2, and 3 is"), "{why}");
 }
 
+/// Server 3 is taken out for server 4 and brought back. The entries that bring it back are lost
+/// on their way to it, as often as leader 1 sends them. So its own log leaves it out, and it
+/// refuses each heartbeat, which follows entries that it lacks. A refusal is a promise all the
+/// same. Server 2 stops hearing server 1, whose lease then rests on server 3 alone, and its timer
+/// fires. Its question is under way to server 3 when server 3's process ends and starts again on
+/// its store, within 30 ms of its last answer to server 1. Server 1 hears nothing from then on,
+/// and a client asks it for a read.
+fn a_vote_asked_of_a_left_out_server_that_restarted(variants: impl Into<Variants>) -> Group {
+    let config = RaftConfig {
+        election_ticks: (PROMISE, 2 * PROMISE),
+        tick_nanos: TICK,
+        variants: variants.into(),
+        ..RaftConfig::default()
+    };
+    let [without_3, with_3] = [[1, 2, 4], [1, 2, 3]].map(|voters| Configuration::of(&ids(&voters)));
+    let mut group = Group::with(config, &[1, 2, 3], &[4]);
+    group.elect(1, &[1, 2, 3]);
+    group.write(1, &[1, 2, 3]);
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    group.settle_among(&[1, 2, 3, 4]);
+    assert_eq!(group.core(3).membership(), &without_3, "it has heard so");
+
+    let lost = |_: u64, to: u64, message: &Message| {
+        to == 3
+            && matches!(message, Message::AppendEntries { entries, .. }
+                if entries.iter().any(|entry| matches!(entry.payload, Payload::Config(_))))
+    };
+    let pass = |group: &mut Group, together: &[u64], alone: &[u64]| {
+        group.pass(&[], &[together, alone].concat(), 1);
+        group.settle(|from, to, message| {
+            together.contains(&from) && together.contains(&to) && !lost(from, to, message)
+        });
+        group.take(lost);
+    };
+    group.step(1, Input::Change(ids(&[1, 2, 3])));
+    // So long that server 1 trusts the clock of server 3.
+    for _ in 0..PATIENCE {
+        pass(&mut group, &[1, 2, 3], &[]);
+    }
+    for _ in 0..PATIENCE {
+        if !group.asks(2) {
+            pass(&mut group, &[1, 3], &[2]);
+        }
+    }
+    assert!(group.asks(2) && group.leads(1));
+    assert_eq!(group.core(1).membership(), &with_3);
+    group.clock += 3 * TICK;
+    group.start(3);
+    assert_eq!(group.core(3).membership(), &without_3);
+    group.settle_among(&[2, 3]);
+    if group.leads(2) {
+        group.write(2, &[2, 3]);
+    }
+    group.read(1, 7);
+    group
+}
+
+/// A server that starts keeps its promise also where its own log leaves it out. It can be a voter
+/// already and not have heard so, and the leader's lease counts on it. In the core as built before
+/// it votes at once. Server 2 is elected and commits, and the read at server 1 is stale.
+// D-215
+#[test]
+fn a_left_out_follower_that_restarts_keeps_its_promise() {
+    let mut group = a_vote_asked_of_a_left_out_server_that_restarted(Variant::Correct);
+    assert_eq!(group.verdict(), Ok(()), "the read is not stale");
+    assert_eq!(group.broken, None);
+    assert!(!group.leads(2), "server 3 refuses it");
+    let read = Served {
+        by: 1,
+        read: 7,
+        index: 8,
+        lease: true,
+    };
+    assert_eq!((group.committed, &group.served[..]), (8, &[read][..]));
+    let elected = (0..PATIENCE).find_map(|_| {
+        group.pass(&[2, 3], &[], 1);
+        [2, 3].into_iter().find(|&id| group.leads(id))
+    });
+    group.write(elected.expect("the promise runs out"), &[2, 3]);
+    assert!(!group.lease_holds(1));
+    assert_eq!(group.verdict(), Ok(()), "the lease ran out before");
+
+    let group = a_vote_asked_of_a_left_out_server_that_restarted(Variant::PromiseForgottenAtStart);
+    assert_eq!((group.committed, &group.served[..]), (10, &[read][..]));
+    let why = group.verdict().expect_err("the read is stale");
+    assert!(why.contains("holds at commit 8, and 9 is"), "{why}");
+}
+
 /// What `core` answers server 2, which asks it for a vote or a pre-vote in term 4: whether it
 /// grants it, or nothing.
 fn answer(core: &Raft, question: Message) -> Option<bool> {
