@@ -910,8 +910,7 @@ impl Report {
     /// waited when the run ended has no outcome either, as in the raft sweep (D-102).
     ///
     /// A range that drops the writes it hears still fails: they were delivered. So does one
-    /// whose servers are gone, since a request that finds no server counts as heard
-    /// ([`Report::heard_after_heal_of`]).
+    /// whose servers are gone, by [`Report::gone_after_heal`].
     // D-222: a write that no server heard is no evidence.
     #[must_use]
     pub fn write_heard_after_heal_of(&self, range: u64) -> bool {
@@ -936,14 +935,14 @@ impl Report {
     }
 
     /// The operations of `range` asked for at or after the last heal that say something of it.
-    /// One that returned does. So does one of which a request was delivered to a server, or
-    /// found no socket at the server's address, if its client's wait for it ([`WRITE_TIMEOUT`],
-    /// or [`OP_TIMEOUT`] for a read) was over before the run ended.
+    /// One that returned does. So does one of which a request was delivered to a server, if
+    /// its client's wait for it ([`WRITE_TIMEOUT`], or [`OP_TIMEOUT`] for a read) was over
+    /// before the run ended.
     ///
-    /// This scenario stops no server, so one that is not at its address has gone by itself. A
-    /// request that was dropped for another reason says nothing of the servers: the network
-    /// lost it, cut the link or let no frame of that length through, or the client's own send
-    /// queue was full.
+    /// A request that was dropped says nothing of the servers: the network lost it, cut the
+    /// link or let no frame of that length through, or the client's own send queue was full.
+    /// The one drop that does, for a server that is not there, fails the run by itself
+    /// ([`Report::gone_after_heal`]).
     // D-222
     fn heard_after_heal_of(&self, range: u64) -> Vec<Heard> {
         let key_range = self.cluster.key_range();
@@ -980,12 +979,7 @@ impl Report {
                         under_way.insert(*id, (request.client, *invoked));
                     }
                 }
-                TraceEvent::MessageDelivered { id, .. }
-                | TraceEvent::MessageDropped {
-                    id,
-                    reason: DropReason::Unreachable,
-                    ..
-                } => {
+                TraceEvent::MessageDelivered { id, .. } => {
                     if let Some(operation) = under_way.get(id)
                         && let (write, true) = asked[operation]
                     {
@@ -1003,6 +997,26 @@ impl Report {
             }
         }
         heard.into_values().collect()
+    }
+
+    /// The first server that a message did not find after the last heal, and when: no socket was
+    /// bound at its address. This scenario stops no server, so such a server has gone by itself,
+    /// whatever its ranges still answer.
+    ///
+    /// Only a server's address counts. A client closes its socket when it has given a request
+    /// up, and the operator when its own is answered, so an answer can find nobody. And only
+    /// from the last heal on, since a server that starts has no socket until it has bound one.
+    // D-222
+    #[must_use]
+    pub fn gone_after_heal(&self) -> Option<(u64, Instant)> {
+        self.records.iter().find_map(|record| match &record.event {
+            TraceEvent::MessageDropped {
+                to,
+                reason: DropReason::Unreachable,
+                ..
+            } if record.at >= self.last_heal => server_of(*to).map(|server| (server, record.at)),
+            _ => None,
+        })
     }
 
     /// How long after the last heal the first client write completed, if one did.
@@ -1536,6 +1550,15 @@ impl Report {
             _ => None,
         }) {
             return fail(format!("server {} failed: {}", failed.0, failed.1));
+        }
+        // D-222: a server that is gone without a word. The clauses of liveness below see one only
+        // where a whole range stands still for it, and only in a uniform run.
+        if let Some((server, at)) = self.gone_after_heal() {
+            return fail(format!(
+                "server {server} is gone: at {at:?}, after the last heal at {:?}, a message found \
+                 no socket at its address, and this scenario stops no server",
+                self.last_heal
+            ));
         }
         // PROPOSED(D-069): the payload of SHARD.md §8's trace, and the rule
         // `RaftMatchStarted` states, folded here as in the raft sweep — this is the
@@ -2374,6 +2397,7 @@ mod tests {
     use ananke_raft::node::SINGLE_GROUP;
 
     use super::*;
+    use crate::raft::client_addr;
 
     fn at(millis: u64) -> Instant {
         Instant::from_nanos(millis * 1_000_000)
@@ -2621,7 +2645,7 @@ mod tests {
     ///   history holds no such write, which is why the clause reads the clients' own records;
     /// - the same with the delivery left out **passes**, which is seed 4088's shape: no server
     ///   heard the write (D-222). So it does with the request dropped, but for one reason: where
-    ///   no server is at its address, it fails with the original message;
+    ///   no server is at its address, that server is gone ([`Report::gone_after_heal`]);
     /// - the same delivered, and cut while the client still waits, passes too: the write has no
     ///   outcome yet;
     /// - cut just after the range's leader proposed one of its writes, with nothing more until
@@ -2811,36 +2835,8 @@ mod tests {
         assert!(report.write_asked_after_heal_of(range));
         assert!(!report.write_heard_after_heal_of(range));
 
-        // The same write dropped, for each reason there is. Only where no server is at the
-        // address is that the servers' doing.
-        let sent = lost.last().expect("the write was sent").clone();
-        let TraceEvent::MessageSent { id, from, to, .. } = sent.event else {
-            panic!("the last record of the write is its message, not {sent:?}");
-        };
-        for (reason, expected) in [
-            (DropReason::Unreachable, &wedged),
-            (DropReason::Injected, &None),
-            (DropReason::Partitioned, &None),
-            (DropReason::Oversized, &None),
-            (DropReason::QueueFull, &None),
-        ] {
-            let mut dropped = lost.clone();
-            let event = TraceEvent::MessageDropped {
-                id,
-                from,
-                to,
-                reason,
-            };
-            dropped.push(TraceRecord { event, ..sent });
-            assert_eq!(
-                &verdict(&mut report, stands_still(dropped, WRITE_TIMEOUT)),
-                expected,
-                "asked, and dropped as {reason:?}"
-            );
-        }
-
         // The same write heard by a server: no evidence while its client waits for it.
-        let mut heard = lost;
+        let mut heard = lost.clone();
         heard.extend(
             ran[cut..]
                 .iter()
@@ -2861,6 +2857,7 @@ mod tests {
             "heard, never proposed"
         );
         assert!(report.write_heard_after_heal_of(range));
+
         let writes_in_the_history = |report: &Report| {
             report
                 .history
@@ -2875,6 +2872,40 @@ mod tests {
             "the history leaves out the write no leader proposed, which is why the clause \
              reads the clients' own records"
         );
+
+        // The same write dropped, for each reason there is. Only one is the servers' doing: that
+        // no server is at the address.
+        let sent = lost.last().expect("the write was sent").clone();
+        let TraceEvent::MessageSent { id, from, to, .. } = sent.event else {
+            panic!("the last record of the write is its message, not {sent:?}");
+        };
+        let gone = format!(
+            "seed 1969: server {} is gone: at {:?}, after the last heal at {heal:?}, a message \
+             found no socket at its address, and this scenario stops no server",
+            server_of(to).expect("the write went to a server"),
+            sent.at
+        );
+        for (reason, expected) in [
+            (DropReason::Unreachable, Some(gone)),
+            (DropReason::Injected, None),
+            (DropReason::Partitioned, None),
+            (DropReason::Oversized, None),
+            (DropReason::QueueFull, None),
+        ] {
+            let mut dropped = lost.clone();
+            let event = TraceEvent::MessageDropped {
+                id,
+                from,
+                to,
+                reason,
+            };
+            dropped.push(TraceRecord { event, ..sent });
+            assert_eq!(
+                verdict(&mut report, stands_still(dropped, WRITE_TIMEOUT)),
+                expected,
+                "asked, and dropped as {reason:?}"
+            );
+        }
 
         // A write of the range asked after the heal and proposed by its leader, cut before
         // it applied: the range's first proposal of a client write after the heal. A
@@ -2924,6 +2955,78 @@ mod tests {
             writes_in_the_history(&report) > 0,
             "the proposed write is in the history, pending"
         );
+    }
+
+    /// A server that a message does not find after the last heal fails the run, on both clusters
+    /// and whether the run is uniform or not: the clause asks what happened, and not how long it
+    /// took. Nothing else sees one server of three go, since the other two answer every range.
+    ///
+    /// The same drop passes where it is no server's doing: at the address of a client or the
+    /// operator, whose socket is closed by then, for another reason, or before the last heal, as
+    /// at a server's start.
+    // D-222: this scenario stops no server.
+    #[test]
+    fn a_server_that_is_gone_after_the_last_heal_fails_the_run_and_no_other_drop_does() {
+        for (cluster, uniform) in [
+            (Cluster::OneGroup, true),
+            (Cluster::OneGroup, false),
+            (Cluster::Node, true),
+            (Cluster::Node, false),
+        ] {
+            let mut report = (0..16)
+                .map(|seed| run_on(cluster, seed, Variants::correct()))
+                .find(|report| report.uniform() == uniform)
+                .expect("the first seeds have runs of both kinds");
+            assert_eq!(report.check(), Ok(()), "{cluster:?}, as it ran");
+            assert_eq!(report.gone_after_heal(), None);
+            let (seed, heal) = (report.seed, report.last_heal);
+            let ran = report.records.clone();
+            let sent = ran
+                .iter()
+                .find(|record| matches!(record.event, TraceEvent::MessageSent { .. }))
+                .expect("a run sends messages");
+            let TraceEvent::MessageSent { id, from, .. } = sent.event else {
+                unreachable!("found as one");
+            };
+            let healed = ran.partition_point(|record| record.at < heal);
+            let (before, end) = (ran[healed - 1].at, ran[ran.len() - 1].at);
+            let gone = |server: u64, at: Instant| {
+                Some(format!(
+                    "seed {seed}: server {server} is gone: at {at:?}, after the last heal at \
+                     {heal:?}, a message found no socket at its address, and this scenario stops \
+                     no server"
+                ))
+            };
+            let nobody = DropReason::Unreachable;
+            for (place, at, to, reason, expected) in [
+                (ran.len(), end, server_addr(3), nobody, gone(3, end)),
+                (healed, heal, server_addr(5), nobody, gone(5, heal)),
+                (healed, before, server_addr(3), nobody, None),
+                (ran.len(), end, client_addr(1), nobody, None),
+                (ran.len(), end, admin_addr(1), nobody, None),
+                (ran.len(), end, server_addr(3), DropReason::Injected, None),
+            ] {
+                let mut records = ran.clone();
+                let event = TraceEvent::MessageDropped {
+                    id,
+                    from,
+                    to,
+                    reason,
+                };
+                let dropped = TraceRecord {
+                    at,
+                    decided: at,
+                    event,
+                    ..sent.clone()
+                };
+                records.insert(place, dropped);
+                assert_eq!(
+                    verdict(&mut report, records),
+                    expected,
+                    "{cluster:?}, uniform {uniform}: {reason:?} at {to} at {at:?}, healed at {heal:?}"
+                );
+            }
+        }
     }
 
     /// Seed 4088, pinned by its mechanism: after the heal its clients asked range 2 for one
