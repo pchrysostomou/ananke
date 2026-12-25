@@ -45587,4 +45587,109 @@ RUNS
 
 ---
 
-_Next entry: D-236. Add one before implementing anything not covered above._
+## D-236 — The 35 pinned runs that D-231 moved, looked at one by one (`sim/tests/raft.rs`, `sim/tests/node.rs`, `sim/tests/shard.rs`, `sim/membership.rs`; CLAUDE.md's pin rule; decided under the owner's delegation)
+
+A pinned test runs one seed on which a fault was once found. It asserts how that fault came about, and
+not only that the run is green (CLAUDE.md). D-231's first rule lets a leader serve a read as soon as a
+rejection has confirmed it. So reads come earlier in nearly every run with several servers, the runs go
+on differently from there, and 35 pinned tests failed.
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). Each of them is
+settled as in D-221, with what it needs of these three:
+
+- **As it was found.** The old seed runs with D-231's rules off, and the test asserts the mechanism
+  there as before.
+- **As things stand.** The old seed runs with the rules on as well. Where it has lost the mechanism, the
+  test says so, so that a later change which brings it back is seen.
+- **A new seed beside it.** The lowest seed that shows the mechanism as things stand is pinned with it.
+
+No bound is wider, no assertion is gone without one in its place, and no sweep has fewer seeds. The
+correct server fails no check in any of these runs.
+
+### One group of servers
+
+Twenty tests failed: nineteen of `sim/tests/raft.rs`, the seed-42 trace among them, and one of
+`sim/membership.rs`. Rule 1 alone moves each of them. The figures come from [one run on GitHub](https://github.com/pchrysostomou/ananke/actions/runs/51850104947), and
+those on D-103's shape from [another](https://github.com/pchrysostomou/ananke/actions/runs/51850205638). Each pinned run was made twice, as things stand and with rule 1
+off, and the first record that differs was looked up in 41 such pairs. It is the same in all of them:
+the leader serves a read (`RaftRead`) where it did something else first, nearly always sending its next
+message. So the rule does there what it says, and nothing else begins a difference.
+
+| Test | Seed | Pinned for | What the run does now | What the test asserts now |
+|---|---|---|---|---|
+| `the_seed_42_trace_is_written_for_the_studio` | 42 | the trace itself | it differs first at 266.402 ms, record 906: server 3 serves a read of `k0` that a rejection has just confirmed | the new hash, `782138d592518d9b` |
+| `seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the_variant` | 2605 | an adoption inside a timer gap (D-063), absent since D-069; the catch of `ResetTimerOnAnyRpc` | 19 adoptions and no gap; the variant is caught by the liveness check, which is asked first: server 1 does not campaign from 43.476 s to the end, because the pre-votes that it refuses reset its timer | the absence on 2605; **the gap on seed 8261**, where the correct server passes; the variant's verdict, its nine gaps, and that the last of them is the cause |
+| `seed_6325_which_the_nightly_found_stays_green` | 6325 | a crash inside an adoption (D-041) | as built, the crash at 18.491 s falls into server 1's adoption, and the store is refused for lost state afterwards, so nothing is truncated; the correct server's 12 adoptions meet no crash | both runs as they stand and as they were; **the whole mechanism on seed 6**: as built a truncation from index 1, the correct server passes, and both are crashed inside an adoption |
+| `seed_5909_which_the_nightly_found_stays_green` | 5909 | the refusal, the reset and the re-seed (D-042) | no store is refused | the path on the run as it was; no refusal as things stand, where seed 680 has the path |
+| `seed_5909_passes_under_both_bugs_together_which_is_the_finding` | 5909 | D-042's half alone, harmless | the half is on server 3 under the pair; the two runs that share a directory take an index twice, under no live stream | the same, on server 3; an index taken twice exactly where the directory is shared |
+| `seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget` | 3085, 4065, 954 | a window of many reads open at once (D-080) | seed 954 has 5 operations open at once | the window on 3085 and 4065 as found, and on **seed 594** as things stand (359 operations, 178 gets, 15 open) |
+| `seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge` | 132 | no wedge, and which run refuses a store | server 2 in the place of server 3, and no index is taken twice | no wedge; D-042's half on server 2 under the pair, its fix there under `SharedSnapshotDir` alone |
+| `seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges` | 680 | no wedge, and where D-042's half is | all four runs refuse server 3; the half is under both runs that ignore the incarnation | that, on server 3, and still no wedge |
+| `seed_687_which_the_premerge_found_stays_green` | 687 | a store that lost state is refused again (D-044) | both halves are back, on server 3 | all of the old pin on the seed as found; as things stand, the refusal, the crashes and no open of that store as built, and under the correct server a quiesced engine that does no work and a refusal on the store's marker |
+| `seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark` | 5 | the refusal on the durable mark | no store is refused | no refusal on seed 5; the shape on **seed 10**, also on server 2, where the mark has to name the loss |
+| `the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches` | 2509, 3087, 5203, 6691 of eleven | which runs step a leader down with a follower uncounted, and which keep the isolation a nightly named | 2509, 3087 and 5203 do; 6691 has lost its isolation | those three, and seed 5203 alone as the one that keeps it |
+| `the_nightlies_removed_catches_meet_the_sweeps_assertions` | 4814, 5918, 6691, 2305, 5153, 6366, 6717 of 28 | the isolations, and which runs are caught over their own bug | 4814 and 5918 have their isolation back, 6691 has lost it; 2305 passes; the other three are caught by the same checks at other times | six seeds that keep it, and the three catches in their new words |
+| `seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time` | 1 | a rise decided before an isolation and traced inside it (D-047) | the same shape, five times; the first isolation begins at 2.01675 s | the same, with the new times |
+| `seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation` | 4 | a message received before an isolation and taken inside it (D-050) | no such message | the shape on seed 4 as it was, its absence as things stand, and the shape on **seed 6** |
+| `a_replica_that_never_compacts_outgrows_the_follower_log_bound` | 512, 324 | `FollowerNeverCompacts` breaks the bound of 768 entries | seed 324 holds 440 entries | the catch on 512 as found and on **seed 1596** as things stand (890 entries) |
+| `seed_21_a_refused_followers_zero_opens_no_window` | 21, 59 | `RefusalNotDurable` caught because the refusal is read | seed 21 refuses server 2 twice, for a damaged log and not for lost state; seed 59 has no shape | the catch on 21 as found and on **seed 0** as things stand; 21 quiet, for that reason |
+| `seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it` (it was `seed_102_no_longer_reaches_a_lost_state_refusal`) | 102 | `RefusalNotDurable` itself: a store that lost state is opened again as if whole (D-044) | as built, server 1's store forgets that it lost table 12, and is refused for its next table; the correct server refuses it on the mark of that loss, whose text a crash has cut short | both, and **the catch by state machine safety on seed 3905** |
+| `seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing_as_built` (it ended in `loses_nothing`) | 158 | the same, absent | the correct server loses table 26, quiesces the engine and refuses the store on a marker of which nothing can be read; as built nothing is lost | that, on server 3; the absence as built |
+| `seed_119_which_pinned_the_refusal_that_is_not_durable_before_the_layout_refuses_nothing` | 119 | the same, absent | no store is refused | the absence, and the old statement on the run as it was |
+| `a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is` | 1969 | a run to cut the shape from (D-103) | range 4 is still owed a write where range 5 is cut | the same shape on **seed 1972** |
+
+- **Two mechanisms are pinned again that no seed of the first thousand shows.** The gap of D-063 is on 2
+  of seeds 0 to 16,999 of the correct server, 8261 and 16153. No seed of a thousand had it under D-069,
+  so the pin asserted only that it was absent. The catch of `RefusalNotDurable` by state machine safety,
+  which D-044 was written for, is on 3 of seeds 0 to 13,999: 3905, 5644 and 13913. D-078 had reported it
+  gone from the first thousand.
+- **Every check still sees its bug, and about as often as before.** On seeds 0 to 999, with rule 1
+  against without it: `RefusalNotDurable` is caught on 76 against 62, `AdoptionAsBuilt` on 63 against
+  63, and the timer check catches `ResetTimerOnAnyRpc` on 349 against 335. `IgnoreIncarnation` leaves a
+  leader's progress stale on 420 against 408, and the pair with `SharedSnapshotDir` on 431 against 423.
+  The correct server refuses a store on the mark of its loss on 60 against 50 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51855370609)).
+- **Seed 5's pin asks for more than before.** Any marker that is not exactly a whole store's refuses the
+  store, because a crash can cut short the write that marks a loss (D-044). The trace says so in nearly
+  the same words, and the pin took both. It asks for the mark of the loss itself now.
+- **One situation is rarer.** `FollowerNeverCompacts` breaks its bound on 1 of the first thousand seeds
+  against 5, and on 3 of the first two thousand. Its test runs a seed and no sweep, so it asserts the
+  catch at every tier.
+- **The correct server passes** seeds 0 to 16,999 of the sweep, 0 to 999 of the directed schedule, and 0
+  to 999 and 1969 to 2968 of the membership scenario on nodes.
+
+The whole of `sim/tests/raft.rs` passes at 20 and at 1,000 seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51857724577)).
+
+### The node and the sharded database
+
+Fifteen tests failed, each by D-231's first rule alone ([run](https://github.com/pchrysostomou/ananke/actions/runs/51838004142)): a leader serves a read that a rejection
+has confirmed at once, so reads move, and the runs with them. With D-231's three variants on, every pin
+holds as it was found. No check failed on the correct system in any of the fifteen, and each situation
+is still reached: the lowest seed that shows it on the system as it stands stands in the test now
+([search](https://github.com/pchrysostomou/ananke/actions/runs/51850501748); it calls the tests' own functions, so a seed that it names passes the test as written). The
+old seeds stay in the tests: as they were found where the pin runs so, and asserted without the
+situation on the system as it stands.
+
+| Test | Seed | Pinned for | What the run does now | What the test asserts now | Seeds with the situation, of 0 to 999: before / now |
+|---|---|---|---|---|---|
+| `seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it` | 12 | One range's switch without its repair, with live ranges beside it, named by state machine safety at the restart (D-118). | It has the shape again: node 1, range 3, a switch to index 61. | The mechanism on seed 12 as found, and with its own numbers on the node as it stands, where its absence was asserted. | 1 / 1 |
+| `seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it` | 1684 | An install puts down an older snapshot's table, and check 24 names it (D-216, D-226). | No install holds an older table, with `StreamOfNoTake` alone. | 1684 as found; seed 1314 with `StreamOfNoTake` on the cores as they stand, 70 takes into one directory where 1684 has 2; the absence on 1684 there, and on 1684, 1314 and 3478 on the node as it stands. | 0 / 0; of 0 to 4999, 2 / 4 |
+| `seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder` | 2388, 538 | A voter that is installed past a split gets the right half by its placeholder (D-107, D-109). | No voter is installed past a split on 538. | 2388 as found, and seed 263; no voter installed past a split on 2388 and 538. | 2 / 2 |
+| `the_range_layers_folds_agree_one_by_one_on_the_correct_node` | 2388, 538 | The same half, taken out of the trace as a plant for check 8. | As above. | The plant on 2388 as found and on 263. | 2 / 2 |
+| `seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is` | 32, 612 | A half of a split that is asked for no write until long after the heal, and is not slow (D-121). | No half of 612 answers past the bound. | 32 as found, and seed 44; the absence on 32, 300, 468 and 612. | 1 / 5 |
+| `seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second` | 522, 47, 8, 568 | The correct half: a node makes a range once, by its split, and refuses the snapshot for it (D-116). | None of 47, 8 and 568 refuses a snapshot beside a split. | 522 as found; seed 1889 for a refusal before the split, seed 3 for one after it; none on 522, 47, 8 and 568. | before the split 4 / 0, after it 3 / 2; of 0 to 4999 now 6 and 6 |
+| `seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it` | 89, 604 | A replica waits past its timer bound for an install that is under way (D-100). | No replica of 604 waits so. | 89 as found, and seed 1320; the absence on 89, 394 and 604. | 1 / 0; of 0 to 4999 now 3 |
+| `seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse` | 204, 8, 20, 52 | A wedge that the run's true end alone would excuse, on a whole range and on a split one (D-102). | 20 and 52 leave no key with only pending writes. Seed 76, an older pin of the split form, has the whole form. | 204 and 8 as found; seed 32 for the whole range and seed 4 for the split one; no key with only pending writes on 12, 8, 204, 20 and 52, and none on a split range on 76. | whole 23 / 21, split 12 / 21 |
+| `the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival` | 12, 30, 15, 327; record of 20 | A parent's first generation that meta applies after its second (D-109). | 15 and 327 do not trip check 16. Seed 20 splits range 3 alone, where it split 3 and 4. | 12 and 30 as found; seeds 53 and 238; no trip on 20, 15 and 327, and the one split of 20. | 6 / 5 |
+| `a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep` | 868, 925 | Both ways to trip the write bound: no write after the heal, and a late one (D-113). | Neither trips it. | Seed 264 for no write and seed 309 for a late one; no trip on 257, 868 and 925. | no write 4 / 1, late 3 / 3; of 0 to 2999 now 7 and 5 |
+| `seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so` | 156 | A split's retry that is refused for good once the refill has landed (D-137). | No retry is refused so. | 156 as found, and seed 0; no such retry on 156. | 3 / 5 |
+| `seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound` | 2272 | A right half that can never have a majority is excused from the meta bound (#220). | It excuses ranges 36 and 37, the pin's own, where it excused range 19. Nodes 1 and 3 hold no replica of 37's parent, as on the seed as found. | 2272 as found; on the correct node exactly these two ranges, each with its parent, its split and why each other voter is stuck, where any range and any split past was enough. | 3 / 9 |
+| `seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands` | 286 | A node's new run holds no range id until its refill lands (D-113). | Node 1's new run is refused a split again, but after range 0 had granted its block: the other way to an empty block (seed 368's). | 286 as found, and seed 2805 on the correct node, where no seed stood; no refusal before a grant on 286. | 1 / 0; of 0 to 7999 now 10 |
+| `seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too` | 300 | A chain of splits carries a quarantine down (D-130). | No store is refused. | 300 as found, and seed 546; no store refused on 300. | 1 / 1 |
+| `seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split` | 313 | A quarantine that a right half took at its split survives a restart (D-130). | Node 3 does not apply that split after its refusal. | 313 as found, and seed 423; no right half made quarantined on 313. | 3 / 3 |
+
+SETTLED-B
+
+---
+
+_Next entry: D-237. Add one before implementing anything not covered above._
