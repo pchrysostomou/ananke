@@ -279,6 +279,13 @@ pub enum Variant {
     /// it, and a new group has none to send, so nothing is committed any more (#374).
     // D-215: a leader takes nothing from an answer to an append of an earlier term.
     AnswerToAnEarlierTermCounts,
+    /// A snapshot stream does not say which take it is of, in its chunks or in the answers
+    /// to them: the server before D-226. A receiver that holds a part of one take goes on
+    /// with the files of the next at the same index and term. Where the next has no file
+    /// of the name that the receiver is at, the stream never ends; where one name stands
+    /// for two contents, the receiver can install a store that lacks keys.
+    // D-226: a stream is known by its take as well.
+    StreamOfNoTake,
 }
 
 impl Variant {
@@ -320,6 +327,7 @@ impl Variant {
         Variant::SilentServerKeepsItsLeader,
         Variant::LateTicksAfterMessages,
         Variant::AnswerToAnEarlierTermCounts,
+        Variant::StreamOfNoTake,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -362,6 +370,7 @@ impl Variant {
             Variant::SilentServerKeepsItsLeader => 1 << 30,
             Variant::LateTicksAfterMessages => 1 << 31,
             Variant::AnswerToAnEarlierTermCounts => 1 << 32,
+            Variant::StreamOfNoTake => 1 << 33,
         }
     }
 }
@@ -559,6 +568,11 @@ pub struct RaftConfig {
     /// this. It is for check 13 of SHARD.md §8, which has to name such an entry.
     // D-216
     pub round_before_the_noop: bool,
+    /// Whether the host says where each server is that a change adds, or that nobody has a
+    /// record of it ([`Raft::tell_address`]). The joint entry waits for the word as it waits
+    /// for the server to catch up. Off where the servers know each other from the start.
+    // D-223: a configuration carries its voters' addresses.
+    pub host_tells_addresses: bool,
 }
 
 impl Default for RaftConfig {
@@ -578,6 +592,7 @@ impl Default for RaftConfig {
             range: crate::node::SINGLE_GROUP,
             joint_before_caught_up: false,
             round_before_the_noop: false,
+            host_tells_addresses: false,
         }
     }
 }
@@ -926,6 +941,10 @@ struct Change {
     new_voters: Vec<ServerId>,
     /// The learners catching up, each with its round under way.
     learners: BTreeMap<ServerId, Learner>,
+    /// The addresses for the joint entry: those of the configuration in force, and those
+    /// that the host has said since ([`Raft::tell_address`]).
+    // D-223: a configuration carries its voters' addresses.
+    addresses: BTreeMap<ServerId, Bytes>,
 }
 
 /// One learner's catch-up (thesis §4.2.1), measured in the leader's ticks: a round
@@ -955,6 +974,10 @@ struct Learner {
     target: Option<Index>,
     /// Whether a round finished within the minimum election timeout.
     caught_up: bool,
+    /// Whether the host has said where the server is, or that nobody has a record of it. True
+    /// from the start for a host that says nothing ([`RaftConfig::host_tells_addresses`]).
+    // D-223: a configuration carries its voters' addresses.
+    located: bool,
 }
 
 /// A membership change a leader has accepted and not proposed yet, as
@@ -1530,6 +1553,45 @@ impl Raft {
             new_voters: &change.new_voters,
             learners: change.learners.keys().copied().collect(),
         })
+    }
+
+    /// The servers that the change in flight adds and that the host has said nothing of yet
+    /// ([`Raft::tell_address`]). The joint entry waits for each of them.
+    // D-223: a configuration carries its voters' addresses.
+    pub fn addresses_wanted(&self) -> impl Iterator<Item = ServerId> + '_ {
+        let learners = self.change.iter().flat_map(|change| &change.learners);
+        learners.filter_map(|(server, learner)| (!learner.located).then_some(*server))
+    }
+
+    /// Where `server`, which the change in flight adds, is. `None` says that nobody has a
+    /// record of it. The joint entry carries the address and so does `C_new`, and with them it
+    /// reaches every server that has the configuration.
+    ///
+    /// It appends nothing itself. The last word that a change waits for has each learner that
+    /// had caught up run one round more, from now to the leader's last index. The word may
+    /// have taken an hour, and a server that fell behind in it must not come into force
+    /// (thesis §4.2.1). One that kept up ends that round at its next answer, a heartbeat away,
+    /// and the joint entry goes out.
+    // D-223: a configuration carries its voters' addresses.
+    pub fn tell_address(&mut self, server: ServerId, address: Option<Bytes>) {
+        let (ticks, last) = (self.ticks, self.last_index());
+        let Some(change) = &mut self.change else {
+            return;
+        };
+        let Some(learner) = change.learners.get_mut(&server) else {
+            return;
+        };
+        let waited = !std::mem::replace(&mut learner.located, true);
+        if let Some(address) = address {
+            change.addresses.entry(server).or_insert(address);
+        }
+        if waited && change.learners.values().all(|l| l.located) {
+            for learner in change.learners.values_mut().filter(|l| l.caught_up) {
+                learner.caught_up = false;
+                learner.round_start = ticks;
+                learner.target = Some(last);
+            }
+        }
     }
 
     /// The configuration in force: the latest configuration entry in the log,
@@ -2886,12 +2948,14 @@ impl Raft {
                             from_index: 0,
                             target: Some(runs_to),
                             caught_up: false,
+                            located: !self.config.host_tells_addresses,
                         },
                     );
                 }
                 self.change = Some(Change {
                     new_voters: target,
                     learners: tracked,
+                    addresses: self.membership.addresses.clone(),
                 });
                 self.append_local(vec![Entry {
                     term: self.term,
@@ -2933,16 +2997,23 @@ impl Raft {
     /// Appends the joint entry `C_old,new` and replicates it: from here elections
     /// and commits need majorities of both voter sets, on this leader at once and
     /// on every server the entry reaches (thesis §4.3).
+    ///
+    /// The entry carries every address that this leader has of a voter of either set.
     fn append_joint(&mut self, new_voters: Vec<ServerId>) {
-        self.change = None;
+        // D-223: a configuration carries its voters' addresses.
+        let known = self.change.take().map_or_else(
+            || self.membership.addresses.clone(),
+            |change| change.addresses,
+        );
+        let joint = Configuration {
+            voters: self.membership.voters.clone(),
+            new_voters: Some(new_voters),
+            ..Configuration::default()
+        };
         let entry = Entry {
             term: self.term,
             index: self.last_index() + 1,
-            payload: Payload::Config(Configuration {
-                voters: self.membership.voters.clone(),
-                new_voters: Some(new_voters),
-                learners: Vec::new(),
-            }),
+            payload: Payload::Config(joint.with_addresses(&known)),
         };
         self.append_local(vec![entry]);
         for peer in self.replication_peers() {
@@ -2974,7 +3045,8 @@ impl Raft {
     /// first round, the leader's last index when it started for a later one — a round
     /// shorter than the minimum election timeout ends the catch-up, and a longer one
     /// starts the next from this answer's match to the leader's current last index.
-    /// Once every learner is caught up the joint entry is proposed.
+    /// Once every learner is caught up, and the host has said where each is, the joint entry
+    /// is proposed. A wait for the host's word ends in one round more ([`Raft::tell_address`]).
     ///
     /// The joint entry brings the new voters in force, and a fence that is open then needs
     /// a majority of them as well, which the learner is not in. Where a voter that stays is
@@ -3016,6 +3088,7 @@ impl Raft {
                     from_index: 0,
                     target: Some(last + 1),
                     caught_up: false,
+                    located: learner.located,
                 };
                 self.append_noop_for(from);
                 return;
@@ -3030,16 +3103,16 @@ impl Raft {
                     ticks: ticks - learner.round_start,
                     caught_up,
                 });
-                if caught_up {
-                    learner.caught_up = true;
-                } else {
+                learner.caught_up = caught_up;
+                learner.from_index = matched;
+                if !caught_up {
                     learner.round_start = ticks;
-                    learner.from_index = matched;
                     learner.target = Some(last);
                 }
             }
         }
-        let done = change.learners.values().all(|l| l.caught_up);
+        // D-223: a configuration carries its voters' addresses, so the entry waits for them.
+        let done = change.learners.values().all(|l| l.caught_up && l.located);
         if let Some(round) = round {
             self.trace(round);
         }
@@ -3052,7 +3125,8 @@ impl Raft {
     /// once the joint entry is committed, propose `C_new`; once `C_new` is
     /// committed and this leader is not in it, step down. Both run on whichever
     /// leader holds the configuration when its commit index gets there, so a
-    /// change survives the leader that started it.
+    /// change survives the leader that started it. So do the addresses of the voters,
+    /// which `C_new` takes from the joint entry.
     fn after_commit(&mut self) {
         if self.role != Role::Leader
             || self.membership_index == 0
@@ -3064,11 +3138,10 @@ impl Raft {
             let entry = Entry {
                 term: self.term,
                 index: self.last_index() + 1,
-                payload: Payload::Config(Configuration {
-                    voters: new,
-                    new_voters: None,
-                    learners: Vec::new(),
-                }),
+                // D-223: a configuration carries its voters' addresses.
+                payload: Payload::Config(
+                    Configuration::of(&new).with_addresses(&self.membership.addresses),
+                ),
             };
             self.append_local(vec![entry]);
             for peer in self.replication_peers() {
