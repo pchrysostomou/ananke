@@ -30,7 +30,7 @@ use crate::raft::{self, server_addr};
 pub(crate) struct Cluster {
     pub(crate) sim: Sim,
     pub(crate) nodes: Vec<(NodeId, ServerConfig)>,
-    operator: NodeId,
+    pub(crate) operator: NodeId,
     seq: u64,
 }
 
