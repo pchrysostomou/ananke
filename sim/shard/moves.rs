@@ -16,7 +16,7 @@
 //! is up, and it stops then.
 //!
 //! **How a node that comes is reached.** On a schedule with a move no node's configuration names
-//! node 4 or 5 ([`without_joiners`]). A range's configuration brings the address of each of its
+//! node 4 or 5. A range's configuration brings the address of each of its
 //! voters (D-223), and range 0 has the record that the operator wrote. So the sweep reaches a
 //! joiner as a service would.
 // D-NNN
@@ -404,4 +404,202 @@ pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What the moves of one run came to, read off its trace.
+// D-NNN
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Figures {
+    /// How often an operator began a move.
+    pub begun: usize,
+    /// How many of those it saw done.
+    pub done: usize,
+    /// How many it gave up.
+    pub abandoned: usize,
+    /// How many of the beginnings were of a move that had been begun before.
+    pub again: usize,
+    /// From each beginning to its end, where it was done.
+    pub to_done: Vec<Duration>,
+    /// The replicas that nodes 4 and 5 made from a snapshot.
+    pub joiners_installed: usize,
+    /// The right halves that nodes 4 and 5 made as voters of a range that a move had taken there.
+    pub joiners_split: usize,
+    /// The replicas that a node removed because it was told that it is out.
+    pub collected: usize,
+    /// Answers that went back to where their request came from, for want of a route.
+    pub returned: usize,
+}
+
+impl Figures {
+    /// The figures of the run whose trace is `records`.
+    #[must_use]
+    pub fn of(records: &[TraceRecord]) -> Self {
+        let mut figures = Self::default();
+        let mut open: BTreeMap<(u64, u64, u64), Instant> = BTreeMap::new();
+        let mut before: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
+        for record in records {
+            let joiner = record
+                .node
+                .is_some_and(|node| (BOOTSTRAP + 1..=NODES).contains(&u64::from(node.get())));
+            match &record.event {
+                TraceEvent::RebalanceMove {
+                    range,
+                    from,
+                    to,
+                    phase,
+                } => {
+                    let which = (*range, *from, *to);
+                    match phase {
+                        RebalancePhase::Began => {
+                            figures.begun += 1;
+                            figures.again += usize::from(!before.insert(which));
+                            open.insert(which, record.at);
+                        }
+                        RebalancePhase::Done => {
+                            figures.done += 1;
+                            if let Some(began) = open.remove(&which) {
+                                figures.to_done.push(record.at.duration_since(began));
+                            }
+                        }
+                        _ => {
+                            figures.abandoned += 1;
+                            open.remove(&which);
+                        }
+                    }
+                }
+                TraceEvent::RangeCreated { cause, .. } if joiner => match cause {
+                    RangeCause::Snapshot => figures.joiners_installed += 1,
+                    RangeCause::Split => figures.joiners_split += 1,
+                    _ => {}
+                },
+                TraceEvent::RangeRemoved { .. } => figures.collected += 1,
+                TraceEvent::AnswerReturned { .. }
+                | TraceEvent::PlaceholderRefusalReturned { .. } => figures.returned += 1,
+                _ => {}
+            }
+        }
+        figures
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ananke_env::RangeState;
+
+    use super::*;
+
+    fn record(ms: u64, node: u64, event: TraceEvent) -> TraceRecord {
+        let at = Instant::from_nanos(ms * 1_000_000);
+        TraceRecord {
+            at,
+            decided: at,
+            node: Some(node_id(node)),
+            event,
+        }
+    }
+
+    fn stated(ms: u64, node: u64, range: u64, span: (u64, u64), voters: &[u64]) -> TraceRecord {
+        let event = TraceEvent::RangeDescriptor {
+            range,
+            index: 0,
+            applied: 0,
+            start: user_key(&key(span.0)),
+            end: user_key(&key(span.1)),
+            generation: 1 + ms / 100,
+            voters: voters.to_vec(),
+            state: RangeState::Live,
+        };
+        record(ms, node, event)
+    }
+
+    fn placeholder(ms: u64, node: u64, range: u64) -> TraceRecord {
+        record(ms, node, TraceEvent::RangeReplicaCreated { range })
+    }
+
+    /// Range 2, moved from node 3 to node 4.
+    fn moved() -> Vec<TraceRecord> {
+        let began = TraceEvent::RebalanceMove {
+            range: 2,
+            from: 3,
+            to: 4,
+            phase: RebalancePhase::Began,
+        };
+        vec![
+            stated(0, 1, 2, (0, 16), &[1, 2, 3]),
+            record(10, 1, TraceEvent::NodeAdded { node: 4 }),
+            record(20, 1, began),
+            placeholder(30, 4, 2),
+            stated(100, 4, 2, (0, 16), &[1, 2, 4]),
+        ]
+    }
+
+    /// The right half of a range that moved has a placeholder on node 4 before any record says
+    /// that it was created: node 1 applied the split, crashed before it traced it, and only
+    /// restated the half at its restart. The replicas are judged when the whole run is read.
+    #[test]
+    fn a_joiners_placeholder_of_a_half_that_was_only_restated_is_in_its_place() {
+        let mut records = moved();
+        records.push(stated(200, 1, 7, (8, 16), &[1, 2, 4]));
+        records.push(placeholder(210, 4, 7));
+        assert_eq!(placements(&records), Ok(()));
+        // Even where the statement stands later in the trace than the placeholder.
+        records.swap(5, 6);
+        assert_eq!(placements(&records), Ok(()));
+        // And a half of that half.
+        records.push(stated(300, 2, 9, (12, 16), &[1, 2, 4]));
+        records.push(placeholder(310, 4, 9));
+        assert_eq!(placements(&records), Ok(()));
+    }
+
+    /// Without the move, or beside it, a joiner holds nothing: not a placeholder, not a vote.
+    #[test]
+    fn a_joiner_that_no_move_reached_holds_nothing() {
+        let says = |records: &[TraceRecord], what: &str| {
+            let said = placements(records).expect_err(what);
+            assert!(said.contains(what), "{said}");
+        };
+        let mut other = moved();
+        other.push(placeholder(110, 5, 2));
+        says(&other, "node 5, which joins");
+        let mut none = moved();
+        none.remove(2);
+        says(&none, "made a placeholder of range 2");
+        let mut unnamed = moved();
+        unnamed.push(placeholder(210, 4, 7));
+        says(&unnamed, "made a placeholder of range 7");
+        // A half that was cut off before the move, whose voters were the first three.
+        let mut before = moved();
+        before.push(stated(0, 2, 7, (8, 16), &[1, 2, 3]));
+        before.push(placeholder(210, 4, 7));
+        says(&before, "made a placeholder of range 7");
+        // And a half that names a joiner to which nothing brought its parent.
+        let mut first = moved();
+        first.push(stated(200, 1, 7, (8, 16), &[1, 2, 5]));
+        says(&first, "range 7 has node 5 among its first voters");
+        let mut later = moved();
+        later.push(stated(200, 1, 2, (0, 16), &[1, 2, 5]));
+        says(&later, "has node 5 among the voters of range 2");
+        let mut unregistered = moved();
+        unregistered.remove(1);
+        says(&unregistered, "which range 0 never took in");
+    }
+
+    /// A joiner's address is in no node's configuration on a schedule that moves.
+    #[test]
+    fn no_configuration_names_a_joiner_where_the_schedule_moves() {
+        for id in 1..=NODES {
+            let config = server_config(
+                id,
+                Variants::default(),
+                NodeVariants::correct(),
+                RangeVariants::correct(),
+            );
+            let named: Vec<u64> = without_joiners(config)
+                .servers
+                .iter()
+                .map(|(id, _)| id.0)
+                .collect();
+            assert_eq!(named, vec![1, 2, 3], "node {id}");
+        }
+    }
 }

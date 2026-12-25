@@ -43,6 +43,12 @@ use ananke_sim::{
 struct Seen {
     /// The seed (PROPOSED D-135: the reordered seeds are printed).
     seed: u64,
+    /// What the run's moves came to, and what their operators saw.
+    // D-NNN
+    moves: shard::moves::Figures,
+    fates: Vec<shard::moves::Fate>,
+    /// The ranges that the checks about time ask nothing of, with the reasons.
+    excused: BTreeMap<u64, BTreeMap<u64, &'static str>>,
     verdict: Result<(), String>,
     // D-216
     judged: Judged,
@@ -446,8 +452,78 @@ fn seen_of(seed: u64) -> Seen {
         went_back: back.unwrap_or_default(),
         returns: Returns::of(&checked.records),
         waits: SwitchWaits::of(&checked.records),
+        moves: shard::moves::Figures::of(&checked.records),
+        fates: report.driver.moves.clone(),
+        excused: checked.ranges_excused(),
         seed,
         verdict,
+    }
+}
+
+/// Prints what the sweep's moves came to, a line for each seed that moved and then the totals, and
+/// asks that a sweep of a hundred seeds saw a move done.
+// D-NNN
+fn print_moves(seen: &[Seen]) {
+    let mut to_done: Vec<Duration> = Vec::new();
+    let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+    let mut refusals: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    for s in seen {
+        to_done.extend(&s.moves.to_done);
+        for fate in &s.fates {
+            *ends.entry(format!("{:?}", fate.last)).or_default() += 1;
+            for (refusal, n) in &fate.refused {
+                *refusals.entry(*refusal).or_default() += n;
+            }
+        }
+        for why in s.excused.values() {
+            let mut why: Vec<&str> = why.values().copied().collect();
+            why.sort_unstable();
+            *reasons.entry(why.join(" and ")).or_default() += 1;
+        }
+        if s.moves.begun > 0 {
+            println!(
+                "shard moves: seed {}: {:?}, ended {:?}, excused {:?}",
+                s.seed,
+                s.moves,
+                s.fates.iter().map(|fate| &fate.last).collect::<Vec<_>>(),
+                s.excused
+            );
+        }
+    }
+    to_done.sort_unstable();
+    let at = |part: usize| to_done.get((to_done.len() * part / 100).min(to_done.len().max(1) - 1));
+    let sum = |of: fn(&shard::moves::Figures) -> usize| -> usize {
+        seen.iter().map(|s| of(&s.moves)).sum()
+    };
+    let (begun, done, abandoned, again): (usize, usize, usize, usize) = (
+        sum(|m| m.begun),
+        sum(|m| m.done),
+        sum(|m| m.abandoned),
+        sum(|m| m.again),
+    );
+    let (installed, split, collected, returned): (usize, usize, usize, usize) = (
+        sum(|m| m.joiners_installed),
+        sum(|m| m.joiners_split),
+        sum(|m| m.collected),
+        sum(|m| m.returned),
+    );
+    println!(
+        "shard moves: {begun} begun over {} seeds, {done} done, {abandoned} given up, {again} of \
+         the {begun} begun again; from begun to done: median {:?}, 95 of 100 {:?}, longest {:?}; \
+         the operators' ends {ends:?}, the refusals they met {refusals:?}",
+        seen.len(),
+        at(50),
+        at(95),
+        to_done.last()
+    );
+    println!(
+        "shard moves: {installed} replicas of nodes 4 and 5 made by a snapshot and {split} by a \
+         split, {collected} replicas removed, {returned} answers sent back for want of a route; \
+         ranges without a majority up, by the reasons of their voters: {reasons:?}"
+    );
+    if seen.len() >= 100 {
+        assert!(done > 0, "no move of the sweep was seen done");
     }
 }
 
@@ -463,6 +539,7 @@ fn seen_of(seed: u64) -> Seen {
 #[test]
 fn every_seed_passes_on_the_correct_sharded_sweep() {
     let seen = sweep(seeds(), seen_of);
+    print_moves(&seen);
     let count = seen.len();
     let splits: usize = seen.iter().map(|s| s.splits).sum();
     let halves: usize = seen.iter().map(|s| s.splits_of_halves).sum();
