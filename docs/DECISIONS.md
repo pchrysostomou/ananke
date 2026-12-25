@@ -30896,6 +30896,9 @@ order: node 3's commit of the split, its crash, its restatement of range 2 at ge
 D-113 pinned seed 3291: with node 3's restated `RangeDescriptor`s removed, check 16's own
 verdict fails at the meta apply with "had not traced before it".
 
+**Followed by D-NNN.** The run is `sim/split/restated.rs` now. It gets to this order on every seed, so
+the test asks it of the seeds of every tier, and no seed is pinned.
+
 ### Measured
 
 Over seeds 0 to 999 in release, on this entry's checker, counting the descriptors that
