@@ -1673,15 +1673,16 @@ struct Worlds {
 /// The harness asks for the answer itself, of the messages that it delivered, and not the check. A
 /// core here steps with the delivery, so the margin is nothing.
 ///
-/// The correct leader is named only where its own word names it. There the late answer of the lost
-/// store ended the round behind an answer of the next one, which is open (D-212;
-/// [`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`]).
+/// The correct leader is named in no world. The one from before D-231 is: there the late answer of
+/// the lost store ends the round behind an answer of the next one
+/// ([`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`]).
 // #386, D-NNN
 #[test]
 fn check_13_names_exactly_the_worlds_whose_leader_had_a_later_stores_answer() {
     let of = Variants::of;
     let leaders = [
         ("the correct leader", Variants::correct()),
+        ("before D-231", of(&[Variant::LostStoreEndsTheOpenRound])),
         ("before D-212", of(&[Variant::ReseededCountsAtOnce])),
         ("ignores a new store", of(&[Variant::IgnoreIncarnation])),
         (
@@ -1727,10 +1728,8 @@ fn check_13_names_exactly_the_worlds_whose_leader_had_a_later_stores_answer() {
                 _ => worlds.others.push(seed),
             }
         }
-        // The answers that were delivered name no correct leader that its own word does not name.
-        let named = correct.check_13().is_err();
-        assert_eq!(correct.by_its_word().is_err(), named, "world {seed}");
-        assert!(!named || correct.resets(4) > 0, "world {seed}");
+        assert_eq!(correct.check_13(), Ok(()), "world {seed}");
+        assert_eq!(correct.by_its_word(), Ok(()), "world {seed}");
     }
     for ((name, _), worlds) in leaders.iter().zip(&came_out) {
         println!(
@@ -1746,7 +1745,9 @@ fn check_13_names_exactly_the_worlds_whose_leader_had_a_later_stores_answer() {
         );
         assert_eq!(worlds.others, [0; 0], "{name}");
     }
-    let [_, _, ignores, both] = &came_out;
+    let [correct, open_round, _, ignores, both] = &came_out;
+    assert_eq!(correct.named, 0);
+    assert!(open_round.named > 0);
     assert!(ignores.named > 0 && ignores.like_the_correct > 0);
     assert!(both.named > 0 && both.like_the_correct > 0);
 }

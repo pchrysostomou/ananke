@@ -12,20 +12,24 @@
 //!
 //! **What is no answer.** A message that the leader's inbox refused never reached its core. The
 //! record of that names a range and no sender, so every answer about the range that still waits
-//! then is forgotten. A frame that [`messages_of`] cannot read holds no answer here, and so a
-//! node that writes answers in another frame has to be read there first. The final answer of a
+//! then is forgotten. A frame can name the server that it is for (D-230), and a node drops one
+//! that names another. Whose answer it is, the frame says too, whatever address it came from. A
+//! frame that [`Sent::read`] does not know holds no answer here, and so a node that writes
+//! answers in another frame has to be read there first. The final answer of a
 //! snapshot stream is left out too. It names the store as well, but it goes to the node's
 //! `snapshot` task, which can be at work on another stream for as long as the disk takes.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, MessageId, NodeId, TraceEvent};
 use ananke_raft::invariants::{Answer, Checker, Traced};
+use ananke_raft::message::Frame;
+use ananke_raft::node::SINGLE_GROUP;
+use bytes::Bytes;
 
-use crate::raft::{election_max, messages_of, server_addr};
+use crate::raft::election_max;
 
 /// How long before a joint entry an answer has to have been delivered to its leader's node for
 /// check 13 to take it as heard: one maximum election timeout.
@@ -34,12 +38,34 @@ pub fn margin() -> Duration {
     election_max()
 }
 
-/// The server whose address `addr` is, if it is one's ([`server_addr`]).
-fn server_at(addr: SocketAddr) -> Option<u64> {
-    let IpAddr::V4(ip) = addr.ip() else {
-        return None;
-    };
-    Some(u64::from(ip.octets()[3])).filter(|&id| server_addr(id) == addr)
+/// The answers of one message.
+struct Sent {
+    /// The server that the frame names as the one it is for, if it names one.
+    named: Option<u64>,
+    /// Each by the server that the frame gives as its sender, as a node reads it.
+    answers: Vec<Answer>,
+}
+
+impl Sent {
+    /// `payload` as the server reads it that it reaches. The frame of a one-group server is
+    /// tried first ([`crate::raft::messages_of`]).
+    fn read(payload: &Bytes) -> Self {
+        let of = |range, frame: &Frame| Answer::of(range, frame.from.0, &frame.message);
+        if let Ok(frame) = Frame::decode(payload.clone()) {
+            return Self {
+                named: None,
+                answers: of(SINGLE_GROUP, &frame).into_iter().collect(),
+            };
+        }
+        let decoded = ananke_shard::decode(payload).unwrap_or_default();
+        let messages = decoded.messages.iter();
+        Self {
+            named: decoded.to.map(|server| server.0),
+            answers: messages
+                .filter_map(|one| of(one.range.get(), &one.frame))
+                .collect(),
+        }
+    }
 }
 
 /// An answer at a leader's node, which may not have stepped on it yet.
@@ -59,7 +85,7 @@ pub struct Judge {
     /// The changes under way, each by its leader's node and its range. No answer from outside
     /// one matters: with each change a leader's record of a learner begins anew.
     changing: BTreeSet<(u64, u64)>,
-    sent: BTreeMap<MessageId, Vec<Answer>>,
+    sent: BTreeMap<MessageId, Sent>,
     waiting: Vec<Waiting>,
     /// The nodes that stand still, each since when.
     paused: BTreeMap<NodeId, Instant>,
@@ -92,8 +118,14 @@ impl Judge {
     }
 
     fn push(&mut self, record: &TraceRecord) {
-        if let TraceEvent::RaftConfig { joint: true, .. } = record.event {
-            self.give(record.decided);
+        if let TraceEvent::RaftConfig {
+            server,
+            range,
+            joint: true,
+            ..
+        } = record.event
+        {
+            self.give((server, range), record.decided);
         }
         let node = record.node.map(|node| u64::from(node.get()));
         self.checker.push(Traced::new(node, &record.event));
@@ -111,23 +143,17 @@ impl Judge {
                     self.waiting.clear();
                 }
             }
-            TraceEvent::MessageSent {
-                id, from, payload, ..
-            } if !self.changing.is_empty() => {
-                let Some(from) = server_at(*from) else {
-                    return;
-                };
-                let answers: Vec<Answer> = messages_of(payload)
-                    .iter()
-                    .filter_map(|(range, message)| Answer::of(*range, from, message))
-                    .collect();
-                if !answers.is_empty() {
-                    self.sent.insert(*id, answers);
+            TraceEvent::MessageSent { id, payload, .. } if !self.changing.is_empty() => {
+                let sent = Sent::read(payload);
+                if !sent.answers.is_empty() {
+                    self.sent.insert(*id, sent);
                 }
             }
             TraceEvent::MessageDelivered { id, .. } => {
-                if let (Some(to), Some(answers)) = (record.node, self.sent.get(id).cloned()) {
-                    for answer in answers {
+                if let (Some(to), Some(sent)) = (record.node, self.sent.get(id))
+                    && sent.named.is_none_or(|named| named == u64::from(to.get()))
+                {
+                    for answer in sent.answers.clone() {
                         self.arrived(to, answer, record.at);
                     }
                 }
@@ -178,10 +204,16 @@ impl Judge {
         });
     }
 
-    /// Gives the checker the answers that their leaders have taken in by `now`.
-    fn give(&mut self, now: Instant) {
+    /// Gives the checker the answers that `leader`, a node and its range, has taken in by `now`,
+    /// when it decides on its joint entry. Those of the others go on waiting: an answer that
+    /// says that there is no store is no word for good until then ([`Self::arrived`]).
+    fn give(&mut self, leader: (u64, u64), now: Instant) {
         let paused = &self.paused;
-        let had = |one: &mut Waiting| one.due <= now && !paused.contains_key(&one.to);
+        let had = |one: &mut Waiting| {
+            (u64::from(one.to.get()), one.answer.group) == leader
+                && one.due <= now
+                && !paused.contains_key(&one.to)
+        };
         for one in self.waiting.extract_if(.., had) {
             self.checker.delivered(u64::from(one.to.get()), one.answer);
         }
@@ -202,13 +234,13 @@ mod tests {
     //! index 7. The store of 4 that took the target is gone, and an answer of 4's next store
     //! comes. The joint entry is decided at 1,000 ms.
 
-    use ananke_raft::message::{Frame, Message};
+    use ananke_raft::message::Message;
     use ananke_raft::types::ServerId;
-    use bytes::Bytes;
 
     use super::*;
+    use crate::raft::server_addr;
 
-    const GROUP: u64 = ananke_raft::node::SINGLE_GROUP;
+    const GROUP: u64 = SINGLE_GROUP;
     const DECIDED: u64 = 1_000;
 
     fn ms(at: u64) -> Instant {
@@ -429,6 +461,56 @@ mod tests {
         let mut later = payload(7).to_vec();
         later[0] = 0xee;
         assert!(!named(delivered(500, 1, 1, later.into()).into(), 0));
+    }
+
+    /// A node drops a frame that names another server, so its answers count for nobody there.
+    // D-230
+    #[test]
+    fn a_frame_for_another_server_brings_no_answer() {
+        let naming = |server: u64| {
+            let answer = payload(7);
+            let mut frame = vec![ananke_shard::frame::VERSION_FOR_ONE];
+            frame.extend(server.to_le_bytes());
+            frame.extend(1_u32.to_le_bytes());
+            frame.extend(GROUP.to_le_bytes());
+            frame.extend(u32::try_from(answer.len()).expect("short").to_le_bytes());
+            frame.extend(&answer);
+            Bytes::from(frame)
+        };
+        assert!(named(delivered(500, 1, 1, naming(1)).into(), 0));
+        assert!(!named(delivered(500, 1, 1, naming(2)).into(), 0));
+    }
+
+    /// An answer is of the server that its frame gives, from whatever address it was sent.
+    #[test]
+    fn an_answer_is_its_frames_senders_and_not_its_addresss() {
+        let mut relayed = delivered(500, 1, 1, payload(7)).to_vec();
+        let TraceEvent::MessageSent { from, .. } = &mut relayed[0].event else {
+            unreachable!("it is sent first")
+        };
+        *from = "10.9.9.9:1".parse().expect("an address");
+        assert!(named(relayed, 0));
+    }
+
+    /// The joint entry of another range takes no answer of this one out of the wait. That there is
+    /// no store is still taken back by the answer of a store, however soon the leader decides
+    /// behind it.
+    #[test]
+    fn another_ranges_joint_entry_hands_out_no_answer_of_this_one() {
+        let mut middle = delivered(500, 1, 1, payload(0)).to_vec();
+        let other = TraceEvent::RaftConfig {
+            server: 1,
+            range: GROUP + 1,
+            index: 8,
+            old: vec![1, 2, 3],
+            new: vec![1, 2, 3],
+            joint: true,
+            learners: vec![],
+        };
+        middle.push(at(980, 1, other));
+        assert!(named(middle.clone(), 0));
+        middle.extend(delivered(990, 2, 1, payload(6)));
+        assert!(!named(middle, 0));
     }
 
     /// An answer that 4 has no store takes the lost one's word away, unless a store of 4 has
