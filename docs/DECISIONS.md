@@ -44903,11 +44903,13 @@ fault that came or went at a voter of the range, at the destination or at the op
 while the operator is down, while no majority of the voters is up, or none of the voters that the move
 ends with, and while a link among those that are up is blocked, limited or held. The destination may lead
 once the change is made. So the time stands still, too, while its link to the operator has such a fault
-and a voter that stays is in contact with it. A destination that is cut off from all of those leads
-nobody, and the operator has to say that the move came to nothing. All of this is read off the simulator's
-records of crashes, pauses, partitions and links. A node's word that it leads is not asked, since a node
-that says so wrongly would excuse the operator. The range's voters are read from its descriptors, for the
-trace has them nowhere else.
+and a voter that stays is in contact with it. The fold does not ask whether the change is made. A
+destination that never held a replica counts too. So while that link stays cut, an operator that says
+nothing is not named, though the leader among the old voters answers it. A destination that is cut off from
+all of the voters that stay leads nobody, and the operator has to say that the move came to nothing. All of
+this is read off the simulator's records of crashes, pauses, partitions and links. A node's word that it
+leads is not asked, since a node that says so wrongly would excuse the operator. The range's voters are read
+from its descriptors, for the trace has them nowhere else.
 
 **Who counts as up.** A voter that can vote. A node whose store was refused has lost what its replicas
 promised, so they vote for nobody again: each is in quarantine until its node removes it (D-042, D-109,
@@ -44966,17 +44968,25 @@ At 1,000 seeds, the collection sweep at 100 for each of its shapes (run 51847662
 
 | what | figure |
 |---|---|
-| what the operator took of its bound of 4 s, the first move and the second | 1.42 s at the median, 1.54 s at most |
+| what the operator took of its bound of 4 s, in this scenario | 1.42 s at the median, 1.54 s at most |
+| the same in every other scenario with a move | 1.83 s at most, a move given up in `sim/collection.rs` |
 | how far the first move had come at the crash | before the first chunk on 334 seeds, in the middle on 333, installed on 333 |
 | the seeds on which it had left node 4 a replica | 0, 191 and 333 of these |
 | `Occupied` on those 524 seeds | up to 6 times, for 250 ms at the median and 396 ms at most |
 | the hold of 200 ms in shape (a) (Q39) | the write that needs the stayer is answered 38 ms after its crash at the median, 76 ms at most |
-| from the commit of a configuration without a node to its deletion of the replica (Q39) | 5,176 replicas; 2.04 s to 2.17 s for 3,902 of them |
+| from the commit of a configuration without a node to its deletion of the replica (Q39) | 7,176 replicas; 2.04 s to 2.17 s for 3,902 of them |
 
-The ten maximum election timeouts, 2 s, are nearly all of that last time. Five of the 38 rows are longer.
-Two are of a node that was fed or had not applied for a while: 2.24 s and 2.44 s at the median, 2.49 s at
-most. In shape (b) and in the two collection shapes that let go in the switch, the node asks a second time
-after ten timeouts more: 4.11 s to 4.31 s at the median, 4.37 s at most.
+The ten maximum election timeouts, 2 s, are nearly all of that last time. The other rows:
+
+- A node that was fed or had not applied for a while: 2.24 s and 2.44 s at the median, 2.49 s at most.
+- Shape (b), and the two collection shapes that let go in the switch: the node asks a second time after ten
+  timeouts more. 4.11 s to 4.31 s at the median, 4.37 s at most.
+- Shape (c), where the node that goes was cut off before the commit: 1.83 s at the median, 1.87 s at most.
+  Its silence began before the commit did.
+- Shape (c), where it was not: 2.50 s at the median, 2.76 s at most. Why it takes half a second more was not
+  looked into.
+
+No leader refused a node's question before a deletion in any of these runs.
 
 The new row of the shard table costs 2,190 cpu s by its own weighing (run 51848985720; D-206).
 
@@ -45015,13 +45025,17 @@ The new row of the shard table costs 2,190 cpu s by its own weighing (run 518489
 | an operator says how its last move ended before it begins another of the range | `an_operator_says_how_its_move_ended_before_it_begins_another_of_the_range` | no such rule; any operator's move counts; a move of any range counts |
 | each move needs a word of its own | `each_move_that_was_begun_needs_a_word_of_its_own` | (the end goes by the range alone) |
 | the time runs from the last fault that touched the move | `the_time_runs_from_the_last_fault_that_touched_the_move` | a fault does not start it anew; any fault does |
+| a crash ends a pause: the time runs again when the node is back | `a_crash_ends_a_pause` | a crash leaves the pause standing |
+| the voters are those of the highest generation, whatever is traced last | `a_descriptor_that_is_traced_late_names_no_voter` | the last descriptor counts |
 | it stands still while no leader can answer | `the_time_stands_still_while_no_leader_can_answer` | it never does; the voters that the move ends with are not asked |
 | it stands still while too few can vote, and a record of that starts no time anew | `the_time_stands_still_while_too_few_can_vote` | a node with a refused store votes; a replica in quarantine votes; a replica that was removed votes; the operator's own voter counts whatever it is; such a record starts the time anew |
 | it stands still while a destination that may lead is not heard | `the_time_stands_still_while_a_destination_that_may_lead_is_not_heard` | the destination's link is not asked; one that no voter can follow counts too |
 | the checker asks the bound, the verdict of the scenario has both layers | `a_retried_moves_check_asks_both_layers_and_the_bound` | the checker does not feed the bound |
 | the scenario is what it says | `a_run_that_lacks_a_part_says_which` | the leader crashes after the joint entry |
+| a file of the snapshot comes in parts, so that the stage in the middle is one | the scenario's sweep | each file goes in one chunk |
+| the operator is told `Occupied` on each seed on which the first move left a replica, and on no other | the scenario's sweep | a held replica is answered `Changed`; it is no refusal |
 | the move is given up, begun again and done on every seed; `MoveNeverRetried` is caught by the bound alone on every seed of a tenth | `a_move_whose_leader_crashed_is_given_up_and_begun_again` | the variant is without effect |
-| `Occupied`, `Changed` and `Ineligible` | `the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal` | a held replica is no refusal; it is said before the leader's word |
+| `Occupied`, `Changed` and `Ineligible` | `the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal` | a held replica is no refusal; it is said before the leader's word; the descriptor is compared by its voters alone |
 
 ### What changed in SHARD.md
 

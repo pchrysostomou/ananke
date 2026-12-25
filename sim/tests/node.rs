@@ -11762,10 +11762,10 @@ fn a_lost_move_is_begun_again(seed: u64, compare: bool) -> Result<Again, String>
         return Err(format!("seed {seed}: the operator said {phases:?}"));
     }
     let (occupied, made) = (run.occupied(), run.made_by_the_first());
-    if occupied.is_some() && !made {
+    if occupied.is_some() != made {
         return Err(format!(
-            "seed {seed}: node 4 made no replica of X from the first move, and was occupied: \
-             {occupied:?}"
+            "seed {seed}: that the first move left node 4 a replica of X is {made}, and that it was \
+             occupied is {occupied:?}"
         ));
     }
     let incoming = run.checked()?;
