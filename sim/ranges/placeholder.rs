@@ -682,7 +682,7 @@ pub struct Traffic {
     pub held_appends: usize,
     /// Acknowledgements of [`HELD`] that left node 5 for the leader.
     pub held_answers: usize,
-    /// Node 5's answers to appends of [`HELD`] that went back to where the appends came from.
+    /// Those of them that went back to where the leader's append had come from.
     // D-230
     pub held_returned: usize,
     /// Node 5's requests for its leader's address.
@@ -836,7 +836,7 @@ impl Cut {
         );
         hold(
             (held_returned > 0) == (arm == Arm::Correct),
-            "a replica's answers go back where there is no route",
+            "a replica's acknowledgements go back where there is no route",
         );
         let heard = arm != Arm::Dropped;
         hold(
@@ -948,7 +948,7 @@ impl Cut {
                         match message {
                             Message::AppendEntriesResponse { success, .. } if *range == HELD => {
                                 traffic.held_answers += inside * usize::from(*success);
-                                traffic.held_returned += inside * usize::from(back);
+                                traffic.held_returned += inside * usize::from(*success && back);
                             }
                             Message::InstallSnapshotResponse { .. } if *range == JOINED => {
                                 traffic.chunks_returned += inside * usize::from(back);
