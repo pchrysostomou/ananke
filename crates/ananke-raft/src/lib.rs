@@ -13,7 +13,8 @@
 //! share the servers' socket. [`invariants`] are the four log properties of Figure 3
 //! and three folds of the rules behind them, over trace events. [`node`] runs a core
 //! under the `Environment` as the `raft`, `net` and `apply` tasks, joined by
-//! [`queue`]s; the sweep and the linearizability checker live in `sim/`.
+//! [`queue`]s, and [`ticker`] says when such a server steps its ticks; the sweep and the
+//! linearizability checker live in `sim/`.
 //!
 //! # Fault-model tests
 //!
@@ -31,7 +32,22 @@ pub mod node;
 pub mod queue;
 pub mod snapshot;
 pub mod store;
+pub mod ticker;
 pub mod types;
+
+/// Trial only.
+pub mod trial {
+    use std::sync::OnceLock;
+    static PLANT: OnceLock<(u64, u64)> = OnceLock::new();
+    /// Which broken server runs, and its argument.
+    pub fn plant() -> (u64, u64) {
+        *PLANT.get_or_init(|| {
+            let text = std::env::var("DELTA_B").unwrap_or_default();
+            let mut parts = text.split(':').map(|p| p.parse().unwrap_or(0));
+            (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+        })
+    }
+}
 
 pub use apply::{Command, Outcome};
 pub use core::{Input, Output, Persist, Raft, RaftConfig, Role, Variant};
