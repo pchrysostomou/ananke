@@ -5,10 +5,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
 use std::path::Path;
 
-use ananke_env::{Clock, Environment, File, FileSystem, OpenOptions, TraceEvent};
+use ananke_env::{
+    Clock, Environment, File, FileSystem, OpenOptions, RangeRemovedCause, TraceEvent,
+};
 use ananke_storage::engine::{self, Variant};
 use ananke_storage::{Engine, EngineConfig, EngineRecovery, Value, wal};
 use bytes::Bytes;
@@ -457,6 +459,18 @@ fn a_snapshot_pins_what_a_read_or_scan_sees() {
             assert_eq!(db.get_at(b"k03", &after).await.unwrap(), Some(b("v53")));
             assert_eq!(db.get_at(b"k05", &after).await.unwrap(), None);
             assert_eq!(db.get(b"k05").await.unwrap(), None);
+            // A scan can say the number of each write it reads: the first was write 1.
+            for (at, k00, k01) in [
+                (&before, (31, "v30"), (32, "v31")),
+                (&after, (52, "v50"), (53, "v51")),
+            ] {
+                let found = db.scan_numbered(b"k00"..b"k02", at).await.unwrap();
+                let read = [("k00", k00), ("k01", k01)];
+                assert_eq!(
+                    found,
+                    read.map(|(key, (number, value))| (b(key), number, b(value)))
+                );
+            }
             // Scans likewise, in key order, without the deleted key.
             let keys = |scan: Vec<(Bytes, Bytes)>| -> Vec<String> {
                 scan.into_iter()
@@ -1738,7 +1752,9 @@ fn a_dropped_install_or_range_delete_still_runs_to_its_switch() {
 /// An install whose switch of `CURRENT` fails after its manifest is written leaves
 /// a manifest file under the next number and does not know whether `CURRENT` names
 /// it (D-054). The engine quiesces, traced, so no flush writes under that number;
-/// writes are still taken, and nothing fails later.
+/// writes are still taken, and nothing fails later. The install is a range delete with an
+/// event of its caller's (D-167). It is not traced, since nobody knows whether the span is
+/// gone, and neither is that of the delete that is refused after it.
 // PROPOSED(D-054): an error writing or switching to the install's manifest
 // quiesces the engine.
 #[test]
@@ -1762,7 +1778,9 @@ fn an_install_whose_switch_fails_quiesces_the_engine() {
                 .create_dir_all(Path::new("/db/CURRENT.tmp"))
                 .await
                 .unwrap();
-            let failed = db.delete_range(b("k005")..b("k009")).await;
+            let failed = db
+                .delete_ranges_traced(vec![b("k005")..b("k009")], gone(5))
+                .await;
             assert!(failed.is_err(), "{failed:?}");
             assert!(db.quiesced(), "the engine quiesced");
             assert_eq!(db.manifest().number, before, "nothing switched in memory");
@@ -1789,7 +1807,7 @@ fn an_install_whose_switch_fails_quiesces_the_engine() {
             assert!(db.manifest().flushed_seq < later);
             assert_eq!(db.get(b"k007").await.unwrap(), Some(b("after")));
             let refusal = db
-                .delete_range(b("k010")..b("k011"))
+                .delete_ranges_traced(vec![b("k010")..b("k011")], gone(10))
                 .await
                 .err()
                 .and_then(|e| InstallRefused::from_io(&e));
@@ -1797,6 +1815,8 @@ fn an_install_whose_switch_fails_quiesces_the_engine() {
         })
     });
     let trace = sim.trace();
+    // D-167
+    assert!(said_gone(&trace).is_empty(), "neither delete is in force");
     assert!(trace.iter().any(|r| matches!(
         r.event,
         TraceEvent::EngineQuiesced { reason, .. } if reason.contains("install")
@@ -1810,7 +1830,9 @@ fn an_install_whose_switch_fails_quiesces_the_engine() {
 
 /// An install whose deletion of the tables it took out fails after its switch is
 /// in force, and resolves as made (D-054): the error is traced, the span reads as
-/// installed, and a reopen removes the leftovers and reads the same.
+/// installed, and a reopen removes the leftovers and reads the same. The install is a range
+/// delete with an event of its caller's (D-167), which is traced once, right after the switch
+/// and so before the error.
 // PROPOSED(D-054): an error after the switch does not undo the install.
 #[test]
 fn an_install_whose_cleanup_fails_after_the_switch_resolves_as_made() {
@@ -1843,7 +1865,10 @@ fn an_install_whose_cleanup_fails_after_the_switch_resolves_as_made() {
                 ))
                 .await
                 .unwrap();
-            let done = db.delete_range(b("k005")..b("k009")).await.unwrap();
+            let done = db
+                .delete_ranges_traced(vec![b("k005")..b("k009")], gone(5))
+                .await
+                .unwrap();
             assert!(done.removed >= 1);
             assert!(
                 db.levels().iter().flatten().all(|t| t.number != inside),
@@ -1866,11 +1891,15 @@ fn an_install_whose_cleanup_fails_after_the_switch_resolves_as_made() {
             want
         })
     });
-    assert!(
-        sim.trace()
-            .iter()
-            .any(|r| matches!(&r.event, TraceEvent::InstallCleanupFailed { .. }))
-    );
+    let trace = sim.trace();
+    let failed = trace
+        .iter()
+        .position(|r| matches!(&r.event, TraceEvent::InstallCleanupFailed { .. }))
+        .expect("the error is traced");
+    // D-167
+    let said = said_gone(&trace);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(at_its_switch(&trace, said[0]) && said[0] < failed);
     let reopened = on_node(&mut sim, node, |env| {
         Box::pin(async move {
             let (db, _) = Engine::open(env, config(400)).await.unwrap();
@@ -1882,6 +1911,99 @@ fn an_install_whose_cleanup_fails_after_the_switch_resolves_as_made() {
         })
     });
     assert_eq!(reopened, want);
+}
+
+/// The event that these tests have a range delete trace: a caller's word that the span whose
+/// first key has this number is gone.
+// D-167
+fn gone(span: u64) -> TraceEvent {
+    TraceEvent::RangeRemoved {
+        range: span,
+        generation: 1,
+        incarnation: 1,
+        cause: RangeRemovedCause::Collected,
+        kept: None,
+    }
+}
+
+/// Where the trace says [`gone`], of any span.
+// D-167
+fn said_gone(trace: &[TraceRecord]) -> Vec<usize> {
+    (0..trace.len())
+        .filter(|&at| matches!(trace[at].event, TraceEvent::RangeRemoved { .. }))
+        .collect()
+}
+
+/// Whether the record at `said` stands right after the `CurrentSwitched` of a range delete, at
+/// its instant.
+// D-167
+fn at_its_switch(trace: &[TraceRecord], said: usize) -> bool {
+    let switch = &trace[said - 1];
+    let TraceEvent::CurrentSwitched { manifest } = switch.event else {
+        return false;
+    };
+    let deletes = |r: &TraceRecord| {
+        matches!(&r.event, TraceEvent::SpanInstalled { manifest: of, added, repair: None, .. }
+            if *of == manifest && added.is_empty())
+    };
+    switch.at == trace[said].at && trace[..said].iter().any(deletes)
+}
+
+/// A range delete says that its span is gone when that is so, and not when it resolves
+/// (D-167). Each operation of this disk takes a tenth of a millisecond, so the deletion of the
+/// tables and of the log segments that the switch let go takes a while. The node crashes in
+/// it, before the caller has its answer. The caller's event is in the trace by then, once, at
+/// the switch, and the span is gone at the next open.
+// D-167
+#[test]
+fn a_range_delete_traces_its_callers_event_at_its_switch() {
+    let mut sim_config = SimConfig::new(67);
+    sim_config.fs.latency_min = Duration::from_micros(100);
+    sim_config.fs.latency_max = Duration::from_micros(100);
+    let mut sim = Sim::new(sim_config);
+    let node = sim.add_node();
+    let resolved: Out<()> = Arc::default();
+    let env = sim.env(node);
+    env.clone().spawn("test", {
+        let resolved = resolved.clone();
+        async move {
+            let (db, _) = Engine::open(env, config(400)).await.unwrap();
+            fill(&db, 0..90, 20).await;
+            db.delete_ranges_traced(vec![b("k005")..b("k009")], gone(5))
+                .await
+                .unwrap();
+            *resolved.lock().unwrap() = Some(());
+        }
+    });
+    let mut read = 0;
+    loop {
+        sim.run_for(Duration::from_micros(10));
+        assert!(resolved.lock().unwrap().is_none(), "it resolved first");
+        let fresh = sim.trace_from(read);
+        if !said_gone(&fresh).is_empty() {
+            break;
+        }
+        read += fresh.len();
+    }
+    sim.crash(node);
+    sim.restart(node);
+    let trace = sim.trace();
+    let said = said_gone(&trace);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(at_its_switch(&trace, said[0]));
+    let read = on_node_for(&mut sim, node, Duration::from_millis(100), |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(400)).await.unwrap();
+            read_all(&db).await
+        })
+    });
+    let want: Vec<Option<Bytes>> = (0..20)
+        .map(|k| match k {
+            5..9 => None,
+            _ => expected(k, 90, 20),
+        })
+        .collect();
+    assert_eq!(read, want);
 }
 
 /// An install whose task is dropped before it has an outcome, here with its node at
