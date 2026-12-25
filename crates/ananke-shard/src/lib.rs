@@ -82,6 +82,7 @@ pub mod ids;
 pub mod inbox;
 pub mod install;
 pub mod invariants;
+pub mod merge;
 pub mod meta;
 pub mod movement;
 pub mod node;
