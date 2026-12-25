@@ -38,7 +38,8 @@ pub enum Message {
     },
     /// Figure 2's RequestVote. With `transfer` set the leader asked for this
     /// election (thesis §3.10), and a follower that has heard from its leader votes
-    /// anyway.
+    /// anyway. The mark is for that one election: the candidate's next one carries none
+    /// (D-215).
     RequestVote {
         /// The candidate's term.
         term: Term,
@@ -73,12 +74,24 @@ pub enum Message {
         /// from, and what tells a read-index round which acknowledgements came
         /// after the read (RAFT.md §1). The server stamps it on the way out.
         sent: u64,
+        /// Whether the receiver's loss is settled (RAFT.md §1): this leader heard its
+        /// re-seeded mark, appended a fence after that, and committed the fence without it.
+        /// The receiver keeps the word beside its quarantine mark, and its answers carry
+        /// the re-seeded mark no more.
+        ///
+        /// It is carried in the frame's kind and not in a byte of its own: an append that
+        /// says so has the same body and the same length as one that does not. Only a
+        /// follower that sets the mark is ever sent one.
+        // D-212: a re-seeded follower counts behind a fence.
+        settled: bool,
     },
     /// The answer to AppendEntries. `prev_index` is the request's, so the leader
     /// can tell a rejection of its outstanding probe from a stale one; `match_index`
     /// is `prev_index` plus the entries stored, moirae's deviation D1; `hint` is
     /// where the leader should resume after a rejection: the follower's last index
-    /// plus one, or the first index of the term that conflicted.
+    /// plus one, or the first index of the term that conflicted. That is an index of the
+    /// log, so it is 1 at least. A rejection with a `hint` of 0 is another answer: the
+    /// append was of an earlier term ([`Message::answers_an_earlier_term`]).
     AppendEntriesResponse {
         /// The responder's current term.
         term: Term,
@@ -89,6 +102,7 @@ pub enum Message {
         /// See above.
         match_index: Index,
         /// See above.
+        // D-215: a rejection with a hint of 0 answers an append of an earlier term.
         hint: Index,
         /// The request's `sent`, echoed.
         echo: u64,
@@ -117,6 +131,17 @@ pub enum Message {
         /// a response frame is the length it always was.
         // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
         refused: bool,
+        /// Whether the answerer runs on a store that a **re-seed** built and that no leader
+        /// has told that its loss is settled (RAFT.md §1). The store it lost may have voted
+        /// for a candidate that has not taken office yet. So a leader that sees this appends
+        /// a fence, and counts the answerer in no majority before the fence is committed.
+        ///
+        /// `refused` says that nothing of the log is there yet, and it ends with the first
+        /// entry or snapshot. This one stays until a leader has settled the loss, and it
+        /// comes with successes too. A placeholder on a node that never lost an engine sets
+        /// `refused` and not this. It rides in the byte of `success` and `refused`.
+        // D-212: a re-seeded follower counts behind a fence.
+        reseeded: bool,
     },
     /// The leader asks the receiver to start an election at once, without a
     /// pre-vote (thesis §3.10, leadership transfer).
@@ -212,6 +237,11 @@ pub enum SnapshotStatus {
     /// split or merge, since only a newer snapshot can stop overlapping, and otherwise
     /// from the same checkpoint, since the overlap is the receiver's to clear.
     ///
+    /// A receiver that has left the range answers the same to a checkpoint from before that,
+    /// whatever its span (SHARD.md §7). The sender does with it what it does with an overlap,
+    /// and its fresh take is what ends it, so the two share a status. The receiver's own trace
+    /// says which of them it was.
+    ///
     /// A status of its own for the reason [`Waiting`](SnapshotStatus::Waiting) is one:
     /// the checkpoint is sound, so counting the refusal against RAFT.md:210-212's restart
     /// bound would declare it unusable and force a retake that cannot help (#177). The
@@ -219,6 +249,7 @@ pub enum SnapshotStatus {
     /// were it to hear one, ends the stream with no retake and no wait, and its core asks
     /// again at its next replication (`node.rs`). That arm is reached by no run.
     // D-110: the overlap rule's refusal is its own status.
+    // D-211: and a checkpoint's from before the receiver's removal.
     Overlaps,
 }
 
@@ -290,13 +321,37 @@ impl Message {
         }
     }
 
+    /// Whether this answers an append of an earlier term than the answer's own: the responder was
+    /// in a later term when the append came, refused it for that, and told its term. A `hint`
+    /// of 0 on a rejection means this and nothing else. Whoever refuses an append of its own
+    /// term says where to resume, which is 1 at least: a follower whose log does not fit, a
+    /// refused server, and a node that holds no replica of the range (RAFT.md §3; D-180).
+    ///
+    /// If such an answer is in the term of a leader, that server led before, in an earlier term,
+    /// and maybe in a process that has ended. The leader takes nothing from it (RAFT.md §1).
+    // D-215: a leader takes nothing from an answer to an append of an earlier term.
+    #[must_use]
+    pub fn answers_an_earlier_term(&self) -> bool {
+        matches!(
+            self,
+            Message::AppendEntriesResponse {
+                success: false,
+                hint: 0,
+                ..
+            }
+        )
+    }
+
     fn tag(&self) -> u8 {
         match self {
             Message::PreVote { .. } => 1,
             Message::PreVoteResponse { .. } => 2,
             Message::RequestVote { .. } => 3,
             Message::RequestVoteResponse { .. } => 4,
-            Message::AppendEntries { .. } => 5,
+            Message::AppendEntries { settled: false, .. } => 5,
+            // D-212: the same body as kind 5, from a leader that has settled the receiver's
+            // loss.
+            Message::AppendEntries { settled: true, .. } => 10,
             Message::AppendEntriesResponse { .. } => 6,
             Message::TimeoutNow { .. } => 7,
             Message::InstallSnapshot { .. } => 8,
@@ -485,9 +540,10 @@ impl Frame {
                 local,
                 incarnation,
                 refused,
+                reseeded,
                 ..
             } => {
-                out.put_u8(answer_byte(*success, *refused));
+                out.put_u8(answer_byte(*success, *refused, *reseeded));
                 out.put_u64_le(*prev_index);
                 out.put_u64_le(*match_index);
                 out.put_u64_le(*hint);
@@ -607,7 +663,7 @@ impl Frame {
                     Message::RequestVoteResponse { term, granted }
                 }
             }
-            5 => {
+            5 | 10 => {
                 let prev_index = u64_field(&mut bytes)?;
                 let prev_term = u64_field(&mut bytes)?;
                 let commit = u64_field(&mut bytes)?;
@@ -620,13 +676,14 @@ impl Frame {
                     entries,
                     commit,
                     sent,
+                    settled: tag == 10,
                 }
             }
             6 => {
                 if bytes.is_empty() {
                     return Err(bad("frame torn"));
                 }
-                let (success, refused) = answer_of(bytes.get_u8())?;
+                let (success, refused, reseeded) = answer_of(bytes.get_u8())?;
                 let prev_index = u64_field(&mut bytes)?;
                 let match_index = u64_field(&mut bytes)?;
                 let hint = u64_field(&mut bytes)?;
@@ -643,6 +700,7 @@ impl Frame {
                     local,
                     incarnation,
                     refused,
+                    reseeded,
                 }
             }
             8 => {
@@ -705,27 +763,30 @@ fn int(v: u64) -> Json {
 }
 
 /// The one byte an [`Message::AppendEntriesResponse`] spends on what kind of answer
-/// it is: bit 0 is `success`, bit 1 the refused mark (D-049). One byte and not two,
-/// so that adding the mark leaves every response frame exactly the length it was —
+/// it is: bit 0 is `success`, bit 1 the refused mark (D-049), bit 2 the re-seeded mark
+/// (D-212). One byte and not three, so that a mark leaves every response frame exactly the
+/// length it was —
 /// the simulator drains a link at a modelled rate and bounds an outbox in bytes
 /// (D-056, D-072), so a frame that grew by one byte would move schedules on seeds
-/// that have nothing to do with this rule.
+/// that have nothing to do with these rules.
 // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
-fn answer_byte(success: bool, refused: bool) -> u8 {
-    u8::from(success) | (u8::from(refused) << 1)
+// D-212: a re-seeded follower counts behind a fence.
+fn answer_byte(success: bool, refused: bool, reseeded: bool) -> u8 {
+    u8::from(success) | (u8::from(refused) << 1) | (u8::from(reseeded) << 2)
 }
 
-/// The inverse of [`answer_byte`]. A byte claiming both success and the refused mark
-/// is malformed: a refused server holds nothing of the log, so nothing ever fits in
-/// it, and a frame saying otherwise is not one this codec produced.
+/// The inverse of [`answer_byte`]: `success`, `refused` and `reseeded`. A byte claiming
+/// both success and the refused mark is malformed: a refused server holds nothing of the
+/// log, so nothing ever fits in it, and a frame saying otherwise is not one this codec
+/// produced. So is a byte with any other bit.
 // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
-fn answer_of(byte: u8) -> io::Result<(bool, bool)> {
-    match byte {
-        0 => Ok((false, false)),
-        1 => Ok((true, false)),
-        2 => Ok((false, true)),
-        _ => Err(bad("frame malformed")),
+// D-212: a re-seeded follower counts behind a fence.
+fn answer_of(byte: u8) -> io::Result<(bool, bool, bool)> {
+    let (success, refused, reseeded) = (byte & 1 != 0, byte & 2 != 0, byte & 4 != 0);
+    if byte > 7 || (success && refused) {
+        return Err(bad("frame malformed"));
     }
+    Ok((success, refused, reseeded))
 }
 
 /// The studio's view of a frame: an object whose `type` is `raft.<kind>`, with the
@@ -775,6 +836,7 @@ pub fn studio(payload: &[u8]) -> Json {
             prev_index,
             entries,
             commit,
+            settled,
             ..
         } => {
             fields.push(("prevIndex", int(*prev_index)));
@@ -784,6 +846,11 @@ pub fn studio(payload: &[u8]) -> Json {
                 fields.push(("lastIndex", int(last.index)));
             }
             fields.push(("commit", int(*commit)));
+            // Carried only when set, as `refused` and `reseeded` are below.
+            // D-212: a re-seeded follower counts behind a fence.
+            if *settled {
+                fields.push(("settled", Json::Bool(true)));
+            }
         }
         Message::AppendEntriesResponse {
             success,
@@ -792,6 +859,7 @@ pub fn studio(payload: &[u8]) -> Json {
             hint,
             incarnation,
             refused,
+            reseeded,
             ..
         } => {
             fields.push(("success", Json::Bool(*success)));
@@ -804,6 +872,10 @@ pub fn studio(payload: &[u8]) -> Json {
             // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
             if *refused {
                 fields.push(("refused", Json::Bool(true)));
+            }
+            // D-212: a re-seeded follower counts behind a fence.
+            if *reseeded {
+                fields.push(("reseeded", Json::Bool(true)));
             }
         }
         Message::InstallSnapshot {
@@ -897,6 +969,7 @@ mod tests {
                 ],
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
             Message::AppendEntriesResponse {
                 term: 3,
@@ -908,6 +981,7 @@ mod tests {
                 local: 987_654_321,
                 incarnation: 4,
                 refused: false,
+                reseeded: false,
             },
             // The refused server's rejection, the answer D-049's rule is about: the
             // same shape with the mark set, so the round trip covers both values of
@@ -923,6 +997,7 @@ mod tests {
                 local: 987_654_321,
                 incarnation: 4,
                 refused: true,
+                reseeded: false,
             },
             Message::InstallSnapshot {
                 term: 3,
@@ -1026,6 +1101,117 @@ mod tests {
         .to_vec();
         bytes[0] = 9;
         assert!(Frame::decode(Bytes::from(bytes)).is_err());
+    }
+
+    fn append_saying(settled: bool) -> Message {
+        let mut message = every_kind()
+            .into_iter()
+            .find(|m| matches!(m, Message::AppendEntries { .. }))
+            .expect("an AppendEntries");
+        let Message::AppendEntries { settled: says, .. } = &mut message else {
+            unreachable!("found above");
+        };
+        *says = settled;
+        message
+    }
+
+    fn answer(success: bool, refused: bool, reseeded: bool) -> Message {
+        Message::AppendEntriesResponse {
+            term: 3,
+            success,
+            prev_index: 9,
+            match_index: 0,
+            hint: 1,
+            echo: 0,
+            local: 987_654_321,
+            incarnation: 4,
+            refused,
+            reseeded,
+        }
+    }
+
+    fn encoded(message: Message) -> Bytes {
+        Frame {
+            from: ServerId(2),
+            message,
+        }
+        .encode()
+    }
+
+    /// An append with the word that a loss is settled goes round, as one without it does. The
+    /// two differ in their first byte alone, the frame's kind, so no frame of a group without
+    /// a re-seed changes and none grows.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn an_append_with_the_word_is_the_same_frame_under_another_kind() {
+        let (plain, says) = (encoded(append_saying(false)), encoded(append_saying(true)));
+        assert_eq!((plain[0], says[0]), (5, 10));
+        assert_eq!(plain[1..], says[1..]);
+        for (bytes, settled) in [(plain, false), (says, true)] {
+            assert_eq!(
+                Frame::decode(bytes.clone()).unwrap().message,
+                append_saying(settled)
+            );
+            for cut in 1..bytes.len() {
+                assert!(Frame::decode(bytes.slice(..cut)).is_err(), "cut at {cut}");
+            }
+        }
+    }
+
+    /// The six answers there are, each with the two marks it can carry, go round in one byte.
+    /// A byte that claims success and the refused mark is no answer, with the re-seeded mark
+    /// or without it, and neither is one with a bit that means nothing.
+    // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn the_six_answers_go_round_in_one_byte_and_no_other_byte_is_one() {
+        let plain = encoded(answer(false, false, false));
+        // `kind | from | term`, and then the byte.
+        let at = 1 + 8 + 8;
+        let mut bytes_of_answers = Vec::new();
+        for (success, refused) in [(false, false), (true, false), (false, true)] {
+            for reseeded in [false, true] {
+                let bytes = encoded(answer(success, refused, reseeded));
+                assert_eq!(bytes.len(), plain.len());
+                assert_eq!(
+                    Frame::decode(bytes.clone()).unwrap().message,
+                    answer(success, refused, reseeded)
+                );
+                bytes_of_answers.push(bytes[at]);
+            }
+        }
+        assert_eq!(bytes_of_answers, [0, 4, 1, 5, 2, 6]);
+        for byte in 0..=u8::MAX {
+            let mut bytes = plain.to_vec();
+            bytes[at] = byte;
+            assert_eq!(
+                Frame::decode(Bytes::from(bytes)).is_ok(),
+                bytes_of_answers.contains(&byte),
+                "an answer's byte of {byte}"
+            );
+        }
+    }
+
+    /// The studio names the word and both marks where they are set, and says nothing where
+    /// they are not.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn the_studio_names_the_word_and_the_marks_only_where_they_are_set() {
+        let named = |message: Message| {
+            let Json::Object(fields) = studio(&encoded(message)) else {
+                panic!("an object")
+            };
+            ["settled", "refused", "reseeded"].map(|name| {
+                fields
+                    .iter()
+                    .any(|(k, v)| k == name && *v == Json::Bool(true))
+            })
+        };
+        assert_eq!(named(append_saying(false)), [false; 3]);
+        assert_eq!(named(append_saying(true)), [true, false, false]);
+        assert_eq!(named(answer(true, false, false)), [false; 3]);
+        assert_eq!(named(answer(true, false, true)), [false, false, true]);
+        assert_eq!(named(answer(false, true, true)), [false, true, true]);
     }
 
     #[test]
