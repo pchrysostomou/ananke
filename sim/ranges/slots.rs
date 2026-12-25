@@ -23,7 +23,7 @@ use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 
 use super::placeholder::{Run, sound};
-use super::{FIRST_RANGE, NODES};
+use super::{FIRST_RANGE, META_RANGE, NODES, ROOT_RANGE};
 use crate::raft::{messages_of, server_addr};
 
 /// The node whose slots are taken.
@@ -95,6 +95,11 @@ pub fn third(seed: u64, node: NodeVariants, fate: Fate) -> Result<Third, String>
     let mut run = Run::of(seed, NODES + 1, |config| {
         config.range_variants = RangeVariants::correct();
     })?;
+    // Node 1 streams its one user range and nothing else. A system range that it led would come
+    // to node 3 beside that one, and could hold the other slot as the cut falls.
+    for range in [ROOT_RANGE, META_RANGE] {
+        run.lead(range, 2, [1, 2, 3])?;
+    }
     for (range, leader) in USERS.into_iter().zip([1, 2, 2]) {
         run.write(range, 8)?;
         run.lead(range, leader, [1, 2, 3])?;
