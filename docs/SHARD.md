@@ -1364,7 +1364,12 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    is answered `Done` on accept and its completion shows only as configuration entries
    (node.rs:848-856, 902-915; D-029). A leadership change before the joint entry
    abandons the change (D-032); a rebalancer that still finds the old voters at the old
-   generation after a bound traces the move `abandoned` and may begin it again, and a
+   generation after a bound traces the move `abandoned` and may begin it again. `abandoned`
+   says only that the operator stopped waiting. The change can still be under way in a leader
+   that goes on leading, and can complete later (#317). To begin again is an ordinary begin.
+   `d` may hold a replica of X from the first attempt. Then the move is refused until `d` has
+   deleted it by step 5, and the operator is told that waiting helps. If X's leader has
+   another descriptor by then, the operator is told to read it again (D-NNN). And a
    request for the voters already under way or in force is answered `Done` and proposes
    nothing (DECISIONS.md:1099-1104).
 
@@ -1842,7 +1847,9 @@ within a bound, which asks nothing of a right half §5's second exception has le
 no possible majority (PROPOSED D-113 §6, #220; a voter quarantined under D-130's rule counted
 as unable to vote there beside a placeholder, D-142, and so a voter of the third or the fourth
 exception on a quarantined P, D-214 and D-211); a move the rebalancer began is traced
-done or abandoned within a bound;
+done or abandoned within a bound, the operator's patience and ten maximum election timeouts from
+the last fault that came or went at a voter, at `d` or at the operator, while a majority of the
+voters and the operator are up and in contact (D-NNN);
 a subsumed range is merged or unfrozen within a bound (each bound measured on the
 correct system before it is asserted, Q39).
 
@@ -2246,7 +2253,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `LeaseAnswersACollector` | §7, step 5 (D-211): a leader answers a collector only once a round sent at or after the question has a majority; the variant answers by its lease | check 23 at the first removal that rests on such an answer; leader completeness where the leader's clock stood still | `sim/collection.rs`, and the core's directed schedules in `sim/returning.rs` |
 | `ReturnsBelowRemoval` | §5 (D-211): a node makes no replica of a range it has left from a state of before its removal; the variant's install and split do not ask the mark | check 23 at the replica's `RangeCreated`; leader completeness where the returned replica and a voter that never heard of the removal are cut off together | `sim/collection.rs`, and the core's schedules in `sim/returning.rs` |
 | `ReturnsInTheStreamsTerm` | §5 (D-211): the replica that comes back starts in the mark's term with its vote, or in a later term; the variant's starts in the stream's term with no vote | check 23 at the replica's first term, where the one before it had stood in a later one | `sim/collection.rs` |
-| `MoveNeverRetried` | §7: a rebalancer that finds the old voters after a bound traces the move abandoned and may begin it again; the variant keeps waiting on a change a leadership change abandoned (D-032), counted in flight, and traces nothing | the bound of §8 on a move being traced done or abandoned | the sharded sweep's leader crash during a learner's catch-up |
+| `MoveNeverRetried` | §7: a rebalancer that finds the old voters after a bound traces the move abandoned and may begin it again; the variant keeps waiting on a change a leadership change abandoned (D-032), counted in flight, and traces nothing | the bound of §8 on a move being traced done or abandoned | `sim/move.rs`, a move begun again, whose leader crashes while it feeds the learner; the sharded sweep's leader crash during a learner's catch-up |
 | `RebalancerIgnoresLeaders` | SPEC §4: the rebalancer balances range count and leader count; the variant balances replicas only | the balance check of §8: leaders gathered where splits put them (Q21) stay there | `sim/balance.rs` |
 | `MetaOverwritesByArrival` | §1: the meta range keeps, per key, the descriptor of the highest generation; the variant stores each update as it arrives | check 16 at the first key whose named generation falls; the meta convergence bound of §8 when the regressed record names a range that no longer exists | `Fault::MetaReorder` |
 
@@ -3259,7 +3266,8 @@ hashes in Stage B and move none here.
   mark's term (D-211); caught by check 23 at its first term; `sim/collection.rs`, where the
   old replica had stood alone; *every seed*.
 - `MoveNeverRetried` — breaks §7 step 6's rule that a move still at the old voters after a
-  bound is traced abandoned and may be begun again; caught by the move bound (§8); the
+  bound is traced abandoned and may be begun again; caught by the move bound (§8);
+  `sim/move.rs`, a move begun again, *every seed* (D-NNN); the
   sharded sweep's leader crash during a learner's catch-up; *rate*. It is placed here
   because step 6 and that crash are built here.
 

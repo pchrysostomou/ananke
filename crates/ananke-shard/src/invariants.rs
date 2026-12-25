@@ -103,6 +103,10 @@
 //! or places replicas asks it ([`Checker::for_moves`]); the membership scenario changes a
 //! group's size on purpose and does not (D-168).
 //!
+//! **The bound on a move** (§8, which gives it no number) asks that a move traced `begun` is traced
+//! `done` or `abandoned` in time, once a majority of the range's voters and the operator have been
+//! up and in contact for that long (D-NNN).
+//!
 //! **Check 22** requires a membership change to follow a recorded apply in the leader's
 //! term, on that replica, at or before the index recorded on the acceptance.
 //!
@@ -113,7 +117,7 @@
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
-//! check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, and check 19, which comes
+//! check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, and check 19, which comes
 //! after every other so that a violation another fold names on the same records stays
 //! that fold's (PROPOSED D-140); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
@@ -138,6 +142,7 @@
 // D-216: check 21 by the incarnation, and check 24.
 // D-218: check 8's right halves, owed until their node removes them.
 // D-228: check 8's clause on a node that is no voter at a split.
+// D-NNN: the bound on a move.
 
 mod configurations;
 use configurations::{Candidate, Configurations};
@@ -145,6 +150,8 @@ mod durable;
 mod factor;
 mod installed;
 mod judged;
+mod moves;
+pub use moves::MOVE_BOUND;
 mod nonvoter;
 use nonvoter::NonVoters;
 mod readd;
@@ -161,6 +168,7 @@ use returning::Returning;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, ClientOp, Instant, RangeCause, RangeState, TraceEvent};
@@ -3918,6 +3926,10 @@ pub enum Fold {
     /// goes on in the old one's term with its vote.
     // D-211
     ReturnAfterRemoval,
+    /// §8's bound on a move: one that is traced `begun` is traced `done` or `abandoned` in time.
+    /// It is one of §8's checks about time, which have no number.
+    // D-NNN
+    MoveBound,
     /// Check 24: an install puts down what its take held. It is asked at a run's end
     /// ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
     // D-216
@@ -3926,12 +3938,12 @@ pub enum Fold {
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
-    /// check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, then check 19 — and then check
+    /// check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, then check 19 — and then check
     /// 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
     // D-216: check 24.
     // D-228: check 8's clause on a non-voter.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -3949,6 +3961,7 @@ impl Fold {
         Self::ReplicationFactor,
         Self::RemovalDurability,
         Self::ReturnAfterRemoval,
+        Self::MoveBound,
         Self::Tiling,
         Self::RightHalf,
         Self::InstalledState,
@@ -3968,7 +3981,7 @@ impl Fold {
     // D-116: the created-twice clause.
     // D-228: the clause on a non-voter, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 18] = [
+    pub const VERDICT: [Self; 19] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -3986,10 +3999,12 @@ impl Fold {
         Self::ReplicationFactor,
         Self::RemovalDurability,
         Self::ReturnAfterRemoval,
+        Self::MoveBound,
         Self::Tiling,
     ];
 
-    /// The check of SHARD.md §8 the fold is; check 8 is five folds and check 18 two.
+    /// The check of SHARD.md §8 the fold is; check 8 is five folds and check 18 two. The bound on
+    /// a move has no number there, and is 0 here.
     #[must_use]
     pub const fn check(self) -> u32 {
         match self {
@@ -4011,6 +4026,7 @@ impl Fold {
             Self::ReplicationFactor => 15,
             Self::RemovalDurability => 21,
             Self::ReturnAfterRemoval => 23,
+            Self::MoveBound => 0,
             Self::InstalledState => 24,
         }
     }
@@ -4039,6 +4055,7 @@ impl Fold {
             Self::ReplicationFactor => "replication factor:",
             Self::RemovalDurability => "removal durability:",
             Self::ReturnAfterRemoval => "return after removal:",
+            Self::MoveBound => "move bound:",
             Self::InstalledState => "installed state:",
         }
     }
@@ -4047,6 +4064,9 @@ impl Fold {
 impl std::fmt::Display for Fold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let words = self.words();
+        if self.check() == 0 {
+            return write!(f, "the {}", words.strip_suffix(':').unwrap_or(words));
+        }
         let clause = match self {
             Self::Overlap => ", the overlap clause",
             Self::RightHalf => ", the right half's clause",
@@ -4099,6 +4119,8 @@ pub struct Checker {
     /// Check 15's fold, where the scenario asks it ([`Checker::for_moves`]).
     // D-168
     factor: Option<factor::ReplicationFactor>,
+    // D-NNN
+    moves: moves::MoveBound,
     readd: ReaddWindow,
     // D-223
     routes: Routes,
@@ -4159,6 +4181,7 @@ impl Checker {
         if let Some(factor) = &mut self.factor {
             factor.push(record);
         }
+        self.moves.push(record);
         self.readd.push(record);
         self.routes.push(record);
     }
@@ -4168,6 +4191,14 @@ impl Checker {
     #[must_use]
     pub fn routes(&self) -> &Routes {
         &self.routes
+    }
+
+    /// The longest that an operator took of the bound on a move ([`Fold::MoveBound`]) before it
+    /// said how one had ended, and how many it said that of. What the bound was measured with.
+    // D-NNN
+    #[must_use]
+    pub const fn moves_ended(&self) -> (Duration, usize) {
+        self.moves.ended
     }
 
     /// The re-add window, including delayed progress resets that the sweep pins.
@@ -4236,6 +4267,7 @@ impl Checker {
                 .map_or(Ok(()), Err),
             Fold::RemovalDurability => self.durability.verdict(),
             Fold::ReturnAfterRemoval => self.returning.verdict(),
+            Fold::MoveBound => self.moves.error.clone().map_or(Ok(()), Err),
             Fold::InstalledState => self.installed.verdict(),
         }
     }
@@ -4243,13 +4275,13 @@ impl Checker {
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 20] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 21] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
     /// The first violation, in [`Fold::VERDICT`]'s order: 7, 9, 10, 16, 17, 18, 20, then
     /// check 8's overlap clause, its install, created-twice and non-voter's clauses, so that
-    /// earlier violations keep their order, followed by checks 22, 14, 15, 21 and 23, and check 19 last, for the
+    /// earlier violations keep their order, followed by checks 22, 14, 15, 21 and 23, the bound on a move, and check 19 last, for the
     /// same reason (PROPOSED D-140). This is what stops a run, and it names one fold where several may
     /// be in violation: read [`Checker::verdict_of`] for what each fold found. Check 8's
     /// right half's clause is folded and **not** in it (D-107): it is read apart
@@ -4352,13 +4384,14 @@ impl Checker {
             | Fold::ReplicationFactor
             | Fold::RemovalDurability
             | Fold::ReturnAfterRemoval
+            | Fold::MoveBound
             | Fold::InstalledState => self.verdict_of(fold),
         }
     }
 
     /// Every fold's own verdict on a whole run, in [`Fold::ALL`]'s order.
     // D-224
-    pub fn ends(&self) -> [(Fold, Result<(), String>); 20] {
+    pub fn ends(&self) -> [(Fold, Result<(), String>); 21] {
         Fold::ALL.map(|fold| (fold, self.ended_of(fold)))
     }
 }
@@ -4418,6 +4451,7 @@ mod tests {
 
     mod durable;
     mod installed;
+    mod moves;
     mod nonvoter;
     mod removal;
     mod restated;
@@ -8311,14 +8345,14 @@ mod tests {
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 19
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19
             ],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 19, 8, 24
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 8, 24
             ],
             "every fold: the verdict's, check 8's right half's clause, check 24"
         );
@@ -8326,6 +8360,7 @@ mod tests {
             Fold::GenerationsRise.to_string(),
             "check 10 (owners' generations)"
         );
+        assert_eq!(Fold::MoveBound.to_string(), "the move bound");
     }
 
     /// Check 8's two clauses in the checker (D-107): the overlap clause is the
