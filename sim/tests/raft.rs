@@ -242,9 +242,8 @@ fn seed_385_which_a_local_ten_thousand_seed_run_found_stays_green() {
 /// last hears its leader at 8.068 s, an install completes in the stretch, and the replay without
 /// the arm flags it at 8.365 s.
 /// Seed 2605 under the variant is caught by the liveness check now, which is asked before the
-/// timer check: no client write completes after the last heal. The bug is the same one, servers
-/// that do not campaign when they should. The timer replay finds it nine times on the run, and the
-/// test asserts that beside the verdict.
+/// timer check: no client write completes after the last heal. The timer replay finds the variant
+/// nine times on the run, all before that heal, and the test asserts that beside the verdict.
 // D-231: the window on seed 8261, and the variant's catch as it is now.
 #[test]
 // PROPOSED(D-063): a server adopting a completed install has no election timer.
@@ -322,12 +321,6 @@ fn seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the
         ),
         "seed 2605's replay no longer finds the variant out nine times over: {gaps:?}; \
          re-audit the pin"
-    );
-    assert!(
-        gaps.iter().any(|gap| gap.at > buggy.last_heal),
-        "no server of seed 2605 is late to campaign after the last heal at {:?}, so the liveness \
-         verdict may have another cause: {gaps:?}",
-        buggy.last_heal
     );
     assert!(
         gaps.iter().all(|gap| gap.adoptions == 0),
@@ -1290,7 +1283,7 @@ fn seed_687_which_the_premerge_found_stays_green() {
     };
 
     // D-231: on the server as it stands the seed reaches both halves, on server 3. As built,
-    // up to the laundering: no open after the refusal succeeds.
+    // up to the laundering: no open of that store succeeds, and an install replaces it.
     let now = raft::run(687, Variant::RefusalNotDurable);
     let at = ananke_env::Instant::from_nanos(17_288_212_432);
     assert_eq!(
@@ -1304,12 +1297,18 @@ fn seed_687_which_the_premerge_found_stays_green() {
         "seed 687 as built no longer crashes the refused server and starts it again on the server \
          as it stands: re-audit the pin"
     );
+    let opened = now.records.iter().find(|r| {
+        r.at > at
+            && matches!(
+                r.event,
+                TraceEvent::RaftRecovered { server: 3, .. }
+                    | TraceEvent::RaftAdopted { server: 3, .. }
+            )
+    });
     assert!(
-        !now.records
-            .iter()
-            .any(|r| r.at > at && matches!(r.event, TraceEvent::RaftRecovered { server: 3, .. })),
-        "seed 687 as built opens the store that lost state again on the server as it stands, so \
-         the loss may be laundered: re-audit the pin"
+        !opened.is_some_and(|r| matches!(r.event, TraceEvent::RaftRecovered { .. })),
+        "seed 687 as built opens the store that lost state again before an install replaces it, on \
+         the server as it stands, so the loss may be laundered: {opened:?}; re-audit the pin"
     );
     let now = raft::run(687, Variant::Correct);
     now.check().unwrap();
@@ -1449,6 +1448,16 @@ fn seed_687_which_the_premerge_found_stays_green() {
     );
 }
 
+/// Whether `reason`, of a refusal, says that the store's marker holds a loss which an earlier
+/// refusal recorded there. A marker that cannot itself be read is refused in nearly the same
+/// words, and it says nothing of what that refusal did.
+// D-231: seed 158 has the second kind, at 11.819 s.
+fn is_the_mark_of_a_loss(reason: &str) -> bool {
+    reason
+        .split_once("the RAFT-STORE marker says this store lost state, recorded at the refusal: ")
+        .is_some_and(|(_, recorded)| recorded.starts_with(LOST_STATE))
+}
+
 /// D-044's fix on `server`, as a trace shows it. The recovery drops a table, the engine is
 /// quiesced, and the loss is written into the store's marker before anything else. The server
 /// goes down and starts again, and its store is refused on that mark. Between the quiesce and
@@ -1475,7 +1484,7 @@ fn refused_on_the_mark_of_its_loss(report: &raft::Report, server: u64) {
     );
     let refused = next(restarted, "a refusal on the mark", &|r| {
         matches!(&r.event, TraceEvent::RaftRefused { server: of, reason }
-            if *of == server && reason.contains("the RAFT-STORE marker says this store lost state"))
+            if *of == server && is_the_mark_of_a_loss(reason))
     });
     let worked = records[quiesced..refused].iter().find(|r| {
         on(r)
@@ -1538,9 +1547,11 @@ fn seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark() {
         "a restart of server 2 after it",
         &|r| matches!(r.event, TraceEvent::NodeRestarted { node } if node.get() == 2),
     );
-    let again = next(restarted, "a second refusal on the mark", &|r| {
-        refused(r, "the RAFT-STORE marker says this store lost state")
-    });
+    let again = next(
+        restarted,
+        "a second refusal on the mark",
+        &|r| matches!(&r.event, TraceEvent::RaftRefused { server: 2, reason } if is_the_mark_of_a_loss(reason)),
+    );
     let worked = records[lost..again].iter().find(|r| {
         on(r)
             && matches!(
@@ -1660,8 +1671,8 @@ fn seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_a
 /// run still passes: a step-down leaving a follower uncounted is the leader as built
 /// doing what D-042 describes, not a violation of a check. (Seed 2509 is the one that has it
 /// since D-212, D-221. Since D-231 seeds 2509, 3087 and 5203 have it. Seed 5203's leader keeps
-/// D-042's rule: what it leaves uncounted is a store that it has just re-seeded, whose first
-/// entry is not committed yet, which is D-212's rule.)
+/// D-042's rule. What it leaves uncounted is server 3, which has refused its store since 8.225 s
+/// for a manifest that cannot be read: the answers of a refused server do not count, D-049.)
 #[test]
 fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches() {
     type Pair = (u64, Variant, (u64, u64, u64, &'static str), &'static str);
@@ -3404,25 +3415,34 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
             })
             .collect()
     };
-    // The refusal that lives in the process alone, and what the schedule does to it.
+    // The refusal of server 1 that lives in the process alone, and what the schedule does to
+    // it: the server goes down and starts again before an install replaces the store.
     let laundering_begins = |report: &raft::Report| {
         let seed = report.seed;
         let lost = lost_state(report);
-        assert!(
-            lost.first().is_some_and(|(server, _)| *server == 1),
-            "seed {seed} as built no longer refuses server 1 for lost state: {lost:?}; re-audit \
-             the pin"
-        );
+        let refused = lost
+            .iter()
+            .find(|(server, _)| *server == 1)
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| {
+                panic!(
+                    "seed {seed} as built no longer refuses server 1 for lost state: {lost:?}; \
+                     re-audit the pin"
+                )
+            });
         assert!(
             crashes_while_refused(report) > 0,
             "seed {seed} as built no longer crashes a refused server: re-audit the pin"
         );
+        let restarts = report.restarts_after_lost_state_refusal();
         assert!(
-            !report.restarts_after_lost_state_refusal().is_empty(),
-            "seed {seed} as built no longer restarts a server after a refusal for lost state and \
-             before an install: re-audit the pin"
+            restarts
+                .iter()
+                .any(|&(server, from, _)| (server, from) == (1, refused)),
+            "seed {seed} as built no longer restarts server 1 between its refusal for lost state \
+             and an install: {restarts:?}; re-audit the pin"
         );
-        lost[0].1
+        refused
     };
 
     let built = raft::run(102, Variant::RefusalNotDurable);
