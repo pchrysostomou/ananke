@@ -44358,4 +44358,63 @@ Replay with `cargo test -p ananke-sim --all-features --lib raft::`.
 
 ---
 
+## D-NNN — Three checks that would fail a correct run, or pass a broken one, once the sweeps move replicas (`sim/shard.rs`, `sim/raft.rs`; RAFT.md §2; #365, #376, #386; amends D-092, D-134, D-137 and D-143; decided under the owner's delegation)
+
+The sweeps are tests that run the whole system in a simulator, once for each number (a seed) that all its
+random choices come from. Next they will move replicas between nodes, so a range's voters will change while
+the faults go on. Three checks were written for sweeps in which that does not happen. They are put right
+here, before it does. No server follows another rule than before.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### 1. A split is asked again while the range's voters change (#365)
+
+**What was wrong.** A range splits only where its leader has a number for the new range. A node takes such
+numbers from range 0 in blocks, and with an empty block its leader refuses the split with `NoRangeId`
+(D-092). The one who asked then asks again, in the sweep a small client of its own, the *asker*. A check
+holds the system to that: the asker's next tries have to split the range within 2 s of the last fault's
+end, or of the first refusal if that is later. The time in which it goes on asking is its *window* (D-143).
+
+After any other refusal the asker stopped, and the check said that the retry took no effect. But a leader
+also refuses a split while a change of the range's voters is under way (`configuration-changing`, Q23), and
+that ends by itself, as an empty block does. So a correct run would fail wherever a move is under way at the
+retry. Seed 896 of a trial sweep with moves did: the asker met a move 143 ms after the last fault's end and
+stopped there ([run](https://github.com/pchrysostomou/ananke/actions/runs/51390688643)).
+
+**Decided.** Inside its window the asker asks again after `configuration-changing` too: the same leader,
+under the same number, 150 ms later. A second copy of such an answer, found in its queue, is dropped, as one
+of `NoRangeId` is (D-143). These refusals are counted apart, and the sweep prints them.
+
+- **The window does not grow.** Only `NoRangeId` opens it, and a change does not move its end. So a change
+  that never ends leaves the asker with no answer, and the check fails and names the refusals.
+- **Before the window nothing is new.** The check asks nothing of an asker that `NoRangeId` never refused.
+  There `configuration-changing` ends it, as before.
+
+*Not chosen:* to excuse a retry that met a change. Then a server could say for ever that its voters are
+changing, and pass.
+
+**What holds it.** Four tests run the real asker against servers whose answers are written by hand, and ask
+D-092's check about what it did. A change that ends inside the window passes; one that never ends fails the
+check; a queued copy is no answer; before the window the asker stops. Nine changes to the code, one at a
+time, each fail the tests they should
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51837152440)).
+
+**No weaker.** A broken server that refuses every split with `configuration-changing` once its block has been
+filled again was run on 1,000 seeds of the sharded sweep, with the asker before and after this change
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51837166267)). The check fails 3
+of them with the old asker, where the refused retry took no effect, and 14 with the new one, the same 3 among
+them, where the asker had no answer by the end of its window. It catches more because an asker that met the
+refusal before the last fault's end goes on asking now, so the check has something to ask of it.
+
+**What is not covered.** No sweep changes the voters of a range that it splits yet, so no run has a real
+change under way at a retry. The correct system's sweep has met no such refusal in 10,000 seeds, and its
+1,000 traces are the same to the byte with the old asker and the new one. Seed 896 has to be looked at again
+in the change that draws moves. So has the bound: a correct move that lasts longer than the window fails the
+check, and how long a move takes after a fault has not been measured.
+
+Replay with `cargo test -p ananke-sim --all-features --lib shard::`.
+
+---
+
 _Next entry: D-228. Add one before implementing anything not covered above._

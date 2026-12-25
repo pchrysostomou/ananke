@@ -676,6 +676,20 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         retries.iter().max(),
         seen.iter().map(|s| s.retries_unanswered).sum::<usize>(),
     );
+    // D-NNN: a change of the range's voters refuses a retry and ends by itself.
+    let changing: Vec<usize> = seen
+        .iter()
+        .flat_map(|s| &s.driver.retried)
+        .map(|retried| retried.changing.len())
+        .filter(|refusals| *refusals > 0)
+        .collect();
+    println!(
+        "shard: D-092's asker: {} retries of {} askers were refused `configuration-changing` and \
+         asked again, at most {} of one asker",
+        changing.iter().sum::<usize>(),
+        changing.len(),
+        changing.iter().max().unwrap_or(&0),
+    );
     // D-143: an asker refused asks until its window closes, unless an answer ends it first.
     let short: Vec<&String> = seen.iter().flat_map(|s| &s.retries_short).collect();
     assert!(
