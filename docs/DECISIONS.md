@@ -42527,8 +42527,8 @@ leader runs that finds an attempt (rule 2), and what a node does that was given 
    hold of shape (b) and the timing of shape (d) are computed from it. It is never five ticks for the sake of (e).
    To change it is a decision of its own, which measures the bound on a frozen range again. Every configuration
    names its wait, and no default hides one, for the reason that D-075 gives for the cap on snapshots: a wrong
-   default would be invisible. So a node that was given none has none. It refuses `Merge`. If it comes to lead a
-   range that is merging, it gives the attempt up as soon as it may propose.
+   default would be invisible. So a node that was given none has none. It refuses a request to merge. If it
+   comes to lead a range that is merging, it gives the attempt up as soon as it may propose.
 5. **Nothing else moves.** The setting draws nothing and traces nothing. Every bound of the ordinary workload
    is measured at the ordinary value. What (e) prints names its own.
 6. **If (e) fails**, the fault is in the merge, in the node or in the shape. It is never a reason to raise the
@@ -42590,8 +42590,8 @@ to be settled before the first line of code, because later pull requests fix byt
 
 > re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
 
-The review of this entry, on 2026-12-25, led to a little more, decided the same way. It stands in points 2, 3, 5 and
-6, and in the part on what Stage D has decided since.
+Two reviews of this entry, on 2026-12-25, led to a little more, decided the same way. It stands in points 2, 3
+and 5 to 7, and in the part on what Stage D has decided since.
 
 L, R, `h`, `f`, `m` and *the coordinator* are as in D-191. *The gate* is both halves of point 2's rule. These are
 the pull requests that this entry names, by their names in the plan:
@@ -42652,12 +42652,12 @@ value. #322 had said that the setting becomes moot with the gate. It does not, s
 
 **5. Before a merge in Phase 3, the operator or the scenario makes the two replica sets equal.** SHARD.md gave this
 to the rebalancer. But a merge comes only from an operator or the sweep (Q25), so the rebalancer never learns which
-two ranges to bring together. A `Merge` that is refused because the sets differ answers with both (M5). The
-rebalancer never touches a range that is merging or frozen (R4), and moves no leadership of one either: each new
-leader would begin the wait again, with R frozen all the while. Before `MergeBegin` it may still move a replica of
-either range. The merge is then refused, and the operator asks again. That costs an attempt and never safety. A
-range that the rebalancer leaves alone holds up no other range's move. *Open for R4:* how it learns of such a range,
-since meta never gets that state and a node answers with counts.
+two ranges to bring together. A request that is refused because the sets differ answers with both (M5). The
+rebalancer never touches a range that is merging or frozen (R4), and moves no leadership of one either: each
+new leader would begin the wait again, with R frozen all the while. Before `MergeBegin` it may still move a
+replica of either range. The merge is then refused, and the operator asks again. That costs an attempt and
+never safety. A range that the rebalancer leaves alone holds up no other range's move. *Open for R4:* how it
+learns of such a range, since meta never gets that state and a node answers with counts.
 
 **6. Two fields join the merge's entries now,** so that M1 can write its types.
 
@@ -42669,19 +42669,39 @@ since meta never gets that state and a node answers with counts.
   read of meta, and every split would have to move the abort records.
 - `RangeState` then holds a key and is no longer `Copy`. Four places copy it today.
 
-M2 proposes the rest of section 6's additions, with its model. Four things must be in them:
+M2 proposes the rest of section 6's additions, with its model. Six things must be in them:
 
-- The coordinator's read of R's state looks at the freeze first and at a change in flight after it.
-- An abort record follows L's start key, through a merge and through a split.
-- Any replica may answer for such a record from its applied state.
-- A replica is collected on another range's descriptor only when that range's leader gave it, its voters leave the
-  node out, and it covers the replica's start key at a higher generation than the replica's own. Without the last
-  part a descriptor of any other range would do.
+- *How the coordinator reads R.* R's leader looks at the freeze first and at a change in flight after it. Last
+  it reads R's descriptor, by a linearizable read. The coordinator goes on only if that is still the frozen
+  one, at R's generation and with R's voters. A change that R accepted before `f` can end after it, and then
+  nothing is in flight. With the descriptor as it was at `f` the merge would go on. The merged range could get
+  a generation that R has by then, and no client would find the right part of it. Or two of L's three voters
+  would have no R left, since the change had moved theirs. They would stand still, and with the third one lost
+  nobody could lead L again.
+- *When `Subsume` is sent.* Once `h` has applied on the coordinator's own node and L is `Merging` there, and
+  not before. Sent earlier, it can freeze R for an attempt that never was.
+- *An abort record* names L and `h`, and follows L's start key, through a merge and through a split. With `h`
+  alone an heir of L could answer with the record of an attempt of its own at the same index. R would then be
+  unfrozen beside the range that holds its keys, and acknowledged writes would be lost.
+- *Who asks for the record, and who answers.* R's leader asks again after every bound, as long as R is frozen.
+  Any replica may answer from its applied state.
+- *A second proof for a collector.* A replica is collected on another range's descriptor only when that
+  range's leader gave it, its voters leave the node out, and it covers the replica's start key at a higher
+  generation than the replica's own. Without the last part a descriptor of any other range would do.
+- *An R that the merge left behind.* L can be split again after the merge, at `k` or below it. A node that was
+  cut off meanwhile keeps its frozen R, which overlaps the new right half, and would refuse that range's
+  snapshots for good. So a snapshot of any other range that holds R's start key at a higher generation
+  replaces that R. A frozen R that the node's own L may still need stays. M8a brings a run of this order.
 
-**7. Numbers.** The merge's commands take the tags 16 to 22, and the node's summary 23 (0 to 15 are in use). The two
-new tasks take bits 60 and 59 of the client id (61 to 63 are in use). Abort records take the next free store
-purpose when they land. That is 5, since D-211 keeps its marks outside the engine. New settings go into one new
-field of `ServerConfig`, of a type with a default: `ServerConfig` has none, and nine places build one.
+M2's model runs without each of the six as well, and has to show the harm that is named here.
+
+**7. Numbers.** The merge's commands take the tags 16 to 22, in this order: `MergeBegin`, `Subsume`, `Merge`,
+`MergeAbort`, `Unfreeze`, the operator's request `RequestMerge`, and `MergeStatus`. The last is a read. By it
+the coordinator learns how R stands, and R's leader asks for an abort record. The node's summary takes 23 (0
+to 15 are in use). The two new tasks take bits 60 and 59 of the client id (61 to 63 are in use). Abort records
+take the next free store purpose when they land. That is 5, since D-211 keeps its marks outside the engine.
+New settings go into one new field of `ServerConfig`, of a type with a default: `ServerConfig` has none, and
+nine places build one.
 
 **8. `sim/scale.rs` is a second exception to the rule on seeds, by name, beside `sim/balance.rs`.** Its form with a
 hundred ranges runs at every tier as the rule asks. The form with a thousand runs on counts set by its measured
@@ -42699,14 +42719,15 @@ is a replica that has no data yet and waits for a snapshot. A *round* is one of 
 majority has answered.
 
 - **The mark of a range that has left a node** (D-211). A node takes no state of a range from below its mark, and a
-  mark never goes down. A merge ends R with two switches: the apply of `Merge` (M7), and the install of L at or
-  above `m` where that apply could not run (M8a). Before each the node raises its mark of R to *never*. The mark has
-  no such value yet. An entry that applies as an abort, or as nothing, must raise none, since R lives on.
+  mark never goes down. Three switches can end R on a node: the apply of `Merge` (M7), the install of L at or
+  above `m` where that apply could not run, and the install of another range over an R that the merge left
+  behind (M8a). Before each the node raises its mark of R to *never*. The mark has no such value yet. An entry
+  that applies as an abort, or as nothing, must raise none, since R lives on.
 - **A second proof for a collector** (D-166, D-211). A node that left R before the merge can be fed a late
-  checkpoint of R, and no leader of R is left to tell it that it is out. Point 6's fourth rule is that proof (M2,
-  M8a). A collector takes only a descriptor of its own range today. L's leader must give such an answer after a
-  round and never by its lease, as D-211 asks of every answer to a collector. The mark says *never* after it, since
-  R has ended. That is for good, so all three conditions of the fourth rule have to hold.
+  checkpoint of R, and no leader of R is left to tell it that it is out. Point 6 gives that proof (M2, M8a). A
+  collector takes only a descriptor of its own range today. L's leader must give such an answer after a round
+  and never by its lease, as D-211 asks of every answer to a collector. The mark says *never* after it, since
+  R has ended. That is for good, so all three conditions of the proof have to hold.
 - **An install of R beside the merge** (D-214, D-220). An install into a placeholder asks the overlap rule again
   once it holds its range. An install onto a replica that is there asks it only before. A collection does not need
   more, because it runs in the same task. A merge runs in the `apply` task. So an install of R that waited for the
@@ -42722,12 +42743,21 @@ majority has answered.
   time. A core that a merge holds traces the same two records. *Open for M6:* its bound, which is measured.
 - **A crash between the switch and its trace** (D-167, D-211). A start names the ranges that the node has left, with
   their marks. Checks 8 and 23 read a removal from there. A node can crash after it has raised the mark to *never*
-  and before the batch that ends R, and then it still has R when it starts. Checks 8, 14 and 23 pass that until `m`
-  applies there, or an install of L at or above `m` lands. The start's own replay is too early an end, since a start
-  does not know yet that `m` is committed (M3b).
+  and before the batch that ends R, and then it still has R when it starts. Checks 8, 14 and 23 pass that
+  until `m` applies there, or an install lands that ends R. The start's own replay is too early an end, since
+  a start does not know yet that `m` is committed. This is one of the ways in which a correct merge fails a
+  check as it stands. The others that are known are in check 14 (the second proof, and an install that ends
+  R), in check 8 (the spans of that install), in check 23 (a mark of *never*, which is no leader's answer) and
+  in check 7 (a crash between a freeze and its trace). M3b puts them right.
 - **A re-seeded node's answers** (D-212). A placeholder on such a node says so in its answers. The replica that
   cannot apply a merge answers as a placeholder does, and it is on a re-seeded node. It says so too, until it has
   been told that the loss is settled, by D-212's own rule (M8b).
+- **A replica with no descriptor on disk** (D-138). A re-seeded replica of a range that the configuration
+  names has none until an entry writes one. It replays its log from the first entry, and a split starts from
+  the configured descriptor there. Each of the merge's entries must do the same (M4).
+- **What a node answers as a range ends there** (D-195). A node that has a range's descriptor or its store and
+  no core for it answers that there is no leader, and the client asks it again. So where R ends, both leave
+  the node's tables before its core or with it (M7).
 - **Leases** (D-215). A leader that sent a hand-over has no lease for the rest of its term. In shape (c) R's leader
   serves by its lease, so M9 must not take one whose hand-over came to nothing.
 
@@ -42744,26 +42774,42 @@ holds no wait, and D-191 says what a node does then.
 - **§1, the descriptor.** It was "`Subsumed { into: RangeId, begun: Index, index: Index }`". It has `into_start:
   Key` now, and a sentence that says what that is.
 - **§6, the coordinator.** It was "asked by the rebalancer or an operator's `Command::Merge { right }`". It is
-  "asked by an operator's `Command::Merge { right }` or by the sweep's driver". The refusal with both sets is new.
+  "asked by an operator's `Command::RequestMerge { right }` or by the sweep's driver". `Merge` is the entry in
+  L's log, so the request has a name of its own. The refusal with both sets is new.
 - **§6, steps 1 to 3 and the unfreeze.** `MergeBegin` was "`{ right: R, right_generation: g_R, voters }`" and has
   `boundary: k`. `Subsume` was "`{ into: L, begun: h, right_generation: g_R, voters }`" and `Subsumed` "`{ into: L,
   begun: h, index: f }`". Both have `into_start: a`. That L still ends at `boundary` is a new check at apply.
+  Each of the three entries asked for a "configuration in force". That would be the newest in the log, which
+  can stand above the entry, so that a replica that applies late decides otherwise. They ask for the one at
+  the entry's own index now, as a split does. The batch of step 3 takes R's abort records along, and so says
+  the table of what the merged range inherits.
+- **§6, how R is read.** Of `Subsume` stood only that it is "Proposed to R's leader by the coordinator", and
+  now it says when. It was "R's leader answers the coordinator with R's descriptor at `f` and whether its core
+  has a change in flight". It answers with the descriptor as it stands, and the text says in which order it
+  looks. That the coordinator goes on only with the R that was frozen is new, and check 11 (§8) asks it too.
+- **§6, the overlap rule.** It was "the one exception to the overlap rule is made here". They are two, and the
+  paragraph on the second, "A replica of R that the merge left behind", is new.
 - **§6, abort and unfreeze.** "When a coordinator may propose" is a new paragraph, with the gate. The case of the
   two leaders W and X began "Suppose leader W proposes `Merge` at `m`". It begins "Take a coordinator without the
-  rule above". After "passes its bound (Q24)" stands what the bound is (D-191). The abort record was "kept until L's
-  own state is deleted". The heir of a merged L would not have had it, and R would have stayed frozen. That the
-  coordinator accepts no `Change` from its proposal of `MergeBegin` had no end. It has one.
+  rule above". After "passes its bound (Q24)" stands what the bound is (D-191). The first reason for an abort
+  was that "`Subsume` applied as nothing (R's generation or voters had changed)". A second copy of it applies
+  as nothing too, because the first took effect. The abort record was "an abort record of `h`", and names L as
+  well. It was "kept until L's own state is deleted". The heir of a merged L would not have had it, and R
+  would have stayed frozen. That the coordinator accepts no `Change` from its proposal of `MergeBegin` had no
+  end. It has one.
 - **§6, the new leader.** It was "A new leader of L that takes office with L `Merging` resumes". A leader that
   applies `MergeBegin` only after it took office would have done nothing, by those words, and R would have stayed
   frozen. So it resumes in both cases, and the row of `MergeNotResumed` says so too. It was "and completes or
   aborts. A leader of R whose range has stayed subsumed longer than a bound asks L's leader whether L holds an abort
-  record of `h`, and proposes `Unfreeze` on one". It is "and completes or aborts once it may propose", and it says
-  how R's leader finds L's.
+  record of `h`, and proposes `Unfreeze` on one". It is "and completes or aborts once it may propose". R's
+  leader asks again after every bound now, and the text says how it finds L's, and what it does if the answer
+  shows that R was merged.
 - **§6, identical sets.** It was "Here the rebalancer does that, not the coordinator (Q24)." The operator or the
   scenario does it now, and the reason stands there.
 - **§7.** A paragraph on ranges that are merging or frozen is new, before "At most four moves".
 - **§11 and §12.** `sim/scale.rs` stands with the new scenarios, in what the stage builds and in the table of the
-  stages. The assertion on the gate stands with the folds.
+  stages. The assertion on the gate stands with the folds. The operator's request and the read have their
+  names in §11.
 - **§10, shape (e).** It was "`Merge` before an abort in L's log, run with the coordinator's wait bound set below a
   minimum election timeout", "and node 1 appends `MergeAbort` at `i > m`", and "The scenario asserts per seed that
   node 1 appended `MergeAbort` above `m` and applied `m` as a merge, and the correct run that no `RangeUnfrozen` of
@@ -42779,8 +42825,9 @@ holds no wait, and D-191 says what a node does then.
   merge". It has the three runs. Of the re-add window stood "this reading of Q26 is put to the owner with the plan".
   It is settled.
 - **§13, Q24.** It was "the rebalancer makes replica sets equal before a merge". It is "the operator or the
-  scenario", and the gate is there too. "Shape (e)'s wait bound stays Stage E's question 1" now says that D-191 and
-  this entry answer it.
+  scenario", and the gate is there too. "Shape (e)'s wait bound stays Stage E's question 1" now says that
+  D-191 and this entry answer it. Q24 and Q27 also have the rules of point 6 on how R is read, on who asks
+  again, and on an R that was left behind.
 
 No older entry changes. RAFT.md, SPEC.md and README.md say nothing that the nine points make untrue.
 
