@@ -10,10 +10,10 @@
 //! step 5). `GcBeforeRemovalCommitted` deletes it at once.
 //!
 //! **What is read off the trace per seed** ([`CutOffLeader::replaced`]): the entry, on node 3's
-//! disk at the instant of the cut and never on another's; the whole cut; the leader of the entry
-//! that committed in its place; and when node 3 first asked. [`CutOffLeader::removed`] says when
-//! node 3's one deletion came. [`CutOffLeader::check`] is the verdict, every check of the whole
-//! run as for shape (a).
+//! disk at the instant of the cut and never on another's; the whole cut, from its first instant
+//! to the heal; the leader of the entry that committed in its place; and when node 3 first asked.
+//! [`CutOffLeader::removed`] says when node 3's one deletion came. [`CutOffLeader::check`] is the
+//! verdict, every check of the whole run as for shape (a).
 // D-NNN
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,6 +164,11 @@ impl CutOffLeader {
             .collect();
         if taken != whole || self.records[self.appended].at != cut_at {
             return Err(self.lost("node 3 was not cut off as it appended the last configuration"));
+        }
+        if (self.records[self.cut..self.healed].iter())
+            .any(|record| matches!(record.event, TraceEvent::LinkUnblocked { .. }))
+        {
+            return Err(self.lost("a link came back in the cut"));
         }
 
         // The term of the entry that each other server has at the index, and who led each term.
@@ -481,7 +486,7 @@ mod tests {
     #[test]
     fn a_cut_that_lacks_a_part_says_which() {
         type Doctor = fn(&mut CutOffLeader);
-        let lacks: [(Doctor, &str); 7] = [
+        let lacks: [(Doctor, &str); 8] = [
             (
                 |run| {
                     let joint = run.records[..run.appended].iter().rposition(|record| {
@@ -520,6 +525,14 @@ mod tests {
                     run.records.remove(run.cut);
                 },
                 "node 3 was not cut off as it appended the last configuration",
+            ),
+            (
+                |run| {
+                    let back = run.records[run.healed].clone();
+                    run.records.insert(run.healed, back);
+                    run.healed += 1;
+                },
+                "a link came back in the cut",
             ),
             (
                 |run| {

@@ -43935,9 +43935,11 @@ the check that every deletion rests on evidence.
 ### The broken node
 
 Bit 22 of the range layer's set, one of §10's. When a step of the replica has made a configuration durable that
-leaves the node out, and the replica's own descriptor still names the node, the node deletes the replica. It asks
-nobody. Everything else is as on the correct node. The replica's core is held, the apply queue drains, no other
-range has a key of the span, the mark is durable first, and the deletion is one switch of the manifest (D-167).
+leaves the node out, and the replica's own descriptor still names the node, the node deletes the replica. It
+asks nobody. Nor does it ask its own core, which the correct node leaves alone while it leads X or has commits
+to apply, and in shape (b) node 3 leads X. Everything else is as on the correct node. The replica's core is
+held, the apply queue drains, no other range has a key of the span, the mark is durable first, and the deletion
+is one switch of the manifest (D-167).
 
 - **The mark** is what a node keeps of a replica that it deleted, so that the range comes back to it no older
   than it left (D-211). It has the generation of the answer, and here there is none. The broken node keeps the
@@ -43948,7 +43950,12 @@ range has a key of the span, the mark is durable first, and the deletion is one 
 
 What a deletion rests on is now a type, `Collection`: a leader's answer, or an appended configuration. The
 questions that the correct node asks before a deletion stand in one place, `Task::may_delete`, which is asked
-twice, before the mark and after it. They were written out twice before. For a correct node they are the same.
+twice, before the mark and after it. Before, the second time asked only what can change in between: whether a
+leader has been heard, whether the replica's descriptor still stands, and whether its span is free. The rest
+reads the answer itself and this node's number, which do not change, so for a correct node nothing is different.
+Its records are the same by hash on 1,000 seeds of the sharded sweep, which collects nothing, on 1,000 of the
+membership sweep, which deletes 8,640 replicas, and on 7,800 runs of the directed collections (51840323808,
+51840347425).
 
 ### Shape (b)
 
@@ -43963,10 +43970,10 @@ twice, before the mark and after it. They were written out twice before. For a c
    ten maximum election timeouts. Then the network heals, and the run goes on for another 2.5 s.
 
 **Read off the trace on each seed**, or the run says which part was missing: the entry on node 3's disk at the
-instant of the cut, and on no other server's disk in the whole run; all six directed links cut; no commit of it by
-node 3; and an entry in that place which another server committed, of a later term that another node led. *Any*
-later leader's will do. The first one can lose its office before its entry commits, and a correct run would then
-fail for no fault.
+instant of the cut, and on no other server's disk in the whole run; all six directed links cut at that instant,
+and none of them back before the heal; no commit of it by node 3; and an entry in that place which another
+server committed, of a later term that another node led. *Any* later leader's will do. The first one can lose
+its office before its entry commits, and a correct run would then fail for no fault.
 
 **The correct node** asks in the cut whether it is out, on every seed. Nobody hears it. It keeps its replica,
 though its log leaves it out. After the heal it asks again, and deletes the replica once, after some replica of X
@@ -43999,8 +44006,10 @@ from the cut or from the heal:
 | the correct node deletes its replica, after the heal | 1.653 s | 1.745 s | 1.770 s |
 | the broken node's deletion, before any replica applied the change | 12.7 ms | 81.6 ms | 331.2 ms |
 
-The entry in that place was the first later leader's on every seed. The last row is thin. It never fell below zero
-here, so check 14 named the missing descriptor on every seed of the thousand. The test does not rest on that.
+The entry in that place was the first later leader's on every seed. The last row is thin. It never fell below
+zero here, so check 14 named the missing descriptor on every seed of the thousand. The test does not rest on
+that. With the deletion held back for a second, all of 20 seeds went the other way: check 14 named the missing
+answer, and the test passed (51841093940).
 
 A node that leads is not in silence, so node 3 asks about X two seconds after it gave up its office. It has three
 other user ranges and asks about those as well. Where another node leads one, the silence began with that leader's
