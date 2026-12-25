@@ -618,11 +618,106 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
                     }
                 )
             });
-            (more, env.fs().read_dir(&dir).await.expect("a directory"))
+            let inbound = receiver.receiving.get(&(R2, FOLLOWER));
+            let installs = inbound.is_some_and(|inbound| inbound.pending.is_some());
+            let names = env.fs().read_dir(&dir).await.expect("a directory");
+            ((more, installs), names)
         });
         let begins = way != "cannot be emptied";
         let alone = if begins { "000002.sst" } else { "stays" };
-        assert_eq!((more, names), (begins, vec![PathBuf::from(alone)]), "{way}");
+        assert_eq!(
+            (begun, names),
+            (
+                (begins && !last, begins && last),
+                vec![PathBuf::from(alone)]
+            ),
+            "{way}, its last chunk: {last}"
+        );
+    }
+}
+
+/// A leader streams two ranges to a node that takes two streams at once, and is gone behind a
+/// chunk that starts its assembly over. Nothing is staged then, and both slots are its own. The
+/// next leader of the ranges, at a later term, gets both at its first chunks. A node that asks
+/// only what is staged leaves it waiting, for as long as the node runs.
+// D-NNN: a slot remembers the term of its leader.
+#[test]
+fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
+    // What the old leader's last chunks are: from the middle of a file, to a node that has
+    // started anew and holds nothing; of a second take at the index of the first; and of a
+    // snapshot at another index, for which nodes started over before D-NNN as well.
+    for last in ["the middle of a file", "a second take", "another index"] {
+        let held = NodeVariants::of(&[NodeVariant::AssemblyHeldForDepartedSender]);
+        let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
+        for variants in [NodeVariants::correct(), held, before] {
+            let ((old, new, meters), _) = on_a_node(move |env| async move {
+                let (mut receiver, to, _local, answered) = task_on(&env, R2, &[range()]).await;
+                // The second range is one that the node has no replica of yet.
+                let ranges = [R2, RangeId(5)];
+                lock(&receiver.placeholders).insert(ranges[1]);
+                receiver.variants = variants;
+                receiver.plan = Snapshots::new("/n1", ServerId(1), 2, variants);
+                let spans = vec![to.prefix().span(), range().start..range().end];
+                receiver.plan.host(R2, spans);
+                let at = receiver.addrs[&FOLLOWER];
+                receiver.addrs.insert(ServerId(2), at);
+                // The chunks of a leader under `StreamOfNoTake` name no take.
+                let named = |term, number: u64| {
+                    let number = if variants == before { 0 } else { number };
+                    first_of(term, number, "000001.sst")
+                };
+                for range in ranges {
+                    let mut chunk = named(2, TAKES[0]);
+                    if last != "the middle of a file" {
+                        receiver.chunk(range, FOLLOWER, chunk).await;
+                        chunk = named(2, TAKES[1]);
+                    }
+                    if let Message::InstallSnapshot {
+                        offset, last_index, ..
+                    } = &mut chunk
+                    {
+                        match last {
+                            "the middle of a file" => *offset = 700,
+                            "another index" => *last_index += 1,
+                            _ => {}
+                        }
+                    }
+                    receiver.chunk(range, FOLLOWER, chunk).await;
+                }
+                let said = |all: Vec<Message>| -> Vec<SnapshotStatus> {
+                    let status = |answer| match answer {
+                        Message::InstallSnapshotResponse { status, .. } => Some(status),
+                        _ => None,
+                    };
+                    all.into_iter().filter_map(status).collect()
+                };
+                let old = said(arriving(&env, &answered).await);
+                for range in ranges {
+                    receiver.chunk(range, ServerId(2), named(3, 1)).await;
+                }
+                let new = said(arriving(&env, &answered).await);
+                (old, new, receiver.plan.meters())
+            });
+            let (more, restart) = (SnapshotStatus::More, SnapshotStatus::Restart);
+            let which = format!("{last}, under {variants}");
+            // Under `StreamOfNoTake` the node stages the first two kinds of chunk.
+            let staged = variants == before && last != "another index";
+            let answer = if staged { more } else { restart };
+            assert_eq!(old.last(), Some(&answer), "{which}: the old leader");
+            let gives_way = variants == NodeVariants::correct() || staged;
+            let answers = if gives_way {
+                more
+            } else {
+                SnapshotStatus::Waiting
+            };
+            assert_eq!(new, [answers; 2], "{which}: the next leader");
+            let displaced = if gives_way { 2 } else { 0 };
+            assert_eq!(
+                (meters.displaced, meters.receiving),
+                (displaced, 2),
+                "{which}"
+            );
+        }
     }
 }
 

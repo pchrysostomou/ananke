@@ -498,11 +498,25 @@ impl Landing {
 struct Assembly {
     from: Option<ServerId>,
     at: Option<Identity>,
+    /// The term of the last chunk that came for this slot: the term of the leader that holds
+    /// it. It outlives a start-over, since the leader keeps the slot then with nothing staged.
+    // D-NNN: a slot remembers the term of its leader.
+    term: Option<Term>,
     staged: usize,
     /// The identity this assembly has already completed an install for, until the
     /// node [`finish`](Snapshots::finish)es it. A last chunk whose answer was lost is
     /// resent (RAFT.md:200-202), and the resend must not install a second time.
     complete: Option<Identity>,
+}
+
+impl Assembly {
+    /// Back to where no chunk has landed, in the slot of the same leader.
+    fn start_over(&mut self) {
+        *self = Self {
+            term: self.term,
+            ..Self::default()
+        };
+    }
 }
 
 /// One stream being sent to one follower of one range.
@@ -916,6 +930,7 @@ impl Snapshots {
             .variants
             .contains(NodeVariant::InstallsADuplicateLastChunk);
         let assembly = self.receiving.get_mut(&key).expect("admitted");
+        assembly.term = Some(at.term);
         let fresh = assembly.at.is_none();
         let restarted = !fresh && (assembly.from != Some(from) || assembly.at != Some(at));
         if !restarted && assembly.complete == Some(at) && !installs_duplicates {
@@ -940,7 +955,7 @@ impl Snapshots {
             // included: the sender is asked for the stream from its first byte, and
             // the assembly is as it was before any chunk landed. Keeping the chunk
             // would need its offset, which nothing here carries.
-            *assembly = Assembly::default();
+            assembly.start_over();
         } else {
             assembly.staged = if restarted {
                 bytes
@@ -1017,7 +1032,7 @@ impl Snapshots {
     pub(crate) fn not_begun(&mut self, range: RangeId, from: ServerId) {
         let key = self.key(range, from);
         if let Some(assembly) = self.receiving.get_mut(&key) {
-            *assembly = Assembly::default();
+            assembly.start_over();
         }
     }
 
@@ -1153,13 +1168,22 @@ impl Snapshots {
     /// The assembly of `key`'s range whose identity a chunk at `at` supersedes: one
     /// held by another sender at a strictly lower term. `None` when there is no such
     /// assembly, which is every case where the cap is doing its job.
+    ///
+    /// An assembly that started over has nothing staged and holds its slot all the same, so
+    /// the term is the slot's. The node of before asked what was staged: such a slot gave way
+    /// to nobody, and a leader that was gone held it for good.
+    // D-NNN: a slot remembers the term of its leader.
     fn superseded(&self, key: (RangeId, ServerId), at: Identity) -> Option<(RangeId, ServerId)> {
+        let as_before = self.variants.contains(NodeVariant::StreamOfNoTake);
         self.receiving
             .iter()
             .find(|((range, from), assembly)| {
-                *range == key.0
-                    && *from != key.1
-                    && assembly.at.is_some_and(|held| held.term < at.term)
+                let term = if as_before {
+                    assembly.at.map(|staged| staged.term)
+                } else {
+                    assembly.term
+                };
+                *range == key.0 && *from != key.1 && term.is_some_and(|held| held < at.term)
             })
             .map(|(held, _)| *held)
     }
