@@ -86,7 +86,7 @@ impl ReplayedSplit {
                     index,
                     key: Some(key),
                     ..
-                } if *key == user_key(CUT) => Some(*index),
+                } if key[..] == *CUT => Some(*index),
                 _ => None,
             })
             .ok_or_else(|| lost("no write of a right half's key"))?;
