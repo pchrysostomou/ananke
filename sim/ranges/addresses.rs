@@ -9,6 +9,7 @@
 //! No message is lost at random, as in [`super::placeholder`].
 // D-NNN
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use ananke_env::TraceEvent;
@@ -39,6 +40,10 @@ pub enum Outage {
     /// Every bootstrap node is down. The range was split before, so its right half has to
     /// elect too, on the configuration that the split's apply wrote.
     AllDown,
+    /// The same, and the left half has moved off node 5 before. The right half is judged alone:
+    /// the configuration that the split's apply wrote is the only one on node 4 that names
+    /// node 5.
+    RightHalfAlone,
 }
 
 /// One run: two voters of a range start again while range 0 has no leader.
@@ -92,6 +97,7 @@ fn restarted_on(
     let stay = raft::leader_of_range(&run.cluster.sim, RANGE);
     run.place(RANGE, stay, LEADER)?;
     let mut ranges = vec![RANGE];
+    let mut taken_on = PLACED;
     match outage {
         Outage::NobodyMayLead => {
             let second = stay % NODES + 1;
@@ -103,13 +109,24 @@ fn restarted_on(
                 run.sim().run_for(SETTLES);
             }
         }
-        Outage::AllDown => {
+        Outage::AllDown | Outage::RightHalfAlone => {
             let (right, _) = run.split(RANGE, SPLIT_KEY, [stay, LEADER, HOLDER])?;
-            ranges.push(right);
+            if outage == Outage::AllDown {
+                ranges.push(right);
+            } else {
+                run.change(RANGE, [stay, stay % NODES + 1, LEADER])?;
+                run.sim().run_for(SETTLES);
+                ranges = vec![right];
+                taken_on += 1;
+            }
             (1..=NODES).for_each(|id| run.crash(id));
         }
     }
-    Ok(start_again(run, seed, [LEADER, HOLDER], ranges, PLACED))
+    let run = start_again(run, seed, [LEADER, HOLDER], ranges, taken_on);
+    if outage == Outage::RightHalfAlone {
+        run.one_configuration_names_node_5()?;
+    }
+    Ok(run)
 }
 
 /// Crashes the nodes of `up`, starts them again and gives them [`HOLD`].
@@ -206,6 +223,32 @@ impl Restarted {
                 "seed {seed}: check 25 did not come first: {other:?}"
             )),
         }
+    }
+
+    /// That node 4 has one configuration that names node 5 from its start on, and that it is the
+    /// one of the range that is judged.
+    fn one_configuration_names_node_5(&self) -> Result<(), String> {
+        let records = self.records[self.from..].iter();
+        let naming = records.filter_map(|record| match &record.event {
+            TraceEvent::RaftConfig {
+                server: LEADER,
+                range,
+                index,
+                old,
+                new,
+                ..
+            } if old.iter().chain(new).any(|voter| *voter == HOLDER) => Some((*range, *index)),
+            _ => None,
+        });
+        let naming: BTreeSet<(u64, u64)> = naming.collect();
+        if naming.len() == 1 && naming.iter().all(|(range, _)| self.ranges == [*range]) {
+            return Ok(());
+        }
+        Err(format!(
+            "seed {}: the configurations on node 4 that name node 5, by range and index, are \
+             {naming:?} and not one of {:?}",
+            self.seed, self.ranges
+        ))
     }
 
     /// The two, each with the other.

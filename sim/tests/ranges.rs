@@ -1401,11 +1401,27 @@ fn voters_that_joined_lead_both_halves_with_every_bootstrap_node_down() {
     });
 }
 
+/// The same once the left half has moved off node 5, so that on node 4 only the configuration
+/// that the split's apply wrote says where node 5 is. On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_lead_a_right_half_that_alone_names_both() {
+    elect_again(
+        "the right half alone, every bootstrap node down",
+        share(),
+        |seed| addresses::restarted(seed, Outage::RightHalfAlone, RangeVariants::correct()),
+    );
+}
+
 /// Two voters that joined under `variant`, in each outage: nobody is elected in five seconds,
 /// each drops its requests to the other and asks range 0 in vain, and check 25 says so.
 // D-NNN
 fn no_route_between_them(variant: RangeVariant) {
-    for outage in [Outage::NobodyMayLead, Outage::AllDown] {
+    for outage in [
+        Outage::NobodyMayLead,
+        Outage::AllDown,
+        Outage::RightHalfAlone,
+    ] {
         let words = each(share(), |seed| {
             addresses::restarted(seed, outage, RangeVariants::of(&[variant]))?.caught()
         });
