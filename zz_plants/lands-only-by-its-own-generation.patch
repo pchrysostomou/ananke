@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -312,7 +312,7 @@
+     // D-NNN
+     fn reaches(&self, range: u64, index: u64, generation: u64) -> bool {
+         self.at(range, index)
+-            .is_some_and(|value| value.generation >= generation)
++            .is_some_and(|value| value.generation == generation)
+     }
+ 
+     /// Whether an apply has traced what `statement` says of `range`: the map has come to its

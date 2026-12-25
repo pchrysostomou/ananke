@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -3704,7 +3704,7 @@
+                         effect.as_str()
+                     );
+                     // D-NNN: a gap that stated descriptors hold waits for their values.
+-                    if !uncovered(&start, &end, &spans).is_empty() {
++                    if uncovered(&start, &end, &spans) == [(start.clone(), end.clone())] {
+                         self.violation = Some(words);
+                         return;
+                     }

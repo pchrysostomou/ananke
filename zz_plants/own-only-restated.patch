@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -383,7 +383,7 @@
+     // D-107: check 7's restatement clause.
+     fn state(&mut self, range: u64, index: u64, held: Held, node: Option<u64>, what: &'static str) {
+         self.stated += 1;
+-        if let Some(node) = node {
++        if let Some(node) = node.filter(|_| what == "restated") {
+             self.own.insert((node, range), (index, held.clone()));
+         }
+         self.statements.entry(range).or_default().push(Statement {

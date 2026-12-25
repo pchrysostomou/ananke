@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2055,7 +2055,7 @@
+     fn fault(&self, descriptors: &Descriptors) -> Option<String> {
+         let by_map = |range, index| Some(descriptors.before(range, index)?.generation);
+         let after = (self.after).and_then(|(by, at)| Some((by_map(by, at)?, by)));
+-        let generation = by_map(self.range, self.index);
++        let generation = by_map(self.range, self.index).max(Some(self.stated.1));
+         GenerationsRise::fault(&self.key, (self.range, self.index), generation, after)
+     }
+ }

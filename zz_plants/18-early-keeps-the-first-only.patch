@@ -1,0 +1,13 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2479,7 +2479,9 @@
+     // D-NNN
+     fn had_early(&mut self, range: u64, index: u64, generation: u64) {
+         let early = self.early.entry(range).or_default();
+-        early.push(Early { index, generation });
++        if early.is_empty() {
++            early.push(Early { index, generation });
++        }
+         self.waited += 1;
+     }
+ 

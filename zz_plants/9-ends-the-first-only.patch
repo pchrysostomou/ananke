@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -1977,7 +1977,7 @@
+     // D-NNN
+     pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
+         self.verdict()?;
+-        (self.waiting.iter())
++        (self.waiting.iter().take(1))
+             .find_map(|(_, served, at_once)| {
+                 (at_once.clone()).or_else(|| served.fault(served.held(descriptors)))
+             })

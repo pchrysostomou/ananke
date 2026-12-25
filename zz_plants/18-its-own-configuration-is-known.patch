@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2547,7 +2547,7 @@
+         let Some(history) = self.configs.get(&range) else {
+             return true;
+         };
+-        for (at, candidates) in history.range(..=below).rev() {
++        for (at, candidates) in history.range(..=change.index).rev() {
+             if candidates.iter().any(|candidate| candidate.entry.is_none()) {
+                 return true;
+             }

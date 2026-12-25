@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -1942,7 +1942,7 @@
+         let node = record.node.map(|node| u64::from(node.get()));
+         // D-NNN: by its own statement first, and then by the map once that has caught up.
+         if let Some((at, stated)) = descriptors.stated_ahead(node, served.range, served.after()) {
+-            self.violation = served.fault(Some(stated));
++            self.violation = served.fault(Some(stated)).filter(|_| !matches!(served.how, How::Read(_)));
+             let at_once = served.fault(served.held(descriptors));
+             (self.waiting).push(((at, stated.generation), served, at_once));
+             self.waited += 1;

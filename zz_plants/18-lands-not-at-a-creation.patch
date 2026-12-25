@@ -1,0 +1,10 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2743,7 +2743,6 @@
+                         },
+                     );
+                 }
+-                self.landed(*range, descriptors);
+             }
+             TraceEvent::RangeSplit {
+                 range,

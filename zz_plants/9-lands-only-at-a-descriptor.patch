@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -1933,7 +1933,7 @@
+             },
+             // The records that can put the value some wait for.
+             // D-NNN
+-            TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeDescriptor { range, .. } => {
++            TraceEvent::RangeDescriptor { range, .. } => {
+                 self.landed(*range, descriptors);
+                 return;
+             }

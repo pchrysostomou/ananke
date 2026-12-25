@@ -1,0 +1,11 @@
+--- a/crates/ananke-shard/src/invariants.rs
++++ b/crates/ananke-shard/src/invariants.rs
+@@ -2169,7 +2169,7 @@
+             let (at, generation) = write.stated;
+             let of = write.range == range || write.after.is_some_and(|(by, _)| by == range);
+             if !of || !descriptors.reaches(write.range, at, generation) {
+-                continue;
++                break;
+             }
+             write.at_once = None;
+             let fault = write.fault(descriptors);
