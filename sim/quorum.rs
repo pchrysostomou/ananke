@@ -60,6 +60,7 @@ use std::time::Duration;
 use ananke_env::moirae::Export;
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
 use ananke_env::{DropReason, Environment, Instant, NodeId, RangeCause, TraceEvent};
+use ananke_raft::apply::Command;
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::message::{self, Frame, Message, SnapshotStatus};
 use ananke_raft::node::SINGLE_GROUP;
@@ -142,13 +143,20 @@ pub const STEP_AFTER: Duration = Duration::from_millis(30);
 // D-222
 pub const NEXT_SNAPSHOT_AFTER: Duration = Duration::from_millis(60);
 
+/// How long a client's write that reached the leader may wait for its entry in the leader's log.
+/// On [`Disk::Instant`] a leader does nothing that takes time: in sixty thousand seeds each of
+/// 207,989 writes had its entry at once. The bound is a tick.
+// D-222: a leader that takes no write looks like clients that send none.
+pub const TAKEN_AFTER: Duration = TICK;
+
 /// How long the leader may take to commit through the refused follower once nothing else is
 /// missing: the follower has started on its last snapshot, and the leader has an entry to
 /// commit. It is one check-quorum window. Three messages of at most 10 ms each do it: the
 /// follower's answer, the entry, and the answer to that. Where the leader has to find the end
 /// of the follower's log first, it is two more. The slowest of forty thousand seeds took 51 ms.
 ///
-/// The entry is part of it, since nothing makes a client write in time. In 2 of the first ten
+/// The entry is part of it, since nothing makes a client write in time ([`TAKEN_AFTER`] has what
+/// the leader does with a write). In 2 of the first ten
 /// thousand seeds, and in 110 of the 729 of them that commit on the sweep's disk, the leader had
 /// none past its commit index when the follower was ready. The commit waited for one, for up to
 /// 0.8 s.
@@ -262,6 +270,10 @@ pub struct Hold {
     /// When the leader first had an entry of its term past its commit index at the cut.
     // D-222
     pub to_commit: Option<Instant>,
+    /// The clients' writes that reached the leader in the hold, by client and operation: when the
+    /// first copy did, and when the leader first made an entry of it.
+    // D-222
+    pub writes: BTreeMap<(u64, u64), (Instant, Option<Instant>)>,
     /// Chunk acknowledgements from the refused follower delivered to the leader in
     /// the hold, the install's answer included.
     pub chunk_acks: usize,
@@ -1869,6 +1881,7 @@ impl Report {
         let mut payloads: BTreeMap<ananke_env::MessageId, bytes::Bytes> = BTreeMap::new();
         let mut installed = 0;
         let mut told = BTreeSet::new();
+        let mut proposed = BTreeSet::new();
         for r in &self.records {
             match &r.event {
                 TraceEvent::RaftQuorumLost {
@@ -1912,6 +1925,18 @@ impl Report {
                 {
                     hold.to_commit.get_or_insert(r.at);
                 }
+                TraceEvent::RaftProposed {
+                    server,
+                    client,
+                    seq,
+                    ..
+                } if *server == leader => {
+                    let operation = (*client, *seq);
+                    proposed.insert(operation);
+                    if let Some((_, taken)) = hold.writes.get_mut(&operation) {
+                        taken.get_or_insert(r.at);
+                    }
+                }
                 TraceEvent::RaftCommit {
                     server,
                     term,
@@ -1950,8 +1975,20 @@ impl Report {
                 TraceEvent::MessageDelivered { id, to, .. }
                     if in_hold(r.at) && server_of(*to) == Some(leader) =>
                 {
-                    let Some(frame) = payloads.get(id).and_then(|p| Frame::decode(p.clone()).ok())
-                    else {
+                    let Some(payload) = payloads.get(id) else {
+                        continue;
+                    };
+                    if let Some(request) = Cluster::OneGroup.decode_request(payload.clone())
+                        && let Command::Put { .. } | Command::Delete { .. } | Command::Cas { .. } =
+                            request.command
+                    {
+                        // A copy of a write that has its entry gets no other.
+                        let operation = (request.client, request.seq);
+                        if !proposed.contains(&operation) {
+                            hold.writes.entry(operation).or_insert((r.at, None));
+                        }
+                    }
+                    let Ok(frame) = Frame::decode(payload.clone()) else {
                         continue;
                     };
                     if frame.from.0 != refused {
@@ -2007,7 +2044,8 @@ impl Report {
     ///   commit. The follower installed at most [`MOST_INSTALLS`] snapshots until then, each
     ///   later than the one before, and the re-seed never stood still ([`STEP_AFTER`],
     ///   [`NEXT_SNAPSHOT_AFTER`]). The commit came in the time that so many snapshots take
-    ///   ([`COMMIT_AFTER_CUT`]), and within [`COMMIT_AFTER_INSTALL`] of the last (D-222);
+    ///   ([`COMMIT_AFTER_CUT`]), and within [`COMMIT_AFTER_INSTALL`] of the last, and the leader
+    ///   took every write that reached it until then ([`TAKEN_AFTER`]) (D-222);
     /// - early: the leader stepped down as in the blocked half, no server committed anything
     ///   past the leader's commit index at the cut in the hold, and one did after it (D-212).
     ///
@@ -2169,6 +2207,19 @@ impl Report {
                         ));
                     }
                     before = *step;
+                }
+                // D-222: no write may be missing because the leader took none.
+                for ((client, seq), (heard, taken)) in &hold.writes {
+                    let waited = taken.map(|taken| taken.duration_since(*heard));
+                    if self.disk == Disk::Instant
+                        && *heard <= commit
+                        && waited.is_none_or(|waited| waited > TAKEN_AFTER)
+                    {
+                        return fail(format!(
+                            "commit: leader {leader} of term {} made no entry of write {seq} of client {client} within {TAKEN_AFTER:?} of {heard:?}, when it reached it (it took {waited:?})",
+                            hold.term
+                        ));
+                    }
                 }
                 // D-222: the count is late, whatever the time since the cut.
                 let ready = hold.to_commit.map_or(last.at, |entry| entry.max(last.at));
@@ -2419,5 +2470,88 @@ mod tests {
             assert_eq!(judge(&mut report, slow), Ok(()));
             fails(judge(&mut report, slow + nano), "after the cut, over");
         }
+    }
+
+    // D-222
+    #[test]
+    fn the_open_half_fails_a_leader_that_makes_no_entry_of_a_write_that_reached_it() {
+        let mut report = run_on(0, Variant::Correct, Half::Open, Disk::Instant);
+        report.check().expect("the correct leader passes");
+        let own = report.records.clone();
+        let (cut, _) = report.cut.expect("a cast has a cut");
+        let cast = report.cast.expect("the setup reaches the cut");
+        let hold = report.hold().expect("a cast has a hold");
+        let commit = hold.commit_after_install.expect("the leader commits");
+        let nano = Duration::from_nanos(1);
+        let fails = |verdict: Result<(), String>| {
+            let why = verdict.expect_err("a write without its entry");
+            assert!(why.contains("made no entry of write"), "{why}");
+        };
+        let takes = |operation: (u64, u64)| {
+            move |r: &TraceRecord| match r.event {
+                TraceEvent::RaftProposed { client, seq, .. } => (client, seq) == operation,
+                _ => false,
+            }
+        };
+        let without = |operation: (u64, u64)| -> Vec<TraceRecord> {
+            let takes = takes(operation);
+            own.iter().filter(|r| !takes(r)).cloned().collect()
+        };
+
+        // The entry comes a tick after the write, one nanosecond later, or never.
+        let first = hold.writes.iter().min_by_key(|(_, (heard, _))| *heard);
+        let (&operation, &(heard, taken)) = first.expect("a write reaches the leader");
+        assert!(heard < commit, "and it does so before the commit");
+        let wait = heard + TICK - taken.expect("the leader takes it");
+        let timely = later(&own, takes(operation), wait);
+        assert_eq!(judged(&mut report, timely), Ok(()));
+        let late = later(&own, takes(operation), wait + nano);
+        fails(judged(&mut report, late.clone()));
+        fails(judged(&mut report, without(operation)));
+        // A disk that takes time may hold a write up.
+        report.disk = Disk::Sweep;
+        assert_eq!(judged(&mut report, late), Ok(()));
+        report.disk = Disk::Instant;
+
+        // What comes after the commit is not asked.
+        let last = hold.writes.iter().max_by_key(|(_, (heard, _))| *heard);
+        let (&operation, &(heard, _)) = last.expect("a write reaches the leader");
+        assert!(heard > commit, "the last one does so after the commit");
+        assert_eq!(judged(&mut report, without(operation)), Ok(()));
+
+        // Nor is a copy of a write that had its entry before the cut.
+        let before_cut = own.iter().filter(|r| r.decided <= cut);
+        let taken = before_cut.filter_map(|r| match r.event {
+            TraceEvent::RaftProposed {
+                server,
+                client,
+                seq,
+                ..
+            } if server == cast.leader => Some((client, seq)),
+            _ => None,
+        });
+        let operation = taken
+            .last()
+            .expect("the leader took a write before the cut");
+        let message = own.iter().find_map(|r| match &r.event {
+            TraceEvent::MessageSent {
+                id, to, payload, ..
+            } if server_of(*to) == Some(cast.leader) => {
+                let request = Cluster::OneGroup.decode_request(payload.clone())?;
+                ((request.client, request.seq) == operation).then_some(*id)
+            }
+            _ => None,
+        });
+        let message = message.expect("its message");
+        let mut copy = own
+            .iter()
+            .find(|r| matches!(r.event, TraceEvent::MessageDelivered { id, .. } if id == message))
+            .expect("its delivery")
+            .clone();
+        (copy.at, copy.decided) = (cut + nano, cut + nano);
+        let place = own.iter().position(|r| r.decided > cut);
+        let mut records = own.clone();
+        records.insert(place.expect("records after the cut"), copy);
+        assert_eq!(judged(&mut report, records), Ok(()));
     }
 }
