@@ -729,6 +729,7 @@ mod tests {
                 entries: Vec::new(),
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
             bytes,
             received: stamp(),
@@ -753,6 +754,7 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
             bytes,
             received: stamp(),
@@ -843,6 +845,7 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
         };
         let cost = HEADER_LEN + TAG_LEN + frame.encode().len();
@@ -923,6 +926,7 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
         };
         let cost = HEADER_LEN + TAG_LEN + frame.encode().len();
@@ -1339,6 +1343,7 @@ mod tests {
                 entries: vec![entry(index)],
                 commit: 6,
                 sent: 1,
+                settled: false,
             },
         };
         let mut builder = Builder::new(ananke_env::MAX_FRAME_LEN);
