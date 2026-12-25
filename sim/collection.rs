@@ -796,11 +796,11 @@ impl Report {
     // D-211
     // D-216: the count.
     pub fn raft_checks_before(&self, end: usize) -> Result<IncomingJudged, String> {
-        let mut checker = invariants::Checker::for_membership(
+        let checker = invariants::Checker::for_membership(
             BOOTSTRAP as usize,
             RaftConfig::default().election_ticks.0,
         );
-        checker.extend(crate::traced(&self.records[..end]));
+        let checker = crate::answers::judged(checker, &self.records[..end]);
         checker.verdict().map(|()| checker.incoming_judged())
     }
 
@@ -860,11 +860,8 @@ impl Report {
     /// The first violation of any other check, with the seed.
     pub fn check_beside_the_readd_window(&self) -> Result<IncomingJudged, String> {
         self.checked_by(|records| {
-            let folded = ananke_shard::invariants::folded(records);
-            for fold in Fold::VERDICT {
-                folded.verdict_of(fold)?;
-            }
-            folded.meta().ended()
+            // D-224: every end that waits is asked, and not check 16's alone.
+            ananke_shard::invariants::folded(records).ended_beside_the_readd_window()
         })
     }
 
