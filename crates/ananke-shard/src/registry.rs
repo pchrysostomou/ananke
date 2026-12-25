@@ -20,11 +20,14 @@ use crate::{meta, system};
 /// one range 0 registered, once this node has looked it up (SHARD.md §2, Q8; D-159).
 /// `None` is a node with no route to `to`, and that miss asks for the lookup.
 ///
-/// The three senders that need a route ask here, so none can disagree with another about
+/// The four senders that need a route ask here, so none can disagree with another about
 /// whether there is one: the `raft` task's frames, a placeholder's rejection, which goes
-/// back to its sender only where there is none (§5; D-180), and the `snapshot` task,
-/// which also takes no receive slot for a stream it has no route to answer.
+/// back to its sender only where there is none (§5; D-180), the `snapshot` task, which
+/// also takes no receive slot for a stream it has no route to answer, and the `meta`
+/// task, which asks a range's voters whether the range dropped a replica of this node
+/// (§7; D-166).
 // D-180
+// D-166: the `meta` task's reads.
 pub(crate) fn route(
     configured: &BTreeMap<ServerId, SocketAddr>,
     lookup: Option<&PeerLookup>,
