@@ -17,9 +17,10 @@
 //! once it knows that it is out (D-213); until then a removed server can win one term,
 //! also with what was written after its removal; each late copy of a vote request keeps
 //! the name of a leader that is gone for one timeout more; a leader that an answer
-//! deposes waits the election timeout that it had drawn (D-219); and the buggy variant
-//! that counts one merged majority is shown breaking its rule at the core level, before
-//! the simulator sees it (CLAUDE.md, the pair rule).
+//! deposes waits the election timeout that it had drawn, also where its own configuration
+//! leaves it out (D-219); and the buggy variant that counts one merged majority is shown
+//! breaking its rule at the core level, before the simulator sees it (CLAUDE.md, the pair
+//! rule).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -3592,6 +3593,86 @@ fn a_leader_that_an_answer_deposes_waits_an_election_timeout() {
             assert_eq!(group.stood_since(1, from), 0);
         }
         invariants::all(&group.events).unwrap();
+    }
+}
+
+/// Server 1 has led for longer than its election timeout. It takes {1, 2, 3} to {2, 3, 4}, and
+/// the last configuration, which leaves it out, reaches server 2 alone. It hands the lead to
+/// server 2. That one asks the voters of that configuration, so not server 1. Servers 3 and 4
+/// have voted, and server 1 hears of the new term from server 3's answer to its heartbeat.
+fn deposed_by_an_answer_and_left_out(variant: Variant) -> Group {
+    let mut group = before_the_change(variant);
+    group.live(&[1, 2, 3], 3 * TIMEOUT);
+    assert!(!rejected(&group.step(s(1), Input::Change(ids(&[2, 3, 4])))));
+    group.settle_where(|_, _, m| !carries_config(m));
+    let joint = group.cores[&s(1)].membership_index();
+    group.settle_where(|_, _, m| !carries_past(m, joint));
+    assert_eq!(group.commit(s(1)), joint);
+    assert_eq!(group.membership(s(1)), &Configuration::of(&ids(&[2, 3, 4])));
+    assert_eq!(group.cores[&s(1)].role(), Role::Leader, "until it commits");
+    group.inbox.retain(|(_, to, _)| *to == s(2));
+    group.settle();
+    group.step(s(1), Input::Transfer(s(2)));
+    group.settle_where(|from, to, m| {
+        matches!(m, Message::TimeoutNow { .. }) || (from == s(2) && to != s(1))
+    });
+    assert!(
+        !group
+            .inbox
+            .iter()
+            .any(|(_, to, m)| *to == s(1) && matches!(m, Message::RequestVote { .. })),
+        "nobody asks server 1"
+    );
+    for id in [3, 4] {
+        assert_eq!(group.cores[&s(id)].vote(), Some(s(2)), "{id} voted for 2");
+    }
+    assert_eq!(
+        group.cores[&s(2)].role(),
+        Role::Candidate,
+        "the votes are under way"
+    );
+    let term = group.cores[&s(3)].term();
+    group.tick_until(
+        s(1),
+        |group| group.cores[&s(1)].role() != Role::Leader,
+        |from, to, _| (from, to) == (s(1), s(3)) || (from, to) == (s(3), s(1)),
+    );
+    assert_eq!(group.cores[&s(1)].term(), term);
+    assert_eq!(group.commit(s(1)), joint, "it does not know that it is out");
+    group
+}
+
+/// A leader that its own configuration leaves out waits as well. It may stand after the wait,
+/// since that configuration is not committed (D-213). At its next tick it would win with the
+/// votes of servers 3 and 4, which have no leader yet, and leave its office as soon as it has
+/// committed. Then the group elects once more, for a lead that server 2 had almost taken.
+// D-213, D-219
+#[test]
+fn a_left_out_leader_that_an_answer_deposes_waits_an_election_timeout() {
+    for variant in [Variant::Correct, Variant::DeposedLeaderStandsAtOnce] {
+        let mut group = deposed_by_an_answer_and_left_out(variant);
+        let from = group.events.len();
+        // The mail of server 2 is slow, for three heartbeats' time of the others.
+        for _ in 0..3 * 2 {
+            group.tick(s(1), 1);
+            group.settle_where(|from, to, _| from != s(2) && to != s(2));
+        }
+        let early = group.stood_since(1, from);
+        // From here every message arrives.
+        group.live(&[1, 2, 3, 4], 10 * TIMEOUT);
+        let led = group.led_since(from);
+        let leader = group.settled_leader(&[2, 3, 4]);
+        if variant == Variant::DeposedLeaderStandsAtOnce {
+            assert!(early > 0, "it stood at once");
+            assert_eq!(led.first(), Some(&1), "and took the lead back: {led:?}");
+            assert!(led.len() > 1 && leader.is_some(), "it is out: {led:?}");
+        } else {
+            assert_eq!(early, 0, "it waits");
+            assert_eq!(led, [2], "one election, and the lead stays");
+            assert_eq!(leader, Some(2));
+        }
+        invariants::all(&group.events).unwrap();
+        invariants::commit_majority(&group.events, 3).unwrap();
     }
 }
 

@@ -39880,6 +39880,12 @@ allowed. On the sharded sweep it is 0.80 s, as it was.
   `a_leader_that_an_answer_deposes_waits_an_election_timeout` runs the hand-over with the new leader's
   messages late. The lead stays where it was handed. With `DeposedLeaderStandsAtOnce` (bit 29), the
   core as built before, the old leader stands at once and has the lead in the end.
+  `a_left_out_leader_that_an_answer_deposes_waits_an_election_timeout` is the same for a leader that
+  its own configuration leaves out (D-213). Its successor has that configuration too, and does not ask
+  it for a vote. With the variant it takes the lead back, leaves office as soon as it has committed, and
+  the group elects once more. Where such a leader alone does not wait, this is the one that fails of 460
+  tests of the core and its harnesses
+  ([51766858755](https://github.com/pchrysostomou/ananke/actions/runs/51766858755)).
   `a_leader_whose_log_beats_its_successors_stands_at_its_next_tick` holds the exception, and
   `only_a_leader_that_a_newer_term_deposes_waits` holds that a candidate and a leader without its
   quorum stay as they were. `a_deposed_leader_waits_the_timeout_that_it_had_drawn` measures the wait
@@ -40362,11 +40368,14 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
 Every scenario whose servers can be refused asks all three, to the end of the run.
 
 **The cores.** `sim/cores.rs` runs the real cores with stores and a network and no node around them.
-Its 25 directed schedules hold the schedule of #348, also under a leader that its own configuration
+Its 26 directed schedules hold the schedule of #348, also under a leader that its own configuration
 leaves out (D-213), each stop under "Cost", a learner that is quicker than its fence or than the
 word, a late answer of a learner's lost store, two rounds that such an answer ends all the same ("A
-round that is still open"), the word said too early, a crash that takes the word, and what a leader
-may not remember. `sim/tests/cores.rs` adds random schedules: 300 for each seed in each of six
+round that is still open"), the word said too early, a crash that takes the word, what a leader may
+not remember, and a mark in an answer to an append of an earlier office. A leader takes nothing from
+such an answer (D-215), so the harness does not hold that mark against it
+([51766858755](https://github.com/pchrysostomou/ananke/actions/runs/51766858755)).
+`sim/tests/cores.rs` adds random schedules: 300 for each seed in each of six
 worlds, of three and five voters, with changes to as many voters and with reads. Losses, restarts,
 crashes before a batch, and messages held, lost, doubled and overtaken fall anywhere. The variants run
 on 20 seeds and the correct cores on up to 300
@@ -40954,6 +40963,12 @@ same delegation.
 - `a_follower_that_restarts_keeps_its_promise` (#362) and
   `a_server_that_starts_ignores_vote_requests_for_one_election_timeout`. The second holds each
   exception of rule 3. With `PromiseForgottenAtStart` (bit 24) the server votes at once.
+- `a_left_out_follower_that_restarts_keeps_its_promise`. A change has made the server a voter again, and
+  its own log still leaves it out. It refuses each heartbeat, and the leader's lease rests on those
+  refusals alone. With the same variant another leader is elected and commits, and a read by the lease is
+  stale. Where such a server alone starts without the promise, this is the one that fails of 460 tests of
+  the core and its harnesses
+  ([51766858755](https://github.com/pchrysostomou/ananke/actions/runs/51766858755)).
 - `an_answer_in_a_later_term_lifts_no_promise` and `a_promise_keeps_every_kind_of_answer_out`, with
   `PromiseForgottenAtAnswer` (bit 25).
 - `an_answer_to_an_earlier_office_is_no_promise` and `an_answer_to_an_earlier_office_confirms_no_read`
