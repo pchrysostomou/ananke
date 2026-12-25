@@ -57,15 +57,17 @@ pub const ALONE: Duration = Duration::from_secs(4);
 const SLICE: Duration = Duration::from_micros(20);
 /// The longest the run waits for the refusal, or for the operator.
 const BUDGET: Duration = Duration::from_secs(4);
-/// The moments after the refusal at which [`Crash::of`] crashes the victim. The re-seed of
-/// these six replicas takes 47 to 71 ms over the first hundred seeds, so every one of them
-/// falls inside it.
+/// The moments after the refusal at which [`Crash::of`] crashes the victim. The re-seed makes
+/// the two system ranges' replicas and takes 34 to 53 ms over the first hundred seeds, so every
+/// one of them falls inside it. It made all six before D-225, took 47 to 71 ms, and the moments
+/// went up to 44 ms.
+// D-225: 4, 14, 24, 34 and 44 before.
 const MOMENTS: [Duration; 5] = [
     Duration::from_millis(4),
-    Duration::from_millis(14),
-    Duration::from_millis(24),
-    Duration::from_millis(34),
-    Duration::from_millis(44),
+    Duration::from_millis(11),
+    Duration::from_millis(18),
+    Duration::from_millis(25),
+    Duration::from_millis(32),
 ];
 
 /// The crash of one run.
@@ -106,6 +108,12 @@ pub struct CutShort {
     /// Whether the directory that the re-seed was building was marked whole on the victim's
     /// disk when the crash had taken what it takes.
     pub whole: bool,
+    /// What the marker of that directory said then, if the crash fell into the writing of it:
+    /// there, and neither whole nor lost ([`Marker::of`]). The re-seed did not finish then
+    /// either, and the start that finds the directory alone names the marker and not
+    /// [`UNFINISHED_RESEED`].
+    // D-225
+    pub torn: Option<String>,
     /// Why the start after the crash refused the node again, if it did.
     pub refused_again: Option<String>,
     /// How each replica of the victim was restated after that start, the first time.
@@ -175,7 +183,14 @@ impl CutShort {
                          refused the node again: {reason}"
                     ));
                 }
-                Some(reason) if self.cleared && reason != UNFINISHED_RESEED => {
+                // One reason for each of the two ways in which a re-seed can be cut short.
+                Some(reason)
+                    if self.cleared
+                        && match &self.torn {
+                            None => reason != UNFINISHED_RESEED,
+                            Some(marker) => !reason.ends_with(marker.as_str()),
+                        } =>
+                {
                     return fail(format!(
                         "the unfinished directory stood alone, and the next start refused \
                          the node for another reason: {reason}"
@@ -239,7 +254,12 @@ pub fn run(seed: u64, crash: Crash, node_variants: NodeVariants) -> CutShort {
     let refused = refusal(&mut sim);
     sim.run_until((refused + crash.after).max(sim.now()));
     sim.crash(at);
-    let whole = marked_whole(&sim, at, 1);
+    let marker = marker_on_disk(&sim, at, 1);
+    let whole = marker == Marker::Whole;
+    let torn = match marker {
+        Marker::Lost(why) => Some(why),
+        Marker::Whole | Marker::Absent => None,
+    };
     sim.run_for(DOWN);
     sim.restart(at);
     let start = sim.trace_len();
@@ -268,12 +288,14 @@ pub fn run(seed: u64, crash: Crash, node_variants: NodeVariants) -> CutShort {
         crash,
         cleared,
         whole,
+        torn,
         refused_again,
         restated,
         starved,
         votes,
         elected,
-        whole_at_the_end: newest.is_some_and(|newest| marked_whole(&sim, at, newest)),
+        whole_at_the_end: newest
+            .is_some_and(|newest| marker_on_disk(&sim, at, newest) == Marker::Whole),
         records,
     }
 }
@@ -296,11 +318,11 @@ fn refusal(sim: &mut Sim) -> Instant {
     panic!("the victim, whose store is marked lost, is refused");
 }
 
-/// Whether the node's directory of `generation` is marked whole on its disk, as the disk is
+/// What the marker of the node's directory of `generation` says on its disk, as the disk is
 /// durably at this moment.
-fn marked_whole(sim: &Sim, at: NodeId, generation: u64) -> bool {
+fn marker_on_disk(sim: &Sim, at: NodeId, generation: u64) -> Marker {
     let marker = marker_path(&generation_dir(Path::new(DIR), generation));
-    Marker::of(sim.durable_contents(at, &marker).as_deref()) == Marker::Whole
+    Marker::of(sim.durable_contents(at, &marker).as_deref())
 }
 
 /// How each of the victim's replicas was restated in `records`, the first time, and which of
