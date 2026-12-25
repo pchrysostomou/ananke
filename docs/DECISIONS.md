@@ -45584,7 +45584,7 @@ changes.
   the move had come to nothing, the node that was to come had removed its replica, and one of the two
   voters that stay was in quarantine: the bound waits for a majority of the voters that the move would
   end with, and two of the three that the range still has elect a leader all the while (run
-  51857578187). The bound stays as it is in this change.
+  51857578187). The bound stays as it is in this change (#404).
 - **A clause that could have failed a correct run**, by reading: one that is over soon after its range
   got its majority back. Its time starts there now, as the bound's does
   (`raft::Report::majority_back_since`).
@@ -45625,9 +45625,16 @@ no end for want of voters, and 89 operators had no time to begin, or to begin ag
 | stores refused, on how many seeds | 512, 428 | 539, 438 |
 | crashes | 2,997 | 2,990 |
 
-[[HOLE: run 51857357615, the variants with the moves and without]]
+The thirteen broken variants of the sweep ran on the same 1,000 seeds with the moves and without (run
+51857357615). Twelve are caught on as many seeds as before, within a tenth. One is not: a node that
+never sends its refill again (`RefillNotResent`) is caught on 291 seeds and not on 431. The check asks
+whether somebody who was refused a split got an answer in the end. With a change of the range's voters
+under way the answer is another refusal, and the asker gives up (#365). With the asker that #365 is to
+have, it is caught on 43 of the first 100 seeds with the moves (run 51859457820), as on 46 of them on
+`main`.
 
-[[HOLE: run 51857822409, the row's weight]]
+The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-shards.txt` goes from
+3,975.6 to 5,448.5 CPU seconds (run 51857822409).
 
 ### What is not covered
 
@@ -45640,9 +45647,17 @@ no end for want of voters, and 89 operators had no time to begin, or to begin ag
 
 ### What holds it
 
-| rule | test | plant that it fails under |
+| what holds | test | plant that it fails under |
 | --- | --- | --- |
-| [[HOLE]] |  |  |
+| a node that is to come holds nothing that no move brought it | `a_joiner_that_no_move_reached_holds_nothing` | a placeholder is not judged; a node that range 0 never took in is let go |
+| a right half may stand where its parent does | `a_joiners_placeholder_of_a_half_that_was_only_restated_is_in_its_place` | a half inherits nothing |
+| so may one of which no creation is on record yet | `a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range` | the rule reads creations alone |
+| no configuration names a node that is to come | `no_configuration_names_a_joiner_where_the_schedule_moves` | the configurations name them |
+| a move without an end has a reason | `a_move_without_an_end_has_a_reason` | the time does not start at a majority that comes back |
+| an operator that never says an end is found | `every_seed_passes_on_the_correct_sharded_sweep` | `MoveNeverRetried`, with the bound and with a bound that says nothing: red on 33 of 200 seeds each time |
+
+Each plant ran alone, and the test named beside it was red (runs 51858635863, 51857578187, 51856010809
+and 51855163824).
 
 ### What changed in SHARD.md
 
