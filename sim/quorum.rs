@@ -1549,7 +1549,7 @@ pub fn run_on(seed: u64, variants: impl Into<Variants>, half: Half, disk: Disk) 
         if half == Half::Blocked {
             sim.limit_frames(node(leader), node(victim), MTU);
         }
-        sim.run_for(HOLD);
+        sim.run_for(HOLD + Duration::from_millis(LONGER.with(std::cell::Cell::get)));
         report.cut = Some((cut, sim.now()));
         sim.heal();
         sim.run_for(Duration::from_millis(1000));
@@ -1780,4 +1780,9 @@ impl Report {
             }
         }
     }
+}
+
+thread_local! {
+    /// Trial: how much longer than the hold the cut lasts, in milliseconds.
+    pub static LONGER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
