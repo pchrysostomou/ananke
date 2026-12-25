@@ -103,7 +103,7 @@ pub const HOLD: Duration = Duration::from_millis(1500);
 /// How long the leader's other follower stays cut off in the open half: twenty-five
 /// check-quorum windows. The leader commits once the follower has its whole log, and that can
 /// take [`MOST_INSTALLS`] snapshots one after another, of about five windows each. The slowest
-/// commit in ten thousand seeds came 1.923 s after the cut (D-222).
+/// commit in sixty thousand seeds came 2.021 s after the cut (D-222).
 // D-222: fifteen windows were too few for three snapshots in a row.
 pub const OPEN_HOLD: Duration = Duration::from_millis(2500);
 
@@ -120,26 +120,38 @@ pub const OPEN_HOLD: Duration = Duration::from_millis(2500);
 pub const MOST_INSTALLS: usize = 3;
 
 /// How long after the cut the leader has to have committed, for a refused follower that
-/// installed one snapshot until then, two, or three. [`OPEN_HOLD`] is as long as three take, and
-/// a run that needed fewer gets no more time for that. The slowest commits in ten thousand seeds
-/// came 0.932 s, 1.510 s and 1.923 s after the cut. One snapshot takes about half a second, and
-/// the first two bounds leave about half of that.
+/// installed one snapshot until then, two, or three. With one it is the hold of before D-222.
+/// [`OPEN_HOLD`] is as long as three take, and a run that needed fewer gets no more time for
+/// that. The slowest commits in sixty thousand seeds came 1.209 s, 1.594 s and 2.021 s after the
+/// cut.
 // D-222
-pub const COMMIT_AFTER_CUT: [Duration; MOST_INSTALLS] = [
-    Duration::from_millis(1250),
-    Duration::from_millis(1750),
-    OPEN_HOLD,
-];
+pub const COMMIT_AFTER_CUT: [Duration; MOST_INSTALLS] =
+    [HOLD, Duration::from_millis(1750), OPEN_HOLD];
+
+/// How long the re-seed may go without a step, from the cut to the follower's start on its last
+/// snapshot. A step is an answer to a chunk that says what no answer before it said, when the
+/// leader hears it, or a start on a store that an install built. The next chunk and its answer are
+/// two messages of at most 10 ms each, and on [`Disk::Instant`] nothing else takes time. A tick is
+/// room. This network loses nothing: a lost chunk is sent again only after five ticks.
+// D-222: a stream that stands still is seen, however many snapshots there are.
+pub const STEP_AFTER: Duration = Duration::from_millis(30);
+
+/// The same from the last step of one snapshot to the first step of the next. The leader's next
+/// heartbeat comes at most two ticks later. Then there are four messages: the heartbeat, the
+/// follower's refusal, the next snapshot's first chunk and its answer.
+// D-222
+pub const NEXT_SNAPSHOT_AFTER: Duration = Duration::from_millis(60);
 
 /// How long the leader may take to commit through the refused follower once nothing else is
 /// missing: the follower has started on its last snapshot, and the leader has an entry to
 /// commit. It is one check-quorum window. Three messages of at most 10 ms each do it: the
 /// follower's answer, the entry, and the answer to that. Where the leader has to find the end
-/// of the follower's log first, it is two more. The slowest of ten thousand seeds took 49 ms.
+/// of the follower's log first, it is two more. The slowest of forty thousand seeds took 51 ms.
 ///
-/// The entry is part of it, since nothing makes a client write in time. In 2 of those runs, and
-/// in 110 of the 729 that commit on the sweep's disk, the leader had none past its commit index
-/// when the follower was ready, and the commit waited for one, for up to 0.8 s.
+/// The entry is part of it, since nothing makes a client write in time. In 2 of the first ten
+/// thousand seeds, and in 110 of the 729 of them that commit on the sweep's disk, the leader had
+/// none past its commit index when the follower was ready. The commit waited for one, for up to
+/// 0.8 s.
 // D-222
 pub const COMMIT_AFTER_INSTALL: Duration = ELECTION_MIN;
 
@@ -243,6 +255,10 @@ pub struct Hold {
     /// commit.
     // D-222
     pub installs: Vec<Install>,
+    /// The steps of the re-seed in the hold ([`STEP_AFTER`]): each answer of the refused follower
+    /// that says what none before it said, when the leader hears it, and each of `installs`.
+    // D-222
+    pub steps: Vec<Install>,
     /// When the leader first had an entry of its term past its commit index at the cut.
     // D-222
     pub to_commit: Option<Instant>,
@@ -263,11 +279,12 @@ pub struct Hold {
     pub first_commit_after: Option<Instant>,
 }
 
-/// One snapshot that the refused follower installed.
+/// One snapshot that the refused follower installed, or a step on the way there.
 // D-222
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Install {
-    /// When the follower started on the store that the install built.
+    /// When the follower started on the store that the install built, or the leader heard the
+    /// answer.
     pub at: Instant,
     /// The snapshot's last index.
     pub last_index: u64,
@@ -1851,6 +1868,7 @@ impl Report {
         }
         let mut payloads: BTreeMap<ananke_env::MessageId, bytes::Bytes> = BTreeMap::new();
         let mut installed = 0;
+        let mut told = BTreeSet::new();
         for r in &self.records {
             match &r.event {
                 TraceEvent::RaftQuorumLost {
@@ -1868,10 +1886,12 @@ impl Report {
                 TraceEvent::RaftReseeded { server, .. } if *server == refused && in_hold(r.at) => {
                     hold.reseeded.get_or_insert(r.at);
                     if hold.commit_after_install.is_none() {
-                        hold.installs.push(Install {
+                        let install = Install {
                             at: r.at,
                             last_index: installed,
-                        });
+                        };
+                        hold.installs.push(install);
+                        hold.steps.push(install);
                     }
                 }
                 // D-222: a start on a re-seeded store states its snapshot first.
@@ -1939,9 +1959,22 @@ impl Report {
                     }
                     match frame.message {
                         Message::InstallSnapshotResponse {
-                            status: SnapshotStatus::More | SnapshotStatus::Installed,
+                            status: status @ (SnapshotStatus::More | SnapshotStatus::Installed),
+                            last_index,
+                            file,
+                            offset,
                             ..
-                        } => hold.chunk_acks += 1,
+                        } => {
+                            hold.chunk_acks += 1;
+                            // D-222: a copy of an answer is no step, nor is one that says it again.
+                            let done = status == SnapshotStatus::Installed;
+                            if told.insert((last_index, done, file, offset)) {
+                                hold.steps.push(Install {
+                                    at: r.at,
+                                    last_index,
+                                });
+                            }
+                        }
                         // The refused mark, not incarnation 0: on this server the
                         // two coincide — its re-seed loop answers from no store at
                         // all — and reading the mark is what makes this counter the
@@ -1972,7 +2005,8 @@ impl Report {
     ///   the store its re-seed built, and then committed an entry of its term past
     ///   its commit index at the cut, with no check-quorum step-down before that
     ///   commit. The follower installed at most [`MOST_INSTALLS`] snapshots until then, each
-    ///   later than the one before. The commit came in the time that so many snapshots take
+    ///   later than the one before, and the re-seed never stood still ([`STEP_AFTER`],
+    ///   [`NEXT_SNAPSHOT_AFTER`]). The commit came in the time that so many snapshots take
     ///   ([`COMMIT_AFTER_CUT`]), and within [`COMMIT_AFTER_INSTALL`] of the last (D-222);
     /// - early: the leader stepped down as in the blocked half, no server committed anything
     ///   past the leader's commit index at the cut in the hold, and one did after it (D-212).
@@ -2117,6 +2151,25 @@ impl Report {
                         hold.term, hold.commit_at_cut, hold.installs
                     ));
                 };
+                // D-222: on this disk a re-seed waits for messages alone.
+                let mut before = Install { at: cut, ..*last };
+                for step in hold.steps.iter().filter(|step| step.at <= last.at) {
+                    let (waited, bound) = (
+                        step.at.duration_since(before.at),
+                        if before.at == cut || before.last_index == step.last_index {
+                            STEP_AFTER
+                        } else {
+                            NEXT_SNAPSHOT_AFTER
+                        },
+                    );
+                    if self.disk == Disk::Instant && waited > bound {
+                        return fail(format!(
+                            "re-seed: leader {leader} of term {} heard nothing new of the snapshot at {} from refused follower {refused} for {waited:?}, over {bound:?}, from {:?} on",
+                            hold.term, step.last_index, before.at
+                        ));
+                    }
+                    before = *step;
+                }
                 // D-222: the count is late, whatever the time since the cut.
                 let ready = hold.to_commit.map_or(last.at, |entry| entry.max(last.at));
                 let waited = commit.duration_since(ready);
@@ -2146,7 +2199,10 @@ impl Report {
 #[cfg(test)]
 mod tests {
     //! D-222's clauses for the open half, each broken by hand in one seed's own run. The correct
-    //! leader breaks none of them in ten thousand seeds, so no sweep would miss one that is lost.
+    //! leader breaks none of them in sixty thousand seeds, so no sweep would miss one that is lost.
+
+    use ananke_env::MessageId;
+    use ananke_raft::types::ServerId;
 
     use super::*;
 
@@ -2170,6 +2226,48 @@ mod tests {
         let verdict = report.half_holds(report.cast.expect("the setup reaches the cut"));
         report.records = own;
         verdict
+    }
+
+    /// An answer of `refused` to `leader` at `at` that no other says: a chunk's, of the snapshot at
+    /// `last_index`.
+    fn answer(cast: Cast, last_index: u64, at: Instant, number: u64) -> [TraceRecord; 2] {
+        let message = Message::InstallSnapshotResponse {
+            term: 1,
+            last_index,
+            last_term: 1,
+            file: bytes::Bytes::from_static(b"by hand"),
+            offset: number,
+            status: SnapshotStatus::More,
+            incarnation: 0,
+        };
+        let from = raft::server_addr(cast.refused);
+        let to = raft::server_addr(cast.leader);
+        let frame = Frame {
+            from: ServerId(cast.refused),
+            message,
+        };
+        let payload = frame.encode();
+        let id = MessageId::new(u64::MAX - number);
+        let len = payload.len();
+        let sent = TraceEvent::MessageSent {
+            id,
+            from,
+            to,
+            payload,
+        };
+        let heard = TraceEvent::MessageDelivered {
+            id,
+            from,
+            to,
+            len,
+            dup: false,
+        };
+        [sent, heard].map(|event| TraceRecord {
+            at,
+            decided: at,
+            node: None,
+            event,
+        })
     }
 
     // D-222
@@ -2196,14 +2294,18 @@ mod tests {
             TraceEvent::RaftAppend { server, index, .. } => past(server, index),
             _ => false,
         };
-        let nano = Duration::from_nanos(1);
+        let (nano, ms) = (Duration::from_nanos(1), Duration::from_millis);
         let fails = |verdict: Result<(), String>, says: &str| {
             let why = verdict.expect_err(says);
             assert!(why.contains(says), "{says}: {why}");
         };
 
+        // The leader commits nothing.
+        let none = own.iter().filter(|r| !commits(r)).cloned().collect();
+        fails(judged(&mut report, none), "committed nothing past index");
+
         // The leader counts the follower late, in time and one nanosecond too late.
-        let wait = install.at + Duration::from_millis(100) - commit;
+        let wait = install.at + ms(100) - commit;
         assert_eq!(judged(&mut report, later(&own, commits, wait)), Ok(()));
         let late = later(&own, commits, wait + nano);
         fails(judged(&mut report, late.clone()), "had its last snapshot");
@@ -2211,14 +2313,48 @@ mod tests {
         let idle = later(&late, entries, install.at + nano - entry);
         assert_eq!(judged(&mut report, idle), Ok(()));
 
-        // More snapshots than one, all installed before the commit.
+        // The stream stands still between two chunks, and the same answer again ends nothing.
+        let told = |r: &TraceRecord| {
+            r.decided > cut && matches!(r.event, TraceEvent::MessageDelivered { .. })
+        };
+        let [first, second] = hold.steps[10..12] else {
+            unreachable!("two steps");
+        };
+        let still = |by: Duration| {
+            let by = first.at + by - second.at;
+            later(&own, |r| r.decided > first.at, by)
+        };
+        assert_eq!(judged(&mut report, still(ms(30))), Ok(()));
+        let mut stopped = still(ms(30) + nano);
+        fails(judged(&mut report, stopped.clone()), "heard nothing new");
+        let said = stopped
+            .iter()
+            .position(|r| r.at == first.at && told(r))
+            .expect("the answer's delivery");
+        let mut again = stopped[said].clone();
+        (again.at, again.decided) = (first.at + ms(15), first.at + ms(15));
+        stopped.insert(said + 1, again);
+        fails(judged(&mut report, stopped.clone()), "heard nothing new");
+        // A disk that takes time is silent for longer.
+        report.disk = Disk::Sweep;
+        assert_eq!(judged(&mut report, stopped), Ok(()));
+        report.disk = Disk::Instant;
+
+        // So it is from the cut on.
+        let after_cut = |r: &TraceRecord| r.decided > cut;
+        let by = cut + ms(30) - hold.steps[0].at;
+        assert_eq!(judged(&mut report, later(&own, after_cut, by)), Ok(()));
+        let late = later(&own, after_cut, by + nano);
+        fails(judged(&mut report, late), "heard nothing new");
+
+        // More snapshots than one, all installed before the commit, each `apart` from the last.
         let before = own
             .iter()
             .position(|r| commits(r) && r.decided == commit)
             .expect("the commit's record");
-        let with = |indexes: &[u64]| {
+        let with = |indexes: &[u64], apart: Duration| {
             let (server, range) = (cast.refused, SINGLE_GROUP);
-            let events = indexes.iter().flat_map(|&last_index| {
+            let events = indexes.iter().zip(1..).flat_map(|(&last_index, n)| {
                 let snapshot = TraceEvent::RaftSnapshot {
                     server,
                     range,
@@ -2226,44 +2362,62 @@ mod tests {
                     last_term: hold.term,
                     taken: false,
                 };
-                [snapshot, TraceEvent::RaftReseeded { server, range }]
-            });
-            let mut records = own.clone();
-            records.splice(
-                before..before,
-                events.map(|event| TraceRecord {
-                    at: install.at,
-                    decided: install.at,
+                let at = install.at + apart * n;
+                [snapshot, TraceEvent::RaftReseeded { server, range }].map(|event| TraceRecord {
+                    at,
+                    decided: at,
                     node: None,
                     event,
-                }),
-            );
+                })
+            });
+            let after = apart * u32::try_from(indexes.len()).expect("few");
+            let mut records = later(&own, |r| r.decided >= commit, after);
+            records.splice(before..before, events);
             records
         };
         for again in [install.last_index, install.last_index - 1] {
             fails(
-                judged(&mut report, with(&[again])),
+                judged(&mut report, with(&[again], nano)),
                 "when it had the one at",
             );
         }
         let rising =
             |more: u64| -> Vec<u64> { (1..=more).map(|n| install.last_index + n).collect() };
-        fails(judged(&mut report, with(&rising(3))), "more than 3");
+        fails(judged(&mut report, with(&rising(3), nano)), "more than 3");
+        // The next snapshot starts in time, and one nanosecond too late. The leader's time to
+        // commit goes from the last of them.
+        let next = with(&rising(2), ms(60));
+        let wait = install.at + ms(120) + ms(100) - (commit + ms(120));
+        assert_eq!(judged(&mut report, later(&next, commits, wait)), Ok(()));
+        fails(
+            judged(&mut report, with(&rising(2), ms(60) + nano)),
+            "heard nothing new",
+        );
 
-        // Everything after the cut comes later: the bounds for one snapshot, two and three.
-        let after_cut = |r: &TraceRecord| r.decided > cut;
-        for (more, bound) in [(0, 1250), (1, 1750), (2, 2500)] {
-            let slow = cut + Duration::from_millis(bound) - commit;
+        // Everything after the cut comes later, and the stream goes on all the time: the bounds for
+        // one snapshot, two and three.
+        for (more, bound) in [(0, 1500), (1, 1750), (2, 2500)] {
+            let records = with(&rising(more), nano);
+            let end = commit + nano * u32::try_from(more).expect("few");
+            let slow = cut + ms(bound) - end;
             report.cut = Some((cut, heal + slow + nano));
-            let records = with(&rising(more));
-            assert_eq!(
-                judged(&mut report, later(&records, after_cut, slow)),
-                Ok(())
-            );
-            fails(
-                judged(&mut report, later(&records, after_cut, slow + nano)),
-                "after the cut, over",
-            );
+            let judge = |report: &mut Report, slow: Duration| {
+                let mut records = later(&records, after_cut, slow);
+                let steps = (1..)
+                    .map(|n| (n, cut + ms(20) * n))
+                    .take_while(|s| s.1 < cut + slow);
+                let steps: Vec<_> = steps
+                    .flat_map(|(n, at)| answer(cast, install.last_index, at, u64::from(n)))
+                    .collect();
+                let place = records
+                    .iter()
+                    .position(after_cut)
+                    .expect("records after the cut");
+                records.splice(place..place, steps);
+                judged(report, records)
+            };
+            assert_eq!(judge(&mut report, slow), Ok(()));
+            fails(judge(&mut report, slow + nano), "after the cut, over");
         }
     }
 }
