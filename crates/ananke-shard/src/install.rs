@@ -74,7 +74,7 @@ use ananke_raft::types::{Configuration, Index, ServerId, Term};
 use ananke_storage::Seq;
 use bytes::Bytes;
 
-use crate::collection::{Mark, Marks};
+use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
@@ -87,7 +87,7 @@ pub enum SnapJob {
     /// Sweep checkpoint versions left behind by a crash after a durable retirement.
     SweepRetired(RangeId),
     /// Delete this incarnation after its Raft core is held and earlier applies finish.
-    Collect(crate::collection::RemovalProof),
+    Collect(Collection),
     /// A core asked for a stream of `range`'s snapshot to a follower behind its
     /// compacted prefix ([`SnapshotAction::Install`]).
     Stream {
@@ -1222,9 +1222,9 @@ impl<E: Environment> Task<E> {
                     self.sweep_versions(range, &BTreeSet::new()).await;
                 }
             }
-            SnapJob::Collect(proof) => {
-                let range = proof.candidate.descriptor.range;
-                let result = self.collect(proof).await;
+            SnapJob::Collect(order) => {
+                let range = order.descriptor().range;
+                let result = self.collect(order).await;
                 self.local
                     .push(crate::server::Local::CollectionFinished { range, result });
             }
@@ -1293,38 +1293,25 @@ impl<E: Environment> Task<E> {
     // D-211: the mark, and all that it keeps.
     // D-167: the record at the switch, and the hold of the span.
     // D-220: held against every job of the range.
-    async fn collect(&mut self, proof: crate::collection::RemovalProof) -> io::Result<bool> {
-        let candidate = &proof.candidate;
-        let descriptor = &candidate.descriptor;
+    async fn collect(&mut self, order: Collection) -> io::Result<bool> {
+        let descriptor = order.descriptor();
         let range = descriptor.range;
         let span = descriptor.start.clone()..descriptor.end.clone();
         let Some(_hold) = self.switching.try_enter_over(range, &span) else {
             return Ok(false);
         };
-        // What the collector asked of the leader's answer, asked again where the deletion
-        // starts: an answer of a generation below the replica's own is behind what it applied,
-        // and one of the same generation proves nothing for a replica whose own descriptor
-        // still names this node.
-        // D-166
-        if self.id != candidate.node
-            || proof.excluded_at < descriptor.generation
-            || (proof.excluded_at == descriptor.generation && descriptor.voters.contains(&self.id))
-            || !self
-                .quiet
-                .as_ref()
-                .is_some_and(|q| lock(q).still_quiet(candidate))
-            || !self.can_delete_span(descriptor)
-        {
+        if !self.may_delete(&order) {
             return Ok(false);
         }
         let Some(store) = lock(&self.stores).get(&range).cloned() else {
             return Ok(false);
         };
-        if store.incarnation() != candidate.incarnation {
+        if store.incarnation() != order.incarnation() {
             return Ok(false);
         }
+        let (seq, excluded_at) = order.out_at();
         let mark = Mark {
-            excluded_at: proof.excluded_at,
+            excluded_at,
             term: store.term(),
             vote: store.vote(),
         };
@@ -1333,11 +1320,7 @@ impl<E: Environment> Task<E> {
             .raise(&self.env, &self.base_dir, range, mark, self.range_variants)
             .await
             .is_err()
-            || !self
-                .quiet
-                .as_ref()
-                .is_some_and(|q| lock(q).still_quiet(candidate))
-            || !self.can_delete_span(descriptor)
+            || !self.may_delete(&order)
         {
             return Ok(false);
         }
@@ -1345,10 +1328,10 @@ impl<E: Environment> Task<E> {
         let removed = TraceEvent::RangeRemoved {
             range: range.get(),
             generation: descriptor.generation,
-            incarnation: candidate.incarnation,
+            incarnation: order.incarnation(),
             cause: ananke_env::RangeRemovedCause::Collected,
             kept: Some(ananke_env::RemovalKept {
-                seq: proof.seq,
+                seq,
                 excluded_at: mark.excluded_at,
                 term: mark.term,
                 vote: mark.vote.map(|vote| vote.0),
@@ -1413,6 +1396,32 @@ impl<E: Environment> Task<E> {
         engine.write(deletes, false).await?;
         self.env.trace(removed);
         Ok(())
+    }
+
+    /// Whether the replica may still go on `order`, asked where the deletion starts and once
+    /// more when the mark is durable. What the collector asked of the leader's answer is asked
+    /// again: an answer of a generation below the replica's own is behind what it applied, and
+    /// one of the same generation proves nothing for a replica whose own descriptor still names
+    /// this node. No leader may have been heard since. A configuration that was only appended is
+    /// asked nothing ([`RangeVariant::GcBeforeRemovalCommitted`]).
+    // D-166
+    // D-NNN: one place for both times, and the variant.
+    fn may_delete(&self, order: &Collection) -> bool {
+        let descriptor = order.descriptor();
+        let out = match order {
+            Collection::Proven(proof) => {
+                self.id == proof.candidate.node
+                    && proof.excluded_at >= descriptor.generation
+                    && !(proof.excluded_at == descriptor.generation
+                        && descriptor.voters.contains(&self.id))
+                    && self
+                        .quiet
+                        .as_ref()
+                        .is_some_and(|q| lock(q).still_quiet(&proof.candidate))
+            }
+            Collection::Appended { .. } => true,
+        };
+        out && self.can_delete_span(descriptor)
     }
 
     fn can_delete_span(&self, local: &RangeDescriptor) -> bool {
@@ -4505,7 +4514,10 @@ pub(crate) mod tests {
                             last_contact,
                         },
                     };
-                    let collected = task.collect(proof).await.expect("the engine stays up");
+                    let collected = task
+                        .collect(Collection::Proven(proof))
+                        .await
+                        .expect("the engine stays up");
                     assert_eq!(collected, collects, "{what}");
                     let kept = (!collects).then_some(held);
                     assert_eq!(lock(&task.descriptors).get(&R2), kept.as_ref(), "{what}");
@@ -4606,7 +4618,11 @@ pub(crate) mod tests {
             let ((answered, stands, left, staged), trace) = on_a_node(move |env| async move {
                 let (mut task, follower, proof, held) = out_at_four(&env, promised).await;
                 task.range_variants = variants;
-                assert!(task.collect(proof).await.expect("the engine stays up"));
+                assert!(
+                    task.collect(Collection::Proven(proof))
+                        .await
+                        .expect("the engine stays up")
+                );
                 let left: Vec<PathBuf> = env
                     .fs()
                     .read_dir(Path::new("/"))
@@ -4775,7 +4791,7 @@ pub(crate) mod tests {
                     }
                     Since::AnotherTaskHasTheRange => other = task.switching.try_enter(R2),
                 }
-                task.job(SnapJob::Collect(proof)).await;
+                task.job(SnapJob::Collect(Collection::Proven(proof))).await;
                 drop(other);
                 let told = task.local.remove_first(|local| {
                     matches!(local, crate::server::Local::CollectionFinished { range, .. } if *range == R2)
@@ -4829,7 +4845,8 @@ pub(crate) mod tests {
                 match engine {
                     Engine::DeletesElsewhere => {
                         let other = elsewhere();
-                        task.job(SnapJob::Collect(proof.clone())).await;
+                        task.job(SnapJob::Collect(Collection::Proven(proof.clone())))
+                            .await;
                         let answered = env.clock().now();
                         let deleted = answer(&task).expect("the engine stays up");
                         assert!(!deleted, "the engine refused it");
@@ -4838,7 +4855,7 @@ pub(crate) mod tests {
                         assert!(whole(&task) && task.marks.of(R2).is_some());
                         let stored = store.engine().get(&store.prefix().descriptor_key()).await;
                         assert_eq!(stored.expect("a read"), Some(held.encode()));
-                        task.job(SnapJob::Collect(proof)).await;
+                        task.job(SnapJob::Collect(Collection::Proven(proof))).await;
                         assert!(answer(&task).expect("the engine stays up"));
                         assert!(!whole(&task));
                     }
@@ -4849,7 +4866,7 @@ pub(crate) mod tests {
                         let in_the_way = Path::new("/n1/CURRENT.tmp");
                         let made = env.fs().create_dir_all(in_the_way).await;
                         made.expect("a directory");
-                        task.job(SnapJob::Collect(proof)).await;
+                        task.job(SnapJob::Collect(Collection::Proven(proof))).await;
                         assert!(answer(&task).is_err(), "the node has to stop");
                         assert!(store.engine().quiesced() && whole(&task));
                     }
@@ -4918,7 +4935,7 @@ pub(crate) mod tests {
                 task.range_variants = variants;
                 *lock(&ready) = true;
                 env.clock().sleep(Duration::from_millis(5)).await;
-                let _ = task.collect(proof).await;
+                let _ = task.collect(Collection::Proven(proof)).await;
                 std::future::pending::<()>().await;
             }
         });
@@ -5036,7 +5053,10 @@ pub(crate) mod tests {
                     task.base_dir = PathBuf::from("/gone/n1");
                 }
                 let started = env.clock().now();
-                let first = task.collect(proof.clone()).await.expect("the engine is up");
+                let first = task
+                    .collect(Collection::Proven(proof.clone()))
+                    .await
+                    .expect("the engine is up");
                 task.base_dir = base;
                 let between = lock(&heard).is_some_and(|at| at > started);
                 let holds = |task: &Task<ananke_env::sim::SimEnv>| {
@@ -5057,7 +5077,10 @@ pub(crate) mod tests {
                 if let (Meanwhile::ALeaderIsHeard, Some(at)) = (meanwhile, *lock(&heard)) {
                     later.candidate.last_contact = at;
                 }
-                let second = task.collect(later).await.expect("the engine is up");
+                let second = task
+                    .collect(Collection::Proven(later))
+                    .await
+                    .expect("the engine is up");
                 let names = env.fs().read_dir(Path::new("/")).await.expect("a listing");
                 let marks: Vec<String> = names
                     .iter()
@@ -5867,7 +5890,11 @@ pub(crate) mod tests {
             };
             let removed = lock(&task.stores)[&R2].clone();
             take(&removed, 40).await;
-            assert!(task.collect(proof).await.expect("the engine stays up"));
+            assert!(
+                task.collect(Collection::Proven(proof))
+                    .await
+                    .expect("the engine stays up")
+            );
             let back = RangeDescriptor {
                 generation: 4,
                 ..held
@@ -7537,7 +7564,10 @@ pub(crate) mod tests {
                     }
                 });
                 env.clock().sleep(Duration::from_millis(15)).await;
-                let collected = task.collect(proof).await.expect("the engine stays up");
+                let collected = task
+                    .collect(Collection::Proven(proof))
+                    .await
+                    .expect("the engine stays up");
                 while lock(&took).is_none() {
                     env.clock().sleep(Duration::from_millis(1)).await;
                 }
@@ -7863,7 +7893,10 @@ pub(crate) mod tests {
                         *lock(&took) = Some(applied);
                     }
                 });
-                let collected = task.collect(proof).await.expect("the engine stays up");
+                let collected = task
+                    .collect(Collection::Proven(proof))
+                    .await
+                    .expect("the engine stays up");
                 let waited = *lock(&began) == Some(true) && lock(&took).is_none();
                 while lock(&took).is_none() {
                     env.clock().sleep(Duration::from_millis(1)).await;

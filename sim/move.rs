@@ -23,13 +23,15 @@
 //! starts again. Its start states X, whose replica it has from the move alone and not from its
 //! configuration: check 23's fourth clause asks for it, and no other check does (D-211, D-216).
 //!
-//! **Shape (c)**, a crash at the collection of node 3's replica, is in [`collecting`]. Shape (b),
-//! X's leader cut off with the last configuration uncommitted, is not built here yet.
+//! **Shape (b)**, X's leader cut off with the last configuration uncommitted, is in [`superseded`],
+//! and **shape (c)**, a crash at the collection of node 3's replica, in [`collecting`].
 // D-168
 // D-216: the receiver's restart.
 // D-167: shape (c).
+// D-NNN: shape (b).
 
 pub mod collecting;
+pub mod superseded;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;

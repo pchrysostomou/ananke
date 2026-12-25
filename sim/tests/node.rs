@@ -11022,6 +11022,7 @@ fn a_node_changes_two_of_its_ranges_at_once() {
 }
 
 use ananke_sim::r#move::collecting::{self, Leaves, Window};
+use ananke_sim::r#move::superseded::{self, Gone, Replaced};
 use ananke_sim::r#move::{self, HeldMove};
 use ananke_sim::ranges::FIRST_RANGE;
 
@@ -11041,12 +11042,12 @@ fn accepted_changes(records: &[TraceRecord]) -> Vec<Vec<u64>> {
 }
 
 /// Compares the range layer's folds over one arm of a move, check 15 among them, as
-/// [`range_folds_for_moves`] does over a sweep's. `tripped` is the one violation the arm may
-/// hold, with its words, and `None` on the correct arm.
-fn compare_moves_folds(
+/// [`range_folds_for_moves`] does over a sweep's. `tripped` are the violations that the arm has to
+/// hold, with their words, and none on the correct arm.
+fn compare_moves_folds<'a>(
     system: &str,
     (seed, records): (u64, &[TraceRecord]),
-    tripped: Option<(Fold, &str)>,
+    tripped: impl IntoIterator<Item = (Fold, &'a str)>,
 ) -> Result<(), String> {
     let found = compare_range_folds_with(seed, system, records, invariants::folded_for_moves)?;
     let expected: BTreeMap<Fold, String> = tripped
@@ -11297,7 +11298,7 @@ fn the_removal_first_move_is_caught(seed: u64, compare: bool) -> Result<(usize, 
         compare_moves_folds(
             system,
             (seed, &run.records),
-            Some((Fold::ReplicationFactor, &words)),
+            Some((Fold::ReplicationFactor, &words[..])),
         )?;
     }
     run.incoming_traffic()
@@ -11517,6 +11518,143 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         "move (a): PlaceholderAcknowledges: checks 3 and 13 and an answered write on {seeds} \
          seeds; on seed 0: {}; {}",
         arms[0].placeholder.0, arms[0].placeholder.1
+    );
+}
+
+/// What one seed of shape (b) leaves to print: what became of node 3's last configuration, and how
+/// long after the heal node 3 deleted its replica. What the checks had to judge is with it, check
+/// 13 last.
+type OutlivedCut = (Replaced, Duration, (Judged, IncomingJudged));
+
+/// Shape (b) of `sim/move.rs` on one seed, on the correct node. Node 3 asked in the cut whether it
+/// is out, and heard nothing. It kept its replica, whatever its log says. After the heal it
+/// deleted the replica once, after a majority had committed the change. Every check passed to the
+/// run's end. With `compare` the folds are compared too, and none is in violation.
+// D-NNN
+fn a_replaced_configuration_takes_no_replica(
+    seed: u64,
+    compare: bool,
+) -> Result<OutlivedCut, String> {
+    let system = "the correct node";
+    let run = superseded::cut_off_leader(seed, RangeVariants::correct());
+    let replaced = run.replaced()?;
+    if replaced.asked.is_none() {
+        return Err(format!(
+            "seed {seed}: node 3 asked nobody in the cut whether it is out, so that it kept its \
+             replica says nothing"
+        ));
+    }
+    let Gone::AfterTheHeal(late) = run.removed()? else {
+        return Err(format!(
+            "seed {seed}: node 3 deleted its replica in the cut"
+        ));
+    };
+    let incoming = run.checked()?;
+    if compare {
+        compare_moves_folds(system, (seed, &run.records), None)?;
+        compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
+    }
+    let judged = invariants::judged(&run.records);
+    Ok((replaced, late, (judged, incoming)))
+}
+
+/// The same under `GcBeforeRemovalCommitted`: node 3 deletes its replica in the cut, before any
+/// replica has applied a descriptor that leaves it out, and never again. Check 14 is the verdict.
+/// Check 23 says a word too, since what the node keeps is no answer's. No other fold of the range
+/// layer does, and no Raft check. How long before the first such descriptor the deletion came:
+/// a descriptor before it would be half of the evidence that check 14 asks for.
+// D-NNN
+fn a_collection_on_an_append_is_caught(seed: u64, compare: bool) -> Result<Duration, String> {
+    let system = "GcBeforeRemovalCommitted";
+    let variants = RangeVariants::of(&[RangeVariant::GcBeforeRemovalCommitted]);
+    let run = superseded::cut_off_leader(seed, variants);
+    run.replaced()?;
+    let Gone::InTheCut(early) = run.removed()? else {
+        return Err(format!(
+            "seed {seed}: under {system} node 3 kept its replica through the cut"
+        ));
+    };
+    let evidence = format!(
+        "removal proof: node 3 removed range {FIRST_RANGE} at generation 1 as collected without \
+         its preceding evidence"
+    );
+    let kept = format!(
+        "return after removal: node 3 left range {FIRST_RANGE} at generation 1, which no leader \
+         answered its read 0"
+    );
+    let words = [
+        (Fold::RemovalProof, &evidence[..]),
+        (Fold::ReturnAfterRemoval, &kept[..]),
+    ];
+    let said: Vec<(Fold, String)> = invariants::folded_for_moves(&run.records)
+        .ends()
+        .into_iter()
+        .filter_map(|(fold, verdict)| verdict.err().map(|words| (fold, words)))
+        .collect();
+    let expected = words.map(|(fold, words)| (fold, words.to_owned()));
+    let raft = run.raft_checks().verdict();
+    let verdict = run.check();
+    if said != expected || raft.is_err() || verdict != Err(format!("seed {seed}: {evidence}")) {
+        return Err(format!(
+            "seed {seed}: under {system} the folds in violation are {said:?}, the Raft checks \
+             said {raft:?} and the run's verdict is {verdict:?}"
+        ));
+    }
+    if compare {
+        compare_moves_folds(system, (seed, &run.records), words)?;
+        compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
+    }
+    Ok(early)
+}
+
+/// Shape (b) of `sim/move.rs` (SHARD.md §10) on every seed. X moves from node 3, its leader, to
+/// node 4. Node 3 is cut off while it alone has the configuration that leaves it out, and another
+/// leader's entry commits in that place. The correct node keeps its replica through the cut, though
+/// it asks, and deletes it once after the heal, on an answer. `GcBeforeRemovalCommitted` deletes it
+/// at once: check 14, on every seed. So the variant runs [`high_rate_share`] of the seeds and the
+/// correct node all of them. On the seeds the tier compares, each arm compares every fold of the
+/// range layer at eight prefixes, and the Raft checks too.
+// D-NNN
+#[test]
+fn a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told() {
+    let (seeds, share) = (seeds(), high_rate_share());
+    let compared = range_folds_compared();
+    let outcomes: Vec<Result<(OutlivedCut, Option<Duration>), String>> = sweep(seeds, |seed| {
+        let compare = seed < compared;
+        let kept = a_replaced_configuration_takes_no_replica(seed, compare)?;
+        let early = (seed < share).then(|| a_collection_on_an_append_is_caught(seed, compare));
+        Ok((kept, early.transpose()?))
+    });
+    let failed: Vec<Result<(), String>> = outcomes
+        .iter()
+        .map(|outcome| outcome.as_ref().map(|_| ()).map_err(Clone::clone))
+        .collect();
+    if let Err(violation) = verdict(&failed) {
+        panic!("{violation}");
+    }
+    let runs: Vec<(OutlivedCut, Option<Duration>)> = outcomes.into_iter().flatten().collect();
+    let shapes = || runs.iter().map(|((replaced, ..), _)| replaced);
+    println!(
+        "move (b): {seeds} seeds, a cut of {:?}: the entry in the place of node 3's committed {} \
+         after the cut, on {} seeds by the first leader after it. Node 3 asked whether it is out \
+         {} after the cut, and deleted its replica {} after the heal",
+        superseded::stretch(),
+        spread(shapes().map(|replaced| replaced.after)),
+        shapes().filter(|replaced| replaced.by_the_first).count(),
+        spread(shapes().filter_map(|replaced| replaced.asked)),
+        spread(runs.iter().map(|((_, late, _), _)| *late)),
+    );
+    let (mut judged, mut incoming) = (Judged::default(), IncomingJudged::default());
+    for ((.., judged_here), _) in &runs {
+        judged += judged_here.0;
+        incoming += judged_here.1;
+    }
+    println!("move (b): the correct node: {judged}");
+    println!("move (b): the correct node: {incoming}");
+    println!(
+        "move (b): GcBeforeRemovalCommitted: check 14 on all of {share} seeds, and check 23. Node \
+         3 deleted its replica {} before any replica applied a descriptor that leaves it out",
+        spread(runs.iter().filter_map(|(_, early)| *early)),
     );
 }
 
