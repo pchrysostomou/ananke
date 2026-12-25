@@ -1,19 +1,15 @@
 //! `sim/shard.rs`, the sharded sweep (SHARD.md §10; §12, Stage C): the correct system
 //! on five nodes, three of them the bootstrap nodes, with its ranges made by the splits
-//! its driver draws.
+//! and replica replacements its driver draws under the ordinary client traffic.
 //!
-//! **The cluster.** Nodes 1 to 3 are the bootstrap nodes (SHARD.md §2; Q7, Q9, Q32):
-//! each writes the initial state from configuration in one synced batch — ranges 0, 1
-//! and 2, range 2 over the whole user keyspace the clients write, `[k, l)` — and every
-//! range is on those three. Nodes 4 and 5 join and hold nothing: no leader of this stage
-//! sends them anything, so they never hold even a placeholder (Q22), and the sweep
-//! asserts that on every seed. They are there for Stage D's moves, and until then they
-//! answer every request with a `RangeMismatch` that names nothing (§3), and a client that
-//! tries one passes it over for the cached voters, then every other server (D-195).
+//! **The cluster.** Nodes 1 to 3 bootstrap ranges 0, 1 and 2, the last covering
+//! the user keyspace `[k, l)`. Nodes 4 and 5 start empty. A move registers its
+//! destination through range 0 and checks local inventory and the range leader
+//! before sending the replacement (§7). User ranges can split on those new voters.
 //!
 //! **The driver** (SHARD.md §10; Q18), on stream `shard`, draws its actions before the
 //! run starts and resolves each against the trace when it fires, so the stream's
-//! consumption never depends on what the run did (D-031). Each action is either:
+//! consumption never depends on what the run did (D-031). Actions include:
 //!
 //! - a **split of a current span**: a user range whose latest descriptor holds at least
 //!   [`MIN_KEYS`] of the clients' keys on each side of some key strictly inside it,
@@ -22,7 +18,9 @@
 //!   a left half and a right half both split, which the node sweep's split arms never
 //!   draw (D-104);
 //! - a **leadership transfer** (`Command::Transfer`, thesis §3.10) of any range, the two
-//!   system ranges included, to one of its other voters.
+//!   system ranges included, to one of its other voters;
+//! - a **replica move**, drawn on stream `shard-moves`, of the user range
+//!   covering a client key at that instant.
 //!
 //! **The workload's shapes** (SHARD.md §10, §12's Stage C; D-131), each aimed at the
 //! window one of §10's variants breaks and each drawn from the seed, so a shape is a schedule
@@ -64,7 +62,7 @@
 //!
 //! **The checks** ([`Report::check`]): the raft sweep's, over this run's trace
 //! (`raft::Report::over_a_run`) — checks 1 to 4 keyed by range; the range layer's folds,
-//! checks 7 to 10 and 14 to 22 — 14, 15, 21 and 22 judge moves and removals, and this sweep
+//! checks 7 to 10 and 14 to 24 — 14, 15 and 21 to 23 judge moves and removals, and this sweep
 //! draws none yet (D-168) — in one incremental checker that stops the run at its first
 //! violation and again over the whole trace (D-046); linearizability of
 //! every key across every split (§9), which with the drifting clocks is check 6, lease
@@ -75,11 +73,14 @@
 //! sweep's own: the meta convergence bound (§8), less the right halves the owner's ruling of
 //! 2026-11-09 excuses from it and from nothing else (#220), a replica quarantined under D-130
 //! counting there as a voter that cannot vote by the owner's ruling of 2026-11-15 (D-142), the
-//! shape (nodes 4 and 5 hold nothing; every bootstrap node created ranges 0, 1 and 2), and
+//! shape (initial placement, moves to registered nodes, and split inheritance), and
 //! D-092's per-seed assertion wherever a split was refused for want of a range id. Check 19,
 //! the ranges tile the keyspace, is S7's and among the folds since the owner's ruling on
 //! D-093, its instrument `SplitLeavesGap` (PROPOSED D-140).
 // D-113: `sim/shard.rs`, Stage C's sharded sweep.
+
+mod moves;
+pub use moves::{CatchupCrash, MoveWindow};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -117,7 +118,7 @@ use crate::ranges::{DIR, FIRST_RANGE, ID_BLOCK, INBOX_BYTES, META_RANGE, REFILL_
 /// The nodes: three bootstrap nodes and two that join and hold nothing (SHARD.md §2,
 /// §10; Q39).
 pub const NODES: u64 = 5;
-/// The bootstrap nodes, `1..=BOOTSTRAP`: every range's voters in this stage.
+/// The fixed voters of ranges 0 and 1 and the initial voters of range 2.
 pub const BOOTSTRAP: u64 = 3;
 /// The clients.
 pub const CLIENTS: u64 = 4;
@@ -203,6 +204,13 @@ pub fn meta_convergence_bound() -> Duration {
     election_max() * META_CONVERGENCE_TIMEOUTS
 }
 
+/// Time allowed to observe completion or abandonment after both the move
+/// and the last heal. Includes the operator's two-second attempt deadline.
+#[must_use]
+pub fn move_observation_bound() -> Duration {
+    election_max() * 15
+}
+
 /// One fault of the schedule. Every fault heals before the next starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -240,6 +248,16 @@ pub enum Fault {
     CrashLeader {
         /// How long it stays down.
         down: Duration,
+    },
+    /// Start a replacement and crash its leader after the incoming learner
+    /// makes a placeholder, before the catch-up round completes.
+    CrashCatchingUp {
+        /// Total window, including the operator checks and the crash.
+        window: Duration,
+        /// How often to inspect fresh trace records.
+        interval: Duration,
+        /// Raw client key number used for the move.
+        key: u64,
     },
     /// §10's shape for `IdBlockResumed` (SHARD.md §5, Q17; D-131): a node some split has
     /// taken an id from, picked among them when the arm fires, crashes and restarts after
@@ -289,6 +307,7 @@ impl Fault {
             | Self::CrashLeader { down }
             | Self::SplitFromRestarted { down, .. } => *down,
             Self::MetaReorder { .. } => META_REORDER_HOLD,
+            Self::CrashCatchingUp { window, .. } => *window,
         }
     }
 }
@@ -300,6 +319,8 @@ pub enum ActionKind {
     Split,
     /// A leadership transfer of a range to another of its voters.
     Transfer,
+    /// Replace a voter of the user range covering the drawn client key.
+    Move,
 }
 
 /// The load a driver's split is drawn under (SHARD.md §10, "the workload itself";
@@ -372,7 +393,7 @@ pub struct Schedule {
     /// Per fault, the draw that picks the range a leader-relative arm aims at among the
     /// ranges when it fires, from a stream of its own (§11, env 8).
     pub picks: Vec<u64>,
-    /// The driver's actions, in time order, from stream `shard`.
+    /// The driver's actions, in chronological order.
     pub actions: Vec<Action>,
     /// The quiet after the last fault and the driver's last admin: the liveness window.
     pub settle: Duration,
@@ -389,15 +410,40 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// The schedule the sweep runs for `seed`: [`Schedule::shaped`] and, on every seed that
-    /// draws its shapes, one [`Fault::MetaReorder`] from stream `meta-reorder` (D-031) in the
-    /// first half of the faults, where a range can still split twice. On the one seed in
-    /// [`PLAIN_ONE_IN`] that draws no shape it adds nothing, so that seed runs
-    /// [`Schedule::plain`] as before. The driver's actions keep the times the plain schedule
-    /// gave them, against faults the arms may have moved later.
-    // PROPOSED(D-135): §12, Stage C's `Fault::MetaReorder`.
+    /// The ordinary sharded workload. On a third of shaped seeds, a final
+    /// move offers a window to crash the leader while its learner catches up.
+    /// The independent draw leaves all earlier fault and action choices intact.
     #[must_use]
     pub fn draw(seed: u64) -> Self {
+        let mut schedule = Self::with_replica_moves(seed);
+        let mut crash = moirae_sched::stream(seed, "move-catchup-crash");
+        if !Self::draws_no_shape(seed) && crash.below(3) == 0 {
+            schedule.faults.push(Fault::CrashCatchingUp {
+                window: Duration::from_millis(800 + crash.below(501)),
+                interval: Duration::from_millis(1 + crash.below(4)),
+                key: crash.below(KEYS),
+            });
+            schedule
+                .gaps
+                .push(Duration::from_millis(200 + crash.below(301)));
+            schedule.picks.push(crash.below(1 << 16));
+        }
+        schedule
+    }
+
+    /// The workload with one ordinary move before the learner-crash draw.
+    #[must_use]
+    pub fn with_replica_moves(seed: u64) -> Self {
+        let mut schedule = Self::with_meta_reorder(seed);
+        if !Self::draws_no_shape(seed) {
+            moves::draw(seed, &mut schedule);
+        }
+        schedule
+    }
+
+    /// The Stage C schedule before the workload began moving replicas.
+    #[must_use]
+    pub fn with_meta_reorder(seed: u64) -> Self {
         let ms = |rng: &mut moirae_sched::Pcg32, lo: u64, hi: u64| {
             Duration::from_millis(lo + rng.below(hi - lo + 1))
         };
@@ -891,6 +937,16 @@ pub struct DriverStats {
     pub transfers_asked: u64,
     /// Transfers answered done.
     pub transfers_done: u64,
+    /// Replacements sent after checking the destination and current range leader.
+    pub moves_begun: u64,
+    /// Replacements confirmed by a read from the range leader.
+    pub moves_done: u64,
+    /// Attempts the operator confirmed as abandoned after its deadline.
+    pub moves_abandoned: u64,
+    /// Directed crashes of a range leader inside its learner round.
+    pub catchup_crashes: Vec<CatchupCrash>,
+    /// Ranges reserved by the ordinary and directed move operators.
+    pub moving: BTreeSet<u64>,
     /// Admins still asking.
     pub outstanding: u64,
 }
@@ -1537,9 +1593,10 @@ struct Watch {
 }
 
 impl Watch {
-    /// A watch whose checkers stop the run, or, for [`run_to_the_end`], fold nothing.
-    fn new(stops: bool) -> Self {
-        let mut checks = raft::Watch::for_moves();
+    /// A watch over a run whose cores carry `variants`. Its checkers stop the run, or, for
+    /// [`run_to_the_end`], fold nothing.
+    fn new(variants: Variants, stops: bool) -> Self {
+        let mut checks = raft::Watch::for_moves(variants);
         checks.stops = stops;
         Self {
             checks,
@@ -1574,14 +1631,6 @@ fn node_id(id: u64) -> NodeId {
     NodeId::new(u32::try_from(id).expect("small"))
 }
 
-fn spawn(sim: &Sim, id: u64, variants: Variants, node: NodeVariants, range: RangeVariants) {
-    let env = sim.env(node_id(id));
-    let inner = env.clone();
-    env.spawn("node", async move {
-        let _ = ananke_shard::server::run(inner, server_config(id, variants, node, range)).await;
-    });
-}
-
 /// One step of the run's timeline.
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -1591,6 +1640,8 @@ enum Step {
     End(usize),
     /// The driver's action `j` fires.
     Act(usize),
+    /// Poll the unfinished learner round of the directed crash.
+    PollLearner,
     /// Action `j`'s stale-cache shape moves the right half's lead off the parent's leader's
     /// node.
     StaleTransfer(usize),
@@ -1723,13 +1774,12 @@ pub fn run_to_the_end(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
-    run_watched(
+    run_to_the_end_with(
         seed,
         Schedule::draw(seed),
         variants.into(),
         node_variants,
         range_variants,
-        Watch::new(false),
     )
 }
 
@@ -1748,7 +1798,7 @@ pub fn run_to_the_end_with(
         variants,
         node_variants,
         range_variants,
-        Watch::new(false),
+        Watch::new(variants, false),
     )
 }
 
@@ -1767,7 +1817,7 @@ pub fn run_with(
         variants,
         node_variants,
         range_variants,
-        Watch::new(true),
+        Watch::new(variants, true),
     )
 }
 
@@ -1779,14 +1829,28 @@ fn run_watched(
     range_variants: RangeVariants,
     mut watch: Watch,
 ) -> Report {
-    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_raft::message::studio);
+    let mut sim = Sim::with_panic_decoder(config(seed, &schedule), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..NODES as usize)
         .map(|i| sim.add_node_with_clock(schedule.skews[i], schedule.drifts[i]))
         .collect();
     let clients: Vec<NodeId> = (0..CLIENTS).map(|_| sim.add_node()).collect();
     let admin = sim.add_node();
+    let moves = schedule.actions.iter().any(|a| a.kind == ActionKind::Move);
+    let start_node = |sim: &Sim, id| {
+        let mut cfg = server_config(id, variants, node_variants, range_variants);
+        if moves {
+            // Reaching a joining server must exercise the root registry on a
+            // move schedule, including after a crash. Its listen address is separate.
+            cfg.servers.retain(|(id, _)| id.0 <= BOOTSTRAP);
+        }
+        let env = sim.env(node_id(id));
+        let inner = env.clone();
+        env.spawn("node", async move {
+            let _ = ananke_shard::server::run(inner, cfg).await;
+        });
+    };
     for id in 1..=NODES {
-        spawn(&sim, id, variants, node_variants, range_variants);
+        start_node(&sim, id);
     }
     let stats: Vec<SharedStats> = (0..CLIENTS).map(|_| SharedStats::default()).collect();
     for (i, &at) in clients.iter().enumerate() {
@@ -1819,6 +1883,17 @@ fn run_watched(
         steps.push((at, 1, Step::Begin(i)));
         at += fault.length();
         steps.push((at, 0, Step::End(i)));
+        if let Fault::CrashCatchingUp {
+            window, interval, ..
+        } = fault
+        {
+            assert!(!interval.is_zero());
+            let mut probe = at - *window + *interval;
+            while probe < at {
+                steps.push((probe, 2, Step::PollLearner));
+                probe += *interval;
+            }
+        }
         if let Fault::SplitFromRestarted {
             transfer_after,
             split_after,
@@ -1848,7 +1923,20 @@ fn run_watched(
         }
         at += *gap;
     }
-    for (j, action) in schedule.actions.iter().enumerate() {
+    // Keep the existing split, transfer and burst request identities across
+    // a move draw. Step times still come directly from the chronological schedule.
+    let actions: Vec<_> = schedule
+        .actions
+        .iter()
+        .filter(|a| a.kind != ActionKind::Move)
+        .chain(
+            schedule
+                .actions
+                .iter()
+                .filter(|a| a.kind == ActionKind::Move),
+        )
+        .collect();
+    for (j, action) in actions.iter().copied().enumerate() {
         let fires = begin + action.at;
         steps.push((fires, 2, Step::Act(j)));
         if let Load::StaleCache {
@@ -1884,9 +1972,10 @@ fn run_watched(
     // The fault in force: its victim node, if it has one, and when it began.
     let mut open: Option<(u64, Instant)> = None;
     // What the shapes resolved to when they fired (D-131).
-    let mut aimed: Vec<Option<Aimed>> = vec![None; schedule.actions.len()];
+    let mut aimed: Vec<Option<Aimed>> = vec![None; actions.len()];
     let mut restart_arms: Vec<Option<RestartArm>> = vec![None; schedule.faults.len()];
     let mut meta_arms: Vec<Option<MetaArm>> = vec![None; schedule.faults.len()];
+    let mut catchup = None;
     let mut last_heal = sim.now();
     for (at, _, step) in steps {
         advance_to(&mut sim, at, &mut watch);
@@ -1955,6 +2044,17 @@ fn run_watched(
                     }
                     // PROPOSED(D-135): a range that can split twice, led off meta's leader's
                     // node, as the trace says when the arm fires.
+                    Fault::CrashCatchingUp { key, .. } => {
+                        open = None;
+                        catchup = Some(moves::DonorCrash::start(
+                            &sim,
+                            admin,
+                            key,
+                            pick,
+                            range_variants,
+                            &driver,
+                        ));
+                    }
                     Fault::MetaReorder { .. } => {
                         watch.look(&sim);
                         meta_arms[i] = block_meta_and_split(
@@ -1971,6 +2071,16 @@ fn run_watched(
                     }
                 }
             }
+            Step::PollLearner => {
+                if let Some(arm) = catchup.as_mut()
+                    && let Some(found) = arm.poll(&sim)
+                {
+                    sim.crash(nodes[found.leader as usize - 1]);
+                    lock(&driver).catchup_crashes.push(found);
+                    open = Some((found.leader, sim.now()));
+                    catchup = None;
+                }
+            }
             Step::End(i) => {
                 match schedule.faults[i] {
                     Fault::Isolate { .. } | Fault::IsolateLeader { .. } => {
@@ -1982,10 +2092,12 @@ fn run_watched(
                     Fault::OneWay { .. } | Fault::MetaReorder { .. } => sim.heal(),
                     Fault::Crash { .. }
                     | Fault::CrashLeader { .. }
-                    | Fault::SplitFromRestarted { .. } => {
+                    | Fault::SplitFromRestarted { .. }
+                    | Fault::CrashCatchingUp { .. } => {
+                        catchup = None;
                         if let Some((node, _)) = open.take() {
                             sim.restart(nodes[node as usize - 1]);
-                            spawn(&sim, node, variants, node_variants, range_variants);
+                            start_node(&sim, node);
                         }
                     }
                 }
@@ -2001,8 +2113,8 @@ fn run_watched(
                 aimed[j] = act(
                     &sim,
                     admin,
-                    j,
-                    &schedule.actions[j],
+                    (j, actions[j]),
+                    range_variants,
                     &watch.spans,
                     &driver,
                     heal,
@@ -2021,7 +2133,7 @@ fn run_watched(
                         admin,
                         j,
                         aim,
-                        schedule.actions[j].pick,
+                        actions[j].pick,
                         &watch.spans,
                         &driver,
                     );
@@ -2033,7 +2145,7 @@ fn run_watched(
                     break;
                 }
                 if let Some(aim) = &aimed[j] {
-                    ask_through_both(&sim, admin, j, aim, schedule.actions[j].pick, &watch.spans);
+                    ask_through_both(&sim, admin, j, aim, actions[j].pick, &watch.spans);
                 }
             }
             Step::RestartTransfer(i) => {
@@ -2577,8 +2689,8 @@ fn burst_ops(n: u64, right: &[u64], count: u64, pick: u64, writes: bool) -> Vec<
 fn act(
     sim: &Sim,
     admin: NodeId,
-    j: usize,
-    action: &Action,
+    (j, action): (usize, &Action),
+    variants: RangeVariants,
     spans: &Spans,
     driver: &Driver,
     heal: Instant,
@@ -2587,6 +2699,14 @@ fn act(
     let env = sim.env(admin);
     let inner = env.clone();
     match action.kind {
+        ActionKind::Move => {
+            lock(driver).outstanding += 1;
+            env.spawn(
+                "move-admin",
+                moves::run(inner, n, *action, variants, driver.clone(), None),
+            );
+            None
+        }
         ActionKind::Split => {
             let candidates: Vec<(u64, &Span, Vec<u64>)> = spans
                 .user()
@@ -2967,8 +3087,9 @@ pub struct RightHalf {
     /// The voters holding nothing of it that no apply can ever end, by why.
     pub stuck: BTreeMap<u64, Stuck>,
     /// Every other voter of it: impaired while holding a replica, or holding nothing where an
-    /// apply could still end that. A replica quarantined under D-130 is among them, as it was
-    /// before D-142: every reading of this set but the exception's is as it was.
+    /// apply could still end that, or where it applied the split and that made none. A replica
+    /// quarantined under D-130 is among them, as it was before D-142: every reading of this set
+    /// but the exception's is as it was.
     pub others: BTreeSet<u64>,
     /// The voters of `others` holding a replica quarantined under D-130 where the trace ends,
     /// which #220's exception alone counts with the voters that cannot vote, as it counts a
@@ -2981,6 +3102,20 @@ pub struct RightHalf {
     /// a restatement saying the disk carries no mark, after which the replica can vote, and at
     /// the replica's next creation, which a refusal leaves to whatever the node holds after it.
     pub quarantined: BTreeSet<u64>,
+    /// The voters of `others` holding nothing of it that would hold a replica quarantined under
+    /// D-130, had their node not held a range it had split into (D-214). A split's apply on a
+    /// quarantined replica of the parent makes that replica, and beside such a range it makes
+    /// none. No later apply makes one: only the right half's leader can, by a stream. #220's
+    /// exception alone counts such a voter, as it counts that replica, with the voters that
+    /// cannot vote. The node's refusal ends it, and it is not read while the node has a replica.
+    // D-214
+    pub beside_a_part: BTreeSet<u64>,
+    /// The voters of `others` that would hold such a replica too, had their node not left the
+    /// range since it was first made (D-211). The node was brought back into the group and has
+    /// nothing of the range: a split's apply makes none from before a removal. #220's exception
+    /// alone counts such a voter, as it counts one of `beside_a_part`, and it ends as that does.
+    // D-211
+    pub had_left: BTreeSet<u64>,
     /// How many `RaftLeader`s of it were traced at or after the heal the reading was given.
     pub led_since_heal: usize,
     /// The server that became its leader and had not left office where the trace ends.
@@ -2992,10 +3127,12 @@ impl RightHalf {
     /// #220): fewer than two voters able to vote, no leader traced since the last heal and none
     /// standing at the end, and every other voter one that cannot vote: a placeholder that no
     /// apply can ever end, or, by the owner's ruling of 2026-11-15 (D-142) and until #220 is
-    /// fixed, a replica quarantined under D-130, so long as #220 is part of the wedge
-    /// ([`RightHalf::a_majority_were_220_fixed`]). Any one of them missing and the bound asks of
-    /// the range as it asks of any other.
+    /// fixed, a replica quarantined under D-130, or one that would be and that a split's apply
+    /// did not make beside a part of the range (D-214) or on a node that had left it (D-211), so
+    /// long as #220 is part of the wedge ([`RightHalf::a_majority_were_220_fixed`]). Any one of
+    /// them missing and the bound asks of the range as it asks of any other.
     // D-142: the owner's ruling of 2026-11-15, in this exception alone.
+    // D-211 and D-214: the replica that the apply did not make.
     #[must_use]
     pub fn excused(&self) -> bool {
         self.able.len() < 2
@@ -3020,19 +3157,33 @@ impl RightHalf {
 
     /// The voters of `others` that keep the range asked under condition three: all of them but
     /// the replicas quarantined under D-130, which the exception counts as unable to vote
-    /// (D-142). Only [`RightHalf::excused`] reads it this way.
+    /// (D-142), and the voters of `beside_a_part` (D-214) and `had_left` (D-211), which it counts
+    /// as such replicas. Only [`RightHalf::excused`] reads it this way.
     // D-142
+    // D-211
+    // D-214
     #[must_use]
     pub fn others_that_keep_it_asked(&self) -> BTreeSet<u64> {
-        self.others.difference(&self.quarantined).copied().collect()
+        let not_made = &self.beside_a_part | &self.had_left;
+        &(&self.others - &self.quarantined) - &not_made
     }
 
-    /// Whether the range is excused only by D-142's reading: excused, with a voter in `others`
+    /// Whether the range is excused only by D-142's reading: excused, with a replica in `others`
     /// that the exception before the owner's ruling of 2026-11-15 would have kept it asked by.
     // D-142
     #[must_use]
     pub fn excused_by_the_quarantine(&self) -> bool {
-        self.excused() && !self.others.is_empty()
+        self.excused() && !self.quarantined.is_empty()
+    }
+
+    /// Whether the range is excused only by D-214's reading: excused, with a voter in
+    /// `beside_a_part`, which D-142's reading alone would keep the range asked by. Where
+    /// `quarantined` has another voter, the exception needs both readings, and D-142's list has the
+    /// range too.
+    // D-214
+    #[must_use]
+    pub fn excused_beside_a_part(&self) -> bool {
+        self.excused() && !self.beside_a_part.is_empty()
     }
 }
 
@@ -3044,6 +3195,8 @@ impl RightHalf {
 /// since D-142 the quarantines it read for D-130's rule.
 // D-113: §6, #220.
 // D-142: the replicas quarantined under D-130, read for the exception alone.
+// D-214: and those that a split's apply did not make beside a part of the range.
+// D-211: or on a node that had left it.
 #[must_use]
 pub fn right_halves_of(
     records: &[TraceRecord],
@@ -3064,6 +3217,18 @@ pub fn right_halves_of(
     // parent in `under_quarantine`: what the exception counts. Only a creation puts one here, and
     // each creation decides it afresh.
     let mut made_quarantined: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // D-214: the replicas that a split's apply would have put in `made_quarantined`, and did not
+    // make, because their node held a range that the right half had split into.
+    let mut beside_a_part: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // D-211: and those that it did not make because their node had left them since they were
+    // first made.
+    let mut had_left: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // D-211: the generation at which each node left each range that it has left and has no replica
+    // of. What says so is outside the node's store, so a refusal ends none.
+    let mut left_at: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    // D-214: the voters each right half was made with, which are the parent's at the split.
+    // D-211: and the generation.
+    let mut made_with: BTreeMap<u64, (u64, &[u64])> = BTreeMap::new();
     let mut split_of: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     let mut leader: BTreeMap<u64, u64> = BTreeMap::new();
     let mut led_since: BTreeMap<u64, usize> = BTreeMap::new();
@@ -3080,6 +3245,27 @@ pub fn right_halves_of(
                 // replica it holds after it is held from a creation, which reads D-130's rule
                 // afresh.
                 under_quarantine.retain(|(_, on)| on != server);
+                beside_a_part.retain(|(_, on)| on != server);
+                had_left.retain(|(_, on)| on != server);
+            }
+            // D-211: a node's removals are told as they are done, and all of them at each start.
+            TraceEvent::RangeRemoved {
+                range,
+                kept: Some(kept),
+                ..
+            } => {
+                if let Some(node) = node {
+                    left_at.insert((*range, node), kept.excluded_at);
+                }
+            }
+            TraceEvent::RangesRestated {
+                ranges, departed, ..
+            } => {
+                if let Some(node) = node {
+                    left_at.retain(|(_, on), _| *on != node);
+                    let without = departed.iter().filter(|(range, _)| !ranges.contains(range));
+                    left_at.extend(without.map(|&(range, at)| ((range, node), at)));
+                }
             }
             TraceEvent::RaftReseeded { server, range } => {
                 quarantined.insert((*range, *server));
@@ -3118,10 +3304,18 @@ pub fn right_halves_of(
                 range,
                 cause,
                 parent,
+                generation,
+                voters,
                 ..
             } => {
+                if *cause == RangeCause::Split {
+                    made_with.entry(*range).or_insert((*generation, voters));
+                }
                 if let Some(node) = node {
                     held.insert((*range, node));
+                    // D-211
+                    left_at.remove(&(*range, node));
+                    had_left.remove(&(*range, node));
                     // D-142: a right half a split's apply makes on a quarantined replica of its
                     // parent takes the quarantine in the split's own batch (D-130), before the
                     // statement, which a crash can leave to the next start. That is D-130's rule,
@@ -3146,6 +3340,22 @@ pub fn right_halves_of(
                 split_of.entry(*right).or_insert((*range, *index));
                 if let Some(node) = node {
                     applied_the_split.insert((*right, node));
+                    // D-214: the apply makes no right half beside a part of it. On a voter of
+                    // the parent it would have made one, with the parent's quarantine (D-130).
+                    // A right half that is made here all the same, or later, is in `held`.
+                    // D-211: nor on a node that left it later than it was first made.
+                    if let Some((first, with)) = made_with.get(right)
+                        && with.contains(&node)
+                        && under_quarantine.contains(&(*range, node))
+                    {
+                        let parts = parts_of(*right, &split_of);
+                        if parts.iter().any(|part| held.contains(&(*part, node))) {
+                            beside_a_part.insert((*right, node));
+                        }
+                        if left_at.get(&(*right, node)).is_some_and(|at| at > first) {
+                            had_left.insert((*right, node));
+                        }
+                    }
                 }
             }
             TraceEvent::RaftLeader { server, range, .. } => {
@@ -3182,6 +3392,8 @@ pub fn right_halves_of(
                 stuck: BTreeMap::new(),
                 others: BTreeSet::new(),
                 quarantined: BTreeSet::new(),
+                beside_a_part: BTreeSet::new(),
+                had_left: BTreeSet::new(),
                 led_since_heal: led_since.get(&range).copied().unwrap_or(0),
                 leader_at_end: leader.get(&range).copied(),
             };
@@ -3209,11 +3421,35 @@ pub fn right_halves_of(
                     if holds && made_quarantined.contains(&(range, voter)) {
                         half.quarantined.insert(voter);
                     }
+                    // D-214
+                    if !holds && beside_a_part.contains(&(range, voter)) {
+                        half.beside_a_part.insert(voter);
+                    }
+                    // D-211
+                    if had_left.contains(&(range, voter)) {
+                        half.had_left.insert(voter);
+                    }
                 }
             }
             Some((range, half))
         })
         .collect()
+}
+
+/// The ranges that `range` has split into, however often, by `split_of`: each right half's parent
+/// and split.
+// D-214
+fn parts_of(range: u64, split_of: &BTreeMap<u64, (u64, u64)>) -> BTreeSet<u64> {
+    let mut parts = BTreeSet::new();
+    let mut split = vec![range];
+    while let Some(range) = split.pop() {
+        for (right, _) in split_of.iter().filter(|(_, (parent, _))| *parent == range) {
+            if parts.insert(*right) {
+                split.push(*right);
+            }
+        }
+    }
+    parts
 }
 
 /// How many descriptors a split made, by the first apply of each meta index, won a key meta
@@ -3615,10 +3851,15 @@ impl Report {
     // D-113: §6, #220.
     #[must_use]
     pub fn meta_lags_excused(&self) -> Vec<MetaLag> {
+        self.meta_lags_that(RightHalf::excused)
+    }
+
+    /// The lags of the live ranges that are right halves for which `reading` holds.
+    fn meta_lags_that(&self, reading: impl Fn(&RightHalf) -> bool) -> Vec<MetaLag> {
         let halves = self.right_halves();
         self.meta_lags_of_live_ranges()
             .into_iter()
-            .filter(|lag| halves.get(&lag.range).is_some_and(RightHalf::excused))
+            .filter(|lag| halves.get(&lag.range).is_some_and(&reading))
             .collect()
     }
 
@@ -3629,15 +3870,16 @@ impl Report {
     // D-142
     #[must_use]
     pub fn meta_lags_excused_by_the_quarantine(&self) -> Vec<MetaLag> {
-        let halves = self.right_halves();
-        self.meta_lags_of_live_ranges()
-            .into_iter()
-            .filter(|lag| {
-                halves
-                    .get(&lag.range)
-                    .is_some_and(RightHalf::excused_by_the_quarantine)
-            })
-            .collect()
+        self.meta_lags_that(RightHalf::excused_by_the_quarantine)
+    }
+
+    /// The lags of [`Report::meta_lags_excused`] that only D-214's reading excuses: a right half
+    /// with a voter whose split's apply made no replica of it beside a part of it
+    /// ([`RightHalf::excused_beside_a_part`]). What the sweep prints of that reading.
+    // D-214
+    #[must_use]
+    pub fn meta_lags_excused_beside_a_part(&self) -> Vec<MetaLag> {
+        self.meta_lags_that(RightHalf::excused_beside_a_part)
     }
 
     /// The meta convergence bound (SHARD.md §8): after the last fault's heal (PROPOSED D-150),
@@ -3920,34 +4162,72 @@ impl Report {
         Ok(())
     }
 
-    /// The shape, per seed: every bootstrap node created ranges 0, 1 and 2 at its first
-    /// start, and nodes 4 and 5 created nothing, not even a placeholder (SHARD.md §2,
-    /// §12's Stage C; Q22).
+    /// Bootstrap creates the system ranges and first user range on nodes 1–3.
+    /// A joining node can acquire a user range through an admitted move or
+    /// inherit its right half when an admitted parent splits.
     ///
     /// # Errors
     ///
-    /// What the run did otherwise.
+    /// A missing bootstrap replica or a placement without such a history.
     pub fn shape(&self) -> Result<(), String> {
         let seed = self.seed;
-        let mut bootstrapped: BTreeSet<(u64, u64)> = BTreeSet::new();
-        for record in self.records() {
-            let node = record.node.map_or(0, |node| u64::from(node.get()));
-            match &record.event {
-                TraceEvent::RangeCreated { range, cause, .. } => {
-                    if node > BOOTSTRAP {
+        let mut bootstrapped = BTreeSet::new();
+        let mut registered = BTreeSet::new();
+        let mut admitted = BTreeSet::new();
+        for r in self.records() {
+            let node = r.node.map_or(0, |id| u64::from(id.get()));
+            match &r.event {
+                TraceEvent::NodeAdded { node } => {
+                    registered.insert(*node);
+                }
+                TraceEvent::RebalanceMove {
+                    range,
+                    to,
+                    phase: ananke_env::RebalancePhase::Began,
+                    ..
+                } => {
+                    if *range < FIRST_RANGE || (*to > BOOTSTRAP && !registered.contains(to)) {
                         return Err(format!(
-                            "seed {seed}: node {node}, which joins and holds nothing in Stage \
-                             C, created a replica of range {range} by {cause:?}"
+                            "seed {seed}: move of range {range} to unregistered or ineligible node {to}"
                         ));
                     }
+                    admitted.insert((*range, *to));
+                }
+                TraceEvent::RangeCreated {
+                    range,
+                    cause,
+                    parent,
+                    voters,
+                    ..
+                } => {
                     if *cause == RangeCause::Bootstrap {
+                        if node > BOOTSTRAP {
+                            return Err(format!(
+                                "seed {seed}: joining node {node} bootstrapped range {range}"
+                            ));
+                        }
                         bootstrapped.insert((node, *range));
                     }
+                    if let (RangeCause::Split, Some(parent)) = (cause, parent) {
+                        // Only previously admitted parent placements can pass to R.
+                        // Check 8 reads the exact committed voters at this split.
+                        for voter in voters {
+                            if admitted.contains(&(*parent, *voter)) {
+                                admitted.insert((*range, *voter));
+                            }
+                        }
+                    }
+                    if node > BOOTSTRAP && !admitted.contains(&(*range, node)) {
+                        return Err(format!(
+                            "seed {seed}: joining node {node} created range {range} by {cause:?} without a move or inherited placement"
+                        ));
+                    }
                 }
-                TraceEvent::RangeReplicaCreated { range } if node > BOOTSTRAP => {
+                TraceEvent::RangeReplicaCreated { range }
+                    if node > BOOTSTRAP && !admitted.contains(&(*range, node)) =>
+                {
                     return Err(format!(
-                        "seed {seed}: node {node}, which joins and holds nothing in Stage C, \
-                         made a placeholder of range {range}: no leader sends it anything"
+                        "seed {seed}: joining node {node} made a placeholder of range {range} without a move or inherited placement"
                     ));
                 }
                 _ => {}
@@ -3968,7 +4248,8 @@ impl Report {
 
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
-    /// meta convergence bound, D-092's retries and #45's kinds.
+    /// meta convergence bound, D-092's retries and #45's kinds, and last that no server voted
+    /// after it lost its store (`raft::Report::no_vote_after_a_loss`, D-212).
     ///
     /// # Errors
     ///
@@ -3979,8 +4260,10 @@ impl Report {
         if self.checked.stopped.is_none() {
             self.meta_converges()?;
             self.retries_take_effect()?;
+            self.moves_finish_by(move_observation_bound())?;
         }
-        self.losses_are_named()
+        self.losses_are_named()?;
+        self.checked.no_vote_after_a_loss()
     }
 }
 
@@ -3988,7 +4271,7 @@ impl Report {
 mod tests {
     //! The readings' reasoning on records written by hand, one shape each.
 
-    use ananke_env::{MetaDescriptor, RangeRemovedCause};
+    use ananke_env::{MetaDescriptor, RangeRemovedCause, RemovalKept};
 
     use super::*;
 
@@ -4063,7 +4346,7 @@ mod tests {
                 learners: Vec::new(),
             });
         };
-        let mut watch = Watch::new(true);
+        let mut watch = Watch::new(Variants::default(), true);
         holds(&[1, 2, 3]);
         env.trace(TraceEvent::RaftLeader {
             server: 1,
@@ -4735,6 +5018,17 @@ mod tests {
         made
     }
 
+    /// `range` as an install makes it on `node`, which was re-seeded: quarantined by its own
+    /// statement (D-109 §2).
+    // D-214
+    fn given(ms: u64, node: u32, range: u64) -> [TraceRecord; 2] {
+        let mut made = created(ms, node, range);
+        if let TraceEvent::RangeCreated { cause, .. } = &mut made.event {
+            *cause = RangeCause::Snapshot;
+        }
+        [made, reseeded(ms, node, range)]
+    }
+
     /// D-130's shape on `node`: its replica of the parent re-seeded and so quarantined, the
     /// split's apply making the right half on it, and the right half stated quarantined after.
     // D-142
@@ -5069,6 +5363,7 @@ mod tests {
                 generation: 2,
                 incarnation: 1,
                 cause: RangeRemovedCause::Collected,
+                kept: None,
             },
         ));
         records.extend(installed_quarantined(40));
@@ -5391,6 +5686,242 @@ mod tests {
         assert!(half.excused());
     }
 
+    /// A voter that lost its store, and whose parent's log brought the split after a part of the
+    /// right half had come (D-214). The apply made no right half there. Before D-214 it made one,
+    /// quarantined under D-130, and the exception counts the voter as it counted that replica: with
+    /// a placeholder beside it the range is excused, and with none it is asked, since then #220 is
+    /// no part of the wedge. What a part has split into is a part too. The voter counts on after
+    /// its node has started again, and the range is told apart from one that D-142's reading alone
+    /// excuses.
+    ///
+    /// The range stays asked where the apply would have made no such replica, and where the state
+    /// that it left has ended: the node's range is no part of the right half, the parent is not
+    /// quarantined or no longer is, the node was no voter of the parent at the split, the node was
+    /// refused again, or an install gave it the right half since, which D-142 leaves asked.
+    // D-214
+    #[test]
+    fn a_voter_whose_split_made_nothing_beside_a_part_counts_as_one_that_cannot_vote() {
+        const PART: u64 = 20;
+        const DEEPER: u64 = 21;
+        const APART: u64 = 30;
+        let splits = |ms, range, right| {
+            let event = TraceEvent::RangeSplit {
+                range,
+                right,
+                key: Bytes::from_static(b"t"),
+                index: 70,
+            };
+            record(ms, 2, event)
+        };
+        // `node` lost its store. It is given `here`, and then its parent applies the split.
+        let applies_beside = |node, here| {
+            let mut records = vec![refused(21, node), reseeded(22, node, PARENT)];
+            records.extend(given(25, node, here));
+            records.push(applied_the_split(30, node));
+            records
+        };
+        // Node 2 alone can vote, node 1 is a placeholder that no apply ends, and node 3 is the
+        // one that lost its store.
+        let mut start = wedged();
+        start.remove(6);
+        start.extend([splits(20, RIGHT, PART), splits(20, PART, DEEPER)]);
+        let of_node_3 = |records: Vec<TraceRecord>| [start.clone(), records].concat();
+        let one = BTreeSet::from([3]);
+        let none = BTreeSet::new();
+
+        let beside = applies_beside(3, PART);
+        let since = |records: &[TraceRecord]| [&beside[..], records].concat();
+        let node = NodeId::new(3);
+        let starts_again = [
+            record(40, 3, TraceEvent::NodeCrashed { node }),
+            recovered(41, 3, PARENT, RecoveredAs::Quarantined),
+            recovered(41, 3, PART, RecoveredAs::Quarantined),
+        ];
+        for (what, records) in [
+            ("beside a part", beside.clone()),
+            ("beside a part of a part", applies_beside(3, DEEPER)),
+            ("and its node started again", since(&starts_again)),
+        ] {
+            let half = read(&of_node_3(records));
+            assert_eq!(half.able, BTreeSet::from([2]), "{what}");
+            assert_eq!(half.stuck, BTreeMap::from([(1, past(60))]), "{what}");
+            assert_eq!((&half.others, &half.beside_a_part), (&one, &one), "{what}");
+            assert_eq!(half.quarantined, none, "{what}: it holds no replica");
+            assert!(half.excused() && half.excused_beside_a_part(), "{what}");
+            assert!(!half.excused_by_the_quarantine(), "{what}: not by D-142's");
+        }
+
+        let mut unmarked = beside.clone();
+        unmarked.remove(1);
+        let mut ended = beside.clone();
+        ended.insert(2, recovered(23, 3, PARENT, RecoveredAs::Neither));
+        for (what, records) in [
+            ("its range is no part", applies_beside(3, APART)),
+            ("its parent is not quarantined", unmarked),
+            ("its parent's quarantine had ended", ended),
+            (
+                "it was refused again",
+                since(&[refused(40, 3), created(50, 3, PARENT)]),
+            ),
+            (
+                "an install gave it the right half",
+                since(&given(40, 3, RIGHT)),
+            ),
+        ] {
+            let half = read(&of_node_3(records));
+            assert_eq!(half.others, one, "{what}");
+            assert_eq!(half.beside_a_part, none, "{what}");
+            assert_eq!(half.quarantined, none, "{what}");
+            assert!(!half.excused(), "{what}");
+        }
+        // The right half was made with other voters, and node 3 joined it since.
+        let mut records = of_node_3(since(&[voters_of_the_right_half(40, &[1, 2, 3])]));
+        if let TraceEvent::RangeCreated { voters, .. } = &mut records[4].event {
+            *voters = vec![1, 2, 4];
+        }
+        let half = read(&records);
+        assert_eq!((&half.others, &half.beside_a_part), (&one, &none));
+        assert!(!half.excused(), "it was no voter at the split");
+
+        // The apply before D-214, which made the right half over the part: D-142's reading.
+        let built = [made_by_the_split(30, 3), reseeded(31, 3, RIGHT)];
+        let half = read(&of_node_3(since(&built)));
+        assert_eq!((&half.quarantined, &half.beside_a_part), (&one, &none));
+        assert!(half.excused_by_the_quarantine() && !half.excused_beside_a_part());
+
+        // Node 1 the same as node 3, so no placeholder is left.
+        let mut records = start.clone();
+        records.remove(5);
+        records.extend([applies_beside(1, PART), applies_beside(3, PART)].concat());
+        let half = read(&records);
+        assert_eq!(half.beside_a_part, BTreeSet::from([1, 3]));
+        assert!(half.others_that_keep_it_asked().is_empty());
+        assert!(!half.a_majority_were_220_fixed());
+        assert!(!half.excused(), "no placeholder");
+        assert!(!half.excused_beside_a_part(), "no placeholder");
+    }
+
+    /// A voter that left the right half, was brought back into its group, and lost its store
+    /// (D-211). Its parent's log brings the split, and the apply makes no right half from before
+    /// the removal. Before D-211 it made one, quarantined under D-130, and the exception counts
+    /// the voter as it counted that replica. The removal is read off its own record, and off the
+    /// node's next start. The node can also have left it since it lost its store.
+    ///
+    /// The range stays asked where the apply does make the right half, where it would not have
+    /// made such a replica before D-211 either, and where the state that it left has ended.
+    // D-211
+    #[test]
+    fn a_voter_whose_split_made_nothing_after_a_removal_counts_as_one_that_cannot_vote() {
+        let left = |ms, range, excluded_at| {
+            let event = TraceEvent::RangeRemoved {
+                range,
+                generation: 2,
+                incarnation: 1,
+                cause: RangeRemovedCause::Collected,
+                kept: Some(RemovalKept {
+                    seq: 1,
+                    excluded_at,
+                    term: 2,
+                    vote: None,
+                }),
+            };
+            record(ms, 3, event)
+        };
+        let starts = |ms, node, ranges: &[u64], departed: &[(u64, u64)]| {
+            let event = TraceEvent::RangesRestated {
+                ranges: ranges.to_vec(),
+                run: 1,
+                departed: departed.to_vec(),
+            };
+            record(ms, node, event)
+        };
+        // Node 2 alone can vote, and node 1 is a placeholder that no apply ends. Node 3 loses its
+        // store after `before`, and its parent applies the split after `between`.
+        let replays = |before: &[TraceRecord], between: &[TraceRecord]| {
+            let mut records = wedged();
+            records.remove(6);
+            let lost = [refused(21, 3), reseeded(22, 3, PARENT)];
+            records.extend([before, &lost, between, &[applied_the_split(30, 3)]].concat());
+            records
+        };
+        let one = BTreeSet::from([3]);
+        let none = BTreeSet::new();
+        let removed = [left(12, RIGHT, 3)];
+        let since = |records: &[TraceRecord]| [&replays(&removed, &[])[..], records].concat();
+
+        let [made, marked] = given(24, 3, RIGHT);
+        for (what, records) in [
+            ("its removal says so", since(&[])),
+            (
+                "its start says so",
+                replays(&[], &[starts(23, 3, &[PARENT], &[(RIGHT, 3)])]),
+            ),
+            (
+                "another node starts and says that it left nothing",
+                replays(&removed, &[starts(25, 2, &[PARENT, RIGHT], &[])]),
+            ),
+            ("another node is refused", since(&[refused(40, 4)])),
+            (
+                "it was given the right half and left it since",
+                replays(&[], &[made, marked, left(26, RIGHT, 3)]),
+            ),
+        ] {
+            let half = read(&records);
+            assert_eq!(half.able, BTreeSet::from([2]), "{what}");
+            assert_eq!(half.stuck, BTreeMap::from([(1, past(60))]), "{what}");
+            assert_eq!((&half.others, &half.had_left), (&one, &one), "{what}");
+            assert_eq!(half.quarantined, none, "{what}: it has no replica");
+            assert!(half.excused(), "{what}");
+            assert!(!half.excused_by_the_quarantine(), "{what}: not by D-142's");
+        }
+
+        let mut unmarked = since(&[]);
+        unmarked.remove(unmarked.len() - 2);
+        for (what, records) in [
+            ("it left another range", replays(&[left(12, 30, 3)], &[])),
+            (
+                "it left the right half no later than that was made",
+                replays(&[left(12, RIGHT, 2)], &[]),
+            ),
+            ("its parent is not quarantined", unmarked),
+            (
+                "it was refused again",
+                since(&[refused(40, 3), created(50, 3, PARENT)]),
+            ),
+            (
+                "an install gave it the right half before the split",
+                replays(&removed, &given(25, 3, RIGHT)),
+            ),
+            (
+                "a start shows the right half that an install gave it",
+                replays(&removed, &[starts(25, 3, &[PARENT, RIGHT], &[(RIGHT, 3)])]),
+            ),
+            (
+                "an install gave it the right half after the split",
+                since(&given(40, 3, RIGHT)),
+            ),
+        ] {
+            let half = read(&records);
+            assert_eq!(half.others, one, "{what}");
+            assert_eq!(half.had_left, none, "{what}");
+            assert_eq!(half.quarantined, none, "{what}");
+            assert!(!half.excused(), "{what}");
+        }
+        // The right half was made with other voters, and node 3 joined it since.
+        let mut records = since(&[voters_of_the_right_half(40, &[1, 2, 3])]);
+        if let TraceEvent::RangeCreated { voters, .. } = &mut records[4].event {
+            *voters = vec![1, 2, 4];
+        }
+        let half = read(&records);
+        assert_eq!((&half.others, &half.had_left), (&one, &none));
+        assert!(!half.excused(), "it was no voter at the split");
+
+        // The apply before D-211, which made the right half again: D-142's reading.
+        let half = read(&since(&[made_by_the_split(30, 3), reseeded(31, 3, RIGHT)]));
+        assert_eq!((&half.quarantined, &half.had_left), (&one, &none));
+        assert!(half.excused_by_the_quarantine());
+    }
+
     /// A run's report with its trace replaced by `records`: the last fault healed at [`HEAL`],
     /// and the liveness window opening `later` ms past it, as the driver's drain leaves it.
     fn report_over(records: Vec<TraceRecord>, later: u64) -> Report {
@@ -5399,6 +5930,86 @@ mod tests {
         report.checked.last_heal = at(HEAL + later);
         report.checked.records = records;
         report
+    }
+
+    #[test]
+    fn a_move_is_owed_from_the_later_of_its_beginning_and_the_last_heal() {
+        use ananke_env::RebalancePhase::{Abandoned, Began, Done};
+        let phase = |ms, range, to, phase| {
+            record(
+                ms,
+                1,
+                TraceEvent::RebalanceMove {
+                    range,
+                    from: 1,
+                    to,
+                    phase,
+                },
+            )
+        };
+        let bound = Duration::from_millis(100);
+        let mut report = report_over(
+            vec![
+                created(1, 1, PARENT),
+                created(1, 1, RIGHT),
+                phase(HEAL - 20, PARENT, 4, Began),
+                phase(HEAL + 100, PARENT, 4, Abandoned),
+                phase(HEAL + 110, PARENT, 4, Began),
+                phase(HEAL + 130, RIGHT, 5, Began),
+                phase(HEAL + 210, PARENT, 4, Done),
+            ],
+            500,
+        );
+        report.checked.ended = at(HEAL + 230);
+        assert_eq!(report.moves_finish_by(bound), Ok(()));
+        report.checked.records[6] = phase(HEAL + 211, PARENT, 4, Done);
+        assert_eq!(
+            report.overdue_moves(bound).unwrap()[0].terminal,
+            Some((Done, at(HEAL + 211)))
+        );
+        report.checked.records[6] = phase(HEAL + 210, PARENT, 4, Done);
+        report.checked.ended = at(HEAL + 231);
+        let late = report.overdue_moves(bound).unwrap();
+        assert_eq!(late.len(), 1);
+        assert_eq!((late[0].range, late[0].terminal), (RIGHT, None));
+        for server in [1, 2] {
+            report.checked.records.push(record(
+                HEAL + 231,
+                server,
+                TraceEvent::RaftReplicaRefused {
+                    server: u64::from(server),
+                    range: RIGHT,
+                },
+            ));
+        }
+        assert_eq!(report.moves_finish_by(bound), Ok(()));
+        report
+            .checked
+            .records
+            .push(phase(HEAL + 232, RIGHT, 4, Began));
+        assert!(
+            report
+                .move_windows()
+                .unwrap_err()
+                .contains("overlapping moves")
+        );
+        report.checked.records.pop();
+        report
+            .checked
+            .records
+            .push(phase(HEAL + 232, RIGHT, 4, Done));
+        assert!(report.move_windows().unwrap_err().contains("during"));
+        report.checked.records.pop();
+        report
+            .checked
+            .records
+            .push(phase(HEAL + 232, PARENT, 4, Done));
+        assert!(
+            report
+                .move_windows()
+                .unwrap_err()
+                .contains("without a move")
+        );
     }
 
     /// `right_halves` reads the last fault's heal and not the liveness window's start, which
@@ -5838,11 +6449,27 @@ mod tests {
                     .iter()
                     .any(|f| matches!(f, Fault::SplitFromRestarted { .. }))
             );
-            let drawn = Schedule::draw(seed);
+            let mut drawn = Schedule::draw(seed);
+            if matches!(drawn.faults.last(), Some(Fault::CrashCatchingUp { .. })) {
+                drawn.faults.pop();
+                drawn.gaps.pop();
+                drawn.picks.pop();
+            }
+            assert_eq!(drawn, Schedule::with_replica_moves(seed));
             if drawn == plain {
                 none += 1;
                 continue;
             }
+            assert!(drawn.actions.windows(2).all(|p| p[0].at <= p[1].at));
+            let slot = drawn
+                .actions
+                .iter()
+                .position(|a| a.kind == ActionKind::Move)
+                .expect("a shaped seed draws a move");
+            let movement = drawn.actions.remove(slot);
+            assert_eq!(movement.kind, ActionKind::Move);
+            assert!(movement.range < KEYS && movement.at < drawn.faults_span());
+            assert_eq!(drawn, Schedule::with_meta_reorder(seed));
             assert_eq!(drawn.drifts, plain.drifts);
             assert_eq!(drawn.skews, plain.skews);
             assert_eq!(drawn.actions.len(), plain.actions.len());
