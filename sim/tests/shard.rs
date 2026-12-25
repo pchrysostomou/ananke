@@ -1183,6 +1183,25 @@ const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client wri
 const UNWRITTEN_PINNED: u64 = 868;
 const LATE_PINNED: u64 = 925;
 
+/// Whether the seed's schedule is uniform, and what the write bound says of such a run under
+/// `ClientIgnoresMismatch`, taken to its end.
+// D-113
+fn write_bound_under_a_client_that_ignores_a_mismatch(seed: u64) -> (bool, Option<String>) {
+    let report = shard::run_to_the_end(
+        seed,
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::of(&[RangeVariant::ClientIgnoresMismatch]),
+    );
+    let uniform = report.checked.uniform();
+    (
+        uniform,
+        uniform
+            .then(|| report.checked.liveness_by_final_range().err())
+            .flatten(),
+    )
+}
+
 /// §10's second catch of `ClientIgnoresMismatch`, "the liveness bound a client that never
 /// converges": the write bound read on the uniform seeds, each run taken to its end since check
 /// 17 would otherwise stop it first. A client that resends to the range it knew gets nothing
@@ -1210,21 +1229,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
     } else {
         share()
     };
-    let bound = |seed| {
-        let report = shard::run_to_the_end(
-            seed,
-            Variants::default(),
-            NodeVariants::correct(),
-            RangeVariants::of(&[RangeVariant::ClientIgnoresMismatch]),
-        );
-        let uniform = report.checked.uniform();
-        (
-            uniform,
-            uniform
-                .then(|| report.checked.liveness_by_final_range().err())
-                .flatten(),
-        )
-    };
+    let bound = write_bound_under_a_client_that_ignores_a_mismatch;
     // D-221: each arm on its pin, at every tier.
     for (seed, words) in [
         (UNWRITTEN_PINNED, NO_WRITE_COMPLETED),
@@ -2372,6 +2377,19 @@ fn pinned_of(
     )
 }
 
+/// The cores of a pin's run whose seed was found before D-231, and on all that came before it: what
+/// D-231 changed is off, and nothing else.
+// D-231
+fn before_d231(cores: impl Into<Variants>) -> Variants {
+    [
+        Variant::ConfirmedReadWaitsForSuccess,
+        Variant::JointEntryBesideAnOpenFence,
+        Variant::LostStoreEndsTheOpenRound,
+    ]
+    .iter()
+    .fold(cores.into(), |set, variant| set.with(*variant))
+}
+
 /// D-195: the node set a pin's seed was found on: a node with no replica of a range drops a
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
@@ -2507,12 +2525,19 @@ fn seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands() {
                     .any(|empty| empty.restarted.is_some())
         },
     );
+    a_new_runs_empty_block_refuses_a_split(&report, 1);
+}
+
+/// The mechanism of seed 286's pin: the one `NoRangeId` of the run is `node`'s, on a new run of it
+/// that no block was granted to yet.
+// D-113
+fn a_new_runs_empty_block_refuses_a_split(report: &shard::Report, node: u64) {
     report.check().unwrap();
     assert!(report.refusals().is_empty(), "no store refused");
     let empties = report.no_range_ids();
     assert_eq!(empties.len(), 1, "one `NoRangeId`: {empties:?}");
     let empty = empties[0];
-    assert_eq!(empty.node, 1);
+    assert_eq!(empty.node, node);
     assert!(empty.restarted.is_some(), "its node restarted before it");
     assert!(!empty.leased_since_restart, "no block granted since then");
     assert!(
@@ -3562,8 +3587,24 @@ fn caught_by_its_vote(report: &shard::Report, node: u64, range: u64) {
 // D-225: re-pinned from seed 329, and on the correct node again.
 #[test]
 fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
-    let (seed, node, parent, right, split) = (313, 3, 2, 13, 101);
-    let correct = pinned(seed);
+    a_restart_restates_a_quarantine_taken_at_a_split(313, Variants::default(), 3, (2, 13, 101));
+}
+
+/// The mechanism of seed 313's pin, on a run with these numbers: the node, and the split of `parent`
+/// at `split` that makes `right`.
+// D-130
+fn a_restart_restates_a_quarantine_taken_at_a_split(
+    seed: u64,
+    cores: Variants,
+    node: u64,
+    (parent, right, split): (u64, u64, u64),
+) {
+    let correct = pinned_of(
+        seed,
+        cores,
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -3638,7 +3679,7 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 
     let variant = pinned_of(
         seed,
-        Variants::default(),
+        cores,
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
         RangeVariants::correct(),
     );
@@ -3691,9 +3732,19 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 // D-225: re-pinned from seed 68, and on the correct node again.
 #[test]
 fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too() {
-    let (seed, node) = (300, 2);
-    // The links, in order: the parent on the node, the right half it makes and the split's index.
     let chain = [(2, 35, 112), (35, 19, 214), (19, 20, 245)];
+    a_chain_of_splits_carries_a_quarantine_down(300, Variants::default(), 2, chain);
+}
+
+/// The mechanism of seed 300's pin, on a run with these numbers: the node, and the links in order,
+/// each the parent on the node, the right half it makes and the split's index.
+// D-130
+fn a_chain_of_splits_carries_a_quarantine_down(
+    seed: u64,
+    cores: Variants,
+    node: u64,
+    chain: [(u64, u64, u64); 3],
+) {
     let made_on = |record: &TraceRecord, parent: u64, right: u64, split: u64| {
         node_of(record) == Some(node)
             && matches!(record.event, TraceEvent::RangeCreated {
@@ -3708,7 +3759,12 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
         matches!(record.event, TraceEvent::RaftVote { server, range, granted: true, .. }
             if server == node && range == right)
     };
-    let correct = pinned(seed);
+    let correct = pinned_of(
+        seed,
+        cores,
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -3727,8 +3783,8 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
     );
     let reseeded = at(
         refused,
-        "range 2 marked again",
-        &|record| matches!(record.event, TraceEvent::RaftReseeded { server, range: 2 } if server == node),
+        "the first parent marked again",
+        &|record| matches!(record.event, TraceEvent::RaftReseeded { server, range } if server == node && range == chain[0].0),
     );
     let mut from = reseeded;
     let mut made_at = Vec::new();
@@ -3799,7 +3855,7 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
 
     let variant = pinned_of(
         seed,
-        Variants::default(),
+        cores,
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
         RangeVariants::correct(),
     );
@@ -4662,8 +4718,13 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
 // D-225: re-pinned from seed 992, on the sweep's schedule and the correct node.
 #[test]
 fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
-    let seed = 156;
-    let on = |range| shard::run_of(seed, Variants::default(), NodeVariants::correct(), range);
+    a_retry_refused_once_the_refill_lands_takes_no_effect(156, Variants::default());
+}
+
+/// The mechanism of seed 156's pin, on `seed` with these cores.
+// PROPOSED(D-137)
+fn a_retry_refused_once_the_refill_lands_takes_no_effect(seed: u64, cores: Variants) {
+    let on = |range| shard::run_of(seed, cores, NodeVariants::correct(), range);
     let report = on(RangeVariants::of(&[RangeVariant::RefusedAfterRefill]));
     let asked = report.retries_asked();
     let retried = asked
@@ -5233,4 +5294,391 @@ fn seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replic
 
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+// --- Trial only, never merged: the story of two seeds that fail on the correct system.
+
+fn story_number(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |n| n.parse().expect("a number"))
+}
+
+fn story_cut(text: &str, most: usize) -> String {
+    text.chars()
+        .take(most)
+        .collect::<String>()
+        .replace('\n', " ")
+}
+
+fn story_first(what: &str, before: &[TraceRecord], now: &[TraceRecord]) {
+    let show = |r: Option<&TraceRecord>| {
+        r.map_or("the end".to_owned(), |r| {
+            format!(
+                "{:?} {:?} {}",
+                r.at,
+                r.node,
+                story_cut(&format!("{:?}", r.event), 200)
+            )
+        })
+    };
+    match before.iter().zip(now).position(|(a, b)| a != b) {
+        None => println!(
+            "F|{what}|the same run, {} and {} records",
+            before.len(),
+            now.len()
+        ),
+        Some(at) => println!(
+            "F|{what}|record {at} of {} and {}; both had {}; ONE {}; OTHER {}",
+            before.len(),
+            now.len(),
+            show(at.checked_sub(1).and_then(|at| before.get(at))),
+            show(before.get(at)),
+            show(now.get(at))
+        ),
+    }
+}
+
+/// `range` and every range that the splits of the run made of it.
+fn story_family(records: &[TraceRecord], range: u64) -> BTreeSet<u64> {
+    let mut family = BTreeSet::from([range]);
+    for record in records {
+        if let TraceEvent::RangeSplit { range, right, .. } = record.event {
+            if family.contains(&range) {
+                family.insert(right);
+            }
+        }
+    }
+    family
+}
+
+/// `range` and the ranges that it was split off, up to the first.
+fn story_line(records: &[TraceRecord], range: u64) -> BTreeSet<u64> {
+    let (mut line, mut at) = (BTreeSet::from([range]), range);
+    while let Some(parent) = records.iter().find_map(|record| match record.event {
+        TraceEvent::RangeSplit { range, right, .. } if right == at => Some(range),
+        _ => None,
+    }) {
+        if !line.insert(parent) {
+            break;
+        }
+        at = parent;
+    }
+    line
+}
+
+fn story_facts(what: &str, report: &raft::Report, verdict: &Result<(), String>) {
+    println!("F|{what}|verdict {verdict:?}");
+    println!(
+        "F|{what}|uniform {} last heal {:?} ended {:?} records {} stopped {:?} refused {:?}",
+        report.uniform(),
+        report.last_heal,
+        report.ended,
+        report.records.len(),
+        report.stopped,
+        report.refused
+    );
+    println!(
+        "F|{what}|live {:?} impaired {:?}",
+        report.ranges_with_a_majority_up(),
+        report.impaired_voters()
+    );
+    println!(
+        "F|{what}|from the heal {:?}",
+        report.writes_after_heal_by_starting_range()
+    );
+    println!("F|{what}|by key {:?}", report.writes_after_heal_by_key());
+    println!(
+        "F|{what}|by final range {:?}",
+        report.recoveries_by_final_range()
+    );
+    println!("F|{what}|isolations {:?}", report.isolations);
+    println!(
+        "F|{what}|schedule {}",
+        story_cut(&format!("{:?}", report.schedule), 6000)
+    );
+}
+
+fn story_ops(what: &str, report: &raft::Report) {
+    let from = report.last_heal.as_nanos().saturating_sub(1_000_000_000);
+    for op in &report.history.ops {
+        if op.call.as_nanos() >= from || op.ret.is_none() {
+            println!(
+                "O|{what}|{}|{:?}|client {} seq {}|{}|{}",
+                op.call.as_nanos(),
+                op.ret.map(|ret| ret.as_nanos()),
+                op.process,
+                op.seq,
+                story_cut(&format!("{:?}", op.op), 110),
+                story_cut(&format!("{:?}", op.result), 90)
+            );
+        }
+    }
+}
+
+const STORY_LOW: [&str; 14] = [
+    "WalSegment",
+    "WalSynced",
+    "WalTruncated",
+    "WalSuperseded",
+    "Memtable",
+    "SstWritten",
+    "SstDeleted",
+    "ManifestWritten",
+    "CompactionWritten",
+    "CurrentSwitched",
+    "CheckpointWritten",
+    "OrphanRemoved",
+    "HeadGap",
+    "RangeDescriptorRead",
+];
+const STORY_COARSE: [&str; 38] = [
+    "RaftLeader",
+    "RaftRefused",
+    "RaftReplicaRefused",
+    "RaftServerFailed",
+    "RaftReseed",
+    "RaftFenced",
+    "RaftAdopted",
+    "RaftSnapshot",
+    "RaftSwitchWaited",
+    "RaftConfig",
+    "RaftChangeAccepted",
+    "RaftLearnerRound",
+    "RaftTransfer",
+    "RaftQuorumLost",
+    "RaftRecovered",
+    "RaftMatchStarted",
+    "RaftProgressReset",
+    "RangeCreated",
+    "RangeSplit",
+    "RangeSubsumed",
+    "RangeMerge",
+    "RangeUnfrozen",
+    "RangeRemoved",
+    "RangeReplicaCreated",
+    "RangesRestated",
+    "Rebalance",
+    "Node",
+    "Partition",
+    "Link",
+    "DiskDelaySet",
+    "ClockStarted",
+    "Frames",
+    "WalRecovered",
+    "SstDropped",
+    "OpenRefused",
+    "EngineQuiesced",
+    "ManifestFallback",
+    "FlusherFailed",
+];
+
+/// Whether an event's words name no range, or one of `family`.
+fn story_names(text: &str, family: &BTreeSet<u64>) -> bool {
+    let Some((_, rest)) = text.split_once("range: ") else {
+        return true;
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits
+        .parse::<u64>()
+        .is_ok_and(|range| family.contains(&range))
+}
+
+/// The trace of `family`: the coarse events from the start, everything from `lead` before the last heal on, and the
+/// messages of the family's groups around the window that the bound reads.
+fn story_dump(what: &str, report: &raft::Report, family: &BTreeSet<u64>) {
+    let heal = report.last_heal.as_nanos();
+    let from = heal.saturating_sub(1_500_000_000);
+    let wire = heal.saturating_sub(400_000_000)..heal + 2_600_000_000;
+    let mut carried = BTreeSet::new();
+    for record in &report.records {
+        let at = record.at.as_nanos();
+        match &record.event {
+            TraceEvent::MessageSent {
+                id,
+                from,
+                to,
+                payload,
+                ..
+            } => {
+                if wire.contains(&at) {
+                    for (range, message) in raft::messages_of(payload) {
+                        if family.contains(&range) {
+                            carried.insert(*id);
+                            println!(
+                                "M|{what}|{at}|{id:?}|{from}>{to}|{range}|{}",
+                                story_cut(&format!("{message:?}"), 330)
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            TraceEvent::MessageDelivered { id, .. } => {
+                if carried.contains(id) {
+                    println!("V|{what}|{at}|{id:?}");
+                }
+                continue;
+            }
+            TraceEvent::MessageDropped { id, reason, .. } => {
+                if carried.contains(id) {
+                    println!("X|{what}|{at}|{id:?}|{reason:?}");
+                }
+                continue;
+            }
+            TraceEvent::TaskSpawned { .. }
+            | TraceEvent::TaskPolled { .. }
+            | TraceEvent::TaskCompleted { .. }
+            | TraceEvent::TimeAdvanced { .. } => continue,
+            _ => {}
+        }
+        let text = format!("{:?}", record.event);
+        let coarse = STORY_COARSE.iter().any(|kind| text.starts_with(kind));
+        if STORY_LOW.iter().any(|kind| text.starts_with(kind)) || (at < from && !coarse) {
+            continue;
+        }
+        let client = text.starts_with("Client");
+        if client || story_names(&text, family) {
+            println!(
+                "D|{what}|{at}|{}|n{}|{}",
+                record.decided.as_nanos(),
+                record.node.map_or(0, |node| node.get()),
+                story_cut(&text, 420)
+            );
+        }
+    }
+}
+
+/// How long after the last heal each live range took to complete a write, and the slowest write of each key, where
+/// that is a second or more.
+fn story_tail(report: &raft::Report, verdict: &Result<(), String>) -> Vec<String> {
+    let mut said = Vec::new();
+    if let Err(why) = verdict {
+        said.push(format!("FAILS {}", story_cut(why, 300)));
+    }
+    if !report.uniform() {
+        return said;
+    }
+    said.push("UNIFORM".to_owned());
+    let live = report.ranges_with_a_majority_up();
+    let mut first: BTreeMap<u64, ananke_env::Instant> = BTreeMap::new();
+    for op in report
+        .history
+        .ops
+        .iter()
+        .filter(|op| op.op.is_write() && op.call >= report.last_heal)
+    {
+        let called = first
+            .entry((report.key_range)(op.op.key()))
+            .or_insert(op.call);
+        *called = (*called).min(op.call);
+    }
+    let long = std::time::Duration::from_millis(1000);
+    for (range, took) in report.writes_after_heal_by_starting_range() {
+        if live.contains(&range) && took.is_none_or(|took| took >= long) {
+            said.push(format!(
+                "HEAL range {range} took {took:?} first call {:?} after the heal",
+                first
+                    .get(&range)
+                    .map(|called| called.duration_since(report.last_heal))
+            ));
+        }
+    }
+    for (key, took) in report.writes_after_heal_by_key() {
+        if live.contains(&report.final_range_of(&key)) && took.is_none_or(|took| took >= long) {
+            said.push(format!(
+                "KEY {} took {took:?}",
+                String::from_utf8_lossy(&key)
+            ));
+        }
+    }
+    said
+}
+
+fn story_search(what: &str, count: u64, run: impl Fn(u64) -> Vec<String> + Sync + Send) {
+    let from = story_number("FROM", 0);
+    let found = sweep(count, |n| (from + n, run(from + n)));
+    let mut uniform = 0;
+    for (seed, said) in &found {
+        for line in said {
+            if line == "UNIFORM" {
+                uniform += 1;
+            } else {
+                println!("T|{what}|{seed}|{line}");
+            }
+        }
+    }
+    println!(
+        "T|{what}|runs {} from {from}, uniform {uniform}",
+        found.len()
+    );
+}
+
+#[test]
+fn story_of_the_shard() {
+    let seed = story_number("SEED", 2333);
+    let key = bytes::Bytes::from_static(b"k10");
+    let correct = || (NodeVariants::correct(), RangeVariants::correct());
+    let now = pinned(seed);
+    story_facts("now", &now.checked, &now.check());
+    println!("F|now|driver {:?}", now.driver);
+    println!(
+        "F|now|shard schedule {}",
+        story_cut(&format!("{:?}", now.schedule), 6000)
+    );
+    println!("F|now|last fault healed {:?}", now.last_fault_healed);
+    let (node, range) = correct();
+    let before = pinned_of(seed, before_d231(Variants::default()), node, range);
+    story_facts("before", &before.checked, &before.check());
+    println!("F|before|driver {:?}", before.driver);
+    story_first("before against now", before.records(), now.records());
+    let (node, range) = correct();
+    let one = pinned_of(
+        seed,
+        Variants::default()
+            .with(Variant::JointEntryBesideAnOpenFence)
+            .with(Variant::LostStoreEndsTheOpenRound),
+        node,
+        range,
+    );
+    story_first("rule 1 alone against now", one.records(), now.records());
+    let (node, range) = correct();
+    let others = pinned_of(
+        seed,
+        Variants::default().with(Variant::ConfirmedReadWaitsForSuccess),
+        node,
+        range,
+    );
+    story_first(
+        "rules 2 and 3 alone against before",
+        others.records(),
+        before.records(),
+    );
+    let serving = now.checked.final_range_of(&key);
+    let family = story_line(now.records(), serving);
+    println!("F|now|k10 is served by {serving} at the end, whose line is {family:?}");
+    story_ops("now", &now.checked);
+    story_ops("before", &before.checked);
+    story_dump("now", &now.checked, &family);
+}
+
+#[test]
+fn story_tail_of_the_shard() {
+    let before = story_number("BEFORE", 0) == 1;
+    story_search(
+        if before { "shard before" } else { "shard now" },
+        story_number("COUNT", 10000),
+        |seed| {
+            let cores = if before {
+                before_d231(Variants::default())
+            } else {
+                Variants::default()
+            };
+            let report = pinned_of(
+                seed,
+                cores,
+                NodeVariants::correct(),
+                RangeVariants::correct(),
+            );
+            story_tail(&report.checked, &report.check())
+        },
+    );
 }
