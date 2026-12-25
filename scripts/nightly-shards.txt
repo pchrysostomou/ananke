@@ -81,7 +81,7 @@
 4	engine	0.2	the_seed_42_trace_is_written_for_the_studio	6
 4	echo	0.1	different_seeds_give_different_traces	2
 4	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 5: 7300.2 cpu s
+# shard 5: 7300.3 cpu s
 5	node	5674.1	a_node_that_leaves_a_refused_reads_registration_behind_is_caught_on_the_node	1
 5	node	613.0	a_reseeded_meta_replica_that_votes_is_caught_on_the_sharded_quorum_scenario	1
 5	returning	385.5	a_server_that_takes_any_checkpoint_breaks_the_group_on_random_schedules	4
@@ -97,6 +97,7 @@
 5	shard	0.5	seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_applied_twice	4
 5	shard	0.3	seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands	5
 5	echo	0.1	same_seed_gives_byte_identical_trace	4
+5	ranges	0.1	a_second_loss_names_every_range_and_makes_ranges_0_and_1_again	6
 # shard 6: 7300.2 cpu s
 6	engine	4128.2	an_install_in_two_switches_is_caught	1
 6	engine	1156.6	an_engine_that_releases_a_memtable_before_the_manifest_is_caught	6
