@@ -22,6 +22,8 @@ const AT: (Index, Term) = (30, 2);
 const TAKES: [u64; 2] = [9, 10];
 /// A table is sealed near so many bytes, so a checkpoint here has several.
 const SST_BYTES: u64 = 700;
+/// The leader's engine directory.
+const LEADER_DIR: &str = "/leader";
 /// How many user keys the range holds.
 const KEYS: usize = 24;
 /// More rounds than any stream here has messages. One that goes on longer never ends.
@@ -95,13 +97,26 @@ async fn take<E: Environment>(env: &E, store: &RaftStore<E>, dir: &str, take: u6
     sizes
 }
 
-/// For a first value of 1 to 80 bytes: whether the two takes end a table at another key. Then
-/// the table differs by a whole entry, and else by the byte that the record is longer.
-fn layouts() -> Vec<(usize, bool, [Vec<u64>; 2])> {
+/// Where the tables of the two takes end, for one length of the first key's value.
+#[derive(Clone, Debug)]
+struct Layout {
+    /// Bytes of the first user key's value.
+    first: usize,
+    /// Whether a table of the two takes ends at another key: it differs by a whole entry
+    /// then, and else by the byte that the newer take's record is longer.
+    moved: bool,
+    /// The tables of the older take and of the newer one, each with its size.
+    tables: [Vec<u64>; 2],
+}
+
+/// The layouts for a first value of 1 to 80 bytes. The record holds the directory's whole
+/// path, so each is under a name as long as the one that [`case`] uses.
+fn layouts() -> Vec<Layout> {
     let (found, _) = on_a_node(|env| async move {
         let mut found = Vec::new();
         for first in 1..=80 {
-            let dir = format!("/leader-{first}");
+            let dir = format!("/lead{first:02}");
+            assert_eq!(dir.len(), LEADER_DIR.len());
             let prefix = KeyPrefix::group(R2.get());
             let (store, _) = RaftStore::open_dir(env.clone(), small_tables(&dir), prefix)
                 .await
@@ -111,7 +126,11 @@ fn layouts() -> Vec<(usize, bool, [Vec<u64>; 2])> {
             let newer = take(&env, &store, &dir, TAKES[1]).await;
             let moved = older.len() != newer.len()
                 || older.iter().zip(&newer).any(|(a, b)| a.abs_diff(*b) > 40);
-            found.push((first, moved, [older, newer]));
+            found.push(Layout {
+                first,
+                moved,
+                tables: [older, newer],
+            });
         }
         found
     });
@@ -162,21 +181,23 @@ enum End {
 /// How many messages the older stream had, and how the newer one ended.
 fn case(
     variants: NodeVariants,
-    first: usize,
+    layout: &Layout,
     chunk: usize,
     late: Option<(Late, usize)>,
 ) -> (usize, End) {
+    let layout = layout.clone();
     let (ended, _) = on_a_node(move |env| async move {
         let held = [range()];
         let (mut leader, from, _raft, sent) =
-            task_at(&env, small_tables("/leader"), 7100, R2, &held).await;
+            task_at(&env, small_tables(LEADER_DIR), 7100, R2, &held).await;
         let (mut receiver, to, _local, answered) = task_on(&env, R2, &held).await;
         for task in [&mut leader, &mut receiver] {
             task.variants = variants;
             task.config.snapshot_chunk = chunk;
         }
-        fill(&from, first).await;
-        take(&env, &from, "/leader", TAKES[0]).await;
+        fill(&from, layout.first).await;
+        let older = take(&env, &from, LEADER_DIR, TAKES[0]).await;
+        assert_eq!(older, layout.tables[0]);
         leader.open(R2, FOLLOWER, AT.0, AT.1).await;
         let (mut chunks, mut answers) = (Vec::new(), Vec::new());
         loop {
@@ -197,7 +218,8 @@ fn case(
             leader.due().await;
             arriving(&env, &sent).await;
         }
-        take(&env, &from, "/leader", TAKES[1]).await;
+        let newer = take(&env, &from, LEADER_DIR, TAKES[1]).await;
+        assert_eq!(newer, layout.tables[1]);
         leader.open(R2, FOLLOWER, AT.0, AT.1).await;
         for round in 0..ROUNDS {
             let mut lost = false;
@@ -277,20 +299,20 @@ fn case(
 
 /// Every late message of the older stream at every place of the newer one: the cases, and
 /// those that did not end whole.
-fn every_place(variants: NodeVariants, first: usize, chunk: usize) -> (usize, Vec<(String, End)>) {
-    let (messages, end) = case(variants, first, chunk, None);
-    assert_eq!(
-        end,
-        End::Whole,
-        "nothing late, first value of {first} bytes"
-    );
+fn every_place(
+    variants: NodeVariants,
+    layout: &Layout,
+    chunk: usize,
+) -> (usize, Vec<(String, End)>) {
+    let (messages, end) = case(variants, layout, chunk, None);
+    assert_eq!(end, End::Whole, "nothing late: {layout:?}");
     let mut wrong = Vec::new();
     let mut cases = 0;
     for i in 0..messages {
         for place in 0..messages {
             for late in [Late::Answer(i), Late::AnswerAlone(i), Late::Chunk(i)] {
                 cases += 1;
-                let (_, end) = case(variants, first, chunk, Some((late, place)));
+                let (_, end) = case(variants, layout, chunk, Some((late, place)));
                 if end != End::Whole {
                     wrong.push((format!("{late:?} in front of round {place}"), end));
                 }
@@ -308,8 +330,8 @@ fn count(wrong: &[(String, End)], ended: impl Fn(&End) -> bool) -> usize {
 #[test]
 fn a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key() {
     let layouts = layouts();
-    let moved = layouts.iter().find(|(_, moved, _)| *moved);
-    let same = layouts.iter().find(|(_, moved, _)| !*moved);
+    let moved = layouts.iter().find(|layout| layout.moved);
+    let same = layouts.iter().find(|layout| !layout.moved);
     let (Some(moved), Some(same)) = (moved, same) else {
         panic!("no layout of each kind: {layouts:?}");
     };
@@ -318,19 +340,19 @@ fn a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key(
     let mut lost_by_the_variant = 0;
     for (layout, chunk) in [(moved, 4096), (moved, 300), (same, 4096), (same, 300)] {
         for variants in [NodeVariants::correct(), before] {
-            let (cases, wrong) = every_place(variants, layout.0, chunk);
+            let (cases, wrong) = every_place(variants, layout, chunk);
             let lost = count(&wrong, |end| matches!(end, End::Lost(_)));
             println!(
                 "TAKES| boundary moved: {}, chunk {chunk}, before the rule: {}: {cases} cases, \
                  {lost} lost keys, {} given up, {} never ended; the first ten: {:?}",
-                layout.1,
+                layout.moved,
                 variants == before,
                 count(&wrong, |end| *end == End::GivenUp),
                 count(&wrong, |end| *end == End::Never),
                 &wrong[..wrong.len().min(10)],
             );
             if variants == before {
-                if layout.1 {
+                if layout.moved {
                     lost_by_the_variant += lost;
                 } else {
                     assert_eq!(lost, 0, "one layout, and a key is gone: {wrong:?}");
