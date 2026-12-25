@@ -175,7 +175,8 @@ fn behind_a_long_install(has: Has) {
         let clock = env.clone();
         let slow = async move { clock.clock().sleep(patience * 2).await };
         *lock(&receiver.at_the_switch) = Some(Box::pin(slow));
-        // The other stream begins shortly before the last chunk of the one that is installed.
+        // The other stream begins behind the chunks before the last one of the stream that is
+        // installed, and half of its time is gone when the install begins.
         while !matches!(
             fed.sender.chunk(&env, 700).await.expect("a chunk"),
             Message::InstallSnapshot { done: true, .. }
@@ -184,6 +185,7 @@ fn behind_a_long_install(has: Has) {
             assert_eq!(step, Step::Resume);
         }
         assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (2, 0));
+        env.clock().sleep(patience / 2).await;
         let began = env.clock().now();
         let last = fed.sender.chunk(&env, 700).await.expect("the last chunk");
         receiver.chunk(R2, asker(FOLLOWER), last).await;
@@ -197,12 +199,16 @@ fn behind_a_long_install(has: Has) {
             receiver.job(finish).await;
         }
         assert_eq!(installed(&receiver).await, Some((AT.0, KEYS)));
-        assert!(env.clock().now().duration_since(began) > patience * 2);
+        let took = env.clock().now().duration_since(began);
+        assert!(took >= patience * 2, "{has:?}: the install took {took:?}");
         // One stream takes the slot that the install gave back, and the next one asks for more.
         assert_eq!(first_chunk(&mut receiver, OTHERS[1]).await, (2, 0));
         assert_eq!(first_chunk(&mut receiver, OTHERS[2]).await, (2, 1));
+        // The other half of its time is left to it, and no more.
+        env.clock().sleep(patience / 2).await;
+        assert_eq!(first_chunk(&mut receiver, OTHERS[2]).await, (2, 1));
         assert_eq!(receiver.plan.meters().passed_on, 0);
-        env.clock().sleep(patience).await;
+        env.clock().sleep(Duration::from_millis(1)).await;
         assert_eq!(first_chunk(&mut receiver, OTHERS[2]).await, (2, 0));
     });
     let [lost, next] = [OTHERS[0], OTHERS[2]].map(|range| (range.get(), DEAF.0));
@@ -213,7 +219,9 @@ fn behind_a_long_install(has: Has) {
 /// counts toward no bound of its leader. Once it has a slot again it starts over one time, at its
 /// next chunk or, if that begins a file, when its install is refused for what is missing. Then it
 /// installs. So its leader is one start-over from the bound at which it takes a new snapshot, and
-/// takes none. It is so wherever in the stream the slot was lost.
+/// takes none. It is so wherever in the stream the slot was lost, but for one place. The first
+/// chunk is the whole of the first file, the record of the store's format, and no install on a
+/// node reads that. A stream that had come no further has lost nothing that is missed, and goes on.
 // D-NNN: a slot whose stream stands still goes to one that asks.
 #[test]
 fn a_stream_that_lost_its_slot_starts_over_once_and_installs() {
@@ -237,6 +245,9 @@ fn lost_behind(behind: usize) -> bool {
             }
             assert_eq!(step, Step::Resume);
         }
+        // Behind the first chunk the next one begins the second file.
+        let only_the_record = fed.sender.acknowledged() == (1, 0);
+        assert_eq!(only_the_record, behind == 1);
         env.clock().sleep(longer).await;
         assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (1, 0));
         for _ in 0..5 {
@@ -254,7 +265,8 @@ fn lost_behind(behind: usize) -> bool {
             assert!(matches!(step, Step::Resume | Step::Restart), "{step:?}");
         }
         assert!(ended, "behind chunk {behind} the stream has no end");
-        assert_eq!(fed.counted.restarts, 1, "behind chunk {behind}");
+        let start_overs = u32::from(!only_the_record);
+        assert_eq!(fed.counted.restarts, start_overs, "behind chunk {behind}");
         assert_eq!(installed(&receiver).await, Some((AT.0, KEYS)));
         true
     });

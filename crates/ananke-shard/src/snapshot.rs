@@ -2473,6 +2473,18 @@ mod tests {
         assert_eq!(asks(&mut task, 4, &after(511)), (true, Some(RangeId(2))));
         assert_eq!((task.meters().passed_on, task.meters().waiting), (2, 0));
 
+        // Both have stood still for too long: the older one goes, whichever range it is of.
+        for (first_gets_further, oldest) in [(false, 1), (true, 2)] {
+            let mut task = both_slots_taken(NodeVariants::correct());
+            if first_gets_further {
+                for (held, millis) in [(100, 15), (200, 20)] {
+                    task.holds(RangeId(1), S1, held, after(millis).now);
+                }
+            }
+            let lost = Some(RangeId(oldest));
+            assert_eq!(asks(&mut task, 3, &after(600)), (true, lost));
+        }
+
         let mut kept = both_slots_taken(NodeVariants::of(&[NodeVariant::StuckSlotIsKept]));
         for millis in [501, 3_600_000] {
             assert_eq!(asks(&mut kept, 3, &after(millis)), (false, None));
