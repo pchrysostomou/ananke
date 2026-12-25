@@ -2489,6 +2489,10 @@ mod tests {
         assert!(matches!(landing, Landing::Staged { .. }), "{landing:?}");
         let meters = task.meters();
         assert_eq!((meters.displaced, meters.passed_on), (1, 0));
+        // The next leader's time runs from when it got the slot.
+        assert_eq!(asks(&mut task, 3, &after(1_100)), (true, Some(RangeId(1))));
+        assert_eq!(asks(&mut task, 4, &after(1_100)), (false, None));
+        assert_eq!(asks(&mut task, 4, &after(1_101)), (true, Some(RangeId(2))));
 
         let mut task = both_slots_taken(NodeVariants::correct());
         task.finish(RangeId(2), S1);
@@ -2496,18 +2500,27 @@ mod tests {
     }
 
     /// A stream that is complete keeps its slot for as long as its install takes. If its last
-    /// chunk could not be written it is not complete, and its slot is as any other.
+    /// chunk could not be written it is not complete, and its slot is as any other. The way that
+    /// it goes again then is no step on.
     // D-NNN: a slot whose stream stands still goes to one that asks.
     #[test]
     fn a_stream_whose_install_waits_keeps_its_slot() {
         let mut task = both_slots_taken(NodeVariants::correct());
+        for (held, millis) in [(100, 11), (200, 12)] {
+            task.holds(RangeId(2), S1, held, after(millis).now);
+        }
         for range in [1, 2] {
             let landing = task.on_chunk(RangeId(range), S1, AT, 16, true, &after(20));
             assert!(matches!(landing, Landing::Complete(_)), "{landing:?}");
         }
         assert_eq!(asks(&mut task, 3, &after(3_600_000)), (false, None));
         task.not_begun(RangeId(2), S1);
-        assert_eq!(asks(&mut task, 3, &after(511)), (true, Some(RangeId(2))));
+        for (held, millis) in [(100, 400), (200, 450)] {
+            task.on_chunk(RangeId(2), S1, AT, 16, false, &after(millis));
+            task.holds(RangeId(2), S1, held, after(millis).now);
+        }
+        assert_eq!(asks(&mut task, 3, &after(512)), (false, None));
+        assert_eq!(asks(&mut task, 3, &after(513)), (true, Some(RangeId(2))));
     }
 
     /// A chunk that waits in the node's own queue keeps the slot of its stream, and no other.

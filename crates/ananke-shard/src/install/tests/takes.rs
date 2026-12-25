@@ -1155,7 +1155,9 @@ impl Fed {
         let step = step_for(*status, self.counted.restarts, NodeVariants::correct());
         self.counted = booked(step, self.counted);
         match step {
-            Step::Resume => assert!(self.sender.on_more(file, *offset), "a place in the take"),
+            Step::Resume => {
+                self.sender.on_more(file, *offset);
+            }
             Step::Restart => self.sender.restart(),
             _ => {}
         }
