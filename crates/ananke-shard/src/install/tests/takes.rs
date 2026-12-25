@@ -320,7 +320,7 @@ fn case_of(
             if matches!(now[0], Message::InstallSnapshot { done: true, .. }) {
                 break;
             }
-            receiver.chunk(R2, FOLLOWER, now[0].clone()).await;
+            receiver.chunk(R2, asker(FOLLOWER), now[0].clone()).await;
             let now = arriving(&env, &answered).await;
             assert_eq!(now.len(), 1, "one answer to a chunk");
             leader.response(R2, FOLLOWER, now[0].clone()).await;
@@ -357,7 +357,7 @@ fn case_of(
                     lost = true;
                 }
                 Some((Late::Chunk(i), place)) if place == round => {
-                    receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
+                    receiver.chunk(R2, asker(FOLLOWER), chunks[i].clone()).await;
                 }
                 Some((Late::Restarts { chunk, how, .. }, place)) if place == round => {
                     anew = how.chars().map(|step| (step, chunk)).collect();
@@ -375,7 +375,7 @@ fn case_of(
                             }
                             Event::OwnChunk if !own_chunks.is_empty() => {
                                 let chunk = own_chunks[draws.below(own_chunks.len())].clone();
-                                receiver.chunk(R2, FOLLOWER, chunk).await;
+                                receiver.chunk(R2, asker(FOLLOWER), chunk).await;
                             }
                             Event::OwnAnswer if !own.is_empty() => {
                                 let answer = own[draws.below(own.len())].clone();
@@ -393,7 +393,7 @@ fn case_of(
             }
             for (step, i) in anew {
                 if step == 'c' {
-                    receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
+                    receiver.chunk(R2, asker(FOLLOWER), chunks[i].clone()).await;
                 } else if step == 'x' {
                     let Some((Late::Restarts { gone, .. }, _)) = late else {
                         unreachable!("only a restart deletes files");
@@ -441,7 +441,7 @@ fn case_of(
                 if chunks_lost {
                     continue;
                 }
-                receiver.chunk(R2, FOLLOWER, chunk).await;
+                receiver.chunk(R2, asker(FOLLOWER), chunk).await;
                 // A placeholder's install is made in the task itself, with the last chunk.
                 if has == Has::Replica {
                     let waits = receiver.receiving.get(&(R2, FOLLOWER));
@@ -617,7 +617,7 @@ fn a_chunk_from_the_middle_of_a_file_begins_no_assembly() {
                 done,
                 data: Bytes::from(vec![b'x'; 700]),
             };
-            receiver.chunk(R2, FOLLOWER, chunk).await;
+            receiver.chunk(R2, asker(FOLLOWER), chunk).await;
             let staged = env.fs().read_dir(&dir).await.unwrap_or_default().len();
             for answer in arriving(&env, &answered).await {
                 if let Message::InstallSnapshotResponse { status, offset, .. } = answer {
@@ -677,11 +677,11 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
             receiver.addrs.insert(ServerId(2), at);
             let dir = receiver.plan.staging(R2, FOLLOWER);
             let older = first_of(2, TAKES[0], "000001.sst");
-            receiver.chunk(R2, FOLLOWER, older).await;
+            receiver.chunk(R2, asker(FOLLOWER), older).await;
             match way {
                 "displaced" => {
                     let next = first_of(3, 1, "000001.sst");
-                    receiver.chunk(R2, ServerId(2), next).await;
+                    receiver.chunk(R2, asker(ServerId(2)), next).await;
                     assert_eq!(receiver.plan.meters().displaced, 1);
                 }
                 "started anew" => {
@@ -694,7 +694,7 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
                     let stays = dir.join("stays");
                     env.fs().create_dir_all(&stays).await.expect("a directory");
                     let newer = first_of(2, TAKES[1], "000002.sst");
-                    receiver.chunk(R2, FOLLOWER, newer).await;
+                    receiver.chunk(R2, asker(FOLLOWER), newer).await;
                 }
                 _ => {
                     let decided = receiver.env.decision();
@@ -710,7 +710,7 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
             if let Message::InstallSnapshot { done, .. } = &mut newer {
                 *done = last;
             }
-            receiver.chunk(R2, FOLLOWER, newer).await;
+            receiver.chunk(R2, asker(FOLLOWER), newer).await;
             let more = arriving(&env, &answered).await.iter().any(|answer| {
                 matches!(
                     answer,
@@ -771,7 +771,7 @@ fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
                 for range in ranges {
                     let mut chunk = named(2, TAKES[0]);
                     if last != "the middle of a file" {
-                        receiver.chunk(range, FOLLOWER, chunk).await;
+                        receiver.chunk(range, asker(FOLLOWER), chunk).await;
                         chunk = named(2, TAKES[1]);
                     }
                     if let Message::InstallSnapshot {
@@ -784,7 +784,7 @@ fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
                             _ => {}
                         }
                     }
-                    receiver.chunk(range, FOLLOWER, chunk).await;
+                    receiver.chunk(range, asker(FOLLOWER), chunk).await;
                 }
                 let said = |all: Vec<Message>| -> Vec<SnapshotStatus> {
                     let status = |answer| match answer {
@@ -795,7 +795,7 @@ fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
                 };
                 let old = said(arriving(&env, &answered).await);
                 for range in ranges {
-                    receiver.chunk(range, ServerId(2), named(3, 1)).await;
+                    receiver.chunk(range, asker(ServerId(2)), named(3, 1)).await;
                 }
                 let new = said(arriving(&env, &answered).await);
                 (old, new, receiver.plan.meters())
@@ -845,7 +845,7 @@ fn an_assembly_looks_only_where_something_can_lie() {
         ] {
             let before = env.clock().now();
             let chunk = first_of(2, take, file);
-            receiver.chunk(R2, FOLLOWER, chunk).await;
+            receiver.chunk(R2, asker(FOLLOWER), chunk).await;
             took.push(env.clock().now().duration_since(before));
         }
         took
@@ -1096,3 +1096,132 @@ fn a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key(
     }
     assert!(lost_by_the_variant > 0, "the variant lost no key");
 }
+
+/// One stream of the older take as a leader sends it, each chunk and its answer in the test's
+/// hands. The two counters are those that a leader ends a stream by.
+// D-NNN
+struct Fed {
+    sender: Sender,
+    counted: Counted,
+}
+
+impl Fed {
+    /// The stream's first chunk is outstanding. The leader's store is made here, too.
+    async fn open<E: Environment>(env: &E) -> Self {
+        let prefix = KeyPrefix::group(R2.get());
+        let (store, _) = RaftStore::open_dir(env.clone(), small_tables(LEADER_DIR), prefix)
+            .await
+            .expect("the store opens");
+        fill(&store, 1).await;
+        take(env, &store, LEADER_DIR, TAKES[0]).await;
+        let dir = Path::new(LEADER_DIR).join(crate::snapshot::version_name(R2, AT.0, TAKES[0]));
+        let sender = Sender::open(env, &dir, ServerId(1), AT.0, AT.1, 2).await;
+        Self {
+            sender: sender.expect("the take opens").of_take(TAKES[0]),
+            counted: Counted::default(),
+        }
+    }
+
+    /// Sends the chunk outstanding to `receiver` and does with the answer what a leader does.
+    /// Whether that was the stream's last chunk, and the step that its answer asked for. `spoilt`
+    /// gives a last chunk a file name that is no path, so that it cannot be written.
+    async fn step<E: Environment>(
+        &mut self,
+        env: &E,
+        (receiver, answered): (&mut Task<E>, &Follower<E>),
+        spoilt: bool,
+    ) -> (bool, Step) {
+        let mut chunk = self.sender.chunk(env, 700).await.expect("a chunk");
+        let mut last = false;
+        if let Message::InstallSnapshot { file, done, .. } = &mut chunk {
+            last = *done;
+            if last && spoilt {
+                *file = Bytes::from_static(b"\xff");
+            }
+        }
+        receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+        let answers = arriving(env, answered).await;
+        let [
+            Message::InstallSnapshotResponse {
+                status,
+                file,
+                offset,
+                ..
+            },
+        ] = &answers[..]
+        else {
+            panic!("one answer to one chunk: {answers:?}");
+        };
+        let step = step_for(*status, self.counted.restarts, NodeVariants::correct());
+        self.counted = booked(step, self.counted);
+        match step {
+            Step::Resume => {
+                self.sender.on_more(file, *offset);
+            }
+            Step::Restart => self.sender.restart(),
+            _ => {}
+        }
+        (last, step)
+    }
+
+    /// Goes on until the stream's last chunk has its answer. The steps on the way, that one last.
+    async fn go_on_to_its_last_chunk<E: Environment>(
+        &mut self,
+        env: &E,
+        (receiver, answered): (&mut Task<E>, &Follower<E>),
+        spoilt: bool,
+    ) -> Vec<Step> {
+        let mut steps = Vec::new();
+        for _ in 0..ROUNDS {
+            let (last, step) = self.step(env, (&mut *receiver, answered), spoilt).await;
+            steps.push(step);
+            if last {
+                return steps;
+            }
+        }
+        panic!("the stream has no end: {steps:?}");
+    }
+}
+
+/// Where the receiver's store of the range is, and how many of its keys it has.
+// D-NNN
+async fn installed<E: Environment>(receiver: &Task<E>) -> Option<(Index, usize)> {
+    let store = lock(&receiver.stores).get(&R2).cloned()?;
+    let mut keys = 0;
+    for i in 0..KEYS {
+        let value = store.engine().get(&key(&name(i))).await.expect("a read");
+        keys += usize::from(value.is_some());
+    }
+    Some((store.applied(), keys))
+}
+
+/// The last chunk of a stream cannot be written, and the follower has the leader start over. It
+/// then takes the stream as one that it has nothing of. It says `Installed` once it has installed
+/// the snapshot, and not before. The node before said it to the next chunk, with nothing there,
+/// and to the first chunk of every later stream of that snapshot.
+// D-NNN: a last chunk that could not be written completes nothing (#393).
+#[test]
+fn a_stream_whose_last_chunk_cannot_be_written_is_not_installed_before_it_is_sent_again() {
+    on_a_node(|env| async move {
+        let (mut receiver, _store, _local, answered) =
+            receiver_at(&env, 7000, Has::Placeholder).await;
+        let mut fed = Fed::open(&env).await;
+        let mut steps = fed
+            .go_on_to_its_last_chunk(&env, (&mut receiver, &answered), true)
+            .await;
+        assert_eq!(steps.pop(), Some(Step::Restart), "the last chunk");
+        let chunks = steps.len();
+        assert!(chunks > 2, "a stream of several chunks: {steps:?}");
+        assert_eq!(steps, vec![Step::Resume; chunks], "every chunk before it");
+        assert_eq!(installed(&receiver).await, None);
+
+        let mut again = fed
+            .go_on_to_its_last_chunk(&env, (&mut receiver, &answered), false)
+            .await;
+        assert_eq!(again.pop(), Some(Step::Done), "the last chunk, sent again");
+        assert_eq!(again, vec![Step::Resume; chunks], "every chunk before that");
+        assert_eq!(installed(&receiver).await, Some((AT.0, KEYS)));
+    });
+}
+
+mod slots;
