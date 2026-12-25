@@ -44920,6 +44920,11 @@ snapshot as well (40 of 40, [51834304511](https://github.com/pchrysostomou/anank
 4. **Two slots are never given away.** One is that of a stream that is complete: its install waits, or is being
    made. The other is that of a stream whose next chunk has reached the node and waits in its queue: the node
    was too busy to take it.
+   A stream that is complete always ends, and its slot goes back then. By reading: the task makes an install onto
+   a placeholder at once. For one onto a replica it tells the `raft` task that the stream is ready, and that one
+   answers with the repair, which every way out of the install follows by freeing the slot. If the range is held for
+   something else at that moment, the word waits with the range's other work and is taken when the hold ends
+   (`Node::local`, `replay_held`). If the range has left the node by then, its removal has given its slots back.
 5. **The time that the task spends on an install counts against no stream.** The task takes in nothing meanwhile.
    Rule 4 alone does not cover that. If an answer was lost before the install, only copies of the old chunk wait
    in the queue. The stream gets further only when their answer has gone out and the next chunk has come.
@@ -44928,7 +44933,9 @@ snapshot as well (40 of 40, [51834304511](https://github.com/pchrysostomou/anank
 A stream that lost its slot finds what one finds that never had a slot. It is told `Waiting`, which counts toward
 no bound of its leader. When it gets a slot again its next chunk is from the middle, so it is told once to start
 over (D-226). If that chunk happens to begin a file, it is told so at the stream's end, where the install lacks
-the files before. A leader takes a new snapshot at the third such answer to one stream. To lose a slot a stream must
+the files before. One loss costs no start-over at all: that behind the first chunk. This chunk is the whole of
+the first file, the record of the store's format (D-060), and no install on a node reads it. A leader takes a new
+snapshot at the third such answer to one stream. To lose a slot a stream must
 stand still for longer than its leader goes on unanswered, and a stream that is begun again counts from zero. So
 the loss costs a round and no data, and by itself never a new snapshot.
 
@@ -44960,7 +44967,9 @@ clock. The planner still reads none. It is told the time with each chunk.
 
 ### What holds each rule
 
-OPEN: the runs of the plants (`plants.py` in the work folder makes them).
+Each break was made on its own and turned the test beside it red. The unbroken tree is green in all 512 library
+tests of `ananke-shard` ([51852425424](https://github.com/pchrysostomou/ananke/actions/runs/51852425424)). The breaks ran there, in
+[51849094565](https://github.com/pchrysostomou/ananke/actions/runs/51849094565) and in [51852890689](https://github.com/pchrysostomou/ananke/actions/runs/51852890689).
 
 | Taken out | A test that turns red |
 |---|---|
@@ -44976,6 +44985,8 @@ OPEN: the runs of the plants (`plants.py` in the work folder makes them).
 | **6.** the planner is not told | `a_stream_whose_last_chunk_cannot_be_written_is_not_installed_before_it_is_sent_again` |
 | a removal leaves the slots taken (`Snapshots::forget`) | `a_range_that_leaves_the_node_gives_its_slots_back` |
 | the bound of start-overs | `a_stream_that_lost_its_slot_starts_over_once_and_installs` |
+| **1.** in a whole run, with #395's case | `a_range_comes_back_to_a_node_whose_slots_are_held_for_ranges_that_left_it`, and its pair under `StuckSlotIsKept` |
+| **1.** with #394's case | `a_slot_whose_range_goes_on_by_the_next_leaders_log_goes_to_a_stream_that_asks`, on the real task |
 
 No test held the removal before this decision (1,042 tests).
 
