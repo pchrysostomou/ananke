@@ -2709,8 +2709,13 @@ fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
         let mut raft = r#move::raft_checker();
         raft.extend(ananke_sim::traced(&run.records));
         let said = raft.verdict().err().unwrap_or_default();
-        let refused = "was applied to effect applied on one server and out_of_span on server";
-        if !said.starts_with("state machine safety: ") || !said.contains(refused) {
+        // In the order in which the two replicas applied it.
+        let differ = [
+            "was applied to effect applied on one server and out_of_span on server",
+            "was applied to effect out_of_span on one server and applied on server 4",
+        ];
+        let told = differ.iter().any(|words| said.contains(words));
+        if !said.starts_with("state machine safety: ") || !told {
             return Err(format!(
                 "seed {seed}: of the stale write Raft's checks say {said:?}"
             ));
