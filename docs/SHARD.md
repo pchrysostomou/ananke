@@ -1842,7 +1842,10 @@ majority at the end of the run (RAFT.md:370-377), now asked per range rather tha
 cluster (sim/raft.rs:967-986). After the last fault heals, a client write to every key
 completes within ten maximum election timeouts; today the check takes one minimum over
 every write (sim/raft.rs:990-998), which a wedged range beside a live one would pass, so
-it is asked per key. After the last heal, meta names every key's current descriptor
+it is asked per key. Each range also has to complete its first write within that time of
+the heal (D-076). Where the clients ask for it late, and the range answers until then,
+the time runs from the asking (D-NNN).
+After the last heal, meta names every key's current descriptor
 within a bound, which asks nothing of a right half §5's second exception has left with
 no possible majority (PROPOSED D-113 §6, #220; a voter quarantined under D-130's rule counted
 as unable to vote there beside a placeholder, D-142, and so a voter of the third or the fourth
