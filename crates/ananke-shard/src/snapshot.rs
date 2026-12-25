@@ -2106,6 +2106,24 @@ mod tests {
         assert_eq!(buggy.meters().displaced, 0);
     }
 
+    /// A slot has the term of the last chunk that came for it, also where nothing of that chunk
+    /// is staged. So a leader that leads again keeps its slot against a late chunk of the leader
+    /// between its two terms, and gives it to the next one.
+    // D-NNN: a slot remembers the term of its leader.
+    #[test]
+    fn a_slot_has_the_term_of_the_last_chunk_that_came_for_it() {
+        let at = |term| Identity { term, ..AT };
+        let mut task = Snapshots::new("/n1", ME, 1, NodeVariants::correct());
+        task.host(R1, spans(R1));
+        task.on_chunk(R1, S1, at(4), 16, false);
+        let again = task.on_chunk(R1, S1, at(6), 16, false);
+        assert!(matches!(again, Landing::Restarted { .. }), "{again:?}");
+        let late = task.on_chunk(R1, S2, at(5), 16, false);
+        assert_eq!(late, Landing::Waiting { ahead: 0 });
+        let next = task.on_chunk(R1, S2, at(7), 16, false);
+        assert!(matches!(next, Landing::Staged { .. }), "{next:?}");
+    }
+
     #[test]
     fn a_resent_last_chunk_installs_once() {
         // A chunk unanswered for half a minimum election timeout is resent
