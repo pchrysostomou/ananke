@@ -2,7 +2,7 @@
 use ananke_env::TraceEvent as T;
 use ananke_raft::{core::Variants, trial};
 use ananke_shard::{range_variant::RangeVariants, variant::NodeVariants};
-use ananke_sim::raft::{Cluster, HOLD_MS, Report, TimerResets};
+use ananke_sim::raft::{Cluster, Report, TimerResets};
 use ananke_sim::{membership, shard, sweep};
 use std::collections::BTreeMap;
 
