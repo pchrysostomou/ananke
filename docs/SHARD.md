@@ -3176,6 +3176,9 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   the replayed split, and the move begun again (§10).
 - `sim/split.rs` (iii), with `Fault::CrashSplitting` on stream `split-crash`, which first
   moves P onto nodes 2 to 4 (§10).
+- `sim/split/restated.rs`: P's leader crashes between the sync of a split's batch and the trace
+  of the split, with both followers down, and comes back to vote in the right half and to tell
+  the meta range of the left one, which checks 20 and 16 have to let pass (D-232).
 
 **Entry criteria.** Q34: `sim/membership.rs` crosses the snapshot threshold, issue #46,
 resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 approved.
