@@ -94,8 +94,7 @@ use std::time::Duration;
 use ananke_env::moirae::Export;
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
 use ananke_env::{
-    Clock, DropReason, Either, Environment, Instant, MessageId, Network, NodeId, Socket,
-    TraceEvent, race,
+    Clock, DropReason, Either, Environment, Instant, Network, NodeId, Socket, TraceEvent, race,
 };
 use ananke_raft::apply::Command;
 use ananke_raft::client::{Reply, Request};
@@ -112,9 +111,8 @@ use ananke_shard::variant::NodeVariants;
 
 use crate::lin::{self, History};
 use crate::raft::{
-    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, Judged, LIVENESS_TIMEOUTS,
-    OP_TIMEOUT, SLICE, TICK, WRITE_TIMEOUT, admin_addr, client_on, election_max, leader_of_range,
-    server_addr, server_of,
+    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, Judged, LIVENESS_TIMEOUTS, SLICE,
+    TICK, admin_addr, client_on, election_max, leader_of_range, server_addr, server_of,
 };
 
 /// The raft sweep's snapshot threshold, which the membership servers run too, so that
@@ -769,16 +767,6 @@ pub struct Report {
     pub clients: ClientStats,
 }
 
-/// One client operation that says something of its range ([`Report::heard_after_heal_of`]).
-// D-222
-#[derive(Clone, Copy, Debug)]
-struct Heard {
-    /// Whether it is a write.
-    write: bool,
-    /// Whether it returned.
-    returned: bool,
-}
-
 impl Report {
     /// The trace as moirae JSONL, written from [`Report::records`] under the run's
     /// header now, when it is asked for, rather than at the end of every run; the
@@ -903,7 +891,7 @@ impl Report {
     ///
     /// This is what makes "no write of the range completed after the heal" evidence of a
     /// wedge. The network here drops a twentieth of the messages. A client that gets no answer
-    /// to a write does not send it again, and gives it up after [`WRITE_TIMEOUT`]. And a run
+    /// to a write does not send it again, and gives it up after [`raft::WRITE_TIMEOUT`]. And a run
     /// can ask a range for a single write after the heal. Seed 4088 did: the network lost the
     /// request, range 2 went on answering reads, and the clause called the range wedged
     /// (nightly 51762051463, the only failure of ten thousand). A write whose client still
@@ -931,72 +919,21 @@ impl Report {
     #[must_use]
     pub fn operations_after_heal_of(&self, range: u64) -> (usize, usize) {
         let heard = self.heard_after_heal_of(range);
-        (heard.len(), heard.iter().filter(|it| it.returned).count())
+        let returned = heard.iter().filter(|it| it.returned.is_some()).count();
+        (heard.len(), returned)
     }
 
-    /// The operations of `range` asked for at or after the last heal that say something of it.
-    /// One that returned does. So does one of which a request was delivered to a server, if
-    /// its client's wait for it ([`WRITE_TIMEOUT`], or [`OP_TIMEOUT`] for a read) was over
-    /// before the run ended.
+    /// The operations of `range` asked for at or after the last heal that say something of it
+    /// ([`raft::heard`]).
     ///
-    /// A request that was dropped says nothing of the servers: the network lost it, cut the
-    /// link or let no frame of that length through, or the client's own send queue was full.
-    /// The one drop that does, for a server that is not there, fails the run by itself
-    /// ([`Report::gone_after_heal`]).
+    /// A request that was dropped says nothing of the servers. The one drop that does, for a
+    /// server that is not there, fails the run by itself ([`Report::gone_after_heal`]).
     // D-222
-    fn heard_after_heal_of(&self, range: u64) -> Vec<Heard> {
+    fn heard_after_heal_of(&self, range: u64) -> Vec<raft::Heard> {
         let key_range = self.cluster.key_range();
-        let end = self.records.last().map_or(self.last_heal, |r| r.at);
-        // Each operation, by its client and its own number: whether it is a write, and whether
-        // its client's wait was over at the end.
-        let mut asked: BTreeMap<(u64, u64), (bool, bool)> = BTreeMap::new();
-        let mut sends: BTreeMap<(u64, u64), u64> = BTreeMap::new();
-        let mut under_way: BTreeMap<MessageId, (u64, u64)> = BTreeMap::new();
-        let mut heard: BTreeMap<(u64, u64), Heard> = BTreeMap::new();
-        for record in &self.records {
-            match &record.event {
-                TraceEvent::ClientInvoke { client, seq, op }
-                    if record.at >= self.last_heal && key_range(op.key()) == range =>
-                {
-                    let write = op.is_write();
-                    let wait = if write { WRITE_TIMEOUT } else { OP_TIMEOUT };
-                    asked.insert((*client, *seq), (write, record.at + wait < end));
-                }
-                TraceEvent::ClientSend {
-                    client,
-                    seq,
-                    invoked,
-                    ..
-                } if asked.contains_key(&(*client, *invoked)) => {
-                    sends.insert((*client, *seq), *invoked);
-                }
-                TraceEvent::MessageSent {
-                    id, from, payload, ..
-                } if server_of(*from).is_none() => {
-                    if let Some(request) = self.cluster.decode_request(payload.clone())
-                        && let Some(invoked) = sends.get(&(request.client, request.seq))
-                    {
-                        under_way.insert(*id, (request.client, *invoked));
-                    }
-                }
-                TraceEvent::MessageDelivered { id, .. } => {
-                    if let Some(operation) = under_way.get(id)
-                        && let (write, true) = asked[operation]
-                    {
-                        let returned = false;
-                        heard.entry(*operation).or_insert(Heard { write, returned });
-                    }
-                }
-                TraceEvent::ClientReturn { client, seq, .. } => {
-                    if let Some((write, _)) = asked.get(&(*client, *seq)) {
-                        let (write, returned) = (*write, true);
-                        heard.insert((*client, *seq), Heard { write, returned });
-                    }
-                }
-                _ => {}
-            }
-        }
-        heard.into_values().collect()
+        raft::heard(&self.records, self.cluster, self.last_heal, |key| {
+            key_range(key) == range
+        })
     }
 
     /// The first server that a message did not find after the last heal, and when: no socket was
@@ -2393,12 +2330,13 @@ mod tests {
     //! refusal at any tier, so neither the fold's bounds nor the refusal clause is
     //! held by a sweep; both are held here.
 
+    use ananke_env::MessageId;
     use ananke_raft::core::Variant;
     use ananke_raft::node::SINGLE_GROUP;
     use ananke_shard::range_variant::RangeVariant;
 
     use super::*;
-    use crate::raft::client_addr;
+    use crate::raft::{OP_TIMEOUT, WRITE_TIMEOUT, client_addr};
 
     fn at(millis: u64) -> Instant {
         Instant::from_nanos(millis * 1_000_000)
@@ -3037,10 +2975,11 @@ mod tests {
     /// before it, this was the only range that completed no write after the heal.
     ///
     /// The nodes run as they did when the seed was found, which is what
-    /// `EntryLeavesOutAddresses` keeps. Since D-223 a leader asks range 0 about servers 4 and
-    /// 5 before they join, so every run of this scenario is another one, and none of a hundred
-    /// thousand uniform ones has such a range.
-    // D-222: a write that no server heard is no evidence. D-223: the run as it was found.
+    /// `EntryLeavesOutAddresses` and `UnroutedAnswerDropped` keep. Since D-223 a leader asks
+    /// range 0 about servers 4 and 5 before they join, so every run of this scenario is another
+    /// one, and none of a hundred thousand uniform ones has such a range. Since D-230 servers 4
+    /// and 5 answer a leader that they have no address of.
+    // D-222: a write that no server heard is no evidence. D-223, D-230: the run as it was found.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
         const RANGE: u64 = 2;
@@ -3049,7 +2988,10 @@ mod tests {
             4088,
             Variant::Correct,
             NodeVariants::correct(),
-            RangeVariants::of(&[RangeVariant::EntryLeavesOutAddresses]),
+            RangeVariants::of(&[
+                RangeVariant::EntryLeavesOutAddresses,
+                RangeVariant::UnroutedAnswerDropped,
+            ]),
         );
         assert!(report.uniform(), "seed 4088 is uniformly scheduled");
         let key_range = Cluster::Node.key_range();
