@@ -288,6 +288,7 @@ fn seeds() -> (u64, u64) {
 #[test]
 fn main_and_new_on_the_same_histories() {
     let (base, count) = seeds();
+    let (base, count) = (base * 5, count * 5);
     let lines = std::sync::Mutex::new(BTreeMap::<String, (u64, Vec<(u64, String)>)>::new());
     let next = std::sync::atomic::AtomicU64::new(0);
     std::thread::scope(|s| {
