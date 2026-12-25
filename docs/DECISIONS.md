@@ -1242,7 +1242,7 @@ the next open adopts the staged store. A refused server binds in re-seed mode,
 answers every AppendEntries with a rejection asking from index 1, and is
 quarantined for good on the store the install builds (D-035).
 
-**Amended by D-NNN.** The number of the take is part of the stream's identity too.
+**Amended by D-226.** The number of the take is part of the stream's identity too.
 
 The invariants fold `RaftSnapshot` as a per-server floor standing in for the
 committed prefix: log matching compares at the boundary only what both sides
@@ -2281,7 +2281,7 @@ cost is one more install where the leader compacted past the pinned index while
 the stream ran: the follower installs the older snapshot, is found below the
 prefix, and is fed the newer one.
 
-**Amended by D-NNN.** It can now: the identity names the take. A new stream of a new take met the danger that
+**Amended by D-226.** It can now: the identity names the take. A new stream of a new take met the danger that
 is described here for a change of versions within a stream.
 
 *Deletion.* `snapshot::sweep_versions` deletes every version that is neither the
@@ -2371,7 +2371,7 @@ events. Round-robin over one stream at a time: a stream that never ends still
 starves the rest, and RAFT.md §3 gives the task no reason to hold one back.
 Directory removal in the filesystem model: D-024's decision, out of scope.
 
-**Amended by D-NNN.** The take's number is carried now, for another reason than the one weighed here. A stream
+**Amended by D-226.** The take's number is carried now, for another reason than the one weighed here. A stream
 still stays with its take.
 
 **Consequences.** Three trace events (`RaftSnapshotDeleted`,
@@ -39055,7 +39055,7 @@ The node was searched for a list or a record that is older than what it decides 
 
 The last two are not repaired here. They are points 1 and 2 of [#373](https://github.com/pchrysostomou/ananke/issues/373).
 
-**Amended by D-NNN.** The second of them is repaired: a node empties the staging directory before an assembly
+**Amended by D-226.** The second of them is repaired: a node empties the staging directory before an assembly
 begins in it. Under `SharedSnapshotDir` a stream without its table is refused now, where it installed the older
 table that a crash had left. Seed 1684 of D-216 shows that, and runs as it was found.
 
@@ -43926,7 +43926,7 @@ a_node_that_starts_again a_later_start a_second_loss` and `cargo test --profile 
 
 ---
 
-## D-NNN — A snapshot stream is known by its take as well, and a node begins every assembly in an empty directory (RAFT.md §1; SHARD.md §11; #381; amends D-030, D-043 and D-217; decided under the owner's delegation)
+## D-226 — A snapshot stream is known by its take as well, and a node begins every assembly in an empty directory (RAFT.md §1; SHARD.md §11; #381; amends D-030, D-043 and D-217; decided under the owner's delegation)
 
 **Decided 2026-12-25** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).

@@ -709,7 +709,7 @@ pub struct Sender {
     pub term: Term,
     /// The mark of the take that is streamed, part of the identity as well; 0 until
     /// [`of_take`](Self::of_take) names one.
-    // D-NNN: a stream is known by its take as well.
+    // D-226: a stream is known by its take as well.
     pub take: u32,
     dir: PathBuf,
     /// The checkpoint's files in directory order, each with its size.
@@ -779,7 +779,7 @@ impl Sender {
 
     /// The same stream, whose every chunk says that it is of the take numbered `take`: the
     /// receiver then takes no file of another take at this index and term for one of this.
-    // D-NNN: a stream is known by its take as well.
+    // D-226: a stream is known by its take as well.
     #[must_use]
     pub fn of_take(mut self, take: u64) -> Self {
         self.take = take_mark(take);
@@ -1240,7 +1240,7 @@ pub struct Staged {
 
 impl Staged {
     /// What an answer to this stream echoes of it.
-    // D-NNN: a stream is known by its take as well.
+    // D-226: a stream is known by its take as well.
     #[must_use]
     pub const fn echoed(&self) -> Echoed {
         (self.last_index, self.last_term, self.take)
@@ -1322,7 +1322,7 @@ impl<E: Environment> Assembler<E> {
     /// part of it because two takes at one index and term can hold other files, and
     /// other contents under one name: a receiver that took the second's chunks for the
     /// first's would answer with a place that the second does not have, for ever, or
-    /// install a store of files that never stood together (D-NNN). A
+    /// install a store of files that never stood together (D-226). A
     /// duplicate or out-of-order chunk is answered with where the stream stands,
     /// which is what lets the sender resume after loss.
     ///
@@ -1353,7 +1353,7 @@ impl<E: Environment> Assembler<E> {
                 && s.term == term
                 && s.last_index == last_index
                 && s.last_term == last_term
-                // D-NNN: a stream is known by its take as well.
+                // D-226: a stream is known by its take as well.
                 && s.take == take
         });
         if !matches {
@@ -1633,7 +1633,7 @@ impl<E: Environment> Assembler<E> {
 
 /// The size of a checkpoint's file, where a frame can name it. A longer file is refused as
 /// the stream opens, and never sent under a size that was cut.
-// D-NNN: the bits above a size carry the take's mark.
+// D-226: the bits above a size carry the take's mark.
 fn nameable(size: u64) -> io::Result<u64> {
     if size < SIZE_LIMIT {
         Ok(size)
@@ -1644,7 +1644,7 @@ fn nameable(size: u64) -> io::Result<u64> {
 
 /// What an answer echoes of its stream's identity: the snapshot's last index, that
 /// entry's term, and the mark of the take. The sender knows by it which of its streams the
-/// answer is to (D-NNN).
+/// answer is to (D-226).
 pub type Echoed = (Index, Term, u32);
 
 /// The receiver's acknowledgement of a chunk, ready to send.
@@ -1751,7 +1751,7 @@ mod tests {
     type Table = Vec<(Bytes, u64, Value)>;
 
     /// A file is refused from 2^40 bytes on, and one byte less is named whole.
-    // D-NNN: the bits above a size carry the take's mark.
+    // D-226: the bits above a size carry the take's mark.
     #[test]
     fn a_file_that_no_frame_can_name_is_refused() {
         assert_eq!(nameable(SIZE_LIMIT - 1).expect("it fits"), SIZE_LIMIT - 1);
@@ -1762,7 +1762,7 @@ mod tests {
     }
 
     /// Every answer to a chunk echoes the identity of the chunk's stream.
-    // D-NNN: a stream is known by its take as well.
+    // D-226: a stream is known by its take as well.
     #[test]
     fn every_answer_echoes_its_streams_identity() {
         let at: Echoed = (30, 2, 7);

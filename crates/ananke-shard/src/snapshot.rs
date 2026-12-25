@@ -249,13 +249,13 @@ pub struct Identity {
     pub last_term: Term,
     /// The mark of the take that the stream is of
     /// ([`take_mark`](ananke_raft::message::take_mark)), or 0 where nothing says it.
-    // D-NNN: a stream is known by its take as well.
+    // D-226: a stream is known by its take as well.
     pub take: u32,
 }
 
 impl Identity {
     /// What an answer to this stream echoes of it.
-    // D-NNN: a stream is known by its take as well.
+    // D-226: a stream is known by its take as well.
     #[must_use]
     pub const fn echoed(&self) -> (Index, Term, u32) {
         (self.last_index, self.last_term, self.take)
@@ -472,7 +472,7 @@ pub struct Streams {
 
 impl Landing {
     /// The directory that the chunk is to be staged into, where it is to be staged at all.
-    // D-NNN: an assembly begins with an empty directory.
+    // D-226: an assembly begins with an empty directory.
     #[must_use]
     pub fn stages_into(&self) -> Option<&Path> {
         match self {
@@ -500,7 +500,7 @@ struct Assembly {
     at: Option<Identity>,
     /// The term of the last chunk that came for this slot: the term of the leader that holds
     /// it. It outlives a start-over, since the leader keeps the slot then with nothing staged.
-    // D-NNN: a slot remembers the term of its leader.
+    // D-226: a slot remembers the term of its leader.
     term: Option<Term>,
     staged: usize,
     /// The identity this assembly has already completed an install for, until the
@@ -811,7 +811,7 @@ impl Snapshots {
 
     /// Whether a stream to this (range, follower) is running at this identity, of this
     /// take or of another: a stream stays with the take it opened (D-043), and a newer take
-    /// at its index is no reason for a second stream beside it (PROPOSED D-086, D-NNN).
+    /// at its index is no reason for a second stream beside it (PROPOSED D-086, D-226).
     #[must_use]
     pub fn is_streaming(&self, range: RangeId, to: ServerId, at: Identity) -> bool {
         self.sending.get(&(range, to)).is_some_and(|running| {
@@ -1018,7 +1018,7 @@ impl Snapshots {
     /// the task no longer holds, and nobody can say of which: a restart of the node forgets the
     /// streams and leaves their files. So the node empties the directory before it stages the
     /// chunk, unless it knows that nothing lies there.
-    // D-NNN: an assembly begins with an empty directory.
+    // D-226: an assembly begins with an empty directory.
     #[must_use]
     pub fn begins(&self, range: RangeId, from: ServerId) -> bool {
         self.receiving
@@ -1028,7 +1028,7 @@ impl Snapshots {
 
     /// Puts the assembly of (range, `from`) back to where no chunk has landed, in the slot
     /// that it has: the chunk that was to begin it was not staged.
-    // D-NNN: an assembly begins with an empty directory.
+    // D-226: an assembly begins with an empty directory.
     pub(crate) fn not_begun(&mut self, range: RangeId, from: ServerId) {
         let key = self.key(range, from);
         if let Some(assembly) = self.receiving.get_mut(&key) {
@@ -1172,7 +1172,7 @@ impl Snapshots {
     /// An assembly that started over has nothing staged and holds its slot all the same, so
     /// the term is the slot's. The node of before asked what was staged: such a slot gave way
     /// to nobody, and a leader that was gone held it for good.
-    // D-NNN: a slot remembers the term of its leader.
+    // D-226: a slot remembers the term of its leader.
     fn superseded(&self, key: (RangeId, ServerId), at: Identity) -> Option<(RangeId, ServerId)> {
         let as_before = self.variants.contains(NodeVariant::StreamOfNoTake);
         self.receiving
@@ -1618,7 +1618,7 @@ mod tests {
         // And it is only running where one is: not at another identity, not to a
         // follower nothing was started to, and not after the stream ends.
         assert!(!correct.is_streaming(R1, S3, LATER), "another identity");
-        // D-NNN: a stream stays with the take it opened, and a newer take of its snapshot is
+        // D-226: a stream stays with the take it opened, and a newer take of its snapshot is
         // no reason for a second stream beside it.
         let anew = Identity { take: 1, ..AT };
         assert!(

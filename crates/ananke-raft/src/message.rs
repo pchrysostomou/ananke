@@ -168,7 +168,7 @@ pub enum Message {
         /// The take that the files are of, as [`take_mark`] gives its number; 0 from a
         /// leader that does not say it. Two takes at one index and term can hold other
         /// files, and other contents under one name.
-        // D-NNN: a stream is known by its take as well.
+        // D-226: a stream is known by its take as well.
         take: u32,
         /// The name of the file this chunk belongs to.
         file: Bytes,
@@ -192,7 +192,7 @@ pub enum Message {
         /// The snapshot's last term, echoed.
         last_term: Term,
         /// The stream's take, echoed.
-        // D-NNN: a stream is known by its take as well.
+        // D-226: a stream is known by its take as well.
         take: u32,
         /// The file the receiver expects data for next.
         file: Bytes,
@@ -835,7 +835,7 @@ impl Frame {
 /// size. The 24 bits above them carry the mark of the take, so no frame is longer than it
 /// was without it: the simulator writes a frame at a modelled rate, and a longer one would
 /// move the schedule of every run with a stream.
-// D-NNN: a stream is known by its take as well.
+// D-226: a stream is known by its take as well.
 const SIZE_BITS: u32 = 40;
 
 /// A file of a snapshot's stream is shorter than this, 2^40 bytes: no frame can name a
@@ -845,7 +845,7 @@ pub const SIZE_LIMIT: u64 = 1 << SIZE_BITS;
 /// What the frames of a stream say of the take numbered `take`: its last 24 bits. Two
 /// takes at one index and term have the same mark only where 16,777,216 takes, or a
 /// multiple of that, lie between them.
-// D-NNN: a stream is known by its take as well.
+// D-226: a stream is known by its take as well.
 #[must_use]
 pub fn take_mark(take: u64) -> u32 {
     unmarked(take << SIZE_BITS).1
@@ -1434,9 +1434,9 @@ mod tests {
 
     /// The take's mark goes round beside the largest size, in a frame as long as one that
     /// says no take, and the two frames differ in three bytes alone: the upper ones of the
-    /// size. A frame of a build before D-NNN has zeros there, so it is read as one that says
+    /// size. A frame of a build before D-226 has zeros there, so it is read as one that says
     /// no take, and a frame that says none is that build's, byte for byte.
-    // D-NNN: a stream is known by its take as well.
+    // D-226: a stream is known by its take as well.
     #[test]
     fn a_takes_mark_goes_round_in_the_three_bytes_above_a_size() {
         for (kind, none) in of_a_take(0).into_iter().enumerate() {

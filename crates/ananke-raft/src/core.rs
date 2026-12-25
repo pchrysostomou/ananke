@@ -280,11 +280,11 @@ pub enum Variant {
     // D-215: a leader takes nothing from an answer to an append of an earlier term.
     AnswerToAnEarlierTermCounts,
     /// A snapshot stream does not say which take it is of, in its chunks or in the answers
-    /// to them: the server before D-NNN. A receiver that holds a part of one take goes on
+    /// to them: the server before D-226. A receiver that holds a part of one take goes on
     /// with the files of the next at the same index and term. Where the next has no file
     /// of the name that the receiver is at, the stream never ends; where one name stands
     /// for two contents, the receiver can install a store that lacks keys.
-    // D-NNN: a stream is known by its take as well.
+    // D-226: a stream is known by its take as well.
     StreamOfNoTake,
 }
 

@@ -41,9 +41,9 @@ fn same_seed_gives_byte_identical_trace() {
 /// It was `63099038ab531265` until the batch of D-209 to D-220. The first record that differs
 /// is at 2.869 s: server 1, a leader that had just stepped down, campaigned at its next tick,
 /// and waits for an election timeout now (D-219). D-212 and D-215 move the run further.
-/// It was `27d69a7de32d2221` until D-NNN: the chunks of a snapshot's stream and the answers
+/// It was `27d69a7de32d2221` until D-226: the chunks of a snapshot's stream and the answers
 /// to them name their take, and the studio's decoding shows it. No record moved.
-// D-NNN: the value with the take in the decoding.
+// D-226: the value with the take in the decoding.
 // D-221: the value after D-212, D-215 and D-219.
 // D-105: seed 42's one-group trace asserted, not only written (#97).
 const SEED_42_BODY_HASH: &str = "2498307871ef924b";

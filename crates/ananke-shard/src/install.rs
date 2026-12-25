@@ -1008,7 +1008,7 @@ struct Inbound {
 
 /// In which staging directories something may lie. Those an assembly empties before it begins,
 /// and for the others it makes no file operation.
-// D-NNN: an assembly begins with an empty directory.
+// D-226: an assembly begins with an empty directory.
 struct Stagings {
     /// Whether something may lie there, for each directory that the engine's open found, that
     /// the task staged a chunk into, or that it emptied.
@@ -1069,7 +1069,7 @@ pub struct Task<E: Environment> {
     snaps: Queue<SnapJob>,
     sending: BTreeMap<(RangeId, ServerId), Outbound>,
     receiving: BTreeMap<(RangeId, ServerId), Inbound>,
-    // D-NNN: an assembly begins with an empty directory.
+    // D-226: an assembly begins with an empty directory.
     stagings: Stagings,
     /// The streams refused under the overlap rule, waiting out a minimum election
     /// timeout before their range's core may ask for them again (SHARD.md §5, Q27).
@@ -1607,7 +1607,7 @@ impl<E: Environment> Task<E> {
             Ok(Some(dir)) => dir,
             _ => return self.retake(range, to),
         };
-        // D-NNN: a stream is known by its take as well, which its directory's name says. The
+        // D-226: a stream is known by its take as well, which its directory's name says. The
         // variant's streams do not say it, which is the node as it was, on both ends.
         let take = if self.variants.contains(NodeVariant::StreamOfNoTake) {
             0
@@ -1721,7 +1721,7 @@ impl<E: Environment> Task<E> {
         else {
             return;
         };
-        // D-NNN: every answer names the stream of its chunk, the take included.
+        // D-226: every answer names the stream of its chunk, the take included.
         let echoed = (last_index, last_term, take);
         let store = lock(&self.stores).get(&range).cloned();
         // A placeholder's stream (SHARD.md §5, Q22): the node holds no replica of the
@@ -1794,13 +1794,13 @@ impl<E: Environment> Task<E> {
             term,
             last_index,
             last_term,
-            // D-NNN: a stream is known by its take as well.
+            // D-226: a stream is known by its take as well.
             take,
         };
         let bytes = data.len();
         let begins = self.plan.begins(range, from);
         let landing = self.plan.on_chunk(range, from, at, bytes, done);
-        // D-NNN: an assembly begins with the first byte of a file and in an empty directory.
+        // D-226: an assembly begins with the first byte of a file and in an empty directory.
         // What may lie there is of a stream that this task no longer holds: one from before the
         // node's restart, which the task forgets and the disk does not, one whose assembly was
         // displaced or abandoned, or one whose files could not be cleared. It can be another
@@ -1876,7 +1876,7 @@ impl<E: Environment> Task<E> {
                 self.answer(range, from, answer, incarnation()).await;
             }
             Landing::Restarted { dir, .. } => {
-                // What stays after an error goes where the assembly begins anew (D-NNN).
+                // What stays after an error goes where the assembly begins anew (D-226).
                 let _ = self.empty(&dir).await;
                 self.receiving.insert((range, from), Inbound::default());
                 self.start_over(range, from, StartOver::Identity, held_term(), echoed)
@@ -1947,7 +1947,7 @@ impl<E: Environment> Task<E> {
             // An answer to a stream this node is no longer sending: stale.
             return;
         }
-        // D-NNN: a stream is known by its take as well. What an answer to a stream of
+        // D-226: a stream is known by its take as well. What an answer to a stream of
         // another take says of its place or its files is nothing about this stream's. That
         // the snapshot is installed is true whichever take it came from.
         if out.sender.take != take && status != SnapshotStatus::Installed {
@@ -3052,7 +3052,7 @@ impl<E: Environment> Task<E> {
         offset: u64,
         data: &Bytes,
     ) -> io::Result<()> {
-        // D-NNN: before the write, since one that fails can leave a file.
+        // D-226: before the write, since one that fails can leave a file.
         self.stagings.known.insert(dir.to_path_buf(), true);
         let fs = self.env.fs();
         fs.create_dir_all(dir).await?;
@@ -3085,7 +3085,7 @@ impl<E: Environment> Task<E> {
 
     /// Empties one staging directory. Where that fails, the next assembly in it empties it
     /// first, or begins not at all.
-    // D-NNN: an assembly begins with an empty directory.
+    // D-226: an assembly begins with an empty directory.
     async fn empty(&mut self, dir: &Path) -> io::Result<()> {
         self.clear(dir).await?;
         self.stagings.known.insert(dir.to_path_buf(), false);
@@ -3593,12 +3593,12 @@ pub(crate) mod tests {
     use super::*;
 
     /// Two takes at one index, and a late message of the older one's stream.
-    // D-NNN
+    // D-226
     mod takes;
 
     /// The mark of the take that every stream of these tests is of, so that an answer that
     /// names no take is seen.
-    // D-NNN
+    // D-226
     const TAKE: u32 = 7;
     const R2: RangeId = RangeId(2);
     const R5: RangeId = RangeId(5);
@@ -4491,7 +4491,7 @@ pub(crate) mod tests {
 
     /// [`task_on`], with its engine under `config` and its socket at `port`: the socket handed
     /// back is three ports above it. A test that needs both ends of a stream builds two.
-    // D-NNN
+    // D-226
     async fn task_at<E: Environment>(
         env: &E,
         config: ananke_storage::EngineConfig,
@@ -4565,7 +4565,7 @@ pub(crate) mod tests {
             .into_iter()
             .find_map(|tagged| match tagged.frame.message {
                 Message::InstallSnapshotResponse { status, take, .. } => {
-                    // D-NNN: the sender drops an answer that names another take than its
+                    // D-226: the sender drops an answer that names another take than its
                     // stream's, so a stream whose answers do not echo it never ends.
                     assert_eq!(take, TAKE, "{status:?} names the take of its chunk");
                     Some(status)

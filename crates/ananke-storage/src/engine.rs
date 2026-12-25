@@ -1974,7 +1974,7 @@ impl<E: Environment> Engine<E> {
     /// anything: the engine's own files, and what its caller keeps beside them. The open lists
     /// the directory in any case, so a caller that asks what a crash left there needs no
     /// listing of its own.
-    // D-NNN: an assembly begins with an empty directory.
+    // D-226: an assembly begins with an empty directory.
     #[must_use]
     pub fn found(&self) -> &[PathBuf] {
         &self.shared.found

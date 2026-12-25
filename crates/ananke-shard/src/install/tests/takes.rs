@@ -1,5 +1,5 @@
 //! Two takes of one range's snapshot at one index and term, on the node: what a late answer
-//! or a late chunk of the older take's stream does to the newer one's (SHARD.md §5, D-NNN).
+//! or a late chunk of the older take's stream does to the newer one's (SHARD.md §5, D-226).
 //!
 //! Two takes at one index hold the same keys here, but not always the same tables. A
 //! checkpoint of spans seals its tables near `sst_bytes` in key order, the range's Raft state
@@ -479,8 +479,8 @@ fn every_place(
 
 /// That a follower has the snapshot is true whichever take brought it. So the leader's stream
 /// ends at an `Installed` that names another take, or none, which is how a server from before
-/// D-NNN answers.
-// D-NNN: a stream is known by its take as well.
+/// D-226 answers.
+// D-226: a stream is known by its take as well.
 #[test]
 fn an_installed_answer_ends_the_stream_whichever_take_it_names() {
     let (ended, _) = on_a_node(|env| async move {
@@ -505,7 +505,7 @@ fn an_installed_answer_ends_the_stream_whichever_take_it_names() {
 /// nothing at it: it sends no chunk, counts nothing, waits no longer, and does not end its
 /// stream. `Overlaps` would end it: the leader would let the follower wait for a minimum
 /// election timeout, and begin again from the first byte. Naming the stream's own take it does.
-// D-NNN: a stream is known by its take as well.
+// D-226: a stream is known by its take as well.
 #[test]
 fn no_refusal_of_another_take_moves_or_ends_a_stream() {
     /// What the leader counts for its stream, when it sends again, and how far it has come.
@@ -550,7 +550,7 @@ fn no_refusal_of_another_take_moves_or_ends_a_stream() {
 /// A node that starts anew is sent the chunk that is owed to it, from the middle of a file. What
 /// came before that chunk is gone with the assembly. The node says so at once, and stages
 /// nothing until the stream begins again.
-// D-NNN: an assembly begins with an empty directory.
+// D-226: an assembly begins with an empty directory.
 #[test]
 fn a_chunk_from_the_middle_of_a_file_begins_no_assembly() {
     let (seen, _) = on_a_node(|env| async move {
@@ -604,7 +604,7 @@ fn first_of(term: Term, take: u64, file: &'static str) -> Message {
 /// and it does not begin at all while a file stays. So it is as well where the chunk that
 /// begins it is its stream's last one: a node that starts anew at the end of a stream is sent
 /// that chunk, and the install then waits for the `raft` task beside whatever lies there.
-// D-NNN: an assembly begins with an empty directory.
+// D-226: an assembly begins with an empty directory.
 #[test]
 fn no_assembly_begins_beside_a_file_of_an_older_stream() {
     let ways = [
@@ -691,12 +691,12 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
 /// chunk that starts its assembly over. Nothing is staged then, and both slots are its own. The
 /// next leader of the ranges, at a later term, gets both at its first chunks. A node that asks
 /// only what is staged leaves it waiting, for as long as the node runs.
-// D-NNN: a slot remembers the term of its leader.
+// D-226: a slot remembers the term of its leader.
 #[test]
 fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
     // What the old leader's last chunks are: from the middle of a file, to a node that has
     // started anew and holds nothing; of a second take at the index of the first; and of a
-    // snapshot at another index, for which nodes started over before D-NNN as well.
+    // snapshot at another index, for which nodes started over before D-226 as well.
     for last in ["the middle of a file", "a second take", "another index"] {
         let held = NodeVariants::of(&[NodeVariant::AssemblyHeldForDepartedSender]);
         let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
@@ -774,7 +774,7 @@ fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
 
 /// Where nothing can lie, an assembly makes no file operation to find that out: its first chunk
 /// takes as long as its second, on a disk whose every operation takes a millisecond.
-// D-NNN: an assembly begins with an empty directory.
+// D-226: an assembly begins with an empty directory.
 #[test]
 fn an_assembly_looks_only_where_something_can_lie() {
     let mut config = ananke_env::sim::SimConfig::new(3);
@@ -805,7 +805,7 @@ fn an_assembly_looks_only_where_something_can_lie() {
 
 /// An answer to a chunk of another take is no sign of life: the leader gives its stream up
 /// after as many resends as with no answer at all.
-// D-NNN: a stream is known by its take as well.
+// D-226: a stream is known by its take as well.
 #[test]
 fn an_answer_to_another_take_does_not_keep_a_stream_alive() {
     let (rounds, _) = on_a_node(|env| async move {
@@ -845,7 +845,7 @@ fn count(wrong: &[(String, End)], ended: impl Fn(&End) -> bool) -> usize {
 /// stream, put that table into the newer take's store. An assembly begins with an empty
 /// directory now, also after a crash that came while the directory was emptied. The answers on
 /// their way at a restart are lost with it in one form of each order, and heard in the other.
-// D-NNN: an assembly begins with an empty directory.
+// D-226: an assembly begins with an empty directory.
 #[test]
 fn a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key() {
     let layouts = layouts();
@@ -895,7 +895,7 @@ fn a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key() {
 /// directory. Such an answer, late or twice, sends the leader to a place in the middle of the
 /// stream, and the assembly that has begun again gets no chunk for the files before that place.
 /// The install finds that they are missing, and no store is opened without them.
-// D-NNN: an assembly begins with an empty directory.
+// D-226: an assembly begins with an empty directory.
 #[test]
 fn an_answer_from_before_a_restart_costs_the_install_no_key() {
     let layouts = layouts();
@@ -941,7 +941,7 @@ fn an_answer_from_before_a_restart_costs_the_install_no_key() {
 /// several of them within one stream, drawn from a seed. Whatever comes, a store that is
 /// installed holds every key. Under the variant that knows a stream by its index and term alone,
 /// the same draws lose keys.
-// D-NNN: a stream is known by its take as well, and begins with an empty directory.
+// D-226: a stream is known by its take as well, and begins with an empty directory.
 #[test]
 fn no_drawn_order_of_late_messages_and_restarts_installs_a_store_without_a_key() {
     let layouts = layouts();

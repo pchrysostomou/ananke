@@ -114,7 +114,7 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions
 /// changed is off as well: [`node_as_found`] for the node, [`raft_as_found`] for the cores that
 /// such a run takes, and [`ranges_as_found`] for its range set.
-// D-195, D-212, D-213, D-215, D-217, D-219, D-220, D-NNN
+// D-195, D-212, D-213, D-215, D-217, D-219, D-220, D-226
 fn as_found(node: NodeVariants) -> NodeVariants {
     node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
@@ -5128,7 +5128,7 @@ fn gets_its_right_half_through_its_placeholder(
 /// order: seed 8 for a refusal before the split's apply, and seed 568, where node 2 refuses range 6's
 /// install after it.
 ///
-/// **D-NNN turned the order on seed 8**: a node that restarts empties the staging directory that it
+/// **D-226 turned the order on seed 8**: a node that restarts empties the staging directory that it
 /// finds before the next stream begins in it, so it answers that stream's first chunk later.
 /// Node 3 refuses range 54's install behind its split's apply now, which is asserted. On seed 47 node 2
 /// refuses range 46's install before its split's apply makes the range, the lowest of seeds 0 to 2999.
@@ -5138,7 +5138,7 @@ fn gets_its_right_half_through_its_placeholder(
 // D-166: on the node as it stands, with one quiet of the schedule cut short.
 // D-214: with the split's apply as built under the variant.
 // D-221: the correct half as found, and a seed for each order on the node as it stands.
-// D-NNN: seeds 47 and 568, and seed 8 with its order turned.
+// D-226: seeds 47 and 568, and seed 8 with its order turned.
 #[test]
 fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second() {
     let (seed, node, index, right) = (522u64, 1u32, 50u64, 14u64);
@@ -7882,7 +7882,7 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 /// which no split cut, and the read bound first. Seed 8's shape is asserted absent there, as are 12's
 /// and 76's. Seed 204 had the second.
 ///
-/// **D-NNN moved seed 204**: a node that restarts empties the staging directory that it
+/// **D-226 moved seed 204**: a node that restarts empties the staging directory that it
 /// finds before the next stream begins in it, so it answers that stream's first chunk later.
 /// Its range 2 is wedged on `k0` and `k1` now, which no split cut, and that is asserted. Seed 52 has
 /// the second shape: range 3 split at `k3`, its left half wedged on `k2` while the right half completes
@@ -7891,7 +7891,7 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 // D-109: the split range's shape moved from seed 8 to seed 76.
 // PROPOSED(D-127): re-pinned from seeds 12 and 76, whose schedules D-127 moved.
 // D-221: seeds 204 and 8 as found, and one seed for each shape on the node as it stands.
-// D-NNN: seeds 20 and 52, where the second was seed 204.
+// D-226: seeds 20 and 52, where the second was seed 204.
 #[test]
 fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse() {
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
@@ -7979,7 +7979,7 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
             "seed {seed} fails first on something else: {violation}"
         );
     }
-    // D-221, D-NNN: seeds 8 and 204 on the node as it stands: what is wedged there no split cut.
+    // D-221, D-226: seeds 8 and 204 on the node as it stands: what is wedged there no split cut.
     for seed in [8, 204] {
         let now = buggy(seed, Variant::SharedSnapshotDir);
         for key in keys_with_only_a_tail(&now) {
@@ -8395,9 +8395,9 @@ fn older_table(report: &raft::Report) -> Option<OlderTable> {
 /// that has ended and the one that the record names. Under the variant both count on, 127 and 128
 /// here, and the directory's own number stays 0. So the clean-up takes it for an old version.
 ///
-/// **D-NNN closed this way.** A node that starts anew empties the staging directory in front of the
+/// **D-226 closed this way.** A node that starts anew empties the staging directory in front of the
 /// first chunk that it stages there, so the table of step 1 no longer waits for the stream of
-/// step 3. The pin runs its seed as it was found, on the node before D-NNN (`StreamOfNoTake`), and
+/// step 3. The pin runs its seed as it was found, on the node before D-226 (`StreamOfNoTake`), and
 /// on the node as it stands no install of the run holds an older table, which is asserted.
 ///
 /// **The pin was seed 3478** until D-221. There no other check failed the run. That run cannot be
@@ -8406,7 +8406,7 @@ fn older_table(report: &raft::Report) -> Option<OlderTable> {
 /// compares installs on that seed and names none, which is asserted.
 // D-216
 // D-221: from seed 3478, on the node as it stood.
-// D-NNN: run as found; the situation asserted absent from the node as it stands.
+// D-226: run as found; the situation asserted absent from the node as it stands.
 #[test]
 fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it() {
     const SEED: u64 = 1684;
@@ -8504,14 +8504,14 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
 /// stands that neither 32 nor 300 has a half past the bound of the heal. Beside it stood seed 468, on
 /// the node as it stands.
 ///
-/// **D-NNN moved seed 468**: a node that restarts empties the staging directory that it
+/// **D-226 moved seed 468**: a node that restarts empties the staging directory that it
 /// finds before the next stream begins in it, so it answers that stream's first chunk later. Its
 /// range 5 answers a write 1.04 s after the heal now, which is asserted. Seed 612 stands there: range
 /// 30, asked for no write until late, answers 2.14 s after the heal and 60 ms after its first. It is
 /// the lowest of seeds 0 to 2999 with the shape. Without a lost write 1289 is the next.
 // PROPOSED(D-121): a half's recovery is read from its first post-heal write.
 // D-221: seed 32 as found, and one seed on the node as it stands.
-// D-NNN: that one is seed 612, which was seed 468.
+// D-226: that one is seed 612, which was seed 468.
 #[test]
 fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is() {
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
@@ -10155,14 +10155,14 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
 /// install now, which is asserted, and the pin runs the seed as it was found. Beside it stood seed
 /// 394, on the node as it stands.
 ///
-/// **D-NNN moved seed 394 off the hold**: a node that restarts empties the staging directory that it
+/// **D-226 moved seed 394 off the hold**: a node that restarts empties the staging directory that it
 /// finds before the next stream begins in it, so it answers that stream's first chunk later.
 /// That no stretch is held there is asserted. Seed 604 stands there, server 2's replica of range 1. It
 /// is the only one of seeds 0 to 1999 with one hold; 2050 and 2562 are the next.
 // D-100: the hold reached, on the seed the sweep's counter named.
 // PROPOSED(D-127): moved from seed 633, whose schedule D-127 moved off the hold.
 // D-221: seed 89 as found, and one seed on the node as it stands.
-// D-NNN: that one is seed 604, which was seed 394.
+// D-226: that one is seed 604, which was seed 394.
 #[test]
 fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
     let (cores, node, ranges) = (

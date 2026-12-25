@@ -1203,7 +1203,7 @@ fn spawn_receiver_of_another_take(sim: &Sim, node: NodeId, seen: Arc<Mutex<Vec<M
 /// stream says nothing about the place of this one, so the leader sends the same chunk
 /// again; that the snapshot is installed ends the stream whichever take brought it. Without
 /// the take in the stream the leader goes on behind a file that the receiver never had.
-// D-NNN: a stream is known by its take as well.
+// D-226: a stream is known by its take as well.
 #[test]
 fn a_real_leader_takes_no_place_from_an_answer_to_another_takes_stream() {
     for variants in [Variants::correct(), Variant::StreamOfNoTake.into()] {

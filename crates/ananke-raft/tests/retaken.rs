@@ -1,5 +1,5 @@
 //! Two takes of a snapshot at one index and term, and a receiver that holds a part of the
-//! first when the stream of the second begins (RAFT.md §1, D-NNN).
+//! first when the stream of the second begins (RAFT.md §1, D-226).
 //!
 //! A leader takes its snapshot anew at the same index when nothing was applied since, and
 //! its engine may have flushed and compacted meanwhile. Then the two takes hold other
@@ -743,7 +743,7 @@ fn a_real_server_is_fed(variants: Variants, held: fn(&[Message]) -> usize) -> En
 /// A real server that holds every table of an older take, one of them under the name of
 /// another table of the newer take, installs the newer take whole. Without the take in the
 /// stream it keeps its own table and says that it installed a store without the keys.
-// D-NNN: a stream is known by its take as well.
+// D-226: a stream is known by its take as well.
 #[test]
 fn a_real_server_that_holds_an_older_takes_tables_installs_the_newer_take_whole() {
     // The stream's first file is the format's record, and its tables are next.
@@ -765,7 +765,7 @@ fn a_real_server_that_holds_an_older_takes_tables_installs_the_newer_take_whole(
 /// A real server that holds a part of a table of an older take, whose name the newer take
 /// does not have, is streamed the newer take from its first byte. Without the take in the
 /// stream it asks for the rest of its table for ever.
-// D-NNN: a stream is known by its take as well.
+// D-226: a stream is known by its take as well.
 #[test]
 fn a_real_server_that_holds_a_part_of_a_table_that_left_installs_the_newer_take() {
     let a_part = |chunks: &[Message]| {
@@ -788,7 +788,7 @@ fn a_real_server_that_holds_a_part_of_a_table_that_left_installs_the_newer_take(
 /// refuses what it has, and that the state is installed, now or before. So does a server that
 /// lost its store and is fed it back. A leader drops all but the last of these where they name
 /// another take, and then nobody moves the stream.
-// D-NNN: a stream is known by its take as well.
+// D-226: a stream is known by its take as well.
 #[test]
 fn a_real_server_names_the_take_in_every_answer() {
     for lost in [false, true] {
@@ -839,7 +839,7 @@ fn a_real_server_names_the_take_in_every_answer() {
 
 /// An answer to a chunk of another take is no sign of life: a real server that leads gives its
 /// stream up after as many resends as with no answer at all.
-// D-NNN: a stream is known by its take as well.
+// D-226: a stream is known by its take as well.
 #[test]
 fn an_answer_to_another_take_does_not_keep_a_real_servers_stream_alive() {
     let resends = [false, true].map(|answers| {
@@ -884,7 +884,7 @@ fn an_answer_to_another_take_does_not_keep_a_real_servers_stream_alive() {
 
 /// A checkpoint with a table of 2^40 bytes, on a real disk, where nearly none of them has a
 /// block, is not streamed at all: no chunk names a size that was cut. One byte less is.
-// D-NNN: the bits above a size carry the take's mark.
+// D-226: the bits above a size carry the take's mark.
 #[test]
 fn a_checkpoint_with_a_table_that_no_frame_can_name_is_not_streamed() {
     let tmp = tempfile::tempdir().unwrap();

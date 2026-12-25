@@ -2023,7 +2023,7 @@ async fn snapshot_task<E: Environment>(
                         data,
                     },
             } => {
-                // D-NNN: every answer names the stream of its chunk, the take included.
+                // D-226: every answer names the stream of its chunk, the take included.
                 let echoed = (last_index, last_term, take);
                 if term < store.term() {
                     // A stale leader's stream: let it time out.
@@ -2166,7 +2166,7 @@ async fn snapshot_task<E: Environment>(
                 {
                     continue;
                 }
-                // D-NNN: a stream is known by its take as well. What an answer to a stream
+                // D-226: a stream is known by its take as well. What an answer to a stream
                 // of another take says of its place or its files is nothing about this
                 // stream's. That the snapshot is installed is true whichever take it came
                 // from.
@@ -2309,7 +2309,7 @@ async fn start_stream<E: Environment>(
                 }
             }
         };
-    // D-NNN: a stream is known by its take as well. The variant's streams do not say it,
+    // D-226: a stream is known by its take as well. The variant's streams do not say it,
     // which is the server as it was, on both ends: nothing tells two takes apart.
     let take = if task.config.variants.contains(Variant::StreamOfNoTake) {
         0
@@ -2440,7 +2440,7 @@ async fn reseed<E: Environment>(
                 done,
                 data,
             } => {
-                // D-NNN: every answer names the stream of its chunk, the take included.
+                // D-226: every answer names the stream of its chunk, the take included.
                 let echoed = (last_index, last_term, take);
                 let fed = assembler
                     .on_chunk(

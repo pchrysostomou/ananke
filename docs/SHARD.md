@@ -2377,7 +2377,7 @@ and its Phase 2 variants, and never names a descriptor or a span.
     toward one node restart each other. Staging, versions and the sweep need keying by
     range; the receiver needs one assembly per (range, sender), under a cap (Q14); a
     stream is known by its take as well, since two takes of a range at one index can cut
-    their tables at different keys (D-NNN); and §5's `Overlaps` answer is new.
+    their tables at different keys (D-226); and §5's `Overlaps` answer is new.
 15. *A read served at one version.* The core traces `RaftRead` when it confirms a read
     (core.rs:1175, 1202), holding neither the key, which stays in the server's `reads`,
     nor the applied index the read is served at; the server then serves from the
