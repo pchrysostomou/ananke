@@ -1,9 +1,9 @@
-//! SHARD.md §8's checks 7 to 10 and 14 to 24 as folds over the trace, in
-//! the range layer where Q40 puts checks 7 to 24: descriptor agreement, one owner per key
+//! SHARD.md §8's checks 7 to 10 and 14 to 25 as folds over the trace, in
+//! the range layer where Q40 puts checks 7 to 25: descriptor agreement, one owner per key
 //! on a node, serving within span, owners' generations rising, meta never going back, a
 //! client refreshing on a mismatch, the lineage of range ids and splits, the ranges
-//! tiling the keyspace, a placeholder granting nothing, and an install putting down what its
-//! take held. Each is a fold fed one record
+//! tiling the keyspace, a placeholder granting nothing, an install putting down what its
+//! take held, and a request to a voter having a route. Each is a fold fed one record
 //! at a time, with a verdict readable at any prefix, so one [`Checker`] runs them — check
 //! 18 is two, [`IdsUnique`] and [`SplitLineage`] — incrementally beside
 //! `ananke_raft::invariants`'s and again over the whole trace at the end (D-046; §8).
@@ -138,6 +138,8 @@ mod readd;
 pub use installed::{InstallCounts, Installed, installs_compared};
 pub use judged::{Judged, judged};
 pub use readd::{DelayedAnswer, ReaddWindow};
+mod routes;
+pub use routes::Routes;
 mod removal;
 use removal::RemovalEvidence;
 mod returning;
@@ -3317,7 +3319,7 @@ impl ChangeAfterFirstApply {
 
 /// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 14 to 17 and
 /// 19 to 24, check 18's two clauses and check 8's four, each with a verdict of its own
-/// in [`Checker`].
+/// in [`Checker`]. Check 25 has its own fold ([`Routes`]).
 // D-106: a verdict per fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Fold {
@@ -3512,7 +3514,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 24, and check 18's two
+/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 25, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -3546,6 +3548,8 @@ pub struct Checker {
     // D-168
     factor: Option<factor::ReplicationFactor>,
     readd: ReaddWindow,
+    // D-223
+    routes: Routes,
 }
 
 impl Checker {
@@ -3603,6 +3607,14 @@ impl Checker {
             factor.push(record);
         }
         self.readd.push(record);
+        self.routes.push(record);
+    }
+
+    /// Check 25's fold as it stands (D-223).
+    // D-223
+    #[must_use]
+    pub fn routes(&self) -> &Routes {
+        &self.routes
     }
 
     /// The re-add window, including delayed progress resets that the sweep pins.
@@ -3699,6 +3711,7 @@ impl Checker {
             .into_iter()
             .try_for_each(|fold| self.verdict_of(fold))
             .and_then(|()| self.readd.verdict())
+            .and_then(|()| self.routes.verdict())
     }
 
     /// Check 16's fold as it stands: how many named descriptors waited on a statement,

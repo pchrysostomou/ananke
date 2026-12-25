@@ -106,6 +106,10 @@ pub enum SnapJob {
         range: RangeId,
         /// The sender.
         from: ServerId,
+        /// The transport sender of the frame it came in, where its answer goes back to if the
+        /// node has no route to `from` (SHARD.md §5; D-NNN).
+        // D-NNN
+        sender: SocketAddr,
         /// The chunk.
         message: Message,
     },
@@ -990,6 +994,16 @@ struct Overlapped {
     version: PathBuf,
 }
 
+/// Whom an answer to a chunk is for: the server that sent the chunk, and the transport sender
+/// of the chunk's frame, where the answer goes back to if this node has no route to that
+/// server (SHARD.md §5; D-NNN).
+// D-NNN: an answer without a route goes back to its request's sender.
+#[derive(Clone, Copy, Debug)]
+struct Asker {
+    id: ServerId,
+    sender: SocketAddr,
+}
+
 /// One stream being assembled from one sender of one range: where its bytes are going
 /// and what to acknowledge next.
 ///
@@ -1008,7 +1022,11 @@ struct Inbound {
     /// else (`Task::held`): the install's own answer ends the stream once it is made.
     /// Until PROPOSED D-127 they were ignored, as the one-group receiver ignores them
     /// (node.rs:1956-1959), and the sender gave the stream up for the silence (#120).
-    pending: Option<Box<Install>>,
+    ///
+    /// Beside it stands the transport sender of the chunk that completed the stream. The
+    /// install's answer is that chunk's, and it waits until the install is durable.
+    // D-NNN: an answer without a route goes back to its request's sender.
+    pending: Option<(Box<Install>, SocketAddr)>,
 }
 
 /// The node's `snapshot` task.
@@ -1243,8 +1261,9 @@ impl<E: Environment> Task<E> {
             SnapJob::Chunk {
                 range,
                 from,
+                sender,
                 message,
-            } => self.chunk(range, from, message).await,
+            } => self.chunk(range, Asker { id: from, sender }, message).await,
             SnapJob::Response {
                 range,
                 from,
@@ -1663,7 +1682,8 @@ impl<E: Environment> Task<E> {
     }
 
     /// One arriving chunk.
-    async fn chunk(&mut self, range: RangeId, from: ServerId, message: Message) {
+    async fn chunk(&mut self, range: RangeId, asker: Asker, message: Message) {
+        let from = asker.id;
         let Message::InstallSnapshot {
             term,
             last_index,
@@ -1702,22 +1722,12 @@ impl<E: Environment> Task<E> {
             // A stale leader's stream: let it time out.
             return;
         }
-        if !self
-            .variants
-            .contains(NodeVariant::UnanswerableStreamTakesASlot)
-            && self.route(from).is_none()
-        {
-            // A stream this node has no route to answer (SHARD.md §5, D-180). The
-            // rejection a placeholder sent back starts one, and its leader hears no answer
-            // to it until range 0's record names that leader here. It takes no slot,
-            // because nothing would free the slot while its leader led: the receiver alone
-            // ends an assembly, at the stream's install or its restart, and has no clock
-            // to end one by. A collection ends one too (D-166), but not of a range whose
-            // leader still sends here. Two such streams would keep every routable stream to
-            // this node out of a receive cap of two. The sender gives the stream up as it
-            // does toward a crashed receiver, and what it sends once the lookup is answered
-            // is taken as any stream is.
-            // D-180
+        let dropped = RangeVariant::UnroutedAnswerDropped;
+        if self.range_variants.contains(dropped) && self.route(from).is_none() {
+            // The variant: the node before D-NNN, which could not answer such a stream. It took
+            // no slot for one, because only the receiver frees a slot, and two such streams
+            // would have kept every other one out of a receive cap of two (D-180). Now every
+            // answer has a way, so every stream runs and ends as any does.
             self.plan.count_unrouted();
             return;
         }
@@ -1727,7 +1737,7 @@ impl<E: Environment> Task<E> {
         {
             // Everything the snapshot carries is already here: say so.
             let answer = snapshot::installed(held_term(), (last_index, last_term));
-            return self.answer(range, from, answer, incarnation()).await;
+            return self.answer(range, asker, answer, incarnation()).await;
         }
         if self
             .receiving
@@ -1743,7 +1753,7 @@ impl<E: Environment> Task<E> {
             return self
                 .held(
                     range,
-                    from,
+                    asker,
                     held_term(),
                     (last_index, last_term),
                     incarnation(),
@@ -1773,7 +1783,7 @@ impl<E: Environment> Task<E> {
                 // start-over.
                 self.refuse(
                     range,
-                    from,
+                    asker,
                     cap_status(self.variants),
                     StartOver::Cap,
                     held_term(),
@@ -1792,7 +1802,7 @@ impl<E: Environment> Task<E> {
                 // does not read in the trace as one starved of slots.
                 self.start_over(
                     range,
-                    from,
+                    asker,
                     StartOver::NotHosted,
                     held_term(),
                     (last_index, last_term),
@@ -1805,14 +1815,14 @@ impl<E: Environment> Task<E> {
                 // resend what it answered the first — installed — and installs
                 // nothing a second time (D-075).
                 let answer = snapshot::installed(held_term(), (last_index, last_term));
-                self.answer(range, from, answer, incarnation()).await;
+                self.answer(range, asker, answer, incarnation()).await;
             }
             Landing::Restarted { dir, .. } => {
                 self.clear(&dir).await;
                 self.receiving.insert((range, from), Inbound::default());
                 self.start_over(
                     range,
-                    from,
+                    asker,
                     StartOver::Identity,
                     held_term(),
                     (last_index, last_term),
@@ -1824,7 +1834,7 @@ impl<E: Environment> Task<E> {
                     return self
                         .start_over(
                             range,
-                            from,
+                            asker,
                             StartOver::Unusable,
                             held_term(),
                             (last_index, last_term),
@@ -1835,7 +1845,7 @@ impl<E: Environment> Task<E> {
                 advance(inbound, &file, offset, total, data.len());
                 let (want, at_offset) = wanted(inbound);
                 let answer = snapshot::ack(held_term(), (last_index, last_term), want, at_offset);
-                self.answer(range, from, answer, incarnation()).await;
+                self.answer(range, asker, answer, incarnation()).await;
             }
             Landing::Complete(install) => {
                 if self
@@ -1846,7 +1856,7 @@ impl<E: Environment> Task<E> {
                     return self
                         .start_over(
                             range,
-                            from,
+                            asker,
                             StartOver::Unusable,
                             held_term(),
                             (last_index, last_term),
@@ -1857,9 +1867,10 @@ impl<E: Environment> Task<E> {
                     // No core to hold and no replica's state to repair: the install is
                     // made here (SHARD.md §5, Q22).
                     // D-109
-                    return self.install_placeholder(range, from, *install).await;
+                    return self.install_placeholder(range, asker, *install).await;
                 }
-                self.receiving.entry((range, from)).or_default().pending = Some(install);
+                self.receiving.entry((range, from)).or_default().pending =
+                    Some((install, asker.sender));
                 // The `raft` task holds the range and builds the repair from its core;
                 // the switch waits for it. Nothing here may write to this range's store
                 // until that hold is taken (D-066).
@@ -1999,13 +2010,14 @@ impl<E: Environment> Task<E> {
         // Until this returns, the task answers nothing, and the `net` task answers for it.
         // PROPOSED(D-127): the node answers a chunk while its `snapshot` task is installing.
         let _making = self.installing.mark();
-        let Some(install) = self
+        let Some((install, sender)) = self
             .receiving
             .get_mut(&(range, from))
             .and_then(|inbound| inbound.pending.take())
         else {
             return self.abandon(range, from, held).await;
         };
+        let asker = Asker { id: from, sender };
         let Some(store) = lock(&self.stores).get(&range).cloned() else {
             return self.abandon(range, from, held).await;
         };
@@ -2020,7 +2032,7 @@ impl<E: Environment> Task<E> {
         // PROPOSED(D-083): the switch re-checks what the chunk path checks.
         if store.applied() >= install.at.last_index {
             return self
-                .caught_up(range, from, &install, repair.term, &store, held)
+                .caught_up(range, asker, &install, repair.term, &store, held)
                 .await;
         }
         // D-047: the install is decided when the `raft` task hands the repair over
@@ -2056,7 +2068,7 @@ impl<E: Environment> Task<E> {
             // of a store that never took one; there is nothing to install from it.
             Ok((None, _)) | Err(_) => {
                 return self
-                    .restart(range, from, &install, &store, installing)
+                    .restart(range, asker, &install, &store, installing)
                     .await;
             }
         };
@@ -2079,7 +2091,7 @@ impl<E: Environment> Task<E> {
         );
         if admitted == Admission::NoSpan {
             return self
-                .restart(range, from, &install, &store, installing)
+                .restart(range, asker, &install, &store, installing)
                 .await;
         }
         if admitted == Admission::Overlaps {
@@ -2088,7 +2100,7 @@ impl<E: Environment> Task<E> {
             self.receiving.remove(&(range, from));
             self.refuse(
                 range,
-                from,
+                asker,
                 SnapshotStatus::Overlaps,
                 StartOver::Overlaps,
                 repair.term,
@@ -2102,7 +2114,7 @@ impl<E: Environment> Task<E> {
         // D-128
         let Some(streamed) = streamed else {
             return self
-                .restart(range, from, &install, &store, installing)
+                .restart(range, asker, &install, &store, installing)
                 .await;
         };
         let span = streamed.start.clone()..streamed.end.clone();
@@ -2114,7 +2126,7 @@ impl<E: Environment> Task<E> {
             // aims at.
             Err(_) => {
                 return self
-                    .restart(range, from, &install, &store, installing)
+                    .restart(range, asker, &install, &store, installing)
                     .await;
             }
         };
@@ -2171,7 +2183,7 @@ impl<E: Environment> Task<E> {
             drop(inside);
             drop(source);
             return self
-                .caught_up(range, from, &install, repair.term, &store, installing)
+                .caught_up(range, asker, &install, repair.term, &store, installing)
                 .await;
         }
         let in_force = lock(&self.descriptors).get(&range).cloned();
@@ -2239,7 +2251,7 @@ impl<E: Environment> Task<E> {
         if switched.is_err() {
             drop(inside);
             return self
-                .restart(range, from, &install, &store, installing)
+                .restart(range, asker, &install, &store, installing)
                 .await;
         }
         // The host's table has the installed descriptor from the switch on, before anything else
@@ -2425,7 +2437,7 @@ impl<E: Environment> Task<E> {
         }
         let answer =
             snapshot::installed(repair.term, (install.at.last_index, install.at.last_term));
-        self.answer(range, from, answer, store.incarnation()).await;
+        self.answer(range, asker, answer, store.incarnation()).await;
         self.local
             .push(crate::server::Local::Snapshot(SnapAnswer::Switched {
                 range,
@@ -2443,17 +2455,17 @@ impl<E: Environment> Task<E> {
     async fn caught_up(
         &mut self,
         range: RangeId,
-        from: ServerId,
+        asker: Asker,
         install: &Install,
         term: Term,
         store: &RaftStore<E>,
         decided: Decision,
     ) {
         self.clear(&install.source).await;
-        self.plan.finish(range, from);
-        self.receiving.remove(&(range, from));
+        self.plan.finish(range, asker.id);
+        self.receiving.remove(&(range, asker.id));
         let answer = snapshot::installed(term, (install.at.last_index, install.at.last_term));
-        self.answer(range, from, answer, store.incarnation()).await;
+        self.answer(range, asker, answer, store.incarnation()).await;
         self.release(range, decided);
     }
 
@@ -2532,7 +2544,8 @@ impl<E: Environment> Task<E> {
     // re-seeded node, and is refused where it would overlap.
     // D-211: and where the node has left the range since, whose term and vote go on.
     // D-214: held against the split that makes the same range.
-    async fn install_placeholder(&mut self, range: RangeId, from: ServerId, install: Install) {
+    async fn install_placeholder(&mut self, range: RangeId, asker: Asker, install: Install) {
+        let from = asker.id;
         // PROPOSED(D-127): the node answers a chunk while its `snapshot` task is installing.
         let _making = self.installing.mark();
         let installing = self.env.decision();
@@ -2542,7 +2555,7 @@ impl<E: Environment> Task<E> {
             Ok(Some(record)) => record.config,
             Ok(None) | Err(_) => {
                 return self
-                    .placeholder_refused(range, from, &install, StartOver::Unusable)
+                    .placeholder_refused(range, asker, &install, StartOver::Unusable)
                     .await;
             }
         };
@@ -2574,7 +2587,7 @@ impl<E: Environment> Task<E> {
             (reason, _) => {
                 let reason = reason.unwrap_or(StartOver::Unusable);
                 return self
-                    .placeholder_refused(range, from, &install, reason)
+                    .placeholder_refused(range, asker, &install, reason)
                     .await;
             }
         };
@@ -2583,7 +2596,7 @@ impl<E: Environment> Task<E> {
         let beside = self.anchor.clone();
         let Ok(source) = beside.engine().open_span_source(&install.source).await else {
             return self
-                .placeholder_refused(range, from, &install, StartOver::Unusable)
+                .placeholder_refused(range, asker, &install, StartOver::Unusable)
                 .await;
         };
         #[cfg(test)]
@@ -2615,7 +2628,7 @@ impl<E: Environment> Task<E> {
                 drop(inside);
                 drop(source);
                 return self
-                    .placeholder_refused(range, from, &install, reason)
+                    .placeholder_refused(range, asker, &install, reason)
                     .await;
             }
             Some(inside)
@@ -2657,7 +2670,7 @@ impl<E: Environment> Task<E> {
         if numbered.await.is_err() {
             drop(inside);
             return self
-                .placeholder_refused(range, from, &install, StartOver::Unusable)
+                .placeholder_refused(range, asker, &install, StartOver::Unusable)
                 .await;
         }
         // The replica exists from the switch, durably, so its creation is traced here,
@@ -2756,7 +2769,7 @@ impl<E: Environment> Task<E> {
         self.as_placeholder.remove(&range);
         self.plan.host(range, spans);
         let answer = snapshot::installed(at.term, (at.last_index, at.last_term));
-        self.answer(range, from, answer, store.incarnation()).await;
+        self.answer(range, asker, answer, store.incarnation()).await;
         self.local
             .push(crate::server::Local::Snapshot(SnapAnswer::Switched {
                 range,
@@ -2780,20 +2793,20 @@ impl<E: Environment> Task<E> {
     async fn placeholder_refused(
         &mut self,
         range: RangeId,
-        from: ServerId,
+        asker: Asker,
         install: &Install,
         reason: StartOver,
     ) {
         self.clear(&install.source).await;
-        self.plan.finish(range, from);
-        self.receiving.remove(&(range, from));
+        self.plan.finish(range, asker.id);
+        self.receiving.remove(&(range, asker.id));
         let status = match reason {
             StartOver::Overlaps | StartOver::Outdated => SnapshotStatus::Overlaps,
             _ => SnapshotStatus::Restart,
         };
         self.refuse(
             range,
-            from,
+            asker,
             status,
             reason,
             install.at.term,
@@ -2808,17 +2821,17 @@ impl<E: Environment> Task<E> {
     async fn restart(
         &mut self,
         range: RangeId,
-        from: ServerId,
+        asker: Asker,
         install: &Install,
         store: &RaftStore<E>,
         decided: Decision,
     ) {
         self.clear(&install.source).await;
-        self.plan.finish(range, from);
-        self.receiving.remove(&(range, from));
+        self.plan.finish(range, asker.id);
+        self.receiving.remove(&(range, asker.id));
         self.start_over(
             range,
-            from,
+            asker,
             StartOver::Unusable,
             store.term(),
             (install.at.last_index, install.at.last_term),
@@ -3152,12 +3165,12 @@ impl<E: Environment> Task<E> {
     async fn start_over(
         &self,
         range: RangeId,
-        from: ServerId,
+        asker: Asker,
         reason: StartOver,
         term: Term,
         at: (Index, Term),
     ) {
-        self.refuse(range, from, SnapshotStatus::Restart, reason, term, at)
+        self.refuse(range, asker, SnapshotStatus::Restart, reason, term, at)
             .await;
     }
 
@@ -3182,7 +3195,7 @@ impl<E: Environment> Task<E> {
     async fn refuse(
         &self,
         range: RangeId,
-        from: ServerId,
+        asker: Asker,
         status: SnapshotStatus,
         reason: StartOver,
         term: Term,
@@ -3191,14 +3204,14 @@ impl<E: Environment> Task<E> {
         self.env.trace(TraceEvent::RaftSnapshotStartOver {
             server: self.id.0,
             range: range.get(),
-            from: from.0,
+            from: asker.id.0,
             reason,
         });
         let incarnation = lock(&self.stores)
             .get(&range)
             .cloned()
             .map_or(0, |store| store.incarnation());
-        self.answer(range, from, refusal(status, term, at), incarnation)
+        self.answer(range, asker, refusal(status, term, at), incarnation)
             .await;
     }
 
@@ -3216,7 +3229,7 @@ impl<E: Environment> Task<E> {
     async fn held(
         &self,
         range: RangeId,
-        from: ServerId,
+        asker: Asker,
         term: Term,
         at: (Index, Term),
         incarnation: u64,
@@ -3224,12 +3237,12 @@ impl<E: Environment> Task<E> {
         if self.variants.contains(NodeVariant::SilentWhileInstalling) {
             return;
         }
-        self.answer(range, from, snapshot::waiting(term, at), incarnation)
+        self.answer(range, asker, snapshot::waiting(term, at), incarnation)
             .await;
     }
 
     /// Answers a sender, stamped with this store's incarnation (D-042).
-    async fn answer(&self, range: RangeId, to: ServerId, message: Message, incarnation: u64) {
+    async fn answer(&self, range: RangeId, asker: Asker, message: Message, incarnation: u64) {
         let message = match message {
             Message::InstallSnapshotResponse {
                 term,
@@ -3250,19 +3263,30 @@ impl<E: Environment> Task<E> {
             },
             other => other,
         };
-        let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
-        let encoded = Frame {
+        let answer = Frame {
             from: self.id,
             message,
-        }
-        .encode();
-        if !builder.fits(encoded.len()) {
+        };
+        if let Some(addr) = self.route(asker.id) {
+            let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
+            let encoded = answer.encode();
+            if builder.fits(encoded.len()) {
+                builder.push(range, &encoded);
+                let _ = self.sock.send(addr, builder.finish()).await;
+            }
             return;
         }
-        builder.push(range, &encoded);
-        // An answer always has a route: `chunk` drops a chunk with none before anything is
-        // made of it (D-180), and a node forgets no address while it runs.
-        self.ship(to, builder.finish()).await;
+        // No route: back to the sender of the chunk's frame. The question about the route has
+        // range 0 asked, and the next answer goes over the route once there is one.
+        // D-NNN: an answer without a route goes back to its request's sender.
+        let mut returns = crate::returned::Returns::new(MAX_FRAME_LEN);
+        if returns.push((asker.sender, asker.id), range, &answer) {
+            self.env
+                .trace(crate::returned::event(asker.id, range, &answer));
+        }
+        for (sender, frame) in returns.take() {
+            let _ = self.sock.send(sender, frame).await;
+        }
     }
 
     /// The address this task's frames to `to` go to, and a lookup asked for where the
@@ -3511,6 +3535,15 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `server` as it asks, from an address that no route here names.
+    fn asker(server: ServerId) -> Asker {
+        let host = u8::try_from(server.0).expect("a test's server");
+        Asker {
+            id: server,
+            sender: SocketAddr::from(([10, 0, 9, host], 7000)),
+        }
+    }
 
     const R2: RangeId = RangeId(2);
     const R5: RangeId = RangeId(5);
@@ -4355,7 +4388,8 @@ pub(crate) mod tests {
             panic!("the stream completes");
         };
         let staged = install.source.clone();
-        task.receiving.entry((range, FOLLOWER)).or_default().pending = Some(install);
+        task.receiving.entry((range, FOLLOWER)).or_default().pending =
+            Some((install, asker(FOLLOWER).sender));
         staged
     }
 
@@ -4644,7 +4678,7 @@ pub(crate) mod tests {
                     reopens_engine: false,
                     adopted: false,
                 };
-                task.install_placeholder(R2, FOLLOWER, install).await;
+                task.install_placeholder(R2, asker(FOLLOWER), install).await;
                 let stands = lock(&task.stores)
                     .get(&R2)
                     .map(|store| (store.term(), store.vote()));
@@ -5196,8 +5230,9 @@ pub(crate) mod tests {
                 else {
                     panic!("the stream completes");
                 };
-                task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
-                task.chunk(R2, FOLLOWER, resent_last_chunk()).await;
+                task.receiving.entry((R2, FOLLOWER)).or_default().pending =
+                    Some((install, asker(FOLLOWER).sender));
+                task.chunk(R2, asker(FOLLOWER), resent_last_chunk()).await;
                 answered(&env, &follower).await
             })
             .0
@@ -5237,7 +5272,8 @@ pub(crate) mod tests {
                 panic!("the stream completes");
             };
             checkpoint_of(&env, R2, 30, Some(&parent), &install.source).await;
-            task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
+            task.receiving.entry((R2, FOLLOWER)).or_default().pending =
+                Some((install, asker(FOLLOWER).sender));
             let installing = task.installing.clone();
             let before = installing.now();
             let seen = Arc::new(AtomicBool::new(false));
@@ -5280,34 +5316,36 @@ pub(crate) mod tests {
         );
     }
 
-    /// A chunk whose sender this node holds no route to takes no slot under the receive
-    /// cap (SHARD.md §5; D-180), whatever the node has of the range it names. At a cap of
-    /// two, the first chunks of two such streams leave both slots free: neither is staged,
-    /// both are counted, and range 0 is asked for each leader's address. The stream that has
-    /// a route is then taken and answered.
+    /// A chunk whose sender this node has no route to is taken as any other, and its answer
+    /// goes back to the address its frame came from (SHARD.md §5; D-NNN), in a frame that names
+    /// the sender. At a receive cap of two, the first chunks of two such streams take both
+    /// slots and are answered, and range 0 is asked for each leader's address. The stream that
+    /// has a route waits for a slot, as beside any two that run, and is answered over its route.
+    ///
+    /// Under `UnroutedAnswerDropped`, the node before D-NNN, neither takes a slot: nothing could
+    /// answer it, so nothing would end it here (D-180). Both chunks are dropped and counted, and
+    /// the one with a route is taken.
     ///
     /// The two are streams to placeholders, which this node's own rejections draw, and then
-    /// streams to replicas it holds, as after a restart: it kept them and forgot its routes.
-    ///
-    /// The pair: `UnanswerableStreamTakesASlot` admits the two and answers neither, since
-    /// it has no route to answer by, and tells the stream it could answer to wait for a
-    /// slot nothing here frees.
+    /// streams to replicas that it holds.
     // D-180
+    // D-NNN: an answer without a route goes back to its request's sender.
     #[test]
-    fn streams_without_a_route_leave_both_receive_slots_to_one_with() {
-        /// The two streams this node cannot answer: the range of each, and its leader.
+    fn streams_without_a_route_are_answered_where_their_chunks_came_from() {
+        /// The two streams this node has no route for: the range of each, and its leader.
         const UNROUTED: [(RangeId, ServerId); 2] =
             [(RangeId(8), ServerId(4)), (RangeId(9), ServerId(5))];
-        /// The slots the two unanswerable streams hold, the slots once the routable one
-        /// has asked, what it was answered, the chunks dropped, and the lookups made.
+        /// The slots that the two hold, the slots once the one with a route has asked, what that
+        /// one was answered, the chunks dropped, and the lookups made.
         type Seen = (usize, usize, Option<SnapshotStatus>, usize, usize);
-        let run = |variants: NodeVariants, replicas: bool| -> Seen {
-            let (seen, _) = on_a_node(move |env| async move {
+        let run = |ranges: RangeVariants, replicas: bool| -> (Seen, Vec<(SocketAddr, u64)>) {
+            let variants = NodeVariants::correct();
+            let (seen, trace) = on_a_node(move |env| async move {
                 let (mut task, store, _local, follower) = task_on(&env, R2, &[]).await;
                 let spans = task.plan.hosted_at(R2).expect("hosted").to_vec();
                 task.plan = Snapshots::new("/n1", ServerId(1), 2, variants);
                 task.plan.host(R2, spans);
-                task.variants = variants;
+                task.range_variants = ranges;
                 let lookups = Queue::new();
                 let (lookup, _answers) =
                     crate::registry::PeerLookup::new(lookups.clone(), Duration::from_secs(1));
@@ -5334,10 +5372,10 @@ pub(crate) mod tests {
                     } else {
                         lock(&task.placeholders).insert(range);
                     }
-                    task.chunk(range, leader, first_chunk.clone()).await;
+                    task.chunk(range, asker(leader), first_chunk.clone()).await;
                 }
                 let held = task.plan.meters().receiving;
-                task.chunk(R2, FOLLOWER, first_chunk).await;
+                task.chunk(R2, asker(FOLLOWER), first_chunk).await;
                 let reply = answered(&env, &follower).await;
                 let meters = task.plan.meters();
                 let asked = lookups.count(|job| {
@@ -5346,23 +5384,107 @@ pub(crate) mod tests {
                 });
                 (held, meters.receiving, reply, meters.unrouted, asked)
             });
-            seen
+            let sent = trace.iter().filter_map(|record| match &record.event {
+                TraceEvent::MessageSent { to, payload, .. } => Some((*to, payload)),
+                _ => None,
+            });
+            // Whom each frame that names a server is for, and where it went.
+            let back = sent.filter_map(|(at, payload)| {
+                let decoded = crate::frame::decode(payload).ok()?;
+                let to = decoded.to?;
+                let [answer] = &decoded.messages[..] else {
+                    panic!("one answer to one chunk: {decoded:?}");
+                };
+                assert!(
+                    matches!(
+                        answer.frame.message,
+                        Message::InstallSnapshotResponse {
+                            status: SnapshotStatus::More,
+                            ..
+                        }
+                    ),
+                    "{answer:?}"
+                );
+                Some((at, to.0))
+            });
+            (seen, back.collect())
         };
+        let two = UNROUTED.map(|(_, leader)| (asker(leader).sender, leader.0));
         for replicas in [false, true] {
             assert_eq!(
-                run(NodeVariants::correct(), replicas),
-                (0, 1, Some(SnapshotStatus::More), 2, 2),
+                run(RangeVariants::correct(), replicas),
+                ((2, 2, Some(SnapshotStatus::Waiting), 0, 2), two.to_vec()),
                 "streams to replicas the node holds: {replicas}"
             );
             assert_eq!(
                 run(
-                    NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]),
+                    RangeVariants::of(&[RangeVariant::UnroutedAnswerDropped]),
                     replicas
                 ),
-                (2, 2, Some(SnapshotStatus::Waiting), 0, 2),
-                "the pair, streams to replicas the node holds: {replicas}"
+                ((0, 1, Some(SnapshotStatus::More), 2, 2), Vec::new()),
+                "the node before D-NNN, streams to replicas the node holds: {replicas}"
             );
         }
+    }
+
+    /// The answer that an install waits with is the completing chunk's, and it goes back to
+    /// that chunk's sender, whatever chunk comes meanwhile and from where (D-NNN). The sender's
+    /// server started again at another address while the install was pending, and its resend is
+    /// answered there.
+    // D-NNN: an answer without a route goes back to its request's sender.
+    #[test]
+    fn a_pending_installs_answer_goes_back_to_the_chunk_that_completed_it() {
+        const FROM: ServerId = ServerId(4);
+        let ((), trace) = on_a_node(|env| async move {
+            let (mut task, _store, _local, _follower) = task_on(&env, R2, &[]).await;
+            let at = Identity {
+                term: 2,
+                last_index: 30,
+                last_term: 2,
+            };
+            let first = asker(FROM);
+            let again = Asker {
+                id: FROM,
+                sender: SocketAddr::from(([10, 0, 9, 44], 7000)),
+            };
+            let Landing::Complete(install) = task.plan.on_chunk(R2, FROM, at, 16, true) else {
+                panic!("the stream completes");
+            };
+            let inbound = task.receiving.entry((R2, FROM)).or_default();
+            inbound.pending = Some((install, first.sender));
+            task.chunk(R2, again, resent_last_chunk()).await;
+            // The stream carried no snapshot of the range, so the install ends in a start-over.
+            let decided = env.decision();
+            task.finish(R2, FROM, r2_repair(), decided).await;
+        });
+        let back: Vec<(SocketAddr, SnapshotStatus)> = trace
+            .iter()
+            .filter_map(|record| match &record.event {
+                TraceEvent::MessageSent { to, payload, .. } => Some((*to, payload)),
+                _ => None,
+            })
+            .filter_map(|(at, payload)| {
+                let decoded = crate::frame::decode(payload).ok()?;
+                assert_eq!(decoded.to, Some(FROM), "no route names server 4");
+                match &decoded.messages[..] {
+                    [answer] => match answer.frame.message {
+                        Message::InstallSnapshotResponse { status, .. } => Some((at, status)),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(
+            back,
+            [
+                (
+                    SocketAddr::from(([10, 0, 9, 44], 7000)),
+                    SnapshotStatus::Waiting
+                ),
+                (asker(FROM).sender, SnapshotStatus::Restart),
+            ]
+        );
     }
 
     /// The bound's reading (#120's third finding): a stream whose answer has reached the
@@ -5902,7 +6024,7 @@ pub(crate) mod tests {
                 reopens_engine: false,
                 adopted: false,
             };
-            task.install_placeholder(R2, FOLLOWER, install).await;
+            task.install_placeholder(R2, asker(FOLLOWER), install).await;
             let store = lock(&task.stores)[&R2].clone();
             take(&store, 50).await;
             let begun = ananke_raft::store::SnapshotRecord {
@@ -5979,7 +6101,8 @@ pub(crate) mod tests {
                 reopens_engine: false,
                 adopted: false,
             };
-            task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(Box::new(install));
+            task.receiving.entry((R2, FOLLOWER)).or_default().pending =
+                Some((Box::new(install), asker(FOLLOWER).sender));
             let repair = Repair {
                 term: 2,
                 vote: None,
@@ -6215,7 +6338,8 @@ pub(crate) mod tests {
                     reopens_engine: false,
                     adopted: false,
                 };
-                task.receiving.entry((R2, from)).or_default().pending = Some(Box::new(install));
+                task.receiving.entry((R2, from)).or_default().pending =
+                    Some((Box::new(install), asker(from).sender));
                 let repair = Repair {
                     term: 2,
                     vote: None,
@@ -6399,7 +6523,8 @@ pub(crate) mod tests {
                     };
                     checkpoint_with(&env, R2, index, Some(&left), &["k0x"], &install.source).await;
                     copies.push(install.spans.clone());
-                    task.receiving.entry((R2, from)).or_default().pending = Some(install);
+                    task.receiving.entry((R2, from)).or_default().pending =
+                        Some((install, asker(from).sender));
                 }
                 task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
                 let after_first = store.engine().get(&key("k1x")).await.expect("a read");
@@ -6586,7 +6711,8 @@ pub(crate) mod tests {
                             &install.source,
                         )
                         .await;
-                        task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
+                        task.receiving.entry((R2, FOLLOWER)).or_default().pending =
+                            Some((install, asker(FOLLOWER).sender));
                         let split = {
                             let wired = (
                                 task.descriptors.clone(),
@@ -6814,7 +6940,8 @@ pub(crate) mod tests {
                         &install.source,
                     )
                     .await;
-                    task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
+                    task.receiving.entry((R2, FOLLOWER)).or_default().pending =
+                        Some((install, asker(FOLLOWER).sender));
                     // What the job reports: whether the split took, and the store's
                     // applied index once the job is done.
                     let job: Arc<std::sync::Mutex<Option<(bool, Index)>>> = Arc::default();
@@ -7330,7 +7457,8 @@ pub(crate) mod tests {
                             *lock(&task.at_the_numbering) = Some(Box::pin(split));
                         }
                     }
-                    task.install_placeholder(of, FOLLOWER, placeholder).await;
+                    task.install_placeholder(of, asker(FOLLOWER), placeholder)
+                        .await;
                     while lock(&took).is_none() {
                         env.clock().sleep(Duration::from_millis(1)).await;
                     }
@@ -7717,7 +7845,8 @@ pub(crate) mod tests {
             };
             let left = described(R2, "k0", "k5", 2);
             checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &install.source).await;
-            task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
+            task.receiving.entry((R2, FOLLOWER)).or_default().pending =
+                Some((install, asker(FOLLOWER).sender));
             let took: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
             env.spawn("split", {
                 let wired = (
@@ -7971,7 +8100,7 @@ pub(crate) mod tests {
 
                 let first = r9(40);
                 checkpoint_with(&env, R9, 40, Some(&right), &["k7x"], &first.source).await;
-                task.install_placeholder(R9, FOLLOWER, first).await;
+                task.install_placeholder(R9, asker(FOLLOWER), first).await;
                 made.push(lock(&task.stores).contains_key(&R9));
                 kept.push(store.engine().get(&key("k7x")).await.expect("a read"));
 
@@ -7989,7 +8118,7 @@ pub(crate) mod tests {
 
                 let second = r9(60);
                 checkpoint_with(&env, R9, 60, Some(&right), &["k7x"], &second.source).await;
-                task.install_placeholder(R9, FOLLOWER, second).await;
+                task.install_placeholder(R9, asker(FOLLOWER), second).await;
                 made.push(lock(&task.stores).contains_key(&R9));
                 kept.push(store.engine().get(&key("k7x")).await.expect("a read"));
                 Seen {
@@ -8132,7 +8261,7 @@ pub(crate) mod tests {
                         switching.switched(R2);
                     }
                 });
-                task.install_placeholder(R9, FOLLOWER, first).await;
+                task.install_placeholder(R9, asker(FOLLOWER), first).await;
                 let took = env.clock().now().duration_since(asked);
                 env.clock().sleep_until(asked + LATER * 2).await;
                 let made = lock(&task.stores).contains_key(&R9);
@@ -8266,7 +8395,8 @@ pub(crate) mod tests {
                 panic!("the stream completes");
             };
             checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &install.source).await;
-            task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
+            task.receiving.entry((R2, FOLLOWER)).or_default().pending =
+                Some((install, asker(FOLLOWER).sender));
             task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
             let past_snapshot = store.engine().get(&key("k1x")).await.expect("a read");
             let in_snapshot = store.engine().get(&key("k0x")).await.expect("a read");
@@ -8419,7 +8549,8 @@ pub(crate) mod tests {
                         reopens_engine: false,
                         adopted: false,
                     };
-                    task.receiving.entry((R2, from)).or_default().pending = Some(Box::new(install));
+                    task.receiving.entry((R2, from)).or_default().pending =
+                        Some((Box::new(install), asker(from).sender));
                     let repair = Repair {
                         term: 2,
                         vote: None,
@@ -8563,7 +8694,7 @@ pub(crate) mod tests {
                     reopens_engine: false,
                     adopted: false,
                 };
-                task.install_placeholder(R9, FOLLOWER, install).await;
+                task.install_placeholder(R9, asker(FOLLOWER), install).await;
                 let created = lock(&task.stores).contains_key(&R9);
                 (answered(&env, &follower).await, created)
             });
@@ -8615,7 +8746,7 @@ pub(crate) mod tests {
                     reopens_engine: false,
                     adopted: false,
                 };
-                task.install_placeholder(R9, FOLLOWER, install).await;
+                task.install_placeholder(R9, asker(FOLLOWER), install).await;
                 assert!(lock(&task.stores).contains_key(&R9), "the install made R9");
                 let (_, recovered) = store
                     .open_sibling(KeyPrefix::group(R9.get()))
@@ -8683,7 +8814,8 @@ pub(crate) mod tests {
                     panic!("the stream completes");
                 };
                 checkpoint_with(&env, R2, 30, Some(&parent), &["k0x"], &install.source).await;
-                task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
+                task.receiving.entry((R2, FOLLOWER)).or_default().pending =
+                    Some((install, asker(FOLLOWER).sender));
                 let late = {
                     let (store, applied) = (store.clone(), task.applied.clone());
                     async move {
@@ -8787,7 +8919,8 @@ pub(crate) mod tests {
                     panic!("the stream completes");
                 };
                 checkpoint_with(&env, R2, 6, Some(&parent), &["k0x"], &install.source).await;
-                task.receiving.entry((R2, FOLLOWER)).or_default().pending = Some(install);
+                task.receiving.entry((R2, FOLLOWER)).or_default().pending =
+                    Some((install, asker(FOLLOWER).sender));
                 let job = {
                     let (store, applied) = (store.clone(), task.applied.clone());
                     async move {
