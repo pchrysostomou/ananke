@@ -1318,7 +1318,7 @@ fn a_late_answer_of_a_lost_store_ends_no_round() {
         &[Holds(8, 1), HasNone, Installed(7, 1)],
         &[Holds(8, 1), HasNone],
     ];
-    let ends_none: [&[Says]; 7] = [
+    let ends_none: [&[Says]; 11] = [
         &[Refuses(8)],
         &[Refuses(7), Refuses(8)],
         &[Refuses(7), Installed(8, 1)],
@@ -1326,6 +1326,10 @@ fn a_late_answer_of_a_lost_store_ends_no_round() {
         &[Refuses(7), Refuses(8), Refuses(7)],
         &[Refuses(7), Refuses(8), Installed(7, 1)],
         &[Refuses(7), HasNone],
+        &[Refuses(7), HasNone, Refuses(8), HasNone],
+        &[Refuses(7), HasNone, Installed(8, 1), HasNone],
+        &[HasNone, Refuses(7), HasNone, Holds(8, 1), HasNone],
+        &[Refuses(7), HasNone, Refuses(8), HasNone, HasNone],
     ];
     let run = |variant: Variant, before: &[Says]| {
         let (mut group, target) = adding(&[4], &config(variant));
@@ -1360,6 +1364,54 @@ fn a_late_answer_of_a_lost_store_ends_no_round() {
         let as_built = run(Variant::LostStoreEndsTheOpenRound, before);
         assert!(as_built.takes_on(4), "{before:?}: the leader before");
     }
+}
+
+/// Two late answers of no store hide no lost store. Server 4's placeholder answers twice before
+/// its first store is there, and both answers come late. That store takes the target, and it is
+/// lost while its answer is on the way. The leader hears the first store, none, the next store,
+/// none, and then the late answer. It knows the first store again, so no round ends, and no joint
+/// entry names a server whose log is empty.
+// D-NNN
+#[test]
+fn a_lost_store_is_known_again_behind_two_late_answers_of_none() {
+    let (mut group, target) = adding(&[4], &config(Variant::Correct));
+    let holds_it = |from: ServerId, message: &Message| {
+        from == s(4)
+            && matches!(message, Message::AppendEntriesResponse { success: true, match_index, .. }
+                if *match_index >= target)
+    };
+    group.settle_where(|from, _, message| !holds_it(from, message));
+    assert_eq!(group.cores[&s(4)].last_index(), target, "4 took the target");
+    group.lose_store(s(4));
+    hears(&mut group, 4, Says::HasNone);
+    group.tick(s(1), 2);
+    group.settle_where(|from, to, message| !holds_it(from, message) && !fills_4(to, message));
+    assert_eq!(group.rounds(4), [], "no answer has ended the round");
+    assert_eq!(group.resets(4), 2, "none, and then the next store");
+    hears(&mut group, 4, Says::HasNone);
+    group.settle_where(|_, to, message| !fills_4(to, message));
+    names_4_once_it_is_filled(group);
+}
+
+/// A server that has caught up waits for the fence of a voter that stays, and meanwhile a
+/// snapshot is installed on another store of it. What it came to is taken back, so the commit of
+/// the fence brings no joint entry in.
+// D-NNN
+#[test]
+fn an_install_on_another_store_takes_back_a_server_that_waits_for_a_fence() {
+    let (mut group, target) = adding(&[4], &config(Variant::Correct));
+    hears(&mut group, 3, Says::Marked(9));
+    let fence = group.cores[&s(1)].last_index();
+    hears(&mut group, 4, Says::Holds(7, target));
+    assert_eq!(group.rounds(4), [(0, target, true)], "4 has caught up");
+    hears(&mut group, 4, Says::Installed(8, 1));
+    assert!(!joint(&group), "the fence is open");
+    hears(&mut group, 2, Says::Holds(1, fence));
+    assert_eq!(group.commit(s(1)), fence, "the fence is committed");
+    assert!(
+        !joint(&group),
+        "4 is on another store than the one that caught up"
+    );
 }
 
 /// Whether leader 1's configuration is joint.

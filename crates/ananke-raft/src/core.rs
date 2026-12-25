@@ -13,7 +13,7 @@
 //! a small generator seeded by the server from its protocol stream, so the core stays
 //! a function of its inputs and its seed.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use ananke_env::TraceEvent;
@@ -982,7 +982,7 @@ struct Change {
 /// leader heard before (D-NNN). The first success without the mark, once the fence is
 /// committed, starts the catch-up over, behind a new no-op (D-212). So the joint entry waits
 /// until a loss that the leader has heard of is settled, and the learner has been told so.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Learner {
     /// The tick the round under way started at.
     round_start: u64,
@@ -998,10 +998,11 @@ struct Learner {
     /// mark, or from another store than the leader heard before, and no success without the
     /// mark has come since with the fence committed (D-212, D-NNN).
     target: Option<Index>,
-    /// The number of the last store that the leader heard the learner on (D-042); None before
-    /// the first. It stays while the learner says that it has no store.
+    /// The number of every store that the leader has heard the learner on since the change
+    /// began (D-042). They stay while the learner says that it has no store, so a lost one that
+    /// the leader has heard is known again however many such answers come between.
     // D-NNN: a late answer of a lost store ends no round.
-    store: Option<u64>,
+    stores: BTreeSet<u64>,
     /// Whether a round finished within the minimum election timeout.
     caught_up: bool,
     /// Whether the host has said where the server is, or that nobody has a record of it. True
@@ -2657,12 +2658,13 @@ impl Raft {
     /// the catch-up over behind a new no-op, and only a store that is there still can
     /// acknowledge that one. Where the late answer is that success, it ends no round.
     ///
-    /// Number 0 says that the server has no store. Without the re-seeded mark, which takes the
-    /// catch-up back by itself, the server has lost none: a placeholder says it before its
-    /// first store, and one whose node has collected the replica of an earlier membership says
-    /// it (D-211). So the store that comes next is a first one and takes nothing back. The
-    /// store that was there before cannot come back, so an answer of it is late. A round that
-    /// has ended is taken back at the 0 itself, since the joint entry may go in at any moment.
+    /// Number 0 says that the server has no store. Without the re-seeded mark, which takes
+    /// the catch-up back by itself, the server has lost none: a placeholder says it before
+    /// its first store, and one whose node has collected the replica of an earlier
+    /// membership says it (D-211). So a store that the leader has not heard before is a
+    /// first one and takes nothing back. One that it has heard cannot come back, so an
+    /// answer of it is late. A round that has ended is taken back at the 0 itself, since
+    /// the joint entry may go in at any moment.
     // D-NNN: a late answer of a lost store ends no round.
     fn is_on_another_store(&mut self, from: ServerId, before: Option<u64>, number: u64) -> bool {
         let as_built = self
@@ -2672,15 +2674,12 @@ impl Raft {
         let Some(learner) = self.learner(from) else {
             return false;
         };
-        let last = match number {
-            0 => learner.store,
-            _ => learner.store.replace(number),
-        };
+        let heard = number != 0 && !learner.stores.insert(number);
         if learner.caught_up || as_built {
             return learner.caught_up;
         }
-        let had_none = before == Some(0);
-        number != 0 && last.is_some_and(|store| (store == number) == had_none)
+        let first = !heard && before.is_none_or(|store| store == 0);
+        number != 0 && before != Some(number) && !first
     }
 
     /// Puts a fence behind the loss of `from`, which answered with the re-seeded mark: a
@@ -3020,7 +3019,7 @@ impl Raft {
                             round_start: self.ticks,
                             from_index: 0,
                             target: Some(runs_to),
-                            store: None,
+                            stores: BTreeSet::new(),
                             caught_up: false,
                             located: !self.config.host_tells_addresses,
                         },
@@ -3184,13 +3183,9 @@ impl Raft {
             && counts
         {
             let Some(target) = learner.target else {
-                *learner = Learner {
-                    round_start: ticks,
-                    from_index: 0,
-                    target: Some(last + 1),
-                    caught_up: false,
-                    ..*learner
-                };
+                learner.round_start = ticks;
+                learner.from_index = 0;
+                learner.target = Some(last + 1);
                 self.append_noop_for(from);
                 return;
             };

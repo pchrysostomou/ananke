@@ -44390,8 +44390,11 @@ D-212 names four ways for a node to come to this.
    success, it ends no round.
    - An answer with number 0 says that the server has no store. Without the re-seeded mark (D-212) it
      has lost none: it is a placeholder that waits for its first store, or its node has collected a
-     replica that an earlier change took out. So the store that comes after a 0 takes nothing back.
-   - But an answer of the store that was there before the 0 is late, and does take the round back.
+     replica that an earlier change took out. So a store that the leader hears for the first time after a
+     0 takes nothing back.
+   - A store that it has heard before is a lost one there, and its answer is late. It does take the round
+     back. For that the leader keeps the number of every store that it has heard the learner on since the
+     change began, and not of the last one alone.
    - A learner that had caught up already is taken back at the 0 itself, as before.
 
 ### Which form of rule 3, and why
@@ -44412,14 +44415,25 @@ that order.
 - **The wider one**: each change of the number takes the round back, a change to 0 too. No late answer
   ends a round. But it takes the round back after the answers of D-211's re-add as well: a late one of
   the replica that was removed, one that says 0, and the install. Nothing was lost there.
-- **The one that was taken** is the wider one with the 0 read as above. No late answer ends a round,
-  and the round of that re-add goes on.
+- **The one that was taken** is the wider one with the 0 read as above. No late answer of a store
+  that the leader has heard before ends a round, and the round of that re-add goes on. One order is
+  left. The leader hears the next store, then a late 0 from before the lost one, and then, for the
+  first time, the lost one's late answer. To the leader that is a re-add, so the round ends. It
+  takes one of D-212's four ways and a late 0 more, and it costs what D-212 says: a voter that holds
+  nothing yet.
+
+At first the leader kept the number of the last store alone. The review of this change found the
+order in which one number is not enough: the lost store, a 0, the next store, another 0, and then
+the lost store's late answer. The round ended, and check 13 named the joint entry ([run](https://github.com/pchrysostomou/ananke/actions/runs/51846093582), red where
+the author's leader is asked). Four rows of such orders stand in the table now.
 
 ### What it costs
 
 - *Rule 1:* nothing. A read can be served earlier.
 - *Rule 2:* one round trip at most where a fence can be committed. The joint entry needs a majority of
-  the same voters for its own commit, so the wait holds nothing up that could have gone on.
+  the same voters for its own commit, so the wait holds nothing up that could have gone on. A learner
+  that has caught up is not asked again after a long wait for a fence, as it is after the wait for an
+  address (D-223). The wait is long only where the voter that the fence needs is being fed a snapshot.
 - *Rule 3:* one more no-op and one more round trip for each change of the store behind a learner. It
   costs that in two cases where nothing was lost. In a re-add the leader hears a late answer of the
   replica that was removed, and no 0 after it. Or the late answer is the 0 itself: the learner had no
@@ -44438,8 +44452,11 @@ that order.
   same file. `two_losses_while_the_third_server_is_away_are_settled_before_the_joint_entry` and
   `a_change_to_fewer_voters_waits_for_the_open_fence_of_a_voter_that_stays` (`sim/cores/tests.rs`) are
   the two schedules of #377.
-- `a_late_answer_of_a_lost_store_ends_no_round` (`membership.rs`) gives the leader thirteen rows of
+- `a_late_answer_of_a_lost_store_ends_no_round` (`membership.rs`) gives the leader seventeen rows of
   answers before the one that acknowledges the target, the fifth way among them.
+  `a_lost_store_is_known_again_behind_two_late_answers_of_none` runs the review's order on real cores.
+  `an_install_on_another_store_takes_back_a_server_that_waits_for_a_fence` asks the answer of an
+  install, where the round has ended and the joint entry waits.
   `a_store_told_before_its_first_answer_ends_no_round_of_the_lost_one`,
   `a_store_told_by_a_replaced_leader_ends_no_round_of_the_lost_one` and
   `a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13` asserted the case as it
@@ -44509,8 +44526,8 @@ on, all 35 fail with rule 1 alone, and none fails with rule 2 or with rule 3 alo
 
 ### What it changes in earlier entries
 
-- **D-212, "A round that is still open"**: no answer ends such a round any more. Its three schedules
-  are tests of the opposite now. Two of them have a new name: `a_store_told_before_its_first_answer_ends_no_round_of_the_lost_one`
+- **D-212, "A round that is still open"**: a late answer ends such a round only in the one order that
+  "Which form of rule 3" names. Its three schedules are tests of the opposite now. Two of them have a new name: `a_store_told_before_its_first_answer_ends_no_round_of_the_lost_one`
   and `a_store_told_by_a_replaced_leader_ends_no_round_of_the_lost_one`. The third,
   `a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`, still fails check 13, on
   the leader with the variant.

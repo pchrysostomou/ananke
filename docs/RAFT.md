@@ -326,7 +326,9 @@ than the one that it heard before starts the learner's catch-up over in the same
 its round had ended or not (D-NNN). Store numbers have no order, so the leader cannot tell
 which of the two stores is the later one. A late answer of the lost store can be the one that
 starts the catch-up over, but it ends no round. An answer with store number 0 says that the
-server has no store, and the store that comes after a 0 takes nothing back.
+server has no store. A store that the leader hears for the first time after a 0 takes nothing
+back, and one that it has heard before does. One order is left open (D-NNN, "Which form of
+rule 3").
 
 **Snapshots (thesis §5, SPEC §3).** A snapshot is an `Engine::checkpoint` of the state
 machine's store at an applied index, with the index, term and configuration at that
