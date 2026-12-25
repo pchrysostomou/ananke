@@ -4501,6 +4501,35 @@ mod tests {
         assert_eq!(order, expected.iter().collect::<Vec<_>>());
     }
 
+    /// Two requests that are held for the disk come from two addresses, and each is answered at its
+    /// own (D-NNN).
+    // D-NNN: an answer without a route goes back to its request's sender.
+    #[test]
+    fn requests_that_wait_for_one_core_are_answered_each_at_its_own_sender() {
+        let at = |host| SocketAddr::from(([10, 0, 9, host], 7000));
+        let from = |host, index| Received {
+            sender: at(host),
+            ..arrival(R1, append(index, 1))
+        };
+        let soon = Duration::from_millis(5);
+        let run = run_with(Setup {
+            arrivals: &[arrival(R1, append(1, 1))],
+            feed: &[(soon, from(2, 2)), (soon * 2, from(3, 3))],
+            unrouted: &[LEADER],
+            ..Setup::new(NodeVariants::correct(), &[(R1, Duration::from_millis(40))])
+        });
+        let matched = run.returned.iter().flat_map(|(sender, answers)| {
+            answers.iter().map(|(_, message)| match message {
+                Message::AppendEntriesResponse { match_index, .. } => (*sender, *match_index),
+                other => panic!("{other:?}"),
+            })
+        });
+        assert_eq!(
+            matched.collect::<Vec<_>>(),
+            [(address(LEADER), 1), (at(2), 2), (at(3), 3)]
+        );
+    }
+
     /// The round arms its persists: they are polled in one pass **before the task
     /// awaits anything else**, so the round's records are with the WAL writer before
     /// anything can let it close a group without them (wal.rs:16-20, D-018).

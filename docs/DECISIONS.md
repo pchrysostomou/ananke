@@ -44434,6 +44434,12 @@ By reading, but where a test is named:
 - *A node that lost its store* (D-225) now holds placeholders for its user ranges, and gets them back by
   streams. Those streams are answered this way until it has a route.
 
+**An old server beside a new one.** By reading. No test runs two builds. An old server refuses a frame of
+version 2 whole. So an answer that a new server sends back to it is lost, as it was before this decision. One
+answer is worse off: D-180 sent a placeholder's rejection back in version 1, which an old leader takes. Now that
+leader hears nothing from the placeholder, and counts it able, until it runs the new build or the node has a
+route. No vote is counted wrongly. A new server takes an old one's frames.
+
 ### How it is held
 
 Each clause has a test and a plant that the test fails. The runs are on GitHub.
@@ -44456,11 +44462,12 @@ The plants ran in runs 51831324284, 51831826609, 51831918388 and
 
 ### What moves
 
-The traces of 1,000 seeds each of five sweeps (the node, the shards, membership on the node, the install and the
-ranges) are the same, record for record, on the code before this decision, on this code, and on this code with
-`UnroutedAnswerDropped` (runs 51836490489 and 51836476506). No answer went back in any of these 5,000 runs: with
-D-223 a node there always has the address of a server that asks it. So the sweeps do not move, and they do not
-reach this rule either. The directed scenarios above are what tests it.
+The traces of 1,000 seeds each of ten sweeps are the same, record for record, on the code before this decision,
+on this code, and on this code with `UnroutedAnswerDropped`: the node, the shards, membership on the node, the
+install, the ranges, four shapes of a lost store and the node's quorum (runs 51836490489 and 51836476506). No
+answer went back in any of these 10,000 runs: with D-223 a node there always has the address of a server that
+asks it. So the sweeps do not move, and they do not reach this rule either. The directed scenarios above are
+what tests it.
 
 ### Checks that changed
 
@@ -44487,7 +44494,10 @@ The pinned seed 4088 (D-222) runs with `UnroutedAnswerDropped` as well, beside t
 ### What stays open
 
 A server has to bind the address at which others reach it. If it does not, answers that go back to it are lost,
-as they were before. Phase 6 gives each peer an identity, and a returned answer then goes to that peer.
+as they were before. But a stream from such a server takes a receive slot now, and D-180 gave it none. Its
+leader hears no answer, gives the stream up and begins it again, and the slot stays taken for as long as it
+leads. A link that works in one direction did that to a stream with a route before too. Phase 6 gives each peer
+an identity, and a returned answer then goes to that peer.
 
 ---
 

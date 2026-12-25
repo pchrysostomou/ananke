@@ -876,12 +876,14 @@ else: no request of this node's own goes there, and nothing is learned from it. 
 that waits for the disk (D-026) or for an install goes back to the sender of its own
 request, whatever came meanwhile. A snapshot stream from a server without a route is
 answered chunk by chunk like any other, and takes and gives back a receive slot like any
-other. D-127's `Waiting` always goes to the sender of its chunk.
+other. The `Waiting` that the `net` task gives a chunk while an install is made (D-127)
+always goes to the sender of the chunk, in an ordinary frame. At another server it ends
+no stream and moves none.
 
-A frame that goes back this way says which server it is for, and a server drops one that
-is for another. A route is one server's address, and a sender's address has no such
-promise: another server may have it by now. If two candidates of one term both counted one
-vote, one of them could lead without an entry that is committed.
+Every other frame that goes back says which server it is for, and a server drops one
+that is for another. A route is one server's address, and a sender's address has no such
+promise: another server may have it by now. If two candidates of one term both counted
+one vote, one of them could lead without an entry that is committed.
 
 R can still elect: R's voters are P's, P's leader keeps bringing P's replicas up to date,
 and each of them applies `s`. There are four exceptions. The first is a

@@ -5654,6 +5654,60 @@ pub(crate) mod tests {
         );
     }
 
+    /// The other two ways to start over go back to their chunk too (D-NNN): a chunk that cannot be
+    /// written, also where it is its stream's last, and a directory that cannot be emptied.
+    // D-NNN: an answer without a route goes back to its request's sender.
+    #[test]
+    fn a_start_over_that_the_disk_draws_goes_back_to_its_chunk() {
+        const FROM: ServerId = ServerId(4);
+        /// The host each chunk came from, its take, its file, whether it is the last, and what it
+        /// is answered. No file can have the name of the second and the third.
+        const CHUNKS: [(u8, u32, &[u8], bool, SnapshotStatus); 5] = [
+            (41, TAKE, b"CURRENT", false, SnapshotStatus::More),
+            (42, TAKE, b"\xff", false, SnapshotStatus::Restart),
+            (43, TAKE, b"\xff", true, SnapshotStatus::Restart),
+            (44, TAKE + 1, b"CURRENT", false, SnapshotStatus::Restart),
+            (45, TAKE + 1, b"CURRENT", false, SnapshotStatus::Restart),
+        ];
+        let at = |host| SocketAddr::from(([10, 0, 9, host], 7000));
+        let ((), trace) = on_a_node(move |env| async move {
+            let (mut task, _store, _local, _follower) = task_on(&env, R2, &[]).await;
+            for (host, take, file, done, _) in CHUNKS {
+                if take != TAKE {
+                    // A directory is not removed as a file is.
+                    let stays = task.plan.staging(R2, FROM).join("stays");
+                    env.fs().create_dir_all(&stays).await.expect("a directory");
+                }
+                let chunk = Message::InstallSnapshot {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                    take,
+                    file: Bytes::from_static(file),
+                    offset: 0,
+                    total: 16,
+                    done,
+                    data: Bytes::from_static(b"first"),
+                };
+                let sender = at(host);
+                task.chunk(R2, Asker { id: FROM, sender }, chunk).await;
+            }
+        });
+        let why = trace.iter().filter_map(|record| match record.event {
+            TraceEvent::RaftSnapshotStartOver { reason, .. } => Some(reason),
+            _ => None,
+        });
+        use StartOver::{Identity, Unusable};
+        assert_eq!(
+            why.collect::<Vec<_>>(),
+            [Unusable, Unusable, Identity, Unusable]
+        );
+        assert_eq!(
+            sent_back(&trace, FROM),
+            CHUNKS.map(|(host, _, _, _, status)| (at(host), status))
+        );
+    }
+
     /// The bound's reading (#120's third finding): a stream whose answer has reached the
     /// node and waits in the task's queue is not unanswered. `due` neither resends nor
     /// counts it and lets it fall due a chunk timeout on; the same stream with nothing
