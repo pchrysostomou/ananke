@@ -45457,7 +45457,7 @@ correct node and of two broken ones; a term that was decided as the hold began a
 replica that led when it was held; and the shapes of point 4. The sharded sweep asserts that every install
 that replaced a replica, and every release, ends a hold that began where that install was decided.
 Thirteen changes were made against these tests, one at a time, and each fails the tests that it should
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51856167354), RUN-AGAIN).
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51856167354), [the last one](https://github.com/pchrysostomou/ananke/actions/runs/51860796498)).
 
 **What is not covered.** A release without a switch gives the replica a fresh clock, as before (D-134). So
 a node that takes the hold again and again, and leaves the core the minimum election timeout in between
