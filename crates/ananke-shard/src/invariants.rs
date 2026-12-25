@@ -1,9 +1,9 @@
-//! SHARD.md §8's checks 7 to 10 and 14 to 24 as folds over the trace, in
-//! the range layer where Q40 puts checks 7 to 24: descriptor agreement, one owner per key
+//! SHARD.md §8's checks 7 to 10 and 14 to 25 as folds over the trace, in
+//! the range layer where Q40 puts checks 7 to 25: descriptor agreement, one owner per key
 //! on a node, serving within span, owners' generations rising, meta never going back, a
 //! client refreshing on a mismatch, the lineage of range ids and splits, the ranges
-//! tiling the keyspace, a placeholder granting nothing, and an install putting down what its
-//! take held. Each is a fold fed one record
+//! tiling the keyspace, a placeholder granting nothing, an install putting down what its
+//! take held, and a request to a voter having a route. Each is a fold fed one record
 //! at a time, with a verdict readable at any prefix, so one [`Checker`] runs them — check
 //! 18 is two, [`IdsUnique`] and [`SplitLineage`] — incrementally beside
 //! `ananke_raft::invariants`'s and again over the whole trace at the end (D-046; §8).
@@ -77,6 +77,14 @@
 //! bootstrap's creations made addressable. Its instrument is `SplitLeavesGap`, a right
 //! half written one key short, as the owner ruled on D-093 (PROPOSED D-140).
 //!
+//! **Checks 9, 10, 18 and 19 wait** where a replica had stated a later descriptor of its range
+//! than any that check 7's map has a value of. A node that crashed between a durable apply and
+//! its trace states what it applied, and acts by it. The statement only defers the verdict and
+//! is never the value. What waits is judged by the map once an apply has traced the change, or
+//! where a whole run ends ([`Checker::ended`]). Checks 9 and 10 also hold the replica to its own
+//! statement, at once. Check 18 also waits for a configuration that no apply has traced yet, and
+//! for the split that makes a range which a node already has (D-224).
+//!
 //! **Check 14** requires evidence before each removal: for one by merge, the merge it follows;
 //! for a collection, a descriptor that leaves its node out and a leader's answer to that
 //! node's collector which does too. And it requires that no leader answers a node's collector
@@ -95,6 +103,10 @@
 //! or places replicas asks it ([`Checker::for_moves`]); the membership scenario changes a
 //! group's size on purpose and does not (D-168).
 //!
+//! **The bound on a move** (§8, which gives it no number) asks that a move traced `begun` is traced
+//! `done` or `abandoned` in time, once a majority of the range's voters and the operator have been
+//! up and in contact for that long (D-NNN).
+//!
 //! **Check 22** requires a membership change to follow a recorded apply in the leader's
 //! term, on that replica, at or before the index recorded on the acceptance.
 //!
@@ -105,7 +117,7 @@
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
-//! check 8's overlap, install and created-twice clauses, checks 22, 14, 15, 21 and 23, and check 19, which comes
+//! check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, and check 19, which comes
 //! after every other so that a violation another fold names on the same records stays
 //! that fold's (PROPOSED D-140); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
@@ -129,15 +141,25 @@
 // D-214: a part of a right half, in check 8.
 // D-216: check 21 by the incarnation, and check 24.
 // D-218: check 8's right halves, owed until their node removes them.
+// D-228: check 8's clause on a node that is no voter at a split.
+// D-NNN: the bound on a move.
 
+mod configurations;
+use configurations::{Candidate, Configurations};
 mod durable;
 mod factor;
 mod installed;
 mod judged;
+mod moves;
+pub use moves::MOVE_BOUND;
+mod nonvoter;
+use nonvoter::NonVoters;
 mod readd;
 pub use installed::{InstallCounts, Installed, installs_compared};
 pub use judged::{Judged, judged};
 pub use readd::{DelayedAnswer, ReaddWindow};
+mod routes;
+pub use routes::Routes;
 mod removal;
 use removal::RemovalEvidence;
 mod returning;
@@ -146,6 +168,7 @@ use returning::Returning;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, ClientOp, Instant, RangeCause, RangeState, TraceEvent};
@@ -213,6 +236,10 @@ pub struct Descriptors {
     /// its range, so a value traced after it at or below its index is held to it too.
     // D-107
     statements: BTreeMap<u64, Vec<Statement>>,
+    /// What each replica last stated of itself, by (node, range): its applied index and its
+    /// descriptor. It ends with the replica, and where a creation gives the replica a value.
+    // D-224
+    own: BTreeMap<(u64, u64), (u64, Held)>,
     /// How many statements were folded.
     stated: usize,
     violation: Option<String>,
@@ -285,6 +312,48 @@ impl Descriptors {
             .filter(move |held| held.generation == generation)
     }
 
+    /// The descriptor that the replica of `range` on `node` goes by at `index`, where the map
+    /// has none as late there: the replica's own last statement, at or below `index`. A node
+    /// that crashed between a durable apply and its trace restates what it applied, and goes
+    /// on from it before any replica has traced the change. `None` once one has. With it comes the
+    /// index that the statement was made at: a value above that index is not what was stated.
+    // D-224
+    fn stated_ahead(&self, node: Option<u64>, range: u64, index: u64) -> Option<(u64, &Held)> {
+        let (at, held) = self.own.get(&(node?, range))?;
+        (*at <= index && !self.reaches(range, index, held.generation)).then_some((*at, held))
+    }
+
+    /// Whether the map's value for `range` at `index` is of `generation` or a later one.
+    // D-224
+    fn reaches(&self, range: u64, index: u64, generation: u64) -> bool {
+        self.at(range, index)
+            .is_some_and(|value| value.generation >= generation)
+    }
+
+    /// Whether an apply has traced what `statement` says of `range`: the map has come to its
+    /// generation at its index.
+    // D-224
+    fn landed(&self, range: u64, statement: &Statement) -> bool {
+        self.reaches(range, statement.index, statement.held.generation)
+    }
+
+    /// Every statement of a range at a later generation than the range's latest value, or of a
+    /// range with no value, with its range.
+    // D-224
+    fn stated_past_the_latest(&self) -> impl Iterator<Item = (u64, &Statement)> {
+        self.statements.iter().flat_map(|(range, statements)| {
+            let latest = self
+                .by_range
+                .get(range)
+                .and_then(BTreeMap::last_key_value)
+                .map(|(_, value)| value.generation);
+            statements
+                .iter()
+                .filter(move |stated| latest.is_none_or(|latest| stated.held.generation > latest))
+                .map(|stated| (*range, stated))
+        })
+    }
+
     fn put(&mut self, range: u64, index: u64, held: Held, node: Option<u64>, what: &str) {
         let at = self.by_range.entry(range).or_default();
         match at.get(&index) {
@@ -329,6 +398,9 @@ impl Descriptors {
     // D-107: check 7's restatement clause.
     fn state(&mut self, range: u64, index: u64, held: Held, node: Option<u64>, what: &'static str) {
         self.stated += 1;
+        if let Some(node) = node {
+            self.own.insert((node, range), (index, held.clone()));
+        }
         self.statements.entry(range).or_default().push(Statement {
             index,
             held,
@@ -414,6 +486,9 @@ impl Descriptors {
                 };
                 match cause {
                     RangeCause::Bootstrap | RangeCause::Split => {
+                        if let Some(node) = node {
+                            self.own.remove(&(node, *range));
+                        }
                         self.put(*range, *floor_index, held, node, "created");
                     }
                     // An install: a statement at its floor.
@@ -474,6 +549,15 @@ impl Descriptors {
                 if let Some(node) = node {
                     self.restated.remove(&node);
                 }
+            }
+            // D-224: what a replica stated of itself ends with it.
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let Some(node) = node {
+                    self.own.remove(&(node, *range));
+                }
+            }
+            TraceEvent::RaftRefused { .. } => {
+                self.own.retain(|(of, _), _| Some(*of) != node);
             }
             _ => {}
         }
@@ -777,9 +861,9 @@ pub struct Excused {
 /// plain configuration at `s`, whichever comes first (check 18 holds the two equal) — so the first voter to
 /// apply it is asked at its own apply, R created or not, and a node that restated P at
 /// or past `s` before any replica traced the split owes R from the moment one does:
-/// one whose restatement closed without R is a violation then. The clause for a node
-/// that is not a voter there, that it traces no creation of R, is Stage D's (SHARD.md
-/// §12).
+/// one whose restatement closed without R is a violation then. A node that is not a voter
+/// there makes no R: that clause is [`Fold::NonVoterSplit`]'s, for it needs the history of
+/// configurations that check 18 reads.
 ///
 /// A node owes the R it has until it removes it. P stays past `s` for good, so every later
 /// start states it there, long after a move took R off the node, and such a start asks for
@@ -1726,10 +1810,104 @@ impl OneOwnerPerKey {
     }
 }
 
+/// How the folds that wait for a change end their words at a run's end.
+// D-224
+const UNTRACED: &str = "judged where the run ends, for no apply had traced the change that it \
+                        waited for";
+
 /// Check 9, serving within span, over check 7's map.
+///
+/// A replica whose node crashed between a durable apply and its trace goes by a descriptor
+/// that the map does not have yet. What it serves by its own statement of that descriptor has
+/// to agree with the statement, and waits. It is judged against the map once the map has a
+/// value of the statement's generation there, and again at each later value of the range. If none
+/// lands, it is a violation at the run's end where it was one at once
+/// ([`ServingWithinSpan::ended`]). So a statement defers a verdict and never gives one, as in
+/// check 16 (D-192).
+// D-224: what a replica serves by a descriptor that only it has stated.
 #[derive(Clone, Debug, Default)]
 pub struct ServingWithinSpan {
+    /// What waits or has waited, in trace order, each with the index and the generation that its
+    /// replica had stated. While it waits, it has the violation that it was by the map when it
+    /// began to.
+    // D-224
+    waiting: Vec<((u64, u64), Served, Option<String>)>,
+    /// How many have waited.
+    // D-224
+    waited: usize,
     violation: Option<String>,
+}
+
+/// One apply or read of a key, as check 9 judges it.
+// D-224
+#[derive(Clone, Debug)]
+struct Served {
+    server: u64,
+    range: u64,
+    key: Bytes,
+    how: How,
+}
+
+/// Whether a key was applied, with the effect, or read, and at which index.
+// D-224
+#[derive(Clone, Debug)]
+enum How {
+    Applied(u64, ApplyEffect),
+    Read(u64),
+}
+
+impl Served {
+    /// The last index whose change the key's use follows.
+    const fn after(&self) -> u64 {
+        match self.how {
+            How::Applied(index, _) => index.saturating_sub(1),
+            How::Read(applied) => applied,
+        }
+    }
+
+    /// The descriptor in force for it, by the map.
+    fn held<'a>(&self, descriptors: &'a Descriptors) -> Option<&'a Held> {
+        match self.how {
+            How::Applied(index, _) => descriptors.before(self.range, index),
+            How::Read(applied) => descriptors.at(self.range, applied),
+        }
+    }
+
+    /// What is wrong with it where `held` is the descriptor in force.
+    fn fault(&self, held: Option<&Held>) -> Option<String> {
+        let Self {
+            server, range, key, ..
+        } = self;
+        let encoded = user_key(key);
+        match (&self.how, held) {
+            (How::Applied(index, _), None) => Some(format!(
+                "serving within span: server {server} applied index {index} of range \
+                 {range} for key {key:?} with no descriptor in force before it"
+            )),
+            (How::Applied(index, ApplyEffect::Applied), Some(held)) if !held.serves(&encoded) => {
+                Some(format!(
+                    "serving within span: server {server} applied index {index} of \
+                     range {range} for key {key:?}, which its descriptor in force \
+                     there ({held:?}) does not serve (SHARD.md §3, at apply)"
+                ))
+            }
+            (How::Applied(index, ApplyEffect::OutOfSpan), Some(held)) if held.serves(&encoded) => {
+                Some(format!(
+                    "serving within span: server {server} refused index {index} of \
+                     range {range} for key {key:?} as out of span, which its \
+                     descriptor in force there ({held:?}) serves"
+                ))
+            }
+            (How::Read(applied), held) if !held.is_some_and(|held| held.serves(&encoded)) => {
+                Some(format!(
+                    "serving within span: server {server} served a read of {key:?} \
+                     from range {range} at applied index {applied}, whose descriptor \
+                     there ({held:?}) does not serve it (SHARD.md §3, at serving)"
+                ))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ServingWithinSpan {
@@ -1738,7 +1916,7 @@ impl ServingWithinSpan {
         if self.violation.is_some() {
             return;
         }
-        match &record.event {
+        let served = match &record.event {
             TraceEvent::RaftApply {
                 server,
                 range,
@@ -1746,58 +1924,79 @@ impl ServingWithinSpan {
                 key: Some(key),
                 effect,
                 ..
-            } => {
-                let encoded = user_key(key);
-                let Some(held) = descriptors.before(*range, *index) else {
-                    self.violation = Some(format!(
-                        "serving within span: server {server} applied index {index} of range \
-                         {range} for key {key:?} with no descriptor in force before it"
-                    ));
-                    return;
-                };
-                match effect {
-                    ApplyEffect::Applied if !held.serves(&encoded) => {
-                        self.violation = Some(format!(
-                            "serving within span: server {server} applied index {index} of \
-                             range {range} for key {key:?}, which its descriptor in force \
-                             there ({held:?}) does not serve (SHARD.md §3, at apply)"
-                        ));
-                    }
-                    ApplyEffect::OutOfSpan if held.serves(&encoded) => {
-                        self.violation = Some(format!(
-                            "serving within span: server {server} refused index {index} of \
-                             range {range} for key {key:?} as out of span, which its \
-                             descriptor in force there ({held:?}) serves"
-                        ));
-                    }
-                    _ => {}
-                }
-            }
+            } => Served {
+                server: *server,
+                range: *range,
+                key: key.clone(),
+                how: How::Applied(*index, *effect),
+            },
             // A read served by the root or the meta range is a lookup, which any key
             // may ask (SHARD.md §1, §3; Q36): check 16 holds meta to account.
             // D-098
-            TraceEvent::RaftRead { range, .. } if RangeId(*range).is_system() => {}
+            TraceEvent::RaftRead { range, .. } if RangeId(*range).is_system() => return,
             TraceEvent::RaftRead {
                 server,
                 range,
                 key,
                 applied,
                 ..
-            } => {
-                let encoded = user_key(key);
-                match descriptors.at(*range, *applied) {
-                    Some(held) if held.serves(&encoded) => {}
-                    held => {
-                        self.violation = Some(format!(
-                            "serving within span: server {server} served a read of {key:?} \
-                             from range {range} at applied index {applied}, whose descriptor \
-                             there ({held:?}) does not serve it (SHARD.md §3, at serving)"
-                        ));
-                    }
-                }
+            } => Served {
+                server: *server,
+                range: *range,
+                key: key.clone(),
+                how: How::Read(*applied),
+            },
+            // The records that can put the value some wait for.
+            // D-224
+            TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeDescriptor { range, .. } => {
+                self.landed(*range, descriptors);
+                return;
             }
-            _ => {}
+            _ => return,
+        };
+        let node = record.node.map(|node| u64::from(node.get()));
+        // D-224: by its own statement first, and then by the map once that has caught up.
+        if let Some((at, stated)) = descriptors.stated_ahead(node, served.range, served.after()) {
+            self.violation = served.fault(Some(stated));
+            let at_once = served.fault(served.held(descriptors));
+            (self.waiting).push(((at, stated.generation), served, at_once));
+            self.waited += 1;
+        } else {
+            self.violation = served.fault(served.held(descriptors));
         }
+    }
+
+    /// Judges what waited for `range`, wherever the map has caught up with the statement. It is
+    /// judged again at each later value: a change between the statement and the key's use can be
+    /// traced after the statement has landed.
+    // D-224
+    fn landed(&mut self, range: u64, descriptors: &Descriptors) {
+        for ((at, generation), served, at_once) in &mut self.waiting {
+            if served.range != range || !descriptors.reaches(range, *at, *generation) {
+                continue;
+            }
+            *at_once = None;
+            let fault = served.fault(served.held(descriptors));
+            self.violation = self.violation.take().or(fault);
+        }
+    }
+
+    /// Check 9's verdict on a whole run: [`ServingWithinSpan::verdict`], and then what still
+    /// waits. It is a violation where the map made it one when it began to wait, and where the
+    /// map as it stands does. A statement that nothing confirmed excuses nothing, whatever else
+    /// landed since. Never asked of a prefix (D-192).
+    ///
+    /// # Errors
+    ///
+    /// The violation, in words naming it.
+    // D-224
+    pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
+        self.verdict()?;
+        (self.waiting.iter())
+            .find_map(|(_, served, at_once)| {
+                (at_once.clone()).or_else(|| served.fault(served.held(descriptors)))
+            })
+            .map_or(Ok(()), |fault| Err(format!("{fault}; {UNTRACED}")))
     }
 
     /// The first violation, if one was folded.
@@ -1811,54 +2010,201 @@ impl ServingWithinSpan {
 }
 
 /// Check 10, owners' generations rise, over check 7's map.
+///
+/// A write is taken at the generation its replica had stated where the map has none as late
+/// yet. One that breaks the rule by that generation is a violation at once. One that the map does
+/// not show to be right waits until the map has a value of that generation. It is judged by the
+/// map then, and again at each later value of its range or of the range that wrote the key before
+/// it. If none lands, it is a violation at the run's end where the map made it one at once, and
+/// where the map as it stands does ([`GenerationsRise::ended`]). For all this the map gives the
+/// generation of both writes: what a replica stated for the first is not held against what the map
+/// has for the second. And within one range the log orders the writes, not the trace: a crash can
+/// hide the first apply of an index until after a later index of the same range was applied and
+/// traced.
+// D-224: the generation that only the replica has stated, and the order of one range's writes.
 #[derive(Clone, Debug, Default)]
 pub struct GenerationsRise {
     /// Each (range, index) whose first applied write has been folded.
     seen: BTreeMap<(u64, u64), ()>,
-    /// Per key, the (generation, range) that last wrote it.
-    last: BTreeMap<Bytes, (u64, u64)>,
+    /// Per key, the write that came last.
+    last: BTreeMap<Bytes, Written>,
+    /// The writes that wait or have waited, for the map did not show them to be right, in trace
+    /// order.
+    // D-224
+    waiting: Vec<Unshown>,
+    /// How many have waited.
+    // D-224
+    waited: usize,
     violation: Option<String>,
 }
 
+/// A write of a key, as check 10 holds the next one to it.
+// D-224
+#[derive(Clone, Copy, Debug)]
+struct Written {
+    range: u64,
+    index: u64,
+    /// The generation that it was taken at: the one that its replica had stated, or the map's.
+    generation: u64,
+    /// The generation that the map gave it, if it had one.
+    by_map: Option<u64>,
+}
+
+/// A write that waits.
+// D-224
+#[derive(Clone, Debug)]
+struct Unshown {
+    key: Bytes,
+    range: u64,
+    index: u64,
+    /// The index and the generation that its replica had stated.
+    stated: (u64, u64),
+    /// The range and the index of the write that it came after.
+    after: Option<(u64, u64)>,
+    /// The violation that it was by the map when it began to wait, while it waits.
+    at_once: Option<String>,
+}
+
+impl Unshown {
+    /// What is wrong with it by the map as it stands.
+    fn fault(&self, descriptors: &Descriptors) -> Option<String> {
+        let by_map = |range, index| Some(descriptors.before(range, index)?.generation);
+        let after = (self.after).and_then(|(by, at)| Some((by_map(by, at)?, by)));
+        let generation = by_map(self.range, self.index);
+        GenerationsRise::fault(&self.key, (self.range, self.index), generation, after)
+    }
+}
+
 impl GenerationsRise {
+    /// What is wrong with a write of `key` at the range and index of `at` by `generation`, after
+    /// one by the generation and the range of `last`.
+    fn fault(
+        key: &Bytes,
+        at: (u64, u64),
+        generation: Option<u64>,
+        last: Option<(u64, u64)>,
+    ) -> Option<String> {
+        let (range, index) = at;
+        let Some(generation) = generation else {
+            return Some(format!(
+                "owners' generations: index {index} of range {range} wrote {key:?} with no \
+                 descriptor in force before it"
+            ));
+        };
+        let (last, by) = last?;
+        (generation < last || (by != range && generation <= last)).then(|| {
+            format!(
+                "owners' generations: range {range} wrote {key:?} at index {index} at \
+                 generation {generation}, after range {by} wrote it at generation {last}: \
+                 along the ownership of a key generations strictly rise (SHARD.md §1)"
+            )
+        })
+    }
+
     /// Folds one record against `descriptors` as they stand.
     pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors) {
         if self.violation.is_some() {
             return;
         }
-        let TraceEvent::RaftApply {
-            range,
-            index,
-            key: Some(key),
-            effect: ApplyEffect::Applied,
-            ..
-        } = &record.event
-        else {
-            return;
+        let (range, index, key) = match &record.event {
+            TraceEvent::RaftApply {
+                range,
+                index,
+                key: Some(key),
+                effect: ApplyEffect::Applied,
+                ..
+            } => (*range, *index, key),
+            // The records that can put the value some wait for.
+            // D-224
+            TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeDescriptor { range, .. } => {
+                self.landed(*range, descriptors);
+                return;
+            }
+            _ => return,
         };
-        if self.seen.insert((*range, *index), ()).is_some() {
+        if self.seen.insert((range, index), ()).is_some() {
             return;
         }
-        let Some(held) = descriptors.before(*range, *index) else {
-            self.violation = Some(format!(
-                "owners' generations: index {index} of range {range} wrote {key:?} with no \
-                 descriptor in force before it"
-            ));
+        let node = record.node.map(|node| u64::from(node.get()));
+        let by_map = descriptors.before(range, index).map(|held| held.generation);
+        // D-224: the generation that only this replica has stated.
+        let stated = descriptors
+            .stated_ahead(node, range, index.saturating_sub(1))
+            .map(|(at, held)| (at, held.generation));
+        // An earlier write of the range that wrote the key last, first traced after it.
+        // D-224
+        let last = self.last.get(key).copied();
+        let earlier = last.is_some_and(|last| last.range == range && last.index > index);
+        let after = last.filter(|_| !earlier);
+        let taken = after.map(|last| (last.generation, last.range));
+        let fault = |generation, last| Self::fault(key, (range, index), generation, last);
+        let generation = stated.map(|(_, generation)| generation).or(by_map);
+        self.violation = fault(generation, taken);
+        let (None, Some(generation)) = (&self.violation, generation) else {
             return;
         };
-        let generation = held.generation;
-        match self.last.get(key) {
-            Some(&(last, by)) if generation < last || (by != *range && generation <= last) => {
-                self.violation = Some(format!(
-                    "owners' generations: range {range} wrote {key:?} at index {index} at \
-                     generation {generation}, after range {by} wrote it at generation {last}: \
-                     along the ownership of a key generations strictly rise (SHARD.md §1)"
-                ));
+        // D-224: by the map alone, and so by the generations that the map gave to both.
+        if let (Some(stated), Some(_)) = (stated, fault(by_map, taken)) {
+            let by_both = after.and_then(|last| Some((last.by_map?, last.range)));
+            self.waiting.push(Unshown {
+                key: key.clone(),
+                range,
+                index,
+                stated,
+                after: after.map(|last| (last.range, last.index)),
+                at_once: fault(by_map, by_both),
+            });
+            self.waited += 1;
+        }
+        match self.last.get_mut(key).filter(|_| earlier) {
+            // The later write stays the last, and is of no lower generation than this one.
+            Some(last) => {
+                last.generation = last.generation.max(generation);
+                last.by_map = last.by_map.max(by_map);
             }
-            _ => {
-                self.last.insert(key.clone(), (generation, *range));
+            None => {
+                let written = Written {
+                    range,
+                    index,
+                    generation,
+                    by_map,
+                };
+                self.last.insert(key.clone(), written);
             }
         }
+    }
+
+    /// Judges what waited, wherever the map has caught up with the statement, where the map's new
+    /// value is of the range of the write or of the one before it. By the stated generation the
+    /// write kept the rule, against the generation that the one before it was taken at. The map can
+    /// give that one a later generation, for its replica may not have traced a change below it.
+    // D-224
+    fn landed(&mut self, range: u64, descriptors: &Descriptors) {
+        for write in &mut self.waiting {
+            let (at, generation) = write.stated;
+            let of = write.range == range || write.after.is_some_and(|(by, _)| by == range);
+            if !of || !descriptors.reaches(write.range, at, generation) {
+                continue;
+            }
+            write.at_once = None;
+            let fault = write.fault(descriptors);
+            self.violation = self.violation.take().or(fault);
+        }
+    }
+
+    /// Check 10's verdict on a whole run: [`GenerationsRise::verdict`], and then what still waits.
+    /// It is a violation where the map made it one when it began to wait, and where the map as it
+    /// stands does. Never asked of a prefix (D-192).
+    ///
+    /// # Errors
+    ///
+    /// The violation, in words naming it.
+    // D-224
+    pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
+        self.verdict()?;
+        (self.waiting.iter())
+            .find_map(|write| (write.at_once.clone()).or_else(|| write.fault(descriptors)))
+            .map_or(Ok(()), |fault| Err(format!("{fault}; {UNTRACED}")))
     }
 
     /// The first violation, if one was folded.
@@ -1998,27 +2344,13 @@ impl IdsUnique {
     }
 }
 
-/// One configuration a range may have had in force from an index, as check 18's
-/// history holds it (SHARD.md §8, check 11's history, which check 18 folds).
-// D-106: check 18's configuration history keyed on the configuration in force.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Candidate {
-    /// The configuration entry's term and payload hash, as the `RaftAppend` that put it
-    /// in the log traced them; `None` for a configuration in force by construction, a
-    /// range's creation at its floor, which no entry carries.
-    entry: Option<(u64, u64)>,
-    /// Whether it is joint.
-    joint: bool,
-    /// The voters, or the old voters while joint.
-    voters: Vec<u64>,
-}
-
 /// Check 18's split clause (SHARD.md §8; §5), at the first apply of each split: with
 /// P's descriptor before `s` `[x, y)` at g, P's value at `s` is `[x, k)` at g + 1 with
 /// P's voters; R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with the voters
 /// of P's plain configuration in force at `s`, floor index `s` and floor term 1 (Q20);
-/// R is fresh — no `RangeCreated` of R and no `RangeSplit` naming R before that split's
-/// first `RangeSplit` — and R lies in a block a `RangeIdsLeased` traced before it
+/// R is fresh — nothing had taken R's id before that split's first `RangeSplit`, and what a
+/// node had of R before it can come of that split (`Early`) — and R lies in a block a
+/// `RangeIdsLeased` traced before it
 /// granted to the node that led P in the split entry's term, under the run that node was
 /// in when it took office (Q17). Every replica's `RangeSplit` of (P, `s`) names the same
 /// right half and key.
@@ -2033,36 +2365,24 @@ struct Candidate {
 /// alone, a split out of a block of that node's earlier run passed unless an id was then
 /// taken twice.
 ///
-/// **The configuration in force at `s`** is the one the committed log puts there: the
-/// latest configuration at or below `s` that the range committed. The core traces a
-/// `RaftConfig` when it *appends* a configuration entry (`Raft::adopt`, RAFT.md §1), so
-/// an entry that is later truncated and replaced at the same index was traced too, and
-/// the first `RaftConfig` traced at an index is not the one in force (issue #138). So a
-/// configuration is held with the entry that carried it — the term and hash of the
-/// `RaftAppend` its own server traced just before it — and counts at an index only when
-/// the range's first `RaftApply` there applied that entry. A `RaftConfig` traced with no
-/// such append adds nothing. It can restate the configuration at startup, after
-/// truncation, or after an install. An install replaces the replica's log and
-/// ends any pairing with its previous append. On the correct node the install hold
-/// prevents the old core from appending between snapshot read-back and recovery.
-/// A snapshot take replaces no entry, so the pairing survives it. The configurations
-/// no entry carries are a creation's: a
-/// bootstrap's at index 0 and a right half's at its floor `s`, where its core starts from
-/// P's configuration and traces none (`restore_compacted`), so a split of a right half
-/// reads the configuration its creation names (issue #138).
+/// **The configuration in force at `s`** is the latest at or below `s` that the range
+/// committed (`Configurations`).
+///
+/// **A change on top of one that no replica has traced waits.** A leader whose node crashed
+/// between a durable apply and its trace splits or moves the range again from what it
+/// restated. The map then lacks the descriptor that the second change starts from, or the
+/// history lacks the apply of a configuration below it. The second change is judged once a
+/// replica has traced the first. If none does, it is a violation at the run's end where it was
+/// one at once ([`SplitLineage::ended`]).
 // D-100
 // D-106: check 18's configuration history keyed on the configuration in force.
+// D-224: a change that waits for the one before it.
 #[derive(Clone, Debug, Default)]
 pub struct SplitLineage {
-    /// Each range's configurations by the index they are in force from, every one
-    /// traced there, with the entry that carried it.
-    configs: BTreeMap<u64, BTreeMap<u64, Vec<Candidate>>>,
-    /// The entry each (range, server)'s last `RaftAppend` traced, until its next
-    /// record of that replica's log or configuration: index, term and hash.
-    appended: BTreeMap<(u64, u64), (u64, u64, u64)>,
-    /// The entry each (range, index) holding a configuration was first applied as:
-    /// its term and hash, the committed entry there (check 4).
-    committed: BTreeMap<(u64, u64), (u64, u64)>,
+    /// The configurations of each range, which check 8's clause on a node that is no voter
+    /// reads too ([`Fold::NonVoterSplit`]).
+    // D-228
+    history: Configurations,
     /// The leader of each (range, term), and the run it was in when it took office, as
     /// its node's last `RangesRestated` stated it; `None` where no start of that node had
     /// stated one.
@@ -2071,8 +2391,12 @@ pub struct SplitLineage {
     /// Each node's run, as its last `RangesRestated` stated it, until its `NodeCrashed`.
     // PROPOSED(D-137): the run stated at the node's start.
     runs: BTreeMap<u64, u64>,
-    /// Ranges a `RangeCreated` or a `RangeSplit` has named.
+    /// The ids that are taken: of each right half that a split named, of each range made at the
+    /// bootstrap, and of each that was installed or split where check 7's map had a value of it.
     named: BTreeSet<u64>,
+    /// What nodes had of ranges that check 7's map had no value of at that index.
+    // D-224
+    early: BTreeMap<u64, Vec<Early>>,
     /// The first `RangeSplit` of each (parent, index): the right half and the key.
     splits: BTreeMap<(u64, u64), (u64, Bytes)>,
     /// Splits whose values await the first `RaftApply` of (parent, index), which
@@ -2080,34 +2404,122 @@ pub struct SplitLineage {
     pending: BTreeMap<(u64, u64), u64>,
     /// The right halves' creations seen: right to (parent, floor index, floor term).
     creations: BTreeMap<u64, (Option<u64>, u64, u64)>,
+    /// The changes that wait for one before them, in trace order.
+    // D-224
+    waiting: Vec<Change>,
+    /// How many have waited.
+    // D-224
+    waited: usize,
     violation: Option<String>,
 }
 
+/// A change of a range's descriptor, or a configuration entry, at its first apply.
+// D-224
+#[derive(Clone, Debug)]
+struct Change {
+    range: u64,
+    index: u64,
+    /// The index and the generation that the replica had stated below `index`, where the map had
+    /// none as late.
+    stated: Option<(u64, u64)>,
+    what: ChangeOf,
+    /// The violation that it was by the trace when it began to wait.
+    at_once: Option<String>,
+}
+
+/// What a [`Change`] is.
+// D-224
+#[derive(Clone, Debug)]
+enum ChangeOf {
+    Split { right: u64, key: Bytes },
+    Configuration(Candidate),
+}
+
+/// A replica that a node had, by an install or as the parent of a split, before the trace had
+/// any split that makes its range. That split is at or below `index`, and check 7's map comes to
+/// `generation` there once every change is traced. Where either is not so, the replica is of
+/// another range, and the split took its id a second time.
+// D-224
+#[derive(Clone, Copy, Debug)]
+struct Early {
+    index: u64,
+    generation: u64,
+}
+
+/// What is wrong with a split whose right half's id was taken before it.
+fn taken_before(range: u64, index: u64, right: u64) -> String {
+    format!(
+        "range {range}'s split at index {index} names right half {right}, which a creation or a \
+         split had named before it (SHARD.md §5, Q17: the right half's id is fresh)"
+    )
+}
+
 impl SplitLineage {
+    /// Notes that a node had `range` at `index` with no value of it in check 7's map.
+    // D-224
+    fn had_early(&mut self, range: u64, index: u64, generation: u64) {
+        let early = self.early.entry(range).or_default();
+        early.push(Early { index, generation });
+        self.waited += 1;
+    }
+
     fn fail(&mut self, what: String) {
         if self.violation.is_none() {
             self.violation = Some(format!("descriptor lineage: {what}"));
         }
     }
 
-    /// The voters of `range`'s configuration in force at `index`, and whether it is
-    /// joint: the latest at or below it that the range committed — carried by the entry
-    /// the range first applied at its index, or in force by a creation.
-    // D-106: check 18's configuration history keyed on the configuration in force.
-    fn config_at(&self, range: u64, index: u64) -> Option<(bool, Vec<u64>)> {
-        self.configs
-            .get(&range)?
-            .range(..=index)
-            .rev()
-            .find_map(|(at, candidates)| {
-                let committed = self.committed.get(&(range, *at));
-                candidates
-                    .iter()
-                    .find(|candidate| {
-                        candidate.entry.is_none() || candidate.entry.as_ref() == committed
-                    })
-                    .map(|candidate| (candidate.joint, candidate.voters.clone()))
-            })
+    /// Judges `change`, or has it wait where the trace does not say yet what it starts from.
+    // D-224
+    fn judge_or_wait(&mut self, mut change: Change, descriptors: &Descriptors) {
+        if self.known_below(&change, descriptors) {
+            self.judge(&change, descriptors);
+        } else {
+            let mut now = self.clone();
+            now.judge(&change, descriptors);
+            change.at_once = now.violation;
+            self.waiting.push(change);
+            self.waited += 1;
+        }
+    }
+
+    fn judge(&mut self, change: &Change, descriptors: &Descriptors) {
+        let (range, index) = (change.range, change.index);
+        match &change.what {
+            ChangeOf::Split { right, key } => {
+                self.check_values(range, index, *right, key, descriptors);
+            }
+            ChangeOf::Configuration(configuration) => {
+                self.check_configuration(range, index, configuration, descriptors);
+            }
+        }
+    }
+
+    /// Whether the trace says what `change` starts from: the map has caught up with what its
+    /// replica had stated, and the latest configuration below it has been applied somewhere.
+    // D-224
+    fn known_below(&self, change: &Change, descriptors: &Descriptors) -> bool {
+        let (range, below) = (change.range, change.index.saturating_sub(1));
+        let unlanded = |(at, generation)| !descriptors.reaches(range, at, generation);
+        if change.stated.is_some_and(unlanded) {
+            return false;
+        }
+        self.history.applied_to(range, below)
+    }
+
+    /// Judges the changes of `range` that waited and wait no longer.
+    // D-224
+    fn landed(&mut self, range: u64, descriptors: &Descriptors) {
+        if !self.waiting.iter().any(|change| change.range == range) {
+            return;
+        }
+        let (landed, waiting): (Vec<Change>, _) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|change| change.range == range && self.known_below(change, descriptors));
+        self.waiting = waiting;
+        for change in &landed {
+            self.judge(change, descriptors);
+        }
     }
 
     /// Q6: a final plain configuration changes only the generation and voters.
@@ -2128,8 +2540,8 @@ impl SplitLineage {
         let follows_joint = !configuration.joint
             && index
                 .checked_sub(1)
-                .and_then(|prior| self.config_at(range, prior))
-                .is_some_and(|(joint, _)| joint);
+                .and_then(|prior| self.history.at(range, prior))
+                .is_some_and(|before| before.joint);
         if !follows_joint {
             if at != previous {
                 self.fail(format!("range {range}'s configuration at index {index} changed its descriptor before the final plain configuration"));
@@ -2155,70 +2567,17 @@ impl SplitLineage {
         }
     }
 
-    /// Holds `candidate` as one of `range`'s configurations from `index`.
-    fn hold(&mut self, range: u64, index: u64, candidate: Candidate) {
-        let held = self
-            .configs
-            .entry(range)
-            .or_default()
-            .entry(index)
-            .or_default();
-        if !held.contains(&candidate) {
-            held.push(candidate);
-        }
-    }
-
     /// Folds one record against check 7's map and check 18's range-id clause as they
     /// stand.
     pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors, ids: &IdsUnique) {
+        // D-228: before the return, for check 8 reads the history on past a violation of this
+        // check.
+        let configuration = self.history.push(&record.event);
         if self.violation.is_some() {
             return;
         }
         let node = record.node.map(|node| u64::from(node.get()));
         match &record.event {
-            // D-106: the configuration history keyed on the configuration in
-            // force — each configuration held with the entry its own append traced.
-            TraceEvent::RaftAppend {
-                server,
-                range,
-                index,
-                entry_term,
-                hash,
-            } => {
-                self.appended
-                    .insert((*range, *server), (*index, *entry_term, *hash));
-            }
-            TraceEvent::RaftTruncate { server, range, .. }
-            | TraceEvent::RaftSnapshot {
-                server,
-                range,
-                taken: false,
-                ..
-            } => {
-                self.appended.remove(&(*range, *server));
-            }
-            TraceEvent::RaftConfig {
-                server,
-                range,
-                index,
-                old,
-                joint,
-                ..
-            } => {
-                if let Some((appended, term, hash)) = self.appended.remove(&(*range, *server))
-                    && appended == *index
-                {
-                    self.hold(
-                        *range,
-                        *index,
-                        Candidate {
-                            entry: Some((term, hash)),
-                            joint: *joint,
-                            voters: old.clone(),
-                        },
-                    );
-                }
-            }
             TraceEvent::RaftLeader {
                 server,
                 range,
@@ -2244,7 +2603,7 @@ impl SplitLineage {
                 range,
                 cause,
                 parent,
-                voters,
+                generation,
                 floor_index,
                 floor_term,
                 ..
@@ -2253,25 +2612,13 @@ impl SplitLineage {
                     self.creations
                         .entry(*range)
                         .or_insert((*parent, *floor_index, *floor_term));
-                } else {
+                } else if descriptors.at(*range, *floor_index).is_some() {
                     self.named.insert(*range);
+                } else {
+                    // D-224: an install of a range whose own creation is still to be traced.
+                    self.had_early(*range, *floor_index, *generation);
                 }
-                // A bootstrap's configuration at index 0 and a right half's at its
-                // floor are in force by the creation, and no entry carries them; an
-                // install's is its snapshot's, whose entries their own appends traced,
-                // and a creation names no joint configuration's other half.
-                // D-106: a right half's history seeded from its creation.
-                if matches!(cause, RangeCause::Bootstrap | RangeCause::Split) {
-                    self.hold(
-                        *range,
-                        *floor_index,
-                        Candidate {
-                            entry: None,
-                            joint: false,
-                            voters: voters.clone(),
-                        },
-                    );
-                }
+                self.landed(*range, descriptors);
             }
             TraceEvent::RangeSplit {
                 range,
@@ -2289,15 +2636,23 @@ impl SplitLineage {
                     }
                     return;
                 }
-                if self.named.contains(right) {
-                    self.fail(format!(
-                        "range {range}'s split at index {index} names right half {right}, \
-                         which a creation or a split had named before it (SHARD.md §5, Q17: \
-                         the right half's id is fresh)"
-                    ));
+                // D-224: a replica from below this split is not of the range that it makes.
+                let older = (self.early.get(right))
+                    .is_some_and(|had| had.iter().any(|early| early.index < *index));
+                if self.named.contains(right) || older {
+                    self.fail(taken_before(*range, *index, *right));
                     return;
                 }
-                self.named.insert(*range);
+                if descriptors.before(*range, *index).is_some() {
+                    self.named.insert(*range);
+                } else {
+                    // D-224: the split that makes this range is still to be traced. A replica
+                    // that had stated nothing below the index is of no range the map can have.
+                    let below = index.saturating_sub(1);
+                    let (at, generation) = (descriptors.stated_ahead(node, *range, below))
+                        .map_or((below, u64::MAX), |(at, held)| (at, held.generation));
+                    self.had_early(*range, at, generation);
+                }
                 self.named.insert(*right);
                 self.splits.insert((*range, *index), (*right, key.clone()));
                 self.pending.insert((*range, *index), *right);
@@ -2306,29 +2661,28 @@ impl SplitLineage {
                 range,
                 index,
                 entry_term,
-                hash,
                 effect,
                 ..
             } => {
-                // The entry a range first applied at an index holding a configuration
-                // is the committed one there (check 4 holds every later apply to it).
-                // D-106: the configuration history keyed on the one in force.
-                if let Some(candidates) = self
-                    .configs
-                    .get(range)
-                    .and_then(|history| history.get(index))
-                    && let std::collections::btree_map::Entry::Vacant(slot) =
-                        self.committed.entry((*range, *index))
-                {
-                    slot.insert((*entry_term, *hash));
-                    if let Some(configuration) = candidates
-                        .iter()
-                        .find(|candidate| candidate.entry == Some((*entry_term, *hash)))
-                        .cloned()
-                    {
-                        self.check_configuration(*range, *index, &configuration, descriptors);
-                    }
+                // D-224: the generation that only this replica has stated below the index.
+                let stated = descriptors
+                    .stated_ahead(node, *range, index.saturating_sub(1))
+                    .map(|(at, held)| (at, held.generation));
+                if let Some(configuration) = configuration {
+                    let what = ChangeOf::Configuration(configuration);
+                    let (range, index) = (*range, *index);
+                    self.judge_or_wait(
+                        Change {
+                            range,
+                            index,
+                            stated,
+                            what,
+                            at_once: None,
+                        },
+                        descriptors,
+                    );
                 }
+                self.landed(*range, descriptors);
                 let Some(right) = self.pending.remove(&(*range, *index)) else {
                     return;
                 };
@@ -2342,24 +2696,36 @@ impl SplitLineage {
                 let Some((_, key)) = self.splits.get(&(*range, *index)) else {
                     return;
                 };
-                let key = key.clone();
-                self.check_values(*range, *index, right, &key, *entry_term, descriptors, ids);
+                let what = ChangeOf::Split {
+                    right,
+                    key: key.clone(),
+                };
+                let (range, index) = (*range, *index);
+                self.judge_or_wait(
+                    Change {
+                        range,
+                        index,
+                        stated,
+                        what,
+                        at_once: None,
+                    },
+                    descriptors,
+                );
+                self.check_id(range, index, right, *entry_term, ids);
             }
             _ => {}
         }
     }
 
-    /// The values a split leaves, checked at its first apply (SHARD.md §8, check 18).
-    #[allow(clippy::too_many_arguments)]
+    /// The values a split leaves, checked at its first apply (SHARD.md §8, check 18), or
+    /// once the change below it is traced (D-224).
     fn check_values(
         &mut self,
         parent: u64,
         index: u64,
         right: u64,
         key: &Bytes,
-        term: u64,
         descriptors: &Descriptors,
-        ids: &IdsUnique,
     ) {
         let Some(before) = descriptors.before(parent, index).cloned() else {
             self.fail(format!(
@@ -2388,18 +2754,14 @@ impl SplitLineage {
             ));
             return;
         }
-        let Some((plain, voters)) = self
-            .config_at(parent, index)
-            .filter(|(joint, _)| !joint)
-            .map(|(joint, voters)| (!joint, voters))
-        else {
+        let in_force = self.history.at(parent, index).filter(|held| !held.joint);
+        let Some(voters) = in_force.map(|held| held.voters.clone()) else {
             self.fail(format!(
                 "range {parent}'s split at index {index} took effect with no plain \
                  configuration in force at or below it (Q23)"
             ));
             return;
         };
-        debug_assert!(plain);
         let Some(created) = descriptors.at(right, index).cloned() else {
             self.fail(format!(
                 "range {parent}'s split at index {index} traced no creation of its right \
@@ -2430,16 +2792,19 @@ impl SplitLineage {
                      ({floor_index}, {floor_term}), where the split of range {parent} at \
                      index {index} leaves ({index}, 1) (Q20)"
                 ));
-                return;
             }
             None => {
                 self.fail(format!(
                     "right half {right} of range {parent}'s split at index {index} traced no \
                      `RangeCreated`"
                 ));
-                return;
             }
         }
+    }
+
+    /// The right half's id, checked at the split's first apply against the blocks granted by
+    /// then (SHARD.md §8, check 18). It says nothing where the values already failed.
+    fn check_id(&mut self, parent: u64, index: u64, right: u64, term: u64, ids: &IdsUnique) {
         let Some((leader, run)) = self.leaders.get(&(parent, term)).copied() else {
             self.fail(format!(
                 "range {parent}'s split at index {index} was proposed in term {term}, whose \
@@ -2480,6 +2845,36 @@ impl SplitLineage {
                  block a `RangeIdsLeased` granted before it (SHARD.md §5, Q17)"
             )),
         }
+    }
+
+    /// Check 18's split and configuration clauses on a whole run: [`SplitLineage::verdict`],
+    /// and then what still waits. A change is a violation where it was one when it began to
+    /// wait, and where the map as it stands makes it one. A range's id was taken twice where a
+    /// split made the range and the map never came to what a node had of it before. Never asked
+    /// of a prefix (D-192).
+    ///
+    /// # Errors
+    ///
+    /// The violation, in words naming it.
+    // D-224
+    pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
+        self.verdict()?;
+        if self.waiting.is_empty() && self.early.is_empty() {
+            return Ok(());
+        }
+        let mut ended = self.clone();
+        for change in &self.waiting {
+            ended.violation = ended.violation.or_else(|| change.at_once.clone());
+            ended.judge(change, descriptors);
+        }
+        for ((parent, index), (right, _)) in &self.splits {
+            let unreached =
+                |early: &Early| !descriptors.reaches(*right, early.index, early.generation);
+            if (self.early.get(right)).is_some_and(|had| had.iter().any(unreached)) {
+                ended.fail(taken_before(*parent, *index, *right));
+            }
+        }
+        (ended.verdict()).map_err(|fault| format!("{fault}; {UNTRACED}"))
     }
 
     /// The first violation.
@@ -3027,7 +3422,17 @@ impl PlaceholderGrantsNothing {
 /// Stage D's non-voters are read is a question for the owner (PROPOSED D-140).
 /// Incremental: the latest spans by range, recomputed against the keyspace only where
 /// one changes.
+///
+/// **A span that only replicas have stated.** A leader whose node crashed between a split's
+/// durable apply and its trace can split the range again before any replica traces the first
+/// split. The map then has the second split's halves and not the first one's right half. A
+/// gap waits where the descriptors stated past each range's latest value hold all of it. So
+/// does an overlap with the old span of a range that a replica has stated clear of it. Each
+/// waits until the latest spans are right and an apply has traced what was stated. A span that
+/// comes right by another change excuses no statement. What still waits at the run's end is a
+/// violation ([`Tiling::ended`]).
 // PROPOSED(D-140): check 19 (the owner's ruling on D-093).
+// D-224: what waits for a value that is only stated.
 #[derive(Clone, Debug, Default)]
 pub struct Tiling {
     /// The keyspace, as disjoint and non-adjacent intervals keyed by start.
@@ -3046,6 +3451,15 @@ pub struct Tiling {
     dropped: BTreeMap<u64, u64>,
     /// The first part of the keyspace no latest span holds, as the spans stand.
     gap: Option<(Bytes, Bytes)>,
+    /// The gaps that wait, in trace order.
+    // D-224
+    waiting: Vec<Gap>,
+    /// The overlaps that wait, in trace order.
+    // D-224
+    overlaps: Vec<Overlapped>,
+    /// How many gaps and overlaps have waited.
+    // D-224
+    waited: usize,
     violation: Option<String>,
 }
 
@@ -3056,6 +3470,28 @@ struct Tile {
     index: u64,
     start: Bytes,
     end: Bytes,
+}
+
+/// A gap that waits, with what the replicas had stated past the latest values, and with the
+/// violation's words.
+// D-224
+#[derive(Clone, Debug)]
+struct Gap {
+    start: Bytes,
+    end: Bytes,
+    stated: Vec<(u64, Statement)>,
+    words: String,
+}
+
+/// An overlap that waits: `range`'s span and `other`'s, the statements that have `other` clear
+/// of `range`, and the violation's words.
+// D-224
+#[derive(Clone, Debug)]
+struct Overlapped {
+    range: u64,
+    other: u64,
+    clear: Vec<Statement>,
+    words: String,
 }
 
 impl Tiling {
@@ -3082,9 +3518,11 @@ impl Tiling {
                     widened = true;
                 }
                 self.refresh(*range, descriptors, node, "creation", widened);
+                self.settle(descriptors);
             }
             TraceEvent::RangeDescriptor { range, .. } => {
                 self.refresh(*range, descriptors, node, "descriptor", false);
+                self.settle(descriptors);
             }
             TraceEvent::RangeMerged {
                 right, right_index, ..
@@ -3097,6 +3535,7 @@ impl Tiling {
                         .map_or(0, |(index, _)| *index);
                     self.dropped.insert(*right, highest.max(*right_index));
                     self.gap = self.first_gap();
+                    self.settle(descriptors);
                 }
             }
             TraceEvent::RaftApply {
@@ -3105,14 +3544,34 @@ impl Tiling {
                 effect: effect @ (ApplyEffect::Took | ApplyEffect::Aborted | ApplyEffect::Refused),
                 ..
             } => {
-                if let Some((start, end)) = &self.gap {
-                    self.violation = Some(format!(
+                if self.gap.is_none() {
+                    return;
+                }
+                let stated: Vec<_> = descriptors.stated_past_the_latest().collect();
+                let spans = in_order(stated.iter().map(|(_, statement)| &statement.held));
+                for (start, end) in self.gaps() {
+                    let words = format!(
                         "ranges tile the keyspace: after node {node:?}'s apply of range \
                          {range}'s index {index}, a range command that applied as {}, no \
                          range's latest span holds {start:?}..{end:?} of the keyspace the \
                          bootstrap made addressable (SHARD.md §1, §8, check 19)",
                         effect.as_str()
-                    ));
+                    );
+                    // D-224: a gap that stated descriptors hold waits for their values.
+                    if !uncovered(&start, &end, &spans).is_empty() {
+                        self.violation = Some(words);
+                        return;
+                    }
+                    if !(self.waiting.iter()).any(|gap| (&gap.start, &gap.end) == (&start, &end)) {
+                        let stated = stated.iter().map(|&(of, it)| (of, it.clone())).collect();
+                        self.waiting.push(Gap {
+                            start,
+                            end,
+                            stated,
+                            words,
+                        });
+                        self.waited += 1;
+                    }
                 }
             }
             _ => {}
@@ -3177,27 +3636,90 @@ impl Tiling {
             return;
         }
         if (changed || back) && !self.dropped.contains_key(&range) {
-            let overlapped = self.latest.iter().find(|(other, held)| {
-                **other != range
-                    && !self.dropped.contains_key(other)
-                    && held.start < tile.end
-                    && tile.start < held.end
-            });
-            if let Some((other, held)) = overlapped {
-                self.violation = Some(format!(
+            let mut waits = Vec::new();
+            for (other, held) in &self.latest {
+                if *other == range
+                    || self.dropped.contains_key(other)
+                    || held.start >= tile.end
+                    || tile.start >= held.end
+                {
+                    continue;
+                }
+                let words = format!(
                     "ranges tile the keyspace: range {range}'s latest span {:?}..{:?}, its \
                      value at index {}, overlaps range {other}'s, {:?}..{:?} at index {}, at \
                      node {node:?}'s {what} (SHARD.md §8, check 19)",
                     tile.start, tile.end, tile.index, held.start, held.end, held.index
-                ));
-                return;
+                );
+                // D-224: a range stated clear of this one waits for that value.
+                let clear: Vec<Statement> = (descriptors.stated_past_the_latest())
+                    .filter(|(of, stated)| {
+                        let held = &stated.held;
+                        of == other && (held.start >= tile.end || tile.start >= held.end)
+                    })
+                    .map(|(_, stated)| stated.clone())
+                    .collect();
+                if clear.is_empty() {
+                    self.violation = Some(words);
+                    return;
+                }
+                waits.push(Overlapped {
+                    range,
+                    other: *other,
+                    clear,
+                    words,
+                });
             }
+            self.waited += waits.len();
+            self.overlaps.extend(waits);
         }
         self.gap = self.first_gap();
     }
 
+    /// Lets go of what waits no longer. A gap is closed where the latest spans hold it, and so do
+    /// the stated descriptors that have landed. An overlap is over where the two spans are apart,
+    /// and a statement that had them apart has landed.
+    // D-224
+    fn settle(&mut self, descriptors: &Descriptors) {
+        if self.waiting.is_empty() && self.overlaps.is_empty() {
+            return;
+        }
+        let mut waiting = std::mem::take(&mut self.waiting);
+        let mut overlaps = std::mem::take(&mut self.overlaps);
+        let spans = self.spans();
+        waiting.retain(|gap| {
+            let landed = (gap.stated.iter())
+                .filter(|(range, statement)| descriptors.landed(*range, statement));
+            let landed = in_order(landed.map(|(_, statement)| &statement.held));
+            !uncovered(&gap.start, &gap.end, &spans).is_empty()
+                || !uncovered(&gap.start, &gap.end, &landed).is_empty()
+        });
+        overlaps.retain(|overlap| {
+            let live =
+                |range| (self.latest.get(&range)).filter(|_| !self.dropped.contains_key(&range));
+            let meet = matches!((live(overlap.range), live(overlap.other)), (Some(one), Some(two))
+                if one.start < two.end && two.start < one.end);
+            let landed = |statement: &Statement| descriptors.landed(overlap.other, statement);
+            meet || !overlap.clear.iter().any(landed)
+        });
+        (self.waiting, self.overlaps) = (waiting, overlaps);
+    }
+
     /// The first part of the keyspace that no latest span of a range not dropped holds.
     fn first_gap(&self) -> Option<(Bytes, Bytes)> {
+        self.gaps().into_iter().next()
+    }
+
+    /// Every part of the keyspace that no latest span of a range not dropped holds.
+    fn gaps(&self) -> Vec<(Bytes, Bytes)> {
+        let spans = self.spans();
+        (self.keyspace.iter())
+            .flat_map(|(from, until)| uncovered(from, until, &spans))
+            .collect()
+    }
+
+    /// The latest spans of the ranges not dropped, in order.
+    fn spans(&self) -> Vec<(&Bytes, &Bytes)> {
         let mut spans: Vec<(&Bytes, &Bytes)> = self
             .latest
             .iter()
@@ -3205,25 +3727,21 @@ impl Tiling {
             .map(|(_, tile)| (&tile.start, &tile.end))
             .collect();
         spans.sort();
-        for (from, until) in &self.keyspace {
-            let mut covered = from;
-            for (start, end) in &spans {
-                if covered >= until {
-                    break;
-                }
-                if *end <= covered {
-                    continue;
-                }
-                if *start > covered {
-                    return Some((covered.clone(), (*start).min(until).clone()));
-                }
-                covered = (*end).max(covered);
-            }
-            if covered < until {
-                return Some((covered.clone(), until.clone()));
-            }
-        }
-        None
+        spans
+    }
+
+    /// Check 19's verdict on a whole run: [`Tiling::verdict`], and then the first gap or
+    /// overlap that still waits. Never asked of a prefix (D-192).
+    ///
+    /// # Errors
+    ///
+    /// The violation, in words naming it.
+    // D-224
+    pub fn ended(&self) -> Result<(), String> {
+        self.verdict()?;
+        let gap = self.waiting.first().map(|gap| &gap.words);
+        let overlap = self.overlaps.first().map(|overlap| &overlap.words);
+        (gap.or(overlap)).map_or(Ok(()), |words| Err(format!("{words}; {UNTRACED}")))
     }
 
     /// The first violation, if one was folded.
@@ -3234,6 +3752,33 @@ impl Tiling {
     pub fn verdict(&self) -> Result<(), String> {
         self.violation.clone().map_or(Ok(()), Err)
     }
+}
+
+/// The spans of `held`, in order.
+// D-224
+fn in_order<'a>(held: impl Iterator<Item = &'a Held>) -> Vec<(&'a Bytes, &'a Bytes)> {
+    let mut spans: Vec<_> = held.map(|held| (&held.start, &held.end)).collect();
+    spans.sort();
+    spans
+}
+
+/// The parts of `from..until` that none of `spans`, in order, holds.
+fn uncovered(from: &Bytes, until: &Bytes, spans: &[(&Bytes, &Bytes)]) -> Vec<(Bytes, Bytes)> {
+    let mut gaps = Vec::new();
+    let mut covered = from;
+    for (start, end) in spans {
+        if covered >= until || *start >= until {
+            break;
+        }
+        if *start > covered {
+            gaps.push((covered.clone(), (*start).clone()));
+        }
+        covered = (*end).max(covered);
+    }
+    if covered < until {
+        gaps.push((covered.clone(), until.clone()));
+    }
+    gaps
 }
 
 /// The leader's term, its inherited log boundary and the first apply observed in that term.
@@ -3316,8 +3861,8 @@ impl ChangeAfterFirstApply {
 }
 
 /// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 14 to 17 and
-/// 19 to 24, check 18's two clauses and check 8's four, each with a verdict of its own
-/// in [`Checker`].
+/// 19 to 24, check 18's two clauses and check 8's five, each with a verdict of its own
+/// in [`Checker`]. Check 25 has its own fold ([`Routes`]).
 // D-106: a verdict per fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Fold {
@@ -3351,9 +3896,13 @@ pub enum Fold {
     // D-128, D-220
     InstallSpan,
     /// Check 8's created-twice clause ([`OneOwnerPerKey::created_twice_verdict`]): asked
-    /// by [`Checker::verdict`] after the overlap and install clauses, last.
+    /// by [`Checker::verdict`] after the overlap and install clauses.
     // D-116
     CreatedTwice,
+    /// Check 8's clause on a node that is no voter of the range that splits (`NonVoters`):
+    /// asked by [`Checker::verdict`] of every run, last of check 8's.
+    // D-228
+    NonVoterSplit,
     /// Check 20, a placeholder grants nothing ([`PlaceholderGrantsNothing`]).
     // D-109
     PlaceholderGrants,
@@ -3377,6 +3926,10 @@ pub enum Fold {
     /// goes on in the old one's term with its vote.
     // D-211
     ReturnAfterRemoval,
+    /// §8's bound on a move: one that is traced `begun` is traced `done` or `abandoned` in time.
+    /// It is one of §8's checks about time, which have no number.
+    // D-NNN
+    MoveBound,
     /// Check 24: an install puts down what its take held. It is asked at a run's end
     /// ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
     // D-216
@@ -3385,11 +3938,12 @@ pub enum Fold {
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
-    /// check 8's overlap, install and created-twice clauses, checks 22, 14, 15, 21 and 23, then check 19 — and then check
+    /// check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, then check 19 — and then check
     /// 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
     // D-216: check 24.
-    pub const ALL: [Self; 19] = [
+    // D-228: check 8's clause on a non-voter.
+    pub const ALL: [Self; 21] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -3401,18 +3955,20 @@ impl Fold {
         Self::Overlap,
         Self::InstallSpan,
         Self::CreatedTwice,
+        Self::NonVoterSplit,
         Self::ChangeAfterFirstApply,
         Self::RemovalProof,
         Self::ReplicationFactor,
         Self::RemovalDurability,
         Self::ReturnAfterRemoval,
+        Self::MoveBound,
         Self::Tiling,
         Self::RightHalf,
         Self::InstalledState,
     ];
 
     /// The folds [`Checker::verdict`] asks, in its order: check 8's overlap clause and
-    /// then its install clause and its created-twice clause last, so that no violation a
+    /// then its install clause, its created-twice clause and its clause on a non-voter, so that no violation a
     /// fold before them reports moves to them — check 18's reused id, which the
     /// created-twice clause also sees at the second split's creation, stays check 18's
     /// (D-116) — and check 8's right half's clause and check 24 not at all
@@ -3422,9 +3978,10 @@ impl Fold {
     /// short — the verdict names the other, and check 19 is named only where no other
     /// fold sees anything (PROPOSED D-140).
     // D-107
-    // D-116: the created-twice clause, last of check 8's.
+    // D-116: the created-twice clause.
+    // D-228: the clause on a non-voter, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 17] = [
+    pub const VERDICT: [Self; 19] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -3436,20 +3993,27 @@ impl Fold {
         Self::Overlap,
         Self::InstallSpan,
         Self::CreatedTwice,
+        Self::NonVoterSplit,
         Self::ChangeAfterFirstApply,
         Self::RemovalProof,
         Self::ReplicationFactor,
         Self::RemovalDurability,
         Self::ReturnAfterRemoval,
+        Self::MoveBound,
         Self::Tiling,
     ];
 
-    /// The check of SHARD.md §8 the fold is; check 8 is four folds and check 18 two.
+    /// The check of SHARD.md §8 the fold is; check 8 is five folds and check 18 two. The bound on
+    /// a move has no number there, and is 0 here.
     #[must_use]
     pub const fn check(self) -> u32 {
         match self {
             Self::DescriptorAgreement => 7,
-            Self::Overlap | Self::RightHalf | Self::InstallSpan | Self::CreatedTwice => 8,
+            Self::Overlap
+            | Self::RightHalf
+            | Self::InstallSpan
+            | Self::CreatedTwice
+            | Self::NonVoterSplit => 8,
             Self::ServingWithinSpan => 9,
             Self::GenerationsRise => 10,
             Self::MetaNeverGoesBack => 16,
@@ -3462,11 +4026,12 @@ impl Fold {
             Self::ReplicationFactor => 15,
             Self::RemovalDurability => 21,
             Self::ReturnAfterRemoval => 23,
+            Self::MoveBound => 0,
             Self::InstalledState => 24,
         }
     }
 
-    /// The words every violation of the fold begins with: check 8's four clauses share
+    /// The words every violation of the fold begins with: check 8's five clauses share
     /// theirs, and [`Fold`]'s `Display` tells them apart.
     #[must_use]
     pub const fn words(self) -> &'static str {
@@ -3478,9 +4043,11 @@ impl Fold {
             Self::ClientRefreshes => "client refreshes:",
             Self::RangeIds => "range ids:",
             Self::SplitLineage => "descriptor lineage:",
-            Self::Overlap | Self::RightHalf | Self::InstallSpan | Self::CreatedTwice => {
-                "one owner per key:"
-            }
+            Self::Overlap
+            | Self::RightHalf
+            | Self::InstallSpan
+            | Self::CreatedTwice
+            | Self::NonVoterSplit => "one owner per key:",
             Self::PlaceholderGrants => "placeholder grants nothing:",
             Self::Tiling => "ranges tile the keyspace:",
             Self::ChangeAfterFirstApply => "membership change before first apply:",
@@ -3488,6 +4055,7 @@ impl Fold {
             Self::ReplicationFactor => "replication factor:",
             Self::RemovalDurability => "removal durability:",
             Self::ReturnAfterRemoval => "return after removal:",
+            Self::MoveBound => "move bound:",
             Self::InstalledState => "installed state:",
         }
     }
@@ -3496,11 +4064,15 @@ impl Fold {
 impl std::fmt::Display for Fold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let words = self.words();
+        if self.check() == 0 {
+            return write!(f, "the {}", words.strip_suffix(':').unwrap_or(words));
+        }
         let clause = match self {
             Self::Overlap => ", the overlap clause",
             Self::RightHalf => ", the right half's clause",
             Self::InstallSpan => ", the install clause",
             Self::CreatedTwice => ", the created-twice clause",
+            Self::NonVoterSplit => ", the non-voter's clause",
             _ => "",
         };
         write!(
@@ -3512,7 +4084,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 24, and check 18's two
+/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 25, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -3531,6 +4103,8 @@ pub struct Checker {
     refreshes: ClientRefreshes,
     ids: IdsUnique,
     lineage: SplitLineage,
+    // D-228
+    nonvoters: NonVoters,
     // D-109
     placeholders: PlaceholderGrantsNothing,
     // PROPOSED(D-140)
@@ -3545,7 +4119,11 @@ pub struct Checker {
     /// Check 15's fold, where the scenario asks it ([`Checker::for_moves`]).
     // D-168
     factor: Option<factor::ReplicationFactor>,
+    // D-NNN
+    moves: moves::MoveBound,
     readd: ReaddWindow,
+    // D-223
+    routes: Routes,
 }
 
 impl Checker {
@@ -3592,6 +4170,7 @@ impl Checker {
         self.refreshes.push(record);
         self.ids.push(record);
         self.lineage.push(record, &self.descriptors, &self.ids);
+        self.nonvoters.push(record, &self.lineage.history);
         self.placeholders.push(record);
         self.tiling.push(record, &self.descriptors);
         self.changes.push(record);
@@ -3602,7 +4181,24 @@ impl Checker {
         if let Some(factor) = &mut self.factor {
             factor.push(record);
         }
+        self.moves.push(record);
         self.readd.push(record);
+        self.routes.push(record);
+    }
+
+    /// Check 25's fold as it stands (D-223).
+    // D-223
+    #[must_use]
+    pub fn routes(&self) -> &Routes {
+        &self.routes
+    }
+
+    /// The longest that an operator took of the bound on a move ([`Fold::MoveBound`]) before it
+    /// said how one had ended, and how many it said that of. What the bound was measured with.
+    // D-NNN
+    #[must_use]
+    pub const fn moves_ended(&self) -> (Duration, usize) {
+        self.moves.ended
     }
 
     /// The re-add window, including delayed progress resets that the sweep pins.
@@ -3636,7 +4232,8 @@ impl Checker {
     /// latches its message and stops judging at its violation; one whose state another
     /// fold reads goes on folding that state — check 7's map, which every fold here
     /// reads, and check 18's grants, which the split clause reads ([`IdsUnique`]). Check
-    /// 8's four clauses are one fold's ([`OneOwnerPerKey`]), each latching its own.
+    /// 8's first four clauses are one fold's ([`OneOwnerPerKey`]), each latching its own, and its
+    /// clause on a non-voter reads check 18's history of configurations.
     ///
     /// # Errors
     ///
@@ -3658,6 +4255,7 @@ impl Checker {
             Fold::RightHalf => self.owners.right_half_verdict(),
             Fold::InstallSpan => self.owners.install_verdict(),
             Fold::CreatedTwice => self.owners.created_twice_verdict(),
+            Fold::NonVoterSplit => self.nonvoters.verdict(),
             Fold::PlaceholderGrants => self.placeholders.verdict(),
             Fold::Tiling => self.tiling.verdict(),
             Fold::ChangeAfterFirstApply => self.changes.violation.clone().map_or(Ok(()), Err),
@@ -3669,6 +4267,7 @@ impl Checker {
                 .map_or(Ok(()), Err),
             Fold::RemovalDurability => self.durability.verdict(),
             Fold::ReturnAfterRemoval => self.returning.verdict(),
+            Fold::MoveBound => self.moves.error.clone().map_or(Ok(()), Err),
             Fold::InstalledState => self.installed.verdict(),
         }
     }
@@ -3676,13 +4275,13 @@ impl Checker {
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 19] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 21] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
     /// The first violation, in [`Fold::VERDICT`]'s order: 7, 9, 10, 16, 17, 18, 20, then
-    /// check 8's overlap clause, its install clause and its created-twice clause, so that
-    /// earlier violations keep their order, followed by checks 22, 14, 15, 21 and 23, and check 19 last, for the
+    /// check 8's overlap clause, its install, created-twice and non-voter's clauses, so that
+    /// earlier violations keep their order, followed by checks 22, 14, 15, 21 and 23, the bound on a move, and check 19 last, for the
     /// same reason (PROPOSED D-140). This is what stops a run, and it names one fold where several may
     /// be in violation: read [`Checker::verdict_of`] for what each fold found. Check 8's
     /// right half's clause is folded and **not** in it (D-107): it is read apart
@@ -3699,6 +4298,7 @@ impl Checker {
             .into_iter()
             .try_for_each(|fold| self.verdict_of(fold))
             .and_then(|()| self.readd.verdict())
+            .and_then(|()| self.routes.verdict())
     }
 
     /// Check 16's fold as it stands: how many named descriptors waited on a statement,
@@ -3709,8 +4309,23 @@ impl Checker {
         &self.meta
     }
 
-    /// The verdict of a whole run: [`Checker::verdict`], then check 16's clause for a
-    /// run's end ([`MetaNeverGoesBack::ended`]). Asked of a run that ended, never of a
+    /// How often each of checks 9, 10, 18 and 19 waited for a value that a replica had only
+    /// stated, and check 8's clause on a non-voter for a configuration that nobody had traced.
+    // D-224
+    #[must_use]
+    pub const fn waited(&self) -> [(Fold, usize); 5] {
+        [
+            (Fold::ServingWithinSpan, self.serving.waited),
+            (Fold::GenerationsRise, self.generations.waited),
+            (Fold::SplitLineage, self.lineage.waited),
+            (Fold::Tiling, self.tiling.waited),
+            (Fold::NonVoterSplit, self.nonvoters.waited),
+        ]
+    }
+
+    /// The verdict of a whole run: [`Checker::verdict`], then what checks 9 and 10 still have
+    /// waiting (D-224), check 16's clause for a run's end ([`MetaNeverGoesBack::ended`]), and
+    /// what checks 18 and 19 still have waiting (D-224). Asked of a run that ended, never of a
     /// prefix (D-192). Then check 24 ([`Fold::InstalledState`]). An install says the same at
     /// the run's end as when it was read back. So a run is not stopped for it, and every
     /// scenario asks it here (D-216).
@@ -3722,8 +4337,62 @@ impl Checker {
     // D-216: check 24.
     pub fn ended(&self) -> Result<(), String> {
         self.verdict()
-            .and_then(|()| self.meta.ended())
-            .and_then(|()| self.verdict_of(Fold::InstalledState))
+            .and_then(|()| self.ended_beside_the_readd_window())
+    }
+
+    /// [`Checker::ended`] without the re-add window's verdict, for a run that is built to trip
+    /// that window. Every fold is asked its end but check 8's right half's clause, which is read
+    /// apart (PROPOSED D-141). So a fold that is added is asked here too.
+    ///
+    /// # Errors
+    ///
+    /// The first violation.
+    // D-224
+    pub fn ended_beside_the_readd_window(&self) -> Result<(), String> {
+        (Fold::VERDICT.into_iter()).try_for_each(|fold| self.verdict_of(fold))?;
+        (Fold::ALL.into_iter())
+            .filter(|fold| *fold != Fold::RightHalf)
+            .try_for_each(|fold| self.ended_of(fold))
+    }
+
+    /// `fold`'s own verdict on a whole run: [`Checker::verdict_of`], and then what it asks only
+    /// where a run ends. Never asked of a prefix (D-192). Every fold is named here, so one that
+    /// is added has to say what it asks at the end.
+    ///
+    /// # Errors
+    ///
+    /// The fold's violation, in words naming it.
+    // D-224
+    pub fn ended_of(&self, fold: Fold) -> Result<(), String> {
+        match fold {
+            Fold::ServingWithinSpan => self.serving.ended(&self.descriptors),
+            Fold::GenerationsRise => self.generations.ended(&self.descriptors),
+            Fold::MetaNeverGoesBack => self.meta.ended(),
+            Fold::SplitLineage => self.lineage.ended(&self.descriptors),
+            Fold::Tiling => self.tiling.ended(),
+            Fold::NonVoterSplit => self.nonvoters.ended(&self.lineage.history),
+            Fold::DescriptorAgreement
+            | Fold::ClientRefreshes
+            | Fold::RangeIds
+            | Fold::Overlap
+            | Fold::RightHalf
+            | Fold::InstallSpan
+            | Fold::CreatedTwice
+            | Fold::PlaceholderGrants
+            | Fold::ChangeAfterFirstApply
+            | Fold::RemovalProof
+            | Fold::ReplicationFactor
+            | Fold::RemovalDurability
+            | Fold::ReturnAfterRemoval
+            | Fold::MoveBound
+            | Fold::InstalledState => self.verdict_of(fold),
+        }
+    }
+
+    /// Every fold's own verdict on a whole run, in [`Fold::ALL`]'s order.
+    // D-224
+    pub fn ends(&self) -> [(Fold, Result<(), String>); 21] {
+        Fold::ALL.map(|fold| (fold, self.ended_of(fold)))
     }
 }
 
@@ -3782,7 +4451,10 @@ mod tests {
 
     mod durable;
     mod installed;
+    mod moves;
+    mod nonvoter;
     mod removal;
+    mod restated;
     mod returning;
     mod stated;
 
@@ -7386,7 +8058,14 @@ mod tests {
         checker.push(&snapshot_installed(1, 3, 5));
         checker.push(&snapshot_installed(2, 2, 5));
         checker.extend(&entry[1..]);
-        assert_eq!(checker.lineage.config_at(2, 9), Some((true, vec![1, 2, 3])));
+        assert_eq!(
+            checker
+                .lineage
+                .history
+                .at(2, 9)
+                .map(|held| (held.joint, held.voters.clone())),
+            Some((true, vec![1, 2, 3]))
+        );
     }
 
     /// The records of a configuration entry of range 2 that node 1 appends and applies at
@@ -7666,14 +8345,14 @@ mod tests {
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 23, 19
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19
             ],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 22, 14, 15, 21, 23, 19, 8, 24
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 8, 24
             ],
             "every fold: the verdict's, check 8's right half's clause, check 24"
         );
@@ -7681,6 +8360,7 @@ mod tests {
             Fold::GenerationsRise.to_string(),
             "check 10 (owners' generations)"
         );
+        assert_eq!(Fold::MoveBound.to_string(), "the move bound");
     }
 
     /// Check 8's two clauses in the checker (D-107): the overlap clause is the

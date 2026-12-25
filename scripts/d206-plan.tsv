@@ -1,0 +1,4 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	node	a_move_whose_leader_crashed_is_given_up_and_begun_again	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	node	a_move_whose_leader_crashed_is_given_up_and_begun_again	1000	100
