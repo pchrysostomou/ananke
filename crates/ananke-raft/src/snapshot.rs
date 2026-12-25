@@ -89,7 +89,7 @@ use bytes::{Bytes, BytesMut};
 
 use crate::core::{Variant, Variants};
 use crate::format;
-use crate::message::{Message, SnapshotStatus};
+use crate::message::{Message, SIZE_LIMIT, SnapshotStatus, take_mark};
 use crate::store::{self, Damage, KeyPrefix, LostState, RaftStore, SnapshotRecord};
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 
@@ -707,6 +707,10 @@ pub struct Sender {
     /// The leader's term when the stream began: part of the stream's identity,
     /// stamped on every chunk.
     pub term: Term,
+    /// The mark of the take that is streamed, part of the identity as well; 0 until
+    /// [`of_take`](Self::of_take) names one.
+    // D-NNN: a stream is known by its take as well.
+    pub take: u32,
     dir: PathBuf,
     /// The checkpoint's files in directory order, each with its size.
     files: Vec<(Bytes, u64)>,
@@ -723,7 +727,8 @@ impl Sender {
     ///
     /// The filesystem's, or `InvalidData` for an empty checkpoint directory: the
     /// checkpoint recorded was never completed, and the caller should take a
-    /// fresh one.
+    /// fresh one. `InvalidData` too for a file of [`SIZE_LIMIT`] bytes or more, whose
+    /// size no frame can name.
     pub async fn open<E: Environment>(
         env: &E,
         dir: &Path,
@@ -753,6 +758,9 @@ impl Sender {
                 .open(&dir.join(&name), OpenOptions::new().read(true))
                 .await?;
             let size = file.size().await?;
+            if size >= SIZE_LIMIT {
+                return Err(bad("a checkpoint file of 2^40 bytes or more"));
+            }
             let text = name.to_str().ok_or_else(|| bad("checkpoint file name"))?;
             files.push((Bytes::copy_from_slice(text.as_bytes()), size));
         }
@@ -764,11 +772,21 @@ impl Sender {
             last_index,
             last_term,
             term,
+            take: 0,
             dir: dir.to_path_buf(),
             files,
             file: 0,
             offset: 0,
         })
+    }
+
+    /// The same stream, whose every chunk says that it is of the take numbered `take`: the
+    /// receiver then takes no file of another take at this index and term for one of this.
+    // D-NNN: a stream is known by its take as well.
+    #[must_use]
+    pub fn of_take(mut self, take: u64) -> Self {
+        self.take = take_mark(take);
+        self
     }
 
     /// The chunk to send now: at the current position, or the final chunk again
@@ -797,6 +815,7 @@ impl Sender {
             term: self.term,
             last_index: self.last_index,
             last_term: self.last_term,
+            take: self.take,
             file: name.clone(),
             offset,
             total: *total,
@@ -896,6 +915,13 @@ pub struct Repair {
     /// then grants no vote, no pre-vote and no lease promise on it, for good.
     // D-035: re-seeded servers are quarantined from voting for good.
     pub quarantined: bool,
+    /// Whether a leader has told the receiver's store that its loss is settled. An install
+    /// into a live store keeps the word: it changes what the store holds of the log, and the
+    /// word speaks of a vote. The caller takes it from the live core together with `term`,
+    /// so the staged store never holds it without the term it came in. A re-seed starts
+    /// without it. It means nothing where `quarantined` is false.
+    // D-212: a re-seeded follower counts behind a fence.
+    pub settled: bool,
     /// The incarnation number the staged store carries (RAFT.md §3): the
     /// receiver's own on an install into a live store, and a fresh one on a
     /// re-seed, so a leader that recorded a match index against the lost store
@@ -1165,7 +1191,7 @@ pub fn repair_writes(
     if repair.quarantined {
         writes.insert(
             prefix.quarantine_key(),
-            Value::Live(Bytes::from_static(&[1])),
+            Value::Live(store::quarantine_value(repair.settled)),
         );
     } else {
         writes.insert(prefix.quarantine_key(), Value::Tombstone);
@@ -1207,6 +1233,8 @@ pub struct Staged {
     pub last_term: Term,
     /// The sender's term: the stream's, for the response.
     pub term: Term,
+    /// The mark of the stream's take, for the response.
+    pub take: u32,
     /// The configuration at the snapshot, from its record.
     pub config: Configuration,
     /// The staged store's manifest, as streamed.
@@ -1235,6 +1263,7 @@ struct Stream {
     last_index: Index,
     last_term: Term,
     term: Term,
+    take: u32,
     /// Files fully received, with their sizes.
     done: BTreeMap<Bytes, u64>,
     /// The file arriving now: name, bytes received, total.
@@ -1282,8 +1311,12 @@ impl<E: Environment> Assembler<E> {
     }
 
     /// Feeds one chunk. The identity is (sender, leader term, last index, last
-    /// term): a chunk of a different identity starts the staging directory over
-    /// if it starts a stream (offset 0), and asks for a restart otherwise. A
+    /// term, take): a chunk of a different identity starts the staging directory over
+    /// if it starts a stream (offset 0), and asks for a restart otherwise. The take is
+    /// part of it because two takes at one index and term can hold other files, and
+    /// other contents under one name: a receiver that took the second's chunks for the
+    /// first's would answer with a place that the second does not have, for ever, or
+    /// install a store of files that never stood together (D-NNN). A
     /// duplicate or out-of-order chunk is answered with where the stream stands,
     /// which is what lets the sender resume after loss.
     ///
@@ -1299,6 +1332,7 @@ impl<E: Environment> Assembler<E> {
         term: Term,
         last_index: Index,
         last_term: Term,
+        take: u32,
         file: Bytes,
         offset: u64,
         total: u64,
@@ -1313,6 +1347,8 @@ impl<E: Environment> Assembler<E> {
                 && s.term == term
                 && s.last_index == last_index
                 && s.last_term == last_term
+                // D-NNN: a stream is known by its take as well.
+                && s.take == take
         });
         if !matches {
             self.abandon().await;
@@ -1325,6 +1361,7 @@ impl<E: Environment> Assembler<E> {
                 last_index,
                 last_term,
                 term,
+                take,
                 done: BTreeMap::new(),
                 current: None,
                 last_done: None,
@@ -1444,6 +1481,7 @@ impl<E: Environment> Assembler<E> {
             last_index: stream.last_index,
             last_term: stream.last_term,
             term: stream.term,
+            take: stream.take,
             config: record.config,
             manifest: staged,
         })
@@ -1587,13 +1625,19 @@ impl<E: Environment> Assembler<E> {
     }
 }
 
+/// What an answer echoes of its stream's identity: the snapshot's last index, that
+/// entry's term, and the mark of the take. The sender knows by it which of its streams the
+/// answer is to (D-NNN).
+pub type Echoed = (Index, Term, u32);
+
 /// The receiver's acknowledgement of a chunk, ready to send.
 #[must_use]
-pub fn ack(term: Term, staged: (Index, Term), file: Bytes, offset: u64) -> Message {
+pub fn ack(term: Term, staged: Echoed, file: Bytes, offset: u64) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
+        take: staged.2,
         file,
         offset,
         status: SnapshotStatus::More,
@@ -1603,11 +1647,12 @@ pub fn ack(term: Term, staged: (Index, Term), file: Bytes, offset: u64) -> Messa
 
 /// The receiver's answer that the install is complete, or was already held.
 #[must_use]
-pub fn installed(term: Term, staged: (Index, Term)) -> Message {
+pub fn installed(term: Term, staged: Echoed) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
+        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Installed,
@@ -1617,11 +1662,12 @@ pub fn installed(term: Term, staged: (Index, Term)) -> Message {
 
 /// The receiver's answer that the stream must start over.
 #[must_use]
-pub fn start_over(term: Term, staged: (Index, Term)) -> Message {
+pub fn start_over(term: Term, staged: Echoed) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
+        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Restart,
@@ -1638,11 +1684,12 @@ pub fn start_over(term: Term, staged: (Index, Term)) -> Message {
 /// counts a start-over and not a stream waiting its turn (D-090).
 // PROPOSED(D-090): a cap-wait is answered as a wait, not as a start-over.
 #[must_use]
-pub fn waiting(term: Term, staged: (Index, Term)) -> Message {
+pub fn waiting(term: Term, staged: Echoed) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
+        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Waiting,
@@ -1652,17 +1699,20 @@ pub fn waiting(term: Term, staged: (Index, Term)) -> Message {
 
 /// The receiver's answer that the stream completed and its snapshot was not installed,
 /// because its span overlaps another initialised replica on the receiving node (the
-/// range layer's overlap rule, SHARD.md §5, Q27). Nothing is wrong with the checkpoint,
+/// range layer's overlap rule, SHARD.md §5, Q27), or because the node has left the range
+/// since the checkpoint (SHARD.md §7). Nothing is wrong with the checkpoint,
 /// so this is not a [`start_over`] and RAFT.md:210-212's restart bound does not count
 /// it (#177). Only a node's receiver sends it; the one-group server holds one group and
 /// never does.
 // D-110: the overlap rule's refusal is its own status.
+// D-211: the same answer to a node that comes back.
 #[must_use]
-pub fn overlaps(term: Term, staged: (Index, Term)) -> Message {
+pub fn overlaps(term: Term, staged: Echoed) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
+        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Overlaps,
