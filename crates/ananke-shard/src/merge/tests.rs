@@ -451,6 +451,14 @@ fn a_coordinator_unfreezes_r_on_the_record_of_its_own_attempt() {
 }
 
 #[test]
+fn a_frozen_range_asks_by_the_start_of_l_and_by_its_own() {
+    assert_eq!(keys_to_ask(&frozen(), ALL), [key("a"), key("k")]);
+    for not_frozen in [right(), merging()] {
+        assert!(keys_to_ask(&not_frozen, ALL).is_empty());
+    }
+}
+
+#[test]
 fn a_frozen_range_asks_after_each_bound() {
     assert!(!ask_is_due(10, None, 18, 9, ALL));
     assert!(ask_is_due(10, None, 19, 9, ALL));

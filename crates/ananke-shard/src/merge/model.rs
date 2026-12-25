@@ -1256,18 +1256,17 @@ impl World {
             let own = self.state_on(node, range).desc;
             let group = &self.groups[range];
             let (old, new) = group.config(group.len);
-            // A collector asks by its own start key. A frozen range that has a leader asks as one.
+            // A collector asks by its own start key. The leader of a frozen range asks by the keys that
+            // `keys_to_ask` names, and by no other.
             let silent = group.leader == NONE || (old | new | group.change) & bit(node) == 0;
             let mut keys = vec![own.start];
             if !silent {
                 keys.extend(keys_to_ask(&own.real(), rules).iter().map(|key| key[0]));
             }
-            let own_key = silent
-                || matches!(own.state, State::Frozen { .. } if rules.hold(Rule::AskByOwnStart));
             for other in 0..RANGES {
                 let names = |key: &u8| usize::from(self.meta[usize::from(*key)].0) == other;
                 let asked =
-                    names(&own.start) && (own_key || other == range) || keys[1..].iter().any(names);
+                    names(&own.start) && (silent || other == range) || keys[1..].iter().any(names);
                 if !self.groups[other].born || (!asked && rules.hold(Rule::ProofCovers)) {
                     continue;
                 }
