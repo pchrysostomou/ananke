@@ -655,7 +655,7 @@ fn without(off: &[&str]) -> (Variants, NodeVariants, RangeVariants) {
 fn never(name: &str, off: &[&str]) {
     late(CHANGE);
     let (v, n, r) = without(off);
-    let runs = sweep(seeds(), |seed| (seed, membership::run_on_node(Cluster::Node, seed, v, n, r).c21_never()));
+    let runs = sweep(seeds() * 10, |seed| (seed, membership::run_on_node(Cluster::Node, seed, v, n, r).c21_never()));
     let which: Vec<u64> = runs.iter().filter(|run| run.1).map(|run| run.0).collect();
     println!("NEVER|{name}|{} runs|{} never completed|{which:?}", runs.len(), which.len());
 }
