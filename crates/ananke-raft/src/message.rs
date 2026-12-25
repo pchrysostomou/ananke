@@ -1257,8 +1257,6 @@ mod tests {
         }
     }
 
-    /// The studio names the word and both marks where they are set, and says nothing where
-    /// they are not.
     /// A chunk and an answer of a stream of the take marked `take`, with the largest size
     /// and the largest place that a frame can name.
     fn of_a_take(take: u32) -> [Message; 2] {
@@ -1367,6 +1365,8 @@ mod tests {
         }
     }
 
+    /// The studio names the word and both marks where they are set, and says nothing where
+    /// they are not.
     // D-212: a re-seeded follower counts behind a fence.
     #[test]
     fn the_studio_names_the_word_and_the_marks_only_where_they_are_set() {

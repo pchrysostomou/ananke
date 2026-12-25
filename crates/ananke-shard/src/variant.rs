@@ -947,8 +947,9 @@ impl NodeVariant {
             NodeVariant::UnfinishedReseedOpened => 1 << 59,
             // D-217: a clean-up of old versions that reads the record before the listing.
             NodeVariant::SweepReadsTheRecordFirst => 1 << 60,
-            // D-220: the jobs of a range run inside its install's switch. Two bits are left.
+            // D-220: the jobs of a range run inside its install's switch.
             NodeVariant::JobsRunInsideTheSwitch => 1 << 61,
+            // D-NNN: a stream is known by its take as well. One bit is left.
             NodeVariant::StreamOfNoTake => 1 << 62,
         }
     }
