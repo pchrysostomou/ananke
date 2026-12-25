@@ -39,11 +39,17 @@
 //! the split and one with the new routes are served by both. Under
 //! `SplitNotAtomicWithDescriptor` (D-181) it comes back with P as it was before the split, and a
 //! write that the old route takes is lost.
+//!
+//! `sim/split/restated.rs`, at every tier (D-NNN): P's leader crashes with the split on its disk
+//! and before it has traced it, with both followers down. On every seed it comes back, votes in
+//! the right half and tells the meta range of the left one, and checks 20 and 16 take that for
+//! what it is.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
 // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
 // D-179: shape (iii).
 // D-181: shape (iii) under `SplitNotAtomicWithDescriptor`.
+// D-NNN: a leader that comes back with a split no node has traced.
 
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
@@ -54,6 +60,7 @@ use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
+use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
     lin, r#move, raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace,
 };
@@ -2661,6 +2668,100 @@ fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
         windows.iter().map(|window| window.1).max(),
         windows.iter().map(|window| window.0).max(),
         windows.iter().filter(|window| window.2).count()
+    );
+}
+
+/// Whether check 20 holds node 3's vote in the right half by its restatement and by nothing else:
+/// with every `RangesRestated` out of the trace the vote is one of a node that holds no replica.
+fn votes_by_its_restatement(run: &Restated, order: &Order) -> Result<(), String> {
+    let mut unstated = invariants::PlaceholderGrantsNothing::default();
+    for record in &run.records {
+        if !matches!(record.event, TraceEvent::RangesRestated { .. }) {
+            unstated.push(record);
+        }
+    }
+    let said = unstated.verdict().err().unwrap_or_default();
+    let vote = format!("node {} granted range {}'s", restated::LEADER, order.right);
+    if said.contains(&vote) && said.contains("from a node that holds no replica of it") {
+        return Ok(());
+    }
+    let seed = run.seed;
+    Err(format!(
+        "seed {seed}: check 20 without a restatement says {said:?}"
+    ))
+}
+
+/// Whether check 16 lets what the meta range names of P wait for the first apply of the split
+/// that a node traces, and no longer, and lets it wait for node 3's statement alone: with that
+/// out of the trace it fails at the record where the meta range names P. How many it let wait.
+// D-192
+fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, String> {
+    let (seed, records) = (run.seed, &run.records[..]);
+    let split = |record: &TraceRecord| {
+        matches!(record.event, TraceEvent::RangeDescriptor { range: split::PARENT, generation, .. }
+            if generation == order.generation)
+    };
+    let landed = records[order.traced..].iter().position(split);
+    let landed = order.traced + landed.ok_or_else(|| format!("seed {seed}: P was not split"))?;
+    let mut checker = invariants::folded(&records[..=order.named]);
+    let mut counts = vec![(checker.meta().waiting(), checker.meta().agreed())];
+    checker.extend(&records[order.named + 1..landed]);
+    counts.push((checker.meta().waiting(), checker.meta().agreed()));
+    checker.extend(&records[landed..=landed]);
+    counts.push((checker.meta().waiting(), checker.meta().agreed()));
+    let waited = checker.meta().waited();
+    if waited == 0 || counts != [(1, 0), (waited, 0), (0, waited)] {
+        return Err(format!(
+            "seed {seed}: check 16 let {waited} descriptors wait, and stood at {counts:?} where the \
+             meta range named P, before the first apply of the split, and after it"
+        ));
+    }
+    let mut unstated = invariants::folded(&records[..order.crashed]);
+    for record in &records[order.crashed..=order.named] {
+        if !split(record) {
+            unstated.push(record);
+        }
+    }
+    let said = unstated.verdict_of(Fold::MetaNeverGoesBack);
+    let said = said.err().unwrap_or_default();
+    let names = format!(
+        "names range {} at generation {}",
+        split::PARENT,
+        order.generation
+    );
+    if said.contains(&names) && said.contains("which check 7 had not traced before it") {
+        return Ok(waited);
+    }
+    Err(format!(
+        "seed {seed}: check 16 without node 3's statement says {said:?}"
+    ))
+}
+
+/// P's leader crashes once the split is on its disk and before it has traced it, with both
+/// followers down (`sim/split/restated.rs`). On every seed it says at its next start that it
+/// holds both halves, before any node has traced the split; the meta range applies what it says of
+/// P before that too; and it votes in the right half, though it never traced how it came by it.
+/// Every check passes to the run's end. Check 20 holds the vote, and check 16 lets the meta
+/// range's descriptor wait, by the statement alone: without it each fails there. Before this,
+/// check 20 had one seed of the sharded sweep for it (9699), and check 16 had none.
+// D-NNN
+#[test]
+fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range() {
+    let count = seeds();
+    let outcomes = sweep(count, |seed| -> Result<usize, String> {
+        let run = crash_before_the_trace(seed);
+        run.check()?;
+        let order = run.order()?;
+        votes_by_its_restatement(&run, &order)?;
+        waits_for_the_first_apply(&run, &order)
+    });
+    let waited = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let waited = waited.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a restated split: {count} seeds; the meta range named the left half before its first \
+         trace {} times, {} of the seeds more than once",
+        waited.iter().sum::<usize>(),
+        waited.iter().filter(|times| **times > 1).count()
     );
 }
 
