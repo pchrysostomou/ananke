@@ -1,0 +1,9 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	ranges	a_range_comes_back_to_a_node_whose_slots_are_held_for_ranges_that_left_it	1000	100
+1	2	N	ranges	a_range_stays_out_of_a_node_that_keeps_every_slot_for_ranges_that_left_it	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	ranges	a_range_comes_back_to_a_node_whose_slots_are_held_for_ranges_that_left_it	1000	100
+2	2	N	ranges	a_range_stays_out_of_a_node_that_keeps_every_slot_for_ranges_that_left_it	1000	100
+3	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+3	1	N	ranges	a_range_comes_back_to_a_node_whose_slots_are_held_for_ranges_that_left_it	1000	100
+3	2	N	ranges	a_range_stays_out_of_a_node_that_keeps_every_slot_for_ranges_that_left_it	1000	100

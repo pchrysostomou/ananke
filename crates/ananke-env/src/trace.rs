@@ -1214,6 +1214,22 @@ pub enum TraceEvent {
         /// Whether the next stream is from a fresh take.
         retake: bool,
     },
+    /// A node gave the receive slot of one snapshot stream to another: every slot was taken,
+    /// `by`'s stream asked for one, and `from`'s had got no further for longer than a leader
+    /// goes on with a chunk that nobody answers, and as long again (RAFT.md §1).
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    RaftSnapshotSlotPassed {
+        /// The receiving node.
+        server: u64,
+        /// The range whose stream lost the slot.
+        range: u64,
+        /// The sender of that stream.
+        from: u64,
+        /// The range whose stream has the slot now.
+        by_range: u64,
+        /// The sender of that one.
+        by: u64,
+    },
     /// A leader's `matched` for a follower rose for the first time under the store
     /// incarnation the follower's answer carried: the first rise after the leader
     /// recorded that incarnation, whether as its first record or by a change
@@ -1372,6 +1388,24 @@ pub enum TraceEvent {
         term: u64,
         /// The append's previous index, which the rejection repeats.
         prev_index: u64,
+    },
+    /// An answer to a peer's Raft request went back to the transport sender of the frame that
+    /// carried the request, because the node has no route to the server that asked (SHARD.md §5;
+    /// D-230). Traced once per answer, as it is put in the frame that leaves, and never where a
+    /// route exists. A placeholder's rejection of an append is [`PlaceholderRefusalReturned`]
+    /// instead.
+    ///
+    /// [`PlaceholderRefusalReturned`]: TraceEvent::PlaceholderRefusalReturned
+    // D-230
+    AnswerReturned {
+        /// The node that answered.
+        server: u64,
+        /// The range the answer is about.
+        range: u64,
+        /// The server that asked, as the Raft frame named it. `MessageSent` carries the address.
+        to: u64,
+        /// What the answer is, as `RaftInboxDropped` names a message.
+        kind: &'static str,
     },
     /// A node dropped a Raft message because it has no route to the server it is for: no
     /// address in configuration, none in the configuration of a range on the node, and none
