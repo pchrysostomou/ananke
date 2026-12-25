@@ -1267,6 +1267,67 @@ fn a_success_of_a_collected_replica_ends_no_round_of_the_new_one() {
     );
 }
 
+/// A node of a finished run states its range one generation later over a span that nobody
+/// committed, and serves a read by it. Check 9 waits for that generation until the run's end, so
+/// the verdict that leaves the re-add window out has to ask check 9 there.
+// D-224
+#[test]
+fn a_verdict_beside_the_readd_window_asks_what_waits_at_the_runs_end() {
+    let caught = sweep(seeds(), |seed| {
+        let mut report = collection::run(seed, Shape::HeldSuccess, RangeVariants::correct());
+        let before = report.check_beside_the_readd_window().map(|_| ());
+        assert_eq!(before, Ok(()), "seed {seed}");
+        let range = report.range;
+        let folded = invariants::folded(&report.records);
+        let last = folded.descriptors().at(range, u64::MAX).expect("a value");
+        let node = last.voters[0];
+        let of = |record: &&ananke_env::sim::TraceRecord| {
+            record.node.is_some_and(|id| u64::from(id.get()) == node)
+        };
+        let applied = (report.records.iter().filter(of))
+            .filter_map(|record| match record.event {
+                TraceEvent::RaftApply {
+                    range: of, index, ..
+                } => (of == range).then_some(index),
+                _ => None,
+            })
+            .max()
+            .expect("an apply");
+        let mut wrong = (report.records.iter().rfind(of)).expect("a record").clone();
+        wrong.event = TraceEvent::RangeDescriptor {
+            range,
+            index: applied,
+            applied,
+            start: ananke_raft::apply::user_key(b"zzz"),
+            end: ananke_raft::apply::user_key(b"zzzzz"),
+            generation: last.generation + 1,
+            voters: last.voters.clone(),
+            state: last.state.clone(),
+        };
+        let mut read = wrong.clone();
+        read.event = TraceEvent::RaftRead {
+            server: node,
+            range,
+            index: applied,
+            lease: false,
+            key: bytes::Bytes::from_static(b"zzzz"),
+            applied,
+        };
+        report.records.extend([wrong, read]);
+        let after = report
+            .check_beside_the_readd_window()
+            .expect_err("a wrong read");
+        assert!(
+            after.contains("serving within span: server") && after.contains("where the run ends"),
+            "seed {seed}: {after}"
+        );
+    });
+    println!(
+        "collection-held-success: a read by a descriptor that nobody committed is caught on {} seeds",
+        caught.len()
+    );
+}
+
 /// `shape` with `variant` on: check 23 refuses every run, for `says` of it. What of each run
 /// `holds` then gives comes back in seed order.
 // D-211
