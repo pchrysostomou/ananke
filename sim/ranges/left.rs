@@ -205,8 +205,9 @@ impl Left {
     ///
     /// Every fold that fails, where it is not that one or not for that, with the seed.
     pub fn caught(&self) -> Result<(), String> {
+        // D-224: with what waited until the run's end.
         let failed: Vec<(Fold, String)> = invariants::folded_for_moves(&self.records)
-            .verdicts()
+            .ends()
             .into_iter()
             .filter_map(|(fold, verdict)| Some((fold, verdict.err()?)))
             .collect();

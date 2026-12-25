@@ -640,7 +640,9 @@ fn a_learner_ends_no_round_before_it_has_the_word() {
 /// An answer without the mark may be late. The store that gave it had the word, and has been
 /// lost since, and the leader has the mark of the next one already. That answer ends no round,
 /// however far it reaches and however often it comes: it only starts the catch-up over, behind
-/// a no-op that no lost store has seen. No second fence is needed for it.
+/// a no-op that no lost store has seen. No second fence is needed for it. The next store's answer
+/// then comes from another store than the late one, so it starts the catch-up over once more, and
+/// the round ends at the no-op of that (D-NNN).
 #[test]
 fn a_late_answer_of_a_learners_lost_store_ends_no_round() {
     let mut core = asked_to_change(&[1, 2, 4], Variants::default());
@@ -659,9 +661,11 @@ fn a_late_answer_of_a_learners_lost_store_ends_no_round() {
         assert!(!joint(&core), "the store that holds entry 4 is gone");
         assert_eq!(core.last_index(), 5);
     }
-    let outputs = answer(&mut core, 4, next(told(5)));
-    assert_eq!(rounds(&outputs), [(4, 0, 5, true)]);
-    assert!(joint(&core) && core.last_index() == 6);
+    assert!(rounds(&answer(&mut core, 4, next(told(5)))).is_empty());
+    assert!(!joint(&core) && core.last_index() == 6);
+    let outputs = answer(&mut core, 4, next(told(6)));
+    assert_eq!(rounds(&outputs), [(4, 0, 6, true)]);
+    assert!(joint(&core) && core.last_index() == 7);
 }
 
 /// The mark may come after the round. Server 4 is a voter that a change took out and that this

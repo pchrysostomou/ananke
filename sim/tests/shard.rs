@@ -5,7 +5,7 @@
 //!
 //! What it asserts, at every tier: the correct system passes every seed under every
 //! check `sim/shard.rs`'s `Report::check` makes — checks 1 to 4 keyed by range, the range
-//! layer's folds (7 to 10 and 14 to 23), linearizability of every key across every
+//! layer's folds (7 to 10 and 14 to 25), linearizability of every key across every
 //! split, pre-vote's property, on uniform seeds the timer check, the write bound per key
 //! and per range the run ended with and the meta convergence bound — and, beside them, check
 //! 8's right half's clause under the owner's reading R of D-107 (PROPOSED D-141); that nodes 4
@@ -1036,13 +1036,14 @@ fn under(
         let folded = invariants::folded(report.records());
         Under {
             outcome: VariantOutcome::reported(report.check()),
+            // D-224: with what waited until the run's end.
             tripped: folded
-                .verdicts()
+                .ends()
                 .into_iter()
                 .filter_map(|(fold, verdict)| verdict.is_err().then_some(fold))
                 .collect(),
-            lineage: folded.verdict_of(Fold::SplitLineage).err(),
-            tiling: folded.verdict_of(Fold::Tiling).err(),
+            lineage: folded.ended_of(Fold::SplitLineage).err(),
+            tiling: folded.ended_of(Fold::Tiling).err(),
             splits: report.splits(),
             from_an_earlier_run: shard::splits_from_a_block_of_an_earlier_run_of(report.records()),
             released: released.then(|| released_of(&report)),
@@ -1343,8 +1344,8 @@ fn a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep()
         );
         let folded = invariants::folded(report.records());
         (
-            folded.verdict_of(Fold::ServingWithinSpan).is_err(),
-            folded.verdict_of(Fold::GenerationsRise).is_err(),
+            folded.ended_of(Fold::ServingWithinSpan).is_err(),
+            folded.ended_of(Fold::GenerationsRise).is_err(),
             history_violation(seed, &report.checked.history),
         )
     });
