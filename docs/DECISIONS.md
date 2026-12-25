@@ -45037,6 +45037,12 @@ passes without it, whatever the other two are
 - `collection-held-success` stays as it is on all 1,000 seeds, which is what decided the form of rule 3.
 - No run moved in which the rule had not acted.
 
+The review added that a leader keeps the number of every store that has answered in a round, not of the last
+one alone. The families that this can touch ran again: the nine that re-seed a server or refuse a read, at
+250 seeds, and at 1,000 the nine that step the cores and `collection-held-success`
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51852005933)). All 12,250 runs with the three
+variants on are the ones from before. The counts above of the harnesses that step the cores are the same.
+
 *Rule 1, five runs followed* (the sharded sweep, seeds 0, 1, 2, 250 and 251). In each the first record
 that differs is a read that the leader serves in the step in which a follower rejected its append. As
 found, the leader goes on in that step and serves the read later. *Rule 3, five seeds of the walks
