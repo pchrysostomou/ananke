@@ -410,8 +410,8 @@ The receiver assembles a stream under `install/` in its data directory. It holds
 streamed `CURRENT` aside in memory, so the staging directory is never a store while
 the stream runs, and syncs each completed file with its directory entry (D-030,
 D-038). On the final chunk it verifies
-every staged table with the engine's own checks and the staged snapshot record against
-the stream's identity. The `raft` task then quiesces the `apply` task, so the applied
+every staged table with the engine's own checks and against its entry in the staged
+manifest (D-NNN), and the staged snapshot record against the stream's identity. The `raft` task then quiesces the `apply` task, so the applied
 index is final, and either answers installed without switching, when the store already
 holds everything the snapshot carries, or hands the receiver's identity to the
 `snapshot` task, which writes it into the staged store as one repair table and a

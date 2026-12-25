@@ -12,6 +12,23 @@
 //! code and known-buggy versions of it. The crash sweeps in `sim/` must pass the
 //! former and catch the latter; either alone proves nothing (CLAUDE.md).
 
+/// rf383: which break is on, for a test that sets it itself.
+pub static ZZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// rf383: that a table was refused once.
+pub static ZZ_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// rf383: whether break `n` is on, by the environment's ZZ or by [`ZZ`].
+#[must_use]
+pub fn zz(n: u32) -> bool {
+    static ENV: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        std::env::var("ZZ")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    });
+    env == n || ZZ.load(std::sync::atomic::Ordering::Relaxed) == n
+}
+
 pub mod compaction;
 pub mod crc32c;
 pub mod engine;

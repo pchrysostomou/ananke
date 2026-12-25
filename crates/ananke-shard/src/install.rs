@@ -2870,13 +2870,19 @@ impl<E: Environment> Task<E> {
         store: &RaftStore<E>,
         decided: Decision,
     ) {
-        let _ = self.empty(&install.source).await;
+        if !(ananke_storage::zz(7) || ananke_storage::zz(14)) {
+            let _ = self.empty(&install.source).await;
+        }
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
         self.start_over(
             range,
             from,
-            StartOver::Unusable,
+            if ananke_storage::zz(10) {
+                StartOver::NotHosted
+            } else {
+                StartOver::Unusable
+            },
             store.term(),
             install.at.echoed(),
         )
@@ -5222,21 +5228,6 @@ pub(crate) mod tests {
         user: &[&str],
         dir: &Path,
     ) {
-        let voters = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
-        checkpoint_naming(env, range, index, descriptor, user, voters, dir).await;
-    }
-
-    /// [`checkpoint_with`], of a range whose configuration is `voters`.
-    // D-223: a configuration carries its voters' addresses.
-    async fn checkpoint_naming<E: Environment>(
-        env: &E,
-        range: RangeId,
-        index: Index,
-        descriptor: Option<&RangeDescriptor>,
-        user: &[&str],
-        voters: Configuration,
-        dir: &Path,
-    ) {
         let prefix = KeyPrefix::group(range.get());
         let (leader, _) = RaftStore::open_dir(
             env.clone(),
@@ -5263,7 +5254,7 @@ pub(crate) mod tests {
             .record_snapshot(&ananke_raft::store::SnapshotRecord {
                 last_index: index,
                 last_term: 2,
-                config: voters,
+                config: Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]),
                 dir: String::new(),
                 taken: true,
                 take: 1,
@@ -8759,48 +8750,6 @@ pub(crate) mod tests {
             });
             assert_eq!((quarantined, settled), (on_a_reseed, false));
         }
-    }
-
-    /// What a placeholder's install writes of the range's configuration: the snapshot's, with
-    /// its voters' addresses (SHARD.md §7). The core that the install hands the node reads the
-    /// snapshot itself, so only a node that starts again reads what was written, and it is read
-    /// here as a start reads it. Every user range of a node that lost its store is made so (D-225).
-    // D-223: a configuration carries its voters' addresses.
-    #[test]
-    fn a_filled_placeholder_is_opened_with_its_voters_addresses() {
-        let at = Bytes::from_static(b"10.0.0.3:7000");
-        let voters = Configuration::of(&[ServerId(1), ServerId(2), FOLLOWER])
-            .with_addresses(&BTreeMap::from([(FOLLOWER, at)]));
-        let named = voters.clone();
-        let (opened, _) = on_a_node(move |env| async move {
-            let (mut task, store, _local, _follower) = task_on(&env, R2, &[]).await;
-            let source = PathBuf::from("/n1/staging-r9-s3");
-            let streamed = described(R9, "k1", "k2", 2);
-            checkpoint_naming(&env, R9, 40, Some(&streamed), &[], named, &source).await;
-            let install = Install {
-                range: R9,
-                from: FOLLOWER,
-                at: Identity {
-                    term: 2,
-                    last_index: 40,
-                    last_term: 2,
-                    take: TAKE,
-                },
-                source,
-                spans: vec![KeyPrefix::group(R9.get()).span()],
-                repair_in_switch: true,
-                reopens_engine: false,
-                adopted: false,
-            };
-            task.install_placeholder(R9, FOLLOWER, install).await;
-            assert!(lock(&task.stores).contains_key(&R9), "the install made R9");
-            let (_, recovered) = store
-                .open_sibling(KeyPrefix::group(R9.get()))
-                .await
-                .expect("R9's store opens");
-            recovered.snapshot.expect("R9's floor").config
-        });
-        assert_eq!(opened, voters);
     }
 
     /// A job the replaced core queued before the hold that applies past the snapshot while

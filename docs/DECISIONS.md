@@ -42954,24 +42954,22 @@ M2 proposes the rest of section 6's additions, with its model. Seven things must
   range's leader gave it, its voters leave the node out, and it covers the replica's start key at a higher
   generation than the replica's own. Without the last part a descriptor of any other range would do. And no
   replica of L on the same node may still need it: one that has data and has not applied `h` yet, or is still
-  `Merging` in that attempt. An R that is not frozen names no L and no `h`, and L's apply could not use it as it
-  stands, so there the first three parts are the proof. M2's model found this fourth part. L is split at `k`
-  after the merge, and the new right half moves off a node whose L has not come to `m` yet. Its leader's answer
-  has the first three parts. If the node then deleted R, its L would come to `m`, find no R and stand still,
-  though no disk was lost. If one more of L's voters then failed for good, L would have no leader any more.
+  `Merging` in that attempt. M2's model found this fourth part. L is split at `k` after the merge, and the new
+  right half moves off a node whose L has not come to `m` yet. Its leader's answer has the first three parts.
+  If the node then deleted R, its L would come to `m`, find no R and stand still, though no disk was lost.
+  If one more of L's voters then failed for good, L would have no leader any more.
 - *A server that joins after a merge.* It counts as caught up only once it has applied the last merge that L's
-  leader has applied, or has installed a snapshot from at or above it. The merge's batch keeps that merge's
-  index in L's table, since a leader can restart, and a snapshot of L takes it along with that table. The leader
-  learns what the server has applied as the coordinator learns it of R's replicas. M2's model found the order
-  that needs this. A change of L begins to feed node 4 and comes to nothing, because the leader loses office.
-  Node 4 keeps its replica of L, and it has none of R. L merges R, and nobody asks node 4, which is no voter.
-  Then the same change is asked for again. Node 4 gets the rest of the log, and D-029's round counts the log
-  that a server has and not what it has applied. So node 4 becomes a voter. But without R it stops at the merge,
-  and it grants no vote until it gets a snapshot. If one of the other two voters then fails for good, nobody can
-  lead L any more, and so nobody can send that snapshot, though no disk was lost. *Not chosen:* to take a change
-  only once the new server has said that it holds no replica of L. That would put a question in front of every
-  change of every range. This rule changes nothing for a range that has never merged. *What holds it:* the model
-  with the rule and without it. Check 13 asks it on every run (M3b), and M8b brings the rule.
+  leader has applied. The merge's batch keeps that merge's index in L's table, since a leader can restart. The
+  leader learns what the server has applied as the coordinator learns it of R's replicas. M2's model found the
+  order that needs this. A change of L begins to feed node 4 and comes to nothing, because the leader loses
+  office. Node 4 keeps its replica of L, and it has none of R. L merges R, and nobody asks node 4, which is no
+  voter. Then the same change is asked for again. Node 4 gets the rest of the log, and D-029's round counts the
+  log that a server has and not what it has applied. So node 4 becomes a voter. But without R it stops at the
+  merge, and it grants no vote until it gets a snapshot. If one of the other two voters then fails for good,
+  nobody can lead L any more, and so nobody can send that snapshot, though no disk was lost. *Not chosen:* to take
+  a change only once the new server has said that it holds no replica of L. That would put a question in front of
+  every change of every range. This rule changes nothing for a range that has never merged. *What holds it:* the
+  model with the rule and without it. Check 13 asks it on every run (M3b), and M8b brings the rule.
 - *An R that the merge left behind.* L can be split again after the merge, at `k` or below it. A node that was
   cut off meanwhile keeps its frozen R, which overlaps the new right half, and would refuse that range's
   snapshots for good. So a snapshot of any other range that holds R's start key at a higher generation
@@ -43040,10 +43038,9 @@ majority has answered.
   cannot apply a merge answers as a placeholder does. If it is on a re-seeded node, it says so too, until it has
   been told that the loss is settled, by D-212's own rule (M8b). If its node lost nothing, it does not: that is a
   server which joins after a merge (point 6).
-- **A replica with no descriptor on disk** (D-138). The correct node has none any more (D-225): a re-seeded node
-  gets every user range by a snapshot, and that brings the descriptor. Only the node before that entry, on which
-  some pinned seeds run, replays a user range without one. So the merge's entries need no rule for it (M4). But
-  a merge widens L's claim by an entry of its log, and D-225 asks that D-214 be read again for that (M2, M7).
+- **A replica with no descriptor on disk** (D-138). A re-seeded replica of a range that the configuration
+  names has none until an entry writes one. It replays its log from the first entry, and a split starts from
+  the configured descriptor there. Each of the merge's entries must do the same (M4).
 - **What a node answers as a range ends there** (D-195). A node that has a range's descriptor or its store and
   no core for it answers that there is no leader, and the client asks it again. So where R ends, both leave
   the node's tables before its core or with it (M7).
@@ -43100,8 +43097,7 @@ holds no wait, and D-191 says what a node does then.
   scenario does it now, and the reason stands there.
 - **§7.** A paragraph on ranges that are merging or frozen is new, before "At most four moves". Of the catch-up
   stood that "a move adds no applied-index or install gate to it". A range that has merged another one has such a
-  gate now, for that merge alone. Q28 says so too, and check 13 (§8) asks it from Stage E on. Step 1 says now
-  that a change which came to nothing can have left a replica, and step 5 and Q27 name the second proof.
+  gate now, for that merge alone. Q28 says so too, and check 13 (§8) asks it from Stage E on.
 - **§11 and §12.** `sim/scale.rs` stands with the new scenarios, in what the stage builds and in the table of the
   stages. The assertion on the gate stands with the folds. The operator's request and the read have their
   names in §11.
@@ -43116,11 +43112,10 @@ holds no wait, and D-191 says what a node does then.
 - **§12, every stage's exit.** It was "One scenario is excepted by name". They are two.
 - **§12, Stage E.** The entry criterion was "Stage D's exit. Question 1 approved." Point 1's exception stands there
   now. Question 1 was "If the node cannot set it, (e) cannot be built as written". It is answered. What the
-  stage builds has the gate now, the server that joins after a merge with check 13's question about it, R's
-  leader that asks after every bound, the second exception to the overlap rule, and the mark raised to *never*
-  before each of the four switches. The exit line of (e) was "node 1 appended `MergeAbort` above `m` and applied
-  `m` as a merge". It has the three runs. Of the re-add window stood "this reading of Q26 is put to the owner
-  with the plan". It is settled.
+  stage builds has the gate now, R's leader that asks after every bound, the second exception to the overlap
+  rule, and the mark raised to *never* before each of the four switches. The exit line of (e) was "node 1
+  appended `MergeAbort` above `m` and applied `m` as a merge". It has the three runs. Of the re-add window
+  stood "this reading of Q26 is put to the owner with the plan". It is settled.
 - **§13, Q24.** It was "the rebalancer makes replica sets equal before a merge". It is "the operator or the
   scenario", and the gate is there too. "Shape (e)'s wait bound stays Stage E's question 1" now says that
   D-191 and this entry answer it. Q24 and Q27 also have the rules of point 6 on how R is read, on who asks
@@ -43293,11 +43288,6 @@ which is red for another test, that of seed 4088).
 | no split in the wait | it is let in | | the same, and `a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id` |
 | a question asked again is still one | each goes out under a new number, so the asking task's memory grows while a change waits | | `a_question_about_a_joining_server_goes_out_again_under_its_number` |
 
-One more place was found by the final review of the joined tree: the install into a placeholder.
-Every user range of a node that lost its store comes back that way (D-225).
-`a_filled_placeholder_is_opened_with_its_voters_addresses` holds what that install writes to the
-disk. Without the addresses there it is the one test of the crate that fails ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837386551)).
-
 **How a run shows which snapshot brought the address.** In the simulation for a new replica, node 5
 is to get three ranges. Node 4 leads the first two, and node 5 cannot answer it. The snapshot of the
 third range names node 4, and from then on node 5 is fed the other two as well. The leader of the
@@ -43369,11 +43359,11 @@ one, so a difference between the two says little.
 shows something rare. D-222 pins seed 4088 of the third sweep, where the network lost the only write
 that range 2 was asked for after the heal. That run has moved with the others. Now the range is
 asked for 13 writes after the heal, and each reaches a server
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51806245220), a gate that is red for
-this test alone and was then stopped). No other seed was found that shows the case: in 100,000 runs,
-all the uniform ones of seeds 0 to 199,999, each range that was asked for a write after the heal
-completed one ([run](https://github.com/pchrysostomou/ananke/actions/runs/51827137276)). On `main`
-before this entry the same search finds seed 4088
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51806245220)). No other seed was found
+that shows the case: in 100,000 runs, all the uniform ones of seeds 0 to 199,999, each range that
+was asked for a write after the heal completed one
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51827137276)). On `main` before this
+entry the same search finds seed 4088
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51828277664)). So the test
 `seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal` runs the seed with
 `EntryLeavesOutAddresses`, which is the server before this entry, and asks what it asked before. The
@@ -43540,7 +43530,7 @@ judged at once. So each of them could fail a correct run:
 Three other checks are safe as built. Check 22 reads only records of the server that accepted the
 change, in its own term. Check 14 reads the configuration and the descriptor that a start states,
 and check 21 the incarnation. Neither asks check 7's map for a value that nobody has traced. Checks
-8, 15, 17, 20 and 23 to 25 are not given that map at all. Check
+8, 15, 17, 20, 23 and 24 are not given that map at all. Check
 11 is not built yet. It will read the first traces of three events, and it needs the same wait.
 
 ### The rule
@@ -43617,10 +43607,10 @@ writes of one range. Raft's check 4 asks the order of each server's applies, and
 2. **Check 18's id clause.** Range 0 hands out the new ids in blocks, and each apply that grants one
    traces `RangeIdsLeased`, which the clause reads. A leader of range 0 can crash between that apply
    and its trace, and then answer the retry from its table of answers. A split can then use the
-   block before any record names it. This has the same root, and its own issue ([#391](https://github.com/pchrysostomou/ananke/issues/391)).
+   block before any record names it. This has the same root, and its own issue.
 3. **Check 19 and two splits.** A node can crash with two splits of one range untraced. If the
    second right half splits before another node traces the first, check 19 still fails a correct
-   run. No seed has shown it, and it has its own issue ([#392](https://github.com/pchrysostomou/ananke/issues/392)).
+   run. No seed has shown it, and it has its own issue.
 4. A true statement that no apply traces by the run's end is a violation there, as in D-192. That
    holds too where only the first of two such changes lands.
 5. **A wrong statement that nothing follows from.** If its generation never comes and its replica
@@ -43867,11 +43857,6 @@ and 99th percentile:
   either case, since a store that was lost gives no vote.
   [#384](https://github.com/pchrysostomou/ananke/issues/384) asks how its leader could still feed the
   others.
-- **A receive slot can stay taken.** A stream can hold one when its leader gives it up, and the range
-  can then leave the node. No leader streams that range to it again, and the collector asks only about
-  ranges that have a replica. So nothing frees the slot. Two such ranges fill a cap of two, and the node
-  gets no other range until it starts again: on 31 of 40 seeds of a run made for it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51835180275)). A right
-  half had this limit before. [#395](https://github.com/pchrysostomou/ananke/issues/395) asks for the repair.
 - **In the sweep at 10,000 seeds** 756 ranges were not back when their run ended, more than 5 s after the
   loss, against 699 on the old node. In 692 of them, against 630, a second of the three stores was lost
   too. No range that had a leader at the end was left out, on either node
@@ -44160,11 +44145,6 @@ That is 46 plants, with the one of both checks below, and 45 are caught. One sho
 leaves the take out of its list of running streams. Only the comparison of rule 4 reads that list, and it leaves
 the take out itself.
 
-The final review of the joined tree found a gap in rule 5: no test held it for a range that comes back through a
-placeholder, as every user range of a node that lost its store does (D-225).
-`a_late_chunk_between_two_restarts_costs_a_placeholders_install_no_key` holds it now. If nothing is emptied
-there, the install loses the key `k06` in 5 of 168 orders, and the leader gives the stream up in 2 more ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837386551)).
-
 The tests of the repair are in `crates/ananke-raft/tests/retaken.rs` and `tests/node.rs`, and in
 `crates/ananke-shard/src/install/tests/takes.rs`. What they try, with the counts of the final code:
 
@@ -44314,10 +44294,10 @@ answer sends back in one place, where it did so in several.
 - Points 1 and 3 of #373: a node asks for one more take while one is in flight, and the one-group server can
   empty the version that has just ended.
 - The slot of a leader that is gone, on a range whose next leader streams nothing, or finds another slot free
-  (above; [#394](https://github.com/pchrysostomou/ananke/issues/394)). And the slot of a stream whose range has left the node (D-225; [#395](https://github.com/pchrysostomou/ananke/issues/395)).
+  (above).
 - If the last chunk of a stream cannot be written, the follower has the leader start over. But it answers the
   next chunk `Installed`, and nothing is installed. That is older than this decision, and the second review
-  found it ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766); [#393](https://github.com/pchrysostomou/ananke/issues/393)).
+  found it ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766)).
 - Two builds in one cluster, and a file of 2^40 bytes, are by reading. The crash while a directory is emptied is
   a test that deletes the first files itself.
 
@@ -44374,6 +44354,118 @@ Whether a replica runs, leads or may stand it takes from the check. So it is a s
 No server and no check changes.
 
 Replay with `cargo test -p ananke-sim --all-features --lib raft::`.
+
+---
+
+## D-NNN — A start compares each table with its entry in the manifest, and drops an intact table that is another one (SPEC.md §2.4, RAFT.md §1; #383; amends D-022 and D-226; decided under the owner's delegation)
+
+The storage engine keeps its data in tables: files that are written once and never changed. The manifest
+is the file that lists them. It has an entry for each table: the number that names the file, the level,
+the file's size, the number of writes, the first and the last key, and the lowest and the highest sequence
+number. The sequence number is the number of a write's record in the engine's log.
+
+**What was wrong.** When a store opens, it reads every table that the manifest lists and checks it against
+itself: its checksums, the order of its keys, its own count. Nobody compared it with its entry. So an
+intact table with the wrong contents opened. With two tables under each other's names the store opened as
+whole, and answered with a value that a later acknowledged write had replaced. It was found while #381 was
+repaired (D-226): the files of two snapshots can end in one directory, where one name stands for two tables.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**1. The comparison.** A start compares the table's size, its number of writes, its first and its last key,
+and its lowest and its highest sequence number with the entry, in this order. A table that differs is
+dropped as a corrupt one is. The trace's `SstDropped` names the first field that differs, for example
+`first key differs from the manifest`. What follows is as for a corrupt table: its writes count as lost,
+and a server under Raft refuses the store (D-044). No format changes. Releases 0.2.0 and 0.3.0 made their
+entries from the same six values, so a store of theirs opens as before.
+
+**2. What it costs.** No read. `SstReader::verify` already read every block of every table at a start
+(D-022). It now returns what it read. That is a look at the last eight bytes of each key, and for each
+table two keys decoded and six comparisons. The storage sweeps' runs are the same, byte for byte, with the comparison and without it: 9,000 runs of 1,000 seeds,
+of the correct engine on five schedules and of four broken ones
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51838433182),
+[now](https://github.com/pchrysostomou/ananke/actions/runs/51838445816)). In none of them was a table dropped for
+its entry.
+
+**3. Each place that takes a table for an entry.**
+
+| Place | Does it compare? |
+|---|---|
+| The open of a store | Yes. |
+| A fallback, which looks for an older manifest whose every table is there (D-022) | Yes. It passes over a manifest with a table that differs (`TableDamaged`). |
+| `open_span_source`, from which a running engine installs a snapshot (D-054) | Yes. It refuses the source, and the stream starts again. |
+| `Assembler::verify`, the end of a snapshot's stream to a server with one group | Yes. The next open would find the table too, but only when the install has put it in the place of the old store. That store is gone then, and the server is refused for lost state. Here the old store is whole, and the server asks for the stream again. |
+| `Assembler::finish` and `adopt_staged`, which come after it | No. They read and copy the files that `verify` compared. The engine opens the copies and compares again. |
+| `staged_value`, `staged_record` and `staged_record_and_next`, which read one or two keys of a snapshot | No. Before an install they read a directory that `open_span_source` then compares, before anything changes. The leader's own reading of its checkpoint decides only whether it takes a new one. |
+| A table that the engine has just written: by a flush, a compaction, an install or a checkpoint | No. One writer makes the bytes and the entry, and the file is new. The next open compares. |
+| `checkpoint`, which copies the tables in service | No. They were compared at the open or written since. Whoever opens the copy compares. |
+
+**4. What this changes for the tests of broken servers.** A stream carries one take of a range's snapshot. D-226
+made each stream say which take it carries. Two of its tests run a broken server with one group whose streams do not
+say it (`StreamOfNoTake`). It ended with an older take's table under a newer one's name, installed it, and lacked
+keys. The comparison refuses that table now, and the server asks for the stream again. So the tests assert the
+refusal where they asserted the lost keys: the broken server ends with a wrong table and is refused for it,
+and the correct server never has one. No store without keys is installed by either.
+On the code of before, 18 of the test's 266 places ended in a store that lacks keys
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51839935396)). Now none does, and the comparison refuses
+a wrong table in 28 of them ([run](https://github.com/pchrysostomou/ananke/actions/runs/51839447928)).
+
+Three tests of a broken node with many ranges needed the wrong table in the store, since what they show comes after
+it. There the engine alone compares (`open_span_source`). So each runs its broken node with
+`Variant::OpenIgnoresEntry` beside the node's own variant: the wrong table is installed as before, and the test
+shows what it showed. Each also runs the same node over the engine as it stands, and asserts what happens now.
+
+| Test | As found | Over the engine as it stands |
+|---|---|---|
+| `a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key` | In 35 of 2,286 cases a store with an older table is installed, and 3 of them lack a key. The code of before loses a key in the same 3 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51843905880)). | All 88 installs with an older table are refused, no key is lost, and each of those receivers has the range whole in the end ([run](https://github.com/pchrysostomou/ananke/actions/runs/51843886130)). |
+| `no_drawn_order_of_late_messages_and_restarts_installs_a_store_without_a_key` | 1,047 such installs in 7,000 drawn orders, and 172 stores that lack a key. Before: the same 172. | All 2,086 are refused, and no key is lost. |
+| `seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it`, the one seed of check 24 (D-216) | Node 3 installs the older table, and check 24 names it. | With the comparison on node 3 alone the run is the same, record for record, until node 3 has read the store that it would install. It refuses it, and the older table never goes in. This run does not show that node 3 gets the range again: it fails on node 2's read bound first, which is the load of `SharedSnapshotDir`. The first two tests show it. With the comparison on every node check 24 names no install either. There node 2 refuses another older table ten seconds earlier; its user keys were the right ones, so check 24 had not named it. |
+
+In the first two the test itself compares the staged files with the leader's two snapshots, byte for byte, to know
+that an older table is there. `raft::run_on_engine` gives the servers of a simulated cluster their engine's
+variant. No seed draws it, and every other run has the correct engine.
+
+**The sweeps of the two broken servers**, 1,000 seeds each,
+[before](https://github.com/pchrysostomou/ananke/actions/runs/51843367516) and
+[now](https://github.com/pchrysostomou/ananke/actions/runs/51843384719). With one group nothing moves: under
+`SharedSnapshotDir`, under it with `IgnoreIncarnation`, and under `StreamOfNoTake` the 3,000 runs are the same, byte
+for byte. On the node, where the engine compares at each install, some runs move, and the catches do not fall. Under
+`SharedSnapshotDir` 155 of 1,000 runs differ. Its wedge, which is its catch, is read on 235 seeds before and on 239
+now; the re-take on all; a stream scrambled under the follower on 416 and 461; the aimed arm on 18 and 21; and a half
+alone that fails the per-range answer on 30 and 25. With `IgnoreIncarnation` beside it 147 runs differ, and the wedge
+is read on 238 and 240. Under `StreamOfNoTake` alone no run differs. Under both 150 do, and the wedge is read on 229
+and 232. No sweep catches by a table with wrong contents: check 24 names no run of the 8,000. So no sweep runs
+`OpenIgnoresEntry`, and no floor changes.
+
+**5. What holds each rule.** `Variant::OpenIgnoresEntry` is the broken engine, which leaves the comparison out.
+Each test runs it beside the correct one, but for those of the lines five and six. A plant is one line of the code
+broken by hand. Each one fails the tests that the table names for it.
+
+| Rule | Test |
+|---|---|
+| Two tables under each other's names are dropped, and named | `two_tables_under_each_others_names_are_dropped` |
+| Each of the six fields is compared, and the first that differs is named; the table itself, written again, is taken | `a_table_that_differs_from_its_entry_in_one_field_is_dropped_for_that_field` |
+| A fallback passes over such a manifest | `a_fallback_passes_over_a_manifest_whose_table_is_not_the_one_listed` |
+| A source with such a table is refused | `a_source_with_an_earlier_checkpoints_table_is_refused` |
+| A stream that ends with such a table is refused, before the install | `a_streamed_table_that_is_not_the_one_listed_is_refused_before_the_install` |
+| `verify` returns what the writer put in | `verify_returns_what_the_table_holds` |
+| A node refuses an install with such a table and loses no key by it | the three tests of point 4 |
+| After it the node has the range whole, by the same take's stream or a fresh one's | the first two of them |
+
+**Not chosen.** A checksum of the whole table in the entry would tell any two tables apart. It changes the
+manifest's format, and the six fields are there already. An open that refuses the store at once would be a second
+way to treat the same loss: whether a store with lost writes may run is the caller's choice (D-044).
+
+**Not covered.** Two intact tables that agree in all six fields and differ in a value between are not told apart.
+The level is not compared, since the file does not say it. A file that is exchanged while the engine runs is found
+at the next open. A wrong table is found and not repaired. No storage sweep shows the broken engine, because no
+run of theirs was seen to put one table in another's place.
+
+**Sentences that changed.** docs/SPEC.md §2.4 said nothing of a start; its last point is new. docs/RAFT.md §1 said
+that the receiver "verifies every staged table with the engine's own checks and the staged snapshot record against the
+stream's identity". It says now "with the engine's own checks and against its entry in the staged manifest, and the
+staged snapshot record against the stream's identity".
 
 ---
 

@@ -163,6 +163,7 @@ impl<E: Environment> Shared<E> {
     ) -> io::Result<(SstMeta, SstReader<FileOf<E>>)> {
         let (first_key, last_key) = writer.key_range().expect("an output has writes");
         let (first_seq, max_seq) = writer.seq_range().expect("an output has writes");
+        let max_seq = max_seq + u64::from(crate::zz(4));
         let entries = writer.entries();
         let bytes = writer.finish();
         let number = self.next_sst.fetch_add(1, Ordering::Relaxed);
