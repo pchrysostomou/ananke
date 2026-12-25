@@ -65,6 +65,7 @@ jobs:
     # never has less time than a scheduled night (D-154).
     timeout-minutes: ${{ (inputs.tier || 'nightly') == 'both' && 210 || 150 }}
     strategy:
+      max-parallel: 1
       # A failing shard does not cancel the others: the night's result is every
       # sweep's verdict, not the first one.
       fail-fast: false
