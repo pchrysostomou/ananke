@@ -2641,6 +2641,8 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotRestream { server, .. }
         // PROPOSED(D-127): the resend bound's give-up is traced.
         | TraceEvent::RaftSnapshotGaveUp { server, .. }
+        // D-NNN: a slot whose stream stands still goes to one that asks.
+        | TraceEvent::RaftSnapshotSlotPassed { server, .. }
         // D-216: what stands in the part of the span that an install gave up.
         | TraceEvent::RaftSnapshotLeft { server, .. }
         // D-220: a job and an install of one range, one of which waited.
@@ -3435,6 +3437,8 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSnapshotRestream { range, .. }
         // PROPOSED(D-127): the resend bound's give-up is traced.
         | TraceEvent::RaftSnapshotGaveUp { range, .. }
+        // D-NNN: a slot whose stream stands still goes to one that asks.
+        | TraceEvent::RaftSnapshotSlotPassed { range, .. }
         // D-216: what stands in the part of the span that an install gave up.
         | TraceEvent::RaftSnapshotLeft { range, .. }
         // D-220: a job and an install of one range, one of which waited.

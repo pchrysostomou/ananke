@@ -53,6 +53,7 @@
 //! | `RaftSwitchWaited`                       | `log` `ananke.raft.switch-waited`             |
 //! | `RaftSnapshotOverlapped` / `RaftSnapshotRestream` | `log` `ananke.raft.snapshot-overlapped` / `.snapshot-restream` |
 //! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
+//! | `RaftSnapshotSlotPassed`                 | `log` `ananke.raft.snapshot-slot-passed`      |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
@@ -1417,6 +1418,23 @@ fn convert(
                 ("range", int(*range)),
                 ("to", int(*to)),
                 ("retake", Json::Bool(*retake)),
+            ])),
+        ),
+        // D-NNN: a slot whose stream stands still goes to one that asks.
+        TraceEvent::RaftSnapshotSlotPassed {
+            server,
+            range,
+            from,
+            by_range,
+            by,
+        } => log(
+            "ananke.raft.snapshot-slot-passed",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("from", int(*from)),
+                ("by_range", int(*by_range)),
+                ("by", int(*by)),
             ])),
         ),
         TraceEvent::RaftSnapshotStreams {

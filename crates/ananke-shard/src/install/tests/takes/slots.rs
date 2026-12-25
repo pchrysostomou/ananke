@@ -1,0 +1,209 @@
+//! Who keeps a receive slot on a real `snapshot` task, and who loses it (RAFT.md §1, D-NNN).
+
+use super::*;
+
+/// Three more ranges that the node has no replica of, beside the one that [`Fed`] streams.
+const OTHERS: [RangeId; 3] = [RangeId(6), RangeId(7), RangeId(8)];
+/// The leader of these ranges. The node has no route to it, and nobody listens where its chunks
+/// come from.
+const DEAF: ServerId = ServerId(4);
+
+/// A receiver with `cap` slots that has a placeholder of each range, under `variants`.
+async fn capped<E: Environment>(
+    env: &E,
+    cap: usize,
+    variants: NodeVariants,
+) -> (Task<E>, Follower<E>) {
+    let (mut receiver, _, _, answered) = receiver_at(env, 7000, Has::Placeholder).await;
+    lock(&receiver.placeholders).extend(OTHERS);
+    receiver.variants = variants;
+    receiver.plan = Snapshots::new("/n1", ServerId(1), cap, variants);
+    (receiver, answered)
+}
+
+/// `range`'s leader sends the first chunk of its stream. How many slots are taken then, and
+/// how many streams wait for one.
+async fn first_chunk<E: Environment>(receiver: &mut Task<E>, range: RangeId) -> (usize, usize) {
+    let chunk = first_of(3, 1, "000001.sst");
+    receiver.chunk(range, asker(DEAF), chunk).await;
+    let meters = receiver.plan.meters();
+    (meters.receiving, meters.waiting)
+}
+
+/// The slots that went from one stream to another in `trace`: whose it was, and whose it is.
+fn passed(trace: &[ananke_env::sim::TraceRecord]) -> Vec<((u64, u64), (u64, u64))> {
+    let slot = |record: &ananke_env::sim::TraceRecord| match record.event {
+        TraceEvent::RaftSnapshotSlotPassed {
+            server: 1,
+            range,
+            from,
+            by_range,
+            by,
+        } => Some(((range, from), (by_range, by))),
+        _ => None,
+    };
+    trace.iter().filter_map(slot).collect()
+}
+
+/// A leader whose address does not lead back hears no answer. It sends its first chunk again and
+/// again, gives its stream up and begins it anew, for as long as it leads. So its slot is never
+/// silent, and its stream never gets further. The next stream gets the slot as soon as that has
+/// lasted longer than it may, and the leader then waits as one that never had a slot. On the
+/// node before, the next stream waits for as long as the other one leads.
+// D-NNN: a slot whose stream stands still goes to one that asks.
+#[test]
+fn a_leader_that_hears_no_answer_loses_its_slot_to_the_next_stream_that_asks() {
+    for variants in [
+        NodeVariants::correct(),
+        NodeVariants::of(&[NodeVariant::StuckSlotIsKept]),
+    ] {
+        let ((got_it, patience, timeout, meters), trace) = on_a_node(move |env| async move {
+            let (mut receiver, answered) = capped(&env, 1, variants).await;
+            let (patience, timeout) = (receiver.slot_patience(), receiver.chunk_timeout());
+            let began = env.clock().now();
+            assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (1, 0));
+            let mut got_it = None;
+            for _ in 0..40 {
+                // The leader that hears nothing goes on at every timeout, and so does the other.
+                env.clock().sleep(timeout).await;
+                first_chunk(&mut receiver, OTHERS[0]).await;
+                let asked = env.clock().now().duration_since(began);
+                let chunk = first_of(2, TAKES[0], "000001.sst");
+                receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+                let answers = arriving(&env, &answered).await;
+                let [Message::InstallSnapshotResponse { status, .. }] = answers[..] else {
+                    panic!("one answer: {answers:?}");
+                };
+                if status != SnapshotStatus::Waiting {
+                    assert_eq!(status, SnapshotStatus::More);
+                    got_it = Some(asked);
+                    break;
+                }
+            }
+            first_chunk(&mut receiver, OTHERS[0]).await;
+            (got_it, patience, timeout, receiver.plan.meters())
+        });
+        assert_eq!(
+            patience,
+            timeout * 10,
+            "five times one chunk, and as long again"
+        );
+        let slots = (meters.receiving, meters.waiting, meters.passed_on);
+        if variants == NodeVariants::correct() {
+            let at = got_it.expect("the next stream gets the slot");
+            // One round of the loop is a timeout and what an answer takes to arrive.
+            assert!(at > patience && at < patience + timeout * 2, "after {at:?}");
+            assert_eq!(slots, (1, 1, 1));
+            let lost = (OTHERS[0].get(), DEAF.0);
+            assert_eq!(passed(&trace), [(lost, (R2.get(), FOLLOWER.0))]);
+        } else {
+            assert_eq!((got_it, slots), (None, (1, 1, 0)));
+            assert_eq!(passed(&trace), []);
+        }
+    }
+}
+
+/// The node was too busy to take a stream's next chunk, and it waits in the node's queue. Its
+/// stream did not stand still. If the chunk is a step on, the stream has all its time again.
+// D-NNN: a slot whose stream stands still goes to one that asks.
+#[test]
+fn a_chunk_in_the_nodes_queue_keeps_the_slot_of_its_stream() {
+    let (_, trace) = on_a_node(|env| async move {
+        let (mut receiver, _answered) = capped(&env, 1, NodeVariants::correct()).await;
+        let longer = receiver.slot_patience() + Duration::from_millis(1);
+        assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (1, 0));
+        env.clock().sleep(longer).await;
+        let mut message = first_of(3, 1, "000001.sst");
+        if let Message::InstallSnapshot { offset, .. } = &mut message {
+            *offset = 700;
+        }
+        let Asker { id: from, sender } = asker(DEAF);
+        receiver.snaps.push(SnapJob::Chunk {
+            range: OTHERS[0],
+            from,
+            sender,
+            message,
+        });
+        assert_eq!(first_chunk(&mut receiver, OTHERS[1]).await, (1, 1));
+        let job = receiver.snaps.pop().await.expect("the chunk");
+        receiver.job(job).await;
+        assert_eq!(first_chunk(&mut receiver, OTHERS[1]).await, (1, 1));
+        assert_eq!(receiver.plan.meters().passed_on, 0, "it got further");
+        env.clock().sleep(longer).await;
+        assert_eq!(first_chunk(&mut receiver, OTHERS[1]).await, (1, 0));
+    });
+    let [lost, next] = [OTHERS[0], OTHERS[1]].map(|range| (range.get(), DEAF.0));
+    assert_eq!(passed(&trace), [(lost, next)]);
+}
+
+/// The task makes an install that takes longer than a stream may stand still. It takes in nothing
+/// meanwhile, and another stream was in the middle. That one keeps its slot behind the install,
+/// whoever asks first, and has as much time left as it had.
+// D-NNN: a slot whose stream stands still goes to one that asks.
+#[test]
+fn a_long_install_costs_no_other_stream_its_slot() {
+    let (_, trace) = on_a_node(|env| async move {
+        let (mut receiver, answered) = capped(&env, 2, NodeVariants::correct()).await;
+        let patience = receiver.slot_patience();
+        let mut fed = Fed::open(&env).await;
+        let clock = env.clone();
+        let slow = async move { clock.clock().sleep(patience * 2).await };
+        *lock(&receiver.at_the_switch) = Some(Box::pin(slow));
+        // The other stream begins shortly before the last chunk of the one that is installed.
+        while !matches!(
+            fed.sender.chunk(&env, 700).await.expect("a chunk"),
+            Message::InstallSnapshot { done: true, .. }
+        ) {
+            let (_, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+            assert_eq!(step, Step::Resume);
+        }
+        assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (2, 0));
+        let began = env.clock().now();
+        let (last, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+        assert_eq!((last, step), (true, Step::Done));
+        assert!(env.clock().now().duration_since(began) > patience * 2);
+        // One stream takes the slot that the install gave back, and the next one asks for more.
+        assert_eq!(first_chunk(&mut receiver, OTHERS[1]).await, (2, 0));
+        assert_eq!(first_chunk(&mut receiver, OTHERS[2]).await, (2, 1));
+        assert_eq!(receiver.plan.meters().passed_on, 0);
+        env.clock().sleep(patience).await;
+        assert_eq!(first_chunk(&mut receiver, OTHERS[2]).await, (2, 0));
+    });
+    let [lost, next] = [OTHERS[0], OTHERS[2]].map(|range| (range.get(), DEAF.0));
+    assert_eq!(passed(&trace), [(lost, next)]);
+}
+
+/// A stream that loses its slot in the middle goes on asking. It waits as long as every slot is
+/// taken, which counts toward no bound of its leader. Once it has a slot again it is told once to
+/// start over, and installs. So its leader is one start-over from the bound at which it takes a
+/// new snapshot, and takes none.
+// D-NNN: a slot whose stream stands still goes to one that asks.
+#[test]
+fn a_stream_that_lost_its_slot_starts_over_once_and_installs() {
+    let (_, trace) = on_a_node(|env| async move {
+        let (mut receiver, answered) = capped(&env, 1, NodeVariants::correct()).await;
+        let longer = receiver.slot_patience() + Duration::from_millis(1);
+        let mut fed = Fed::open(&env).await;
+        for _ in 0..3 {
+            let (_, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+            assert_eq!(step, Step::Resume);
+        }
+        env.clock().sleep(longer).await;
+        assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (1, 0));
+        for _ in 0..5 {
+            let (_, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+            assert_eq!((step, fed.counted), (Step::Wait, Counted::default()));
+        }
+        env.clock().sleep(longer).await;
+        let (_, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+        assert_eq!((step, fed.counted.restarts), (Step::Restart, 1));
+        let mut steps = fed
+            .to_its_last_chunk(&env, (&mut receiver, &answered), false)
+            .await;
+        assert_eq!(steps.pop(), Some(Step::Done));
+        assert_eq!(steps, vec![Step::Resume; steps.len()]);
+        assert_eq!(installed(&receiver).await, Some((AT.0, KEYS)));
+    });
+    let [one, other] = [(R2.get(), FOLLOWER.0), (OTHERS[0].get(), DEAF.0)];
+    assert_eq!(passed(&trace), [(one, other), (other, one)]);
+}
