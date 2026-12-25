@@ -4,9 +4,12 @@
 //! One frame is `kind: u8 | from: u64 | term: u64 | fields`, everything little-endian,
 //! entries as `count: u32` then per entry `term: u64 | index: u64 | payload`, a payload
 //! as `tag: u8` then, for a command, `len: u32 | bytes`, and for a configuration the
-//! voter, new-voter and learner lists as `count: u32 | ids`. A frame that does not
-//! decode is a dropped message, never a panic.
+//! voter, new-voter and learner lists as `count: u32 | ids`. A configuration that carries
+//! its voters' addresses has a tag of its own and then `count: u32`, and per address
+//! `id: u64 | len: u32 | bytes`. A frame that does not decode is a dropped message, never a
+//! panic.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -393,6 +396,11 @@ fn get_ids(rest: &mut Bytes) -> io::Result<Vec<ServerId>> {
 
 /// Appends a payload's wire form: a tag, then a command's bytes or a configuration's
 /// lists. Shared with the store, which keeps entries under the same form.
+///
+/// A configuration that carries addresses has a tag of its own, and its addresses come
+/// after the lists. One that carries none keeps the tag and the bytes that it had before
+/// there were any, so each configuration has one form only.
+// D-NNN: a configuration carries its voters' addresses.
 pub(crate) fn put_payload(out: &mut BytesMut, payload: &Payload) {
     match payload {
         Payload::Noop => out.put_u8(0),
@@ -402,7 +410,7 @@ pub(crate) fn put_payload(out: &mut BytesMut, payload: &Payload) {
             out.put_slice(bytes);
         }
         Payload::Config(config) => {
-            out.put_u8(2);
+            out.put_u8(if config.addresses.is_empty() { 2 } else { 3 });
             put_ids(out, &config.voters);
             match &config.new_voters {
                 Some(new) => {
@@ -412,8 +420,56 @@ pub(crate) fn put_payload(out: &mut BytesMut, payload: &Payload) {
                 None => out.put_u8(0),
             }
             put_ids(out, &config.learners);
+            if !config.addresses.is_empty() {
+                put_addresses(out, &config.addresses);
+            }
         }
     }
+}
+
+/// Appends a count, and each server's id with the length and the bytes of its address,
+/// in the order of the ids.
+// D-NNN
+fn put_addresses(out: &mut BytesMut, addresses: &BTreeMap<ServerId, Bytes>) {
+    out.put_u32_le(u32::try_from(addresses.len()).expect("member count fits u32"));
+    for (server, address) in addresses {
+        out.put_u64_le(server.0);
+        out.put_u32_le(u32::try_from(address.len()).expect("an address fits u32"));
+        out.put_slice(address);
+    }
+}
+
+/// Parses the addresses that [`put_addresses`] wrote. It writes none for a configuration
+/// without any, and one for each server in order, so anything else is malformed.
+// D-NNN
+fn get_addresses(rest: &mut Bytes) -> io::Result<BTreeMap<ServerId, Bytes>> {
+    if rest.len() < 4 {
+        return Err(bad("address list torn"));
+    }
+    let count = rest.get_u32_le();
+    if count == 0 {
+        return Err(bad("address list empty"));
+    }
+    let mut addresses = BTreeMap::new();
+    for _ in 0..count {
+        if rest.len() < 12 {
+            return Err(bad("address torn"));
+        }
+        let server = ServerId(rest.get_u64_le());
+        let len = rest.get_u32_le() as usize;
+        if rest.len() < len {
+            return Err(bad("address torn"));
+        }
+        if addresses
+            .last_key_value()
+            .is_some_and(|(last, _)| *last >= server)
+        {
+            return Err(bad("address list out of order"));
+        }
+        // A copy, because a configuration outlives the frame that brought it.
+        addresses.insert(server, Bytes::copy_from_slice(&rest.split_to(len)));
+    }
+    Ok(addresses)
 }
 
 /// Parses a payload written by [`put_payload`].
@@ -433,7 +489,7 @@ pub(crate) fn get_payload(rest: &mut Bytes) -> io::Result<Payload> {
             }
             Payload::Command(rest.split_to(len))
         }
-        2 => {
+        tag @ (2 | 3) => {
             let voters = get_ids(rest)?;
             if rest.is_empty() {
                 return Err(bad("configuration torn"));
@@ -444,10 +500,15 @@ pub(crate) fn get_payload(rest: &mut Bytes) -> io::Result<Payload> {
                 _ => return Err(bad("configuration malformed")),
             };
             let learners = get_ids(rest)?;
+            let addresses = match tag {
+                2 => BTreeMap::new(),
+                _ => get_addresses(rest)?,
+            };
             Payload::Config(Configuration {
                 voters,
                 new_voters,
                 learners,
+                addresses,
             })
         }
         _ => return Err(bad("payload malformed")),
@@ -964,6 +1025,7 @@ mod tests {
                             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
                             new_voters: Some(vec![ServerId(2), ServerId(3), ServerId(4)]),
                             learners: vec![ServerId(4)],
+                            addresses: BTreeMap::new(),
                         }),
                     },
                 ],
@@ -1101,6 +1163,90 @@ mod tests {
         .to_vec();
         bytes[0] = 9;
         assert!(Frame::decode(Bytes::from(bytes)).is_err());
+    }
+
+    fn configuration(addresses: &[(u64, &'static [u8])]) -> Payload {
+        let carried = addresses.iter();
+        Payload::Config(Configuration {
+            voters: vec![ServerId(1), ServerId(4)],
+            new_voters: Some(vec![ServerId(5)]),
+            learners: vec![ServerId(6)],
+            addresses: carried
+                .map(|&(server, address)| (ServerId(server), Bytes::from_static(address)))
+                .collect(),
+        })
+    }
+
+    /// The bytes of a configuration, by hand, where it carries no address and where it
+    /// carries two. The first are those of every build of the store format so far, so a store
+    /// and a group without a joined voter read and write what they did. The second have the
+    /// same lists under another tag, and the addresses after them.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_configuration_without_addresses_keeps_its_bytes() {
+        let encoded = |payload: &Payload| -> Vec<u8> {
+            let mut out = BytesMut::new();
+            put_payload(&mut out, payload);
+            out.to_vec()
+        };
+        let id = |n: u64| n.to_le_bytes().to_vec();
+        let lists = [
+            vec![2, 0, 0, 0],
+            id(1),
+            id(4),
+            vec![1, 1, 0, 0, 0],
+            id(5),
+            vec![1, 0, 0, 0],
+            id(6),
+        ]
+        .concat();
+        let plain = [vec![2], lists.clone()].concat();
+        assert_eq!(encoded(&configuration(&[])), plain);
+
+        let two = configuration(&[(4, b"a:1"), (5, b"bc:2")]);
+        let carried = [
+            vec![3],
+            lists.clone(),
+            vec![2, 0, 0, 0],
+            id(4),
+            vec![3, 0, 0, 0],
+            b"a:1".to_vec(),
+            id(5),
+            vec![4, 0, 0, 0],
+            b"bc:2".to_vec(),
+        ]
+        .concat();
+        assert_eq!(encoded(&two), carried);
+        assert_ne!(two.hash(), configuration(&[]).hash(), "the hash feels them");
+        assert_ne!(
+            two.hash(),
+            configuration(&[(4, b"a:1"), (5, b"bc:3")]).hash()
+        );
+
+        for (payload, bytes) in [(configuration(&[]), &plain), (two, &carried)] {
+            let mut rest = Bytes::from(bytes.clone());
+            assert_eq!(get_payload(&mut rest).expect("whole"), payload);
+            assert!(rest.is_empty());
+            for cut in 0..bytes.len() {
+                let torn = get_payload(&mut Bytes::from(bytes[..cut].to_vec()));
+                assert!(torn.is_err(), "cut at {cut}");
+            }
+        }
+        // The tag that says there are addresses, with none; and two that are out of order.
+        let none = [vec![3], lists.clone(), vec![0; 4]].concat();
+        let twice = [
+            vec![3],
+            lists,
+            vec![2, 0, 0, 0],
+            id(5),
+            vec![0; 4],
+            id(5),
+            vec![0; 4],
+        ]
+        .concat();
+        for malformed in [none, twice] {
+            assert!(get_payload(&mut Bytes::from(malformed)).is_err());
+        }
     }
 
     fn append_saying(settled: bool) -> Message {

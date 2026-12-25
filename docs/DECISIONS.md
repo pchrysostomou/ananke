@@ -42514,3 +42514,359 @@ the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_on
 ---
 
 _Next entry: D-223. Add one before implementing anything not covered above._
+
+## D-NNN — A configuration carries the addresses of its voters, so a range elects a leader without range 0 (SHARD.md §2, §5, §7, §8; RAFT.md §3; #320; amends D-159, D-180 and D-186; decided under the owner's delegation)
+
+**What was wrong.** A cluster starts from three bootstrap nodes, 1 to 3, and the configuration file
+of every node names them. A node that joins later registers its address in range 0, the range that
+keeps the cluster's own records (D-159). Another node whose file does not name it asks range 0's
+leader for that address, and keeps the answer in memory only.
+
+Take range 2 with the voters 1, 4 and 5, where nodes 4 and 5 joined later. Nodes 1 and 2 crash, so
+range 0 has one voter left of three and no leader. Then nodes 4 and 5 start again. They are two of
+range 2's three voters and have its whole log, so by Raft's rules one of them can lead. But the
+restart has made each of them forget where the other is, and nobody can tell them. Node 4 drops its
+request for node 5's vote, and range 2 has no leader until range 0 has one.
+
+A change of members can hang for the same reason, and that is what #320 reported. A leader sends a
+snapshot to the node that is to join its range. If the leader itself joined the cluster later and
+range 0 has no leader, that node does not know where to send its answer. The change waits for it.
+
+The rule that says which ranges have to serve after a fault counts such a range as live, and D-186
+names it as that rule's second exception. When the simulator's sharded workload also moved replicas,
+25 ranges ended so on 16 of 6,000 seeds
+([1](https://github.com/pchrysostomou/ananke/actions/runs/51390683258),
+[2](https://github.com/pchrysostomou/ananke/actions/runs/51393666319)). A seed is one run of the
+simulator, and it repeats exactly.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rules
+
+1. A configuration entry carries the address of each of its voters that is no bootstrap node and
+   that range 0 had a record of when it joined.
+2. The leader puts the addresses into the joint entry and into `C_new`. It has the address of a
+   server that joins from range 0, and the others from the configuration in force.
+3. The leader asks range 0 about each server that a change adds, also where its own file names the
+   server. It does not ask about a bootstrap node, nor about a server whose address range 0 or a
+   configuration has told it already.
+4. The joint entry waits for the answer: the address, or that range 0 has no record of the server.
+   "No record" counts for this change alone, and the next change that adds the server asks again.
+   With the last answer, each server that had caught up has to catch up once more, and then the
+   joint entry goes out.
+5. The addresses are wherever the configuration is: in the log, in the range's configuration record,
+   in every snapshot, and in the right half of a split. Nothing else has to be durable. A node reads
+   them when it starts, before its ranges take a message, and whenever one of its ranges gets a
+   configuration by an entry, a snapshot or a split.
+6. A node looks for the address of another one in its own file first, and then among those that a
+   configuration or range 0 has told it. Only if it finds none there does it ask range 0.
+
+An address that a node has read stays right, also if the entry that brought it is taken back. It
+came from a committed record of range 0, and range 0 never gives an id another address (D-159).
+
+**Why the leader asks though its file names the server.** A file belongs to one node. If the leader
+trusted its own, the entry would carry no address, and a voter whose file lacks the server would be
+where it was before this entry. And a wrong address in one file must not become the address that
+every node has.
+
+**What a file still has to do.** A server that has no record in range 0 when it joins, and that only
+files name, has to be in the file of every node. The entry carries no address of it. If the server
+gets a record later, the range's configuration still has no address of it: only a change that adds a
+server asks about it, so it would have to be removed and added again.
+
+**Why a server catches up once more.** The wait can last for hours. A server that had caught up
+before it may lack hours of the log after it. If it then came into force at once, a majority of the
+new voters could need it, and nothing would commit until it has the log (thesis §4.2.1). A server
+that kept up ends the extra round with its next answer, a heartbeat later at most.
+
+**What the wait costs.** A change now needs range 0 before its joint entry, for each server that the
+leader has to ask about. Before, only a server that the leader's file did not name needed it. The
+question goes to every voter of range 0, and again each election timeout until one answers. On 1,000
+seeds range 0 stayed silent for 2 s more once the new server had caught up. The leader asked 22 to
+24 times, and the joint entry went out 3 to 35 ms after the answer
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51808681392)).
+
+While the change waits, the range elects, serves and commits. It takes no split and no other change,
+not even one that only removes a dead voter. No time limit ends the wait, but a new leader does: the
+change goes with the old one, nobody asks range 0 any more, and no joint entry comes later. That is
+the way out for an operator who needs another change first. He moves the lead, and the range takes
+that change at once.
+
+### What it does for a range
+
+In these runs range 0 has no leader. Two voters are most of their range and have its whole log.
+Unless the row says more, they are nodes 4 and 5, no file names them, and both start again. Each run
+was made on 1,000 seeds, and with the rules broken as the last column says, too. Then nobody is
+elected in 5 s, on every seed
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51808681392), and
+[one](https://github.com/pchrysostomou/ananke/actions/runs/51817948422) for the last row). The names
+in that column are explained under "What holds each rule".
+
+| The run | A leader after | Nobody with |
+|---|---|---|
+| every node is up, but no voter of range 0 can win an election | 175 to 701 ms | `EntryLeavesOutAddresses`, `StartIgnoresAddresses` |
+| every bootstrap node is down, and the range has split | the left half 180 to 714 ms, the right half 182 to 551 ms | the same two |
+| the same, and the left half has moved off node 5, so only the right half's configuration says where node 5 is | the right half 179 to 889 ms | the same two |
+| as the first, but the files of the bootstrap nodes, one of which led both changes, name nodes 4 and 5 | 173 to 613 ms | `LeaderTrustsItsFile` |
+| a bootstrap node was down while node 4 joined the range, and a snapshot brings it that change. It and node 4 are the two, and neither starts again | 98 to 469 ms | `EntryLeavesOutAddresses` |
+| the same, but both start again, so the bootstrap node has what that snapshot's install wrote to its disk | 229 to 677 ms | `EntryLeavesOutAddresses` |
+
+The code before this entry elected nobody on 20 of 20 seeds of the first row
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51775651186), which is red for that
+reason: its tests ask for a leader).
+
+### What stays open: a voter that lags
+
+A voter that was away during a change still has the old configuration, and that does not name the
+new voter. The new voter asks it for its vote. It would grant it, but it has no address for the
+answer. Nobody is elected in 5 s on 20 of 20 seeds with this entry
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51808681392)), and on 20 of 20 before it
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51775651186)). With the addresses in the
+files there is a leader after 148 to 308 ms on all 20. The test for this was patched in for the two
+runs, and it comes with the second change.
+
+This needs a second change: an answer goes back to where the request came from, where the node has
+no address. Until then D-186's second exception stands for this case, and the sharded sweep moves no
+replicas.
+
+### Check 25: a request to a voter has a route
+
+A route is an address that a node has for another one. When a node drops a Raft message because it
+has no route, it now traces that (`FrameUnrouted`), once for each range, receiver and kind of
+message while the range's configuration stays the same. The check fails if the message is a request,
+and the receiver is a voter in the latest configuration that the node has traced for the range.
+While that is joint, a voter of either set counts.
+
+Two kinds of drops are counted and not judged. A leader's request to a server that is still catching
+up may have no route yet. An answer may have none, for the reason above, and the second change will
+judge the answers too. The chunks of a snapshot are not traced: the same leader sends the same
+server heartbeats, and both look the address up in the same place.
+
+### What holds each rule
+
+A variant is a rule broken by a switch that stays in the code, so that the tests can show that the
+checks see it. These three are new. They are not among the bugs that SHARD.md §10 counts. Under
+each, check 25 is the first check to fail, on every one of 1,000 seeds, for example with "server 4
+has no address of server 5, a voter of range 2: it dropped a request to it"
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51808681392)).
+
+| Variant | What it breaks | Its test, `voters_that_joined_elect_nobody_where_...` |
+|---|---|---|
+| `EntryLeavesOutAddresses` | rules 1 to 4: no entry carries an address, as before this entry | `the_entry_leaves_their_addresses_out` |
+| `StartIgnoresAddresses` | rule 5: a node that starts does not read the addresses that it holds | `a_start_ignores_their_addresses` |
+| `LeaderTrustsItsFile` | rule 3: the leader does not ask about a server that its own file names | `the_leader_trusts_its_own_file` |
+
+A plant is a break that was patched in for one run and is not in the code. All twelve ran on the
+final code, the simulations on 20 seeds each
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51817948422)). Without a plant every one
+of these tests passes ([run](https://github.com/pchrysostomou/ananke/actions/runs/51819390440),
+which is red for another test, that of seed 4088).
+
+| Rule | Planted break | Simulation that fails, and on how many of 20 seeds | Test of the crates that fails |
+|---|---|---|---|
+| 4 | the joint entry does not wait | `a_change_waits_for_a_joining_servers_address_until_range_zero_has_a_leader`, 20 | `a_configuration_carries_the_addresses_that_its_leader_was_told` and `a_change_that_waits_for_an_address_refuses_every_other_until_the_lead_moves`, `a_learner_that_fell_behind_in_the_wait_for_its_address_catches_up_again` |
+| 4 | no server catches up once more | the same, 20 | `a_learner_that_fell_behind_in_the_wait_for_its_address_catches_up_again` |
+| 4 | "no record" stands for the next change too | | `no_record_of_a_joining_server_stands_for_one_change` |
+| 5, a split | the right half's configuration loses the addresses when the split applies | `voters_that_joined_lead_a_right_half_that_alone_names_both`, 20 | `a_split_writes_its_voters_addresses_into_the_right_half` |
+| 5, a split | the store writes the right half without them | the same, 20 | `a_right_half_is_opened_with_its_voters_addresses` |
+| 5, a new replica | its configuration is not read | `a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges`, 20 | `a_replica_put_on_the_node_brings_its_voters_addresses` |
+| 5, a snapshot onto a replica | its configuration is not read | `a_voter_that_was_fed_while_it_ran_reaches_the_server_that_joined_meanwhile`, 20 | `a_live_install_brings_its_voters_addresses` |
+| 5, an install | what it writes to the disk has no addresses | `a_voter_that_was_fed_while_it_ran_starts_again_with_what_the_install_wrote`, 20 | `an_installed_replica_is_opened_with_its_voters_addresses` |
+| a new leader ends the wait | the old leader keeps the change | `moving_the_lead_ends_a_change_that_waits_for_an_address`, 20 | `a_change_that_waits_for_an_address_refuses_every_other_until_the_lead_moves` and `a_change_in_flight_names_whom_it_adds_until_the_joint_entry_does` |
+| no other change in the wait | it is let in | | `a_change_that_waits_for_an_address_refuses_every_other_until_the_lead_moves` |
+| no split in the wait | it is let in | | the same, and `a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id` |
+| a question asked again is still one | each goes out under a new number, so the asking task's memory grows while a change waits | | `a_question_about_a_joining_server_goes_out_again_under_its_number` |
+
+**How a run shows which snapshot brought the address.** In the simulation for a new replica, node 5
+is to get three ranges. Node 4 leads the first two, and node 5 cannot answer it. The snapshot of the
+third range names node 4, and from then on node 5 is fed the other two as well. The leader of the
+third range may send it a second snapshot, onto the replica that the first one made. That would
+bring the address too, but by another line of the code. So the test asks that node 5's first answer
+over a route comes after the first snapshot and before a second. It reads that from the answers to
+snapshot chunks. An answer with the status `Waiting` does not count: a node that is installing a
+snapshot, of any range, gives it to every chunk and sends it back to the socket that the chunk came
+from, so it needs no address (D-127). Without a break the test passes on 1,000 of 1,000 seeds. A
+second snapshot came on 42 of them
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51804162463), counted with a print that
+is not in the code). With the planted break it fails on all 1,000: on 958 node 5 is never fed the
+other two ranges, and on 42 only the second snapshot brings the address
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51808681392), the same run as for the
+plants).
+
+The other tests of the crates hold these:
+
+- `a_joint_entry_that_is_taken_back_leaves_the_addresses_in_force_before_it`: rule 2, when a leader
+  loses its joint entry.
+- `a_leader_asks_range_0_about_a_joining_server_that_its_own_file_names` and
+  `a_configurations_addresses_are_routes_without_range_0`: rules 3, 4 and 6 on the node.
+- `a_configuration_without_addresses_keeps_its_bytes`: the form of the entry.
+- `a_request_without_a_route_fails_where_it_is_for_a_voter_of_the_senders_configuration`: check 25,
+  on traces written by hand.
+
+### The bytes, and the store's format
+
+An entry with an address has a payload tag of its own. An entry without one keeps the bytes and the
+hash that it had. `ananke-raft` does not read what is in an address.
+
+The store's format number stays 2. No release has format 2 yet, only the tags of two stages,
+`phase-3-stage-b` and `phase-3-stage-c`. A new number would make this build refuse every store of
+format 2 (D-059), and it would protect nobody. An older development build that meets the new tag
+says that the payload is malformed. After the first release with format 2, a new tag needs a new
+number.
+
+### What moves
+
+Compared by the hash of the whole trace, 1,000 seeds of each sweep, the code before this entry
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51780020493)) and the final code
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51806579506)):
+
+| Sweep | Seeds with the same trace |
+|---|---|
+| Raft's scenario on the node | 1,000 of 1,000 |
+| the sharded server | 1,000 of 1,000 |
+| changes of members on the node | 0 of 1,000 |
+
+The first two change no configuration. In the third, servers 4 and 5 join. Every file there names
+all five servers, and the bootstrap has three. So each leader now asks range 0 about both, and that
+moves the run. The live-install scenario has the same files, so it moves too. Its traces were not
+compared.
+
+The third sweep still holds everything that it held, on the same 1,000 seeds before
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51785389298), on a later commit of the
+branch that this one starts from) and now
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51806579506)). Every trace is another
+one, so a difference between the two says little.
+
+| | Before | Now |
+|---|---|---|
+| runs in which both changes complete on every range | 1,000 | 1,000 |
+| the slowest first write of a range after the heal | 1.66 s | 1.99 s |
+| the longest time in which a range completed nothing | 1.42 s | 1.29 s |
+| `SingleMajorityInJointConsensus`, a variant of Raft, is caught on | 202 seeds | 186 seeds |
+
+**One pinned seed is red.** A pinned seed is one that a test names, because its run shows something
+rare. D-222 pins seed 4088 of the third sweep, where the network lost the only write that range 2
+was asked for after the heal. That run has moved with the others. Now the range is asked for 13
+writes after the heal, and each reaches a server
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51806245220)). So the test
+`seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal` fails: nothing is wrong in the
+run, but it no longer shows what the pin is for. The test belongs to D-222, and it gets a new seed
+where this change meets D-222's last form.
+
+**D-180's directed runs have new shapes.** They need a node that has no address of a leader. In the
+old shapes another range on that node named the leader, so by rule 5 the node now knows it. In
+`cut`, node 5 is cut off from range 0 and makes a placeholder for a range that node 4 leads, which
+is an empty replica until a snapshot fills it. There node 4 now comes into the other range only
+while node 5 is down. In `three_streams`, the run of three snapshots of which node 5 can answer one,
+node 6 votes in the third range in node 4's place. Both still show D-180's rules at work on 1,000
+seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51808681392)): in `cut` node 5
+sends 101 to 109 rejections a run back to where the append came from, and asks range 0 54 to 57
+times. In `three_streams` no snapshot waits for one of node 5's two slots to receive one, and with
+D-180's variant `UnanswerableStreamTakesASlot` there are 47 to 54 waits a run.
+
+The old shapes stay, as tests of this entry:
+`a_placeholder_whose_leader_another_range_names_is_fed_without_range_zero`, whose node asks range 0
+nothing, and the simulation for a new replica above.
+
+**One arm of a move's test asks for two checks now.** In
+`replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash` the variant
+`JointBeforeCaughtUp` writes the joint entry at once, before the leader has the new voter's address.
+So check 25 is the first to fail there. The test asks for that, and then holds check 13 to the
+verdict that it had.
+
+### Not chosen
+
+- **A durable address book on each node.** It needs a second durable file, and an order between that
+  file and the entry.
+- **Any replica of range 0 answers, not only its leader.** That helps while one replica of range 0
+  is up. A range on nodes 3, 4 and 5 with every bootstrap node down stays without a leader.
+- **A leader that trusts its own file,** with a rule that a file which names a joined server has to
+  do so on every node. No run would have moved. But the leader cannot see the other files, so
+  nothing would say that the rule is broken until a range elects nobody.
+
+### What it changes in earlier entries
+
+- **D-159.** Range 0's answers were the only thing that taught a node an address. Now the
+  configurations of its ranges teach it too. Each address in them came from such an answer.
+- **D-180.** Rule 2: a route is the configured address, then one that the node has been told by a
+  configuration or by range 0. Rule 7: a frame dropped for want of a route is now traced.
+- **D-186.** The second exception holds only for a voter that lags.
+
+### SHARD.md and RAFT.md
+
+- SHARD.md §2, "A node that joins". After "… a split or a snapshot gives it state (§5)." follows: "A
+  server that joins without a record in range 0, and that only configuration files name, has to be
+  in the file of every node (D-NNN)."
+- SHARD.md §5, "Where the rejection goes". It was: "A placeholder's rejection goes to the leader the
+  way every message does: to the address configuration names, or the one range 0 registered for the
+  leader's node (§2, Q8; D-159)." It is now: "A placeholder's rejection goes to the leader the way
+  every message does: to the address that the node's own file names, or the one that a configuration
+  of a range on this node carries (§7, D-NNN), or the one range 0 registered for the leader's node
+  (§2, Q8; D-159)."
+- SHARD.md §7, step 3 of a move. After "… joint entry, and once it commits, `C_new` (`after_commit`,
+  core.rs:2033-2058)." follows: "The joint entry waits until range 0 has said where `d` is, or that
+  it has no record of it, unless `d` is a bootstrap node or X's leader has been told its address
+  before. If it had to wait, `d` runs one round more. Both entries carry the address of every voter
+  that is no bootstrap node and that range 0 had a record of when it joined. So whoever has the
+  configuration reaches those voters without range 0, after a restart too (D-NNN)."
+- SHARD.md §8, the table of events. New, before `RangeSplit`: `FrameUnrouted`, a node dropped a Raft
+  message because it has no address of the server that it is for, with `range`, `to` and `answer`.
+- SHARD.md §8, after check 24. After "… Asked at the run's end. Cheap." follows: "25. **A request to
+  a voter has a route** (D-NNN). Fold `RaftConfig` and `FrameUnrouted`. A node that drops a request
+  because it has no address of the server that it is for, where its latest configuration of the
+  range names that server a voter, in either set while it is joint, is a violation. A request to a
+  server that is catching up, and an answer, are counted and not judged. Cheap."
+- SHARD.md §12, the operator's writes. It was: "a leader reaches a non-bootstrap node through its
+  record, and a placeholder's rejection reaches a leader its node holds no record of through the
+  frame it answers (§5, D-180)." It is now: "a leader reaches a non-bootstrap node through its
+  record, and the configurations of its ranges carry the address from there (§7, D-NNN). A
+  placeholder's rejection reaches a leader its node has no address of through the frame it answers
+  (§5, D-180)."
+- SHARD.md §12, Stage D's folds. It was: "The folds: checks 13, 14, 15, 21 and 23;" It is now: "The
+  folds: checks 13, 14, 15, 21, 23 and 25;"
+- RAFT.md §1, membership. After "… at which point the leader proposes the joint entry." follows: "In
+  a range the joint entry also waits until the leader knows where each server is that the change
+  adds, or that nobody has a record of it. If it had to wait, each server that had caught up runs
+  one round more (D-NNN)."
+- RAFT.md §3, the wire form of a payload. After "… and the learners, each list `count: u32 | ids`."
+  follows: "A configuration that carries addresses has a payload tag of its own, and after the lists
+  `count: u32` and for each address `id: u64 | len: u32 | bytes` (D-NNN)."
+- SHARD.md, where the checks are listed: "checks 7 to 24" is "checks 7 to 25", "6 to 24" is "6 to
+  25", and "13 to 21, 23 and 24" is "13 to 21 and 23 to 25". Check 25 is a rule fold, so "13, 14,
+  15, 17 and 20 to 23 are rule folds" is "13, 14, 15, 17, 20 to 23 and 25 are rule folds".
+  `FrameUnrouted` is traced as the node drops the message, so "Check 17, check 22's
+  `RaftChangeAccepted` and the rebalancer's `RebalanceMove` are traced as they happen" is "Check 17,
+  check 22's `RaftChangeAccepted`, check 25's `FrameUnrouted` and the rebalancer's `RebalanceMove`
+  are traced as they happen".
+
+### Verification
+
+- The gate, which is rustfmt, clippy, the direct I/O check, `cargo doc`, every test at 20 seeds, the
+  doctests and the table of shards:
+  [run](https://github.com/pchrysostomou/ananke/actions/runs/51819390440), red for the test of seed
+  4088 alone. The other 1,504 tests pass. One job runs all of these steps, and the others run the
+  tests again, by shard.
+- The same tests at 1,000 seeds, before the two tests that the second review asked for:
+  [run](https://github.com/pchrysostomou/ananke/actions/runs/51813056522). 24 of its 25 jobs are
+  green. The last one is red for the test of seed 4088 alone, and its other 1,132 tests pass.
+- What a reviewer ran on the same code. Range 0's word was kept back by up to 1 s, at random, in the
+  sweep with changes of members: 1,000 of 1,000 seeds pass every check
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51815625822)). And something struck a
+  change while it waited, on 200 seeds each: the leader started again; the joining server started
+  again, lost its store, or was dead when the word came; two ranges of one leader waited for the
+  same server. The range took a write in every wait, and every change came to its end, the first one
+  once it was asked for again
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51815248186)).
+- The nightly's table of shards has fifteen new rows, of 53.1 to 1,087.7 CPU seconds, weighed on two
+  machines each, as D-206 says. The tests whose runs changed were weighed again. The sweep with
+  changes of members has 3,540.1, where it had 3,371.9, and its broken variant 2,450.9, where it had
+  2,075.6. The heaviest shard has 7,876.0, and the lightest 6,524.8. The runs: [six
+  rows](https://github.com/pchrysostomou/ananke/actions/runs/51780488766),
+  [two](https://github.com/pchrysostomou/ananke/actions/runs/51784003132),
+  [six](https://github.com/pchrysostomou/ananke/actions/runs/51801122945), [the
+  last](https://github.com/pchrysostomou/ananke/actions/runs/51817990625), and [one of the first
+  eight again](https://github.com/pchrysostomou/ananke/actions/runs/51805669382), the simulation for
+  a new replica. The third run is red for that simulation alone, whose test then took a `Waiting`
+  for an answer over a route and so failed on the correct node. Only weights of tests that passed
+  are from there.
