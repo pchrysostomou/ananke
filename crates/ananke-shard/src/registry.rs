@@ -320,4 +320,50 @@ mod tests {
         assert_eq!(asked(), 2, "a node with a route asks nothing");
         assert_eq!(route(&nothing, None, LEADER, now()), None);
     }
+
+    /// A configuration's addresses are routes from the moment the node reads it, and nothing
+    /// is asked of range 0 for them. What the node was told it can put into a configuration,
+    /// by range 0 or by another configuration, and not what only its own file names. An
+    /// address that does not parse is no route, and the node asks as before.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_configurations_addresses_are_routes_without_range_0() {
+        let mut sim = Sim::new(SimConfig::new(3));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let jobs = Queue::new();
+        let (lookup, answers) = PeerLookup::new(jobs.clone(), RETRY);
+        let nothing = BTreeMap::new();
+        let to = |server, configured: &BTreeMap<_, _>| {
+            route(configured, Some(&lookup), server, env.clock().now())
+        };
+        let bytes = |host: u8| Bytes::from(address(host).to_string());
+        let mut config = Configuration::of(&[ServerId(1), LEADER, ServerId(5)]);
+        lookup.read(&config);
+        config.addresses = BTreeMap::from([
+            (LEADER, bytes(4)),
+            (ServerId(5), Bytes::from_static(b"nowhere")),
+        ]);
+        lookup.read(&config);
+
+        assert_eq!(to(LEADER, &nothing), Some(address(4)));
+        assert_eq!(
+            jobs.count(|_| true),
+            0,
+            "a carried address asks range 0 nothing"
+        );
+        assert_eq!(to(ServerId(5), &nothing), None);
+        assert_eq!(
+            jobs.count(|_| true),
+            1,
+            "one that does not parse is looked up"
+        );
+        answers.learn(ServerId(5), address(5));
+        let own = BTreeMap::from([(ServerId(6), address(6))]);
+        assert_eq!(to(ServerId(6), &own), Some(address(6)));
+        assert_eq!(
+            [4, 5, 6].map(|n| lookup.told(ServerId(n))),
+            [Some(bytes(4)), Some(bytes(5)), None]
+        );
+    }
 }

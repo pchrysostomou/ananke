@@ -1178,6 +1178,90 @@ mod tests {
         assert!(Frame::decode(Bytes::from(bytes)).is_err());
     }
 
+    fn configuration(addresses: &[(u64, &'static [u8])]) -> Payload {
+        let carried = addresses.iter();
+        Payload::Config(Configuration {
+            voters: vec![ServerId(1), ServerId(4)],
+            new_voters: Some(vec![ServerId(5)]),
+            learners: vec![ServerId(6)],
+            addresses: carried
+                .map(|&(server, address)| (ServerId(server), Bytes::from_static(address)))
+                .collect(),
+        })
+    }
+
+    /// The bytes of a configuration, by hand, where it carries no address and where it
+    /// carries two. The first are those of every build of the store format so far, so a store
+    /// and a group without a joined voter read and write what they did. The second have the
+    /// same lists under another tag, and the addresses after them.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_configuration_without_addresses_keeps_its_bytes() {
+        let encoded = |payload: &Payload| -> Vec<u8> {
+            let mut out = BytesMut::new();
+            put_payload(&mut out, payload);
+            out.to_vec()
+        };
+        let id = |n: u64| n.to_le_bytes().to_vec();
+        let lists = [
+            vec![2, 0, 0, 0],
+            id(1),
+            id(4),
+            vec![1, 1, 0, 0, 0],
+            id(5),
+            vec![1, 0, 0, 0],
+            id(6),
+        ]
+        .concat();
+        let plain = [vec![2], lists.clone()].concat();
+        assert_eq!(encoded(&configuration(&[])), plain);
+
+        let two = configuration(&[(4, b"a:1"), (5, b"bc:2")]);
+        let carried = [
+            vec![3],
+            lists.clone(),
+            vec![2, 0, 0, 0],
+            id(4),
+            vec![3, 0, 0, 0],
+            b"a:1".to_vec(),
+            id(5),
+            vec![4, 0, 0, 0],
+            b"bc:2".to_vec(),
+        ]
+        .concat();
+        assert_eq!(encoded(&two), carried);
+        assert_ne!(two.hash(), configuration(&[]).hash(), "the hash feels them");
+        assert_ne!(
+            two.hash(),
+            configuration(&[(4, b"a:1"), (5, b"bc:3")]).hash()
+        );
+
+        for (payload, bytes) in [(configuration(&[]), &plain), (two, &carried)] {
+            let mut rest = Bytes::from(bytes.clone());
+            assert_eq!(get_payload(&mut rest).expect("whole"), payload);
+            assert!(rest.is_empty());
+            for cut in 0..bytes.len() {
+                let torn = get_payload(&mut Bytes::from(bytes[..cut].to_vec()));
+                assert!(torn.is_err(), "cut at {cut}");
+            }
+        }
+        // The tag that says there are addresses, with none; and two that are out of order.
+        let none = [vec![3], lists.clone(), vec![0; 4]].concat();
+        let twice = [
+            vec![3],
+            lists,
+            vec![2, 0, 0, 0],
+            id(5),
+            vec![0; 4],
+            id(5),
+            vec![0; 4],
+        ]
+        .concat();
+        for malformed in [none, twice] {
+            assert!(get_payload(&mut Bytes::from(malformed)).is_err());
+        }
+    }
+
     fn append_saying(settled: bool) -> Message {
         let mut message = every_kind()
             .into_iter()

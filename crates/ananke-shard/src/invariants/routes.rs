@@ -13,7 +13,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ananke_env::{TraceEvent, TraceRecord};
+use ananke_env::TraceEvent;
+use ananke_env::sim::TraceRecord;
 
 /// The fold of check 25.
 // D-NNN: a configuration carries its voters' addresses.
@@ -74,5 +75,110 @@ impl Routes {
     /// The first request to a voter that was dropped for want of a route.
     pub fn verdict(&self) -> Result<(), String> {
         self.violation.clone().map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ananke_env::Instant;
+
+    use super::*;
+
+    fn record(event: TraceEvent) -> TraceRecord {
+        TraceRecord {
+            at: Instant::from_nanos(1),
+            decided: Instant::from_nanos(1),
+            node: None,
+            event,
+        }
+    }
+
+    fn config(server: u64, range: u64, old: &[u64], new: &[u64]) -> TraceRecord {
+        record(TraceEvent::RaftConfig {
+            server,
+            range,
+            index: 7,
+            old: old.to_vec(),
+            new: new.to_vec(),
+            joint: !new.is_empty(),
+            learners: vec![9],
+        })
+    }
+
+    fn dropped(server: u64, range: u64, to: u64, answer: bool) -> TraceRecord {
+        record(TraceEvent::FrameUnrouted {
+            server,
+            range,
+            to,
+            answer,
+        })
+    }
+
+    fn fold(records: &[TraceRecord]) -> Routes {
+        let mut routes = Routes::default();
+        records.iter().for_each(|record| routes.push(record));
+        routes
+    }
+
+    /// Traces by hand, for both sides of the rule. A request to a voter of the node's own
+    /// latest configuration of that range fails, in the old set, in the new one and after the
+    /// change; whatever another range, another node or an earlier configuration says does
+    /// not count, and neither do a learner and an answer.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_request_without_a_route_fails_where_it_is_for_a_voter_of_the_senders_configuration() {
+        let fails: [&[TraceRecord]; 3] = [
+            &[
+                config(1, 2, &[1, 2, 3], &[1, 2, 4]),
+                dropped(1, 2, 3, false),
+            ],
+            &[
+                config(1, 2, &[1, 2, 3], &[1, 2, 4]),
+                dropped(1, 2, 4, false),
+            ],
+            &[
+                config(1, 2, &[1, 2, 3], &[]),
+                dropped(1, 2, 4, false),
+                config(1, 2, &[1, 2, 4], &[]),
+                dropped(1, 2, 4, false),
+            ],
+        ];
+        for records in fails {
+            let why = fold(records)
+                .verdict()
+                .expect_err("a voter without a route");
+            assert!(why.contains("server 1 has no address of server"), "{why}");
+        }
+        let passes: [(&[TraceRecord], (u64, u64)); 5] = [
+            (
+                &[config(1, 2, &[1, 2, 3], &[]), dropped(1, 2, 9, false)],
+                (1, 0),
+            ),
+            (
+                &[config(1, 2, &[1, 2, 4], &[]), dropped(1, 2, 4, true)],
+                (0, 1),
+            ),
+            (
+                &[config(1, 3, &[1, 2, 4], &[]), dropped(1, 2, 4, false)],
+                (1, 0),
+            ),
+            (
+                &[config(2, 2, &[1, 2, 4], &[]), dropped(1, 2, 4, false)],
+                (1, 0),
+            ),
+            (
+                &[
+                    config(1, 2, &[1, 2, 4], &[]),
+                    config(1, 2, &[1, 2, 3], &[]),
+                    dropped(1, 2, 4, false),
+                ],
+                (1, 0),
+            ),
+        ];
+        for (records, unjudged) in passes {
+            let routes = fold(records);
+            assert_eq!(routes.verdict(), Ok(()));
+            assert_eq!(routes.unjudged(), unjudged);
+        }
     }
 }
