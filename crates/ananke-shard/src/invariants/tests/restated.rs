@@ -1397,7 +1397,8 @@ fn a_write_of_another_range_hides_none_behind_it() {
         applied(3, 6, 6, b"x", ApplyEffect::Applied),
     ]);
     records.extend(split_records(2, 2, 5, 2, b"m", b"a", b"z", 1, 6));
-    let words = "owners' generations: range 6 wrote b\"x\" at index 6 at generation 2, after range 2";
+    let words =
+        "owners' generations: range 6 wrote b\"x\" at index 6 at generation 2, after range 2";
     names(Fold::GenerationsRise, &records, words);
 }
 

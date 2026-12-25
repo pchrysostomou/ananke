@@ -1,6 +1,0 @@
-10-stops-at-the-first-not-landed	invariants::tests::restated::a_write_of_another_range_hides_none_behind_it	rev4
-9-stops-at-the-first-not-landed	invariants::tests::restated::a_deed_of_another_range_hides_none_behind_it	rev4
-own-9-not-of-reads	invariants::tests::restated::a_read_is_held_to_the_statement_too	rev4
-18-ends-the-first-only	invariants::tests::restated::every_change_that_waits_is_asked_where_the_run_ends	rev4
-18-early-keeps-the-last-only	invariants::tests::restated::an_install_from_below_the_split_is_hidden_by_no_other	rev4
-18-early-keeps-the-first-only	invariants::tests::restated::an_install_from_below_the_split_is_hidden_by_no_other	rev4

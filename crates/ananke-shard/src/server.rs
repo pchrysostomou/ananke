@@ -3648,6 +3648,16 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 // D-105: `ApplyIgnoresSpan` read from the range layer's set.
                 let refused: Option<RangeDescriptor> = match command.as_ref().and_then(Command::key)
                 {
+                    Some(key)
+                        if PLANT319.load(std::sync::atomic::Ordering::Relaxed) > 0
+                            && !range.is_system() =>
+                    {
+                        let encoded = user_key(key);
+                        lock(&self.descriptors)
+                            .get(&range)
+                            .cloned()
+                            .filter(|held| !(held.start <= encoded && encoded < held.end))
+                    }
                     Some(key) if !self.range_variants.contains(RangeVariant::ApplyIgnoresSpan) => {
                         let held = match store
                             .engine()
@@ -5125,6 +5135,31 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         // §8: the replica's log restated, then its descriptor at its applied index. A
         // replica with no descriptor — a re-seeded user range before its install —
         // is not initialised and has none to restate (D-107).
+        if !fresh && !id_of.is_system() {
+            let plant = PLANT319.load(std::sync::atomic::Ordering::Relaxed);
+            let odd = lock(&ids).run() % 2 == 1;
+            if let Some(held) = lock(&descriptors).get_mut(&id_of) {
+                let (small, large) = (user_key(b"k05!"), user_key(b"k12!"));
+                let shrinks = held.start < small && small < held.end;
+                let grows = held.start < large && held.end < large;
+                let step = if matches!(plant, 3 | 4) { 1000 } else { 1 };
+                match plant {
+                    1 | 3 if shrinks => {
+                        held.end = small;
+                        held.generation += step;
+                    }
+                    2 | 4 if grows => {
+                        held.end = large;
+                        held.generation += step;
+                    }
+                    5 if shrinks && odd => {
+                        held.end = small;
+                        held.generation += step;
+                    }
+                    _ => {}
+                }
+            }
+        }
         if let Some(descriptor) = lock(&descriptors).get(&id_of) {
             state_descriptor(&env, descriptor, applied);
             restated.push(id_of.get());
@@ -5688,6 +5723,9 @@ fn state_membership<E: Environment>(env: &E, server: u64, range: RangeId, core: 
             .collect(),
     });
 }
+
+/// A reviewer's plant, never committed: what a node states wrongly at a restart.
+pub static PLANT319: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The restatement of one replica at the node's start (RAFT.md §2): the log as the
 /// disk holds it, the snapshot it records, the configuration in force and the term,
