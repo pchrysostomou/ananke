@@ -836,11 +836,10 @@ impl Frame {
                 let (incarnation, answers) = if tag & NAMES_ITS_CHUNK == 0 {
                     (last, 0)
                 } else {
-                    let number = u32::try_from(last).map_err(|_| bad("a chunk's number"))?;
-                    if number == 0 || status == SnapshotStatus::Installed {
+                    if !(1..=CHUNK_NUMBERS).contains(&last) || status == SnapshotStatus::Installed {
                         return Err(bad("frame malformed"));
                     }
-                    (0, number)
+                    (0, u32::try_from(last).expect("24 bits fit 32"))
                 };
                 Message::InstallSnapshotResponse {
                     term,
@@ -1749,12 +1748,13 @@ mod tests {
             );
         }
         // What no server writes: an `Installed` answer that names a chunk, one that names
-        // chunk 0, and one that names a chunk that no frame can number.
+        // chunk 0, and two that name a number of more than 24 bits, which no chunk has.
         let bytes = frame(answer(SnapshotStatus::More, 0, 9)).encode();
         let status = bytes.len() - 9;
         for (at, byte) in [
             (status, NAMES_ITS_CHUNK | 1),
             (status + 1, 0),
+            (status + 4, 1),
             (status + 5, 1),
         ] {
             let mut broken = bytes.to_vec();

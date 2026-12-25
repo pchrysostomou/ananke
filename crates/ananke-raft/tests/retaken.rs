@@ -7,12 +7,15 @@
 //! memtables with the next free number, and a compaction that was waiting at the take
 //! gives that number to its own output. The tests put a receiver at every place of the
 //! first take that a chunk can end at, feed it the second one, and open what it installs.
+//!
+//! The last tests are about the steps of one stream (D-NNN). A real server streams its snapshot
+//! to a peer that the test writes by hand, and the peer's answers come twice, late, or from a
+//! follower that has started over.
 
 mod support;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -279,6 +282,7 @@ async fn stream(env: &SimEnv, dir: &Path, variants: Variants) -> Sender {
         .await
         .unwrap()
         .of_take(if says { take } else { 0 })
+        .numbered()
 }
 
 /// Sends `sender`'s chunks to the receiver, each answer moving the sender as the
@@ -534,7 +538,7 @@ async fn answer_to<S: Socket>(
     env: &SimEnv,
     sock: &S,
     chunk: &Message,
-) -> (SnapshotStatus, u32, Bytes, u64) {
+) -> (SnapshotStatus, u32, Bytes, u64, u32) {
     for _ in 0..60 {
         let (from, message) = (ServerId(2), chunk.clone());
         let frame = Frame { from, message };
@@ -553,12 +557,13 @@ async fn answer_to<S: Socket>(
                         file,
                         offset,
                         status,
+                        answers,
                         ..
                     },
                 ..
             }) = Frame::decode(got.unwrap().1)
             {
-                return (status, take, file, offset);
+                return (status, take, file, offset, answers);
             }
         }
     }
@@ -577,8 +582,18 @@ async fn lead<S: Socket>(
     let mut sender = stream(env, dir, variants).await;
     for _ in 0..most {
         let chunk = sender.chunk(env, CHUNK).await.unwrap();
-        let (status, take, file, offset) = answer_to(env, sock, &chunk).await;
+        let (status, take, file, offset, answers) = answer_to(env, sock, &chunk).await;
         assert_eq!(take, sender.take, "{status:?} names the take of its chunk");
+        // D-NNN: and the chunk, but for `Installed`, which is true whichever chunk it came to.
+        let Message::InstallSnapshot { number, .. } = chunk else {
+            unreachable!("a sender's message is a chunk")
+        };
+        let installed = status == SnapshotStatus::Installed;
+        assert_eq!(
+            answers,
+            if installed { 0 } else { number },
+            "{status:?} names its chunk"
+        );
         match status {
             SnapshotStatus::Installed => return true,
             SnapshotStatus::Restart => sender.restart(),
@@ -606,6 +621,7 @@ fn a_sound_wire() -> Sim {
 fn start(sim: &Sim, node: NodeId, variants: Variants) {
     let raft = RaftConfig {
         variants,
+        snapshot_chunk: CHUNK,
         ..RaftConfig::default()
     };
     let config = NodeConfig {
@@ -645,10 +661,16 @@ fn a_real_server(variants: Variants, lost: bool) -> (Sim, NodeId, NodeId) {
     (sim, server, leader)
 }
 
+/// Every chunk that peer 2 got, in the order in which they came.
+type Chunks = Arc<Mutex<Vec<Message>>>;
+
+/// What peer 2 says when a chunk comes: it is given every chunk so far, the new one last.
+type Answers = fn(&[Message]) -> Vec<Message>;
+
 /// Peer `id` of server 1, written by hand: it grants every vote. Peer 3 takes every append.
-/// Peer 2 has nothing and asks from index 1, so it is fed the snapshot. It counts the chunks in
-/// `chunks`, and where it `answers`, it answers each as one of another take.
-fn spawn_peer(sim: &Sim, node: NodeId, id: u8, chunks: Arc<AtomicUsize>, answers: bool) {
+/// Peer 2 has nothing and asks from index 1, so it is fed the snapshot. It keeps the chunks in
+/// `chunks` and `answers` them.
+fn spawn_peer(sim: &Sim, node: NodeId, id: u8, chunks: Chunks, answers: Answers) {
     let env = sim.env(node);
     let inner = env.clone();
     env.spawn("peer", async move {
@@ -659,9 +681,11 @@ fn spawn_peer(sim: &Sim, node: NodeId, id: u8, chunks: Arc<AtomicUsize>, answers
                 continue;
             };
             let granted = true;
-            let message = match frame.message {
-                Message::PreVote { term, .. } => Message::PreVoteResponse { term, granted },
-                Message::RequestVote { term, .. } => Message::RequestVoteResponse { term, granted },
+            let said = match frame.message {
+                Message::PreVote { term, .. } => vec![Message::PreVoteResponse { term, granted }],
+                Message::RequestVote { term, .. } => {
+                    vec![Message::RequestVoteResponse { term, granted }]
+                }
                 Message::AppendEntries {
                     term,
                     prev_index,
@@ -671,7 +695,7 @@ fn spawn_peer(sim: &Sim, node: NodeId, id: u8, chunks: Arc<AtomicUsize>, answers
                 } => {
                     let takes = id == 3;
                     let held = prev_index + entries.len() as u64;
-                    Message::AppendEntriesResponse {
+                    vec![Message::AppendEntriesResponse {
                         term,
                         success: takes,
                         prev_index,
@@ -682,28 +706,47 @@ fn spawn_peer(sim: &Sim, node: NodeId, id: u8, chunks: Arc<AtomicUsize>, answers
                         incarnation: 1,
                         refused: false,
                         reseeded: false,
-                    }
+                    }]
                 }
-                Message::InstallSnapshot {
-                    term,
-                    last_index,
-                    last_term,
-                    take,
-                    ..
-                } => {
-                    chunks.fetch_add(1, Ordering::SeqCst);
-                    if !answers {
-                        continue;
-                    }
-                    let another = (last_index, last_term, take + 1, 0);
-                    snapshot::ack(term, another, Bytes::new(), 0)
+                chunk @ Message::InstallSnapshot { .. } => {
+                    let mut chunks = chunks.lock().unwrap();
+                    chunks.push(chunk);
+                    answers(&chunks)
                 }
                 _ => continue,
             };
             let from = ServerId(u64::from(id));
-            let _ = sock.send(addr(1), Frame { from, message }.encode()).await;
+            for message in said {
+                let _ = sock.send(addr(1), Frame { from, message }.encode()).await;
+            }
         }
     });
+}
+
+/// A real server 1 with a snapshot of its state, and its two peers, which the test writes by
+/// hand ([`spawn_peer`]). It is elected, and streams the snapshot to peer 2, whose chunks are
+/// handed back.
+fn a_real_leader(variants: Variants, answers: Answers) -> (Sim, Chunks) {
+    let mut sim = a_sound_wire();
+    let nodes = [(); 3].map(|()| sim.add_node());
+    on_node(&mut sim, nodes[0], |env| async move {
+        let dir = Path::new(SERVER_DIR);
+        env.fs().create_dir_all(dir).await.unwrap();
+        let Ok(Verdict::Fresh(fresh)) = check_format(&env, dir).await else {
+            unreachable!("an empty directory is fresh")
+        };
+        record_format(&env, fresh).await.unwrap();
+        let store = leader(&env, engine_config(dir)).await;
+        take(&env, &store, dir).await;
+    });
+    sim.crash(nodes[0]);
+    sim.restart(nodes[0]);
+    let chunks = Chunks::default();
+    for (node, id) in [(nodes[1], 2), (nodes[2], 3)] {
+        spawn_peer(&sim, node, id, chunks.clone(), answers);
+    }
+    start(&sim, nodes[0], variants);
+    (sim, chunks)
 }
 
 /// A real server is fed by a leader that is written by hand: first as many chunks of an
@@ -838,49 +881,261 @@ fn a_real_server_names_the_take_in_every_answer() {
     }
 }
 
+/// How often a real leader sends a chunk again to a peer 2 that `answers` so, until it gives the
+/// stream up. A resend is traced, and neither the first chunk of a stream nor a step onward is.
+/// So once more than the stream's `own` chunks came that no trace explains, the next stream has
+/// begun, and the first one was given up before it.
+fn resends(own: usize, answers: Answers) -> usize {
+    let (mut sim, chunks) = a_real_leader(Variants::correct(), answers);
+    for _ in 0..500 {
+        sim.run_for(Duration::from_millis(10));
+        let resend =
+            |event: &TraceEvent| matches!(event, TraceEvent::RaftSnapshotResumed { to: 2, .. });
+        let resumed = sim.trace().iter().filter(|r| resend(&r.event)).count();
+        if chunks.lock().unwrap().len() > resumed + own {
+            return resumed;
+        }
+    }
+    panic!("the stream was not given up")
+}
+
 /// An answer to a chunk of another take is no sign of life: a real server that leads gives its
 /// stream up after as many resends as with no answer at all.
 // D-226: a stream is known by its take as well.
 #[test]
 fn an_answer_to_another_take_does_not_keep_a_real_servers_stream_alive() {
-    let resends = [false, true].map(|answers| {
-        let mut sim = a_sound_wire();
-        let nodes = [(); 3].map(|()| sim.add_node());
-        on_node(&mut sim, nodes[0], |env| async move {
-            let dir = Path::new(SERVER_DIR);
-            env.fs().create_dir_all(dir).await.unwrap();
-            let Ok(Verdict::Fresh(fresh)) = check_format(&env, dir).await else {
-                unreachable!("an empty directory is fresh")
-            };
-            record_format(&env, fresh).await.unwrap();
-            let store = leader(&env, engine_config(dir)).await;
-            take(&env, &store, dir).await;
-        });
-        sim.crash(nodes[0]);
-        sim.restart(nodes[0]);
-        let chunks = Arc::new(AtomicUsize::new(0));
-        for (node, id) in [(nodes[1], 2), (nodes[2], 3)] {
-            spawn_peer(&sim, node, id, chunks.clone(), answers);
-        }
-        start(&sim, nodes[0], Variants::correct());
-        let mut resumed = 0;
-        // A resend is traced, and the first chunk of a stream is not. So the second chunk that
-        // no trace explains is of the next stream, and the first one was given up before it.
-        for _ in 0..500 {
-            sim.run_for(Duration::from_millis(10));
-            let resend =
-                |event: &TraceEvent| matches!(event, TraceEvent::RaftSnapshotResumed { to: 2, .. });
-            resumed = sim.trace().iter().filter(|r| resend(&r.event)).count();
-            if chunks.load(Ordering::SeqCst) == resumed + 2 {
-                break;
-            }
-        }
-        (resumed, chunks.load(Ordering::SeqCst) - resumed)
+    let silent = resends(1, |_| Vec::new());
+    assert!(silent >= 2, "a stream is sent again first: {silent}");
+    let answered = resends(1, |chunks| {
+        let Some(Message::InstallSnapshot {
+            term,
+            last_index,
+            last_term,
+            take,
+            number,
+            ..
+        }) = chunks.last()
+        else {
+            unreachable!("a chunk came")
+        };
+        let another = (*last_index, *last_term, take + 1, *number);
+        vec![snapshot::ack(*term, another, Bytes::new(), 0)]
     });
-    let [silent, answered] = resends;
-    assert!(silent.0 >= 2, "a stream is sent again first: {silent:?}");
-    assert_eq!(silent.1, 2, "one was given up, and the next began");
     assert_eq!(answered, silent, "the other take's answers kept it");
+}
+
+/// Where a chunk begins: its file, and the place in it.
+fn place(chunk: &Message) -> (Bytes, u64) {
+    let Message::InstallSnapshot { file, offset, .. } = chunk else {
+        unreachable!("a chunk")
+    };
+    (file.clone(), *offset)
+}
+
+/// The answer to `chunk` of a follower that has just staged it.
+fn staged(chunk: &Message) -> Message {
+    let Message::InstallSnapshot {
+        term,
+        last_index,
+        last_term,
+        take,
+        file,
+        offset,
+        done,
+        data,
+        number,
+        ..
+    } = chunk
+    else {
+        unreachable!("a chunk")
+    };
+    let echoed = (*last_index, *last_term, *take, *number);
+    if *done {
+        snapshot::installed(*term, echoed)
+    } else {
+        snapshot::ack(*term, echoed, file.clone(), offset + data.len() as u64)
+    }
+}
+
+/// The answer to `chunk` of a follower that has nothing of the stream: with `asks`, the ask to
+/// start over, and else the stream's first place.
+fn has_nothing(chunk: &Message, asks: bool) -> Message {
+    let Message::InstallSnapshot {
+        term,
+        last_index,
+        last_term,
+        take,
+        number,
+        ..
+    } = chunk
+    else {
+        unreachable!("a chunk")
+    };
+    let echoed = (*last_index, *last_term, *take, *number);
+    if asks {
+        snapshot::start_over(*term, echoed)
+    } else {
+        snapshot::ack(*term, echoed, Bytes::new(), 0)
+    }
+}
+
+/// Where each chunk of a real leader's first stream to peer 2 begins, up to the stream's last
+/// chunk, in the order in which they came. Peer 2 `answers` so. A stream that ends before its
+/// last chunk is followed by the next one.
+fn streamed(variants: Variants, answers: Answers) -> Vec<(Bytes, u64)> {
+    let (mut sim, chunks) = a_real_leader(variants, answers);
+    for _ in 0..500 {
+        sim.run_for(Duration::from_millis(10));
+        let chunks = chunks.lock().unwrap();
+        let last = chunks
+            .iter()
+            .position(|chunk| matches!(chunk, Message::InstallSnapshot { done: true, .. }));
+        if let Some(last) = last {
+            return chunks[..=last].iter().map(place).collect();
+        }
+    }
+    panic!("no stream came to its last chunk")
+}
+
+/// The servers before D-NNN: a leader sends a chunk for every copy of an answer.
+fn every_copy() -> Variants {
+    Variants::from(Variant::AnswersEveryCopy)
+}
+
+/// What a real leader streams to a follower that has every chunk and answers each once.
+fn undisturbed() -> Vec<(Bytes, u64)> {
+    let plain = streamed(Variants::correct(), |chunks| {
+        vec![staged(&chunks[chunks.len() - 1])]
+    });
+    assert!(plain.len() > 6, "a stream of several chunks: {plain:?}");
+    plain
+}
+
+/// A real leader sends each chunk once, though every answer comes twice. The server before it
+/// sent one chunk more for one copy of the first answer, and the copy stayed in the stream: each
+/// further chunk went twice, to the end.
+// D-NNN: a stream sends one chunk for each step, not for each copy of an answer.
+#[test]
+fn a_real_leader_sends_each_chunk_once_though_its_answers_come_twice() {
+    let plain = undisturbed();
+    let twice = streamed(Variants::correct(), |chunks| {
+        vec![staged(&chunks[chunks.len() - 1]); 2]
+    });
+    assert_eq!(twice, plain, "a chunk for each step");
+    let first_twice: Answers =
+        |chunks| vec![staged(&chunks[chunks.len() - 1]); if chunks.len() == 1 { 2 } else { 1 }];
+    assert_eq!(streamed(Variants::correct(), first_twice), plain);
+    let before = streamed(every_copy(), first_twice);
+    let sent = |place| before.iter().filter(|sent| *sent == place).count();
+    let whole = plain.len() - 1;
+    assert_eq!(sent(&plain[0]), 1, "nothing was doubled yet");
+    assert!(
+        plain[1..whole].iter().all(|place| sent(place) == 2),
+        "one copy stays in the stream to its end: {before:?}"
+    );
+}
+
+/// An old answer names an earlier place, and so does a follower that has started over. A real
+/// leader tells them apart by the chunk that is answered. The answer to the first chunk comes
+/// again when the follower has gone on to the fourth: the stream goes on. The server before it
+/// went back.
+// D-NNN: an answer is known by the chunk that it answers.
+#[test]
+fn a_real_leader_takes_no_old_answer_for_a_follower_that_started_over() {
+    let plain = undisturbed();
+    let old: Answers = |chunks| match chunks {
+        [first, _, _, fourth] => vec![staged(first), staged(fourth), staged(first)],
+        _ => vec![staged(&chunks[chunks.len() - 1])],
+    };
+    assert_eq!(streamed(Variants::correct(), old), plain);
+    let before = streamed(every_copy(), old);
+    let second = before.iter().filter(|sent| **sent == plain[1]).count();
+    assert!(second > 1, "the server before it goes back: {before:?}");
+}
+
+/// A follower that has started over names the stream's first place in its answer to the chunk
+/// outstanding, and a real leader goes back there. An answer from before that step names a place
+/// further on, which the follower has not any more. The leader does not go there.
+// D-NNN
+#[test]
+fn a_real_leader_goes_back_to_where_its_follower_is_and_stays_there() {
+    let plain = undisturbed();
+    let over: Answers = |chunks| match chunks {
+        [_, _, _, fourth] => vec![has_nothing(fourth, false)],
+        [_, _, _, fourth, fifth] => vec![staged(fourth), staged(fifth)],
+        _ => vec![staged(&chunks[chunks.len() - 1])],
+    };
+    let back = [&plain[..4], &plain[..]].concat();
+    assert_eq!(streamed(Variants::correct(), over), back);
+    assert_ne!(streamed(every_copy(), over), back, "it went on from there");
+}
+
+/// Copies of one ask to start over are one ask: a real leader starts the stream over once. The
+/// server before it counted each, and gave the checkpoint up as unusable at the third.
+// D-NNN
+#[test]
+fn a_real_leader_starts_a_stream_over_once_for_every_copy_of_an_ask() {
+    let plain = undisturbed();
+    let asks: Answers = |chunks| match chunks {
+        [_, _, _, fourth] => vec![has_nothing(fourth, true); 4],
+        _ => vec![staged(&chunks[chunks.len() - 1])],
+    };
+    let back = [&plain[..4], &plain[..]].concat();
+    assert_eq!(streamed(Variants::correct(), asks), back);
+    assert_ne!(streamed(every_copy(), asks), back, "each copy counted");
+}
+
+/// A copy of an answer is no sign of life: a real leader whose follower has gone silent gives the
+/// stream up after as many resends, though copies of the follower's first answer still come.
+// D-NNN
+#[test]
+fn a_copy_of_an_answer_does_not_keep_a_real_leaders_stream_alive() {
+    let silent = resends(2, |chunks| match chunks {
+        [first] => vec![staged(first)],
+        _ => Vec::new(),
+    });
+    assert!(silent >= 2, "a stream is sent again first: {silent}");
+    let copies = resends(2, |chunks| vec![staged(&chunks[0])]);
+    assert_eq!(copies, silent, "the copies kept it");
+}
+
+/// A real server that got a whole stream and cannot install it, since a table is broken, names
+/// the stream's last chunk in that answer. So does one that waits to be fed its store back.
+// D-NNN: an answer is known by the chunk that it answers.
+#[test]
+fn a_real_server_names_the_last_chunk_where_it_refuses_an_install() {
+    for lost in [false, true] {
+        let (mut sim, _, leader) = a_real_server(Variants::correct(), lost);
+        let (said, last) = on_node(&mut sim, leader, |env| async move {
+            let sock = env.net().bind(addr(2)).await.unwrap();
+            let [take, _] = takes_around_a_compaction(&env, Path::new("/leader"), 1).await;
+            let mut sender = stream(&env, &take, Variants::correct()).await;
+            loop {
+                let mut chunk = sender.chunk(&env, CHUNK).await.unwrap();
+                let Message::InstallSnapshot {
+                    file,
+                    done,
+                    data,
+                    number,
+                    ..
+                } = &mut chunk
+                else {
+                    unreachable!("a sender's message is a chunk")
+                };
+                if file.ends_with(b".sst") {
+                    *data = data.iter().map(|byte| !byte).collect();
+                }
+                let (last, number) = (*done, *number);
+                let (status, _, file, offset, answers) = answer_to(&env, &sock, &chunk).await;
+                if last {
+                    return ((status, answers), number);
+                }
+                sender.on_more(&file, offset);
+            }
+        });
+        assert!(last > 1, "a stream of several chunks");
+        assert_eq!(said, (SnapshotStatus::Restart, last), "lost: {lost}");
+    }
 }
 
 /// A checkpoint with a table of 2^40 bytes, on a real disk, where nearly none of them has a

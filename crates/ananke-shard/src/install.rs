@@ -3651,6 +3651,7 @@ pub(crate) mod tests {
 
     /// Two takes at one index, and a late message of the older one's stream.
     // D-226
+    mod steps;
     mod takes;
 
     /// The mark of the take that every stream of these tests is of, so that an answer that
@@ -5425,7 +5426,11 @@ pub(crate) mod tests {
             "an install is marked while it is made: the switch saw no mark"
         );
         assert!(!after, "and the mark goes with it");
-        let frame = queued(ServerId(1), R2, &resent_last_chunk()).expect("a chunk is answered");
+        let mut resent = resent_last_chunk();
+        if let Message::InstallSnapshot { number, .. } = &mut resent {
+            *number = 9;
+        }
+        let frame = queued(ServerId(1), R2, &resent).expect("a chunk is answered");
         let decoded = crate::frame::decode(&frame).expect("one frame");
         let [tagged] = &decoded.messages[..] else {
             panic!("one message in the frame");
@@ -5439,6 +5444,8 @@ pub(crate) mod tests {
                     last_index: 30,
                     last_term: 2,
                     take: TAKE,
+                    // D-NNN: and it names the chunk.
+                    answers: 9,
                     ..
                 }
             ),
