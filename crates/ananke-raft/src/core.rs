@@ -3149,11 +3149,9 @@ impl Raft {
     ///
     /// The entry carries every address that this leader has of a voter of either set.
     fn append_joint(&mut self, new_voters: Vec<ServerId>) {
-        if let Some((_, at)) = ACCEPTED.with_borrow(|a| a.iter().rev().find(|(id, _)| *id == self.id.0).copied()) {
-            WAITED.with_borrow_mut(|w| w.push(self.ticks - at));
-        } else {
-            WAITED.with_borrow_mut(|w| w.push(0));
-        }
+        let (id, now) = (self.id.0, self.ticks);
+        let at = ACCEPTED.with_borrow_mut(|a| a.iter_mut().rev().find(|(of, at)| *of == id && *at <= now).map(|entry| { entry.0 = u64::MAX; entry.1 }));
+        WAITED.with_borrow_mut(|w| w.push(at.map_or(0, |at| now - at)));
         // D-223: a configuration carries its voters' addresses.
         let known = self.change.take().map_or_else(
             || self.membership.addresses.clone(),
