@@ -937,6 +937,8 @@ pub struct Raft {
     /// Q21's hurry: repeat the pre-vote every heartbeat interval until a leader is
     /// heard or the election timer fires (D-100).
     hurry: bool,
+    /// Trial only.
+    pub trial_muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Ticks led since the last election won: a fresh leader defers threshold
     /// snapshots until it has led a while (D-030).
     leader_ticks: u64,
@@ -1066,6 +1068,7 @@ impl Raft {
             progress: BTreeMap::new(),
             election_elapsed: 0,
             hurry: false,
+            trial_muted: std::sync::Arc::default(),
             election_timeout: 0,
             heartbeat_elapsed: 0,
             leader_ticks: 0,
@@ -1896,6 +1899,15 @@ impl Raft {
     /// Starts a pre-vote round (thesis §9.6): no term change until a majority says
     /// an election would succeed.
     fn become_pre_candidate(&mut self) {
+        let (kind, arg) = crate::trial::plant();
+        if (kind == 21 && self.config.range >= arg)
+            || (kind == 31 && self.trial_muted.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            crate::trial::act();
+            self.leader = None;
+            self.reset_election_timer();
+            return;
+        }
         self.reset_election_timer();
         self.leader = None;
         self.granted = vec![self.id];
@@ -1917,6 +1929,15 @@ impl Raft {
     /// Starts an election: a new term, a vote for itself, both persisted before the
     /// requests go out.
     fn become_candidate(&mut self) {
+        let (kind, arg) = crate::trial::plant();
+        if (kind == 21 && self.config.range >= arg)
+            || (kind == 31 && self.trial_muted.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            crate::trial::act();
+            self.leader = None;
+            self.reset_election_timer();
+            return;
+        }
         self.reset_election_timer();
         self.term += 1;
         self.vote = Some(self.id);
