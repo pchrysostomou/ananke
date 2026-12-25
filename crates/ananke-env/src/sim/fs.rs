@@ -11,13 +11,15 @@
 //! against its destination's directory. Directories themselves are immediately durable.
 //! Every operation takes a delay drawn from `FsFaults::latency_min..=latency_max` on
 //! the `fs` stream, applied when the delay ends; with the default of zero it applies
-//! at the instant it was issued and nothing is drawn.
+//! at the instant it was issued and nothing is drawn. A scenario can give one node
+//! another range while the run goes on ([`super::Sim::set_disk_delay`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -124,6 +126,10 @@ pub(super) struct NodeFs {
     /// reads it again only when this has moved.
     // PROPOSED(D-052): the harness's watch of the durable namespace reads a version first.
     durable_version: u64,
+    /// The least and the most time an operation takes, once a scenario has set them for this
+    /// node ([`super::Sim::set_disk_delay`]); the run's configuration says until then.
+    // D-215
+    pub(super) delay: Option<(Duration, Duration)>,
 }
 
 fn not_found() -> io::Error {
@@ -143,6 +149,7 @@ impl NodeFs {
             inodes: BTreeMap::new(),
             next_inode: 1,
             durable_version: 0,
+            delay: None,
         }
     }
 
@@ -298,19 +305,21 @@ impl NodeFs {
 }
 
 impl State {
-    fn node_fs(&mut self, node: NodeId) -> &mut NodeFs {
+    pub(super) fn node_fs(&mut self, node: NodeId) -> &mut NodeFs {
         self.fs.entry(node).or_insert_with(NodeFs::new)
     }
 
-    /// The timer an operation issued now waits on, if operations take time.
-    fn io_delay(&mut self, shared: &Arc<Shared>) -> Option<SimSleep> {
-        let (min, max) = (self.config.fs.latency_min, self.config.fs.latency_max);
+    /// The timer an operation that `node` issues now waits on, if its operations take time.
+    fn io_delay(&mut self, node: NodeId, shared: &Arc<Shared>) -> Option<SimSleep> {
+        let configured = (self.config.fs.latency_min, self.config.fs.latency_max);
+        let set = self.fs.get(&node).and_then(|fs| fs.delay);
+        let (min, max) = set.unwrap_or(configured);
         if max.is_zero() {
             return None;
         }
         let span = max.saturating_sub(min).as_nanos() as u64;
         let extra = self.fs_stream.below(span + 1);
-        let at = self.now + min + std::time::Duration::from_nanos(extra);
+        let at = self.now + min + Duration::from_nanos(extra);
         Some(SimSleep::new(shared.clone(), at))
     }
 
@@ -410,7 +419,7 @@ impl SimFs {
         &self,
         f: impl FnOnce(&mut NodeFs) -> T + Send + 'static,
     ) -> impl Future<Output = T> + Send {
-        let delay = self.shared.lock().io_delay(&self.shared);
+        let delay = self.shared.lock().io_delay(self.node, &self.shared);
         let (shared, node) = (self.shared.clone(), self.node);
         async move {
             if let Some(sleep) = delay {
@@ -502,7 +511,7 @@ impl SimFile {
         &self,
         f: impl FnOnce(&mut Inode) -> T + Send + 'static,
     ) -> impl Future<Output = io::Result<T>> + Send {
-        let delay = self.shared.lock().io_delay(&self.shared);
+        let delay = self.shared.lock().io_delay(self.node, &self.shared);
         let (shared, node, inode) = (self.shared.clone(), self.node, self.inode);
         async move {
             if let Some(sleep) = delay {
@@ -567,7 +576,7 @@ impl File for SimFile {
     }
 
     fn sync(&self) -> impl Future<Output = io::Result<()>> + Send {
-        let delay = self.shared.lock().io_delay(&self.shared);
+        let delay = self.shared.lock().io_delay(self.node, &self.shared);
         let (shared, node, inode) = (self.shared.clone(), self.node, self.inode);
         async move {
             if let Some(sleep) = delay {

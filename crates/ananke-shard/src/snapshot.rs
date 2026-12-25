@@ -382,7 +382,7 @@ pub struct Install {
     /// D-068). A copy, and the correct node's switch reads it nowhere: a replica the node
     /// holds a descriptor of replaces that descriptor's span as the host holds it at the
     /// switch, and one with none the snapshot's (`install::switched_spans`, D-128,
-    /// D-132). `InstallReplacesHostedSpan` and `InstallReplacesCopiedSpan` read it.
+    /// D-132). `InstallReplacesCopiedSpan` reads it.
     pub spans: Vec<KeyRange<Bytes>>,
     /// Whether the range's repair — term, vote, applied index, snapshot record, log
     /// tail, configuration, quarantine and incarnation, with tombstones for the log
@@ -623,6 +623,13 @@ impl Snapshots {
         self.hosted.get(&range).map(Vec::as_slice)
     }
 
+    pub(crate) fn forget(&mut self, range: RangeId) {
+        self.hosted.remove(&range);
+        self.sending.retain(|&(r, _), _| r != range);
+        self.receiving.retain(|&(r, _), _| r != range);
+        self.waiting.retain(|&(r, _)| r != range);
+    }
+
     /// Counts a frame the task dropped for want of a route ([`Streams::unrouted`]).
     // D-180
     pub fn count_unrouted(&mut self) {
@@ -671,7 +678,10 @@ impl Snapshots {
     }
 
     /// What a sweep of `range` deletes, given every name in the engine directory and
-    /// the (index, take) pairs `range`'s own snapshot record pins.
+    /// the (index, take) pairs to keep. Those are the version that `range`'s own snapshot
+    /// record names and, while that record is a take's, the ones from the take that the sweep
+    /// runs behind, or from an install after that take (D-217). They are also the versions that
+    /// the range's streams read and that a wait of its will read (D-043, D-110).
     ///
     /// A range sweeps its own versions and nothing else. Today's sweep deletes every
     /// unpinned version directory (snapshot.rs:193-228), which on a node is every
