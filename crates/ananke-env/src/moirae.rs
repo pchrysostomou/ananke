@@ -49,6 +49,7 @@
 //! | `RaftSnapshotDeleted` / `RaftSnapshotReused` / `RaftSnapshotStreams` | `log` `ananke.raft.snapshot-deleted` / `.snapshot-reused` / `.snapshot-streams` |
 //! | `RaftSnapshotStartOver` / `RaftSnapshotState` | `log` `ananke.raft.snapshot-start-over` / `.snapshot-state` |
 //! | `RaftSnapshotLeft`                       | `log` `ananke.raft.snapshot-left`             |
+//! | `RaftSnapshotHeld`                       | `log` `ananke.raft.snapshot-held`             |
 //! | `RaftSnapshotReleased`                   | `log` `ananke.raft.snapshot-released`         |
 //! | `RaftSwitchWaited`                       | `log` `ananke.raft.switch-waited`             |
 //! | `RaftSnapshotOverlapped` / `RaftSnapshotRestream` | `log` `ananke.raft.snapshot-overlapped` / `.snapshot-restream` |
@@ -1367,6 +1368,14 @@ fn convert(
                 ),
             ])),
         ),
+        // D-NNN: where an install takes its hold.
+        TraceEvent::RaftSnapshotHeld { server, range } => log(
+            "ananke.raft.snapshot-held",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+            ])),
+        ),
         // PROPOSED(D-134): a hold let go with no switch is traced.
         TraceEvent::RaftSnapshotReleased { server, range } => log(
             "ananke.raft.snapshot-released",
@@ -2488,7 +2497,14 @@ mod tests {
         let (server, range) = (3, 2);
         env.trace(TraceEvent::RangeCollectionHeld { server, range });
         env.trace(TraceEvent::RangeCollectionReleased { server, range });
+        env.trace(TraceEvent::RaftSnapshotHeld { server, range });
         let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
+        assert!(
+            jsonl.contains(
+                "\"event\":\"ananke.raft.snapshot-held\",\"data\":{\"server\":3,\"range\":2}}"
+            ),
+            "{jsonl}"
+        );
         let lines: Vec<&str> = jsonl
             .lines()
             .filter_map(|line| {

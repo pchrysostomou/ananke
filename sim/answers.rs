@@ -1,0 +1,444 @@
+//! The answers that a run delivered to its leaders, for check 13 of SHARD.md §8 (D-NNN).
+//!
+//! A leader names a new voter on the word of the store that answered it. If that store is gone,
+//! the leader learns so from an answer of the next one. Check 13 does not take the leader's word
+//! for what it has heard: it is given the answers that reached the leader's node, by the
+//! simulator's own record of each delivery ([`Checker::delivered`]).
+//!
+//! **The margin.** A delivered message waits in the node's queues before a core steps on it. So
+//! a correct leader can append a joint entry while an answer that would have stopped it is
+//! already there. An answer counts only once it was delivered [`margin`] before the leader
+//! decided on the joint entry. The time in which the leader's process stood still is not counted.
+//!
+//! **What is no answer.** A message that the leader's inbox refused never reached its core. The
+//! record of that names a range and no sender, so every answer about the range that still waits
+//! then is forgotten. A frame that [`messages_of`] cannot read holds no answer here, and so a
+//! node that writes answers in another frame has to be read there first. The final answer of a
+//! snapshot stream is left out too. It names the store as well, but it goes to the node's
+//! `snapshot` task, which can be at work on another stream for as long as the disk takes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use ananke_env::sim::TraceRecord;
+use ananke_env::{Instant, MessageId, NodeId, TraceEvent};
+use ananke_raft::invariants::{Answer, Checker, Traced};
+
+use crate::raft::{election_max, messages_of, server_addr};
+
+/// How long before a joint entry an answer has to have been delivered to its leader's node for
+/// check 13 to take it as heard: one maximum election timeout.
+#[must_use]
+pub fn margin() -> Duration {
+    election_max()
+}
+
+/// The server whose address `addr` is, if it is one's ([`server_addr`]).
+fn server_at(addr: SocketAddr) -> Option<u64> {
+    let IpAddr::V4(ip) = addr.ip() else {
+        return None;
+    };
+    Some(u64::from(ip.octets()[3])).filter(|&id| server_addr(id) == addr)
+}
+
+/// An answer at a leader's node, which may not have stepped on it yet.
+struct Waiting {
+    to: NodeId,
+    answer: Answer,
+    /// When it was delivered.
+    at: Instant,
+    /// From when on the leader must have taken it in.
+    due: Instant,
+}
+
+/// A checker that asks check 13, and what it needs to know of the messages of a run. It is fed
+/// the run's records in their order, in one piece or in several.
+pub struct Judge {
+    checker: Checker,
+    /// The changes under way, each by its leader's node and its range. No answer from outside
+    /// one matters: with each change a leader's record of a learner begins anew.
+    changing: BTreeSet<(u64, u64)>,
+    sent: BTreeMap<MessageId, Vec<Answer>>,
+    waiting: Vec<Waiting>,
+    /// The nodes that stand still, each since when.
+    paused: BTreeMap<NodeId, Instant>,
+}
+
+impl Judge {
+    /// `checker`, which is one [`Checker::for_membership`], with nothing folded yet.
+    #[must_use]
+    pub fn new(checker: Checker) -> Self {
+        Self {
+            checker: checker.with_deliveries(),
+            changing: BTreeSet::new(),
+            sent: BTreeMap::new(),
+            waiting: Vec::new(),
+            paused: BTreeMap::new(),
+        }
+    }
+
+    /// The checker over what it was fed so far.
+    #[must_use]
+    pub fn checker(&self) -> &Checker {
+        &self.checker
+    }
+
+    /// Folds the run's next records.
+    pub fn extend(&mut self, records: &[TraceRecord]) {
+        for record in records {
+            self.push(record);
+        }
+    }
+
+    fn push(&mut self, record: &TraceRecord) {
+        if let TraceEvent::RaftConfig { joint: true, .. } = record.event {
+            self.give(record.decided);
+        }
+        let node = record.node.map(|node| u64::from(node.get()));
+        self.checker.push(Traced::new(node, &record.event));
+        match &record.event {
+            TraceEvent::RaftChangeAccepted { range, .. } => {
+                self.changing.extend(node.map(|leader| (leader, *range)));
+            }
+            // The joint entry is what the check asks about, and a leader that traces a term
+            // leads no more.
+            TraceEvent::RaftConfig { server, range, .. }
+            | TraceEvent::RaftTerm { server, range, .. } => {
+                self.changing.remove(&(*server, *range));
+                if self.changing.is_empty() {
+                    self.sent.clear();
+                    self.waiting.clear();
+                }
+            }
+            TraceEvent::MessageSent {
+                id, from, payload, ..
+            } if !self.changing.is_empty() => {
+                let Some(from) = server_at(*from) else {
+                    return;
+                };
+                let answers: Vec<Answer> = messages_of(payload)
+                    .iter()
+                    .filter_map(|(range, message)| Answer::of(*range, from, message))
+                    .collect();
+                if !answers.is_empty() {
+                    self.sent.insert(*id, answers);
+                }
+            }
+            TraceEvent::MessageDelivered { id, .. } => {
+                if let (Some(to), Some(answers)) = (record.node, self.sent.get(id).cloned()) {
+                    for answer in answers {
+                        self.arrived(to, answer, record.at);
+                    }
+                }
+            }
+            TraceEvent::RaftInboxDropped {
+                server,
+                range,
+                kind: "append-entries-response",
+            } => self
+                .waiting
+                .retain(|one| (u64::from(one.to.get()), one.answer.group) != (*server, *range)),
+            TraceEvent::NodePaused { node } => {
+                self.paused.insert(*node, record.at);
+            }
+            TraceEvent::NodeResumed { node } => {
+                if let Some(since) = self.paused.remove(node) {
+                    let still = |one: &&mut Waiting| one.to == *node && one.due > since;
+                    for one in self.waiting.iter_mut().filter(still) {
+                        one.due += record.at - one.at.max(since);
+                    }
+                }
+            }
+            TraceEvent::NodeCrashed { node } => {
+                self.paused.remove(node);
+                self.waiting.retain(|one| one.to != *node);
+            }
+            _ => {}
+        }
+    }
+
+    /// An answer reaches the node `to`. One that says that its server has no store can come late,
+    /// so it says nothing once a store of that server has answered behind it.
+    fn arrived(&mut self, to: NodeId, answer: Answer, at: Instant) {
+        if answer.incarnation != 0 {
+            let none = Answer {
+                incarnation: 0,
+                ..answer
+            };
+            self.waiting
+                .retain(|one| (one.to, one.answer) != (to, none));
+        }
+        let due = at + margin();
+        self.waiting.push(Waiting {
+            to,
+            answer,
+            at,
+            due,
+        });
+    }
+
+    /// Gives the checker the answers that their leaders have taken in by `now`.
+    fn give(&mut self, now: Instant) {
+        let paused = &self.paused;
+        let had = |one: &mut Waiting| one.due <= now && !paused.contains_key(&one.to);
+        for one in self.waiting.extract_if(.., had) {
+            self.checker.delivered(u64::from(one.to.get()), one.answer);
+        }
+    }
+}
+
+/// `checker` over the whole run `records`, check 13 by the answers that the run delivered.
+#[must_use]
+pub fn judged(checker: Checker, records: &[TraceRecord]) -> Checker {
+    let mut judge = Judge::new(checker);
+    judge.extend(records);
+    judge.checker
+}
+
+#[cfg(test)]
+mod tests {
+    //! One run for each line of the reader: leader 1 of term 2 takes server 4 on after a round to
+    //! index 7. The store of 4 that took the target is gone, and an answer of 4's next store
+    //! comes. The joint entry is decided at 1,000 ms.
+
+    use ananke_raft::message::{Frame, Message};
+    use ananke_raft::types::ServerId;
+    use bytes::Bytes;
+
+    use super::*;
+
+    const GROUP: u64 = ananke_raft::node::SINGLE_GROUP;
+    const DECIDED: u64 = 1_000;
+
+    fn ms(at: u64) -> Instant {
+        Instant::from_nanos(at * 1_000_000)
+    }
+
+    fn at(when: u64, node: u32, event: TraceEvent) -> TraceRecord {
+        TraceRecord {
+            at: ms(when),
+            decided: ms(when),
+            node: Some(NodeId::new(node)),
+            event,
+        }
+    }
+
+    /// The answer of server 4's store at `incarnation`, in term 2.
+    fn payload(incarnation: u64) -> Bytes {
+        let message = Message::AppendEntriesResponse {
+            term: 2,
+            success: false,
+            prev_index: 7,
+            match_index: 0,
+            hint: 1,
+            echo: 1,
+            local: 1,
+            incarnation,
+            refused: false,
+            reseeded: false,
+        };
+        let from = ServerId(4);
+        Frame { from, message }.encode()
+    }
+
+    /// `payload` on its way from server 4 to server `to`, delivered there at `when`.
+    fn delivered(when: u64, id: u64, to: u64, payload: Bytes) -> [TraceRecord; 2] {
+        let (id, from, len) = (MessageId::new(id), server_addr(4), payload.len());
+        let to_node = u32::try_from(to).expect("few servers");
+        let to = server_addr(to);
+        let sent = TraceEvent::MessageSent {
+            id,
+            from,
+            to,
+            payload,
+        };
+        let there = TraceEvent::MessageDelivered {
+            id,
+            from,
+            to,
+            len,
+            dup: false,
+        };
+        [at(when - 1, 4, sent), at(when, to_node, there)]
+    }
+
+    /// Whether check 13 names the joint entry of the run with `middle` in it. The entry is traced
+    /// `sync` ms after it was decided.
+    fn named(middle: Vec<TraceRecord>, sync: u64) -> bool {
+        let range = GROUP;
+        let created = |incarnation| TraceEvent::RangeCreated {
+            range,
+            cause: ananke_env::RangeCause::Snapshot,
+            parent: None,
+            start: Bytes::new(),
+            end: Bytes::new(),
+            generation: 1,
+            voters: vec![1, 2, 3],
+            floor_index: 3,
+            floor_term: 1,
+            incarnation,
+        };
+        let mut records = vec![
+            at(
+                1,
+                1,
+                TraceEvent::RaftLeader {
+                    server: 1,
+                    range,
+                    term: 2,
+                    last_index: 6,
+                },
+            ),
+            at(2, 4, created(6)),
+            at(
+                3,
+                1,
+                TraceEvent::RaftChangeAccepted {
+                    range,
+                    voters: vec![1, 2, 4],
+                    applied: 0,
+                    term: 2,
+                },
+            ),
+            at(
+                4,
+                4,
+                TraceEvent::RaftAppend {
+                    server: 4,
+                    range,
+                    index: 7,
+                    entry_term: 2,
+                    hash: 7,
+                },
+            ),
+            at(5, 4, created(7)),
+        ];
+        records.extend(middle);
+        records.push(at(
+            DECIDED,
+            1,
+            TraceEvent::RaftLearnerRound {
+                range,
+                learner: 4,
+                from_index: 0,
+                to_index: 7,
+                ticks: 1,
+                caught_up: true,
+            },
+        ));
+        records.push(TraceRecord {
+            at: ms(DECIDED + sync),
+            ..at(
+                DECIDED,
+                1,
+                TraceEvent::RaftConfig {
+                    server: 1,
+                    range,
+                    index: 8,
+                    old: vec![1, 2, 3],
+                    new: vec![1, 2, 4],
+                    joint: true,
+                    learners: vec![],
+                },
+            )
+        });
+        let checker = Checker::for_membership(3, 10);
+        let whole = judged(checker, &records).incoming_voters();
+        // Fed record by record it says the same.
+        let mut judge = Judge::new(Checker::for_membership(3, 10));
+        for record in &records {
+            judge.extend(std::slice::from_ref(record));
+        }
+        assert_eq!(judge.checker().incoming_voters(), whole);
+        assert!(
+            whole
+                .as_ref()
+                .err()
+                .is_none_or(|why| why.ends_with("7 was gone")),
+            "{whole:?}"
+        );
+        whole.is_err()
+    }
+
+    /// An answer counts once it was there for the margin before the leader decided, and no
+    /// earlier. How long the entry's sync took says nothing.
+    #[test]
+    fn an_answer_counts_from_the_margin_on() {
+        let margin = u64::try_from(margin().as_millis()).expect("short");
+        let last = DECIDED - margin;
+        assert!(named(delivered(last, 1, 1, payload(7)).into(), 0));
+        assert!(!named(delivered(last + 1, 1, 1, payload(7)).into(), 50));
+        assert!(!named(vec![], 0), "no answer came");
+        assert!(
+            !named(delivered(last, 1, 2, payload(7)).into(), 0),
+            "it went to server 2"
+        );
+        assert!(
+            !named(delivered(last, 1, 1, payload(6)).into(), 0),
+            "the lost store's own"
+        );
+    }
+
+    /// The time in which the leader's process stood still is not counted, whether the answer was
+    /// there before or came in it.
+    #[test]
+    fn the_time_in_which_the_leader_stood_still_is_not_counted() {
+        let node = NodeId::new(1);
+        let margin = u64::try_from(margin().as_millis()).expect("short");
+        let still = |came: u64, from: u64, until: u64| {
+            let mut middle = delivered(came, 1, 1, payload(7)).to_vec();
+            middle.push(at(from, 1, TraceEvent::NodePaused { node }));
+            middle.push(at(until, 1, TraceEvent::NodeResumed { node }));
+            middle.sort_by_key(|record| record.at);
+            named(middle, 0)
+        };
+        let last = DECIDED - margin;
+        assert!(
+            still(last - 100, 500, 600),
+            "the pause was over when it came or it had the time"
+        );
+        assert!(
+            !still(last - 50, last - 20, last + 80),
+            "it waited through 100 ms of pause"
+        );
+        assert!(
+            !still(last - 10, last - 20, last + 1),
+            "it came in the pause"
+        );
+        assert!(
+            still(last - 10, last - 20, last),
+            "and had the margin after it"
+        );
+    }
+
+    /// An answer that the leader's inbox refused was never taken in. Nor is a frame that nobody
+    /// here can read an answer.
+    #[test]
+    fn a_refused_answer_and_an_unknown_frame_are_no_answers() {
+        let refused = |range| TraceEvent::RaftInboxDropped {
+            server: 1,
+            range,
+            kind: "append-entries-response",
+        };
+        let mut middle = delivered(500, 1, 1, payload(7)).to_vec();
+        middle.push(at(500, 1, refused(GROUP + 1)));
+        assert!(named(middle.clone(), 0), "another range's");
+        middle.push(at(500, 1, refused(GROUP)));
+        assert!(!named(middle, 0));
+        let mut later = payload(7).to_vec();
+        later[0] = 0xee;
+        assert!(!named(delivered(500, 1, 1, later.into()).into(), 0));
+    }
+
+    /// An answer that 4 has no store takes the lost one's word away, unless a store of 4 has
+    /// answered behind it.
+    #[test]
+    fn an_answer_without_a_store_says_nothing_once_a_store_answered_behind_it() {
+        let none = delivered(500, 1, 1, payload(0)).to_vec();
+        assert!(named(none.clone(), 0));
+        let mut both = none;
+        both.extend(delivered(990, 2, 1, payload(6)));
+        assert!(!named(both, 0));
+    }
+}

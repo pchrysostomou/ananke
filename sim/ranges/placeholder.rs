@@ -485,12 +485,11 @@ pub(super) fn sound(seed: u64, records: &[TraceRecord], taken_on: usize) -> Resu
 /// The Raft checks of a run whose ranges change their voters, check 13 among them, folded over
 /// `records`.
 fn raft_checks(records: &[TraceRecord]) -> Checker {
-    let mut checker = Checker::for_membership(
+    let checker = Checker::for_membership(
         usize::try_from(NODES).expect("small"),
         fixture::config(LEADER).raft.election_ticks.0,
     );
-    checker.extend(crate::traced(records));
-    checker
+    crate::answers::judged(checker, records)
 }
 
 /// How often check 13 had an incoming voter to judge in a run of this module.

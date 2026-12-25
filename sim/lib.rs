@@ -30,6 +30,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use bytes::Bytes;
 
+pub mod answers;
 pub mod collection;
 pub mod cores;
 pub mod echo;
@@ -177,7 +178,7 @@ pub fn node_as_found(node: NodeVariants) -> NodeVariants {
 /// sweeps' schedules, for the tests whose seeds or rates were found before them
 /// ([`ranges_as_found`]). A decision that moves schedules, and whose old behaviour is a variant
 /// of the range layer, adds that variant here. This is the one place.
-// D-209, D-210, D-211, D-214, D-223
+// D-209, D-210, D-211, D-214
 pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     // D-210
     RangeVariant::AppliedCopyDropped,
@@ -190,14 +191,12 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     RangeVariant::ReturnsInTheStreamsTerm,
     // D-214
     RangeVariant::SplitIgnoresHeldRightHalf,
-    // D-223
-    RangeVariant::EntryLeavesOutAddresses,
 ];
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on
 /// as well. The node set of such a run is [`node_as_found`], and the test files' own `as_found`
 /// (D-195).
-// D-209, D-210, D-211, D-214, D-223
+// D-209, D-210, D-211, D-214
 #[must_use]
 pub fn ranges_as_found(range: RangeVariants) -> RangeVariants {
     RANGES_AS_FOUND

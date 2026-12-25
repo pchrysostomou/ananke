@@ -383,9 +383,7 @@ pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<IncomingJudg
 
 /// [`raft_checker`]'s checks, folded over `records`.
 fn raft_checks(records: &[TraceRecord]) -> Checker {
-    let mut raft = raft_checker();
-    raft.extend(traced(records));
-    raft
+    crate::answers::judged(raft_checker(), records)
 }
 
 /// The Raft checks of a group whose voters change, check 13 among them, with nothing folded
