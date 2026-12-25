@@ -44901,21 +44901,27 @@ after the last fault.
 which it could reach none does not count. The bound runs from the later of the beginning and the last
 fault that came or went at a voter of the range, at the destination or at the operator. It stands still
 while the operator is down, while no majority of the voters is up, or none of the voters that the move
-ends with, and while a link among those that are up is blocked, limited or held. All of this is read off
-the simulator's records of crashes, pauses, partitions and links. A node's word that it leads is not
-asked, since a node that says so wrongly would excuse the operator. The range's voters are read from its
-descriptors, for the trace has them nowhere else.
+ends with, and while a link among those that are up is blocked, limited or held. The destination may lead
+once the change is made. So the time stands still, too, while its link to the operator has such a fault
+and a voter that stays is in contact with it. A destination that is cut off from all of those leads
+nobody, and the operator has to say that the move came to nothing. All of this is read off the simulator's
+records of crashes, pauses, partitions and links. A node's word that it leads is not asked, since a node
+that says so wrongly would excuse the operator. The range's voters are read from its descriptors, for the
+trace has them nowhere else.
 
 **Who counts as up.** A voter that can vote. A node whose store was refused has lost what its replicas
 promised, so they vote for nobody again: each is in quarantine until its node removes it (D-042, D-109,
-D-130). With a majority of a range's voters so, it can be without a leader for good, and an operator that
-asks it hears nothing. The first form of the fold counted such voters as up. The scenarios of this entry
-refuse no store, and passed. The first sweep that draws a move of its own does, and is not on `main` yet:
-13 of 1,000 correct runs failed (run 51851409370). The one whose words were printed, seed 42, failed by
-this fold, on a range with two of three voters in quarantine or refused. The fold now reads the records of
-a refused store, of a quarantine, and of a replica made or removed, as `Report::electorates` does for the
-other checks about time. Such a record lets the time stand still or run again. It never
-starts a time anew that runs, so it gives an operator no second bound.
+D-130). A replica that its node has removed votes for nobody until the node holds it again. With a
+majority of a range's voters so, it can be without a leader for good, and an operator that asks it hears
+nothing. The first form of the fold counted such voters as up. The scenarios of this entry refuse no
+store, and passed. The first sweep that draws a move of its own does, and is not on `main` yet: 13 of
+1,000 correct runs failed (run 51851409370, which has nine more red tests, each with a seed that D-231
+moves). The one whose words were printed, seed 42, failed by this fold, on a range with two of three
+voters in quarantine or refused. The fold now reads the records of a refused store, of a quarantine, and
+of a replica made or removed, as `Report::electorates` does for the other checks about time. With that the
+same 1,000 seeds pass (run 51853440705, whose other job is red by seven of those nine). Such a record lets
+the time stand still or run again. It never starts a time anew that runs, so it gives an operator no
+second bound.
 
 **Where the voters come from.** From the range's descriptor of the highest generation in the trace,
 which nodes trace: nothing else there has them. A descriptor that names a voter that is down, or more
@@ -44928,13 +44934,14 @@ scenario still asks for `done` by itself.
 An operator that begins a move of a range has said how its last one there ended. If it has not, that is a
 violation at once, whatever it says later. A range makes one change at a time (D-029), so such an operator
 has given the first move up and told nobody. Without this rule the `done` of the second beginning would
-have closed the first, and the one lost word would have been the second's, at a run's end where nothing
-is judged. A first red control showed that. No operator of the scenarios does it: each waits for its
-move's end before it begins the next (`sim/ranges/registration.rs`, `Shape::Abandoned` in
-`sim/collection.rs`, `sim/move/retried.rs`). Where the operator's node has crashed in between, what runs
-there now may not know of the first move. It may begin at once, and the first move stays open under the
-bound until somebody says its end. A word from another node ends a move too, since a new rebalancer takes
-over what an old one began, and says of each how it ended (Q29).
+have closed the first, and the one lost word would have been the second's, at a run's end where nothing is
+judged. A first red control showed that. No operator of the scenarios does it: each waits for its move's
+end before it begins the next (`sim/ranges/registration.rs`, `Shape::Abandoned` in `sim/collection.rs`,
+`sim/move/retried.rs`). Where the operator's node has crashed in between, what runs there now may not know
+of the first move. It may begin at once, and the first move stays open under the bound until somebody says
+its end. A word from another node ends a move too, since a new rebalancer takes over what an old one
+began, and says of each how it ended (Q29). An operator is known by its node. Two on one node count as one
+here, so a run has at most one operator of a range on a node.
 
 **What it does not ask.** A run that ends inside the bound is not judged. A move that was given up and
 completes later is no violation.
@@ -44989,7 +44996,9 @@ The new row of the shard table costs 2,190 cpu s by its own weighing (run 518489
 - **#317 is not repaired.** If the leader goes on leading and the destination is gone, the operator traces
   `abandoned`, and the leader keeps the change under way. Another `begin` for the same destination is then
   `Unavailable`, since that node does not answer. One for another destination is traced `begun`, the leader
-  refuses it, and it is `abandoned` after the bound, until that leader stops leading.
+  refuses it, and it is `abandoned` after the bound, until that leader stops leading. If the first change
+  completes meanwhile and its new node leads, the second attempt has not that node's address. It then hears
+  no leader and says no end, and the bound names it, rightly (#399).
 - The sweep draws no move yet. That a move without an end has a range that no majority can lead is for the
   sweep to ask, by the rule of its own that its other checks about time use.
 - A slow disk is no fault of the bound's.
@@ -45007,7 +45016,8 @@ The new row of the shard table costs 2,190 cpu s by its own weighing (run 518489
 | each move needs a word of its own | `each_move_that_was_begun_needs_a_word_of_its_own` | (the end goes by the range alone) |
 | the time runs from the last fault that touched the move | `the_time_runs_from_the_last_fault_that_touched_the_move` | a fault does not start it anew; any fault does |
 | it stands still while no leader can answer | `the_time_stands_still_while_no_leader_can_answer` | it never does; the voters that the move ends with are not asked |
-| it stands still while too few can vote, and a record of that starts no time anew | `the_time_stands_still_while_too_few_can_vote` | a node with a refused store votes; a replica in quarantine votes; the operator's own voter counts whatever it is; such a record starts the time anew |
+| it stands still while too few can vote, and a record of that starts no time anew | `the_time_stands_still_while_too_few_can_vote` | a node with a refused store votes; a replica in quarantine votes; a replica that was removed votes; the operator's own voter counts whatever it is; such a record starts the time anew |
+| it stands still while a destination that may lead is not heard | `the_time_stands_still_while_a_destination_that_may_lead_is_not_heard` | the destination's link is not asked; one that no voter can follow counts too |
 | the checker asks the bound, the verdict of the scenario has both layers | `a_retried_moves_check_asks_both_layers_and_the_bound` | the checker does not feed the bound |
 | the scenario is what it says | `a_run_that_lacks_a_part_says_which` | the leader crashes after the joint entry |
 | the move is given up, begun again and done on every seed; `MoveNeverRetried` is caught by the bound alone on every seed of a tenth | `a_move_whose_leader_crashed_is_given_up_and_begun_again` | the variant is without effect |

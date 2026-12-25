@@ -5,8 +5,8 @@
 //! The operator learns how a move stands from the range's leader alone. So its time does not run
 //! while it could reach none. Whether it could is read off the simulator's records of crashes,
 //! pauses and links, and never off a node's word that it leads. A node that said so wrongly would
-//! excuse the operator, or blame it. Who can vote is read off the nodes' records of a refused store
-//! and of a replica in quarantine, as the other checks about time read it.
+//! excuse the operator, or blame it. Who can vote is read off the nodes' records of a refused store,
+//! of a replica in quarantine and of one removed, as the other checks about time read it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -59,6 +59,8 @@ pub(super) struct MoveBound {
     quarantined: BTreeSet<(u64, u64)>,
     /// The replicas that their nodes made since their store was last refused, and did not remove.
     made: BTreeSet<(u64, u64)>,
+    /// The replicas that their nodes removed and do not hold again.
+    removed: BTreeSet<(u64, u64)>,
     open: Vec<Open>,
     /// The longest that a move took of its bound, and how many ended.
     pub(super) ended: (Duration, usize),
@@ -123,7 +125,7 @@ impl MoveBound {
     /// A record that says who can vote. It lets the time of a move stand still, or run again, and
     /// starts none anew that runs.
     fn voices(&mut self, record: &TraceRecord) {
-        let on = record.node.map(id);
+        let here = |range: &u64| record.node.map(|node| (*range, id(node)));
         match &record.event {
             TraceEvent::RaftRefused { server, .. } => {
                 self.refused.insert(*server);
@@ -133,12 +135,18 @@ impl MoveBound {
                 self.quarantined.insert((*range, *server));
             }
             TraceEvent::RangeCreated { range, .. } => {
-                self.made.extend(on.map(|node| (*range, node)));
+                self.made.extend(here(range));
+                self.removed.retain(|replica| here(range) != Some(*replica));
+            }
+            // The node holds it, whatever became of its `RangeCreated`: a crash can cut that record.
+            TraceEvent::RaftRecovered { server, range, .. } => {
+                self.removed.remove(&(*range, *server));
             }
             TraceEvent::RangeRemoved { range, .. } => {
-                let gone = |replica: &(u64, u64)| on == Some(replica.1) && replica.0 == *range;
-                self.made.retain(|replica| !gone(replica));
-                self.quarantined.retain(|replica| !gone(replica));
+                self.made.retain(|replica| here(range) != Some(*replica));
+                self.quarantined
+                    .retain(|replica| here(range) != Some(*replica));
+                self.removed.extend(here(range));
             }
             _ => return,
         }
@@ -274,18 +282,23 @@ impl MoveBound {
 
     /// Whether `node` is up and helps to elect a leader of `range`. A replica in quarantine votes
     /// for nobody as long as it exists (D-042, D-130). On a node whose store was refused that is
-    /// every replica, and until it is made anew there is none. `Report::electorates` in
-    /// `sim/raft.rs` reads the same at a run's end, for the other checks about time.
+    /// every replica, and until it is made anew there is none. Nor is there one that the node has
+    /// removed. `Report::electorates` in `sim/raft.rs` reads the same at a run's end, for the other
+    /// checks about time.
     fn votes(&self, range: u64, node: u64) -> bool {
         self.up(node)
             && !self.quarantined.contains(&(range, node))
+            && !self.removed.contains(&(range, node))
             && (!self.refused.contains(&node) || self.made.contains(&(range, node)))
     }
 
     /// Whether a leader that answers the operator has to come: the operator is up, a majority of the
     /// voters can elect one, and of the voters that the move ends with, and no link among all of
     /// these has a fault. A voter that is cut off counts as such a fault, since it may be the leader
-    /// that the others still follow. One that cannot vote does not lead, and is left out.
+    /// that the others still follow. One that cannot vote does not lead, and is left out. The
+    /// destination may lead too, once the change is made. So its link to the operator counts as long
+    /// as a voter that stays is in contact with it. One that is cut off from all of them leads
+    /// nobody, and the operator has to say that the move came to nothing (#317).
     fn reaches(&self, open: &Open) -> bool {
         let able = |node: &u64| self.votes(open.range, *node);
         let voters: BTreeSet<u64> = open.voters.iter().copied().filter(able).collect();
@@ -301,11 +314,15 @@ impl MoveBound {
             more.insert(open.to);
             usize::from(able(&open.to) && whole(&more))
         };
+        let pair = |a: u64, b: u64| whole(&BTreeSet::from([a, b]));
+        let follows = |node: &u64| *node != open.from && pair(*node, open.to);
+        let may_lead = able(&open.to) && voters.iter().any(follows);
         let mut core = voters.clone();
         core.extend(open.operator);
         open.operator.is_none_or(|node| self.up(node))
             && 2 * voters.len() > open.voters.len()
             && 2 * (stay + with_the_new(&core)) > open.voters.len()
             && whole(&core)
+            && (!may_lead || open.operator.is_none_or(|node| pair(node, open.to)))
     }
 }
