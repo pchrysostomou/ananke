@@ -4,9 +4,12 @@
 //! One frame is `kind: u8 | from: u64 | term: u64 | fields`, everything little-endian,
 //! entries as `count: u32` then per entry `term: u64 | index: u64 | payload`, a payload
 //! as `tag: u8` then, for a command, `len: u32 | bytes`, and for a configuration the
-//! voter, new-voter and learner lists as `count: u32 | ids`. A frame that does not
-//! decode is a dropped message, never a panic.
+//! voter, new-voter and learner lists as `count: u32 | ids`. A configuration that carries
+//! its voters' addresses has a tag of its own and then `count: u32`, and per address
+//! `id: u64 | len: u32 | bytes`. A frame that does not decode is a dropped message, never a
+//! panic.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -38,7 +41,8 @@ pub enum Message {
     },
     /// Figure 2's RequestVote. With `transfer` set the leader asked for this
     /// election (thesis §3.10), and a follower that has heard from its leader votes
-    /// anyway.
+    /// anyway. The mark is for that one election: the candidate's next one carries none
+    /// (D-215).
     RequestVote {
         /// The candidate's term.
         term: Term,
@@ -73,12 +77,24 @@ pub enum Message {
         /// from, and what tells a read-index round which acknowledgements came
         /// after the read (RAFT.md §1). The server stamps it on the way out.
         sent: u64,
+        /// Whether the receiver's loss is settled (RAFT.md §1): this leader heard its
+        /// re-seeded mark, appended a fence after that, and committed the fence without it.
+        /// The receiver keeps the word beside its quarantine mark, and its answers carry
+        /// the re-seeded mark no more.
+        ///
+        /// It is carried in the frame's kind and not in a byte of its own: an append that
+        /// says so has the same body and the same length as one that does not. Only a
+        /// follower that sets the mark is ever sent one.
+        // D-212: a re-seeded follower counts behind a fence.
+        settled: bool,
     },
     /// The answer to AppendEntries. `prev_index` is the request's, so the leader
     /// can tell a rejection of its outstanding probe from a stale one; `match_index`
     /// is `prev_index` plus the entries stored, moirae's deviation D1; `hint` is
     /// where the leader should resume after a rejection: the follower's last index
-    /// plus one, or the first index of the term that conflicted.
+    /// plus one, or the first index of the term that conflicted. That is an index of the
+    /// log, so it is 1 at least. A rejection with a `hint` of 0 is another answer: the
+    /// append was of an earlier term ([`Message::answers_an_earlier_term`]).
     AppendEntriesResponse {
         /// The responder's current term.
         term: Term,
@@ -89,6 +105,7 @@ pub enum Message {
         /// See above.
         match_index: Index,
         /// See above.
+        // D-215: a rejection with a hint of 0 answers an append of an earlier term.
         hint: Index,
         /// The request's `sent`, echoed.
         echo: u64,
@@ -117,6 +134,17 @@ pub enum Message {
         /// a response frame is the length it always was.
         // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
         refused: bool,
+        /// Whether the answerer runs on a store that a **re-seed** built and that no leader
+        /// has told that its loss is settled (RAFT.md §1). The store it lost may have voted
+        /// for a candidate that has not taken office yet. So a leader that sees this appends
+        /// a fence, and counts the answerer in no majority before the fence is committed.
+        ///
+        /// `refused` says that nothing of the log is there yet, and it ends with the first
+        /// entry or snapshot. This one stays until a leader has settled the loss, and it
+        /// comes with successes too. A placeholder on a node that never lost an engine sets
+        /// `refused` and not this. It rides in the byte of `success` and `refused`.
+        // D-212: a re-seeded follower counts behind a fence.
+        reseeded: bool,
     },
     /// The leader asks the receiver to start an election at once, without a
     /// pre-vote (thesis §3.10, leadership transfer).
@@ -212,6 +240,11 @@ pub enum SnapshotStatus {
     /// split or merge, since only a newer snapshot can stop overlapping, and otherwise
     /// from the same checkpoint, since the overlap is the receiver's to clear.
     ///
+    /// A receiver that has left the range answers the same to a checkpoint from before that,
+    /// whatever its span (SHARD.md §7). The sender does with it what it does with an overlap,
+    /// and its fresh take is what ends it, so the two share a status. The receiver's own trace
+    /// says which of them it was.
+    ///
     /// A status of its own for the reason [`Waiting`](SnapshotStatus::Waiting) is one:
     /// the checkpoint is sound, so counting the refusal against RAFT.md:210-212's restart
     /// bound would declare it unusable and force a retake that cannot help (#177). The
@@ -219,6 +252,7 @@ pub enum SnapshotStatus {
     /// were it to hear one, ends the stream with no retake and no wait, and its core asks
     /// again at its next replication (`node.rs`). That arm is reached by no run.
     // D-110: the overlap rule's refusal is its own status.
+    // D-211: and a checkpoint's from before the receiver's removal.
     Overlaps,
 }
 
@@ -290,13 +324,37 @@ impl Message {
         }
     }
 
+    /// Whether this answers an append of an earlier term than the answer's own: the responder was
+    /// in a later term when the append came, refused it for that, and told its term. A `hint`
+    /// of 0 on a rejection means this and nothing else. Whoever refuses an append of its own
+    /// term says where to resume, which is 1 at least: a follower whose log does not fit, a
+    /// refused server, and a node that holds no replica of the range (RAFT.md §3; D-180).
+    ///
+    /// If such an answer is in the term of a leader, that server led before, in an earlier term,
+    /// and maybe in a process that has ended. The leader takes nothing from it (RAFT.md §1).
+    // D-215: a leader takes nothing from an answer to an append of an earlier term.
+    #[must_use]
+    pub fn answers_an_earlier_term(&self) -> bool {
+        matches!(
+            self,
+            Message::AppendEntriesResponse {
+                success: false,
+                hint: 0,
+                ..
+            }
+        )
+    }
+
     fn tag(&self) -> u8 {
         match self {
             Message::PreVote { .. } => 1,
             Message::PreVoteResponse { .. } => 2,
             Message::RequestVote { .. } => 3,
             Message::RequestVoteResponse { .. } => 4,
-            Message::AppendEntries { .. } => 5,
+            Message::AppendEntries { settled: false, .. } => 5,
+            // D-212: the same body as kind 5, from a leader that has settled the receiver's
+            // loss.
+            Message::AppendEntries { settled: true, .. } => 10,
             Message::AppendEntriesResponse { .. } => 6,
             Message::TimeoutNow { .. } => 7,
             Message::InstallSnapshot { .. } => 8,
@@ -338,6 +396,11 @@ fn get_ids(rest: &mut Bytes) -> io::Result<Vec<ServerId>> {
 
 /// Appends a payload's wire form: a tag, then a command's bytes or a configuration's
 /// lists. Shared with the store, which keeps entries under the same form.
+///
+/// A configuration that carries addresses has a tag of its own, and its addresses come
+/// after the lists. One that carries none keeps the tag and the bytes that it had before
+/// there were any, so each configuration has one form only.
+// D-NNN: a configuration carries its voters' addresses.
 pub(crate) fn put_payload(out: &mut BytesMut, payload: &Payload) {
     match payload {
         Payload::Noop => out.put_u8(0),
@@ -347,7 +410,7 @@ pub(crate) fn put_payload(out: &mut BytesMut, payload: &Payload) {
             out.put_slice(bytes);
         }
         Payload::Config(config) => {
-            out.put_u8(2);
+            out.put_u8(if config.addresses.is_empty() { 2 } else { 3 });
             put_ids(out, &config.voters);
             match &config.new_voters {
                 Some(new) => {
@@ -357,8 +420,56 @@ pub(crate) fn put_payload(out: &mut BytesMut, payload: &Payload) {
                 None => out.put_u8(0),
             }
             put_ids(out, &config.learners);
+            if !config.addresses.is_empty() {
+                put_addresses(out, &config.addresses);
+            }
         }
     }
+}
+
+/// Appends a count, and each server's id with the length and the bytes of its address,
+/// in the order of the ids.
+// D-NNN
+fn put_addresses(out: &mut BytesMut, addresses: &BTreeMap<ServerId, Bytes>) {
+    out.put_u32_le(u32::try_from(addresses.len()).expect("member count fits u32"));
+    for (server, address) in addresses {
+        out.put_u64_le(server.0);
+        out.put_u32_le(u32::try_from(address.len()).expect("an address fits u32"));
+        out.put_slice(address);
+    }
+}
+
+/// Parses the addresses that [`put_addresses`] wrote. It writes none for a configuration
+/// without any, and one for each server in order, so anything else is malformed.
+// D-NNN
+fn get_addresses(rest: &mut Bytes) -> io::Result<BTreeMap<ServerId, Bytes>> {
+    if rest.len() < 4 {
+        return Err(bad("address list torn"));
+    }
+    let count = rest.get_u32_le();
+    if count == 0 {
+        return Err(bad("address list empty"));
+    }
+    let mut addresses = BTreeMap::new();
+    for _ in 0..count {
+        if rest.len() < 12 {
+            return Err(bad("address torn"));
+        }
+        let server = ServerId(rest.get_u64_le());
+        let len = rest.get_u32_le() as usize;
+        if rest.len() < len {
+            return Err(bad("address torn"));
+        }
+        if addresses
+            .last_key_value()
+            .is_some_and(|(last, _)| *last >= server)
+        {
+            return Err(bad("address list out of order"));
+        }
+        // A copy, because a configuration outlives the frame that brought it.
+        addresses.insert(server, Bytes::copy_from_slice(&rest.split_to(len)));
+    }
+    Ok(addresses)
 }
 
 /// Parses a payload written by [`put_payload`].
@@ -378,7 +489,7 @@ pub(crate) fn get_payload(rest: &mut Bytes) -> io::Result<Payload> {
             }
             Payload::Command(rest.split_to(len))
         }
-        2 => {
+        tag @ (2 | 3) => {
             let voters = get_ids(rest)?;
             if rest.is_empty() {
                 return Err(bad("configuration torn"));
@@ -389,10 +500,15 @@ pub(crate) fn get_payload(rest: &mut Bytes) -> io::Result<Payload> {
                 _ => return Err(bad("configuration malformed")),
             };
             let learners = get_ids(rest)?;
+            let addresses = match tag {
+                2 => BTreeMap::new(),
+                _ => get_addresses(rest)?,
+            };
             Payload::Config(Configuration {
                 voters,
                 new_voters,
                 learners,
+                addresses,
             })
         }
         _ => return Err(bad("payload malformed")),
@@ -485,9 +601,10 @@ impl Frame {
                 local,
                 incarnation,
                 refused,
+                reseeded,
                 ..
             } => {
-                out.put_u8(answer_byte(*success, *refused));
+                out.put_u8(answer_byte(*success, *refused, *reseeded));
                 out.put_u64_le(*prev_index);
                 out.put_u64_le(*match_index);
                 out.put_u64_le(*hint);
@@ -607,7 +724,7 @@ impl Frame {
                     Message::RequestVoteResponse { term, granted }
                 }
             }
-            5 => {
+            5 | 10 => {
                 let prev_index = u64_field(&mut bytes)?;
                 let prev_term = u64_field(&mut bytes)?;
                 let commit = u64_field(&mut bytes)?;
@@ -620,13 +737,14 @@ impl Frame {
                     entries,
                     commit,
                     sent,
+                    settled: tag == 10,
                 }
             }
             6 => {
                 if bytes.is_empty() {
                     return Err(bad("frame torn"));
                 }
-                let (success, refused) = answer_of(bytes.get_u8())?;
+                let (success, refused, reseeded) = answer_of(bytes.get_u8())?;
                 let prev_index = u64_field(&mut bytes)?;
                 let match_index = u64_field(&mut bytes)?;
                 let hint = u64_field(&mut bytes)?;
@@ -643,6 +761,7 @@ impl Frame {
                     local,
                     incarnation,
                     refused,
+                    reseeded,
                 }
             }
             8 => {
@@ -705,27 +824,30 @@ fn int(v: u64) -> Json {
 }
 
 /// The one byte an [`Message::AppendEntriesResponse`] spends on what kind of answer
-/// it is: bit 0 is `success`, bit 1 the refused mark (D-049). One byte and not two,
-/// so that adding the mark leaves every response frame exactly the length it was —
+/// it is: bit 0 is `success`, bit 1 the refused mark (D-049), bit 2 the re-seeded mark
+/// (D-212). One byte and not three, so that a mark leaves every response frame exactly the
+/// length it was —
 /// the simulator drains a link at a modelled rate and bounds an outbox in bytes
 /// (D-056, D-072), so a frame that grew by one byte would move schedules on seeds
-/// that have nothing to do with this rule.
+/// that have nothing to do with these rules.
 // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
-fn answer_byte(success: bool, refused: bool) -> u8 {
-    u8::from(success) | (u8::from(refused) << 1)
+// D-212: a re-seeded follower counts behind a fence.
+fn answer_byte(success: bool, refused: bool, reseeded: bool) -> u8 {
+    u8::from(success) | (u8::from(refused) << 1) | (u8::from(reseeded) << 2)
 }
 
-/// The inverse of [`answer_byte`]. A byte claiming both success and the refused mark
-/// is malformed: a refused server holds nothing of the log, so nothing ever fits in
-/// it, and a frame saying otherwise is not one this codec produced.
+/// The inverse of [`answer_byte`]: `success`, `refused` and `reseeded`. A byte claiming
+/// both success and the refused mark is malformed: a refused server holds nothing of the
+/// log, so nothing ever fits in it, and a frame saying otherwise is not one this codec
+/// produced. So is a byte with any other bit.
 // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
-fn answer_of(byte: u8) -> io::Result<(bool, bool)> {
-    match byte {
-        0 => Ok((false, false)),
-        1 => Ok((true, false)),
-        2 => Ok((false, true)),
-        _ => Err(bad("frame malformed")),
+// D-212: a re-seeded follower counts behind a fence.
+fn answer_of(byte: u8) -> io::Result<(bool, bool, bool)> {
+    let (success, refused, reseeded) = (byte & 1 != 0, byte & 2 != 0, byte & 4 != 0);
+    if byte > 7 || (success && refused) {
+        return Err(bad("frame malformed"));
     }
+    Ok((success, refused, reseeded))
 }
 
 /// The studio's view of a frame: an object whose `type` is `raft.<kind>`, with the
@@ -775,6 +897,7 @@ pub fn studio(payload: &[u8]) -> Json {
             prev_index,
             entries,
             commit,
+            settled,
             ..
         } => {
             fields.push(("prevIndex", int(*prev_index)));
@@ -784,6 +907,11 @@ pub fn studio(payload: &[u8]) -> Json {
                 fields.push(("lastIndex", int(last.index)));
             }
             fields.push(("commit", int(*commit)));
+            // Carried only when set, as `refused` and `reseeded` are below.
+            // D-212: a re-seeded follower counts behind a fence.
+            if *settled {
+                fields.push(("settled", Json::Bool(true)));
+            }
         }
         Message::AppendEntriesResponse {
             success,
@@ -792,6 +920,7 @@ pub fn studio(payload: &[u8]) -> Json {
             hint,
             incarnation,
             refused,
+            reseeded,
             ..
         } => {
             fields.push(("success", Json::Bool(*success)));
@@ -804,6 +933,10 @@ pub fn studio(payload: &[u8]) -> Json {
             // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
             if *refused {
                 fields.push(("refused", Json::Bool(true)));
+            }
+            // D-212: a re-seeded follower counts behind a fence.
+            if *reseeded {
+                fields.push(("reseeded", Json::Bool(true)));
             }
         }
         Message::InstallSnapshot {
@@ -892,11 +1025,13 @@ mod tests {
                             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
                             new_voters: Some(vec![ServerId(2), ServerId(3), ServerId(4)]),
                             learners: vec![ServerId(4)],
+                            addresses: BTreeMap::new(),
                         }),
                     },
                 ],
                 commit: 6,
                 sent: 123_456_789,
+                settled: false,
             },
             Message::AppendEntriesResponse {
                 term: 3,
@@ -908,6 +1043,7 @@ mod tests {
                 local: 987_654_321,
                 incarnation: 4,
                 refused: false,
+                reseeded: false,
             },
             // The refused server's rejection, the answer D-049's rule is about: the
             // same shape with the mark set, so the round trip covers both values of
@@ -923,6 +1059,7 @@ mod tests {
                 local: 987_654_321,
                 incarnation: 4,
                 refused: true,
+                reseeded: false,
             },
             Message::InstallSnapshot {
                 term: 3,
@@ -1026,6 +1163,201 @@ mod tests {
         .to_vec();
         bytes[0] = 9;
         assert!(Frame::decode(Bytes::from(bytes)).is_err());
+    }
+
+    fn configuration(addresses: &[(u64, &'static [u8])]) -> Payload {
+        let carried = addresses.iter();
+        Payload::Config(Configuration {
+            voters: vec![ServerId(1), ServerId(4)],
+            new_voters: Some(vec![ServerId(5)]),
+            learners: vec![ServerId(6)],
+            addresses: carried
+                .map(|&(server, address)| (ServerId(server), Bytes::from_static(address)))
+                .collect(),
+        })
+    }
+
+    /// The bytes of a configuration, by hand, where it carries no address and where it
+    /// carries two. The first are those of every build of the store format so far, so a store
+    /// and a group without a joined voter read and write what they did. The second have the
+    /// same lists under another tag, and the addresses after them.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_configuration_without_addresses_keeps_its_bytes() {
+        let encoded = |payload: &Payload| -> Vec<u8> {
+            let mut out = BytesMut::new();
+            put_payload(&mut out, payload);
+            out.to_vec()
+        };
+        let id = |n: u64| n.to_le_bytes().to_vec();
+        let lists = [
+            vec![2, 0, 0, 0],
+            id(1),
+            id(4),
+            vec![1, 1, 0, 0, 0],
+            id(5),
+            vec![1, 0, 0, 0],
+            id(6),
+        ]
+        .concat();
+        let plain = [vec![2], lists.clone()].concat();
+        assert_eq!(encoded(&configuration(&[])), plain);
+
+        let two = configuration(&[(4, b"a:1"), (5, b"bc:2")]);
+        let carried = [
+            vec![3],
+            lists.clone(),
+            vec![2, 0, 0, 0],
+            id(4),
+            vec![3, 0, 0, 0],
+            b"a:1".to_vec(),
+            id(5),
+            vec![4, 0, 0, 0],
+            b"bc:2".to_vec(),
+        ]
+        .concat();
+        assert_eq!(encoded(&two), carried);
+        assert_ne!(two.hash(), configuration(&[]).hash(), "the hash feels them");
+        assert_ne!(
+            two.hash(),
+            configuration(&[(4, b"a:1"), (5, b"bc:3")]).hash()
+        );
+
+        for (payload, bytes) in [(configuration(&[]), &plain), (two, &carried)] {
+            let mut rest = Bytes::from(bytes.clone());
+            assert_eq!(get_payload(&mut rest).expect("whole"), payload);
+            assert!(rest.is_empty());
+            for cut in 0..bytes.len() {
+                let torn = get_payload(&mut Bytes::from(bytes[..cut].to_vec()));
+                assert!(torn.is_err(), "cut at {cut}");
+            }
+        }
+        // The tag that says there are addresses, with none; and two that are out of order.
+        let none = [vec![3], lists.clone(), vec![0; 4]].concat();
+        let twice = [
+            vec![3],
+            lists,
+            vec![2, 0, 0, 0],
+            id(5),
+            vec![0; 4],
+            id(5),
+            vec![0; 4],
+        ]
+        .concat();
+        for malformed in [none, twice] {
+            assert!(get_payload(&mut Bytes::from(malformed)).is_err());
+        }
+    }
+
+    fn append_saying(settled: bool) -> Message {
+        let mut message = every_kind()
+            .into_iter()
+            .find(|m| matches!(m, Message::AppendEntries { .. }))
+            .expect("an AppendEntries");
+        let Message::AppendEntries { settled: says, .. } = &mut message else {
+            unreachable!("found above");
+        };
+        *says = settled;
+        message
+    }
+
+    fn answer(success: bool, refused: bool, reseeded: bool) -> Message {
+        Message::AppendEntriesResponse {
+            term: 3,
+            success,
+            prev_index: 9,
+            match_index: 0,
+            hint: 1,
+            echo: 0,
+            local: 987_654_321,
+            incarnation: 4,
+            refused,
+            reseeded,
+        }
+    }
+
+    fn encoded(message: Message) -> Bytes {
+        Frame {
+            from: ServerId(2),
+            message,
+        }
+        .encode()
+    }
+
+    /// An append with the word that a loss is settled goes round, as one without it does. The
+    /// two differ in their first byte alone, the frame's kind, so no frame of a group without
+    /// a re-seed changes and none grows.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn an_append_with_the_word_is_the_same_frame_under_another_kind() {
+        let (plain, says) = (encoded(append_saying(false)), encoded(append_saying(true)));
+        assert_eq!((plain[0], says[0]), (5, 10));
+        assert_eq!(plain[1..], says[1..]);
+        for (bytes, settled) in [(plain, false), (says, true)] {
+            assert_eq!(
+                Frame::decode(bytes.clone()).unwrap().message,
+                append_saying(settled)
+            );
+            for cut in 1..bytes.len() {
+                assert!(Frame::decode(bytes.slice(..cut)).is_err(), "cut at {cut}");
+            }
+        }
+    }
+
+    /// The six answers there are, each with the two marks it can carry, go round in one byte.
+    /// A byte that claims success and the refused mark is no answer, with the re-seeded mark
+    /// or without it, and neither is one with a bit that means nothing.
+    // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn the_six_answers_go_round_in_one_byte_and_no_other_byte_is_one() {
+        let plain = encoded(answer(false, false, false));
+        // `kind | from | term`, and then the byte.
+        let at = 1 + 8 + 8;
+        let mut bytes_of_answers = Vec::new();
+        for (success, refused) in [(false, false), (true, false), (false, true)] {
+            for reseeded in [false, true] {
+                let bytes = encoded(answer(success, refused, reseeded));
+                assert_eq!(bytes.len(), plain.len());
+                assert_eq!(
+                    Frame::decode(bytes.clone()).unwrap().message,
+                    answer(success, refused, reseeded)
+                );
+                bytes_of_answers.push(bytes[at]);
+            }
+        }
+        assert_eq!(bytes_of_answers, [0, 4, 1, 5, 2, 6]);
+        for byte in 0..=u8::MAX {
+            let mut bytes = plain.to_vec();
+            bytes[at] = byte;
+            assert_eq!(
+                Frame::decode(Bytes::from(bytes)).is_ok(),
+                bytes_of_answers.contains(&byte),
+                "an answer's byte of {byte}"
+            );
+        }
+    }
+
+    /// The studio names the word and both marks where they are set, and says nothing where
+    /// they are not.
+    // D-212: a re-seeded follower counts behind a fence.
+    #[test]
+    fn the_studio_names_the_word_and_the_marks_only_where_they_are_set() {
+        let named = |message: Message| {
+            let Json::Object(fields) = studio(&encoded(message)) else {
+                panic!("an object")
+            };
+            ["settled", "refused", "reseeded"].map(|name| {
+                fields
+                    .iter()
+                    .any(|(k, v)| k == name && *v == Json::Bool(true))
+            })
+        };
+        assert_eq!(named(append_saying(false)), [false; 3]);
+        assert_eq!(named(append_saying(true)), [true, false, false]);
+        assert_eq!(named(answer(true, false, false)), [false; 3]);
+        assert_eq!(named(answer(true, false, true)), [false, false, true]);
+        assert_eq!(named(answer(false, true, true)), [false, true, true]);
     }
 
     #[test]
