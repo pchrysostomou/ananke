@@ -491,6 +491,39 @@ impl Report {
                  {times} times: a replica that an install made was lost again"
             ));
         }
+        // (d) The replica whose mark drew the crash comes back refused, and is re-seeded after
+        //     the restart. Its first half is asked here, before the next sentence of (a): a
+        //     replica that lost its mark comes back as a first start, and on most seeds no
+        //     append reaches it then, so (a) took 34 of the 48 catches of `ReseedMarkNotSynced`
+        //     on a hundred seeds and said nothing of the mark (D-NNN).
+        let marked = self
+            .arm
+            .marked
+            .ok_or_else(|| format!("seed {seed}: (d) the arm fired without recording its range"))?;
+        let after: Vec<(u64, RecoveredAs)> = read
+            .restatements
+            .iter()
+            .filter(|(at, _, _)| *at >= self.arm.crashed_after)
+            .map(|(_, range, state)| (*range, *state))
+            .collect();
+        if after.is_empty() {
+            return Err(format!(
+                "seed {seed}: (d) node {VICTIM} restated no replica after the arm's \
+                 crash: it was crashed and never came back"
+            ));
+        }
+        let state = after
+            .iter()
+            .find(|(range, _)| *range == marked)
+            .map(|(_, state)| *state);
+        if state != Some(RecoveredAs::Refused) {
+            return Err(format!(
+                "seed {seed}: (d) range {marked}, whose refused mark drew the crash, \
+                 restated as {state:?} and not `Refused`. A replica whose mark did not \
+                 survive the crash opens fresh — term 0, no vote, incarnation 1 — and \
+                 votes from then on (D-035, D-067)"
+            ));
+        }
         // And the two system ranges rebuilt by the log from its first entry, with
         // nothing streamed and nothing installed: their leaders compacted nothing
         // (D-096; [`Self::log_ranges`]).
@@ -652,34 +685,24 @@ impl Report {
             ));
         }
 
-        // (d) The replica whose mark drew the crash comes back refused, and is
-        //     re-seeded after the restart.
-        let marked = self
-            .arm
-            .marked
-            .ok_or_else(|| format!("seed {seed}: (d) the arm fired without recording its range"))?;
-        let after: Vec<(u64, RecoveredAs)> = read
+        // (d) The rest of it; its sentence on the mark stands in (a), before what a lost mark does.
+        // D-NNN: and the user range whose install wrote the mark that drew the second crash
+        // comes back with that mark, off the disk, as the start states it. Before the next
+        // sentence, which asks less and of every range.
+        let installed = self.install_arm.marked.ok_or_else(|| {
+            format!("seed {seed}: (d) the second crash fired without recording its range")
+        })?;
+        let state = read
             .restatements
             .iter()
-            .filter(|(at, _, _)| *at >= self.arm.crashed_after)
-            .map(|(_, range, state)| (*range, *state))
-            .collect();
-        if after.is_empty() {
+            .find(|(at, range, _)| *at >= self.install_arm.crashed_after && *range == installed)
+            .map(|(_, _, state)| *state);
+        if state != Some(RecoveredAs::Quarantined) {
             return Err(format!(
-                "seed {seed}: (d) node {VICTIM} restated no replica after the arm's \
-                 crash: it was crashed and never came back"
-            ));
-        }
-        let state = after
-            .iter()
-            .find(|(range, _)| *range == marked)
-            .map(|(_, state)| *state);
-        if state != Some(RecoveredAs::Refused) {
-            return Err(format!(
-                "seed {seed}: (d) range {marked}, whose refused mark drew the crash, \
-                 restated as {state:?} and not `Refused`. A replica whose mark did not \
-                 survive the crash opens fresh — term 0, no vote, incarnation 1 — and \
-                 votes from then on (D-035, D-067)"
+                "seed {seed}: (d) range {installed}, whose install had made its replica with the \
+                 refused mark when the node crashed, restated as {state:?} and not \
+                 `Quarantined`: the mark is not in what the install left on the disk (D-035, \
+                 D-109)"
             ));
         }
         // Every other replica of a node refused whole restates refused or quarantined
@@ -718,24 +741,6 @@ impl Report {
                 "seed {seed}: (d) range {range} was installed at record {at}, before the arm's \
                  crash at record {}",
                 self.arm.crashed_after
-            ));
-        }
-        // D-NNN: and the user range whose install wrote the mark that drew the second crash
-        // comes back with that mark, off the disk, as the start states it.
-        let installed = self.install_arm.marked.ok_or_else(|| {
-            format!("seed {seed}: (d) the second crash fired without recording its range")
-        })?;
-        let state = read
-            .restatements
-            .iter()
-            .find(|(at, range, _)| *at >= self.install_arm.crashed_after && *range == installed)
-            .map(|(_, _, state)| *state);
-        if state != Some(RecoveredAs::Quarantined) {
-            return Err(format!(
-                "seed {seed}: (d) range {installed}, whose install had made its replica with the \
-                 refused mark when the node crashed, restated as {state:?} and not \
-                 `Quarantined`: the mark is not in what the install left on the disk (D-035, \
-                 D-109)"
             ));
         }
 

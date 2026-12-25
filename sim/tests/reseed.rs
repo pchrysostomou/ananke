@@ -237,7 +237,8 @@ fn the_shape_reaches_its_situation_and_says_what_it_saw() {
 /// What a crash keeps of an unsynced write is the disk's draw, so the mark survives on
 /// some seeds and not on others; where it does not, the replica opens fresh — no mark, no
 /// quarantine, incarnation 1 — and (d) sees it restate as `Neither` where it must restate
-/// as `Refused`. Measured at 48 % of a hundred seeds, so the catch is asserted at every
+/// as `Refused`. Measured at 48 % of a hundred seeds, before D-NNN and since: range 1 comes back
+/// as `Neither` on the 48 and as `Refused` on the other 52. So the catch is asserted at every
 /// tier. The rate depends on the arm landing on the mark's own trace event, before
 /// anything else syncs the new engine's log (D-067): with an audit of the refused
 /// directory in front of the crash it falls to 1 %, which is why that audit is taken
@@ -245,7 +246,7 @@ fn the_shape_reaches_its_situation_and_says_what_it_saw() {
 #[test]
 fn a_refused_mark_written_unsynced_is_caught() {
     let whys = caught(NodeVariant::ReseedMarkNotSynced, HIGH_RATE_SHARE);
-    // D-NNN: by (d) and in its own words, and not only by what the replica then answers.
+    // D-NNN: every catch by (d) and in its own words, and none by what the replica then does.
     let by_d = whys
         .iter()
         .filter(|(_, why)| why.contains("(d)") && why.contains("Neither"))
@@ -254,7 +255,7 @@ fn a_refused_mark_written_unsynced_is_caught() {
         "ReseedMarkNotSynced: (d) names {by_d} of the {} catches",
         whys.len()
     );
-    assert!(by_d > 0, "(d) names no lost mark: {whys:?}");
+    assert_eq!(by_d, whys.len(), "(d) names every lost mark: {whys:?}");
 }
 
 /// A follower's compaction record queued nowhere.
