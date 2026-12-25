@@ -21,7 +21,7 @@
 //!
 //! A frame that takes answers back to the sender of a request, for want of a route, names the
 //! server that it is for: its `version` is [`VERSION_FOR_ONE`], and `to`, 8 bytes, stands
-//! between that and `count` (SHARD.md §5; D-224). The node drops one that names another server.
+//! between that and `count` (SHARD.md §5; D-NNN). The node drops one that names another server.
 //!
 //! A frame that does not decode is a dropped message, never a panic. Framing and
 //! content are refused separately, because they say different things. Framing that
@@ -50,7 +50,7 @@ use crate::range::RangeId;
 pub const VERSION: u8 = 1;
 
 /// The first byte of a frame that names the server it is for ([`Builder::for_one`]).
-// D-224: an answer without a route goes back to its request's sender.
+// D-NNN: an answer without a route goes back to its request's sender.
 pub const VERSION_FOR_ONE: u8 = 2;
 
 /// The bytes a frame costs before its first message: the version and the count.
@@ -102,7 +102,7 @@ impl Builder {
 
     /// An empty frame for `to` alone, for the answers that go back to where a request came
     /// from. Any server can be at such an address, and one that is not `to` drops the frame.
-    // D-224: an answer without a route goes back to its request's sender.
+    // D-NNN: an answer without a route goes back to its request's sender.
     pub(crate) fn for_one(cap: usize, to: ServerId) -> Self {
         let mut out = BytesMut::with_capacity(HEADER_LEN + 8);
         out.put_u8(VERSION_FOR_ONE);
@@ -219,8 +219,8 @@ pub struct Tagged {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decoded {
     /// The server that the frame is for, where it names one: answers that went back to the
-    /// sender of a request (SHARD.md §5; D-224). Another server drops them.
-    // D-224
+    /// sender of a request (SHARD.md §5; D-NNN). Another server drops them.
+    // D-NNN
     pub to: Option<ServerId>,
     /// The messages this node could read, in the order the frame carries them.
     pub messages: Vec<Tagged>,
@@ -229,7 +229,7 @@ pub struct Decoded {
 }
 
 /// The server that `frame`, whose framing parses, names as the one it is for.
-// D-224
+// D-NNN
 fn named(frame: &Bytes) -> Option<ServerId> {
     let to = frame.strip_prefix(&[VERSION_FOR_ONE])?.first_chunk()?;
     Some(ServerId(u64::from_le_bytes(*to)))
@@ -252,7 +252,7 @@ pub fn slices(frame: &Bytes) -> io::Result<Vec<(RangeId, Bytes)>> {
     }
     match rest.get_u8() {
         VERSION => {}
-        // D-224: the server that the frame is for.
+        // D-NNN: the server that the frame is for.
         VERSION_FOR_ONE if rest.len() >= 8 + 4 => rest.advance(8),
         VERSION_FOR_ONE => return Err(bad("batch frame too short")),
         _ => return Err(bad("unknown batch frame version")),
@@ -424,7 +424,10 @@ mod tests {
     }
 
     fn built(messages: &[(RangeId, Frame)]) -> Bytes {
-        let mut builder = Builder::new(ananke_env::MAX_FRAME_LEN);
+        built_in(Builder::new(ananke_env::MAX_FRAME_LEN), messages)
+    }
+
+    fn built_in(mut builder: Builder, messages: &[(RangeId, Frame)]) -> Bytes {
         for (range, frame) in messages {
             let encoded = frame.encode();
             assert!(builder.fits(encoded.len()));
@@ -481,6 +484,26 @@ mod tests {
         );
     }
 
+    /// A frame for one server names it, and carries its messages as the other frames do. The 8
+    /// bytes more are charged to its first message, so its bytes are charged exactly too.
+    // D-NNN: an answer without a route goes back to its request's sender.
+    #[test]
+    fn a_frame_for_one_server_names_it_and_its_bytes_are_charged_exactly() {
+        let sent = [(RangeId(2), response(3)), (RangeId(9), response(4))];
+        assert_eq!(decode(&built(&sent)).expect("a frame").to, None);
+        let builder = Builder::for_one(ananke_env::MAX_FRAME_LEN, ServerId(7));
+        assert!(builder.is_empty());
+        let frame = built_in(builder, &sent);
+        assert_eq!(frame.len(), built(&sent).len() + 8);
+        let decoded = decode(&frame).expect("a frame this crate wrote");
+        assert_eq!((decoded.to, decoded.malformed), (Some(ServerId(7)), 0));
+        let read = decoded.messages.iter();
+        let read: Vec<_> = read.map(|t| (t.range, t.frame.clone())).collect();
+        assert_eq!(read, sent);
+        let charged: usize = decoded.messages.iter().map(|t| t.bytes).sum();
+        assert_eq!(charged, frame.len());
+    }
+
     /// A range id and a sender are both `u64` and lie next to each other on the wire;
     /// this frame has them different and crossing, so reading either at the other's
     /// offset is caught.
@@ -498,18 +521,23 @@ mod tests {
     /// known end.
     #[test]
     fn a_frame_whose_framing_does_not_parse_is_refused_whole() {
-        let good = built(&[(RangeId(2), heartbeat(3)), (RangeId(9), response(3))]);
-        for cut in 0..good.len() {
-            assert!(
-                decode(&good.slice(..cut)).is_err(),
-                "a frame cut at {cut} decoded"
-            );
+        let messages = [(RangeId(2), heartbeat(3)), (RangeId(9), response(3))];
+        let good = built(&messages);
+        // D-NNN: and the frame for one server, whose framing is 8 bytes longer.
+        let for_one = Builder::for_one(ananke_env::MAX_FRAME_LEN, ServerId(7));
+        for good in [&good, &built_in(for_one, &messages)] {
+            for cut in 0..good.len() {
+                assert!(
+                    decode(&good.slice(..cut)).is_err(),
+                    "a frame cut at {cut} decoded"
+                );
+            }
         }
         let mut trailing = good.to_vec();
         trailing.push(0);
         assert!(decode(&Bytes::from(trailing)).is_err(), "trailing bytes");
         let mut version = good.to_vec();
-        version[0] = VERSION + 1;
+        version[0] = VERSION_FOR_ONE + 1;
         assert!(decode(&Bytes::from(version)).is_err(), "another version");
         let mut count = good.to_vec();
         count[1] = 3;

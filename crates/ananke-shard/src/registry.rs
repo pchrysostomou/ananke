@@ -24,7 +24,7 @@ use crate::{meta, system};
 ///
 /// The four senders that need a route ask here, so none can disagree with another about
 /// whether there is one: the `raft` task's frames, its answers, which go back to the sender
-/// of their request only where there is none (§5; D-180, D-224), the `snapshot` task, whose
+/// of their request only where there is none (§5; D-180, D-NNN), the `snapshot` task, whose
 /// answers do the same, and the `meta` task, which asks a range's voters whether the range
 /// dropped a replica of this node (§7; D-166).
 // D-180
@@ -113,7 +113,7 @@ impl Joining {
 /// an address is a range's configuration, and a leader put it there from an answer of this
 /// kind (D-223). So every address in the cache is one that range 0 registered. The sender
 /// of a request teaches it none, although the answer may go back to that sender's address
-/// (SHARD.md §5; D-180, D-224).
+/// (SHARD.md §5; D-180, D-NNN).
 // D-180
 pub(crate) struct RootAnswers {
     cache: Arc<Mutex<Addresses>>,

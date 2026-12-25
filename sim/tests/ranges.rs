@@ -1430,7 +1430,7 @@ fn no_route_between_them(variant: RangeVariant) {
 
 /// A voter that was away while node 4 joined the range answers node 4, though it has no address
 /// of it and range 0 has no leader to ask. So node 4 is elected.
-// D-224
+// D-NNN
 #[test]
 fn a_voter_that_lags_answers_a_voter_that_it_has_no_address_of() {
     let elected = each(share(), |seed| {
@@ -1444,9 +1444,9 @@ fn a_voter_that_lags_answers_a_voter_that_it_has_no_address_of() {
     );
 }
 
-/// The pair, `UnroutedAnswerDropped`, the node before D-224: its answers are dropped, and nobody
+/// The pair, `UnroutedAnswerDropped`, the node before D-NNN: its answers are dropped, and nobody
 /// is elected. On every seed.
-// D-224
+// D-NNN
 #[test]
 fn a_voter_that_lags_elects_nobody_where_its_answers_are_dropped() {
     let words = each(share(), |seed| {

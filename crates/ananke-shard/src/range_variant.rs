@@ -400,11 +400,11 @@ pub enum RangeVariant {
     /// §10's count.
     // D-223
     LeaderTrustsItsFile,
-    /// A node drops an answer that it has no route for, as before D-224, but for a placeholder's
+    /// A node drops an answer that it has no route for, as before D-NNN, but for a placeholder's
     /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
     /// arrives, and with range 0 silent nobody is elected (issue #320). It drops the chunks of a
     /// stream that it cannot answer too, as D-180 had it. An instrument outside §10's count.
-    // D-224
+    // D-NNN
     UnroutedAnswerDropped,
 }
 
@@ -740,7 +740,7 @@ mod tests {
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address, and
-        // D-224's one for an answer without a route, none of them §10's.
+        // D-NNN's one for an answer without a route, none of them §10's.
         assert_eq!(RangeVariant::BUGS.len(), 33);
         for variant in RangeVariant::BUGS {
             assert_eq!(

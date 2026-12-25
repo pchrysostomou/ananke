@@ -107,8 +107,8 @@ pub enum SnapJob {
         /// The sender.
         from: ServerId,
         /// The transport sender of the frame it came in, where its answer goes back to if the
-        /// node has no route to `from` (SHARD.md §5; D-224).
-        // D-224
+        /// node has no route to `from` (SHARD.md §5; D-NNN).
+        // D-NNN
         sender: SocketAddr,
         /// The chunk.
         message: Message,
@@ -996,8 +996,8 @@ struct Overlapped {
 
 /// Whom an answer to a chunk is for: the server that sent the chunk, and the transport sender
 /// of the chunk's frame, where the answer goes back to if this node has no route to that
-/// server (SHARD.md §5; D-224).
-// D-224: an answer without a route goes back to its request's sender.
+/// server (SHARD.md §5; D-NNN).
+// D-NNN: an answer without a route goes back to its request's sender.
 #[derive(Clone, Copy, Debug)]
 struct Asker {
     id: ServerId,
@@ -1025,7 +1025,7 @@ struct Inbound {
     ///
     /// Beside it stands the transport sender of the chunk that completed the stream. The
     /// install's answer is that chunk's, and it waits until the install is durable.
-    // D-224: an answer without a route goes back to its request's sender.
+    // D-NNN: an answer without a route goes back to its request's sender.
     pending: Option<(Box<Install>, SocketAddr)>,
 }
 
@@ -1724,7 +1724,7 @@ impl<E: Environment> Task<E> {
         }
         let dropped = RangeVariant::UnroutedAnswerDropped;
         if self.range_variants.contains(dropped) && self.route(from).is_none() {
-            // The variant: the node before D-224, which could not answer such a stream. It took
+            // The variant: the node before D-NNN, which could not answer such a stream. It took
             // no slot for one, because only the receiver frees a slot, and two such streams
             // would have kept every other one out of a receive cap of two (D-180). Now every
             // answer has a way, so every stream runs and ends as any does.
@@ -3278,7 +3278,7 @@ impl<E: Environment> Task<E> {
         }
         // No route: back to the sender of the chunk's frame. The question about the route has
         // range 0 asked, and the next answer goes over the route once there is one.
-        // D-224: an answer without a route goes back to its request's sender.
+        // D-NNN: an answer without a route goes back to its request's sender.
         let mut returns = crate::returned::Returns::new(MAX_FRAME_LEN);
         if returns.push((asker.sender, asker.id), range, &answer) {
             self.env
@@ -5317,19 +5317,19 @@ pub(crate) mod tests {
     }
 
     /// A chunk whose sender this node has no route to is taken as any other, and its answer
-    /// goes back to the address its frame came from (SHARD.md §5; D-224), in a frame that names
+    /// goes back to the address its frame came from (SHARD.md §5; D-NNN), in a frame that names
     /// the sender. At a receive cap of two, the first chunks of two such streams take both
     /// slots and are answered, and range 0 is asked for each leader's address. The stream that
     /// has a route waits for a slot, as beside any two that run, and is answered over its route.
     ///
-    /// Under `UnroutedAnswerDropped`, the node before D-224, neither takes a slot: nothing could
+    /// Under `UnroutedAnswerDropped`, the node before D-NNN, neither takes a slot: nothing could
     /// answer it, so nothing would end it here (D-180). Both chunks are dropped and counted, and
     /// the one with a route is taken.
     ///
     /// The two are streams to placeholders, which this node's own rejections draw, and then
     /// streams to replicas that it holds.
     // D-180
-    // D-224: an answer without a route goes back to its request's sender.
+    // D-NNN: an answer without a route goes back to its request's sender.
     #[test]
     fn streams_without_a_route_are_answered_where_their_chunks_came_from() {
         /// The two streams this node has no route for: the range of each, and its leader.
@@ -5422,16 +5422,16 @@ pub(crate) mod tests {
                     replicas
                 ),
                 ((0, 1, Some(SnapshotStatus::More), 2, 2), Vec::new()),
-                "the node before D-224, streams to replicas the node holds: {replicas}"
+                "the node before D-NNN, streams to replicas the node holds: {replicas}"
             );
         }
     }
 
     /// The answer that an install waits with is the completing chunk's, and it goes back to
-    /// that chunk's sender, whatever chunk comes meanwhile and from where (D-224). The sender's
+    /// that chunk's sender, whatever chunk comes meanwhile and from where (D-NNN). The sender's
     /// server started again at another address while the install was pending, and its resend is
     /// answered there.
-    // D-224: an answer without a route goes back to its request's sender.
+    // D-NNN: an answer without a route goes back to its request's sender.
     #[test]
     fn a_pending_installs_answer_goes_back_to_the_chunk_that_completed_it() {
         const FROM: ServerId = ServerId(4);

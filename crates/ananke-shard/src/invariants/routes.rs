@@ -7,7 +7,7 @@
 //! fails where that names the receiver a voter, in either set while it is joint.
 //!
 //! An answer needs no route: without one it goes back to the sender of its request (§5;
-//! D-224). So an answer that was dropped for want of a route fails, whoever it was for.
+//! D-NNN). So an answer that was dropped for want of a route fails, whoever it was for.
 //!
 //! A leader's request to a server that is catching up may have no route: that server is no
 //! voter, and range 0 has still to say where it is. The fold counts those and does not judge
@@ -43,7 +43,7 @@ impl Routes {
                 let voters = old.iter().chain(new).copied().collect();
                 self.voters.insert((*server, *range), voters);
             }
-            // D-224: an answer without a route goes back to its request's sender.
+            // D-NNN: an answer without a route goes back to its request's sender.
             TraceEvent::FrameUnrouted {
                 server,
                 range,
@@ -136,9 +136,9 @@ mod tests {
     /// Traces by hand, for both sides of the rule. A request to a voter of the node's own
     /// latest configuration of that range fails, in the old set, in the new one and after the
     /// change; whatever another range, another node or an earlier configuration says does
-    /// not count, and neither does a learner. An answer fails whoever it is for (D-224).
+    /// not count, and neither does a learner. An answer fails whoever it is for (D-NNN).
     // D-223: a configuration carries its voters' addresses.
-    // D-224: an answer without a route goes back to its request's sender.
+    // D-NNN: an answer without a route goes back to its request's sender.
     #[test]
     fn a_request_without_a_route_fails_where_it_is_for_a_voter_of_the_senders_configuration() {
         let fails: [&[TraceRecord]; 3] = [

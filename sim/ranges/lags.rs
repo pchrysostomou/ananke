@@ -1,5 +1,5 @@
 //! A voter that was away while a server joined its range answers that server (SHARD.md §5;
-//! D-224, issue #320).
+//! D-NNN, issue #320).
 //!
 //! The range moves from the bootstrap nodes to two of them and node 4, while one of the two is
 //! cut off. That one keeps the configuration from before, which does not name node 4, and no
@@ -8,7 +8,7 @@
 //! node 4 can be elected, since its log is ahead, and it needs the answers of the other.
 //!
 //! No message is lost at random, as in [`super::placeholder`].
-// D-224
+// D-NNN
 
 use std::collections::BTreeSet;
 use std::time::Duration;

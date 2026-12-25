@@ -1,4 +1,4 @@
-//! An answer that this node has no route for (SHARD.md §5; D-180, D-224).
+//! An answer that this node has no route for (SHARD.md §5; D-180, D-NNN).
 //!
 //! A Raft message goes to a server id: through the per-peer [`Outbox`](crate::outbox::Outbox)
 //! or in a frame of the `snapshot` task, to the address that this node's configuration file, a
@@ -20,7 +20,7 @@
 //! that a second candidate of the term took for its own would count twice. So a server drops a
 //! returned frame that is not for it.
 // D-180
-// D-224: an answer without a route goes back to its request's sender.
+// D-NNN: an answer without a route goes back to its request's sender.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -276,7 +276,7 @@ mod tests {
     /// The four requests that are answered and their four answers, each with the other alone,
     /// and only to the server that asked. Nothing else is an answer: no request of this node's
     /// own, whoever it is for, gets the address. A message that came in no frame has none.
-    // D-224: an answer without a route goes back to its request's sender.
+    // D-NNN: an answer without a route goes back to its request's sender.
     #[test]
     fn the_address_is_for_the_answer_to_its_own_request_and_for_no_request() {
         let answered = [(0, 5), (1, 6), (2, 7), (3, 8)];
