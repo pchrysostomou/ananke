@@ -1575,10 +1575,14 @@ pub fn run_with_of(
 }
 
 pub(crate) mod fixture;
+// D-223
+pub mod addresses;
 pub mod held;
 pub mod left;
 pub mod placeholder;
 pub mod queued;
+// D-223
+pub mod waits;
 
 #[cfg(test)]
 mod deposed;
@@ -1586,6 +1590,8 @@ mod deposed;
 mod meta_task;
 #[cfg(test)]
 mod registration;
+#[cfg(test)]
+mod untraced;
 
 #[cfg(test)]
 mod tests {
