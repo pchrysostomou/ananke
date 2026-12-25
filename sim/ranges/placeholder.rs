@@ -2,15 +2,22 @@
 //!
 //! Five nodes. Configuration names the three bootstrap nodes to every node and nobody
 //! else, so nodes 4 and 5, which range 0 registers, reach each other only by the address
-//! each looks up there (§2, Q8; D-159), and a restart forgets it. Node 4 leads the ranges
-//! these runs are about. Node 5 comes back with no route to it while range 0 cannot answer:
+//! each looks up there (§2, Q8; D-159), or that a configuration on the node carries (§7;
+//! D-NNN). A restart forgets the first kind. Node 4 leads the ranges these runs are about.
+//! Node 5 comes back with no route to it while range 0 cannot answer:
 //!
 //! - [`cut`]: node 5 is cut off from every replica of range 0. One range makes it a learner
-//!   there, so it holds a placeholder of it, and of another it holds a replica from before.
+//!   there, so it holds a placeholder of it. Of another it holds a replica whose configuration
+//!   is from before node 4 voted there.
 //! - [`lost_voter`]: range 0 has no leader, and node 5 has lost the store it was a voter
 //!   with. Clients read at the leader, whose other follower is quarantined (D-129).
 //! - [`three_streams`]: the same outage and loss at a receive cap of two. Two ranges are led
-//!   by node 4 and a third by a bootstrap node, which node 5 has a route to.
+//!   by node 4 and a third by a bootstrap node, which node 5 has a route to. Node 4 is no
+//!   voter of the third.
+//!
+//! In [`cut`] and [`three_streams`] a configuration that node 5 has or is fed may name node 4
+//! all the same. Those runs ([`Arm::Named`], [`Third::NamesTheLeader`]) show the route that
+//! this gives.
 //!
 //! No message is lost at random, as in `reseed::run_unconfirmable_reads` and for its reason:
 //! each state is built on every seed, and what does not arrive was cut or was never sent.
@@ -28,9 +35,12 @@ use ananke_env::{Environment, Instant, NodeId, RangeCause, StartOver, TraceEvent
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
+use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::message::Message;
 use ananke_raft::store::mark_store_lost;
+use ananke_raft::types::Payload;
 use ananke_shard::client::{RangedRequest, RangedResponse};
+use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use bytes::Bytes;
@@ -52,6 +62,9 @@ pub const HOLDER: u64 = 5;
 const SNAPSHOT_THRESHOLD: u64 = 4;
 /// The writes that take a range past [`SNAPSHOT_THRESHOLD`].
 const WRITES: u8 = 8;
+/// The voters that [`Run::place`] takes on: nodes 4 and 5.
+// D-216
+pub(super) const PLACED: usize = 2;
 /// The longest a run waits for one step of its setup.
 const BUDGET: Duration = Duration::from_secs(8);
 /// The slice a run advances by while it waits.
@@ -68,48 +81,104 @@ fn start(sim: &Sim, node: NodeId, config: ServerConfig) {
     });
 }
 
-/// The five nodes, driven step by step. A step that does not come about ends the run with
-/// an error naming the seed.
-struct Run {
+/// The nodes, driven step by step. A step that does not come about ends the run with an error
+/// naming the seed. `super::held` and `super::left` drive their runs with it too.
+pub(super) struct Run {
     seed: u64,
-    cluster: Cluster,
+    pub(super) cluster: Cluster,
+    /// The right half [`split`](Self::split) made, and its first key.
+    // D-214
+    right: Option<(u64, &'static str)>,
 }
 
 impl Run {
     /// The five nodes up, and nodes 4 and 5 registered.
     fn new(seed: u64) -> Result<Self, String> {
+        Self::fed_by_snapshots(seed, HOLDER, RangeVariants::correct())
+    }
+
+    /// Nodes 1 to `last` up under `ranges`, those that are no bootstrap nodes registered, and
+    /// the snapshot threshold of these runs.
+    // D-NNN
+    pub(super) fn fed_by_snapshots(
+        seed: u64,
+        last: u64,
+        ranges: RangeVariants,
+    ) -> Result<Self, String> {
+        Self::fed_and_naming(seed, last, ranges, &[])
+    }
+
+    /// The same, where the bootstrap nodes' own files name `named` too, and nobody else's do.
+    // D-NNN
+    pub(super) fn fed_and_naming(
+        seed: u64,
+        last: u64,
+        ranges: RangeVariants,
+        named: &[u64],
+    ) -> Result<Self, String> {
+        Self::of(seed, last, |config| {
+            config.range_variants = ranges;
+            if config.id.0 <= NODES {
+                config.raft.snapshot_threshold = SNAPSHOT_THRESHOLD;
+                let named = named.iter().map(|&id| (ServerId(id), server_addr(id)));
+                config.servers.extend(named);
+            }
+        })
+    }
+
+    /// Nodes 1 to `last` up, each on its configuration as `tune` leaves it, and those that
+    /// are no bootstrap nodes registered.
+    // D-214
+    pub(super) fn of(
+        seed: u64,
+        last: u64,
+        tune: impl Fn(&mut ServerConfig),
+    ) -> Result<Self, String> {
         let mut sim = reseed::config(seed);
         sim.net.p_drop = 0.0;
-        let configs = (1..=HOLDER).map(|id| {
+        let configs = (1..=last).map(|id| {
             let mut config = fixture::config(id);
-            if id <= NODES {
-                config.raft.snapshot_threshold = SNAPSHOT_THRESHOLD;
-            }
+            tune(&mut config);
             config
         });
         let cluster = Cluster::with_sim(sim, configs, start);
-        let mut run = Self { seed, cluster };
-        for id in [LEADER, HOLDER] {
+        let mut run = Self {
+            seed,
+            cluster,
+            right: None,
+        };
+        for id in NODES + 1..=last {
             run.done(ROOT_RANGE, fixture::add(id, server_addr(id)))?;
         }
         Ok(run)
     }
 
-    fn not_built<T>(&self, what: impl Display) -> Result<T, String> {
+    pub(super) fn not_built<T>(&self, what: impl Display) -> Result<T, String> {
         Err(format!("seed {}: the run was not built: {what}", self.seed))
     }
 
-    fn sim(&mut self) -> &mut Sim {
+    pub(super) fn sim(&mut self) -> &mut Sim {
         &mut self.cluster.sim
     }
 
-    fn node(&self, id: u64) -> NodeId {
+    pub(super) fn node(&self, id: u64) -> NodeId {
         self.cluster.nodes[usize::try_from(id - 1).expect("small")].0
     }
 
     /// Runs on until a record from `from` on satisfies `seen`, and returns where it is.
-    fn until(
+    pub(super) fn until(
         &mut self,
+        from: usize,
+        what: &str,
+        seen: impl FnMut(&TraceRecord) -> bool,
+    ) -> Result<usize, String> {
+        self.until_by(SLICE, from, what, seen)
+    }
+
+    /// [`until`](Self::until), which looks at the trace every `slice`.
+    pub(super) fn until_by(
+        &mut self,
+        slice: Duration,
         from: usize,
         what: &str,
         mut seen: impl FnMut(&TraceRecord) -> bool,
@@ -125,13 +194,13 @@ impl Run {
             if self.sim().now() >= deadline {
                 return self.not_built(format!("{what}, in {BUDGET:?}"));
             }
-            self.sim().run_for(SLICE);
+            self.sim().run_for(slice);
         }
     }
 
     /// Has `range`'s leader carry out `command`, and returns where the trace stood when it
     /// was asked.
-    fn done(&mut self, range: u64, command: Command) -> Result<usize, String> {
+    pub(super) fn done(&mut self, range: u64, command: Command) -> Result<usize, String> {
         let from = self.sim().trace_len();
         let target = server_addr(raft::leader_of_range(&self.cluster.sim, range));
         let (_, answer) = self.cluster.send_at(range, command.clone(), target);
@@ -156,7 +225,10 @@ impl Run {
     /// has applied an entry of its own term and all before it, which a change and a
     /// transfer wait for.
     fn write(&mut self, range: u64, times: u8) -> Result<(), String> {
-        let key = Bytes::from(format!("k{}", (range - FIRST_RANGE) * 2));
+        let key = match self.right {
+            Some((right, key)) if right == range => Bytes::from(key),
+            _ => Bytes::from(format!("k{}", (range - FIRST_RANGE) * 2)),
+        };
         for value in 0..times {
             let (key, value) = (key.clone(), Bytes::from(vec![value]));
             self.done(range, Command::Put { key, value })?;
@@ -164,8 +236,46 @@ impl Run {
         Ok(())
     }
 
+    /// Splits `range` at `key`. Returns the right half's id and the split's index, once each of
+    /// `voters` has applied the split and the right half has a leader.
+    // D-214
+    pub(super) fn split(
+        &mut self,
+        range: u64,
+        key: &'static str,
+        voters: [u64; 3],
+    ) -> Result<(u64, u64), String> {
+        self.write(range, 1)?;
+        let split = Command::Split {
+            key: Bytes::from(key),
+            right: 0,
+        };
+        let from = self.done(range, split)?;
+        let mut waits = BTreeSet::from(voters);
+        let mut made = (0, 0);
+        self.until(from, "a voter did not apply the split", |record| {
+            if let TraceEvent::RangeSplit {
+                range: of,
+                right,
+                index,
+                ..
+            } = record.event
+                && of == range
+            {
+                made = (right, index);
+                waits.retain(|voter| !on(record, *voter));
+            }
+            waits.is_empty()
+        })?;
+        self.until(from, "the right half elected no leader", |record| {
+            matches!(record.event, TraceEvent::RaftLeader { range: of, .. } if of == made.0)
+        })?;
+        self.right = Some((made.0, key));
+        Ok(made)
+    }
+
     /// Changes `range`'s voters, and waits for its leader to be on them alone.
-    fn change(&mut self, range: u64, voters: [u64; 3]) -> Result<(), String> {
+    pub(super) fn change(&mut self, range: u64, voters: [u64; 3]) -> Result<(), String> {
         self.write(range, 1)?;
         let leader = raft::leader_of_range(&self.cluster.sim, range);
         let wanted = BTreeSet::from(voters);
@@ -185,6 +295,28 @@ impl Run {
         Ok(())
     }
 
+    /// Writes [`WRITES`] more to `range`, and waits until its leader has compacted its log past
+    /// the configuration in force. Whoever has to be fed then gets that configuration from a
+    /// snapshot, and from no entry. Returns the configuration's index.
+    // D-NNN
+    pub(super) fn compact_past_the_change(&mut self, range: u64) -> Result<u64, String> {
+        let leader = raft::leader_of_range(&self.cluster.sim, range);
+        let Some(changed) = in_force(&self.sim().trace(), leader, range) else {
+            return self.not_built(format!("range {range} has not changed its voters"));
+        };
+        let from = self.sim().trace_len();
+        self.write(range, WRITES)?;
+        self.until(
+            from,
+            "the log was not compacted past the change",
+            |record| {
+                matches!(record.event, TraceEvent::RaftCompacted { server, range: of, through }
+                if (server, of) == (leader, range) && through >= changed)
+            },
+        )?;
+        Ok(changed)
+    }
+
     /// Has `server` lead `range`, and waits until each of its other voters has acknowledged
     /// its log: each then has a route to it, which range 0 gave where `server` joined.
     ///
@@ -192,7 +324,12 @@ impl Run {
     /// of the new term from an answer, before the vote request reaches it, campaigns at its
     /// next tick, because its election timer ran through all of its own term. It may then
     /// lead again.
-    fn lead(&mut self, range: u64, server: u64, voters: [u64; 3]) -> Result<(), String> {
+    pub(super) fn lead<const N: usize>(
+        &mut self,
+        range: u64,
+        server: u64,
+        voters: [u64; N],
+    ) -> Result<(), String> {
         let deadline = self.sim().now() + BUDGET;
         let mut ask = self.sim().now();
         let mut read = 0;
@@ -245,22 +382,35 @@ impl Run {
 
     /// Moves `range` to bootstrap node `stay` and nodes 4 and 5, one voter at a time, each
     /// joiner fed a snapshot, and has `leader` lead it.
-    fn place(&mut self, range: u64, stay: u64, leader: u64) -> Result<(), String> {
-        self.write(range, WRITES)?;
-        self.lead(range, stay, [1, 2, 3])?;
-        self.change(range, [stay, stay % NODES + 1, LEADER])?;
-        self.change(range, [stay, LEADER, HOLDER])?;
-        self.lead(range, leader, [stay, LEADER, HOLDER])
+    pub(super) fn place(&mut self, range: u64, stay: u64, leader: u64) -> Result<(), String> {
+        self.place_on(range, stay, [LEADER, HOLDER], leader)
     }
 
-    fn crash(&mut self, id: u64) {
+    /// [`place`](Self::place) for any two nodes that joined.
+    // D-NNN
+    fn place_on(
+        &mut self,
+        range: u64,
+        stay: u64,
+        joined: [u64; PLACED],
+        leader: u64,
+    ) -> Result<(), String> {
+        let [first, second] = joined;
+        self.write(range, WRITES)?;
+        self.lead(range, stay, [1, 2, 3])?;
+        self.change(range, [stay, stay % NODES + 1, first])?;
+        self.change(range, [stay, first, second])?;
+        self.lead(range, leader, [stay, first, second])
+    }
+
+    pub(super) fn crash(&mut self, id: u64) {
         let node = self.node(id);
         self.sim().crash(node);
     }
 
     /// Crashes every bootstrap node but `stay`, so that range 0 has no majority, elects
     /// nobody and answers no lookup.
-    fn root_outage(&mut self, stay: u64) {
+    pub(super) fn root_outage(&mut self, stay: u64) {
         for id in (1..=NODES).filter(|id| *id != stay) {
             self.crash(id);
         }
@@ -268,7 +418,12 @@ impl Run {
 
     /// Starts `id` again, on the configuration `change` leaves it, and returns where the
     /// trace stood. `lost` marks its store lost first: the node starts over on an empty one.
-    fn restart(&mut self, id: u64, lost: bool, change: impl FnOnce(&mut ServerConfig)) -> usize {
+    pub(super) fn restart(
+        &mut self,
+        id: u64,
+        lost: bool,
+        change: impl FnOnce(&mut ServerConfig),
+    ) -> usize {
         let (node, mut config) =
             self.cluster.nodes[usize::try_from(id - 1).expect("small")].clone();
         change(&mut config);
@@ -290,10 +445,16 @@ impl Run {
 }
 
 /// The whole run under the checks every run of a node is read by: no server stopped, checks
-/// 1 to 4 over the memberships the run goes through, the range layer's folds, and every
-/// payload well formed. The runs place replicas, so check 15 is asked among the folds.
+/// 1 to 4 over the memberships the run goes through, the range layer's folds, every payload
+/// well formed, and no vote after a loss. The runs place replicas, so check 15 is asked among
+/// the folds.
+///
+/// Check 13 has to have compared the log of each voter that the run took on. Each run waits
+/// for its changes to end, so it owes the same number on every seed: one for each voter that
+/// a change adds, which `taken_on` counts. A check that compares nobody fails the run.
 // D-168
-fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+// D-216: the voters that check 13 compared.
+pub(super) fn sound(seed: u64, records: &[TraceRecord], taken_on: usize) -> Result<(), String> {
     let failed = records.iter().find_map(|record| match &record.event {
         TraceEvent::RaftServerFailed { server, reason } => Some((server, reason)),
         _ => None,
@@ -301,23 +462,50 @@ fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some((server, reason)) = failed {
         return Err(format!("seed {seed}: server {server} stopped: {reason}"));
     }
-    let mut checker = ananke_raft::invariants::Checker::for_membership(
+    let raft = raft_checks(records);
+    raft.verdict()
+        .map_err(|violation| format!("seed {seed}: {violation}"))?;
+    let voters = raft.incoming_judged().voters;
+    if voters < taken_on {
+        return Err(format!(
+            "seed {seed}: check 13 compared the logs of {voters} incoming voters, and the run \
+             took on {taken_on}"
+        ));
+    }
+    ananke_shard::invariants::all_for_moves(records)
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    raft::payload_is_well_formed(records, &raft::Cluster::Node.hosted())
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    // D-212
+    ananke_raft::invariants::settled_once(crate::traced(records))
+        .and_then(|()| ananke_raft::invariants::no_vote_after_a_loss(crate::traced(records)))
+        .map_err(|why| format!("seed {seed}: {why}"))
+}
+
+/// The Raft checks of a run whose ranges change their voters, check 13 among them, folded over
+/// `records`.
+fn raft_checks(records: &[TraceRecord]) -> Checker {
+    let mut checker = Checker::for_membership(
         usize::try_from(NODES).expect("small"),
         fixture::config(LEADER).raft.election_ticks.0,
     );
     checker.extend(crate::traced(records));
     checker
-        .verdict()
-        .map_err(|violation| format!("seed {seed}: {violation}"))?;
-    ananke_shard::invariants::all_for_moves(records)
-        .map_err(|why| format!("seed {seed}: {why}"))?;
-    raft::payload_is_well_formed(records, &raft::Cluster::Node.hosted())
-        .map_err(|why| format!("seed {seed}: {why}"))
+}
+
+/// How often check 13 had an incoming voter to judge in a run of this module.
+// D-216
+#[must_use]
+pub fn incoming(records: &[TraceRecord]) -> IncomingJudged {
+    raft_checks(records).incoming_judged()
 }
 
 /// The term and the previous index of the append a placeholder rejects, if `message` is a
-/// placeholder's rejection, the whole of it (SHARD.md §5, Q22).
-fn rejected(message: &Message) -> Option<(u64, u64)> {
+/// placeholder's rejection, the whole of it (SHARD.md §5, Q22). `rebuilt` says whether the
+/// node's engine is one that a re-seed built: only there does the rejection carry the re-seeded
+/// mark.
+// D-212
+fn rejected(message: &Message, rebuilt: bool) -> Option<(u64, u64)> {
     match *message {
         Message::AppendEntriesResponse {
             term,
@@ -329,7 +517,8 @@ fn rejected(message: &Message) -> Option<(u64, u64)> {
             local: _,
             incarnation: 0,
             refused: true,
-        } => Some((term, prev_index)),
+            reseeded,
+        } if reseeded == rebuilt => Some((term, prev_index)),
         _ => None,
     }
 }
@@ -344,8 +533,77 @@ fn installed(records: &[TraceRecord], range: u64) -> Option<usize> {
     })
 }
 
+/// Where the configuration of `range` that `server` was on last is, which it was not joint on.
+// D-NNN
+fn in_force(records: &[TraceRecord], server: u64, range: u64) -> Option<u64> {
+    records.iter().rev().find_map(|record| match record.event {
+        TraceEvent::RaftConfig {
+            server: by,
+            range: of,
+            index,
+            joint: false,
+            ..
+        } if (by, of) == (server, range) => Some(index),
+        _ => None,
+    })
+}
+
+/// That a snapshot alone told server `to` the configuration of `range` that `leader` is on. From
+/// `from` on `to` installed one that covers the entry of that configuration, and no append of
+/// the range that reached it had a configuration in it.
+// D-NNN
+pub(super) fn told_by_a_snapshot_alone(
+    records: &[TraceRecord],
+    from: usize,
+    (leader, to): (u64, u64),
+    range: u64,
+) -> Result<(), String> {
+    let changed = in_force(records, leader, range);
+    let covered = records[from..].iter().any(|record| {
+        matches!(record.event, TraceEvent::RaftSnapshot {
+            server, range: of, last_index, taken: false, ..
+        } if (server, of) == (to, range) && changed.is_some_and(|at| last_index >= at))
+    });
+    if !covered {
+        return Err(format!(
+            "server {to} installed no snapshot of range {range} that covers the change at \
+             {changed:?}"
+        ));
+    }
+    let mut carrying = BTreeSet::new();
+    for (at, record) in records.iter().enumerate() {
+        match &record.event {
+            TraceEvent::MessageSent {
+                id,
+                to: target,
+                payload,
+                ..
+            } if *target == server_addr(to) && brings_a_configuration(payload, range) => {
+                carrying.insert(*id);
+            }
+            TraceEvent::MessageDelivered { id, .. } if at >= from && carrying.contains(id) => {
+                return Err(format!(
+                    "an append brought server {to} a configuration of range {range}"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether an append of `range` in `payload` has an entry with a configuration.
+// D-NNN
+fn brings_a_configuration(payload: &Bytes, range: u64) -> bool {
+    messages_of(payload).iter().any(|(of, message)| {
+        *of == range
+            && matches!(message, Message::AppendEntries { entries, .. }
+                if entries.iter().any(|entry| matches!(entry.payload, Payload::Config(_))))
+    })
+}
+
 /// Whether `record` is node `id`'s.
-fn on(record: &TraceRecord, id: u64) -> bool {
+pub(super) fn on(record: &TraceRecord, id: u64) -> bool {
     record.node.is_some_and(|node| u64::from(node.get()) == id)
 }
 
@@ -362,11 +620,22 @@ const CUT: Duration = Duration::from_secs(2);
 pub enum Arm {
     /// The correct node, which has no route to its leader.
     Correct,
+    /// The correct node, and node 4 votes in [`HELD`] from before node 5's crash. So the
+    /// configuration that node 5 starts with carries the address of its leader (D-NNN).
+    Named,
     /// The correct node with its leader's address in its configuration: the control, a node
     /// that has a route.
     Configured,
     /// [`NodeVariant::PlaceholderRefusalDropped`], the node before D-180.
     Dropped,
+}
+
+impl Arm {
+    /// Whether node 5 has its leader's address from its start on.
+    // D-NNN
+    fn has_a_route(self) -> bool {
+        matches!(self, Arm::Named | Arm::Configured)
+    }
 }
 
 /// One run of [`cut`].
@@ -412,6 +681,9 @@ pub struct Traffic {
 /// [`JOINED`], and node 4's appends of both ranges reach it through the cut, which heals
 /// after two seconds.
 ///
+/// Node 4 comes into [`HELD`] while node 5 is down, so the configuration that node 5 has of it
+/// does not name node 4. Under [`Arm::Named`] it comes in before the crash.
+///
 /// # Errors
 ///
 /// What of this did not come about, with the seed.
@@ -423,15 +695,25 @@ pub fn cut(seed: u64, arm: Arm) -> Result<Cut, String> {
     run.change(JOINED, voters)?;
     run.lead(JOINED, LEADER, voters)?;
     let held = raft::leader_of_range(&run.cluster.sim, HELD);
-    run.place(HELD, held, LEADER)?;
+    if arm == Arm::Named {
+        run.place(HELD, held, LEADER)?;
+    } else {
+        run.write(HELD, WRITES)?;
+        run.lead(HELD, held, [1, 2, 3])?;
+        run.change(HELD, [held, held % NODES + 1, HOLDER])?;
+    }
 
     run.write(JOINED, 1)?;
     run.crash(HOLDER);
+    if arm != Arm::Named {
+        run.change(HELD, [held, LEADER, HOLDER])?;
+        run.lead(HELD, LEADER, [held, LEADER])?;
+    }
     let cut_off = run.node(HOLDER);
     let bootstrap: Vec<NodeId> = (1..=NODES).map(|id| run.node(id)).collect();
     run.sim().partition(&[cut_off], &bootstrap);
     let from = run.restart(HOLDER, false, |config| match arm {
-        Arm::Correct => {}
+        Arm::Correct | Arm::Named => {}
         Arm::Configured => config.servers.push((ServerId(LEADER), server_addr(LEADER))),
         Arm::Dropped => config.node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]),
     });
@@ -462,18 +744,20 @@ impl Cut {
     /// it. Its rejections draw a stream, which it leaves unanswered, and the snapshot installs
     /// only after the heal. The replica of [`HELD`] acknowledges nothing until then either. The
     /// variant sends nothing at all, and no stream is opened. The control sends all of it,
-    /// and is fed inside the cut.
+    /// and is fed inside the cut. So does the correct node under [`Arm::Named`], and it asks
+    /// range 0 for nothing.
     ///
     /// # Errors
     ///
     /// Every clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Traffic, String> {
         let Self { seed, arm, .. } = *self;
-        sound(seed, &self.records)?;
+        // Two in [`HELD`], and two more in [`JOINED`], by a change each.
+        sound(seed, &self.records, PLACED + 2)?;
         let mut wrong: Vec<String> = Vec::new();
         let created = installed(&self.records, JOINED);
         let fed_inside = created.is_some_and(|at| self.inside.contains(&at));
-        if fed_inside != (arm == Arm::Configured) {
+        if fed_inside != arm.has_a_route() {
             wrong.push(format!(
                 "node 5 was fed range {JOINED} inside the cut: {fed_inside}"
             ));
@@ -504,7 +788,7 @@ impl Cut {
             appends > 0 && held_appends > 0,
             "the leader's appends did not reach node 5",
         );
-        let routed = arm == Arm::Configured;
+        let routed = arm.has_a_route();
         hold(
             (lookups == 0) == routed,
             "node 5 asks for an address it was not given",
@@ -540,8 +824,8 @@ impl Cut {
     ///   `net` task sends it only while the node makes an install, and node 5 takes no chunk
     ///   before it has a route. So a `Waiting` is held to the rule as any answer to a chunk
     ///   is;
-    /// - once range 0 has answered, and at all times in the control, nothing is sent back
-    ///   for want of a route.
+    /// - once range 0 has answered, and at all times in the two arms that have a route,
+    ///   nothing is sent back for want of one.
     fn traffic(&self) -> Result<Traffic, String> {
         let (leader, holder) = (server_addr(LEADER), server_addr(HOLDER));
         let mut traffic = Traffic::default();
@@ -549,7 +833,7 @@ impl Cut {
         let mut answers = BTreeSet::new();
         let mut unanswered: BTreeMap<(u64, u64, u64), usize> = BTreeMap::new();
         let mut returned: VecDeque<(Instant, (u64, u64, u64))> = VecDeque::new();
-        let mut routed = (self.arm == Arm::Configured).then(Instant::default);
+        let mut routed = self.arm.has_a_route().then(Instant::default);
         let mut heard = false;
         for (i, record) in self.records.iter().enumerate() {
             // A frame may be sent before the restart and arrive after it.
@@ -594,7 +878,8 @@ impl Cut {
                         return Err(format!("no Raft frame, from node 5 to node 4: {record:?}"));
                     }
                     for (range, message) in &messages {
-                        if let Some((term, prev_index)) = rejected(message) {
+                        // Node 5 has lost no store here, so its rejections carry no mark.
+                        if let Some((term, prev_index)) = rejected(message, false) {
                             traffic.rejections += inside;
                             let append = (*range, term, prev_index);
                             let taken = unanswered.entry(append).or_default();
@@ -632,7 +917,7 @@ impl Cut {
                     answers.insert(*id);
                 }
                 TraceEvent::MessageSent { from, payload, .. }
-                    if *from == holder && asks_for_the_leader(payload) =>
+                    if *from == holder && asks_for(payload, LEADER) =>
                 {
                     traffic.lookups += inside;
                 }
@@ -662,7 +947,9 @@ impl Cut {
                 }
                 TraceEvent::MessageDelivered { id, to, .. } if *to == leader => {
                     let messages = frames.get(id).into_iter().flatten();
-                    let refusals = messages.filter(|(_, m)| rejected(m).is_some()).count();
+                    let refusals = messages
+                        .filter(|(_, m)| rejected(m, false).is_some())
+                        .count();
                     traffic.received += inside * refusals;
                     heard |= refusals > 0;
                 }
@@ -687,10 +974,11 @@ impl Cut {
     }
 }
 
-/// Whether `payload` is node 5's request to range 0 for its leader's address.
-fn asks_for_the_leader(payload: &Bytes) -> bool {
-    RangedRequest::decode(payload.clone())
-        .is_ok_and(|asked| matches!(asked.request.command, Command::LookupNode { node: LEADER }))
+/// Whether `payload` is a request to range 0 for the address of node `of`.
+pub(super) fn asks_for(payload: &Bytes, of: u64) -> bool {
+    RangedRequest::decode(payload.clone()).is_ok_and(
+        |asked| matches!(asked.request.command, Command::LookupNode { node } if node == of),
+    )
 }
 
 /// Whether `payload` is range 0's answer to that request, with the address in it.
@@ -747,7 +1035,8 @@ pub struct Reads {
 ///
 /// [`READ`]'s voters are one bootstrap node, node 4, which leads, and node 5. The bootstrap
 /// node loses its store first, while range 0 still answers, and is re-seeded: quarantined,
-/// it commits with node 4 and confirms no read (D-129). The other two bootstrap nodes then
+/// it commits with node 4 once its loss is settled (D-212), and confirms no read (D-129). The
+/// other two bootstrap nodes then
 /// crash, and range 0 has no leader for the rest of the run. Node 5 loses its store last,
 /// with clients reading at node 4. It comes back a placeholder, and nobody can give it
 /// node 4's address. Whether a read can ever be confirmed is now node 5's to say.
@@ -767,6 +1056,15 @@ pub fn lost_voter(seed: u64, node: NodeVariants) -> Result<LostVoter, String> {
         on(record, LEADER)
             && matches!(record.event, TraceEvent::RaftMatchStarted { range: READ, follower, .. }
                 if follower == stay)
+    })?;
+    // D-212: it counts once its leader has committed a fence without it, with node 5's help.
+    let what = "the bootstrap voter's loss was never settled";
+    run.until(from, what, |record| {
+        on(record, stay)
+            && matches!(
+                record.event,
+                TraceEvent::RaftReseedSettled { range: READ, .. }
+            )
     })?;
     run.root_outage(stay);
 
@@ -844,7 +1142,7 @@ impl LostVoter {
     }
 
     /// The first message node 5 sent the leader since its restart that is no placeholder's
-    /// rejection, with its range, if it sent one.
+    /// rejection with the mark of the store it lost, with its range, if it sent one.
     fn besides_rejections(&self) -> Option<(u64, Message)> {
         let sent = self.records[self.from..]
             .iter()
@@ -857,7 +1155,7 @@ impl LostVoter {
                 _ => None,
             });
         sent.flatten()
-            .find(|(_, message)| rejected(message).is_none())
+            .find(|(_, message)| rejected(message, true).is_none())
     }
 
     /// Where the leader's trace says that an answer of node 5's left it unable to confirm.
@@ -893,7 +1191,7 @@ impl LostVoter {
     /// The first clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Reads, String> {
         let seed = self.seed;
-        sound(seed, &self.records)?;
+        sound(seed, &self.records, PLACED)?;
         let no = |what: &str| Err(format!("seed {seed}: {what}"));
         let returned = self.first(|event| {
             matches!(
@@ -1003,7 +1301,7 @@ impl LostVoter {
         }
         let refused = self.refused(self.from);
         let bound = format!("range {READ} holds 39 registered reads, over the 38");
-        match sound(seed, &self.records) {
+        match sound(seed, &self.records, PLACED) {
             Err(why) if why.contains(&bound) && refused == 0 => Ok(Reads {
                 outstanding: self.outstanding(),
                 ..Reads::default()
@@ -1021,6 +1319,19 @@ pub const UNROUTED: [u64; 2] = [FIRST_RANGE, FIRST_RANGE + 1];
 pub const ROUTED: u64 = FIRST_RANGE + 2;
 /// The bootstrap node that leads [`ROUTED`] and stays up through the outage.
 const STAYS: u64 = 1;
+/// The node that votes in [`ROUTED`] in node 4's place. It joined as node 4 did.
+// D-NNN
+const BESIDE: u64 = 6;
+
+/// Whom [`ROUTED`]'s configuration names beside node 1 and node 5.
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Third {
+    /// Node 6. So no configuration that node 5 is fed names the leader of the other two.
+    NamesAnother,
+    /// Node 4, the leader of the other two.
+    NamesTheLeader,
+}
 /// Node 5's cap on the streams it assembles at once in [`three_streams`]: the re-seed
 /// shape's (SHARD.md §12).
 const RECEIVE_CAP: usize = 2;
@@ -1053,21 +1364,33 @@ pub struct Slots {
 
 /// Two streams that node 5 cannot answer, and then a third that it can, for `seed`.
 ///
-/// The three ranges' voters are node 1 and nodes 4 and 5. Node 4 leads the two of
-/// [`UNROUTED`] and node 1 leads [`ROUTED`]. Nodes 2 and 3 crash, so range 0 answers
+/// The voters of the two of [`UNROUTED`] are node 1 and nodes 4 and 5, and node 4 leads them.
+/// Node 1 leads [`ROUTED`], whose voters are itself, node 5 and the one that `third` says.
+/// Nodes 2 and 3 crash, so range 0 answers
 /// nobody. Node 5 loses its store and comes back under a receive cap of two, holding a
 /// placeholder of each range its leaders name. Node 1 cannot reach it until both of node
 /// 4's streams have, so where those take slots they take both.
 ///
+/// Under [`Third::NamesTheLeader`] node 1 has compacted [`ROUTED`] past the change that made
+/// node 4 a voter, so the snapshot has node 4's address and no entry after it does.
+///
 /// # Errors
 ///
 /// What of this did not come about, with the seed.
-pub fn three_streams(seed: u64, node: NodeVariants) -> Result<ThreeStreams, String> {
-    let mut run = Run::new(seed)?;
+pub fn three_streams(seed: u64, node: NodeVariants, third: Third) -> Result<ThreeStreams, String> {
+    let (last, beside) = match third {
+        Third::NamesAnother => (BESIDE, BESIDE),
+        Third::NamesTheLeader => (HOLDER, LEADER),
+    };
+    let mut run = Run::fed_by_snapshots(seed, last, RangeVariants::correct())?;
     for range in UNROUTED {
         run.place(range, STAYS, LEADER)?;
     }
-    run.place(ROUTED, STAYS, STAYS)?;
+    run.place_on(ROUTED, STAYS, [beside, HOLDER], STAYS)?;
+    // The other arm's runs stay what they were.
+    if third == Third::NamesTheLeader {
+        run.compact_past_the_change(ROUTED)?;
+    }
     run.root_outage(STAYS);
     run.crash(HOLDER);
     let (holder, stays) = (run.node(HOLDER), run.node(STAYS));
@@ -1128,8 +1451,9 @@ impl ThreeStreams {
     /// Every clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Slots, String> {
         let seed = self.seed;
-        sound(seed, &self.records)?;
-        let slots = self.slots()?;
+        sound(seed, &self.records, 3 * PLACED)?;
+        self.feeds_no_other()?;
+        let slots = self.slots();
         if slots.waits > 0 || slots.fed_after.is_none() {
             return Err(format!(
                 "seed {seed}: the stream node 5 could answer waited for a slot: {slots:?}"
@@ -1146,8 +1470,9 @@ impl ThreeStreams {
     /// What else the run did, with the seed.
     pub fn starved(&self) -> Result<Slots, String> {
         let seed = self.seed;
-        sound(seed, &self.records)?;
-        let slots = self.slots()?;
+        sound(seed, &self.records, 3 * PLACED)?;
+        self.feeds_no_other()?;
+        let slots = self.slots();
         if slots.waits == 0 || slots.fed_after.is_some() {
             return Err(format!(
                 "seed {seed}: the two streams left the third a slot: {slots:?}"
@@ -1156,8 +1481,52 @@ impl ThreeStreams {
         Ok(slots)
     }
 
+    /// The verdict on the correct node under [`Third::NamesTheLeader`]: sound as a whole, and
+    /// fed all three. The snapshot of [`ROUTED`] comes first, and its configuration has the
+    /// address of node 4. No append of [`ROUTED`] brings node 5 a configuration, and range 0
+    /// has told it nothing. The other two follow.
+    ///
+    /// # Errors
+    ///
+    /// Every clause that does not hold, with the seed.
+    // D-NNN: a snapshot's configuration carries its voters' addresses.
+    pub fn told_by_a_snapshot(&self) -> Result<Slots, String> {
+        let seed = self.seed;
+        sound(seed, &self.records, 3 * PLACED)?;
+        let slots = self.slots();
+        let records = &self.records[self.from..];
+        if records.iter().any(|record| {
+            matches!(&record.event, TraceEvent::MessageSent { to, payload, .. }
+                if *to == server_addr(HOLDER) && names_the_leader(payload))
+        }) {
+            return Err(format!("seed {seed}: range 0 told node 5 where node 4 is"));
+        }
+        told_by_a_snapshot_alone(&self.records, self.from, (STAYS, HOLDER), ROUTED)
+            .map_err(|why| format!("seed {seed}: {why}"))?;
+        let [first, second] = UNROUTED.map(|range| installed(records, range));
+        match (installed(records, ROUTED), first, second) {
+            (Some(from), Some(first), Some(second)) if from < first.min(second) => Ok(slots),
+            fed => Err(format!(
+                "seed {seed}: node 5 was not fed range {ROUTED} and then the other two: {fed:?}"
+            )),
+        }
+    }
+
+    /// That node 5 was fed neither range whose leader it has no route to.
+    fn feeds_no_other(&self) -> Result<(), String> {
+        let records = &self.records[self.from..];
+        UNROUTED.into_iter().try_for_each(|range| {
+            installed(records, range).map_or(Ok(()), |_| {
+                Err(format!(
+                    "seed {}: node 5 was fed range {range} with no route to its leader",
+                    self.seed
+                ))
+            })
+        })
+    }
+
     /// What node 5 did with the streams, whichever node it is.
-    fn slots(&self) -> Result<Slots, String> {
+    fn slots(&self) -> Slots {
         let mut sent = BTreeMap::new();
         let mut slots = Slots::default();
         for record in &self.records[self.from..] {
@@ -1173,19 +1542,10 @@ impl ThreeStreams {
             ));
         }
         let records = &self.records[self.from..];
-        if let Some(range) = UNROUTED
-            .into_iter()
-            .find(|range| installed(records, *range).is_some())
-        {
-            return Err(format!(
-                "seed {}: node 5 was fed range {range} with no route to its leader",
-                self.seed
-            ));
-        }
         let joined = self.records[self.joined].at;
         slots.fed_after =
             installed(records, ROUTED).map(|at| records[at].at.duration_since(joined));
-        Ok(slots)
+        slots
     }
 }
 
@@ -1204,5 +1564,20 @@ mod tests {
         run.records = two_voters_in_force(&run.records);
         let why = run.check().expect_err("two voters are too few");
         assert!(why.starts_with("seed 0: replication factor: "), "{why}");
+    }
+
+    /// [`sound`] asks that check 13 compared the log of every voter the run took on. Without its
+    /// joint entries seed 0's cut takes nobody on, and no other check fails it for that.
+    // D-216
+    #[test]
+    fn a_runs_verdict_asks_for_every_voter_that_check_13_owes() {
+        let mut run = cut(0, Arm::Correct).expect("the cut is built");
+        assert_eq!(incoming(&run.records).voters, PLACED + 2);
+        run.records
+            .retain(|record| !matches!(record.event, TraceEvent::RaftConfig { joint: true, .. }));
+        assert_eq!(
+            run.check().expect_err("nobody was compared"),
+            "seed 0: check 13 compared the logs of 0 incoming voters, and the run took on 4"
+        );
     }
 }
