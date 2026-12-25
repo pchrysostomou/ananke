@@ -11276,24 +11276,21 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
     println!("move, the receiver's restart: the correct node: {incoming}");
 }
 
+/// What [`the_correct_move_holds`] gives back.
+type Holds = (
+    Duration,
+    Duration,
+    Vec<Departed>,
+    collection::Returns,
+    (Judged, IncomingJudged),
+);
+
 /// The correct move of shape (a) on one seed: one change, every check to the run's end, check
 /// 13 with node 4's log to judge, the hold's write answered while the stayer was down, and node
 /// 3's replica of X collected after it. How long the write took, how long after node 3 left X it
 /// collected it, what the nodes left and came back to, and what the checks had to judge, check
 /// 13 last. With `compare` the folds are compared too, and none is in violation.
-fn the_correct_move_holds(
-    seed: u64,
-    compare: bool,
-) -> Result<
-    (
-        Duration,
-        Duration,
-        Vec<Departed>,
-        collection::Returns,
-        (Judged, IncomingJudged),
-    ),
-    String,
-> {
+fn the_correct_move_holds(seed: u64, compare: bool) -> Result<Holds, String> {
     let system = "the correct move";
     let run = r#move::crash_stayer(seed, RangeVariants::correct());
     asked_for(system, &run, &[&[1, 2, 4]])?;

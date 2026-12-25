@@ -101,7 +101,7 @@ fn a_move_is_said_to_have_ended_within_the_bound() {
             folded(&run([begun.clone(), (3000, OPERATOR, moved(phase))])).moves_ended();
         assert_eq!((took, ended), (Duration::from_millis(2990), 1));
     }
-    assert_eq!(found_out(&[begun.clone()]), IN_TIME);
+    assert_eq!(found_out(std::slice::from_ref(&begun)), IN_TIME);
     assert_eq!(bound(&run([begun.clone(), (4010, 8, tick())])), Ok(()));
     // The checker's verdict names it.
     let records = run([begun, (4011, 8, tick())]);

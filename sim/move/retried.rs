@@ -363,7 +363,7 @@ fn drawn(seed: u64, variants: RangeVariants) -> (Stage, Instant) {
 }
 
 /// One seed: the move, the crash of X's leader while it feeds node 4, and what the operator makes
-/// of it. Under a variant whose operator never says an end the run stops [`LIMIT`] after the crash.
+/// of it. Under a variant whose operator never says an end the run stops `LIMIT` after the crash.
 ///
 /// # Panics
 ///
