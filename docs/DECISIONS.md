@@ -42328,11 +42328,12 @@ verdict that it had.
   follows: "A configuration that carries addresses has a payload tag of its own, and after the lists
   `count: u32` and for each address `id: u64 | len: u32 | bytes` (D-NNN)."
 - SHARD.md, where the checks are listed: "checks 7 to 24" is "checks 7 to 25", "6 to 24" is "6 to
-  25", and "23 and 24" is "23 to 25". Check 25 is a rule fold, so "13, 14, 15, 17 and 20 to 23 are
-  rule folds" is "13, 14, 15, 17, 20 to 23 and 25 are rule folds". `FrameUnrouted` is traced as the
-  node drops the message, so "Check 17, check 22's `RaftChangeAccepted` and the rebalancer's
-  `RebalanceMove` are traced as they happen" is "Check 17, check 22's `RaftChangeAccepted`, check
-  25's `FrameUnrouted` and the rebalancer's `RebalanceMove` are traced as they happen".
+  25", and "13 to 21, 23 and 24" is "13 to 21 and 23 to 25". Check 25 is a rule fold, so "13, 14,
+  15, 17 and 20 to 23 are rule folds" is "13, 14, 15, 17, 20 to 23 and 25 are rule folds".
+  `FrameUnrouted` is traced as the node drops the message, so "Check 17, check 22's
+  `RaftChangeAccepted` and the rebalancer's `RebalanceMove` are traced as they happen" is "Check 17,
+  check 22's `RaftChangeAccepted`, check 25's `FrameUnrouted` and the rebalancer's `RebalanceMove`
+  are traced as they happen".
 
 ### Verification
 
@@ -42342,8 +42343,8 @@ verdict that it had.
   4088 alone. The other 1,504 tests pass. One job runs all of these steps, and the others run the
   tests again, by shard.
 - The same tests at 1,000 seeds, before the two tests that the second review asked for:
-  [run](https://github.com/pchrysostomou/ananke/actions/runs/51813056522), started on that code and
-  not read when this was written.
+  [run](https://github.com/pchrysostomou/ananke/actions/runs/51813056522). 24 of its 25 jobs are
+  green. The last one is red for the test of seed 4088 alone, and its other 1,132 tests pass.
 - What a reviewer ran on the same code. Range 0's word was kept back by up to 1 s, at random, in the
   sweep with changes of members: 1,000 of 1,000 seeds pass every check
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51815625822)). And something struck a

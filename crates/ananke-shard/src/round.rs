@@ -1654,6 +1654,13 @@ mod tests {
 
         asks(&mut cores).store(true, Ordering::Relaxed);
         step(&mut cores, Input::Tick);
+        // The answer ends the question, and not the end of the lead: the same leader may be asked
+        // to take the server out and in again, once range 0 has a record of it.
+        step(&mut cores, Input::Tick);
+        assert!(
+            cores.slots[&R1].questions.is_empty(),
+            "it goes with its answer"
+        );
         let core = cores.core(R1).expect("r1");
         assert_eq!(core.addresses_wanted().count(), 0, "it waits for no word");
         let deposes = Message::AppendEntriesResponse {
