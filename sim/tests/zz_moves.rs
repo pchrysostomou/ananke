@@ -228,6 +228,32 @@ fn cost(records: &[TraceRecord], node: bool) -> (usize, usize, usize, usize, u12
     )
 }
 
+/// How long a refused server needs until it is back: (refusals, replicas that took their leader's
+/// word that the loss is settled, the longest time from the server's last refusal to that word in
+/// microseconds, the sum of them).
+fn back(records: &[TraceRecord]) -> (usize, usize, u128, u128) {
+    let mut refused: BTreeMap<u64, Instant> = BTreeMap::new();
+    let (mut refusals, mut settled, mut longest, mut sum) = (0, 0, 0, 0);
+    for record in records {
+        match &record.event {
+            TraceEvent::RaftRefused { server, .. } => {
+                refusals += 1;
+                refused.insert(*server, record.at);
+            }
+            TraceEvent::RaftReseedSettled { server, .. } => {
+                if let Some(at) = refused.get(server) {
+                    let took = record.at.duration_since(*at).as_micros();
+                    settled += 1;
+                    sum += took;
+                    longest = longest.max(took);
+                }
+            }
+            _ => {}
+        }
+    }
+    (refusals, settled, longest, sum)
+}
+
 fn before() -> (Variants, NodeVariants) {
     (
         Variants::from(Variant::AnswersEveryCopy),
@@ -246,21 +272,23 @@ fn judge(family: &str, seed: u64) -> String {
         .position(|(a, b)| !same(a, b, node))
         .or((now.len() != was.len()).then_some(now.len().min(was.len())));
     let how = if first.is_none() { "same" } else { "moved" };
-    let back = now
+    let resumed = now
         .iter()
         .filter(|r| matches!(r.event, TraceEvent::RaftSnapshotResumed { .. }))
         .count();
-    let was_back = was
+    let was_resumed = was
         .iter()
         .filter(|r| matches!(r.event, TraceEvent::RaftSnapshotResumed { .. }))
         .count();
     format!(
-        "{}\nMOVES {family} {seed} {how} now {:?} was {:?} resumed {back} {was_back} records {} {}",
+        "{}\nMOVES {family} {seed} {how} now {:?} was {:?} resumed {resumed} {was_resumed} records {} {} back {:?} {:?}",
         raw(family, seed, &was),
         cost(&now, node),
         cost(&was, node),
         now.len(),
-        was.len()
+        was.len(),
+        back(&now),
+        back(&was)
     )
 }
 
