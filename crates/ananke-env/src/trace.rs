@@ -1373,6 +1373,23 @@ pub enum TraceEvent {
         /// The append's previous index, which the rejection repeats.
         prev_index: u64,
     },
+    /// A node dropped a Raft message because it has no route to the server it is for: no
+    /// address in configuration, none in the configuration of a range on the node, and none
+    /// range 0 registered that the node has looked up (SHARD.md §2, Q8; §7). Traced at the
+    /// first such drop for a range, a server and a kind, and again once the range's
+    /// configuration has changed.
+    // D-223
+    FrameUnrouted {
+        /// The node that dropped it.
+        server: u64,
+        /// The range the message is about.
+        range: u64,
+        /// The server the message was for.
+        to: u64,
+        /// Whether it answers a message of that server's. A request asks for a vote, sends
+        /// entries or a snapshot, or tells a follower to campaign.
+        answer: bool,
+    },
     /// A replica applied a split that took effect (SHARD.md §5).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.
@@ -1999,30 +2016,59 @@ impl CollectionRefusal {
     }
 }
 
-/// A range's state (SHARD.md §6): the `state` of
+/// A range's state (SHARD.md §1, §6): the `state` of
 /// [`TraceEvent::RangeDescriptor`], which moves along `Live` → `Merging` → `Live`
 /// or `Live` → `Subsumed` → `Live`.
+///
+/// Both states of a merge name its attempt: the range on the left, L, and the index of the
+/// `MergeBegin` entry in L's log. Two attempts of one pair of ranges are two states.
 // PROPOSED(D-069): defined here; emitted by the stage that builds what it reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+// D-NNN: the fields of the two states, one of which is a key, so the type is not `Copy`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum RangeState {
     /// Serving.
     Live,
-    /// A merge of the range to its right is under way.
-    Merging,
-    /// The range is frozen into its left neighbour's merge.
-    Subsumed,
+    /// A merge of the range to its right is under way. The range serves, and takes no split
+    /// and no change of voters.
+    Merging {
+        /// The range to the right, which the merge would end.
+        right: u64,
+        /// The right range's generation when the attempt began.
+        right_generation: u64,
+        /// The index of the `MergeBegin` entry in this range's log.
+        begun: u64,
+    },
+    /// The range is frozen for its left neighbour's merge. It serves nothing.
+    Subsumed {
+        /// The range to the left, which would take this one in.
+        into: u64,
+        /// That range's start key, encoded. Meta answers by key and not by range id, and the
+        /// start of a range never changes while it lives, so this key finds it, or the range
+        /// that took it in.
+        into_start: Bytes,
+        /// The index of the `MergeBegin` entry in that range's log.
+        begun: u64,
+        /// The index of the `Subsume` entry in this range's log.
+        index: u64,
+    },
 }
 
 impl RangeState {
     /// The name the moirae bridge writes.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             RangeState::Live => "live",
-            RangeState::Merging => "merging",
-            RangeState::Subsumed => "subsumed",
+            RangeState::Merging { .. } => "merging",
+            RangeState::Subsumed { .. } => "subsumed",
         }
+    }
+
+    /// Whether the range is frozen for a merge, whichever attempt froze it.
+    #[must_use]
+    pub fn is_subsumed(&self) -> bool {
+        matches!(self, RangeState::Subsumed { .. })
     }
 }
 
