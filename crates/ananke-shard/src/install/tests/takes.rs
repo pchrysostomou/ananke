@@ -301,6 +301,13 @@ fn case(
     late: Option<(Late, usize)>,
 ) -> (usize, End) {
     let outcome = case_on(EngineVariant::Correct, variants, layout, chunk, late);
+    // D-NNN: the engine refuses an older table, and the stream that comes again can end whole.
+    // So the end alone no longer shows that none was staged.
+    let older = &outcome.older;
+    assert!(
+        older.is_empty(),
+        "the correct node staged an older table: {late:?}"
+    );
     (outcome.messages, outcome.end)
 }
 

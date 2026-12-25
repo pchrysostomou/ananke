@@ -44398,7 +44398,7 @@ its entry.
 | `Assembler::verify`, the end of a snapshot's stream to a server with one group | Yes. The next open would find the table too, but only when the install has put it in the place of the old store. That store is gone then, and the server is refused for lost state. Here the old store is whole, and the server asks for the stream again. |
 | `Assembler::finish` and `adopt_staged`, which come after it | No. They read and copy the files that `verify` compared. The engine opens the copies and compares again. |
 | `staged_value`, `staged_record` and `staged_record_and_next`, which read one or two keys of a snapshot | No. Before an install they read a directory that `open_span_source` then compares, before anything changes. The leader's own reading of its checkpoint decides only whether it takes a new one. |
-| A table that the engine has just written: by a flush, a compaction, an install or a checkpoint | No. One writer makes the bytes and the entry, and the file is new. The next open compares. |
+| A table that the engine has just written: by a flush, a compaction, an install or a checkpoint | No. One writer makes the bytes and the entry, and the file is new. A flush takes the entry's two sequence numbers from the memtable, which holds the same writes: none is added after it is closed. The next open compares. |
 | `checkpoint`, which copies the tables in service | No. They were compared at the open or written since. Whoever opens the copy compares. |
 
 **4. What this changes for the tests of broken servers.** A stream carries one take of a range's snapshot. D-226
@@ -44460,7 +44460,9 @@ way to treat the same loss: whether a store with lost writes may run is the call
 **Not covered.** Two intact tables that agree in all six fields and differ in a value between are not told apart.
 The level is not compared, since the file does not say it. A file that is exchanged while the engine runs is found
 at the next open. A wrong table is found and not repaired. No storage sweep shows the broken engine, because no
-run of theirs was seen to put one table in another's place.
+run of theirs was seen to put one table in another's place. A refused install says only that the stream was
+unusable, as for a torn one, and a server with one group traces nothing. So a sweep in which a node stages a wrong
+table passes. Only the tests of `install/tests/takes.rs` ask that the correct node stages none.
 
 **Sentences that changed.** docs/SPEC.md §2.4 said nothing of a start; its last point is new. docs/RAFT.md §1 said
 that the receiver "verifies every staged table with the engine's own checks and the staged snapshot record against the

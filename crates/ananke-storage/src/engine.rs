@@ -28,12 +28,12 @@
 //! with it, removes orphans, and replays the log from one past the manifest's
 //! `flushed_seq`. A table that is intact and is not the one the manifest describes
 //! under its number, by its size, its number of writes, its first and last key and its
-//! range of sequence numbers, is dropped in the same way (D-NNN). If `CURRENT` or that manifest cannot be read the open fails,
-//! unless `allow_manifest_fallback` is set: then the newest older manifest whose
-//! every table is intact is used and `CURRENT` rewritten to say so. A log whose
-//! first record is past the manifest's head is missing its head: the open fails
-//! unless `allow_head_gap` is set, and then the log is discarded and the tables are
-//! the state. Either way what comes back is a state that existed.
+//! range of sequence numbers, is dropped in the same way (D-NNN). If `CURRENT` or that
+//! manifest cannot be read the open fails, unless `allow_manifest_fallback` is set: then
+//! the newest older manifest whose every table is intact is used and `CURRENT` rewritten to
+//! say so. A log whose first record is past the manifest's head is missing its head: the
+//! open fails unless `allow_head_gap` is set, and then the log is discarded and the tables
+//! are the state. Either way what comes back is a state that existed.
 //!
 //! A span's keys can be replaced in a running engine (D-054): [`Engine::checkpoint_span`]
 //! writes the newest live write of every key of a span as a store of its own, and
@@ -764,11 +764,11 @@ pub struct EngineRecovery {
 impl EngineRecovery {
     /// Whether the recovery lost writes in the middle of the state (D-022): a
     /// table the manifest listed that could not be read or was not the one it
-    /// describes, a fallback onto an older manifest, a discarded log head, a log stopped short at a bad
-    /// checksum or a gap, or a corrupt record skipped in a segment the tables
-    /// cover. Each is a hole with acknowledged writes on both sides of it, as
-    /// against a torn record at the end of the log, which was in flight at the
-    /// crash and never acknowledged.
+    /// describes, a fallback onto an older manifest, a discarded log head, a log
+    /// stopped short at a bad checksum or a gap, or a corrupt record skipped in a
+    /// segment the tables cover. Each is a hole with acknowledged writes on both
+    /// sides of it, as against a torn record at the end of the log, which was in
+    /// flight at the crash and never acknowledged.
     ///
     /// This is the engine's own name for what `ananke-raft`'s `LostState`
     /// refuses a Raft store for, so the two can never disagree, and what
