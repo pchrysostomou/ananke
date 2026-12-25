@@ -737,8 +737,8 @@ that replica alone, the node's other ranges keeping their timers and being measu
 D-091, seeds 272 and 516; D-134). A crash inside the hold is no gap. The hold itself is asked for
 its length instead: one that lasts longer than ten maximum election timeouts of its node's
 clock fails the check, whether the switch, a release, a crash or the end of the run ends it.
-And a hold that begins after a release, before the replica has campaigned, voted or heard its
-leader, is left out only by the record at its end (D-NNN). A node also holds a replica of its own that it is about to delete
+Holds of one replica that follow each other, each released and the next one taken less than
+a minimum election timeout later, count as one (D-NNN). A node also holds a replica of its own that it is about to delete
 (SHARD.md §7, step 5), and the bound is not asked of that one from its
 `RangeCollectionHeld` on, if the node ends the hold within three minimum election timeouts of
 its clock. Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its

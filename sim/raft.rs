@@ -6366,8 +6366,7 @@ impl Report {
     /// The first such record that no hold begins with.
     // D-NNN
     pub fn install_holds_have_their_start(&self) -> Result<(), String> {
-        let holds: BTreeSet<(u64, u64, Instant)> = self
-            .install_holds()
+        let holds: BTreeSet<(u64, u64, Instant)> = single_install_holds(&self.records)
             .iter()
             .map(|hold| (hold.range, hold.server, hold.from))
             .collect();
@@ -6412,57 +6411,11 @@ impl Report {
         })
     }
 
-    /// Every hold of a core for a live install of its range, in the order in which the nodes took
-    /// them: from its `RaftSnapshotHeld` to the first record that ends it ([`HoldEnd`]).
+    /// [`install_holds`] of this run.
     // D-NNN
     #[must_use]
     pub fn install_holds(&self) -> Vec<InstallHold> {
-        let mut holds: Vec<InstallHold> = Vec::new();
-        // The place in `holds` of each replica's hold that is still open.
-        let mut open: BTreeMap<(u64, u64), usize> = BTreeMap::new();
-        for record in &self.records {
-            let on = record.node.map(|node| u64::from(node.get()));
-            let (replica, end) = match (&record.event, on) {
-                (TraceEvent::RaftSnapshotHeld { server, range }, _) => {
-                    ((*range, *server), HoldEnd::HeldAgain)
-                }
-                (TraceEvent::RaftRecovered { server, range, .. }, _) => {
-                    ((*range, *server), HoldEnd::Switched)
-                }
-                (TraceEvent::RaftSnapshotReleased { server, range }, _) => {
-                    ((*range, *server), HoldEnd::Released)
-                }
-                (TraceEvent::RangeRemoved { range, .. }, Some(server)) => {
-                    ((*range, server), HoldEnd::Removed)
-                }
-                (TraceEvent::NodeCrashed { node }, _) => {
-                    let crashed = u64::from(node.get());
-                    open.retain(|replica, hold| {
-                        if replica.1 == crashed {
-                            (holds[*hold].until, holds[*hold].end) = (record.at, HoldEnd::Crashed);
-                        }
-                        replica.1 != crashed
-                    });
-                    continue;
-                }
-                _ => continue,
-            };
-            if let Some(hold) = open.remove(&replica) {
-                (holds[hold].until, holds[hold].end) = (record.at, end);
-            }
-            if end == HoldEnd::HeldAgain {
-                open.insert(replica, holds.len());
-                holds.push(InstallHold {
-                    server: replica.1,
-                    range: replica.0,
-                    from: record.at,
-                    // Where nothing ends it, it lasts to the run's end.
-                    until: self.records.last().map_or(record.at, |last| last.at),
-                    end: HoldEnd::RunEnded,
-                });
-            }
-        }
-        holds
+        install_holds(&self.records)
     }
 
     /// The global time in which the clock of `server` measures `span`.
@@ -6680,8 +6633,6 @@ impl Report {
                 {
                     up.insert((range, server));
                     clocks.reset((range, server), at);
-                    // D-NNN: until the replica gives a sign of its own or hears its leader.
-                    clocks.let_go.insert((range, server));
                 }
                 continue;
             }
@@ -7022,16 +6973,12 @@ impl Report {
                 // the switch says otherwise. How long the hold may last is asked apart, of every
                 // hold ([`Report::install_holds`]).
                 //
-                // A second hold in one silence is not left out here: the node let the core go, and
-                // took it again before the replica had campaigned, voted or heard its leader. A
-                // correct node takes a hold for a stream that has just come, and its chunks are
-                // word from the leader. So such a hold is left out by the record at its end or not
-                // at all, as every hold was before, and a node that takes the hold again and again
-                // is named where a crash cuts it.
+                // A second hold in one silence is left out as the first is. Two leaders can each have
+                // sent a whole state, and the node takes a hold for the second once it has given up
+                // the first. A node that takes the hold again and again is asked for the length of
+                // all these holds together ([`install_holds`]).
                 TraceEvent::RaftSnapshotHeld { server, range }
-                    if resets.install_hold
-                        && up.contains(&(*range, *server))
-                        && !clocks.let_go.contains(&(*range, *server)) =>
+                    if resets.install_hold && up.contains(&(*range, *server)) =>
                 {
                     up.remove(&(*range, *server));
                     held.insert((*range, *server), at);
@@ -7471,6 +7418,84 @@ pub enum HoldEnd {
     RunEnded,
 }
 
+/// Every hold of a core for a live install of its range, in the order in which the nodes took
+/// them. Holds of one replica that follow each other, each let go with no switch and the next one
+/// taken less than a minimum election timeout later, are one hold: in between the core cannot have
+/// stood for election.
+// D-NNN
+#[must_use]
+pub fn install_holds(records: &[TraceRecord]) -> Vec<InstallHold> {
+    let mut holds: Vec<InstallHold> = Vec::new();
+    for hold in single_install_holds(records) {
+        let before = holds
+            .iter_mut()
+            .rev()
+            .find(|before| (before.range, before.server) == (hold.range, hold.server));
+        match before {
+            Some(before)
+                if before.end == HoldEnd::Released
+                    && hold.from.duration_since(before.until) < ELECTION_MIN =>
+            {
+                (before.until, before.end) = (hold.until, hold.end);
+            }
+            _ => holds.push(hold),
+        }
+    }
+    holds
+}
+
+/// Each hold by itself: from its `RaftSnapshotHeld` to the first record that ends it
+/// ([`HoldEnd`]).
+// D-NNN
+fn single_install_holds(records: &[TraceRecord]) -> Vec<InstallHold> {
+    let mut holds: Vec<InstallHold> = Vec::new();
+    // The place in `holds` of each replica's hold that is still open.
+    let mut open: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+    for record in records {
+        let on = record.node.map(|node| u64::from(node.get()));
+        let (replica, end) = match (&record.event, on) {
+            (TraceEvent::RaftSnapshotHeld { server, range }, _) => {
+                ((*range, *server), HoldEnd::HeldAgain)
+            }
+            (TraceEvent::RaftRecovered { server, range, .. }, _) => {
+                ((*range, *server), HoldEnd::Switched)
+            }
+            (TraceEvent::RaftSnapshotReleased { server, range }, _) => {
+                ((*range, *server), HoldEnd::Released)
+            }
+            (TraceEvent::RangeRemoved { range, .. }, Some(server)) => {
+                ((*range, server), HoldEnd::Removed)
+            }
+            (TraceEvent::NodeCrashed { node }, _) => {
+                let crashed = u64::from(node.get());
+                open.retain(|replica, hold| {
+                    if replica.1 == crashed {
+                        (holds[*hold].until, holds[*hold].end) = (record.at, HoldEnd::Crashed);
+                    }
+                    replica.1 != crashed
+                });
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(hold) = open.remove(&replica) {
+            (holds[hold].until, holds[hold].end) = (record.at, end);
+        }
+        if end == HoldEnd::HeldAgain {
+            open.insert(replica, holds.len());
+            holds.push(InstallHold {
+                server: replica.1,
+                range: replica.0,
+                from: record.at,
+                // Where nothing ends it, it lasts to the run's end.
+                until: records.last().map_or(record.at, |last| last.at),
+                end: HoldEnd::RunEnded,
+            });
+        }
+    }
+    holds
+}
+
 /// What a sweep prints of the holds that its nodes took for an install, each with its seed: how many
 /// there were, and the longest against its bound, so that the room under the bound stays in sight.
 // D-NNN
@@ -7548,10 +7573,6 @@ struct TimerClocks {
     standing: BTreeMap<(u64, u64), Standing>,
     /// The index of the record being replayed.
     replaying: usize,
-    /// The replicas whose core an install let go with no switch, and that have not campaigned,
-    /// voted or heard their leader since.
-    // D-NNN
-    let_go: BTreeSet<(u64, u64)>,
 }
 
 /// A hold of a replica's core for its deletion (`RangeCollectionHeld`), as the timer check reads it.
@@ -7710,7 +7731,6 @@ impl TimerClocks {
     }
 
     fn reset(&mut self, replica: (u64, u64), at: Instant) {
-        self.let_go.remove(&replica);
         self.last_reset.insert(replica, at);
         self.last_reset_record.insert(replica, self.replaying);
         self.installs.remove(&replica);
@@ -12632,7 +12652,9 @@ mod tests {
             let node = NodeId::new(1);
             record(at, at, Some(1), TraceEvent::NodeCrashed { node })
         };
-        let ends: [(HoldEnd, &dyn Fn(Instant) -> Vec<TraceRecord>); 5] = [
+        /// The records with which a hold ends at an instant.
+        type EndsAt<'a> = &'a dyn Fn(Instant) -> Vec<TraceRecord>;
+        let ends: [(HoldEnd, EndsAt<'_>); 5] = [
             (HoldEnd::Switched, &|at| {
                 live_install(from, at, 1, SINGLE_GROUP)
             }),
@@ -12697,42 +12719,53 @@ mod tests {
         assert_eq!((gaps.len(), gaps[0].since), (1, ms(150)), "{gaps:?}");
     }
 
-    /// A second hold in one silence is not left out for its start alone. The node let the core go at
-    /// 140 ms and takes it again at 150 ms, and a crash cuts that hold after 450 ms: the replica
-    /// gave no sign of its own since 140 ms. Where it granted a vote in between, the hold is the
-    /// first one of its silence, and a crash inside it is no gap.
+    /// Holds that follow each other at once are one hold. The first case is a correct node: two
+    /// leaders have each sent it a whole state, it gives the first up at 140 ms and takes the hold
+    /// for the second one, and a crash cuts that. The others are a node that lets the core go after
+    /// 250 ms and takes it again, over and over: eight such holds last as long as one may, and nine
+    /// last longer. With the minimum election timeout between them the core could have stood for
+    /// election, so each is a hold of its own.
     // D-NNN
     #[test]
-    fn a_second_hold_of_an_install_in_one_silence_is_not_left_out_from_its_start() {
-        let run = |votes: bool| {
-            let mut records = vec![
-                record(ms(0), ms(0), Some(1), term(1, 1, "follower", None)),
-                install_hold(ms(100)),
-                install_released(ms(100), ms(140)),
-            ];
-            if votes {
-                let vote = TraceEvent::RaftVote {
-                    server: 1,
-                    range: SINGLE_GROUP,
-                    term: 1,
-                    candidate: 2,
-                    granted: true,
-                    pre: false,
-                };
-                records.push(record(ms(145), ms(145), Some(1), vote));
-            }
+    fn holds_of_an_install_that_follow_each_other_at_once_are_one() {
+        let crash = |at| {
             let node = NodeId::new(1);
-            let crash = TraceEvent::NodeCrashed { node };
-            records.extend([
-                install_hold(ms(150)),
-                silence(ms(590)),
-                record(ms(600), ms(600), Some(1), crash),
-            ]);
+            record(at, at, Some(1), TraceEvent::NodeCrashed { node })
+        };
+        let follower = record(ms(0), ms(0), Some(1), term(1, 1, "follower", None));
+        let two_streams = vec![
+            follower.clone(),
+            install_hold(ms(100)),
+            install_released(ms(100), ms(140)),
+            install_hold(ms(140)),
+            crash(ms(600)),
+        ];
+        assert_eq!(report(two_streams, Vec::new()).timers_fire(), Ok(()));
+
+        let again_and_again = |times: u32, between: Duration| {
+            let mut records = vec![follower.clone()];
+            let mut at = ms(100);
+            for _ in 0..times {
+                let until = at + Duration::from_millis(250);
+                records.extend([install_hold(at), install_released(at, until)]);
+                at = until + between;
+            }
             report(records, Vec::new())
         };
-        let gaps = run(false).timer_gaps(TimerResets::ALL);
-        assert_eq!((gaps.len(), gaps[0].since), (1, ms(140)), "{gaps:?}");
-        assert_eq!(run(true).timers_fire(), Ok(()));
+        let bound = election_max() * INSTALL_HOLD_TIMEOUTS;
+        assert_eq!(bound, Duration::from_millis(8 * 250));
+        assert_eq!(again_and_again(8, Duration::ZERO).timers_fire(), Ok(()));
+        let long = again_and_again(9, Duration::ZERO);
+        let why = long.timers_fire().unwrap_err();
+        assert!(why.contains("for 2.25s and over 2s"), "{why}");
+        assert_eq!(
+            (long.install_holds().len(), long.install_holds()[0].end),
+            (1, HoldEnd::Released)
+        );
+        assert_eq!(again_and_again(9, ELECTION_MIN).timers_fire(), Ok(()));
+        assert_eq!(again_and_again(9, ELECTION_MIN).install_holds().len(), 9);
+        // Each of them had its start all the same.
+        assert_eq!(long.install_holds_have_their_start(), Ok(()));
     }
 
     /// The replica that a switch restores leads nothing, whatever the core that it replaces did

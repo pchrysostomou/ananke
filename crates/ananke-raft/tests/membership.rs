@@ -264,6 +264,15 @@ impl Group {
         self.checked(self.checker()).incoming_voters()
     }
 
+    /// The same by the leader's own word for what it has heard, with no answer given.
+    // D-NNN
+    fn by_its_word(&self) -> Result<(), String> {
+        let mut checker = self.checker();
+        let traced = |event| invariants::Traced::new(Some(1), event);
+        checker.extend(self.events.iter().map(traced));
+        checker.incoming_voters()
+    }
+
     /// The catch-up rounds the trace shows ending for `learner`: each round's
     /// `from_index`, `to_index` and whether it caught the learner up.
     fn rounds(&self, learner: u64) -> Vec<(Index, Index, bool)> {
@@ -1240,10 +1249,7 @@ fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
         }
         if !says_so {
             assert!(group.takes_on(4));
-            let mut believing = group.checker();
-            let traced = |event| invariants::Traced::new(Some(1), event);
-            believing.extend(group.events.iter().map(traced));
-            assert_eq!(believing.verdict(), Ok(()), "by the leader's word");
+            assert_eq!(group.by_its_word(), Ok(()));
             let why = group.check_13().unwrap_err();
             assert!(why.ends_with(&had_the_answer(target)), "{why}");
             continue;
@@ -1331,7 +1337,7 @@ fn a_new_voter_whose_loss_its_leader_has_not_heard_fails_the_strict_question_alo
 /// draws, and 4 loses its store at a random step. The world is the same for every leader up to
 /// the first step in which two leaders differ.
 // #386
-fn world(seed: u64, leader: Variant) -> Group {
+fn world(seed: u64, leader: Variants) -> Group {
     let state = std::cell::Cell::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let draw = |below: u64| {
         let mut x = state.get();
@@ -1369,33 +1375,64 @@ fn world(seed: u64, leader: Variant) -> Group {
     group
 }
 
-/// How many worlds [`every_world_whose_leader_ignored_an_answer_it_had_fails_check_13`] draws.
-// #386: 20,000 in the runs that D-NNN names.
+/// How many worlds [`check_13_names_exactly_the_worlds_whose_leader_had_a_later_stores_answer`]
+/// draws for each leader.
+// #386: 20,000 in the run that D-NNN names.
 const WORLDS: u64 = 2_000;
 
-/// In random worlds the check names a leader that ignores the answer of a new store wherever it
-/// had one by its joint entry. The strict question names more of its worlds. In each of those
-/// the leader had no such answer, and the correct leader's run is the same, record for record,
-/// through the same joint entry. So nothing there tells the two leaders apart.
+/// How the worlds of one leader came out.
+// #386, D-NNN
+#[derive(Default)]
+struct Worlds {
+    /// The joint entry names 4 while 4's own log lacks the round's target, an answer of 4's
+    /// later store had reached the leader, and check 13 names the entry.
+    named: u64,
+    /// The same entry with no such answer: check 13 passes it, and the correct leader's run is
+    /// the same, record for record, up to and with it.
+    like_the_correct: u64,
+    /// The joint entry is right, since 4's own log holds the target. Check 13 passes it.
+    right: u64,
+    /// Those of `right` whose leader had an answer of the later store by then. That store took
+    /// the log through the target as well.
+    refilled: u64,
+    /// No joint entry came, and check 13 has nothing to name.
+    without: u64,
+    /// Anything else.
+    others: Vec<u64>,
+}
+
+/// In random worlds a joint entry takes on a server that has lost its store. Check 13 names the
+/// entry exactly where an answer of the later store had reached the leader and that store does not
+/// hold the target. Where no such answer had come, the correct leader's run is the same, record
+/// for record, up to and with that joint entry. So nothing there tells the two leaders apart, and
+/// the strict question, which names those worlds too, names the correct leader with them.
 ///
-/// The correct leader is named only where the late answer of the lost store ended the round
-/// behind an answer of the next one, which is open (D-212;
+/// The harness asks for the answer itself, of the messages that it delivered, and not the check. A
+/// core here steps with the delivery, so the margin is nothing.
+///
+/// The correct leader is named only where its own word names it. There the late answer of the lost
+/// store ended the round behind an answer of the next one, which is open (D-212;
 /// [`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`]).
 // #386, D-NNN
 #[test]
-fn every_world_whose_leader_ignored_an_answer_it_had_fails_check_13() {
-    let strict = |group: &Group| group.checked(group.strict()).incoming_voters().is_err();
-    let (mut named, mut alike, mut by_the_strict) = (0, 0, 0);
-    let (mut correct_named, mut correct_strict) = (0, 0);
+fn check_13_names_exactly_the_worlds_whose_leader_had_a_later_stores_answer() {
+    let of = Variants::of;
+    let leaders = [
+        ("the correct leader", Variants::correct()),
+        ("before D-212", of(&[Variant::ReseededCountsAtOnce])),
+        ("ignores a new store", of(&[Variant::IgnoreIncarnation])),
+        (
+            "ignores it, before D-212",
+            of(&[Variant::IgnoreIncarnation, Variant::ReseededCountsAtOnce]),
+        ),
+    ];
+    let mut came_out = leaders.map(|_| Worlds::default());
     for seed in 0..WORLDS {
-        let ignores = world(seed, Variant::IgnoreIncarnation);
-        let correct = world(seed, Variant::Correct);
-        let verdict = ignores.check_13();
-        assert!(verdict.is_ok() || strict(&ignores), "world {seed}");
-        by_the_strict += usize::from(strict(&ignores));
-        named += usize::from(verdict.is_err());
-        if strict(&ignores) && verdict.is_ok() {
-            let joint = |event: &TraceEvent| {
+        let correct = world(seed, Variants::correct());
+        for ((_, leader), worlds) in leaders.iter().zip(&mut came_out) {
+            let group = world(seed, *leader);
+            let named = group.check_13().is_err();
+            let joint = group.events.iter().position(|event| {
                 matches!(
                     event,
                     TraceEvent::RaftConfig {
@@ -1404,32 +1441,51 @@ fn every_world_whose_leader_ignored_an_answer_it_had_fails_check_13() {
                         ..
                     }
                 )
+            });
+            let Some(joint) = joint else {
+                worlds.without += 1;
+                worlds.others.extend(named.then_some(seed));
+                continue;
             };
-            let joint = ignores
-                .events
-                .iter()
-                .position(joint)
-                .expect("a joint entry");
-            assert_eq!(
-                ignores.events[..=joint],
-                correct.events[..=joint],
-                "world {seed}"
-            );
-            alike += 1;
+            // Server 4 lost its store once, so the one that it has at the end is the later one.
+            let later = group.incarnation(s(4));
+            let heard = group.answers.iter().any(|(before, to, answer)| {
+                *before <= joint && (*to, answer.from, answer.incarnation) == (s(1), 4, later)
+            });
+            let lacks_the_target = group.checked(group.strict()).incoming_voters().is_err();
+            let same = || correct.events.get(..=joint) == Some(&group.events[..=joint]);
+            match (lacks_the_target, heard, named) {
+                (true, true, true) => worlds.named += 1,
+                (true, false, false) if same() => worlds.like_the_correct += 1,
+                (false, _, false) => {
+                    worlds.right += 1;
+                    worlds.refilled += u64::from(heard);
+                }
+                _ => worlds.others.push(seed),
+            }
         }
-        correct_strict += usize::from(strict(&correct));
-        if let Err(why) = correct.check_13() {
-            correct_named += 1;
-            assert!(correct.resets(4) > 0, "world {seed}: {why}");
-        }
+        // The answers that were delivered name no correct leader that its own word does not name.
+        let named = correct.check_13().is_err();
+        assert_eq!(correct.by_its_word().is_err(), named, "world {seed}");
+        assert!(!named || correct.resets(4) > 0, "world {seed}");
     }
-    println!(
-        "{WORLDS} worlds: a leader that ignores a new store is named in {named}, and by the strict \
-         question in {by_the_strict}, of which {alike} have the correct leader's run; the correct \
-         leader is named in {correct_named}, and by the strict question in {correct_strict}"
-    );
-    assert_eq!(named + alike, by_the_strict);
-    assert!(named > 0 && alike > 0);
+    for ((name, _), worlds) in leaders.iter().zip(&came_out) {
+        println!(
+            "{WORLDS} worlds, {name}: named {}; not named and the same as the correct leader's up \
+             to and with the joint entry {}; the joint entry is right {}, {} of them behind an \
+             answer of the later store; no joint entry {}; anything else {}",
+            worlds.named,
+            worlds.like_the_correct,
+            worlds.right,
+            worlds.refilled,
+            worlds.without,
+            worlds.others.len(),
+        );
+        assert_eq!(worlds.others, [0; 0], "{name}");
+    }
+    let [_, _, ignores, both] = &came_out;
+    assert!(ignores.named > 0 && ignores.like_the_correct > 0);
+    assert!(both.named > 0 && both.like_the_correct > 0);
 }
 
 /// What server 4 answers leader 1 while it has no store, as a placeholder does or a refused

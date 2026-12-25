@@ -44436,14 +44436,17 @@ cannot stand, and the check leaves it out (D-091, D-134). That left two holes, o
    does: with it left out, the traces of 300 seeds of the sharded sweep and of 300 of the node's sweep are the
    same to the byte as on the code before ([run](https://github.com/pchrysostomou/ananke/actions/runs/51838115783),
    [run](https://github.com/pchrysostomou/ananke/actions/runs/51838101013)).
-2. **The check leaves the core out from that record on.** So a crash inside a hold is no gap. A second hold in
-   one silence is not left out in this way: one that begins after a release, before the replica has campaigned,
-   voted or heard its leader. It is left out by the record at its end or not at all, as every hold was before.
-   A correct node takes a hold for a state that has just come in, and that comes from the leader.
+2. **The check leaves the core out from that record on.** So a crash inside a hold is no gap. Whether the
+   replica led when it was held says nothing more once a switch has replaced it.
 3. **A hold is asked for its own length.** One that lasts longer than ten maximum election timeouts, 2 s by its
    node's clock, fails the check. It does not matter what ends it: the switch, a release without one, a second
    hold, the removal of the replica, a crash, or the end of the run.
-4. **`Report::timer_removal` has a reason for two more shapes.** This function says why a gap that shows when
+4. **Holds that follow each other at once count as one.** A node can give a hold up with nothing switched and
+   take the next one of the same replica at once. A correct node does so where two leaders have each sent it a
+   whole state: it keeps one stream for each sender, and gives the first up if its store has caught up meanwhile.
+   A broken node could do it for ever, and each hold would be short. The core cannot stand for election in
+   between, so holds with less than the minimum election timeout between them are asked for their length together.
+5. **`Report::timer_removal` has a reason for two more shapes.** This function says why a gap that shows when
    the records are read in the order in which they were written is none when they are read in the order in
    which they were decided. It had no answer where the gap shows at the first record of a switch, or at a
    record that was decided inside a hold and written after it. Both are a change of the replica's status now:
@@ -44451,8 +44454,11 @@ cannot stand, and the check leaves it out (D-091, D-134). That left two holes, o
 
 **The bound.** A hold lasts as long as the installs before it in the node's queue and the disk under them, so
 the check's own 400 ms does not fit. The longest hold of a correct node was 966 ms in 1,000 seeds of the node's
-sweep, and 1,089 ms in the first 300 of the sharded one ([run](https://github.com/pchrysostomou/ananke/actions/runs/51838101013)).
-So 2 s is 1.8 times the longest that was seen. Each of the two sweeps prints its longest hold beside the bound.
+sweep, and HOLD-FIGURES in 10,000 of the sharded one ([run](https://github.com/pchrysostomou/ananke/actions/runs/51838101013),
+[run](https://github.com/pchrysostomou/ananke/actions/runs/51846911167)). So 2 s is SOME times the longest that was
+seen. Each sweep whose nodes install a state prints its longest hold beside the bound: the sharded one, the
+node's, the membership scenario on the node, each shape of the collection scenario, the two correct moves and the
+re-seed. FOUR-SWEEPS-FIGURES.
 
 **No weaker.** Broken nodes on 500 seeds of the sharded sweep, before and after, with the same traces for both
 readings. Half of the seeds have a uniform schedule, and only there is the timer check asked ([run](https://github.com/pchrysostomou/ananke/actions/runs/51838101013)):
@@ -44465,27 +44471,31 @@ readings. Half of the seeds have a uniform schedule, and only there is the timer
 | ends each hold 1 s late | 0 | 75 |
 | ends each hold 3 s late | 2 | 229 |
 
-One seed of the 186 is not named now, 485. The run or a crash cuts its hold between 1.5 and 2 s, under the bound.
-For a node that lets the core go after 0.25 s and takes it again, over and over, the length says little: each hold
-is short. The check before named it on 11 of the 250, and the new record alone would have named it on 2. For that
-reason point 2 keeps the old reading for a hold that begins in the silence of an earlier one
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51841146114) of the code as it stands).
+One seed of the 186 is not named now, 485. A crash or the run's end cuts its hold between 1.5 and 2 s, under the
+bound. That catch could not tell a broken node from a correct one: the old check named any crash inside a long
+hold, on the correct node too (seed 7877, and 9 of the 458 holds above).
+
+A node that lets the core go after 0.25 s and takes it again, over and over, was named on 11 of the 250, each
+time in that same way. The first form of this change named it on 2. A clause that kept the old reading for a
+second hold in one silence was tried and is gone: it brought back none of the 11
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51841146114)), and it would have named the correct
+node with two streams. Point 4 names that node for what it does: AGAIN-FIGURES.
 
 *Not chosen:* to take the core as held only while the node's queue has work. The trace does not show the queue,
 and a node that loses a job there would then write its own excuse.
 
 **What holds it.** Traces written by hand: a hold of exactly the bound and one of a millisecond more, for each
-of five ends; a second hold in one silence, and one after a sign of the replica; a term that was decided as the hold began and written inside it; a replica that led when it
+of five ends; holds that follow each other at once, of a
+correct node and of a broken one; a term that was decided as the hold began and written inside it; a replica that led when it
 was held; and the shapes of point 4. The sharded sweep asserts that every install that replaced a replica, and
 every release, ends a hold that began where that install was decided. Twelve
 changes, one at a time, are built against these tests
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51839152761),
 [run](https://github.com/pchrysostomou/ananke/actions/runs/51841125681)).
 
-**What is not covered.** A release without a switch gives the replica a fresh clock, as before (D-134). So a node
-that takes the hold again and again, and lets go in time each time, is not named by this check. A correct node
-could be named still where two whole states for one replica wait at once, the first is given up, and a crash
-cuts the hold of the second. The other scenarios do not print their longest hold.
+**What is not covered.** A release without a switch gives the replica a fresh clock, as before (D-134). So a
+node that takes the hold again and again, and leaves the core the minimum election timeout in between each time,
+is not named by the length.
 
 ### 3. A new voter is asked for by the answers that its leader had (#386)
 
@@ -44550,7 +44560,7 @@ asked before. The name by which a scenario left it out, `Checker::learners_can_l
   question names and the check passes, no answer of the new store had come by the joint entry. The test shows
   it: the correct leader's run of that world is the same, record for record, through the same joint entry. So
   nothing in the trace could tell the two leaders apart, and the strict question named the correct one there
-  too (`every_world_whose_leader_ignored_an_answer_it_had_fails_check_13`).
+  too (`check_13_names_exactly_the_worlds_whose_leader_had_a_later_stores_answer`).
 - *Two correct walks* of `sim/returning.rs` that the strict question fails, 44,239 and 2,581,982, pass. Both have
   a test.
 - *Walk 885,718* with the rule taken out that a node takes no checkpoint from before its removal. The strict

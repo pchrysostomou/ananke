@@ -10964,10 +10964,14 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     // D-216: how often the checks that can have nothing to judge had something.
     let incoming = std::sync::Mutex::new(IncomingJudged::default());
     let judged = std::sync::Mutex::new(Judged::default());
+    // D-NNN: how long the nodes hold a core for an install.
+    let install_holds = std::sync::Mutex::new(Vec::new());
     let verdicts = sweep(seeds(), |seed| {
         let report = membership_node(seed, Variants::default());
         let had = invariants::judged(&report.records);
         *tally(&judged) += had;
+        let of_the_run = raft::install_holds(&report.records);
+        tally(&install_holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
         let mut mine = NodeMembershipCoverage::default();
         mine.add(&report);
         // The timer check and the majority rule, which this scenario's report does not have.
@@ -10997,6 +11001,11 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     eprintln!("node membership: {incoming}");
     eprintln!("node membership: {}", judged.into_inner().unwrap());
     eprintln!("node membership: {}", coverage.judged);
+    let install_holds = install_holds.into_inner().unwrap();
+    eprintln!(
+        "{}",
+        raft::holds_of_a_sweep("node membership", &install_holds)
+    );
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
     }
@@ -11220,6 +11229,8 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
         "return after removal: node 4 had a replica of range {FIRST_RANGE} at generation 2, and \
          its start neither holds it nor says that the node left the range then or since"
     );
+    // D-NNN: how long the nodes hold a core for an install.
+    let holds = std::sync::Mutex::new(Vec::new());
     let outcomes: Vec<Result<(Judged, IncomingJudged), String>> = sweep(seeds, |seed| {
         let folds = |run: &r#move::ReceiverRestart, system: &str, expected: &[(Fold, &str)]| {
             if seed >= compared {
@@ -11238,6 +11249,8 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
             Err(format!("seed {seed}: {system}: in violation: {tripped:?}"))
         };
         let run = r#move::restart_receiver(seed, RangeVariants::correct());
+        let of_the_run = raft::install_holds(&run.records);
+        tally(&holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
         let incoming = run.checked()?;
         folds(&run, "the correct node", &[])?;
         let judged = invariants::judged(&run.records);
@@ -11285,6 +11298,11 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
         "move, the receiver's restart: {seeds} seeds, RestartDropsRightHalves caught by check \
          23's fourth clause alone on every one; the correct node: {judged}"
     );
+    let holds = holds.into_inner().unwrap();
+    println!(
+        "{}",
+        raft::holds_of_a_sweep("move, the receiver's restart", &holds)
+    );
     println!("move, the receiver's restart: the correct node: {incoming}");
 }
 
@@ -11292,10 +11310,12 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
 /// 13 with node 4's log to judge, the hold's write answered while the stayer was down, and node
 /// 3's replica of X collected after it. How long the write took, how long after node 3 left X it
 /// collected it, what the nodes left and came back to, and what the checks had to judge, check
-/// 13 last. With `compare` the folds are compared too, and none is in violation.
+/// 13 last. With `compare` the folds are compared too, and none is in violation. `holds` gets the
+/// holds that the nodes took for an install.
 fn the_correct_move_holds(
     seed: u64,
     compare: bool,
+    holds: &std::sync::Mutex<Vec<(raft::InstallHold, u64)>>,
 ) -> Result<
     (
         Duration,
@@ -11307,6 +11327,8 @@ fn the_correct_move_holds(
 > {
     let system = "the correct move";
     let run = r#move::crash_stayer(seed, RangeVariants::correct());
+    let of_the_run = raft::install_holds(&run.records);
+    tally(holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
     asked_for(system, &run, &[&[1, 2, 4]])?;
     // D-216: the move took one voter on, whose log check 13 compared.
     let incoming = run.checked()?;
@@ -11512,9 +11534,11 @@ struct HeldArms {
 fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash() {
     let seeds = seeds();
     let compared = range_folds_compared();
+    // D-NNN: how long the nodes hold a core for an install.
+    let holds = std::sync::Mutex::new(Vec::new());
     let outcomes: Vec<Result<HeldArms, String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
-        let (latency, collected, returns, judged) = the_correct_move_holds(seed, compare)?;
+        let (latency, collected, returns, judged) = the_correct_move_holds(seed, compare, &holds)?;
         let removal_first = the_removal_first_move_is_caught(seed, compare)?;
         the_early_joint_move_is_caught(seed, compare)?;
         Ok(HeldArms {
@@ -11560,6 +11584,10 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         incoming += arm.judged.1;
     }
     println!("move (a): the correct move: {judged}");
+    println!(
+        "{}",
+        raft::holds_of_a_sweep("move (a)", &holds.into_inner().unwrap())
+    );
     println!("move (a): the correct move: {incoming}");
     println!(
         "move (a): RemoveBeforeCaughtUp: check 15 and an unanswered write on {seeds} seeds; both \
