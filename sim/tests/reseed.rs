@@ -244,7 +244,17 @@ fn the_shape_reaches_its_situation_and_says_what_it_saw() {
 /// after the crash and the entry says so.
 #[test]
 fn a_refused_mark_written_unsynced_is_caught() {
-    caught(NodeVariant::ReseedMarkNotSynced, HIGH_RATE_SHARE);
+    let whys = caught(NodeVariant::ReseedMarkNotSynced, HIGH_RATE_SHARE);
+    // D-NNN: by (d) and in its own words, and not only by what the replica then answers.
+    let by_d = whys
+        .iter()
+        .filter(|(_, why)| why.contains("(d)") && why.contains("Neither"))
+        .count();
+    println!(
+        "ReseedMarkNotSynced: (d) names {by_d} of the {} catches",
+        whys.len()
+    );
+    assert!(by_d > 0, "(d) names no lost mark: {whys:?}");
 }
 
 /// A follower's compaction record queued nowhere.
@@ -294,10 +304,11 @@ fn a_node_that_serves_before_its_refused_mark_is_caught_by_the_order() {
 
 /// (c)'s second half is not a constant.
 ///
-/// Keyed on the mark alone it was: an empty replica answers AppendEntries with rejections
-/// whether or not its re-seed ever completed, so every run had all four ranges in it —
-/// including runs where a range was never installed at all. Keyed on each range's *own*
-/// install it tracks the installs, which is what it is evidence of.
+/// Keyed on an answer alone it was: the node answers AppendEntries with rejections whether or
+/// not a range's re-seed ever completed, so every run had all four ranges in it — including
+/// runs where a range was never installed at all. The answers were an empty replica's until
+/// D-NNN and are a placeholder's since. Keyed on each range's *own* install it tracks the
+/// installs, which is what it is evidence of.
 #[test]
 fn an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer() {
     // A run where one or more ranges are never re-seeded at all.
@@ -310,10 +321,12 @@ fn an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer() {
         "the plant leaves at least one range un-installed: {:?}",
         read.installs
     );
+    // D-NNN: a range without an install has a placeholder alone, which has no mark of its own
+    // and answers all the same.
     assert_eq!(
-        read.answered_after_the_mark, every,
-        "every range answers after its mark even where nothing was installed, which is \
-         why the mark is the wrong key: {read:?}"
+        read.answered_after_the_refusal, every,
+        "the node answers in every range even where nothing was installed, which is \
+         why an answer alone is the wrong key: {read:?}"
     );
     assert!(
         read.answered_after_the_install.len() < streamed.len(),
@@ -323,10 +336,10 @@ fn an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer() {
     );
     println!(
         "reseed shape: on a run with {} of {} streamed ranges installed, answers after \
-         the mark {:?}, answers after the install {:?}",
+         the refusal {:?}, answers after the install {:?}",
         read.installs.len(),
         streamed.len(),
-        read.answered_after_the_mark,
+        read.answered_after_the_refusal,
         read.answered_after_the_install
     );
 }
@@ -335,7 +348,7 @@ fn an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer() {
 ///
 /// Both variants here are caught on about half the seeds or more, so the catch is
 /// asserted at every tier (D-061 gates only what is caught on under 5 %).
-fn caught(variant: NodeVariant, run: u64) {
+fn caught(variant: NodeVariant, run: u64) -> Vec<(u64, String)> {
     tier(&format!("{variant}"), run);
     let results = sweep(run, |seed| {
         with(seed, variant).check().err().map(|why| (seed, why))
@@ -354,6 +367,7 @@ fn caught(variant: NodeVariant, run: u64) {
         !caught.is_empty(),
         "{variant} was caught on no seed of {run}"
     );
+    caught
 }
 
 /// A re-seeded node's right half comes back through its placeholder, quarantined
