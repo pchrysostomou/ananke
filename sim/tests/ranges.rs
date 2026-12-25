@@ -49,6 +49,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::ranges::addresses::{self, Outage, Restarted, TheTwo};
 use ananke_sim::ranges::held::{self, Beside, Case, Found};
+use ananke_sim::ranges::lags;
 use ananke_sim::ranges::left;
 use ananke_sim::ranges::placeholder::{self, Arm, Third, Traffic};
 use ananke_sim::ranges::queued;
@@ -1348,18 +1349,6 @@ fn a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges() {
     slots("the third names the leader of the two", &fed);
 }
 
-/// The pair, `UnanswerableStreamTakesASlot`: the two hold both slots, and the third waits
-/// for as long as the run lasts. On every seed.
-// D-180
-#[test]
-fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
-    let node = NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]);
-    let caught = each(share(), |seed| {
-        placeholder::three_streams(seed, node, Third::NamesAnother)?.starved()
-    });
-    slots("UnanswerableStreamTakesASlot", &caught);
-}
-
 /// Runs two voters that start again while range 0 has no leader, and prints how soon each range
 /// had one of them for its leader.
 // D-223
@@ -1437,6 +1426,38 @@ fn no_route_between_them(variant: RangeVariant) {
             words[0]
         );
     }
+}
+
+/// A voter that was away while node 4 joined the range answers node 4, though it has no address
+/// of it and range 0 has no leader to ask. So node 4 is elected.
+// D-224
+#[test]
+fn a_voter_that_lags_answers_a_voter_that_it_has_no_address_of() {
+    let elected = each(share(), |seed| {
+        lags::lagging(seed, RangeVariants::correct())?.check()
+    });
+    println!(
+        "ranges: a voter that lags: on {} seeds a leader after {:?} to {:?}",
+        elected.len(),
+        elected.iter().min().expect("a seed"),
+        elected.iter().max().expect("a seed")
+    );
+}
+
+/// The pair, `UnroutedAnswerDropped`, the node before D-224: its answers are dropped, and nobody
+/// is elected. On every seed.
+// D-224
+#[test]
+fn a_voter_that_lags_elects_nobody_where_its_answers_are_dropped() {
+    let words = each(share(), |seed| {
+        let dropped = RangeVariants::of(&[RangeVariant::UnroutedAnswerDropped]);
+        lags::lagging(seed, dropped)?.caught()
+    });
+    println!(
+        "ranges: UnroutedAnswerDropped, a voter that lags: on {} seeds: {}",
+        words.len(),
+        words[0]
+    );
 }
 
 /// The pair, `EntryLeavesOutAddresses`, the server before D-223. On every seed.

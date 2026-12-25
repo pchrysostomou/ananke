@@ -4778,6 +4778,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 let Ok(decoded) = decode(&bytes) else {
                     continue;
                 };
+                // D-224: answers that went back to where a request came from. Another server can
+                // be at that address, and they are not for it.
+                if decoded.to.is_some_and(|to| to != id) {
+                    continue;
+                }
                 // D-050: when the frame reached the node, a stamp that reads the time
                 // and nothing else (D-047), so it moves no schedule. It rides the
                 // inbox entry of every message of the frame, and the step that takes
@@ -4834,11 +4839,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         {
                             let _ = sock.send(from, answer).await;
                         }
+                        let sender = from;
                         let from = tagged.frame.from;
                         snaps.push(match tagged.frame.message {
                             message @ Message::InstallSnapshot { .. } => SnapJob::Chunk {
                                 range,
                                 from,
+                                sender,
                                 message,
                             },
                             message => SnapJob::Response {
@@ -4849,8 +4856,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         });
                         continue;
                     }
-                    // D-180: with the address `recv` gave the frame (D-015), which a
-                    // placeholder's rejection goes back to where the node has no route.
+                    // D-180: with the address `recv` gave the frame (D-015), which an answer
+                    // goes back to where the node has no route (D-224).
                     let admission = inbox.admit(Received::stamped(tagged, from, received));
                     for dropped in admission.dropped() {
                         env.trace(TraceEvent::RaftInboxDropped {
@@ -5435,6 +5442,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             tick: Duration::from_nanos(raft.tick_nanos),
             variants: node_variants,
             cores: variants,
+            ranges: range_variants,
         },
         cores,
         Outbox::new(),
@@ -7396,6 +7404,7 @@ mod tests {
                     let task = TaskConfig {
                         id: host.id,
                         tick: Duration::from_secs(2),
+                        ranges: RangeVariants::correct(),
                         variants: host.node,
                         cores: Variants::correct(),
                     };
@@ -7779,6 +7788,7 @@ mod tests {
                         tick: Duration::from_secs(2),
                         variants,
                         cores: Variants::correct(),
+                        ranges: RangeVariants::correct(),
                     };
                     let cores = Cores::new(variants);
                     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -7899,6 +7909,7 @@ mod tests {
                     tick: Duration::from_secs(2),
                     variants: host.node,
                     cores: Variants::correct(),
+                    ranges: RangeVariants::correct(),
                 };
                 let cores = Cores::new(host.node);
                 let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);

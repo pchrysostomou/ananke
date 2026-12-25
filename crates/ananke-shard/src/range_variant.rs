@@ -400,6 +400,12 @@ pub enum RangeVariant {
     /// §10's count.
     // D-223
     LeaderTrustsItsFile,
+    /// A node drops an answer that it has no route for, as before D-224, but for a placeholder's
+    /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
+    /// arrives, and with range 0 silent nobody is elected (issue #320). It drops the chunks of a
+    /// stream that it cannot answer too, as D-180 had it. An instrument outside §10's count.
+    // D-224
+    UnroutedAnswerDropped,
 }
 
 impl RangeVariant {
@@ -437,6 +443,7 @@ impl RangeVariant {
         RangeVariant::EntryLeavesOutAddresses,
         RangeVariant::StartIgnoresAddresses,
         RangeVariant::LeaderTrustsItsFile,
+        RangeVariant::UnroutedAnswerDropped,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -506,6 +513,7 @@ impl RangeVariant {
             RangeVariant::EntryLeavesOutAddresses => 1 << 31,
             RangeVariant::StartIgnoresAddresses => 1 << 32,
             RangeVariant::LeaderTrustsItsFile => 1 << 33,
+            RangeVariant::UnroutedAnswerDropped => 1 << 34,
         }
     }
 
@@ -546,7 +554,8 @@ impl RangeVariant {
             | RangeVariant::RefillTurnMovesTwice
             | RangeVariant::EntryLeavesOutAddresses
             | RangeVariant::StartIgnoresAddresses
-            | RangeVariant::LeaderTrustsItsFile => false,
+            | RangeVariant::LeaderTrustsItsFile
+            | RangeVariant::UnroutedAnswerDropped => false,
         }
     }
 
@@ -586,6 +595,7 @@ impl RangeVariant {
             RangeVariant::EntryLeavesOutAddresses => "EntryLeavesOutAddresses",
             RangeVariant::StartIgnoresAddresses => "StartIgnoresAddresses",
             RangeVariant::LeaderTrustsItsFile => "LeaderTrustsItsFile",
+            RangeVariant::UnroutedAnswerDropped => "UnroutedAnswerDropped",
         }
     }
 }
@@ -729,9 +739,9 @@ mod tests {
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
-        // task and its commands as they were, and D-223's three for a voter's address,
-        // none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 32);
+        // task and its commands as they were, D-223's three for a voter's address, and
+        // D-224's one for an answer without a route, none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 33);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -776,7 +786,8 @@ mod tests {
                 "RefillTurnMovesTwice",
                 "EntryLeavesOutAddresses",
                 "StartIgnoresAddresses",
-                "LeaderTrustsItsFile"
+                "LeaderTrustsItsFile",
+                "UnroutedAnswerDropped"
             ],
             "the range layer's instruments outside §10's count"
         );

@@ -43,6 +43,7 @@ use ananke_raft::{Index, Input, Message, Output, Persist, Raft, ServerId};
 
 use crate::RangeId;
 use crate::registry::{PeerLookup, Question};
+use crate::returned::Asked;
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// The stamps a step's outputs carry.
@@ -63,10 +64,11 @@ pub struct Stamps {
 /// transport sender. Both are absent for a tick and for the node's own inputs, which came
 /// in no frame.
 ///
-/// Work held for a core keeps the stamp and not the sender ([`Held`]). The sender is for a
-/// placeholder's rejection alone, which leaves from the round that takes the append
-/// (SHARD.md §5; D-180), and a range with a placeholder has no core to hold its messages.
+/// Work held for a core keeps both ([`Held`]). The sender is where the answer to a request
+/// goes back to if the node has no route to the server that asked (SHARD.md §5; D-224), and
+/// a held request is answered when it is stepped.
 // D-180
+// D-224: an answer without a route goes back to its request's sender.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Receipt {
     pub(crate) at: Option<Decision>,
@@ -89,6 +91,14 @@ pub struct Act {
     pub stamps: Stamps,
     /// What to do.
     pub output: Output,
+    /// For an [`Output::Send`] that answers the request the step took, the transport sender
+    /// of that request's frame: where the answer goes back to if this node has no route to
+    /// the server that asked (SHARD.md §5; D-224). It belongs to the output and goes with it,
+    /// so an answer that waits for its core's persist still goes to the sender of its own
+    /// request, whatever the node takes in the meantime. `None` for every other output, a
+    /// request of this core's own among them.
+    // D-224: an answer without a route goes back to its request's sender.
+    pub back: Option<SocketAddr>,
     /// For an [`Output::Apply`], the entries the `apply` task's job carries, read
     /// from the core **at the step that produced the output** and not when the node
     /// comes to execute it.
@@ -135,8 +145,8 @@ pub struct Unheld {
     /// Who sent it, as its Raft frame names it.
     pub from: ServerId,
     /// The transport sender of the frame it came in, if one brought it: where the
-    /// placeholder's rejection of it goes back to if the node holds no route to `from`
-    /// (SHARD.md §5; D-180).
+    /// placeholder's answer to it goes back to if the node has no route to `from`
+    /// (SHARD.md §5; D-180, D-224).
     // D-180
     pub sender: Option<SocketAddr>,
     /// The message.
@@ -189,7 +199,7 @@ impl Round {
 #[derive(Clone, Debug)]
 struct Held {
     input: Input,
-    received: Option<Decision>,
+    receipt: Receipt,
     /// What the message cost the node's inbox, still charged against the node's byte
     /// bound while it is held (Q14); zero for a tick, which arrived on no socket.
     bytes: usize,
@@ -415,9 +425,8 @@ impl Cores {
     /// and applied watermark belong to the old incarnation.
     ///
     /// A peer's message held across the switch goes with the core, unanswered, as a lost
-    /// packet does. It keeps no sender ([`Receipt`]), so a rejection of it could not go back
-    /// to a leader the node has no route to (D-180). That leader's next append finds no core
-    /// here and is the placeholder's to answer ([`Unheld`]).
+    /// packet does. The sender's next append finds no core here and is the placeholder's to
+    /// answer ([`Unheld`]).
     pub(crate) fn remove(&mut self, range: RangeId) {
         if let Some(slot) = self.slots.remove(&range) {
             debug_assert!(slot.installing && !slot.persisting);
@@ -510,8 +519,7 @@ impl Cores {
                 break;
             };
             self.held_bytes = self.held_bytes.saturating_sub(held.bytes);
-            let receipt = Receipt::stamped(held.received);
-            self.step(env, range, held.input, receipt, &mut round);
+            self.step(env, range, held.input, held.receipt, &mut round);
         }
         self.remember();
         round
@@ -562,8 +570,7 @@ impl Cores {
                 break;
             };
             self.held_bytes = self.held_bytes.saturating_sub(held.bytes);
-            let receipt = Receipt::stamped(held.received);
-            self.step(env, range, held.input, receipt, &mut round);
+            self.step(env, range, held.input, held.receipt, &mut round);
         }
         self.remember();
         round
@@ -688,7 +695,7 @@ impl Cores {
         }
         slot.held.push_back(Held {
             input,
-            received: receipt.at,
+            receipt,
             bytes,
         });
         if !variants.contains(NodeVariant::HeldNotCounted) {
@@ -765,6 +772,11 @@ impl Cores {
                 }
             }
         }
+        // D-224: an answer without a route goes back to its request's sender.
+        let asked = match &input {
+            Input::Message { from, message, .. } => Asked::of(*from, receipt.sender, message),
+            _ => None,
+        };
         let outputs = slot.core.step(input);
         // D-223: a configuration is in force from its append, and so are its addresses.
         if let Some(addresses) = &self.addresses {
@@ -839,10 +851,18 @@ impl Cores {
                         }
                         _ => None,
                     };
+                    let back = match &output {
+                        Output::Send { to, message } => asked
+                            .as_ref()
+                            .filter(|asked| asked.is_answered_by(*to, message))
+                            .map(|asked| asked.sender),
+                        _ => None,
+                    };
                     let act = Act {
                         range,
                         stamps,
                         output,
+                        back,
                         entries,
                     };
                     let sent_early = sends_early && matches!(act.output, Output::Send { .. });
@@ -889,8 +909,7 @@ impl Cores {
             if matches!(held.input, Input::Tick) {
                 ticks += 1;
             }
-            let receipt = Receipt::stamped(held.received);
-            self.step(env, range, held.input, receipt, &mut round);
+            self.step(env, range, held.input, held.receipt, &mut round);
         }
         self.meters.ticks_replayed += ticks;
         self.meters.ticks_replayed_most = self.meters.ticks_replayed_most.max(ticks);

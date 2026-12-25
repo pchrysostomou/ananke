@@ -1373,6 +1373,24 @@ pub enum TraceEvent {
         /// The append's previous index, which the rejection repeats.
         prev_index: u64,
     },
+    /// An answer to a peer's Raft request went back to the transport sender of the frame that
+    /// carried the request, because the node has no route to the server that asked (SHARD.md §5;
+    /// D-224). Traced once per answer, as it is put in the frame that leaves, and never where a
+    /// route exists. A placeholder's rejection of an append is [`PlaceholderRefusalReturned`]
+    /// instead.
+    ///
+    /// [`PlaceholderRefusalReturned`]: TraceEvent::PlaceholderRefusalReturned
+    // D-224
+    AnswerReturned {
+        /// The node that answered.
+        server: u64,
+        /// The range the answer is about.
+        range: u64,
+        /// The server that asked, as the Raft frame named it. `MessageSent` carries the address.
+        to: u64,
+        /// What the answer is, as `RaftInboxDropped` names a message.
+        kind: &'static str,
+    },
     /// A node dropped a Raft message because it has no route to the server it is for: no
     /// address in configuration, none in the configuration of a range on the node, and none
     /// range 0 registered that the node has looked up (SHARD.md §2, Q8; §7). Traced at the

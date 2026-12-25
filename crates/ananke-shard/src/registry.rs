@@ -23,11 +23,10 @@ use crate::{meta, system};
 /// `None` is a node with no route to `to`, and that miss asks for the lookup.
 ///
 /// The four senders that need a route ask here, so none can disagree with another about
-/// whether there is one: the `raft` task's frames, a placeholder's rejection, which goes
-/// back to its sender only where there is none (§5; D-180), the `snapshot` task, which
-/// also takes no receive slot for a stream it has no route to answer, and the `meta`
-/// task, which asks a range's voters whether the range dropped a replica of this node
-/// (§7; D-166).
+/// whether there is one: the `raft` task's frames, its answers, which go back to the sender
+/// of their request only where there is none (§5; D-180, D-224), the `snapshot` task, whose
+/// answers do the same, and the `meta` task, which asks a range's voters whether the range
+/// dropped a replica of this node (§7; D-166).
 // D-180
 // D-166: the `meta` task's reads.
 pub(crate) fn route(
@@ -113,8 +112,8 @@ impl Joining {
 /// answers to its lookups. There is one, and it is not `Clone`. What else teaches the node
 /// an address is a range's configuration, and a leader put it there from an answer of this
 /// kind (D-223). So every address in the cache is one that range 0 registered. The sender
-/// of an append teaches it none, although a placeholder's rejection may go back to that
-/// sender's address (SHARD.md §5; D-180).
+/// of a request teaches it none, although the answer may go back to that sender's address
+/// (SHARD.md §5; D-180, D-224).
 // D-180
 pub(crate) struct RootAnswers {
     cache: Arc<Mutex<Addresses>>,
