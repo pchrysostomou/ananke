@@ -53,6 +53,8 @@
 //! keys out, puts the source's in, and carries the receiver's own writes, the repair,
 //! as a table of its own at the number after the install's, all in the one manifest
 //! switch; and [`Engine::delete_ranges`] is the install of nothing over the set.
+//! [`Engine::delete_ranges_traced`] is that delete with an event of its caller's, which the
+//! engine traces at the switch (D-167).
 //!
 //! The [`Variant`]s for the crash sweep: [`Variant::Correct`];
 //! [`Variant::NoWalBeforeMemtable`], which applies and acknowledges a write before
@@ -1296,6 +1298,23 @@ impl<E: Environment> Engine<E> {
         range: Range<&[u8]>,
         snapshot: &Snapshot<E>,
     ) -> io::Result<Vec<(Bytes, Bytes)>> {
+        let found = self.scan_numbered(range, snapshot).await?;
+        let unnumbered = |(key, _, value)| (key, value);
+        Ok(found.into_iter().map(unnumbered).collect())
+    }
+
+    /// [`scan`](Self::scan), with the number of the write that each value is of. What an install
+    /// put into a span has the install's number, and its repair the one after it.
+    ///
+    /// # Errors
+    ///
+    /// A table read's error.
+    // D-216
+    pub async fn scan_numbered(
+        &self,
+        range: Range<&[u8]>,
+        snapshot: &Snapshot<E>,
+    ) -> io::Result<Vec<(Bytes, Seq, Bytes)>> {
         let mut merge = self.shared.merge_all();
         merge.seek(&ikey::lower_bound(range.start)).await?;
         let mut out = Vec::new();
@@ -1310,7 +1329,7 @@ impl<E: Environment> Engine<E> {
             }
             last_user = Some(user.clone());
             if let Value::Live(bytes) = value {
-                out.push((user, bytes));
+                out.push((user, seq, bytes));
             }
         }
         Ok(out)
@@ -1764,7 +1783,7 @@ impl<E: Environment> Engine<E> {
         source: SpanSource<E>,
         repair: WriteBatch,
     ) -> SpanInstall {
-        self.begin_install(spans, source, repair.ops, false)
+        self.begin_install(spans, source, repair.ops, false, None)
     }
 
     /// Deletes every key in `range` with one manifest switch, and no tombstone: an
@@ -1783,7 +1802,25 @@ impl<E: Environment> Engine<E> {
     /// [`install_spans`](Self::install_spans)'s rule for the spans (D-068).
     // PROPOSED(D-068): the range delete over several spans, in one manifest switch.
     pub fn delete_ranges(&self, spans: Vec<Range<Bytes>>) -> SpanInstall {
-        self.begin_install(spans, SpanSource::empty(), Vec::new(), true)
+        self.begin_install(spans, SpanSource::empty(), Vec::new(), true, None)
+    }
+
+    /// [`delete_ranges`](Self::delete_ranges), with an event of the caller's that says the
+    /// spans are gone. The engine traces `event` once, right after the `CurrentSwitched` that
+    /// puts the delete in force. In a simulated run no other record of the node comes between
+    /// the two. The tables and the log segments that the switch let go are deleted after it,
+    /// which takes time, and a crash can fall in that time. So a caller that traced the event
+    /// itself, once the delete resolves, would leave a delete in force that its trace does not
+    /// say.
+    ///
+    /// A delete that is refused, or whose manifest or switch fails, traces no `event`. After a
+    /// switch that failed it is not known whether the delete is in force, as
+    /// [`install_span`](Self::install_span) says. Nor is it after a crash between the rename of
+    /// `CURRENT` and the end of the directory's sync. The rename can then be on the disk, and
+    /// no `event` is traced.
+    // D-167
+    pub fn delete_ranges_traced(&self, spans: Vec<Range<Bytes>>, event: TraceEvent) -> SpanInstall {
+        self.begin_install(spans, SpanSource::empty(), Vec::new(), true, Some(event))
     }
 
     /// An install or a range delete, numbered now; see
@@ -1794,6 +1831,7 @@ impl<E: Environment> Engine<E> {
         source: SpanSource<E>,
         repair: Vec<(Bytes, Value)>,
         delete: bool,
+        at_the_switch: Option<TraceEvent>,
     ) -> SpanInstall {
         let refused = |why: InstallRefused| SpanInstall {
             seq: None,
@@ -1865,6 +1903,7 @@ impl<E: Environment> Engine<E> {
             source,
             repair,
             delete,
+            at_the_switch,
         };
         // PROPOSED(D-054): the install runs in a task of its own, so a caller that
         // drops its future or leaves it unpolled cannot stop it half-way, with a
@@ -2237,6 +2276,7 @@ impl<E: Environment> Shared<E> {
             source,
             repair,
             delete,
+            at_the_switch,
         } = plan;
         let _turn = self.turnstile.acquire().await;
         if self.quiesced.load(Ordering::SeqCst) {
@@ -2329,9 +2369,8 @@ impl<E: Environment> Shared<E> {
             }
             return Ok(self
                 .finish_install(
-                    seq,
-                    repair_seq,
-                    top,
+                    (seq, repair_seq),
+                    at_the_switch,
                     &removed,
                     skip_memtables,
                     (rewrites, added, keys),
@@ -2449,7 +2488,13 @@ impl<E: Environment> Shared<E> {
             }
         }
         Ok(self
-            .finish_install(seq, repair_seq, top, &removed, skip_memtables, counts)
+            .finish_install(
+                (seq, repair_seq),
+                at_the_switch,
+                &removed,
+                skip_memtables,
+                counts,
+            )
             .await)
     }
 
@@ -2523,6 +2568,7 @@ impl<E: Environment> Shared<E> {
         let mut writer = SstWriter::new();
         let mut last_user: Option<Bytes> = None;
         let mut keys = 0;
+        let mut trial_seen = 0;
         while let Some((key, value)) = merge.next().await? {
             let (user, source_seq) = ikey::decode(&key)?;
             if last_user.as_ref() == Some(&user) {
@@ -2544,6 +2590,21 @@ impl<E: Environment> Shared<E> {
             }
             if value == Value::Tombstone {
                 continue;
+            }
+            let mut value = value;
+            match crate::trial::takes(&user, &mut trial_seen) {
+                Some(true) => continue,
+                Some(false) => {
+                    if let Value::Live(old) = &value {
+                        let mut bytes = old.to_vec();
+                        match bytes.last_mut() {
+                            Some(last) => *last ^= 1,
+                            None => bytes.push(b'x'),
+                        }
+                        value = Value::Live(Bytes::from(bytes));
+                    }
+                }
+                None => {}
             }
             if writer.entries() > 0 && writer.bytes_so_far() as u64 >= self.config.sst_bytes {
                 let full = std::mem::take(&mut writer);
@@ -2585,19 +2646,26 @@ impl<E: Environment> Shared<E> {
         })
     }
 
-    /// After an install's switch: the tables it took out deleted, and the log
-    /// segments at or below `top`, its last record; an error in either traced and
-    /// the install resolved as made.
+    /// After an install's switch: its caller's event traced, if it has one, then the
+    /// tables it took out deleted, and the log segments at or below its last record; an
+    /// error in either traced and the install resolved as made.
+    ///
+    /// The event comes first, before anything here waits, so it stands right after the
+    /// switch's `CurrentSwitched` ([`Engine::delete_ranges_traced`]).
     // PROPOSED(D-054): an error after the switch does not undo the install.
+    // D-167: the caller's event.
     async fn finish_install(
         &self,
-        seq: Seq,
-        repair_seq: Option<Seq>,
-        top: Seq,
+        (seq, repair_seq): (Seq, Option<Seq>),
+        at_the_switch: Option<TraceEvent>,
         removed: &[u64],
         skip_memtables: bool,
         (rewritten, added, keys): (usize, usize, u64),
     ) -> InstallInfo {
+        if let Some(event) = at_the_switch {
+            self.env.trace(event);
+        }
+        let top = repair_seq.unwrap_or(seq);
         let manifest = lock(&self.tables).manifest.number;
         // PROPOSED(D-054): the switch is durable, so the install is in force and
         // resolves as made whatever the deletions do; what they leave is removed as
@@ -2713,6 +2781,9 @@ struct InstallPlan<E: Environment> {
     repair: Vec<(Bytes, Value)>,
     /// Whether it is a range delete.
     delete: bool,
+    /// The caller's event, traced once the switch is in force.
+    // D-167
+    at_the_switch: Option<TraceEvent>,
 }
 
 /// Whether `key` lies in one of `spans`.
