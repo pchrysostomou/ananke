@@ -350,6 +350,7 @@ pub fn queued(id: ServerId, range: RangeId, message: &Message) -> Option<Bytes> 
         term,
         last_index,
         last_term,
+        take,
         ..
     } = message
     else {
@@ -4059,7 +4060,7 @@ pub(crate) mod tests {
         }
         assert_eq!(counted.restarts, 0);
         assert!(matches!(
-            refusal(SnapshotStatus::Overlaps, 4, (40, 3)),
+            refusal(SnapshotStatus::Overlaps, 4, (40, 3, 0)),
             Message::InstallSnapshotResponse {
                 status: SnapshotStatus::Overlaps,
                 ..

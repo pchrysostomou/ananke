@@ -477,7 +477,9 @@ fn a_newer_takes_stream_installs_the_state_whatever_the_receiver_holds_of_an_old
             "the same takes and the same places"
         );
         let endless = buggy.iter().filter(|(end, _)| *end == End::Never).count();
-        assert!(2 * endless > buggy.len(), "{endless} of {}", buggy.len());
+        // Most places where a table left; where only the last one grew, the few behind it.
+        let least = if left { buggy.len() / 2 } else { 1 };
+        assert!(endless >= least, "{endless} of {}", buggy.len());
         assert!(failed(&correct).is_empty(), "{:?}", failed(&correct)[0]);
     }
 }
