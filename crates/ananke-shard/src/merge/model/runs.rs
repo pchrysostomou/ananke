@@ -31,7 +31,8 @@ fn one_merge([left, right, slow, copies, splits]: [u8; 5]) -> Setting {
 
 /// R's voters change around the freeze.
 fn voters_change(forks: bool) -> Setting {
-    let offices = [0, 0, u8::from(forks), 0, 0];
+    // A read that nobody confirmed does harm only once a third leader brings the joint entry back.
+    let offices = [0, 0, 2 * u8::from(forks), 0, 0];
     let left = Budget {
         offices,
         requests: 1,
