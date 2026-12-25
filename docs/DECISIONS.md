@@ -35438,10 +35438,13 @@ synced multi-span delete removes its Raft prefix and its user interval in
 one manifest switch. A switch that quiesces the shared engine stops the
 node for recovery. The node traces collection after the switch. Any old
 checkpoints left by a crash are swept at restart
-(`a_start_empties_the_checkpoint_that_a_cut_collection_left`, [51764076744](https://github.com/pchrysostomou/ananke/actions/runs/51764076744)). They
-are copies of all that the range held, on a node that has left it, and no take of the range comes
-there to empty them. The sweep goes by the names of checkpoints. A stream's staging directory that such a crash
-leaves stays on the disk (open).
+(`a_start_empties_the_checkpoint_that_a_cut_collection_left`: green in
+[51768437272](https://github.com/pchrysostomou/ananke/actions/runs/51768437272), and with the sweep taken out it
+fails in [51764076744](https://github.com/pchrysostomou/ananke/actions/runs/51764076744), whose page is red for
+an earlier form of another test). They are copies of all that the range held, on a node that has left it, and no
+take of the range comes there to empty them. The sweep goes by the names of checkpoints. A stream's staging
+directory that such a crash leaves stays on the disk (open,
+[#373](https://github.com/pchrysostomou/ananke/issues/373#issuecomment-8062677312)).
 
 After a restart the volatile commit index starts at the snapshot floor. The engine can already have applied
 entries beyond that floor. Only committed work above the durable applied index needs to drain before a proved
@@ -37791,14 +37794,19 @@ P had left. Two reviews showed it, one for a key of a job
 a key that the switch had left
 ([51760450811](https://github.com/pchrysostomou/ananke/actions/runs/51760450811)).
 The rule asks more than the check's first form in one place: a key left there is named without a take in
-the trace as well.
+the trace as well. It asks less than the first form of this rule in one. That form also named a key that an
+entry of P had named last, at the very instant of the numbering and behind another range's entry of that
+instant. The rule now takes such an entry for one from before the switch, which it is on a disk that takes time.
+The sweeps' disks do.
 
 **What it does not see**, each time beside a replica that window 2 of #248 brought back:
 
 - a later write that no entry of P names in the trace, with another range's entry on the same key behind
   it. The key passes for that entry's;
 - what the switch left of a key that another range has written since. The engine serves the newest write
-  alone, and the older one is hidden behind it.
+  alone, and the older one is hidden behind it;
+- what an install leaves of a replica that had no descriptor, as one has none that its own log brought back.
+  The node knows of no span that it had, so it names no key (D-128).
 
 The installed span has no exception. An entry of G there puts an older value over P's, and that
 replica is wrong. That is window 2 itself, which stays open (D-214).
@@ -37846,7 +37854,8 @@ the runs of variants that something else catches later, and move their pins.
 ### Cost
 
 Nothing on the wire or on a disk. One event is new, `RaftSnapshotLeft`, and a node traces it only
-where it reads such a key (section 4). Check 21, the start's clause and check 24 take 0.5 s over 200
+where it reads such a key (section 4). The read-back reads the span that it read before. New on a server are
+eight bytes for each key while it reads, and one more pass over what each scan found. Check 21, the start's clause and check 24 take 0.5 s over 200
 runs of the node sweep. The runs themselves take 59 s and all their checks 13 s
 ([51413149722](https://github.com/pchrysostomou/ananke/actions/runs/51413149722)). A test
 that sweeps the correct node folds the three a second time, to print what they had to judge.
@@ -38453,6 +38462,9 @@ installed span alone
 ([51771752568](https://github.com/pchrysostomou/ananke/actions/runs/51771752568)). Of 500 runs each of
 the node, sharded and split (i) scenarios, 3, 259 and all 500 had keys there. They were 1,937 keys, and the node
 said of each that the switch had left it. The check names every one of these 762 runs. No other check names one.
+No run of a sweep has had a key that was written since the switch. None had one under the planted bugs of the
+switch either, in 4,000 more runs ([51773643832](https://github.com/pchrysostomou/ananke/actions/runs/51773643832)).
+The directed tests alone ask that half of the rule.
 
 Replay with `cargo test -p ananke-raft --test invariants`,
 `cargo test -p ananke-shard --lib -- invariants::` and `cargo test -p ananke-sim --test node --
