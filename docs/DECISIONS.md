@@ -44876,8 +44876,9 @@ applied the split. Two of the checks that read a trace have only that statement 
   tells it P's new span, and it applies that before any node has traced the split. The check lets the name wait
   for the first node that does, and fails one that still waits when the run ends (D-192).
 
-Both rules were found on the correct system and are held by seeds alone. Check 20's was seed 3291 of the sharded
-sweep and then seed 9699, which runs a node as it was before D-195. Check 16's was seed 1 of a directed run that
+Both rules were found on the correct system. Unit tests hold them on records written by hand. On the node only
+seeds did. Check 20's was seed 3291 of the sharded sweep and then seed 9699, which runs a node as it was before
+D-195. Check 16's was seed 1 of a directed run that
 never came to `main`, and D-192 says that its test is still owed. Such seeds move with every change of a schedule.
 
 **Decided 2026-12-25** under the owner's delegation of 2026-12-10
@@ -44920,7 +44921,7 @@ by R. Then:
 on each: two nodes of the meta range are up then, and every apply that names P counts. At 1,000 seeds, alone, on two machines
 together, the test took 196.9 CPU seconds where `ranges`' test of the correct node took 268.1
 ([51847029160](https://github.com/pchrysostomou/ananke/actions/runs/51847029160)). So its row in
-`scripts/nightly-shards.txt` says 747.0 (D-206).
+`scripts/nightly-shards.txt` says 754.5 (D-206).
 
 ### Not chosen
 
