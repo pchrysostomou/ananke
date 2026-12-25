@@ -45602,7 +45602,9 @@ settled as in D-221, with what it needs of these three:
   there as before.
 - **As things stand.** The old seed runs with the rules on as well. Where it has lost the mechanism, the
   test says so, so that a later change which brings it back is seen.
-- **A new seed beside it.** The lowest seed that shows the mechanism as things stand is pinned with it.
+- **A new seed beside it.** A seed that shows the mechanism as things stand is pinned with it. It is the
+  lowest one but in three tests: 594 has the wider of two windows, 1596 passes its bound by the most, and
+  1972 is the first from the old seed on.
 
 No bound is wider, no assertion is gone without one in its place, and no sweep has fewer seeds. The
 correct server fails no check in any of these runs.
@@ -45645,7 +45647,7 @@ message. So the rule does there what it says, and nothing else begins a differen
   which D-044 was written for, is on 3 of seeds 0 to 13,999: 3905, 5644 and 13913. D-078 had reported it
   gone from the first thousand.
 - **Every check still sees its bug, and about as often as before.** On seeds 0 to 999, with rule 1
-  against without it: `RefusalNotDurable` is caught on 76 against 62, `AdoptionAsBuilt` on 63 against
+  against without it: `RefusalNotDurable` is caught on 78 against 62, `AdoptionAsBuilt` on 63 against
   63, and the timer check catches `ResetTimerOnAnyRpc` on 349 against 335. `IgnoreIncarnation` leaves a
   leader's progress stale on 420 against 408, and the pair with `SharedSnapshotDir` on 431 against 423.
   The correct server refuses a store on the mark of its loss on 60 against 50 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51855370609)).
