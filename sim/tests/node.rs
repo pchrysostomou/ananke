@@ -8631,10 +8631,17 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
     }
 
     // On the node as it stands, these seeds, and the one that was the pin before them: installs to
-    // compare, and none that check 24 names.
-    for seed in [SEED, BESIDE, 3478] {
-        let moved = buggy(seed, Variant::SharedSnapshotDir);
-        assert!(!invariants::installs_compared(&moved.records).is_empty());
+    // compare, and none that check 24 names. D-231 left seed 3478 none to compare, so it runs
+    // without D-231's rules as well.
+    for (seed, cores, compares) in [
+        (SEED, shared, true),
+        (BESIDE, shared, true),
+        (3478, before_d231(shared), true),
+        (3478, shared, false),
+    ] {
+        let moved = buggy(seed, cores);
+        let compared = invariants::installs_compared(&moved.records).len();
+        assert_eq!(compared > 0, compares, "seed {seed}: {compared} installs");
         assert!(older_table(&moved).is_none(), "seed {seed} has the shape");
         invariants::folded(&moved.records)
             .verdict_of(Fold::InstalledState)
