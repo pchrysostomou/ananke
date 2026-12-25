@@ -42481,4 +42481,275 @@ the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_on
 
 ---
 
+## D-191 — A merge's coordinator waits as many ticks as its node is told to, and one directed shape sets five (SHARD.md §6, §10, §12, Q24; Stage E's question 1; decided under the owner's delegation)
+
+**Words.** A merge takes a range L and the range R to its right into one. L's leader runs it, and is called
+its *coordinator*. A merge writes three entries: `MergeBegin` in L's log, at index `h`; `Subsume` in R's, at
+`f`, which freezes R; and `Merge` in L's, at `m`. The coordinator proposes `Merge` once every replica of R has
+applied `f`. If one of them does not come, it gives up and proposes `MergeAbort`. *Its wait* is the time it
+gives them. Nothing of a merge is built yet.
+
+**Question.** How long is that wait? SHARD.md names a bound and no number. One scenario needs a short one.
+In shape (e) of `sim/merge.rs`, node 1 takes office for L while its log holds a committed `Merge` that it has
+not applied, and it hears from no other replica of L. It has to give up its wait while it still leads.
+
+- A new leader counts nobody as heard, and its first quorum check comes one minimum election timeout after
+  it takes office (`become_leader` and the tick in crates/ananke-raft/src/core.rs). Node 1 hears from nobody,
+  so its office ends there: after ten ticks, or 100 ms, as the simulator sets it.
+- On the Raft core of that time a leader with a wait of 50 ms appended its entry while it led. With 100 ms it
+  had lost its office and appended nothing
+  ([7886145065](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7886145065)).
+
+SHARD.md §12 asked for an answer before the merge's code.
+
+**Decided 2026-12-20** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)), quoted verbatim:
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+The ruling is [7886811959](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7886811959). Its last
+line, that Stage E starts only after Stage D's exit, is changed by D-208.
+
+### The rule
+
+1. **A setting of the node, in ticks.** It is the coordinator's wait and nothing else. The node refuses zero
+   and accepts any other value, since safety does not rest on it.
+2. **When it runs.** From the coordinator's first ask to R, answered or not. For a leader that resumes an
+   attempt, from its taking office with L merging. A coordinator that hears from no replica of R but its own
+   gives up too.
+3. **Five ticks, on node 1 of shape (e) alone.** The shape asserts at its start that node 1's value is at least
+   one tick and below its core's minimum election timeout. Node 3, the first coordinator, keeps the ordinary
+   value, so `m` is reached in the ordinary way. If more nodes need five ticks, this entry gets the reason.
+4. **The ordinary value is not set here.** It is measured, and the merge's entry gives its reason. In the
+   simulator it is a named constant beside the other settings of a node, and every scenario with merges but
+   (e) uses it. The hold of shape (b) and the timing of shape (d) are computed from it. It is never five ticks
+   for the sake of (e). No default hides it, for the reason that D-075 gives for the cap on snapshots: a wrong
+   default would be invisible.
+5. **Nothing else moves.** The setting draws nothing and traces nothing. Every bound of the ordinary workload
+   is measured at the ordinary value. What (e) prints names its own.
+6. **If (e) fails**, the fault is in the merge, in the node or in the shape. It is never a reason to raise the
+   wait, to leave (e) out or to weaken its assertion. The wait is measured again only if node 1 lost its quorum
+   before it gave up. If no value below the minimum election timeout works, the question comes back.
+
+### Why a setting is safe
+
+The wait decides only when the coordinator gives up. Nothing in the merge's safety reads it. Each entry of an
+attempt asks at its apply whether the attempt still stands. In the order of L's log a `Merge` and a
+`MergeAbort` of one attempt exclude each other. And R is unfrozen only once the abort has taken effect. A short
+wait means more merges that are given up and tried again, and each of them freezes R for a while. A long one
+keeps R frozen longer when a replica of R cannot come. The comment on the setting says this and names this
+entry.
+
+### What shape (e) has to show
+
+D-208 keeps the shape, and runs it three times. It says what the correct system and the run without its rule
+have to show. For the run under the variant `UnfreezeBeforeAbortCommitted` this ruling holds as it stands:
+
+- Only the link from node 2 to node 1 is cut. So the variant's early `Unfreeze` reaches R's leader on node 2,
+  and applies on nodes 2 and 3 while node 1 leads L. Check 12's *first* clause names it: an unfreeze with no
+  abort before it. The run asserts that on every seed.
+- SHARD.md named the *second* clause, at node 1's apply of `m`: a merge and an unfreeze of one attempt. It is
+  measured, on runs taken to their end, and asserted only if it holds on every seed. Check 12 keeps the first
+  violation of each clause for that, as check 8 does.
+
+### Not chosen
+
+- **A short wait for every node.** One slow sync or one lost heartbeat would end a merge, and the sweep would
+  measure a coordinator that nobody ships.
+- **A fault that keeps node 1 in office.** Only the answers of a majority can. Then either its no-op commits and
+  `m` applies before the wait ends, or the faults have to choose among messages. To switch check quorum off
+  would change Raft.
+- **A longer election timeout in (e).** It changes leases, check quorum, pre-vote and every bound that is
+  counted in election timeouts.
+- **Shape (d) alone.** SHARD.md §12 sends that back to the owner.
+
+### What holds it, and what is open
+
+The pull request of the coordinator brings the setting, with a test that zero is refused and one that the wait
+runs from the first ask. The one that brings shape (e) asserts the rest. The ordinary value stays open until it
+is measured. So does one more point: a leader can take office before it has applied `MergeBegin`, and learn of
+the attempt later. The ruling does not say from when its wait runs. That is for the coordinator's entry.
+
+The sentences of SHARD.md that this entry and D-208 change are listed in D-208.
+
+---
+
+## D-208 — What Stage E settles before its code: when it may land, when a merge's coordinator may propose, and who prepares a merge (SHARD.md §1, §6, §7, §10, §12, §13; #322; decided under the owner's delegation)
+
+**Question.** Stage E is the last stage of Phase 3: the merge of two ranges, the rebalancer, and SPEC §4's
+exit criteria. Its plan is a sequence of 31 pull requests. An independent reader attacked it. Nine points had
+to be settled before the first line of code, because later pull requests fix bytes and rules that rest on them.
+
+**Decided 2026-12-23** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)), quoted verbatim:
+
+> re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
+
+L, R, `h`, `f`, `m` and *the coordinator* are as in D-191. *The gate* is point 2's rule. These are the pull
+requests that this entry names, by their names in the plan:
+
+| Name | What it brings |
+|---|---|
+| M1 | the merge's types and their bytes |
+| M2 | the merge's rules as pure functions, and a model that runs them |
+| M3b | the checks of SHARD.md §8 that a merge would trip on the correct system, put right |
+| M5 | the coordinator |
+| M6 | one way to take a live replica off a node |
+| M7 | the merge takes effect |
+| M8a, M8b | snapshots across a merge; a replica that cannot apply the merge |
+| M9 | the shapes of `sim/merge.rs` that need a completed merge |
+| L4 | `sim/scale.rs`, a node with many ranges that do not move |
+| R4, X1 | the rebalancer's task; the balance scenario |
+
+### The nine points
+
+**1. Stage E's code may land before Stage D's exit, for a pull request that meets four conditions.** It changes
+nothing that a scenario of Stages A to D does or decides: its code is new and unused there, or off by default,
+or a speed-up with the same verdicts. It moves no pinned trace hash. It conflicts with no open Stage D branch
+where `main` does not already, apart from the three files that are resolved by hand (AGENTS.md §6.6). And
+nothing measured with it before Stage D's exit counts as evidence for Stage E's exit. Stage D goes first
+wherever both want the same review, the same place on GitHub, the laptop or the same merge. *Why:* much of the stage is new
+files, and nothing in them can disturb Stage D. *Not chosen:* to ask for no conflict at all. Every pull request
+adds an entry at the end of this file, so none could meet that. This also changes the last line of the ruling
+on D-191.
+
+**2. A coordinator proposes `Merge` or `MergeAbort` only once its leader has applied an entry of its own term**
+(#322). D-158 made this the rule for `Change`. And one that has proposed `Merge` proposes no abort of the same
+attempt in that term. *Why:* a new leader could hold a committed `Merge` that it had not applied, and propose an
+abort above it. The checks at apply make that harmless, but SHARD.md had to work through it. With the gate the
+leader has applied that `Merge` first. The second half is needed too: without it, one leader could put an abort
+above its own merge. It costs next to nothing, because nothing that a new leader appends commits before its
+term's first entry. The checks at apply stay. *What holds it:* M2's model has the gate on and off. M5 brings the
+gate, an assertion of both halves on every run's trace, and a test instrument that lifts the gate. *Not claimed:*
+that the gate makes `UnfreezeBeforeAbortCommitted` harmless. That variant still unfreezes R too early.
+
+**3. Shape (e) of `sim/merge.rs` stays, as the proof of the gate.** The plan would have dropped it, since on the
+correct system no abort can be appended above `m` any more. Then nothing would run the checks at apply in that
+order, nor check 12's second clause, and the gate could be missing with every test green. It is one schedule in
+three runs, in M9:
+
+- *The correct system.* Node 1 takes office with `m` unapplied, and its wait passes its bound. It appends neither
+  `Merge` nor `MergeAbort` before it has applied an entry of its own term. `m` applies as a merge, and no
+  `RangeUnfrozen` of the attempt is traced.
+- *With the gate lifted.* Node 1 appends `MergeAbort` above `m`, on every seed. The new assertion fails there,
+  which is the instrument's catch. The checks at apply still hold: `m` applies as a merge, no abort takes effect,
+  and nothing is unfrozen. What the ruling on D-191 asks of the correct run beyond that is asked here: `m` was
+  appended in node 3's term on nodes 3 and 1; node 3 restarted with `m` unapplied and R frozen; and the run prints
+  whether the abort was truncated or applied as nothing.
+- *With the gate lifted, under `UnfreezeBeforeAbortCommitted`.* D-191 says what is asked.
+
+**4. The coordinator's wait is D-191's setting.** Shape (e) needs it, and every other shape uses the ordinary
+value. #322 had said that the setting becomes moot with the gate. It does not, since (e) stays.
+
+**5. Before a merge in Phase 3, the operator or the scenario makes the two replica sets equal.** SHARD.md gave
+this to the rebalancer. But a merge comes only from an operator or the sweep (Q25), so the rebalancer never
+learns which two ranges to bring together. A `Merge` that is refused because the sets differ answers with both
+(M5). The rebalancer never touches a range that is merging or frozen (R4). Before `MergeBegin` it may still
+move a replica of either range. The merge is then refused, and the operator asks again. That costs an attempt
+and never safety.
+
+**6. Two fields join the merge's entries now,** so that M1 can write its types.
+
+- `MergeBegin` names the *boundary* key, where L ends and R begins. If L was split in the meantime, the entry
+  applies as nothing. Without the key it would freeze R for an attempt that must abort.
+- `Subsume` carries L's start key, and `Subsumed` keeps it (`into_start`). R's leader must find L later, and meta
+  answers by key and not by range id. L's start never changes while L lives, and after a merge of L into another
+  range the same key finds its heir. *Not chosen:* to look up the left neighbour by its end key. That needs a new
+  read of meta, and every split would have to move the abort records.
+- `RangeState` then holds a key and is no longer `Copy`. Four places copy it today.
+
+M2 proposes the rest of section 6's additions, with its model. Four things must be in them:
+
+- The coordinator's read of R's state looks at the freeze first and at a change in flight after it.
+- An abort record follows L's start key, through a merge and through a split.
+- Any replica may answer for such a record from its applied state.
+- A replica is collected on another range's descriptor only when that range's leader gave it and its voters leave
+  the node out.
+
+**7. Numbers.** The merge's commands take the tags 16 to 22, and the node's summary 23 (0 to 15 are in use). The two
+new tasks take bits 60 and 59 of the client id (61 to 63 are in use). Abort records take the next free store
+purpose when they land. That is 5, since D-211 keeps its marks outside the engine. New settings go into one new
+field of `ServerConfig`, of a type with a default: `ServerConfig` has none, and nine places build one.
+
+**8. `sim/scale.rs` is a second exception to the rule on seeds, by name, beside `sim/balance.rs`.** Its form with a
+hundred ranges runs at every tier as the rule asks. The form with a thousand runs on counts set by its measured
+cost, and never on none in CI (L4). The exit evidence stays with `sim/balance.rs`.
+
+**9. The balance runs also assert the re-add window** (X1). They can move a replica off a node and back, so the
+assertion has something to find there. SHARD.md had left this reading of Q26 open.
+
+### What Stage D has decided since
+
+Stage D went on after the ruling, and some of its entries bind a merge. They decide none of the nine points anew.
+
+- **The mark of a range that has left a node** (D-211). A node takes no state of a range from below its mark, and a
+  mark never goes down. A merge ends R with two switches: the apply of `Merge` (M7), and the install of L at or
+  above `m` where that apply could not run (M8a). Before each the node raises its mark of R to *never*. The mark
+  has no such value yet. An entry that applies as an abort must raise none, since R lives on.
+- **A second proof for a collector** (D-166, D-211). A node that left R before the merge can be fed a late checkpoint
+  of R, and no leader of R is left to tell it that it is out. Point 6's fourth rule is that proof (M2, M8a). A
+  collector takes only a descriptor of its own range today. L's leader must give such an answer after a round and
+  never by its lease, as D-211 asks of every answer to a collector. *Open for M8a:* what the mark says after it.
+- **An install of R beside the merge** (D-214, D-220). An install into a placeholder asks the overlap rule again once
+  it holds its range. An install onto a replica that is there asks it only before. A collection does not need more,
+  because it runs in the same task. A merge runs in the `apply` task. So an install of R that waited for the merge
+  would put R's old keys over the merged range. M6 and M7 must have it ask again whether R is still there.
+- **The order of the holds** (D-220). The `apply` task now holds the range of every entry before it looks at it. So at
+  a `Merge` it holds L before it can ask for R's core. *Open for M6:* in which order it takes R's core and R's
+  hold. An install of R holds R's core while it waits for R's hold. So the merge may not wait for the core while
+  it has that hold.
+- **A core held for a deletion** (D-166). The timer check excuses it only between two records, and for a bounded time.
+  *Open for M6 and M3b:* what a core that a merge holds traces.
+- **A crash between the switch and its trace** (D-167, D-211). A start names the ranges that the node has left, with
+  their marks. Checks 8 and 23 read a removal from there. *Open for M3b:* what they and check 14 say of a mark at
+  *never*, and of a node that crashed after the mark and before the batch, and so still holds R.
+- **A re-seeded node's answers** (D-212). A placeholder on such a node says so in its answers. The replica that
+  cannot apply a merge answers as a placeholder does, and it is on a re-seeded node. *Open for M8b:* whether it says so too.
+- **Leases** (D-215). A leader that sent a hand-over has no lease for the rest of its term. In shape (c) R's leader
+  serves by its lease, so M9 must not take one whose hand-over came to nothing.
+
+D-213 and D-219, on who stands for election, change nothing here. A copy of a merge's entry applies as nothing, so
+D-210's rule on copies does no harm either.
+
+**One more point is open.** Point 7 gives the new field a default. D-191 has every configuration name its wait, and
+no default for it. M5's entry says how the two go together.
+
+### SHARD.md
+
+- **§1, the descriptor.** It was "`Subsumed { into: RangeId, begun: Index, index: Index }`". It has `into_start: Key`
+  now, and a sentence that says what that is.
+- **§6, the coordinator.** It was "asked by the rebalancer or an operator's `Command::Merge { right }`". It is "asked
+  by an operator's `Command::Merge { right }` or by the sweep's driver". The refusal with both sets is new.
+- **§6, steps 1 to 3 and the unfreeze.** `MergeBegin` was "`{ right: R, right_generation: g_R, voters }`" and has
+  `boundary: k`. `Subsume` was "`{ into: L, begun: h, right_generation: g_R, voters }`" and `Subsumed` "`{ into: L,
+  begun: h, index: f }`". Both have `into_start: a`. That L still ends at `boundary` is a new check at apply.
+- **§6, abort and unfreeze.** "When a coordinator may propose" is a new paragraph, with the gate. The case of the two
+  leaders W and X began "Suppose leader W proposes `Merge` at `m`". It begins "Take a coordinator without the rule
+  above". After "passes its bound (Q24)" stands what the bound is (D-191).
+- **§6, the new leader.** It was "and completes or aborts. A leader of R whose range has stayed subsumed longer than a
+  bound asks L's leader whether L holds an abort record of `h`, and proposes `Unfreeze` on one". It is "and completes
+  or aborts once it may propose", and it says how R's leader finds L's.
+- **§6, identical sets.** It was "Here the rebalancer does that, not the coordinator (Q24)." The operator or the
+  scenario does it now, and the reason stands there.
+- **§7.** A paragraph on ranges that are merging or frozen is new, before "At most four moves".
+- **§10, shape (e).** It was "`Merge` before an abort in L's log, run with the coordinator's wait bound set below a
+  minimum election timeout", "and node 1 appends `MergeAbort` at `i > m`", and "The scenario asserts per seed that node
+  1 appended `MergeAbort` above `m` and applied `m` as a merge, and the correct run that no `RangeUnfrozen` of the
+  attempt was traced". It is one schedule in three runs.
+- **§10, `UnfreezeBeforeAbortCommitted`,** and its line in §12. It was "in (e), where the merge wins, check 12's second
+  clause at node 1's apply of `m`". It is the first clause, on node 2 or 3 while node 1 leads L. The second is measured.
+- **§10, `sim/balance.rs`,** and Q39. The re-add window assertion joins what it runs.
+- **§12, every stage's exit.** It was "One scenario is excepted by name". They are two.
+- **§12, Stage E.** The entry criterion was "Stage D's exit. Question 1 approved." Point 1's exception stands there now.
+  Question 1 was "If the node cannot set it, (e) cannot be built as written". It is answered. The gate joins what the
+  stage builds. The exit line of (e) was "node 1 appended `MergeAbort` above `m` and applied `m` as a merge". It has
+  the three runs. Of the re-add window stood "this reading of Q26 is put to the owner with the plan". It is settled.
+- **§13, Q24.** It was "the rebalancer makes replica sets equal before a merge". It is "the operator or the scenario",
+  and the gate is there too. "Shape (e)'s wait bound stays Stage E's question 1" now says that D-191 and this entry
+  answer it.
+
+No older entry changes. RAFT.md, SPEC.md and README.md say nothing that the nine points make untrue.
+
+---
+
 _Next entry: D-223. Add one before implementing anything not covered above._

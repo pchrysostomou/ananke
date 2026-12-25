@@ -89,12 +89,15 @@ RangeDescriptor {
     state:      Live
               | Merging { right: RangeId, right_generation: u64,
                           begun: Index }                                 (§6)
-              | Subsumed { into: RangeId, begun: Index, index: Index }   (§6)
+              | Subsumed { into: RangeId, into_start: Key,
+                           begun: Index, index: Index }                  (§6)
 }
 ```
 
 `begun` is the index of the `MergeBegin` entry in the left range's log, which names one
 merge attempt; `index` is the index of the `Subsume` entry in the right range's log.
+`into_start` is the left range's start key, by which the right range's leader finds the
+left range in meta (§6, D-208).
 
 Generations carry the rule the rest of the design rests on: **along the ownership of any
 key, generations strictly rise.** A split gives both halves the parent's generation plus
@@ -987,29 +990,34 @@ configuration each range has committed, and no joint configuration or learner on
 SPEC's "two-phase with a subsume command" leaves the phases to this document, which uses
 three entries and an abort (Q24).
 
-**The coordinator.** L's leader, asked by the rebalancer or an operator's
-`Command::Merge { right }` (Q24, Q25). It reads R's descriptor from R's leader, not from
-meta, which may lag.
+**The coordinator.** L's leader, asked by an operator's `Command::Merge { right }` or by
+the sweep's driver (Q24, Q25). It reads R's descriptor from R's leader, not from meta,
+which may lag. Where the two voter sets differ it refuses the merge, and its answer names
+both sets, so that the operator knows which replica to move (D-208).
 
-**1. `MergeBegin { right: R, right_generation: g_R, voters }` in L's log.** Each replica
-of L re-checks at its apply, at index `h`, that L is `Live` and that its configuration in
-force is plain with exactly `voters`, and sets L's state to `Merging { right: R,
-right_generation: g_R, begun: h }`. `h` names the attempt, and every later entry of the
-merge carries it. A merging L refuses splits, and its node refuses `Change` for it;
-writes to L go on. The coordinator accepts no `Change` from the moment it proposes
-`MergeBegin`, and checks again that its core has no change in flight before it proposes
-step 3; a joint entry that reaches L's log after `MergeBegin` anyway is caught at step 3's
-apply. A copy of `MergeBegin` that applies after an attempt has ended begins a new
-attempt, which a leader of L carries on or aborts like any other it finds.
+**1. `MergeBegin { right: R, right_generation: g_R, boundary: k, voters }` in L's log.**
+Each replica of L re-checks at its apply, at index `h`, that L is `Live`, that it still
+ends at `boundary`, and that its configuration in force is plain with exactly `voters`,
+and sets L's state to `Merging { right: R, right_generation: g_R, begun: h }`. `h` names
+the attempt, and every later entry of the merge carries it. If L was split after the
+coordinator looked, it ends before `boundary` and the entry applies as nothing. Without
+the key, R would be frozen for an attempt that must abort (D-208). A merging L refuses
+splits, and its node refuses `Change` for it; writes to L go on. The coordinator accepts
+no `Change` from the moment it proposes `MergeBegin`, and checks again that its core has
+no change in flight before it proposes step 3; a joint entry that reaches L's log after
+`MergeBegin` anyway is caught at step 3's apply. A copy of `MergeBegin` that applies after
+an attempt has ended begins a new attempt, which a leader of L carries on or aborts like
+any other it finds.
 
-**2. `Subsume { into: L, begun: h, right_generation: g_R, voters }` in R's log.**
-Proposed to R's leader by the coordinator. Each replica of R re-checks at its apply, at
-index `f`, that R is `Live` at generation `right_generation` and that its configuration in
-force is plain with exactly `voters`, and sets R's state to `Subsumed { into: L, begun: h,
-index: f }` in the apply batch. From `f` on, R applies every command as nothing, serves
-no read, refuses splits and changes, and answers requests `RangeMismatch` (§3). R's Raft
-group keeps running, so its lagging replicas still reach `f`. R's leader answers the
-coordinator with R's descriptor at `f` and whether its core has a change in flight.
+**2. `Subsume { into: L, into_start: a, begun: h, right_generation: g_R, voters }` in R's
+log.** Proposed to R's leader by the coordinator. Each replica of R re-checks at its
+apply, at index `f`, that R is `Live` at generation `right_generation` and that its
+configuration in force is plain with exactly `voters`, and sets R's state to `Subsumed {
+into: L, into_start: a, begun: h, index: f }` in the apply batch. From `f` on, R applies
+every command as nothing, serves no read, refuses splits and changes, and answers requests
+`RangeMismatch` (§3). R's Raft group keeps running, so its lagging replicas still reach
+`f`. R's leader answers the coordinator with R's descriptor at `f` and whether its core
+has a change in flight.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
@@ -1041,12 +1049,12 @@ check is repeated at step 3's apply on each node, against that node's replica of
 **3. `Merge { right: R's descriptor at f, begun: h, f }` in L's log.** Each replica of L
 applies it at index `m`. If L is not `Merging` with `begun: h`, the attempt has already
 ended, by a merge or an abort, and the entry applies as nothing. Otherwise it re-checks:
-the carried descriptor is R's, `Subsumed { into: L, begun: h, index: f }` at generation
-g_R; L's end is R's start; L's configuration in force at `m` is plain with R's voters.
-These checks read only state every replica of L shares, and if any fails the entry
-applies as an abort, as `MergeAbort` does below. The last check is this node's own: its
-replica of R is initialised, subsumed at `f`, and has applied at least `f`. Otherwise one
-synced batch holds:
+the carried descriptor is R's, `Subsumed { into: L, into_start: a, begun: h, index: f }`
+at generation g_R; L's end is R's start; L's configuration in force at `m` is plain with
+R's voters. These checks read only state every replica of L shares, and if any fails the
+entry applies as an abort, as `MergeAbort` does below. The last check is this node's own:
+its replica of R is initialised, subsumed at `f`, and has applied at least `f`. Otherwise
+one synced batch holds:
 
 - L's applied index, `m`;
 - L's descriptor, `[a, b)` at generation max(g_L', g_R) + 1, where g_L' is L's
@@ -1085,28 +1093,42 @@ lost (Q24).
 
 **Abort and unfreeze.** The coordinator proposes `MergeAbort { right: R, begun: h }` to L
 when `Subsume` applied as nothing (R's generation or voters had changed), or when the
-wait for R's replicas passes its bound (Q24). It applies only while L is `Merging` with
-`begun: h`: then L returns to `Live`, the batch writes an abort record of `h` under L's
-tenant-0 keys, kept until L's own state is deleted, and the node traces
+wait for R's replicas passes its bound (Q24). The bound is a setting of the node, in
+ticks. It is counted from the coordinator's first ask, answered or not, and for a leader
+that resumes an attempt from its taking office (D-191). It applies only while L is
+`Merging` with `begun: h`: then L returns to `Live`, the batch writes an abort record of
+`h` under L's tenant-0 keys, kept until L's own state is deleted, and the node traces
 `RangeMergeAborted`. Otherwise the attempt has already ended and it applies as nothing.
 The same holds for a `Merge` whose shared checks fail.
+
+**When a coordinator may propose.** It proposes `Merge` or `MergeAbort` only once its node
+has applied an entry of its leader's own term, as a leader accepts a `Change` (D-158). And
+one that has proposed `Merge` proposes no abort of the same attempt in that term (D-208).
+This costs next to nothing, since nothing that a new leader appends commits before the
+first entry of its term. A leader that takes office with a `Merge` in its log has then
+applied it before it proposes anything, so no abort stands above a merge of the same
+attempt in L's log. Every run asserts both rules from its trace. The checks at apply do not
+rest on them: they are the first line, and this is the second.
 
 The coordinator proposes `Unfreeze { from: L, begun: h, index: f }` to R only once it has
 seen the abort take effect: its own node's apply moved L from `Merging` with `begun: h`
 to `Live` and wrote the abort record. That the abort committed, or that an entry named
-`MergeAbort` applied, is not enough. Suppose leader W proposes `Merge` at `m` and loses
-office; a new leader X takes office with `m` in its log and not yet applied, sees L
-`Merging`, finds one of R's replicas down, and proposes `MergeAbort` at `i > m`. `m`
-applies as a merge and `i` as nothing; an unfreeze proposed on reading `i` applied would
-leave R and the merged L both owning `[k, b)`. `Unfreeze` applies in R only while R is
-`Subsumed { into: L, begun: h, index: f }`, and otherwise as nothing; applied, R returns
-to `Live`. Since no `Merge` of `h` can take effect once L holds the abort record of `h`,
-anyone who has read that record from a replica of L's applied state may propose the
-unfreeze. Check 12 of §8 folds the order.
+`MergeAbort` applied, is not enough. Take a coordinator without the rule above. Leader W
+proposes `Merge` at `m` and loses office; a new leader X takes office with `m` in its log
+and not yet applied, sees L `Merging`, finds one of R's replicas down, and proposes
+`MergeAbort` at `i > m`. `m` applies as a merge and `i` as nothing; an unfreeze proposed
+on reading `i` applied would leave R and the merged L both owning `[k, b)`. `Unfreeze`
+applies in R only while R is `Subsumed { into: L, into_start: a, begun: h, index: f }`,
+and otherwise as nothing; applied, R returns to `Live`. Since no `Merge` of `h` can take
+effect once L holds the abort record of `h`, anyone who has read that record from a
+replica of L's applied state may propose the unfreeze. Check 12 of §8 folds the order.
 
 A new leader of L that takes office with L `Merging` resumes: it asks R's leader, and
-completes or aborts. A leader of R whose range has stayed subsumed longer than a bound
-asks L's leader whether L holds an abort record of `h`, and proposes `Unfreeze` on one;
+completes or aborts once it may propose. A leader of R whose range has stayed subsumed
+longer than a bound asks L's leader whether L holds an abort record of `h`. It finds that
+leader through meta, which answers by key and not by range id, with the key `into_start`.
+L's start never changes while L lives, and after a merge of L into another range the same
+key finds its heir (D-208). On such a record R's leader proposes `Unfreeze`;
 this is what unfreezes R after a coordinator that saw its abort take effect lost office
 before its unfreeze committed (Q24).
 
@@ -1147,9 +1169,11 @@ range has no data for `[k, b)`: it answers reads there from an empty span, and l
 writes build on nothing. On a node with a replica of R and none of L, the frozen data
 has no successor and the replica is never collected. Moves (§7) make replica sets
 differ, so ranges are first brought to the same replicas by moves; CockroachDB's merge
-queue relocates the right-hand range's replicas before it merges. Here the rebalancer
-does that, not the coordinator (Q24). §10's `MergeDivergentReplicas` is the
-merge that skips the voter-set checks.
+queue relocates the right-hand range's replicas before it merges. Here the operator or the
+scenario does that before it asks for the merge, and neither the coordinator nor the
+rebalancer does (Q24, D-208). A merge comes only from them (Q25), so the rebalancer never
+learns which two ranges to bring together. §10's `MergeDivergentReplicas` is the merge
+that skips the voter-set checks.
 
 ## 7. Rebalancing
 
@@ -1183,6 +1207,11 @@ One step:
   transfer to it (`Command::Transfer`, apply.rs:64-69; `TimeoutNow`, D-028).
 - A node being removed (Q8) has every replica moved off, and a quarantined replica is
   moved off its node (Q33), before any other move.
+
+The rebalancer touches no range that is merging or frozen: it moves no replica of it and
+asks for no transfer of its leadership. Before `MergeBegin` it may still move a replica of
+either range. The merge is then refused and the operator asks again, which costs an attempt
+and never safety (D-208).
 
 At most four moves are in flight across the cluster and one per range (Q30). The
 rebalancer learns replica sets from meta, which lags by one update, and each node's
@@ -1989,25 +2018,36 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   node 3's vote and commits the abort. After a hold every cut heals. The scenario
   asserts per seed that node 1 appended `MergeAbort` while it led L and that no abort
   of the attempt took effect before its office ended;
-  (e) `Merge` before an abort in L's log, run with the coordinator's wait bound set below
-  a minimum election timeout, so that a leader of L that hears from no other replica
-  still leads when its wait passes the bound ([RAFT.md:375–378][raft-step-down]): R's leader on node 2
-  and the coordinator on node 3. Once the coordinator's wait has ended, node 3's link to
-  node 2 is blocked one way, and the coordinator appends `Merge` at `m` on nodes 1 and 3
-  and crashes before node 1 learns that `m` committed. Node 1, whose log holds `m` where
-  node 2's does not, is the only node that can be elected L's leader, and is, with
+  (e) a new leader of L with an unapplied `Merge` in its log, which proves the rule on
+  when a coordinator may propose (§6, D-208). It is one schedule in three runs. Node 1's
+  wait is set to five ticks, below a minimum election timeout, and every other node's is
+  the ordinary one (D-191), so that a leader of L that hears from no other replica still
+  leads when its wait passes the bound ([RAFT.md:375–378][raft-step-down]): R's leader on
+  node 2 and the coordinator on node 3. Once the coordinator's wait has ended, node 3's
+  link to node 2 is blocked one way, and the coordinator appends `Merge` at `m` on nodes 1
+  and 3 and crashes before node 1 learns that `m` committed. Node 1, whose log holds `m`
+  where node 2's does not, is the only node that can be elected L's leader, and is, with
   node 2's vote; at once node 2's link to node 1 is blocked one way, so node 1's no-op
-  cannot commit and `m` stays unapplied on it, and node 3 restarts with its links to
-  node 1 cut both ways and its block toward node 2 healed. Node 1's wait hears from no
-  replica of R but its own and passes its bound, and node 1 appends `MergeAbort` at
-  `i > m`; R, led from node 2 with node 3, still commits. After a hold the cuts between
-  nodes 1 and 3 heal, and node 2's block toward node 1 heals only once node 1 has
-  applied `m`: `m` was committed, so every later leader of L holds it and commits it,
-  and node 1's replica of R, cut off from R's leader since node 1 took office, is still
-  subsumed at `f` when node 1 applies it, so node 1's own check passes. `i` applies as
-  nothing or is truncated. The scenario asserts per seed that node 1 appended
-  `MergeAbort` above `m` and applied `m` as a merge, and the correct run that no
-  `RangeUnfrozen` of the attempt was traced;
+  cannot commit and `m` stays unapplied on it, and node 3 restarts with its links to node
+  1 cut both ways and its block toward node 2 healed. Node 1's wait hears from no replica
+  of R but its own and passes its bound. It has applied no entry of its own term, so on
+  the correct system it appends neither `Merge` nor `MergeAbort`. With the rule lifted, by
+  a test instrument, it appends `MergeAbort` at `i > m`. R, led from node 2 with node 3,
+  still commits. After a hold the cuts between nodes 1 and 3 heal, and node 2's block
+  toward node 1 heals only once node 1 has applied `m`: `m` was committed, so every later
+  leader of L holds it and commits it, and node 1's replica of R, cut off from R's leader
+  since node 1 took office, is still subsumed at `f` when node 1 applies it, so node 1's
+  own check passes. `i`, where there is one, applies as nothing or is truncated. Every run
+  asserts per seed that node 1 took office with `m` unapplied. The three runs:
+  *the correct system*: node 1's wait passes its bound while it leads, and it appends
+  neither `Merge` nor `MergeAbort` before it has applied an entry of its own term. `m`
+  applies as a merge, and no `RangeUnfrozen` of the attempt is traced;
+  *with the rule lifted*: node 1 appends `MergeAbort` above `m`, on every seed, and the
+  assertion on the rule fails there, which is what this run is for. The checks at apply
+  hold all the same: `m` applies as a merge, no abort of the attempt takes effect, and no
+  `RangeUnfrozen` of it is traced;
+  *with the rule lifted, under `UnfreezeBeforeAbortCommitted`*: check 12 trips on every
+  seed at a `RangeUnfrozen` of the attempt on node 2 or 3 while node 1 leads L (D-191);
   (f) a new leader of L finds an attempt it did not begin: the coordinator, L's leader,
   on node 1 and R's leader on node 2; from before `Subsume` commits node 3 is cut off
   from node 2, so node 3's replica of R stays below `f` and the coordinator can propose
@@ -2046,7 +2086,8 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   every crash restarted, at most four moves across the cluster and one per range at
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
-  checks 7 to 24 and linearizability, but not the timer check (Q39).
+  checks 7 to 24, linearizability and the re-add window assertion (D-208), but not the
+  timer check (Q39).
 
 | Variant | The rule it breaks | What catches it | Needs |
 |---|---|---|---|
@@ -2064,7 +2105,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `MergeBeforeRightApplied` | §6: the coordinator waits for every replica of R to apply `Subsume`, and `Merge`'s apply checks its own node's; the variant keeps every voter-set check, waits for a majority and checks nothing on the node | check 11: `right_applied` below `f`; linearizability: that node's L lacks writes R committed below `f` and serves reads without them once it leads | `sim/merge.rs` (b) |
 | `MergeTakesLeftGeneration` | §1 and §6: a merged range's generation is max(g_L', g_R) + 1; the variant gives it g_L' + 1 | check 18 at the merge's apply; check 10 at the merged range's first write to a right-span key R wrote at a higher generation; meta's convergence bound, since meta keeps R's record over the merged one | `sim/merge.rs` (a) |
 | `ServeAfterSubsume` | §6: a subsumed range serves nothing and applies nothing from `f`; the variant's R keeps serving reads and applying writes | check 9 at the first read or write on a subsumed descriptor; linearizability: a read through R returns a value L has overwritten | `sim/merge.rs` (c) |
-| `UnfreezeBeforeAbortCommitted` | §6: `Unfreeze` is proposed only once the abort has taken effect on the proposer's node, or its record has been read; the variant proposes `Unfreeze` in the round it appends `MergeAbort` | in `sim/merge.rs` (d), check 12's first clause, at the unfreeze's apply, before any abort of the attempt took effect; in (e), where the merge wins, check 12's second clause at node 1's apply of `m`, and on the seeds where both R, unfrozen on nodes 2 and 3, and the merged L then take writes to the right span, check 10 and linearizability. Check 19 sees (e) only if R traces a value after the merge, since R's unfreeze is traced before the merge that drops R from its fold | `sim/merge.rs` (d) and (e) |
+| `UnfreezeBeforeAbortCommitted` | §6: `Unfreeze` is proposed only once the abort has taken effect on the proposer's node, or its record has been read; the variant proposes `Unfreeze` in the round it appends `MergeAbort` | in `sim/merge.rs` (d), check 12's first clause, at the unfreeze's apply, before any abort of the attempt took effect; in (e)'s third run, where the merge wins, the same clause at an unfreeze on node 2 or 3 while node 1 leads L. Check 12's second clause at node 1's apply of `m` is measured there, and asserted only if it holds on every seed (D-191); so is what follows on the seeds where both R, unfrozen on nodes 2 and 3, and the merged L then take writes to the right span: check 10 and linearizability. Check 19 sees (e) only if R traces a value after the merge, since R's unfreeze is traced before the merge that drops R from its fold | `sim/merge.rs` (d) and (e) |
 | `MergeNotResumed` | §6: a new leader of L that takes office with L `Merging` asks R and completes or aborts; the variant's new leader does nothing | the bound of §8 on a subsumed range being merged or unfrozen: no entry of the attempt follows `MergeBegin` in L's log, so R's leader's ask after its bound finds no abort record in L and nothing ends the freeze | `sim/merge.rs` (f) |
 | `ChangeWhileFrozen` | §6: a node refuses `Change` for a range that is merging or subsumed, and a leader accepts none before it has applied its term's first entry; the variant accepts one whenever its core has none in flight, as today | check 22 at the acceptance | the sharded sweep's `Change` to a range it is merging |
 | `RemoveBeforeCaughtUp` | §7 and D-029: a move is one change whose joint entry waits for the incoming replica's catch-up; the variant's rebalancer removes the outgoing replica and then adds the incoming one | check 15 at the removal's configuration; the hold check of §8: the correct move commits through the other stayer and the caught-up node 4, and the variant, on nodes 1 and 2 with one crashed, commits nothing until the crashed one restarts | `sim/move.rs` (a) |
@@ -2357,13 +2398,16 @@ the stage that first pins Phase 3 seeds (Q13).
   runs, at the gate's 20, CI's 100 and the premerge's 1 000 before the stage's merge is
   asked, and at the nightly's 10 000 (D-040, DECISIONS.md:1735-1739) before a later stage
   relies on a bound the stage asserts, since a bound is chosen so that the correct system
-  never trips it over ten thousand seeds (§10). One scenario is excepted by name:
-  `sim/balance.rs`, whose tiers are set by its measured cost (Q30) and stated under
-  Stage E.
+  never trips it over ten thousand seeds (§10). Two scenarios are excepted by name.
+  `sim/balance.rs` has its tiers set by its measured cost (Q30), stated under Stage E.
+  `sim/scale.rs`, Stage E's run of the node with many ranges that do not move, has two
+  forms (D-208): the one with a hundred ranges runs at every tier as this rule asks, and
+  the one with a thousand on counts set by its measured cost, which in CI is never none.
 - Before a stage is tagged, the nightly at ten thousand seeds runs on the stage's branch
   and is green: every sweep and directed scenario the stage runs, the correct system on
-  every seed and every variant to its standard, `sim/balance.rs` at the count its
-  measured cost sets. This is the owner's addition of 2026-09-15, and it applies to every
+  every seed and every variant to its standard, `sim/balance.rs` and the
+  larger form of `sim/scale.rs` at the counts that their measured cost sets. This is the
+  owner's addition of 2026-09-15, and it applies to every
   stage whether or not a later stage relies on the stage's bounds: Phase 2's
   thousand-seed tier was green on trees where ten thousand then found the adoption and
   stream bugs of seeds 6325 and 5909 (docs/devlog/02-phase-2.md; D-041, D-043), so a
@@ -3094,11 +3138,12 @@ workload.
 
 **Questions proposed before code.**
 
-1. *Shape (e)'s wait bound.* `sim/merge.rs` (e) needs the coordinator's wait bound set
-   below a minimum election timeout (SHARD.md:1674-1676). If the node cannot set it, (e)
-   cannot be built as written, and `UnfreezeBeforeAbortCommitted`, whose approved need is
-   (d) and (e) (SHARD.md:1738), would rest on (d) alone. That is returned to the owner
-   before the merge's code, not recorded in the merge's entry after it.
+1. *Shape (e)'s wait bound.* Answered. `sim/merge.rs` (e) needs a coordinator's wait set
+   below a minimum election timeout, and the wait is a setting of the node, so (e) can set
+   it (D-191). Since D-208 no correct coordinator appends an abort above a merge, and (e)
+   is the proof of that rule, in three runs. `UnfreezeBeforeAbortCommitted` keeps both of
+   its shapes,
+   (d) and (e).
 2. Check 19's variant, if Stage C's question 2 chose `UnfreezeBeforeAbortCommitted` in
    (e): the rate at which R traces a value after the merge, measured on (e)'s seeds.
 
@@ -3106,17 +3151,19 @@ workload.
 
 - Merge (§6; Q24, Q25): `MergeBegin`, `Subsume`, `Merge`, `MergeAbort` and `Unfreeze`,
   each naming the attempt by `MergeBegin`'s index `h` and re-checked at apply; the
-  coordinator's wait for every replica of R at `f`; the abort, and `Unfreeze` proposed
-  only on the abort's effect or on reading its durable record; a new leader of L that
-  resumes, and R's leader asking after a bound; range commands resent; a replica that
-  lacks R at `f` stalling, traced `RangeMergeStalled`, without refusing its node, and a
-  snapshot of L at or above `m` replacing that R (Q27); L's pre-merge snapshot not
-  streamed after the merge; the merged generation max(g_L', g_R) + 1 (Q6); R's table
-  range-deleted (Stage A) and R's quarantine not taken (Q26); and Q23's rules for a merge,
-  no `Change` from the proposal of `MergeBegin` and none for a range merging or subsumed.
-  R's mark raised to *never* before each of the two switches that end R on a node (§6,
-  D-211). And a second proof for a collector: a node that left R before the merge can be fed
-  a late checkpoint of R, and no leader of R is left to tell it that it is out.
+  coordinator's wait for every replica of R at `f`; no `Merge` or `MergeAbort` proposed
+  before the leader has applied an entry of its own term, and no abort after its own
+  `Merge` in that term (D-208); the abort, and `Unfreeze` proposed only on the abort's
+  effect or on reading its durable record; a new leader of L that resumes, and R's leader
+  asking after a bound; range commands resent; a replica that lacks R at `f` stalling,
+  traced `RangeMergeStalled`, without refusing its node, and a snapshot of L at or above
+  `m` replacing that R (Q27); L's pre-merge snapshot not streamed after the merge; the
+  merged generation max(g_L', g_R) + 1 (Q6); R's table range-deleted (Stage A) and R's
+  quarantine not taken (Q26); and Q23's rules for a merge, no `Change` from the proposal
+  of `MergeBegin` and none for a range merging or subsumed. R's mark raised to *never*
+  before each of the two switches that end R on a node (§6, D-211). And a second proof for
+  a collector: a node that left R before the merge can be fed a late checkpoint of R, and
+  no leader of R is left to tell it that it is out.
 - The rebalancer (§7): on the node whose replica of range 0 leads, reading descriptors
   when it takes over (Q29); the goal of Q30; replica sets from meta and counts from each
   node's memory (Q31); quarantined replicas moved off first, one per range (Q33); a
@@ -3136,7 +3183,18 @@ workload.
   range it is merging (§10); `sim/balance.rs` (§10; Q30, Q39).
 - The devlog.
 
-**Entry criterion.** Stage D's exit. Question 1 approved.
+**Entry criterion.** Stage D's exit, with one exception (D-208). A pull request may land
+before it that meets four conditions:
+
+- it changes nothing that a scenario of Stages A to D does or decides: its code is new and
+  unused there, or off by default, or a speed-up with the same verdicts;
+- it moves no pinned trace hash;
+- it conflicts with no open Stage D branch where `main` does not already, apart from the
+  three files that are resolved by hand (AGENTS.md §6.6);
+- nothing measured with it before Stage D's exit counts as evidence for Stage E's exit.
+
+Stage D goes first wherever the two want the same review, the same place on GitHub, the
+laptop or the same merge. Question 1 is answered (D-191, D-208).
 
 **Exit criteria.**
 
@@ -3144,10 +3202,13 @@ workload.
   coordinator refuses the first merge and completes the second; (b) traces
   `RangeMergeAborted` and a later `RangeUnfrozen`; (c) a request naming R reached node 2
   while its R was subsumed; (d) node 1 appended `MergeAbort` while it led L and no abort of
-  the attempt took effect before its office ended; (e) node 1 appended `MergeAbort` above
-  `m` and applied `m` as a merge, with no `RangeUnfrozen` of the attempt in the correct
-  run; (f) a new leader of L took office with L `Merging` and no entry of the attempt
-  after `MergeBegin` in L's log (§10). Shape (e) is built as question 1 is answered.
+  the attempt took effect before its office ended; (e) in all three runs node 1 took
+  office with `m` unapplied; the correct system appended neither `Merge` nor `MergeAbort`
+  there before it had applied an entry of its own term; with the rule lifted node 1
+  appended `MergeAbort` above `m` and the assertion on the rule failed; and in both `m`
+  applied as a merge, with no `RangeUnfrozen` of the attempt; (f) a new leader of L took
+  office with L `Merging` and no entry of the attempt after `MergeBegin` in L's log (§10).
+  Shape (e)'s third run is under `UnfreezeBeforeAbortCommitted`, below.
 - Shape (f)'s timing, measured, not argued: the per-seed assertion above holds on every
   seed of every tier that runs `sim/merge.rs`. If it does not, shape (d) is reworked to
   catch `MergeNotResumed` and (f) is dropped, with the reason in the merge's entry.
@@ -3165,7 +3226,8 @@ workload.
     defines them, not a widening of Q39's list, which excludes only the timer check;
   - the re-add window assertion, which Q26 asks on every sweep seed and Q39's list does
     not name. `sim/balance.rs` moves replicas off and back onto nodes, and so can draw a
-    re-add; this reading of Q26 is put to the owner with the plan.
+    re-add, and there the assertion has something to find. This reading of Q26 is settled
+    (D-208).
 - SPEC §4's second, a 1 000-range cluster in simulation balanced within 10 % after node add
   and remove (SPEC.md:308): `sim/balance.rs`, a thousand ranges made by driver splits
   (Q18) on ten nodes, an eleventh added and a non-bootstrap node removed (Q9), under
@@ -3219,10 +3281,11 @@ says so and re-audits theirs.
   from `f`; caught by check 9, and by linearizability on some seed where a read through R
   returns a value L overwrote (§9); `sim/merge.rs` (c); *every seed*.
 - `UnfreezeBeforeAbortCommitted` — breaks §6's rule that `Unfreeze` is proposed only once
-  the abort has taken effect or its record has been read (Q24); caught in (d) by check
-  12's first clause, and in (e) by check 12's second clause at node 1's apply of `m`, with
-  check 10 and linearizability on the seeds where both R and the merged L then take
-  right-span writes; `sim/merge.rs` (d) and (e); *every seed*.
+  the abort has taken effect or its record has been read (Q24); caught by check 12's first
+  clause in (d), and in (e)'s third run, where the unfreeze lands on node 2 or 3 while
+  node 1 leads L. Check 12's second clause at node 1's apply of `m`, and check 10 and
+  linearizability on the seeds where both R and the merged L then take right-span writes,
+  are measured there (D-191); `sim/merge.rs` (d) and (e); *every seed*.
 - `MergeNotResumed` — breaks §6's rule that a new leader of L finding L `Merging` completes
   or aborts; caught by the subsume bound (§8); `sim/merge.rs` (f); *every seed*.
 - `ChangeWhileFrozen` — breaks §6's and Q23's refusal of `Change` for a range merging or
@@ -3244,10 +3307,11 @@ once the owner tags and publishes it; the release notes of that release record 0
 format break (Q5, condition 3).
 
 **DECISIONS.md entries.** Merge (Q24, Q25; Q27's exception for a merged L's snapshot;
-Q26's R quarantine not taken), with the subsume bound as measured and shape (e) as
-question 1 is answered. The rebalancer (Q29 to Q33, Q42 with its parameters as measured,
-Q8's drain, Q9), with `sim/balance.rs`'s tiers and cost per seed. SPEC §4's exit criteria
-as measured, with Q30's balance bound and Q12's figures at 1 000 ranges.
+Q26's R quarantine not taken), with the subsume bound as measured and shape (e)'s figures
+under its own setting of the wait (D-191). The rebalancer (Q29 to Q33, Q42 with its
+parameters as measured, Q8's drain, Q9), with `sim/balance.rs`'s tiers and cost per seed.
+SPEC §4's exit criteria as measured, with Q30's balance bound and Q12's figures at 1 000
+ranges.
 
 **Every variant of §10, placed once.** The twenty-eight of §10's table are placed eight in
 Stage C, twelve in Stage D and eight in Stage E, each in the stage where its catching
@@ -3506,13 +3570,15 @@ voter set, which can be loosened later but not easily tightened.
 **Q24. The merge protocol.** _Load-bearing._ The draft's merge protocol: L's leader
 coordinates; waits for every replica of R at `f`; abort and unfreeze; attempts named by
 `MergeBegin`'s index `h`, re-checked at apply; `Unfreeze` proposed only on the abort's
-effect or on reading its durable record; both a new leader of L and R's leader after a
-bound may unfreeze; range commands resent; a replica lacking R at `f` stalls without
-refusing its node; L's pre-merge snapshot not streamed after the merge; the rebalancer
-makes replica sets equal before a merge. Reason: SPEC says "two-phase with a subsume
+effect or on reading its durable record; no `Merge` or `MergeAbort` proposed before the
+leader has applied an entry of its own term, and no abort after its own `Merge` in that
+term (D-208); both a new leader of L and R's leader after a bound may unfreeze; range
+commands resent; a replica lacking R at `f` stalls without refusing its node; L's
+pre-merge snapshot not streamed after the merge; the operator or the scenario makes
+replica sets equal before a merge (D-208). Reason: SPEC says "two-phase with a subsume
 command" and no more; each rule closes a case §6 works through, among them a `Merge`
 earlier in L's log than an abort, which an unfreeze on the abort's mere commit would
-defeat.
+defeat, and which the rule on when a coordinator may propose keeps from arising.
 
 **Q25. What merges.** _Tunable._ Merges by operator command and the sweep's driver only.
 Reason: SPEC is silent and the balance criterion needs no merge.
@@ -3626,13 +3692,13 @@ linearizability is the server's and the owner's named case is the client's (§10
 three of them bootstrap nodes; directed scenarios take the fault subsets they need; every
 bound and hold measured on the correct system before it is asserted; Phase 2 variants
 re-asserted at the tier each uses today; `sim/balance.rs` records without payloads or
-polls, raises its record cap, runs the balance check, checks 7-24 and linearizability but
-not the timer check; the `GcBeforeRemovalCommitted`-to-a-client shape filed as an issue
-rather than built — issue #47; seed shares sized so premerge stays near fifteen minutes.
-Reason: premerge is meant to take about a quarter of an hour (D-040,
-DECISIONS.md:1735-1738), and cost is a constraint the owner has enforced: the adoption
-storm was cut to one seed in four when it took premerge from about thirteen minutes to
-forty (DECISIONS.md:1896-1913).
+polls, raises its record cap, runs the balance check, checks 7-24, linearizability and the
+re-add window assertion (D-208) but not the timer check; the
+`GcBeforeRemovalCommitted`-to-a-client shape filed as an issue rather than built — issue
+#47; seed shares sized so premerge stays near fifteen minutes. Reason: premerge is meant
+to take about a quarter of an hour (D-040, DECISIONS.md:1735-1738), and cost is a
+constraint the owner has enforced: the adoption storm was cut to one seed in four when it
+took premerge from about thirteen minutes to forty (DECISIONS.md:1896-1913).
 
 **Q40. Crate boundaries.** _Tunable._ `ananke-shard` holds §4's node (tasks, round, batch
 frames, inbox), descriptors, split and merge, the meta state machine, the rebalancer, the
@@ -3696,7 +3762,7 @@ states it.
   leader of L that takes office with L `Merging` and no entry of the attempt after
   `MergeBegin`, on every seed at its tier. If it does not, shape (d) is reworked to catch
   `MergeNotResumed` instead, and (f) is dropped. Shape (e)'s wait bound stays Stage E's
-  question 1.
+  question 1, which D-191 and D-208 answer.
 - **Missed ticks (§4), approved as built.** A core held on its own persist steps every
   tick it missed once the persist resolves, in order, none collapsed. Collapsing ticks
   would change the protocol's timing to save cost. Stage B measures the replay burst; if
