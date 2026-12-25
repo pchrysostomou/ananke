@@ -11,10 +11,11 @@
 //! **The shape** (SHARD.md §12, Stage B's builds):
 //!
 //! - three servers, each hosting all four user ranges and, since D-096, the
-//!   root and the meta range every bootstrap node hosts: six replicas, refused and
-//!   marked together. The four user ranges are re-seeded by a stream each, as below;
-//!   the two system ranges, which nothing writes to here, are re-seeded by the log
-//!   from its first entry, and (a) asserts that of them ([`Report::log_ranges`]);
+//!   root and the meta range every bootstrap node hosts: six replicas, refused
+//!   together. The re-seed makes the two system ranges again, each marked, and they take
+//!   the log from its first entry, since nothing writes to them here; (a) asserts that
+//!   ([`Report::log_ranges`]). It makes no user range (D-NNN): a placeholder answers for
+//!   each, until a stream's install makes the replica, marked;
 //! - the node refused by its store's lost mark at a restart, as `sim/quorum.rs`
 //!   refuses a server (D-049): it is crashed, its directory's marker is written, and
 //!   it is started again, so the directory that is refused is one that really held a
@@ -22,9 +23,10 @@
 //! - its cap on streams **received** set to [`RECEIVE_CAP`], two, below its four
 //!   ranges, so the re-seeds toward it wait for one another (Q14, D-075);
 //! - a crash arm on a stream of its own, `reseed-crash` (D-031), which crashes the
-//!   refused node on the trace event of one replica's refused mark — after that mark
-//!   is written into the new engine and before that replica answers anything other
-//!   than its re-seed stream — and restarts it.
+//!   refused node on the trace event of the last refused mark that the re-seed writes —
+//!   after that mark is written into the new engine and before that replica answers
+//!   anything — and restarts it, and does the same once more on the first mark that an
+//!   install writes, since a user range has none before (D-NNN).
 //!
 //! **What it asserts, per seed, on the correct system** ([`Report::check`]), in this
 //! order:
@@ -33,14 +35,18 @@
 //!   install and creation it managed in its trace;
 //! - **(c), first half**: no replica answered anything other than its own re-seed stream
 //!   before its refused mark was durable. First, because it is an ordering, and because
-//!   `ServeBeforeRefusedMark` is its plant and was caught by (a) while (a) came first;
+//!   `ServeBeforeRefusedMark` is its plant and was caught by (a) while (a) came first.
+//!   Every answer says that the store was lost until that loss is settled (D-NNN): a
+//!   placeholder's rejects and carries the refused mark and the re-seeded one, and a
+//!   replica's carries the re-seeded one until its leader's word (D-212), and the refused
+//!   one while nothing of the log is there;
 //! - **(a)** each of the four user ranges traces its `RangeCreated { cause: snapshot }`,
-//!   with exactly one start of the node between the refusal and the last install — the
-//!   arm's — and no `RaftAdopted` at all: every range installed **live**, into the
+//!   once, with no start of the node between the refusal and the last install but the
+//!   arm's, and no `RaftAdopted` at all: every range installed **live**, into the
 //!   directory the re-seed built; and each of the two system ranges is appended to from
 //!   index 1 after its mark, with no stream opened toward it and no install;
 //! - **(b)** every re-seed stream completes into an install, and the four were owed at
-//!   once — every mark before the first install. The cap *holding a stream back* is a
+//!   once — every placeholder asked before the first install. The cap *holding a stream back* is a
 //!   **rate**, not an every-seed property: measured, it happens on 199 seeds of 200, and
 //!   the seed it does not is a legitimate interleaving where each slot frees before the
 //!   next chunk arrives. The test prints that rate at every tier, asserts it against a
@@ -48,11 +54,12 @@
 //! - **(c), second half**: every streamed replica answered something after **its own
 //!   install**, and every replica the log rebuilt answered after its mark.
 //!   This is the half PR #86 could assert only as an absence, and it is keyed on the
-//!   install rather than on the mark because a replica that was never re-seeded answers
-//!   too — with the rejections of an empty log — so the mark-keyed set is a constant;
+//!   install rather than on an answer alone because the node answers in a range that was
+//!   never re-seeded too, with its placeholder's rejections, so that set is a constant;
 //! - **(d)** after the arm's crash the replica whose mark was written as refused restarts
 //!   **as refused** — `RaftRecovered`'s state, which D-067 asked this trace for — and is
-//!   re-seeded by an install that lands after the restart;
+//!   re-seeded after the restart, as every user range is; and after the second crash the
+//!   replica whose install wrote the mark restarts **as quarantined**, off the disk;
 //! - **(e)** the run ends with the refused directory still marked lost and not one byte
 //!   of it changed since the arm's crash (D-041). The baseline is read there and not at
 //!   the refusal: an audit costs simulated disk time, and one taken at the refusal would
@@ -433,20 +440,13 @@ impl Report {
             ));
         }
         // D-NNN: until an install makes a user range's replica, its placeholder answers, and
-        // those answers are all that says that this node lost a store. From the mark on the
-        // replica says it, until its leader has told it that the loss is settled (D-212).
+        // those answers are all that says that this node lost a store. The replica's own answers
+        // are asked after (d).
         if let Some((range, why)) = read.placeholder_unmarked.first_key_value() {
             return Err(format!(
                 "seed {seed}: (c) range {range}: node {VICTIM}'s placeholder sent an answer that \
                  {why}. It has nothing of the log and stands where a lost store may have voted, \
                  so each of its answers rejects and says both (D-049, D-212)"
-            ));
-        }
-        if let Some((range, why)) = read.replica_unmarked.first_key_value() {
-            return Err(format!(
-                "seed {seed}: (c) range {range}: node {VICTIM}'s replica sent an answer that \
-                 {why}, before its leader had told it that the loss of its store is settled \
-                 (D-049, D-212)"
             ));
         }
         if self.records.len() > crate::ranges::TRACE_CAP {
@@ -630,11 +630,11 @@ impl Report {
                 "seed {seed}: (c) {silent:?} answered nothing at all, other than their \
                  re-seed stream, after their own install completed, so the order (c) \
                  asserts is asserted about nothing for them. It is read against the \
-                 install and not against the mark on purpose: a replica that was never \
-                 re-seeded still answers, with the rejections of an empty log, and a \
-                 set keyed on the mark alone is full on exactly the runs this is meant \
-                 to fail ({:?} answered after their mark)",
-                read.answered_after_the_mark
+                 install and not against an answer alone on purpose: the node answers in a \
+                 range that was never re-seeded too, with its placeholder's rejections, and a \
+                 set of all answers is full on exactly the runs this is meant to fail ({:?} \
+                 had an answer after the refusal)",
+                read.answered_after_the_refusal
             ));
         }
         // A replica the log rebuilt has no install to key on: its answers *are* the
@@ -739,6 +739,17 @@ impl Report {
             ));
         }
 
+        // (c) again, of the replicas' answers (D-NNN). After (d), so that a replica whose mark the
+        //     crash took is named there, by what it restates, as D-067 asked: such a one also
+        //     answers without the marks.
+        if let Some((range, why)) = read.replica_unmarked.first_key_value() {
+            return Err(format!(
+                "seed {seed}: (c) range {range}: node {VICTIM}'s replica sent an answer that \
+                 {why}, before its leader had told it that the loss of its store is settled \
+                 (D-049, D-212)"
+            ));
+        }
+
         // (e) The refused directory never opened fresh (D-041).
         if !self.still_lost {
             return Err(format!(
@@ -830,19 +841,18 @@ pub struct Read {
     /// The ranges whose replica sent something other than its re-seed stream after
     /// its mark was durable.
     ///
-    /// On its own this set is a constant: an empty replica answers AppendEntries with
-    /// rejections whether or not its re-seed ever completed, so a full set here says
-    /// nothing about the install. [`Read::answered_after_the_install`] is the one the
-    /// check reads.
+    /// Of a user range this is what [`Read::answered_after_the_install`] is, since its
+    /// install writes the mark (D-NNN). For the two ranges the log rebuilds it says nothing
+    /// of the log: an empty replica answers with rejections. (a) reads their appends.
     pub answered_after_the_mark: BTreeSet<u64>,
     /// The ranges whose replica sent something other than its re-seed stream **after
     /// its own install completed**: what makes (c)'s fold non-vacuous.
     ///
     /// This is the half PR #86 could not assert at all, and it is asserted against the
-    /// install rather than against the mark because only the second is evidence that
-    /// the re-seed worked. A replica that was never installed still answers — with the
-    /// rejections of an empty log — so a set keyed on the mark alone is full on runs
-    /// where a range was never re-seeded at all.
+    /// install rather than against an answer alone because only the install is evidence that
+    /// the re-seed worked. The node answers in a range that no install brought back too,
+    /// with its placeholder's rejections, so [`Read::answered_after_the_refusal`] is full on
+    /// runs where a range was never re-seeded at all.
     pub answered_after_the_install: BTreeSet<u64>,
     /// The ranges whose replica answered a chunk of its own re-seed stream, which is
     /// the answer (c) excludes by name.
