@@ -323,7 +323,8 @@ impl Beside {
         {
             wrong.push(why);
         }
-        for (fold, verdict) in folds.verdicts() {
+        // D-NNN: with what waited until the run's end, where `sound` does not come to it.
+        for (fold, verdict) in folds.ends() {
             if let Err(why) = verdict
                 && (early, fold) != (true, Fold::Overlap)
             {
@@ -380,8 +381,9 @@ impl Beside {
     pub fn caught(&self) -> Result<Found, String> {
         let folds = invariants::folded_for_moves(&self.records);
         let mut wrong = Vec::new();
+        // D-NNN: with what waited until the run's end.
         let failed: Vec<Fold> = folds
-            .verdicts()
+            .ends()
             .into_iter()
             .filter_map(|(fold, verdict)| verdict.is_err().then_some(fold))
             .collect();
@@ -585,5 +587,66 @@ impl Beside {
                 _ => None,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node of a finished run states P one generation later over a span that nobody committed,
+    /// and serves a read by it. Check 9 waits for that generation until the run's end. Where
+    /// check 8 names an overlap on the correct node, [`sound`] ends there, so [`Beside::check`]
+    /// has to ask each check its end.
+    // D-NNN
+    #[test]
+    fn a_verdict_beside_the_overlap_asks_what_waits_at_the_runs_end() {
+        for case in [Case::Twice, Case::NonVoter, Case::NonVoterPart] {
+            for seed in 0..5 {
+                let mut run = beside(seed, case, RangeVariants::correct()).expect("the split");
+                run.check().expect("the correct node");
+                let folds = invariants::folded_for_moves(&run.records);
+                let last = folds.descriptors().at(PARENT, u64::MAX).expect("a value");
+                let node = last.voters[0];
+                let applied = (run.records.iter().filter(|record| on(record, node)))
+                    .filter_map(|record| match record.event {
+                        TraceEvent::RaftApply { range, index, .. } => {
+                            (range == PARENT).then_some(index)
+                        }
+                        _ => None,
+                    })
+                    .max()
+                    .expect("an apply");
+                let mut wrong = (run.records.iter().rfind(|record| on(record, node)))
+                    .expect("a record")
+                    .clone();
+                wrong.event = TraceEvent::RangeDescriptor {
+                    range: PARENT,
+                    index: applied,
+                    applied,
+                    start: user_key(b"zzz"),
+                    end: user_key(b"zzzzz"),
+                    generation: last.generation + 1,
+                    voters: last.voters.clone(),
+                    state: last.state,
+                };
+                let mut read = wrong.clone();
+                read.event = TraceEvent::RaftRead {
+                    server: node,
+                    range: PARENT,
+                    index: applied,
+                    lease: false,
+                    key: Bytes::from_static(b"zzzz"),
+                    applied,
+                };
+                run.records.extend([wrong, read]);
+                let after = run.check().expect_err("a wrong read");
+                assert!(
+                    after.contains("serving within span: server")
+                        && after.contains("where the run ends"),
+                    "seed {seed}, {case:?}: {after}"
+                );
+            }
+        }
     }
 }

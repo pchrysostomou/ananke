@@ -721,6 +721,38 @@ fn a_statement_from_below_its_change_excuses_nothing() {
     );
 }
 
+/// Node 3 states range 6 as the true split made it. Then it takes range 6's own split at index 8,
+/// keeps the whole span, and serves a read of a key that this split gave away. Its statement lands
+/// before anyone traces the split at 8, and the read is asked again when that comes.
+#[test]
+fn a_change_traced_after_the_statement_is_asked_of_what_waited() {
+    let mut records = started(b"m", 2);
+    records.push(leader(3, 6, 2, 5));
+    records.push(record(
+        3,
+        TraceEvent::RaftApply {
+            server: 3,
+            range: 6,
+            index: 8,
+            entry_term: 2,
+            hash: 9,
+            key: None,
+            effect: ApplyEffect::Took,
+        },
+    ));
+    records.push(read(3, 6, b"x", 8));
+    let words = "serving within span: server 3 served a read";
+    passes_at_every_prefix(&records);
+    ends_with(&records, words);
+    // So far the trace is one of a correct run, whose index 8 left the span as it was.
+    records.extend(split_traced());
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+    records.extend(split_records(1, 6, 8, 2, b"t", b"m", b"z", 2, 11));
+    let caught = folded(&records).verdict().expect_err("range 11 has `x`");
+    assert!(caught.starts_with(words), "{caught}");
+}
+
 /// A start of `node` that states range 6 at `index` and `generation`, with `voters`.
 fn starts_with_6(
     node: u64,

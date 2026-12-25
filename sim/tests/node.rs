@@ -11421,8 +11421,9 @@ fn an_unsynced_removal_is_undone_or_not(
          removed"
     );
     let caught = window.back.then_some((Fold::RemovalDurability, &words[..]));
+    // D-NNN: with what waited until the run's end.
     let said: Vec<(Fold, String)> = invariants::folded_for_moves(&run.records)
-        .verdicts()
+        .ends()
         .into_iter()
         .filter_map(|(fold, verdict)| verdict.err().map(|words| (fold, words)))
         .collect();

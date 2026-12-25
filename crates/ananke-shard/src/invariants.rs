@@ -1805,14 +1805,16 @@ const UNTRACED: &str = "judged where the run ends, for no apply had traced the c
 /// A replica whose node crashed between a durable apply and its trace goes by a descriptor
 /// that the map does not have yet. What it serves by its own statement of that descriptor has
 /// to agree with the statement, and waits. It is judged against the map once the map has a
-/// value of the statement's generation there. If none lands, it is a violation at the run's end
-/// where it was one at once ([`ServingWithinSpan::ended`]). So a statement defers a verdict and
-/// never gives one, as in check 16 (D-192).
+/// value of the statement's generation there, and again at each later value of the range. If none
+/// lands, it is a violation at the run's end where it was one at once
+/// ([`ServingWithinSpan::ended`]). So a statement defers a verdict and never gives one, as in
+/// check 16 (D-192).
 // D-NNN: what a replica serves by a descriptor that only it has stated.
 #[derive(Clone, Debug, Default)]
 pub struct ServingWithinSpan {
-    /// What waits, in trace order, each with the index and the generation that its replica had
-    /// stated, and with the violation that it was by the map when it began to wait.
+    /// What waits or has waited, in trace order, each with the index and the generation that its
+    /// replica had stated. While it waits, it has the violation that it was by the map when it
+    /// began to.
     // D-NNN
     waiting: Vec<((u64, u64), Served, Option<String>)>,
     /// How many have waited.
@@ -1949,18 +1951,19 @@ impl ServingWithinSpan {
         }
     }
 
-    /// Judges what waited for `range`, wherever the map has caught up with the statement.
+    /// Judges what waited for `range`, wherever the map has caught up with the statement. It is
+    /// judged again at each later value: a change between the statement and the key's use can be
+    /// traced after the statement has landed.
     // D-NNN
     fn landed(&mut self, range: u64, descriptors: &Descriptors) {
-        let caught_up = |((at, generation), served, _): &((u64, u64), Served, Option<String>)| {
-            served.range == range && descriptors.reaches(range, *at, *generation)
-        };
-        if !self.waiting.iter().any(caught_up) {
-            return;
+        for ((at, generation), served, at_once) in &mut self.waiting {
+            if served.range != range || !descriptors.reaches(range, *at, *generation) {
+                continue;
+            }
+            *at_once = None;
+            let fault = served.fault(served.held(descriptors));
+            self.violation = self.violation.take().or(fault);
         }
-        self.violation = (self.waiting.iter().filter(|waiting| caught_up(waiting)))
-            .find_map(|(_, served, _)| served.fault(served.held(descriptors)));
-        self.waiting.retain(|waiting| !caught_up(waiting));
     }
 
     /// Check 9's verdict on a whole run: [`ServingWithinSpan::verdict`], and then what still
