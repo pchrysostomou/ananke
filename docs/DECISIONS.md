@@ -43810,8 +43810,8 @@ that order.
   knows to be short of the round's target. Their question about a joint entry asks for every open
   fence, and no longer for that of an arriving server alone.
 
-Eighteen breaks, one at a time, each fail the tests that they are about, beside two controls that
-pass ([51831214467](https://github.com/pchrysostomou/ananke/actions/runs/51831214467)).
+Thirteen breaks of the rules and three of the harness, one at a time, each fail the tests that they
+are about, beside two controls that pass ([51831214467](https://github.com/pchrysostomou/ananke/actions/runs/51831214467)).
 
 The three old behaviours are variants of the core: `ConfirmedReadWaitsForSuccess`,
 `JointEntryBesideAnOpenFence` and `LostStoreEndsTheOpenRound` (bits 34 to 36). Each is on in a run as
