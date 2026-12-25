@@ -81,7 +81,7 @@ use ananke_raft::store::{STORE_MARKER, is_marked_lost, mark_store_lost};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::generation_dir;
-use ananke_shard::invariants::Held;
+use ananke_shard::invariants::{Held, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
@@ -145,7 +145,7 @@ const CLIENTS: u64 = RANGES;
 
 /// How long the three run before the loss: long enough to elect on every range,
 /// write past the threshold on every range, and compact.
-const BEFORE: Duration = Duration::from_secs(5);
+pub(crate) const BEFORE: Duration = Duration::from_secs(5);
 /// How long the node is gone before its store's marker is written and it is started
 /// again.
 ///
@@ -155,9 +155,9 @@ const BEFORE: Duration = Duration::from_secs(5);
 /// past it and every one of the four re-seeds is a *stream* rather than a catch-up by
 /// entries. Without it the shape asserts four installs and gets the two or three the
 /// seed happened to compact past, which is correct behaviour reported as a failure.
-const GONE: Duration = Duration::from_secs(4);
+pub(crate) const GONE: Duration = Duration::from_secs(4);
 /// How long the arm keeps the node down after its crash.
-const DOWN: Duration = Duration::from_millis(300);
+pub(crate) const DOWN: Duration = Duration::from_millis(300);
 /// How long the run goes on after the arm's restart: long enough for four streams
 /// through two slots, and the installs they complete.
 const AFTER: Duration = Duration::from_secs(7);
@@ -193,6 +193,8 @@ pub type DirAudit = BTreeMap<String, (u64, u64)>;
 pub struct Report {
     /// The seed.
     pub seed: u64,
+    /// The cores' variants.
+    pub variants: Variants,
     /// The node's variants.
     pub node_variants: NodeVariants,
     /// The run's trace.
@@ -361,7 +363,8 @@ impl Report {
         Ok(())
     }
 
-    /// The run's verdict: SHARD.md §12's (a) to (e), in that order.
+    /// The run's verdict: SHARD.md §12's (a) to (e), in that order, then checks 1 to 4 and the
+    /// commit majority, and that no server voted after it lost its store.
     ///
     /// # Errors
     ///
@@ -668,8 +671,20 @@ impl Report {
                  never written to again (D-041, D-044)"
             ));
         }
-        Ok(())
+        // D-212: last, so a run that breaks one of the clauses names that one. Checks 1 to 4
+        // and the commit majority, which the shape did not ask before.
+        crate::raft_checks(&self.records, SERVERS, self.variants)
+            .map_err(|violation| format!("seed {seed}: {violation}"))?;
+        no_vote_after_a_loss(seed, &self.records)
     }
+}
+
+/// That no server voted after it lost its store ([`ananke_raft::invariants`]), of a whole
+/// run of this module.
+// D-212
+fn no_vote_after_a_loss(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+    ananke_raft::invariants::no_vote_after_a_loss(crate::traced(records))
+        .map_err(|violation| format!("seed {seed}: {violation}"))
 }
 
 /// What the shape's trace is read for.
@@ -963,7 +978,12 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
 
 /// A writer of one range, which keeps that range's log growing so it passes its
 /// threshold and its leader compacts.
-async fn writer<E: Environment>(env: E, client: u64, range: u64, committed: Arc<Mutex<u64>>) {
+pub(crate) async fn writer<E: Environment>(
+    env: E,
+    client: u64,
+    range: u64,
+    committed: Arc<Mutex<u64>>,
+) {
     let Ok(sock) = env.net().bind(client_addr(client)).await else {
         return;
     };
@@ -1043,8 +1063,10 @@ async fn writer<E: Environment>(env: E, client: u64, range: u64, committed: Arc<
 /// at the replica's first `RaftCommit`, or at its next snapshot. A start's restatement
 /// is a `RaftSnapshot { taken: false }` too, decided as it is traced, and a start's
 /// `apply` task holds no job of an earlier life, so it adds nothing. The correct node
-/// keeps what such a job applies; this says whether a run had one (PROPOSED D-126).
+/// keeps what such a job applies; this says whether a run had one (PROPOSED D-126). There
+/// the job waits until the host has stepped `Switched`, so nothing of it lands before (D-220).
 // PROPOSED(D-126)
+// D-220
 #[must_use]
 pub fn late_applies(records: &[TraceRecord]) -> Vec<(u64, u64, u64)> {
     let mut late = Vec::new();
@@ -1255,6 +1277,7 @@ fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, again: bool
     let still_lost = marked_lost(&mut sim, at, Path::new(DIR));
     Report {
         seed,
+        variants,
         node_variants,
         records: sim.trace(),
         arm,
@@ -1435,7 +1458,9 @@ fn checksum(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn spawn(
+/// Starts server `id` on `at`; with `lose_the_store`, it first marks its configured
+/// directory lost, so its start is refused.
+pub(crate) fn spawn(
     sim: &Sim,
     at: NodeId,
     id: u64,
@@ -1828,9 +1853,9 @@ impl AfterSplit {
     }
 
     /// What `x` read back of `range`'s install holds what the take that fed it held
-    /// (D-083): the state it traced at its switch, paired with another server's take by
-    /// `(range, last_index, last_term)`. P's replica on `x` has no descriptor in the
-    /// host's table until the host handles the switch, and until D-128 its
+    /// (D-083). Check 24 compares every install that it can, and [`AfterSplit::check`] asks it.
+    /// What is asked here is that it had this one to compare. P's replica on `x` has no
+    /// descriptor in the host's table until the host handles the switch, and until D-128 its
     /// read-back found none and traced nothing, so this creation alone went uncompared.
     /// The read is the snapshot's span and not configuration's: the right half's keys, if
     /// its install landed first, are no part of what P's take held.
@@ -1839,6 +1864,7 @@ impl AfterSplit {
     ///
     /// What does not hold, with the seed.
     // D-128
+    // D-216: by the check that every scenario shares.
     pub fn state_read_back_is_the_takes(&self, range: u64) -> Result<(), String> {
         let (seed, x) = (self.seed, self.x);
         let Some(floor) = self.install_floor(range) else {
@@ -1846,49 +1872,20 @@ impl AfterSplit {
                 "seed {seed}: node {x} created no replica of range {range} by an install"
             ));
         };
-        let state = |record: &TraceRecord| match record.event {
-            TraceEvent::RaftSnapshotState {
-                server,
-                range: r,
-                last_index,
-                last_term,
-                user_keys,
-                user_digest,
-                ..
-            } if r == range => Some((server, last_index, last_term, user_keys, user_digest)),
-            _ => None,
-        };
-        // The install's own state, by its last index: a later take of the range on `x`
-        // traces the same event, and would answer for an install that traced none.
-        let refused = self.refused_at().unwrap_or(0);
-        let Some((_, last_index, last_term, user_keys, user_digest)) = self.records[refused..]
-            .iter()
-            .filter_map(state)
-            .find(|(server, index, ..)| *server == x && *index == floor)
-        else {
-            return Err(format!(
-                "seed {seed}: node {x}'s install of range {range} traced no state read back"
-            ));
-        };
-        let taken = self
-            .records
-            .iter()
-            .filter_map(state)
-            .find(|(server, index, term, ..)| {
-                *server != x && (*index, *term) == (last_index, last_term)
-            });
-        match taken {
-            Some((_, _, _, keys, digest)) if (keys, digest) == (user_keys, user_digest) => Ok(()),
-            Some((server, _, _, keys, digest)) => Err(format!(
-                "seed {seed}: node {x}'s install of range {range} at {last_index} read back \
-                 {user_keys} keys, digest {user_digest:#x}, and server {server}'s take there \
-                 held {keys} keys, digest {digest:#x}"
-            )),
-            None => Err(format!(
-                "seed {seed}: no server's take of range {range} at {last_index} is traced for \
-                 node {x}'s install"
-            )),
+        // The install that followed the refusal, by its last index.
+        let refused = &self.records[self.refused_at().unwrap_or(0)..];
+        let since = refused.first().map(|record| record.at);
+        let compared = installs_compared(&self.records).iter().any(|install| {
+            (install.server, install.range, install.last_index) == (x, range, floor)
+                && Some(install.at) >= since
+        });
+        if compared {
+            return Ok(());
         }
+        Err(format!(
+            "seed {seed}: check 24 did not compare node {x}'s install of range {range} at \
+             {floor} with a take: one of the two was not read back, or they differ"
+        ))
     }
 
     /// The votes and pre-votes `x` granted `range` after record `at`.
@@ -1904,12 +1901,25 @@ impl AfterSplit {
     }
 
     /// The run's verdict: checks 1 to 4, the commit majority, the range layer's folds
-    /// (checks 7 to 18) and no node stopped.
+    /// (checks 7 to 18), no node stopped, and no vote after a loss.
     ///
     /// # Errors
     ///
     /// The first violation, with the seed.
     pub fn check(&self) -> Result<(), String> {
+        self.sound()?;
+        no_vote_after_a_loss(self.seed, &self.records)
+    }
+
+    /// [`Self::check`] without its last question, for a run whose right half has no
+    /// quarantine on purpose: under `NodeVariant::SplitLeavesQuarantineBehind` the node that
+    /// lost its store votes in that half, and leads it.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    // D-212
+    pub fn sound(&self) -> Result<(), String> {
         let seed = self.seed;
         if let Some((server, reason)) = self.records.iter().find_map(|record| match &record.event {
             TraceEvent::RaftServerFailed { server, reason } => Some((*server, reason.clone())),
@@ -1917,19 +1927,11 @@ impl AfterSplit {
         }) {
             return Err(format!("seed {seed}: server {server} stopped: {reason}"));
         }
-        if let Err(violation) = ananke_raft::invariants::all(crate::traced(&self.records)) {
+        if let Err(violation) = crate::raft_checks(&self.records, SERVERS, Variants::default()) {
             return Err(format!("seed {seed}: {violation}"));
         }
-        if let Err(violation) = ananke_raft::invariants::commit_majority(
-            crate::traced(&self.records),
-            usize::try_from(SERVERS).expect("small"),
-        ) {
-            return Err(format!("seed {seed}: {violation}"));
-        }
-        if let Err(violation) = ananke_shard::invariants::all(&self.records) {
-            return Err(format!("seed {seed}: {violation}"));
-        }
-        Ok(())
+        ananke_shard::invariants::all(&self.records)
+            .map_err(|violation| format!("seed {seed}: {violation}"))
     }
 
     /// The case the run is for, per seed: `x` held the right half, was refused, and was
@@ -2522,7 +2524,7 @@ async fn right_writer<E: Environment>(env: E) {
 /// The user keys of `[from, to)` in the engine at `dir` on `at`, read off its disk: the
 /// node must be down. `None` where the read did not finish inside [`AUDIT_BUDGET`].
 // D-128
-fn keys_on_disk(
+pub(crate) fn keys_on_disk(
     sim: &mut Sim,
     at: NodeId,
     dir: &Path,
@@ -3151,8 +3153,8 @@ impl UnconfirmableReads {
         })
     }
 
-    /// The run's verdict: no node stopped, checks 1 to 4, the commit majority and the range
-    /// layer's folds.
+    /// The run's verdict: no node stopped, checks 1 to 4, the commit majority, the range
+    /// layer's folds, and no vote after a loss.
     ///
     /// # Errors
     ///
@@ -3165,19 +3167,13 @@ impl UnconfirmableReads {
         }) {
             return Err(format!("seed {seed}: server {server} stopped: {reason}"));
         }
-        if let Err(violation) = ananke_raft::invariants::all(crate::traced(&self.records)) {
-            return Err(format!("seed {seed}: {violation}"));
-        }
-        if let Err(violation) = ananke_raft::invariants::commit_majority(
-            crate::traced(&self.records),
-            usize::try_from(SERVERS).expect("small"),
-        ) {
+        if let Err(violation) = crate::raft_checks(&self.records, SERVERS, self.variants) {
             return Err(format!("seed {seed}: {violation}"));
         }
         if let Err(violation) = ananke_shard::invariants::all(&self.records) {
             return Err(format!("seed {seed}: {violation}"));
         }
-        Ok(())
+        no_vote_after_a_loss(seed, &self.records)
     }
 
     /// The state, per seed. The leader led throughout, both followers were refused and
