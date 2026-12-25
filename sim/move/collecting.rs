@@ -343,7 +343,7 @@ fn on_node_3(record: &TraceRecord) -> bool {
 /// # Panics
 ///
 /// No such record came in `budget`. The message is `what`, with the seed.
-fn run_until(
+pub(crate) fn run_until(
     cluster: &mut Cluster,
     (step, budget): (Duration, Duration),
     seen: &mut usize,
