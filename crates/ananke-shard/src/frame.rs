@@ -721,11 +721,13 @@ mod tests {
                     term: 3,
                     last_index: 8,
                     last_term: 3,
+                    take: 0,
                     file: Bytes::from_static(b"f"),
                     offset: 0,
                     total: filler.len() as u64,
                     done: true,
                     data: Bytes::from(filler),
+                    number: 0,
                 },
             }
             .encode(),
