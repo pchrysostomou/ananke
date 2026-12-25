@@ -186,6 +186,11 @@ workload (Raft log + MVCC versions) is write-heavy.
 - Bloom filter per SST (10 bits/key).
 - Index block with first key per data block.
 - Footer: offsets + magic + format version.
+- A start reads every table that the manifest in force lists. It drops one that is missing or
+  fails its own checks: its checksums, the order of its keys, its count. It also drops an intact
+  one that is not the table that the manifest describes: the file's size, the number of writes,
+  the first and the last key and the range of sequence numbers are compared with the table's
+  entry. Each drop is reported with its reason and counts as lost writes (D-022, D-NNN).
 
 ### 2.5 Compaction
 
