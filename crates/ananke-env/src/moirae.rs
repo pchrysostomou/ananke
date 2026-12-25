@@ -53,6 +53,7 @@
 //! | `RaftSwitchWaited`                       | `log` `ananke.raft.switch-waited`             |
 //! | `RaftSnapshotOverlapped` / `RaftSnapshotRestream` | `log` `ananke.raft.snapshot-overlapped` / `.snapshot-restream` |
 //! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
+//! | `RaftSnapshotSlotPassed`                 | `log` `ananke.raft.snapshot-slot-passed`      |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
@@ -62,6 +63,8 @@
 //! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
 //! | `RangeCollectionHeld` / `RangeCollectionReleased` | `log` `ananke.range.collection-held` / `.collection-released` |
 //! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
+//! | `AnswerReturned`                         | `log` `ananke.range.answer-returned`          |
+//! | `FrameUnrouted`                          | `log` `ananke.range.frame-unrouted`           |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
@@ -1417,6 +1420,23 @@ fn convert(
                 ("retake", Json::Bool(*retake)),
             ])),
         ),
+        // D-NNN: a slot whose stream stands still goes to one that asks.
+        TraceEvent::RaftSnapshotSlotPassed {
+            server,
+            range,
+            from,
+            by_range,
+            by,
+        } => log(
+            "ananke.raft.snapshot-slot-passed",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("from", int(*from)),
+                ("by_range", int(*by_range)),
+                ("by", int(*by)),
+            ])),
+        ),
         TraceEvent::RaftSnapshotStreams {
             server,
             range,
@@ -1612,6 +1632,36 @@ fn convert(
                 ("range", int(*range)),
                 ("term", int(*term)),
                 ("prev_index", int(*prev_index)),
+            ])),
+        ),
+        // D-230
+        TraceEvent::AnswerReturned {
+            server,
+            range,
+            to,
+            kind,
+        } => log(
+            "ananke.range.answer-returned",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+                ("kind", Json::str(kind)),
+            ])),
+        ),
+        // D-223
+        TraceEvent::FrameUnrouted {
+            server,
+            range,
+            to,
+            answer,
+        } => log(
+            "ananke.range.frame-unrouted",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+                ("answer", Json::Bool(*answer)),
             ])),
         ),
         TraceEvent::RangeSplit {
