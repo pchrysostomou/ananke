@@ -506,3 +506,31 @@ fn g_classes() {
     }
     for (class, (n, right, seeds)) in by { println!("class {n:5} ({right} that main passes) {class} {seeds:?}"); }
 }
+/// The one history whose named deed is of the node with the fault: what main names, and the range's records.
+#[test]
+fn h_seed_2080() {
+    let (f, _) = mine(2080, Some(10), true);
+    let (mut x, mut at) = (old::Checker::new(true), None);
+    for (i, r) in f.iter().enumerate() {
+        x.push(r);
+        if x.verdict().is_err() { at = Some(i); break; }
+    }
+    let at = at.unwrap();
+    println!("one: main at record {at} of {}: {}", f.len(), cut(&x.verdict().unwrap_err(), 120));
+    println!("one: bad node {}; new {:?}; new's own ends {:?}", { let mut g = Rng(2080u64.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ 0x3190); for _ in 0..13 { g.next(); } 0 }, new::all(&f).is_ok(), new::folded(&f).ends().iter().filter(|(_, e)| e.is_err()).count());
+    let TraceEvent::RaftApply { range: of, key: Some(key), .. } = &f[at].event else { panic!() };
+    let letter = |b: &Bytes| *b.last().unwrap() as char;
+    for (i, r) in f.iter().enumerate() {
+        let n = r.node.map_or(0, |n| n.get());
+        let line = match &r.event {
+            TraceEvent::NodeCrashed { .. } => "crash".to_string(),
+            TraceEvent::RangeDescriptor { range, index, generation, start, end, .. } if range == of => format!("value {index} g{generation} {}..{}", letter(start), letter(end)),
+            TraceEvent::RangeCreated { range, cause, floor_index, generation, start, end, .. } if range == of => format!("created {cause:?} {floor_index} g{generation} {}..{}", letter(start), letter(end)),
+            TraceEvent::RangeSplit { range, right, key, index } if range == of || right == of => format!("split of {range} at {index}, key {}, right {right}", letter(key)),
+            TraceEvent::RaftRecovered { range, applied, .. } if range == of => format!("recovered at {applied}"),
+            TraceEvent::RaftApply { range, index, key: k, effect, .. } if range == of && (k.is_none() || k.as_ref() == Some(key)) => format!("apply {index} {:?} {}", effect, k.as_ref().map_or('-', letter)),
+            _ => continue,
+        };
+        if i <= at + 40 { println!("one: {i} node {n} range {of}: {line}"); }
+    }
+}

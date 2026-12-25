@@ -949,6 +949,12 @@ fn a_statement_that_lands_excuses_no_span_that_is_still_wrong() {
 fn spans_are_let_go_by_the_statement_that_makes_them_right() {
     let mut records = started(b"m", 2);
     for record in &mut records {
+        if let TraceEvent::RaftRecovered {
+            range: 6, applied, ..
+        } = &mut record.event
+        {
+            *applied = 9;
+        }
         if let TraceEvent::RangeDescriptor {
             range: 6,
             index,
@@ -980,6 +986,22 @@ fn spans_are_let_go_by_the_statement_that_makes_them_right() {
     assert!(ended(&records).is_err(), "nobody has traced the split at 5");
     records.extend(split_traced());
     assert_eq!(ended(&records), Ok(()));
+}
+
+/// What a node has of a range that a split made already says nothing of its id. And a snapshot
+/// taken at the split itself is of the range that the split makes.
+#[test]
+fn an_install_of_a_range_beside_its_split_takes_no_id() {
+    let on_node_9 =
+        |floor, generation| vec![installed_as_created(9, 6, floor, b"m", b"z", generation)];
+    for more in [
+        [split_traced(), on_node_9(100, 5)],
+        [on_node_9(5, 2), split_traced()],
+    ] {
+        let records = beside_range_3(&more);
+        passes_at_every_prefix(&records);
+        assert_eq!(all(&records), Ok(()));
+    }
 }
 
 /// Check 10 takes the order of one range's writes from the log. A server that applies its log
