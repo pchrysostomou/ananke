@@ -9,12 +9,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings"
 # Sweeps run this many seeds; CI runs 100 and the nightly 10 000 (sim/lib.rs).
+failed=0
 export ANANKE_SEEDS="${ANANKE_SEEDS:-20}"
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-scripts/check-direct-io.sh
-cargo doc --workspace --no-deps --all-features
-cargo test --profile sweep --workspace --all-features --all-targets
-scripts/check-nightly-shards.sh --profile sweep
-cargo test --profile sweep --workspace --all-features --doc
+cargo fmt --all -- --check || { failed=1; echo 'gate copy: red step: cargo fmt --all -- --check'; }
+cargo clippy --workspace --all-targets --all-features -- -D warnings || { failed=1; echo 'gate copy: red step: cargo clippy --workspace --all-targets --all-features -- -D warnings'; }
+scripts/check-direct-io.sh || { failed=1; echo 'gate copy: red step: scripts/check-direct-io.sh'; }
+cargo doc --workspace --no-deps --all-features || { failed=1; echo 'gate copy: red step: cargo doc --workspace --no-deps --all-features'; }
+cargo test --profile sweep --workspace --all-features --all-targets --no-fail-fast || { failed=1; echo 'gate copy: red step: cargo test --profile sweep --workspace --all-features --all-targets'; }
+scripts/check-nightly-shards.sh --profile sweep || { failed=1; echo 'gate copy: red step: scripts/check-nightly-shards.sh --profile sweep'; }
+cargo test --profile sweep --workspace --all-features --doc --no-fail-fast || { failed=1; echo 'gate copy: red step: cargo test --profile sweep --workspace --all-features --doc'; }
+[ "$failed" -eq 0 ] || { echo "gate copy: red, and every step has run"; exit 1; }
 echo "gate: green"
