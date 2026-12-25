@@ -1382,9 +1382,15 @@ impl LostVoter {
     ///
     /// The correct node answers the chunks of the snapshot the same way, so it is fed, and its
     /// leader settles its loss (D-212): it counts for commits again, though range 0 is silent.
-    /// Both followers stay quarantined, so still no read is confirmed. The install has the leader
-    /// count node 5 able until its next answer, which comes at once, and the reads that it took
-    /// on in between are dropped there. The node before D-NNN sends the leader nothing but
+    /// Both followers stay quarantined, so still no read is confirmed.
+    ///
+    /// The leader counts node 5 able for a moment. Node 5's `Installed` names its new store, so
+    /// the leader forgets what the old one said, a zero echo among it. Node 5's first answer to
+    /// an append echoes zero again, since it is quarantined, and ends that. On seed 0 the two
+    /// answers reach node 4 9.2 ms apart. The reads that the leader took on in between are
+    /// dropped there.
+    ///
+    /// The node before D-NNN sends the leader nothing but
     /// rejections and is never fed.
     ///
     /// # Errors
@@ -1445,8 +1451,7 @@ impl LostVoter {
             return no("no read had waited on node 5 while it was silent");
         }
         let fed = self.fed();
-        // An install starts the leader's account of the follower anew, so it counts it able until
-        // its next answer to an append says that it is quarantined.
+        // From node 5's `Installed` to its first answer to an append, as the doc comment says.
         let mut able: Option<Instant> = None;
         let mut able_for = Duration::ZERO;
         for (at, record) in self.records.iter().enumerate().skip(told + 1) {

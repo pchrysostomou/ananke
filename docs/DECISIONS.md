@@ -44358,4 +44358,129 @@ Replay with `cargo test -p ananke-sim --all-features --lib raft::`.
 
 ---
 
+## D-NNN — An answer that a node has no route for goes back to where its request came from (SHARD.md §5, §8, §12; #320; amends D-180 and D-186, follows D-223; decided under the owner's delegation)
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). This is the second
+part of #320. The first is D-223.
+
+**In short.** A node sends a Raft message to a server's address, which it looks up. If it did not know the
+address, it dropped the message, also when the message was the answer to a question that the other server had
+just asked. So a new voter could ask for votes, and an older voter that had not heard of it granted one and
+threw the grant away. While range 0 had no leader to give the address, nobody was elected. Now such an answer
+goes back to the network address that the request came from. That holds for the answers to all four requests:
+a pre-vote, a vote, an append and a chunk of a snapshot.
+
+**Words.**
+
+- A node has a *route* to a server if it knows the server's address: from its own configuration file, from a
+  configuration of one of its ranges (D-223), or from range 0.
+- The *sender* of a request is the network address that its frame came from.
+- A *placeholder* stands for a range of which the node holds no replica (D-109). It rejects every append, which
+  asks the leader for a snapshot.
+- A *variant* is a known fault behind a switch. `UnroutedAnswerDropped` is the node before this decision.
+- A *plant* is a fault put into the code for one run, to see which test turns red.
+
+### The rule
+
+1. A route comes first. Only an answer for which the node has none goes back to its request's sender. Looking
+   for the route has range 0 asked for the address, as before, so later answers take the route.
+2. The sender's address is for the one answer to that one request, and only if the answer is for the server
+   that asked. No request of the node's own ever goes there. Nothing is learned from it.
+3. An answer keeps the sender of its own request while it waits: for the disk (D-026), for a core that is busy,
+   or for an install. A later request from another address changes nothing about it.
+4. The frame says which server it is for (version 2 of the frame, eight bytes more). A server drops one that is
+   for another. A frame that takes a route is what it was, byte for byte.
+5. A snapshot stream from a server without a route is answered like any other, chunk by chunk. So it takes a
+   receive slot, and gives it back when it ends. However the stream starts over (D-226), the answer goes to the
+   chunk that drew it.
+6. Each returned answer is traced: a placeholder's rejection as D-180 has it, every other one as the new
+   `AnswerReturned`.
+7. Check 25 now also fails a run in which a node dropped an answer for want of a route.
+
+**What this takes back of D-180.** D-180 sent a placeholder's rejection back and no other answer. It said that an
+acknowledgement or a chunk's answer would let the leader count as able a replica that it cannot hear from. That
+held because some answers arrived and others did not: `Installed` came through and the acknowledgements did
+not. Now all answers of a replica go the same way, so the leader counts it able exactly when it hears from it.
+D-180 also gave a stream without a route no receive slot, because nothing would have ended it. Now it ends. That
+rule went, and its variant `UnanswerableStreamTakesASlot` with it.
+
+**What this takes back of D-186.** Its rule for which ranges have a majority up named two exceptions. The second,
+a voter that has no address of another one, is gone. That was in words only: no code excused such a range, so no
+check became stricter by it.
+
+### Why the frame names its server
+
+A route is the address of one server. Range 0 gives no address to two. The sender of a frame has no such promise:
+a new server can have the address by now. Say servers 4 and 6 both stand in term T. Server 5 grants 4 its vote,
+and refuses 6, whose log lacks committed entries. The grant goes back to an address where 6 is now. A Raft
+message says who sent it and not whom it is for, so 6 would count 5's vote for itself and could lead without those
+entries. So the frame says it. The plant that has a server take another's frame fails one test
+(`a_returned_grant_elects_only_the_server_that_its_frame_names`). There, a server that stands gets its votes
+in returned frames. With frames for itself it led 69 times of 69, with frames for another server never, of 69.
+
+### Why the rest of Raft stays as it is
+
+By reading, but where a test is named:
+
+- *Leases* (D-215). A promise counts from the time that the leader wrote into the append, and the answer
+  repeats that time. The way an answer takes changes nothing about it, nor does an answer that comes late.
+- *Reads* (D-129). A follower that lost its store no longer goes silent for want of a route.
+- *Membership changes.* A new server that has no address of its leader now completes its catch-up rounds.
+  Before, the change waited for range 0.
+- *`TimeoutNow`* has no answer. Only a follower with the whole log gets it, and its configuration has every
+  voter's address (D-223).
+- *The network.* If the sender's address does not lead back, the answer is lost, as on any broken link.
+- *A node that lost its store* (D-225) now holds placeholders for its user ranges, and gets them back by
+  streams. Those streams are answered this way until it has a route.
+
+### How it is held
+
+Each clause has a test and a plant that the test fails. The runs are on GitHub.
+
+- **A voter that lags** (`sim/ranges/lags.rs`). A voter that was away while a new voter joined is asked for its
+  vote by it, while range 0 has no leader. A leader was elected on 20 of 20 seeds, after 145 to 307 ms. On the node before, nobody was, on 20 of 20 (run 51828379909).
+- **A cut** (`sim/ranges/placeholder.rs`). Node 5 can reach its leader, but it has no route to it and none to
+  range 0's leader. It sent 3 to 5 answers of a replica that it holds and 99 to 107 acknowledgements back, and
+  was fed a range's snapshot inside the cut (run 51830019692).
+- **A lost voter.** A follower's store is lost while range 0 has no leader. It is fed after 195 to 226 ms, and
+  its loss is settled after 223 to 269 ms (run 51830719766). No read is confirmed, because both followers of
+  that range have been re-seeded.
+- **Three streams** to a node with two receive slots, two of them from a leader without a route: all three are
+  fed. The node before never fed those two (the same run).
+- **One receive slot** and the same three streams: some stream waits, one of the two without a route is fed
+  first, and all three are fed.
+
+Every test name is in the tests' comments. The plants ran in runs 51831324284, 51831826609, 51831918388 and
+51836252229.
+
+### Checks that changed
+
+Three checks failed on the new node and were changed. Each is a claim about the tests, not a weaker check:
+
+- *The lost voter.* The old check said that the leader never counts node 5 able again. Now it may, for at most
+  200 ms, and only after node 5's install. The cause is in the trace of seed
+  0. Node 5's `Installed` names its new store. So the leader forgets what the old one said, a zero echo among
+  it, and counts node 5 able (`RaftProgressReset`, then `RaftReadsConfirmable`, at the same instant). Node 5's
+  first answer to an append comes 9.2 ms later. Node 5 is quarantined, so that answer echoes zero, and the leader
+  counts it out again. It drops the two reads that it had taken on in between. On seeds 0 to 19 this took 2.4 to
+  26.4 ms (run 51836976111). The 200 ms are a bound that existed already and is far above it. "No read is
+  confirmed" is asked as before.
+- *A voter that was fed while it ran* (D-223). Under `EntryLeavesOutAddresses` alone, check 25 caught 16 of 20
+  seeds, not all. On the others the voter without the address had no time to ask, and a run in which
+  no harm comes cannot be caught (run 51834309085). With `UnroutedAnswerDropped` beside it the old test keeps
+  its verdict on 20 of 20. Three other scenarios still catch the variant alone on 20 of 20.
+- *One receive slot.* The first form asked that one of node 4's two streams waits for the other. On 8 of 20
+  seeds neither did (run 51833875459). Now some stream has
+  to wait, and one of node 4's two is fed first.
+
+The pinned seed 4088 (D-222) runs with `UnroutedAnswerDropped` as well, beside the variant that D-223 gave it.
+
+### What stays open
+
+A server has to bind the address at which others reach it. If it does not, answers that go back to it are lost,
+as they were before. Phase 6 gives each peer an identity, and a returned answer then goes to that peer.
+
+---
+
 _Next entry: D-228. Add one before implementing anything not covered above._
