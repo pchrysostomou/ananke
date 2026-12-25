@@ -318,7 +318,7 @@ fn main_and_new_on_the_same_histories() {
                     full.extend(bad.iter().filter(|r| !matches!(r.event, TraceEvent::RangeIdsLeased { .. } | TraceEvent::RaftLeader { .. })).cloned());
                     let o = by_old(&full);
                     let class = match (a.is_empty(), b.is_empty()) {
-                        (false, true) => format!("LOST by {:<8} twin {:<8} all-knowing {}", folds(&a), if t.is_empty() { "passes" } else { "named" }, folds(&o)),
+                        (false, true) => format!("{}LOST by {:<8} twin {:<8} all-knowing {}", if a.iter().any(|x| x.1.contains("names right half")) { "[id named before] " } else { "" }, folds(&a), if t.is_empty() { "passes" } else { "named" }, folds(&o)),
                         (true, false) => format!("GAINED by {}", folds(&b)),
                         (true, true) => format!("neither, all-knowing {}", if o.is_empty() { "passes" } else { "names" }),
                         _ => "both".into(),
@@ -345,5 +345,22 @@ fn one_history() {
         let (bad, _) = gen_run(seed.parse().unwrap(), kind.parse().ok());
         println!("ONE {one}: old {:?}\nONE new {:?}", by_old(&bad), by_new(&bad));
         for (i, r) in bad.iter().enumerate() { println!("ONE {i} n{} {:?}", r.node.unwrap().get(), r.event); }
+    }
+}
+/// One crash between a split's durable apply and its trace, two writes of one key by the node's own statement, and the run ends.
+#[test]
+fn smallest() {
+    let one = Val { s: b'a', e: b'z', g: 1, v: vec![1, 2, 3] };
+    let (left, right) = (Val { e: b'm', g: 2, ..one.clone() }, Val { s: b'm', g: 2, ..one.clone() });
+    let said = |n: u64, ranges: Vec<u64>, run: u64| rec(n, TraceEvent::RangesRestated { ranges, run, departed: vec![] });
+    let mut r: Vec<_> = (1..=3).flat_map(|n| [made(n, 2, RangeCause::Bootstrap, None, 0, 0, &one), said(n, vec![2], n)]).collect();
+    r.push(rec(3, TraceEvent::NodeCrashed { node: NodeId::new(3) }));
+    r.extend([recovered(3, 2, 5), desc(3, 2, 5, 5, &left), recovered(3, 6, 5), desc(3, 6, 5, 5, &right), said(3, vec![2, 6], 9)]);
+    for (what, writes) in [("one write", 1), ("two writes", 2)] {
+        let mut r = r.clone();
+        for i in 0..writes { r.push(apply(3, 2, 6 + i, 2, Some(b'b'), ApplyEffect::Applied)); }
+        println!("SMALL {what}: main's whole verdict {:?}\nSMALL {what}: the new whole verdict {:?}", old::folded(&r).ended(), new::folded(&r).ended());
+        r.push(desc(1, 2, 5, 5, &left));
+        println!("SMALL {what}, then node 1 traces the split's value: the new check 10 {:?}", new::folded(&r).ended_of(new::Fold::GenerationsRise));
     }
 }
