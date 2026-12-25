@@ -523,8 +523,8 @@ impl Group {
     fn check_13(&self) -> Result<(), String> {
         let minimum = self.cores.values().next().expect("a server");
         let minimum = minimum.config().election_ticks.0;
-        let mut checker = invariants::Checker::for_membership(self.voters, minimum)
-            .with_deliveries();
+        let mut checker =
+            invariants::Checker::for_membership(self.voters, minimum).with_deliveries();
         let traced = self.tracers.iter().zip(&self.events);
         checker.extend(traced.map(|(&id, event)| invariants::Traced::new(Some(id), event)));
         checker.incoming_voters()
