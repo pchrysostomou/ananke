@@ -1720,6 +1720,8 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     let coverage = std::sync::Mutex::new(Coverage::default());
     // D-216: how often the checks that can have nothing to judge had something.
     let judged = std::sync::Mutex::new(Judged::default());
+    // D-NNN: how long the nodes hold a core for an install.
+    let install_holds = std::sync::Mutex::new(Vec::new());
     let verdicts = sweep(seeds, |seed| {
         let report = correct(seed);
         let had = invariants::judged(&report.records);
@@ -1735,7 +1737,11 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
             .and_then(|()| report.right_half_held())
             .and_then(|()| report.writes_keep_their_seq())
             .and_then(|()| report.sends_back_to_a_refuser().map(|_| ()))
-            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts));
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
+            // D-NNN: and every install that replaced a replica had held its core from its decision.
+            .and_then(|()| report.install_holds_have_their_start());
+        let held = report.install_holds();
+        tally(&install_holds).extend(held.into_iter().map(|hold| (hold, seed)));
         let mut mine = Coverage::default();
         mine.add(&report);
         tally(&coverage).merge(mine);
@@ -1744,6 +1750,10 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         }
         outcome
     });
+    println!(
+        "{}",
+        raft::holds_of_a_sweep("node", &install_holds.into_inner().expect("the holds"))
+    );
     let coverage = coverage.into_inner().expect("the coverage");
     let (median_lag, per_range_median) = medians(&coverage.lags_by_range);
     let worst_range_lag = per_range_median.values().copied().max();

@@ -1443,6 +1443,7 @@ New events:
 | `RangeDescriptorRead` | a leader answered a `DescribeRange` of an operator or a move's driver (Q31), which it refuses for no change | `range`, `index`, `lease`, `applied`, `generation`, `voters` |
 | `RangeCollectionHeld` | a node holds the core of its own replica, which it is about to delete on such an answer (§7, step 5; D-166) | `range` |
 | `RangeCollectionReleased` | the node let that hold go with nothing deleted, because something had changed since the answer or because the mark or the deletion failed (D-166). A deletion's `RangeRemoved` ends it otherwise, or the stop of the node: at a crash, or on an error, such as a deletion that quiesces the engine | `range` |
+| `RaftSnapshotHeld` | a node holds the core of its own replica for a live install of the range, traced in the step that takes the hold (§11, D-066; D-NNN) | `server`, `range` |
 | `RaftFenced` | a leader put a fence behind a follower's loss (RAFT.md §1, D-212) | `range`, `term`, `follower`, `index` |
 | `RaftReseedSettled` | a re-seeded replica took its leader's word that its loss is settled, once for a store (RAFT.md §1, D-212) | `range`, `term` |
 | `RaftMatchStarted` | a leader's `matched` for a follower rose for the first time under the store incarnation the follower's answer carried: the first rise after the leader recorded that incarnation, whether as its first record or by a change (D-042) | `range`, `follower`, `incarnation`, `matched` |
@@ -1853,8 +1854,10 @@ the membership scenario, which is the one with servers outside a configuration. 
 sharded sweep has such replicas by design, so the check also skips, per (range, server):
 one that its configuration in force leaves out and that knows that entry to be committed
 (D-213); a placeholder, from its `RangeReplicaCreated` to its `RangeCreated`; one
-stalled at a merge, from its `RangeMergeStalled`; one whose node holds its core to delete
-it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to
+stalled at a merge, from its `RangeMergeStalled`; one whose node holds its core for a live
+install, from its `RaftSnapshotHeld` to its restatement at the switch or to its
+`RaftSnapshotReleased`, where a hold longer than ten maximum election timeouts is a gap itself,
+however it ends (D-091, D-134, D-NNN); one whose node holds its core to delete it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to
 its `RangeCollectionReleased`, where its clock goes on without that time, if the node ends the
 hold within three minimum election timeouts of its clock (D-166); and one after its
 `RangeRemoved`. A longer hold excuses nothing, nor does one that a crash cuts, and a second one

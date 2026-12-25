@@ -731,9 +731,14 @@ ends no incarnation — a live install replaces the range's replica in place and
 manifest switch, and that range's core takes no input and no tick across it (D-066;
 PROPOSED D-083). A held core has no election timer to fire, so the bound is not asked of
 that replica across the hold either, fenced at both ends by named events — it opens on the
-install's decision and closes on the restored replica's restatement — and of that replica
-alone, the node's other ranges keeping their timers and being measured (PROPOSED D-091,
-seeds 272 and 516). A node also holds a replica of its own that it is about to delete
+install's decision, where the node traces `RaftSnapshotHeld`, and closes on the restored
+replica's restatement or, where nothing was switched, on its `RaftSnapshotReleased` — and of
+that replica alone, the node's other ranges keeping their timers and being measured (PROPOSED
+D-091, seeds 272 and 516; D-134). A crash inside the hold is no gap. The hold itself is asked for
+its length instead: one that lasts longer than ten maximum election timeouts of its node's
+clock fails the check, whether the switch, a release, a crash or the end of the run ends it.
+And a hold that begins after a release, before the replica has campaigned, voted or heard its
+leader, is left out only by the record at its end (D-NNN). A node also holds a replica of its own that it is about to delete
 (SHARD.md §7, step 5), and the bound is not asked of that one from its
 `RangeCollectionHeld` on, if the node ends the hold within three minimum election timeouts of
 its clock. Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its

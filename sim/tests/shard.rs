@@ -81,6 +81,10 @@ struct Seen {
     /// split had applied by then, and whether its key was outside its range by then
     /// (PROPOSED D-137).
     retries_answered: Vec<(&'static str, bool, bool)>,
+    /// The holds of a core for an install (D-NNN).
+    install_holds: Vec<raft::InstallHold>,
+    /// The first install whose hold has no record where it began (D-NNN).
+    install_unstarted: Option<String>,
     /// The askers refused `NoRangeId` that stopped with no answer, asked of or not (D-143).
     retries_unanswered: usize,
     /// Those of them that stopped before their window closed, in words: none, an asker refused
@@ -363,6 +367,8 @@ fn seen_of(seed: u64) -> Seen {
             .iter()
             .map(|retried| retried.took(report.last_fault_healed))
             .collect(),
+        install_holds: report.checked.install_holds(),
+        install_unstarted: report.checked.install_holds_have_their_start().err(),
         retries_unanswered: report
             .driver
             .retried
@@ -676,6 +682,17 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         retries.iter().max(),
         seen.iter().map(|s| s.retries_unanswered).sum::<usize>(),
     );
+    // D-NNN: how long the nodes hold a core for an install, against the timer check's own bound.
+    let holds: Vec<(raft::InstallHold, u64)> = (0u64..)
+        .zip(&seen)
+        .flat_map(|(seed, s)| s.install_holds.iter().map(move |hold| (*hold, seed)))
+        .collect();
+    println!("{}", raft::holds_of_a_sweep("shard", &holds));
+    let unstarted: Vec<&String> = seen
+        .iter()
+        .filter_map(|s| s.install_unstarted.as_ref())
+        .collect();
+    assert!(unstarted.is_empty(), "{unstarted:?}");
     // D-NNN: a change of the range's voters refuses a retry and ends by itself.
     let changing: Vec<usize> = seen
         .iter()
