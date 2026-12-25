@@ -42628,12 +42628,12 @@ group needed this follower, and nothing was committed any more
    there, it empties the directory in front of the first chunk. If that fails, it stages nothing and has the
    leader start over.
 6. **A slot on a node remembers the term of its leader**, also while nothing is staged in it. A leader of a
-   later term gets the slot of an earlier leader of its range.
+   later term that finds every slot taken gets the slot of an earlier leader of its range.
 
 The one-group server had the first half of rule 5 already. Its first chunk always sweeps the staging directory
 (`Assembler::on_chunk`), and so does its start, unless an install was finished there. It has not the second
-half: where a deletion fails, it stages the chunk all the same (`Assembler::abandon`). Rule 6 is nothing to it. It
-holds one stream, and a chunk of any other one takes its place.
+half: where a deletion fails, it stages the chunk all the same (`Assembler::abandon`). Rule 6 is nothing to it.
+It holds one stream, and a chunk of any other one takes its place.
 
 ### Why rule 5: a follower that restarts
 
@@ -42677,22 +42677,21 @@ node knew no term for it, and the slot gave way to nobody. This order held both 
 3. A crashes. Leader B is elected for both ranges, and streams them.
 4. B is told to wait, each time it asks. The node gets no snapshot of any range until it starts anew.
 
-The second review of this decision found that by a test ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766)). No sweep
-has failed by it. A part of it is older: a chunk of a snapshot at another index made a stream begin again before this
-decision as well, and the slot was lost in the same way. Now the slot keeps the term of the last chunk that came
-for it, whatever becomes of the chunk.
+The second review of this decision found that by a test ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766)). No sweep has failed by it. A part of it
+is older: a chunk of a snapshot at another index made a stream begin again before this decision as well, and the
+slot was lost in the same way. Now the slot keeps the term of the last chunk that came for it, whatever becomes
+of the chunk.
 
-If B has nothing to stream, because the follower can go on from B's log, no chunk comes and A's slot stays taken.
-RAFT.md §1 says that the node ends such an assembly when it learns of the new leader. No code does that, neither
-before this decision nor now.
+B takes A's slot only where every slot is taken. If another one is free, or if B has nothing to stream, because
+the follower can go on from B's log, A's slot stays taken. RAFT.md §1 says that the node ends such an assembly
+when it learns of the new leader. No code does that, neither before this decision nor now.
 
 ### What holds each rule
 
-Each line of the rules was taken out alone, on the final code. The plants of rules 1 to 4 are in
-[51811887697](https://github.com/pchrysostomou/ananke/actions/runs/51811887697), those of rule 5 in
-[51811380035](https://github.com/pchrysostomou/ananke/actions/runs/51811380035). Those of rule 6, and the two lines that the second
-review found without a test, are in [51823854914](https://github.com/pchrysostomou/ananke/actions/runs/51823854914): `Overlaps` in rule 3, and a last
-chunk in rule 5. That run has all earlier plants in the files that rule 6 touches once more.
+Each line of the rules was taken out alone, on the final code. The plants of rules 1 to 4 are in [51811887697](https://github.com/pchrysostomou/ananke/actions/runs/51811887697),
+those of rule 5 in [51811380035](https://github.com/pchrysostomou/ananke/actions/runs/51811380035). Those of rule 6, and the two lines that the second review found without a
+test, are in [51823854914](https://github.com/pchrysostomou/ananke/actions/runs/51823854914): `Overlaps` in rule 3, and a last chunk in rule 5. That run has all earlier plants in
+the files that rule 6 touches once more. Three more, which the third review asked for, are in [51835766950](https://github.com/pchrysostomou/ananke/actions/runs/51835766950).
 
 | Taken out | A test that turns red |
 |---|---|
@@ -42711,15 +42710,16 @@ chunk in rule 5. That run has all earlier plants in the files that rule 6 touche
 | **5.** nothing is emptied in front of the first chunk | `a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key` |
 | nothing is emptied where a stream's last chunk begins the assembly | `no_assembly_begins_beside_a_file_of_an_older_stream` |
 | the node forgets what may lie there, at four places, each alone | `no_assembly_begins_beside_a_file_of_an_older_stream` |
-| an assembly begins in the middle of a file | `a_chunk_from_the_middle_of_a_file_begins_no_assembly` |
+| an assembly begins in the middle of a file: with any chunk, or with a stream's last one alone | `a_chunk_from_the_middle_of_a_file_begins_no_assembly` |
 | the node looks where nothing can lie, or a start-over empties nothing | `an_assembly_looks_only_where_something_can_lie` |
 | **6.** the slot forgets its leader's term: always, where another stream's chunk comes, or where rule 5 refuses one | `a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader` |
 | `StreamOfNoTake` remembers it too, so it is not the node of before | the same |
+| the slot keeps the term of its first chunk, or of the last one that was staged | `a_slot_has_the_term_of_the_last_chunk_that_came_for_it` |
 | **The size:** 2^40 is cut, or such a file is not refused | `a_size_of_two_to_the_fortieth_is_not_encoded`; `a_checkpoint_with_a_table_that_no_frame_can_name_is_not_streamed` |
 
-That is 43 plants, with the one of both checks below, and 42 are caught. One shows nowhere: the node's leader
-leaves the take out of its list of running streams. Only the comparison of rule 4 reads that list, and it leaves the
-take out itself.
+That is 46 plants, with the one of both checks below, and 45 are caught. One shows nowhere: the node's leader
+leaves the take out of its list of running streams. Only the comparison of rule 4 reads that list, and it leaves
+the take out itself.
 
 The tests of the repair are in `crates/ananke-raft/tests/retaken.rs` and `tests/node.rs`, and in
 `crates/ananke-shard/src/install/tests/takes.rs`. What they try, with the counts of the final code:
@@ -42777,20 +42777,17 @@ the variant are those of the tree before this decision, byte for byte, on every 
 | re-seed behind a split, in front of one, and on a node that replays its log | 3,000 | 3,000 | 0 |
 | quorum: blocked, open, early, and on the node | 4,000 | 4,000 | 0 |
 
-The four of one group move behind a new take within a stream: the leader drops an answer to its older stream, which
-it took for one to the newer. In the other kinds rule 5 moves most, since nodes restart
-there. The first record that differs shows it. In 512 of the node's 536, in 209 of the 215 sharded runs and in all
-461 of the re-seed it is a step that comes later with the rule. By reading, a directory is emptied first, but for a few
-in which the leader drops an answer as on one group. In 24 of the node's and in 4 of the sharded the follower
-starts over, where it went on before. In two sharded runs, 235 and 525, it is another record. The sweeps of 1,000 seeds are green with the
-rule (below).
+The four of one group move behind a new take within a stream: the leader drops an answer to its older stream,
+which it took for one to the newer. In the other kinds rule 5 moves most, since nodes restart there. The first
+record that differs shows it. In 512 of the node's 536, in 209 of the 215 sharded runs and in all 461 of the
+re-seed it is a step that comes later with the rule. By reading, a directory is emptied first, but for a few in
+which the leader drops an answer as on one group. In 24 of the node's and in 4 of the sharded the follower
+starts over, where it went on before. In two sharded runs, 235 and 525, it is another record. The sweeps of
+1,000 seeds are green with the rule (below).
 
-Rule 6 came after this table. It moves none of the 16,000 runs of these 16 kinds, so its test alone holds it. And with
-`StreamOfNoTake` each of them is still the run of main, byte for byte
-([51826378651](https://github.com/pchrysostomou/ananke/actions/runs/51826378651) and
-[51831061371](https://github.com/pchrysostomou/ananke/actions/runs/51831061371), against main in
-[51826391275](https://github.com/pchrysostomou/ananke/actions/runs/51826391275) and the branch without rule 6 in
-[51826408163](https://github.com/pchrysostomou/ananke/actions/runs/51826408163)).
+Rule 6 came after this table. It moves none of the 16,000 runs of these 16 kinds, so its test alone holds it.
+And with `StreamOfNoTake` each of them is still the run of main, byte for byte ([51826378651](https://github.com/pchrysostomou/ananke/actions/runs/51826378651) and [51831061371](https://github.com/pchrysostomou/ananke/actions/runs/51831061371),
+against main in [51826391275](https://github.com/pchrysostomou/ananke/actions/runs/51826391275) and the branch without rule 6 in [51826408163](https://github.com/pchrysostomou/ananke/actions/runs/51826408163)).
 
 The pinned hash of the studio's seed 42 is another one, because the studio now shows the take. No record of
 that run moved.
@@ -42823,20 +42820,19 @@ the runs of before.
 
 ### The gate, and the runs that are red
 
-With rule 6, and with main merged, the gate at 20 seeds is green: 1,517 tests, with clippy, the documentation and
-the list of the nightly's shards ([51824142641](https://github.com/pchrysostomou/ananke/actions/runs/51824142641)). The
-premerge at 1,000 seeds is green too, 25 of 25 jobs, and no other pinned seed moved
-([51826319324](https://github.com/pchrysostomou/ananke/actions/runs/51826319324)). Both were green before rule 6 as well
-([51811431385](https://github.com/pchrysostomou/ananke/actions/runs/51811431385),
+With rule 6, and with main merged, the gate at 20 seeds is green: 1,517 tests, with clippy, the documentation
+and the list of the nightly's shards ([51824142641](https://github.com/pchrysostomou/ananke/actions/runs/51824142641)). The premerge at 1,000 seeds is green too, 25 of 25 jobs,
+and no other pinned seed moved ([51826319324](https://github.com/pchrysostomou/ananke/actions/runs/51826319324)). Both were green before rule 6 as well ([51811431385](https://github.com/pchrysostomou/ananke/actions/runs/51811431385),
 [51811453754](https://github.com/pchrysostomou/ananke/actions/runs/51811453754)).
 
 Seven of the linked runs are red on GitHub. Only the first of them shows a fault of the code as it stood then:
 
-- [51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766) is the second review's. Its three red
-  cases are what the review found: rule 6, and the two lines that had no test.
-- [51823854914](https://github.com/pchrysostomou/ananke/actions/runs/51823854914) has the plants of rule 6 and the earlier
-  ones beside it. Two of its 34 jobs are red: the plant that shows nowhere, and one that was put at a wrong place and
-  did not compile. That one is caught in [51826364440](https://github.com/pchrysostomou/ananke/actions/runs/51826364440).
+- [51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766) is the second review's. It shows the fault that rule 6 repairs in a green case, `probes on the
+  final code`, which prints what the next leader hears. Its three red cases are the two lines that had no test,
+  and a shorter form of the repair, with which a variant was no longer caught.
+- [51823854914](https://github.com/pchrysostomou/ananke/actions/runs/51823854914) has the plants of rule 6 and the earlier ones beside it. Two of its 34 jobs are red: the plant
+  that shows nowhere, and one that was put at a wrong place and did not compile. That one is caught in
+  [51826364440](https://github.com/pchrysostomou/ananke/actions/runs/51826364440).
 - [51811887697](https://github.com/pchrysostomou/ananke/actions/runs/51811887697) has the plants of rules 1 to 4. Two of its 29 jobs are
   red. One is the plant that shows nowhere. The other one did not compile. It was written anew and is caught in
   [51814110289](https://github.com/pchrysostomou/ananke/actions/runs/51814110289).
@@ -42851,8 +42847,8 @@ Seven of the linked runs are red on GitHub. Only the first of them shows a fault
   five tests of the table above are red in it, and no other. Seed 1684 had been settled before.
 
 Seed 21's table is from an older head. Its tree has a simulator that can hold a server still, which this change
-does not bring, and lines that print. Since then the one-group server has changed in one way: it builds what an answer sends back in one
-place, where it did so in several.
+does not bring, and lines that print. Since then the one-group server has changed in one way: it builds what an
+answer sends back in one place, where it did so in several.
 
 ### Not chosen
 
@@ -42861,8 +42857,10 @@ place, where it did so in several.
 - **A field of its own in the frame.** It is simpler to read. But every run with a stream would move, and
   every pinned seed with it.
 - **To let the follower give up after some chunks that do not fit.** It ends the endless stream of seed 21, but
-  files of two takes would still go into one store. It would also let go of a stream that a slow network repeats.
-- **The engine's check alone** (#383). It would refuse the mixed store, by reading. The endless stream would stay.
+  files of two takes would still go into one store. It would also let go of a stream that a slow network
+  repeats.
+- **The engine's check alone** (#383). It would refuse the mixed store, by reading. The endless stream would
+  stay.
 
 ### What stays open
 
@@ -42871,10 +42869,11 @@ place, where it did so in several.
   no harm to a stream.
 - Points 1 and 3 of #373: a node asks for one more take while one is in flight, and the one-group server can
   empty the version that has just ended.
-- The slot of a leader that is gone, on a range whose next leader streams nothing (above).
-- If the last chunk of a stream cannot be written, the follower has the leader start over. But it answers the next
-  chunk `Installed`, and nothing is installed. That is older than this decision, and the second review found it
-  ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766)).
+- The slot of a leader that is gone, on a range whose next leader streams nothing, or finds another slot free
+  (above).
+- If the last chunk of a stream cannot be written, the follower has the leader start over. But it answers the
+  next chunk `Installed`, and nothing is installed. That is older than this decision, and the second review
+  found it ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766)).
 - Two builds in one cluster, and a file of 2^40 bytes, are by reading. The crash while a directory is emptied is
   a test that deletes the first files itself.
 

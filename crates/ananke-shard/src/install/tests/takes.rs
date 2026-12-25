@@ -557,7 +557,7 @@ fn a_chunk_from_the_middle_of_a_file_begins_no_assembly() {
         let (mut receiver, _to, _local, answered) = task_on(&env, R2, &[range()]).await;
         let dir = receiver.plan.staging(R2, FOLLOWER);
         let mut seen = Vec::new();
-        for offset in [700, 0, 700] {
+        for (offset, done) in [(700, false), (700, true), (0, false), (700, false)] {
             let chunk = Message::InstallSnapshot {
                 term: AT.1,
                 last_index: AT.0,
@@ -566,7 +566,7 @@ fn a_chunk_from_the_middle_of_a_file_begins_no_assembly() {
                 file: Bytes::from_static(b"000001.sst"),
                 offset,
                 total: 2000,
-                done: false,
+                done,
                 data: Bytes::from(vec![b'x'; 700]),
             };
             receiver.chunk(R2, FOLLOWER, chunk).await;
@@ -580,7 +580,10 @@ fn a_chunk_from_the_middle_of_a_file_begins_no_assembly() {
         seen
     });
     let (restart, more) = (SnapshotStatus::Restart, SnapshotStatus::More);
-    assert_eq!(seen, [(restart, 0, 0), (more, 700, 1), (more, 1400, 1)]);
+    // The second one is the stream's last chunk.
+    let refused = [(restart, 0, 0); 2];
+    assert_eq!(seen[..2], refused);
+    assert_eq!(seen[2..], [(more, 700, 1), (more, 1400, 1)]);
 }
 
 /// The first chunk of the file `file` in the stream of the take numbered `take`, from a leader at
