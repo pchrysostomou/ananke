@@ -45564,9 +45564,8 @@ heard is read off the clients' own records and not off the history, which leaves
 leader proposed. The reading is the one of D-222, which both scenarios now share (`raft::heard`).
 
 **What it can no longer see.** A range that answers its reads, was asked for no write in the first 1.5 s,
-and then needs up to 2 s for the first one. Of 20,000 runs of the node's sweep 9 have a range whose first
-write came back later than 1.5 s after the heal, and only on such runs can the rule say anything ([run](https://github.com/pchrysostomou/ananke/actions/runs/51856082704)).
-A range that was asked sooner is judged from the heal, as before. #397 named two traps:
+and then needs up to 2 s for the first one. A range that was asked sooner is judged from the heal, as
+before. #397 named two traps:
 
 - *A range that nobody writes to is no longer judged.* One whose first write comes late is judged by its
   answers until then: if it is silent too, it fails. One that gets no write before the run ends is asked
@@ -45579,7 +45578,9 @@ the 2 s as its clients took to ask it. A range that heard a write 0.2 s after th
 and completed one at 2.14 s would have passed.
 
 The node's sweep prints the ranges that are judged so and fails if there are more than two and one in
-2,000 seeds. MEASURED
+2,000 seeds. Over seeds 0 to 9,999 there is one, on seed 4377. Five more ranges completed their first
+write later than 1.5 s after the heal there, and three did before D-231. All nine were asked for it no
+sooner than 1.47 s after the heal, and answered within 35 ms ([run](https://github.com/pchrysostomou/ananke/actions/runs/51856082704)).
 
 **The tests, and the break that each one catches.**
 
