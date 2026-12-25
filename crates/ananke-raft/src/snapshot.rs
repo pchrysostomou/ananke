@@ -17,7 +17,10 @@
 //! in the order the checkpoint directory lists them. [`Sender`] is the leader's
 //! bookkeeping: one chunk outstanding, the receiver's acknowledgement naming the
 //! next byte it wants, so a resend after loss resumes from the last acknowledged
-//! offset of the last file rather than from zero (RAFT.md §1). [`Assembler`] is the
+//! offset of the last file rather than from zero (RAFT.md §1). Each chunk has a
+//! number, and an acknowledgement names the number of the chunk that it answers, so
+//! the stream makes one step for one answer, and none for a copy of it or for an old
+//! one ([`Sender::asks`], D-NNN). [`Assembler`] is the
 //! receiver's: chunks land in the staging directory, a well-known path under the
 //! server's data directory, and the streamed `CURRENT` is held aside in memory so
 //! the staging directory is never a complete store while the stream runs. The

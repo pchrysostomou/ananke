@@ -392,9 +392,11 @@ const STREAM_RESTARTS: u32 = 2;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counted {
     /// Resends of the chunk outstanding on this stream, which [`CHUNK_RESENDS`]
-    /// bounds. Any answer at all clears it: that bound is for a receiver gone silent,
-    /// and a receiver that answers is not silent. An answer counts from when it reaches
-    /// the node, not from when this task reads it (`answered_in`, PROPOSED D-127).
+    /// bounds. Any answer that asks something of the stream clears it: that bound is for a
+    /// receiver gone silent, and a receiver that answers is not silent. A copy of an answer, or
+    /// an old one, says nothing of the receiver now ([`Sender::asks`], D-NNN). An answer counts
+    /// from when it reaches the node, not from when this task reads it (`answered_in`,
+    /// PROPOSED D-127).
     resends: u32,
     /// How many times this stream has been restarted from its first byte at a
     /// receiver's ask, which [`STREAM_RESTARTS`] bounds. Cap-waits are not counted

@@ -1076,7 +1076,9 @@ pub enum TraceEvent {
         install: bool,
     },
     /// A snapshot stream was resumed (RAFT.md §1): the sender re-sent from the last
-    /// acknowledged offset of the last file after loss, rather than from zero.
+    /// acknowledged offset of the last file after loss, rather than from zero. Or it went back to
+    /// an earlier place, which its receiver named because it had started over.
+    // D-NNN: the node traces a step back too.
     RaftSnapshotResumed {
         /// The sending server.
         server: u64,

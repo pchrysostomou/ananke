@@ -347,13 +347,21 @@ that take, once it has led for two minimum election timeouts (D-030); a follower
 needs a snapshot before one exists gets one taken on demand.
 
 `InstallSnapshot` streams the checkpoint's files in order, in chunks of
-`snapshot_chunk` bytes, each chunk naming the take, the file, its offset and the total,
-with one chunk outstanding per stream (D-030, D-226). The receiver's acknowledgement names the next
-byte it wants, and a chunk unanswered for half a minimum election timeout is resent
-from there, so a resend after loss resumes from the last acknowledged offset of the
+`snapshot_chunk` bytes, each chunk naming the take, the file, its offset, the total and its
+own number, with one chunk outstanding per stream (D-030, D-226, D-NNN). The receiver's
+acknowledgement names the next byte it wants and the number of the chunk that it answers.
+The leader sends one chunk for each step: onward, where an answer to a chunk sent since the
+stream last went back names a later place, and back, where the answer to the chunk
+outstanding names an earlier one, since that receiver has started over. A copy of an answer,
+or an old one, asks for nothing: no chunk is sent for it, and it is no sign of life (D-NNN).
+A chunk unanswered for half a minimum election timeout is resent, under the number that it
+has, so a resend after loss resumes from the last acknowledged offset of the
 last file rather than from zero. Eight resends give the stream up; a receiver that asks
 to start over has the stream restarted from its first byte, twice, and at the third
-such ask the leader counts the checkpoint as unusable. A stream's identity is its
+such ask the leader counts the checkpoint as unusable; one ask counts once, however many
+copies of it come (D-NNN). The receiver stages a chunk only where it stands, at the next byte
+of the file in progress or at the start of one that it lacks, and answers any other with that
+place (D-NNN). A stream's identity is its
 sender, the leader's term, the snapshot's last index and term, and the number of the
 take. A change of any of them, a new leader's stream included, starts the receiver's
 staging over (D-030, D-226). The take belongs to it because two takes at one index and
@@ -1259,6 +1267,7 @@ no known-buggy variant: its crash test,
 | `LateTicksAfterMessages` | §1: an append of the core's own term or of a later one waits for the ticks of a late loop (D-215); the variant's loop draws by lot which goes first, both servers as built before. It is a rule of the two loops, and the core ignores the variant | promises are kept (§2), and linearizability: a follower votes within a promise that counted old ticks, and a read by the old leader's lease misses a write. Where the follower stood still, 420 and 347 of 1 000 seeds on one group, and 502 and 334 on the node. Where its disk was slow, 404 and 187 on one group. The node's loop does not wait for its disk | a follower that is late for 80 to 90 ms while a heartbeat waits for it, and the leader cut off with a reading client once it has the answer: `lease::late_voter` |
 | `AnswerToAnEarlierTermCounts` | §1: a leader takes nothing from an answer to an append of an earlier term (D-215); the variant takes it for an answer to its present office, the core as built before | linearizability: the lease lasts about as long as the leader's last process was up, and a read by it misses a write, on 866 of 1 000 seeds on one group and on 876 on the node; and a new group commits nothing, on every seed of both | a leader whose process and clock start again while a heartbeat is under way, and which is cut off with a reading client once it has that heartbeat's answer: `lease::earlier_office`. A new group with one server down, whose first append comes when its leader leads for the second time: `lease::late_first_append` |
 | `StreamOfNoTake` | §1: a snapshot stream is known by its take as well (D-226); the variant's chunks and answers name no take, both servers as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: a follower that holds a part of an older take installs a store without its user keys, or asks for a file that is gone for ever. The sweeps do not see it: 0 of 10,000 seeds of the one-group sweep met the endless stream, and seed 21 does where servers stand still for up to 400 ms | two takes at one index and term with a flush or a compaction between them, and a follower that holds a part of the first |
+| `AnswersEveryCopy` | §1: a snapshot stream sends one chunk for each step, and an answer is known by the chunk that it answers (D-NNN); the variant's chunks have no number, its leader sends a chunk for every answer that comes, and its node stages a chunk wherever that belongs, both servers as built before | tests of the snapshot path on both servers, `crates/ananke-raft/tests/retaken.rs` and `crates/ananke-shard/src/install/tests/steps.rs`: one copy of one answer makes every further chunk go twice, an old answer takes the stream back, and three copies of one ask to start over end it. It breaks no check of the sweeps, which ran on it until then: it costs messages | a network that doubles an answer or holds one back |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's
