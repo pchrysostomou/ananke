@@ -44456,25 +44456,30 @@ The three old behaviours are variants of the core: `ConfirmedReadWaitsForSuccess
 its seed was found (`raft_as_found`).
 
 The random schedules of the cores catch the first two on each of twenty seeds
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51838860120)). A read waits on 505 of 6,000 schedules with three voters and on 892 with
-five. A joint entry goes in beside an open fence on 128 and on 216. They weigh 12.8 and 12.9 CPU
-seconds and run the same seeds at every tier ([two machines](https://github.com/pchrysostomou/ananke/actions/runs/51839253281)). The third came once in two and a
-half million worlds of a harness that is not in the repository (#377). That world, number
-51000155309, fails check 13 on this core with the third variant on, and passes without it, whatever
-the other two are ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837610565)).
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51838860120)).
+A read waits on 505 of 6,000 schedules with three voters and on 892 with five. A joint entry goes in
+beside an open fence on 128 and on 216. The two tests weigh 12.8 and 12.9 CPU seconds and run the same
+seeds at every tier
+([two machines](https://github.com/pchrysostomou/ananke/actions/runs/51839253281)).
+
+The third came once in two and a half million worlds of a harness that is not in the repository
+(#377). That world, number 51000155309, fails check 13 on this core with the third variant on, and
+passes without it, whatever the other two are
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51837610565)).
 
 ### What the rules move
 
-Every sweep and every shape ran on 1,000 seeds, once for each set of the three rules
+77 sweeps and shapes ran on 1,000 seeds, once for each set of the three rules
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51835591324)), and on the tree before them
-([one](https://github.com/pchrysostomou/ananke/actions/runs/51837099917), [two](https://github.com/pchrysostomou/ananke/actions/runs/51840028953)).
+([one](https://github.com/pchrysostomou/ananke/actions/runs/51837099917),
+[two](https://github.com/pchrysostomou/ananke/actions/runs/51837072317)).
 
 - **With the three variants on each run is the one from before, record for record.** So a pin that
   runs as its seed was found has its mechanism.
 - **Rule 1 moves nearly every sweep of whole servers.** All 1,000 runs of the sharded sweep, of the
   node under the Raft sweep's arms and of one group move, 710 and 997 of the two membership scenarios,
   and 656 of the restarts of many ranges. No run of the splits, of the leases and of the servers that
-  are left out moves, and none of 20 of D-211's 29 shapes.
+  are left out moves, and of 20 of D-211's 29 shapes none does.
 - **Rules 2 and 3 move no run of whole servers.** They act in the harnesses that step the cores. Rule 2
   moves 323 and 483 of 1,000 seeds of the two worlds that change, at 20 schedules a seed. Rule 3 moves
   272 and 256 of 1,000 seeds of D-211's walks, at ten walks a seed.
