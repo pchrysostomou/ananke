@@ -39,8 +39,11 @@ const FOURTH: u64 = FIRST_RANGE + RANGES - 1;
 const LONGER: Duration = Duration::from_secs(2);
 /// For so long after the cut a run waits for its ranges.
 const WATCHED: Duration = Duration::from_secs(10);
-/// On the correct node the third range is back so soon after the cut.
-pub const SOON: Duration = Duration::from_secs(2);
+/// On the correct node the third range is back so soon after the cut. The cut has lasted longer
+/// than a slot may stand still, so its leader gets one the first time it asks. What takes time is
+/// the way to that, one stream and the install: 130 to 329 ms on a thousand seeds. A slot may stand
+/// still for half a second, so a node that counts from the end of the cut is too late.
+pub const SOON: Duration = Duration::from_millis(500);
 
 /// What becomes of the two ranges whose streams have the slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,42 +205,41 @@ impl Third {
         self.after().iter().filter(of_the_third).count()
     }
 
-    /// The verdict on the correct node: the third range is back within [`SOON`], by the slot of one
-    /// of the two where these have left. Where they stay, they are back too in the end. And the
-    /// whole run is sound. How long after the cut the last of these ranges was back.
+    /// The verdict on the correct node. Where the two ranges have left, the third one is back within
+    /// [`SOON`], by the slot of one of them. Where they stay, all three are back within twice that:
+    /// one of them has to wait until another's stream is over. And the whole run is sound. How long
+    /// after the cut the last of these ranges was back.
     ///
     /// # Errors
     ///
     /// What the run violates.
     pub fn check(&self) -> Result<Duration, String> {
-        let Self {
-            seed, third, held, ..
-        } = self;
-        let back = self.back(*third);
-        let Some(mut last) = back.filter(|back| *back <= SOON) else {
-            let waits = self.waits();
-            return Err(format!(
-                "seed {seed}: range {third} is not back {SOON:?} after the cut, but {back:?}, and \
-                 its leader was told {waits} times to wait"
-            ));
+        let (seed, held) = (self.seed, self.held);
+        let (ranges, soon, taken_on) = match self.fate {
+            Fate::Leave => (vec![self.third], SOON, held.len()),
+            Fate::Stay => (USERS.to_vec(), SOON * 2, 0),
         };
-        let taken_on = match self.fate {
-            Fate::Leave if self.passed() == 0 => {
-                return Err(format!(
-                    "seed {seed}: range {third} came back without a slot of {held:?}"
-                ));
-            }
-            Fate::Leave => held.len(),
-            Fate::Stay => {
-                for range in held {
-                    let back = self.back(*range);
-                    let lost = || format!("seed {seed}: range {range} did not come back");
-                    last = last.max(back.ok_or_else(lost)?);
+        let mut last = Duration::ZERO;
+        for range in ranges {
+            match self.back(range) {
+                Some(back) if back <= soon => last = last.max(back),
+                back => {
+                    return Err(format!(
+                        "seed {seed}: range {range} is not back {soon:?} after the cut, but \
+                         {back:?}; range {}'s leader was told {} times to wait",
+                        self.third,
+                        self.waits()
+                    ));
                 }
-                0
             }
-        };
-        sound(*seed, &self.records, taken_on).map(|()| last)
+        }
+        if self.fate == Fate::Leave && self.passed() == 0 {
+            let third = self.third;
+            return Err(format!(
+                "seed {seed}: range {third} came back without a slot of {held:?}"
+            ));
+        }
+        sound(seed, &self.records, taken_on).map(|()| last)
     }
 
     /// The fault of the node before: the third range's leader asks for a slot for as long as the

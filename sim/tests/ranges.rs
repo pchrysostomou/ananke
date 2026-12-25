@@ -1970,7 +1970,8 @@ fn a_range_stays_out_of_a_node_that_keeps_every_slot_for_ranges_that_left_it() {
         slots::third(seed, kept, Fate::Leave)?.kept_out()
     });
     println!(
-        "ranges: a third range for two slots, StuckSlotIsKept, on {} seeds, least and most a seed:          told to wait {:?} times and never back",
+        "ranges: a third range for two slots, StuckSlotIsKept, on {} seeds, least and most a seed: \
+         told to wait {:?} times and never back",
         waits.len(),
         spread(&waits, |waits| *waits as u64),
     );

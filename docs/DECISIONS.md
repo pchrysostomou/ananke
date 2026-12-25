@@ -44952,7 +44952,8 @@ Each time the node traces `RaftSnapshotSlotPassed`, with the stream that lost th
 - **A timer for each slot.** It would free slots that nobody asks for, and move every run.
 - **To count from the last chunk that was heard.** The leader of case 3 is heard all the time.
 - **To give each pass of a stream a count of its own**, so that a leader that begins again after a cut need not come
-  as far as before. OPEN: how often a sweep hands over such a slot.
+  as far as before. That is the smaller form of rule 2, and it was not needed: one run of the node sweep's thousand
+  lost the slot of a stream that its leader was still sending.
 
 ### What changed in the documents
 
@@ -44992,9 +44993,39 @@ No test held the removal before this decision (1,042 tests).
 
 ### The runs that show it, and what moved
 
-OPEN: the scenario of #395 with its three arms, and that of #394. OPEN: how many runs of the node sweep, the
-sharded sweep and the re-seed runs move at 1,000 seeds, how often a slot changes hands and how often the stream
-that had it goes on, and the longest time without a range before and after.
+**The case of #395** (`sim/ranges/slots.rs`). Node 3 has lost its store, takes in two snapshots at once and is to get
+three ranges back. Streams of two of them get the slots, and node 3 is cut off. The two ranges leave it meanwhile. After
+the cut the leader of the third one asks.
+
+| Node 3 | Seeds | The third range |
+|---|---|---|
+| as decided here | 1,000 | back on every seed, 130 to 329 ms after the cut |
+| `StuckSlotIsKept` | 100 | never back in 10 s, on every seed. Its leader is told to wait 180 to 189 times |
+| as decided here, and nobody leaves | 100 | all three back on every seed, the last one 452 to 688 ms after the cut |
+
+([51855567654](https://github.com/pchrysostomou/ananke/actions/runs/51855567654).) The test asks for the third range within 500 ms. A slot may stand still for just so long, and the
+cut has lasted longer than that, so the slot has to go at the first ask.
+
+The case of #394 is a test on the real task and no run. A run of it needs a leader that has compacted its log and a next
+one that has not, so a set-up of its own.
+
+**What moved.** Each run once with the rule and once under `StuckSlotIsKept`, by the hash of its trace, 1,000 seeds of
+each sweep ([head](https://github.com/pchrysostomou/ananke/actions/runs/51854267223), [base](https://github.com/pchrysostomou/ananke/actions/runs/51853038327)):
+
+| Sweep | The variant is the base | Moved by the rule | Slots that changed hands | Longest time from a range's first answer to its install, now and before |
+|---|---|---|---|---|
+| node | 1,000 | 5 | 6 | 21.2 s, 21.2 s |
+| sharded | 1,000 | 0 | 0 | 7.6 s, 7.6 s |
+| re-seed | 1,000 | 0 | 0 | 1.5 s, 1.5 s |
+| re-seed, node started again | 1,000 | 0 | 0 | 7.2 s, 7.2 s |
+| split of a replayed range | 1,000 | 0 | 0 | 1.0 s, 1.0 s |
+| quorum on the node | 1,000 | 0 | 0 | 0.05 s, 0.05 s |
+
+In one of the thousand runs of the node sweep a slot went although the stream's leader was still sending it: twice, on
+seed 80. Every range of that run that a snapshot was begun for was installed by its end. On seed 650 a leader had given its
+stream up and began it again later. OPEN: at the end of that run two ranges that had been answered have no install, and
+in the run before none; why. The sweeps do not show that a range comes back sooner. The case above does. Since runs move,
+`StuckSlotIsKept` stays in the set of faults that the as-found node has.
 
 ### What is not covered
 
