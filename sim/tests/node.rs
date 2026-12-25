@@ -8591,7 +8591,8 @@ fn older_table(report: &raft::Report) -> Option<OlderTable> {
 /// The mechanism of seed 1684's pin: an install of the snapshot `(node, range, index)` puts down the
 /// table of the one at `older`, after its leader had taken the snapshot at `index` `takes` times into
 /// one directory. Check 24 names the run, and without the record in which the node says what it holds
-/// nothing but this variant's load does. `(term, keys)` are in check 24's words.
+/// nothing but this variant's load does, on a seed that has one (`load`), and nothing at all on one
+/// that has none. `(term, keys)` are in check 24's words.
 // D-216
 // D-221
 // D-231: the number of takes is each pin's own.
@@ -8600,6 +8601,7 @@ fn check_24_names_an_older_table(
     (node, range, index): (u64, u64, u64),
     (older, takes): (u64, usize),
     (term, keys): (u64, u64),
+    load: bool,
 ) {
     let seed = report.seed;
     let shape = older_table(report)
@@ -8626,18 +8628,22 @@ fn check_24_names_an_older_table(
     );
     println!("seed {seed}: {why}");
 
-    // Without the record in which the node says what it holds, the read bound speaks, as the
-    // variant's load: the clients' writes complete, and the correct node passes the seed (below).
-    // Without the records of that too, the run passes every check.
+    // Without the record in which the node says what it holds, no check sees the older table. On a
+    // seed with a load the read bound speaks, as the variant's load: the clients' writes complete,
+    // and the correct node passes the seed (below). Without the records of that too, the run passes
+    // every check.
     report.records.remove(shape.installed);
-    let load = report.check().expect_err("a node fails on the read bound");
-    assert!(
-        read_bound_is_the_variants_load(report, &load),
-        "another check sees seed {seed}: {load}"
-    );
-    report
-        .records
-        .retain(|record| !matches!(record.event, TraceEvent::RaftServerFailed { .. }));
+    let bound = report.check().err();
+    assert_eq!(bound.is_some(), load, "seed {seed}: {bound:?}");
+    if let Some(bound) = bound {
+        assert!(
+            read_bound_is_the_variants_load(report, &bound),
+            "another check sees seed {seed}: {bound}"
+        );
+        report
+            .records
+            .retain(|record| !matches!(record.event, TraceEvent::RaftServerFailed { .. }));
+    }
     report
         .check()
         .unwrap_or_else(|violation| panic!("another check sees seed {seed}: {violation}"));
@@ -8691,8 +8697,9 @@ fn check_24_names_an_older_table(
 /// `StreamOfNoTake` alone no install of seed 1684 holds an older table, which is asserted, so what
 /// D-231 changed is off in the pin's run too. Beside it stands the lowest of seeds 0 to 4999 with the
 /// mechanism on the cores as they stand, seed 1314: node 3 takes range 2's snapshot at 38 seventy
-/// times into the one directory, and node 2 installs the table of the one at 27. The others are
-/// 1368, 1977 and 3622, with ten takes or more each; none has two.
+/// times into the one directory, and node 2 installs the table of the one at 27. No node fails on the
+/// read bound there, so without the one record the run passes every check, as seed 3478's did. The
+/// others are 1368, 1977 and 3622, with ten takes or more each; none has two.
 // D-216
 // D-221: from seed 3478, on the node as it stood.
 // D-226: run as found; the situation asserted absent from the node as it stands.
@@ -8793,10 +8800,10 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
             .unwrap_or_else(|violation| panic!("seed {SEED}, {who} compares: {violation}"));
     }
 
-    check_24_names_an_older_table(&mut report, (3, 3, 227), (209, 2), (13, 2));
+    check_24_names_an_older_table(&mut report, (3, 3, 227), (209, 2), (13, 2), true);
     // D-231: the mechanism on the cores as they stand, where the first seed has it no more.
     let mut beside = over(BESIDE, shared, |_| EngineVariant::OpenIgnoresEntry);
-    check_24_names_an_older_table(&mut beside, (2, 2, 38), (27, 70), (6, 2));
+    check_24_names_an_older_table(&mut beside, (2, 2, 38), (27, 70), (6, 2), false);
     let moved = older_table(&over(SEED, shared, |_| EngineVariant::OpenIgnoresEntry));
     assert!(
         moved.is_none(),
