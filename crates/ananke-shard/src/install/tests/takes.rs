@@ -492,7 +492,7 @@ fn an_installed_answer_ends_the_stream_whichever_take_it_names() {
         for named in TAKES.map(take_mark).into_iter().chain([0]) {
             leader.open(R2, FOLLOWER, AT.0, AT.1).await;
             assert!(leader.sending.contains_key(&(R2, FOLLOWER)), "a stream");
-            let answer = snapshot::installed(AT.1, (AT.0, AT.1, named));
+            let answer = snapshot::installed(AT.1, (AT.0, AT.1, named, 0));
             leader.response(R2, FOLLOWER, answer).await;
             ended.push(!leader.sending.contains_key(&(R2, FOLLOWER)));
         }
@@ -524,7 +524,7 @@ fn no_refusal_of_another_take_moves_or_ends_a_stream() {
         arriving(&env, &sent).await;
         let mut seen = Vec::new();
         for number in TAKES {
-            let named = (AT.0, AT.1, take_mark(number));
+            let named = (AT.0, AT.1, take_mark(number), 0);
             for answer in [
                 snapshot::ack(AT.1, named, Bytes::new(), 0),
                 snapshot::start_over(AT.1, named),
@@ -824,7 +824,7 @@ fn an_answer_to_another_take_does_not_keep_a_stream_alive() {
                 env.clock().sleep(leader.chunk_timeout()).await;
                 leader.due().await;
                 if answered {
-                    let named = (AT.0, AT.1, take_mark(TAKES[0]));
+                    let named = (AT.0, AT.1, take_mark(TAKES[0]), 0);
                     let answer = snapshot::ack(AT.1, named, Bytes::new(), 0);
                     leader.response(R2, FOLLOWER, answer).await;
                 }

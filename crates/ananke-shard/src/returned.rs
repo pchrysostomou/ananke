@@ -317,8 +317,8 @@ mod tests {
                 term: 3,
                 granted: true,
             },
-            installed(3, (11, 2, 0)),
-            waiting(3, (11, 2, 0)),
+            installed(3, (11, 2, 0, 0)),
+            waiting(3, (11, 2, 0, 0)),
             Message::AppendEntriesResponse {
                 term: 3,
                 success: true,
@@ -352,7 +352,7 @@ mod tests {
                 last_term: 2,
                 transfer: false,
             },
-            waiting(3, (11, 2, 0)),
+            waiting(3, (11, 2, 0, 0)),
         ] {
             let taken = Taken::append(RANGE, LEADER, Some(address(4)), &message);
             assert!(taken.is_none(), "{message:?}");

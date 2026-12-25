@@ -1860,7 +1860,7 @@ mod tests {
     // D-226: a stream is known by its take as well.
     #[test]
     fn every_answer_echoes_its_streams_identity() {
-        let at: Echoed = (30, 2, 7, 0);
+        let at: Echoed = (30, 2, 7, 5);
         let place = (Bytes::from_static(b"000001.sst"), 512);
         for (answer, says) in [
             (ack(4, at, place.0, place.1), SnapshotStatus::More),
@@ -1875,13 +1875,25 @@ mod tests {
                 last_term,
                 take,
                 status,
+                answers,
                 ..
             } = answer
             else {
                 unreachable!("an answer to a chunk")
             };
             assert_eq!((term, status), (4, says));
-            assert_eq!((last_index, last_term, take), at, "{says:?}");
+            // D-NNN: and the number of its chunk, but for `Installed`, which is true whichever
+            // chunk it came to.
+            let number = if says == SnapshotStatus::Installed {
+                0
+            } else {
+                5
+            };
+            assert_eq!(
+                (last_index, last_term, take, answers),
+                (at.0, at.1, at.2, number),
+                "{says:?}"
+            );
         }
     }
 

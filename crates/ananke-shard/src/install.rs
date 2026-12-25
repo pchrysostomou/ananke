@@ -4192,7 +4192,7 @@ pub(crate) mod tests {
         }
         assert_eq!(counted.restarts, 0);
         assert!(matches!(
-            refusal(SnapshotStatus::Overlaps, 4, (40, 3, TAKE)),
+            refusal(SnapshotStatus::Overlaps, 4, (40, 3, TAKE, 0)),
             Message::InstallSnapshotResponse {
                 status: SnapshotStatus::Overlaps,
                 take: TAKE,
@@ -5446,7 +5446,7 @@ pub(crate) mod tests {
             tagged.frame.message
         );
         assert!(
-            queued(ServerId(1), R2, &snapshot::waiting(2, (30, 2, TAKE))).is_none(),
+            queued(ServerId(1), R2, &snapshot::waiting(2, (30, 2, TAKE, 0))).is_none(),
             "an answer is not a chunk, and is not answered"
         );
     }
@@ -5571,7 +5571,7 @@ pub(crate) mod tests {
             task.snaps.push(SnapJob::Response {
                 range: R2,
                 from: FOLLOWER,
-                message: snapshot::ack(2, (30, 2, 1), Bytes::new(), 0),
+                message: snapshot::ack(2, (30, 2, 1, 0), Bytes::new(), 0),
             });
             task.due().await;
             let out = &task.sending[&(R2, FOLLOWER)];
