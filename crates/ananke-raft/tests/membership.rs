@@ -1709,6 +1709,260 @@ fn a_change_asked_again_appends_a_no_op_only_when_taken_on_anew() {
     invariants::commit_majority(&group.events, 3).unwrap();
 }
 
+/// Servers 1 to 3, and 4 and 5 beside them, on cores that wait for the host to say where a
+/// server is that joins. Server 1 leads.
+// D-223: a configuration carries its voters' addresses.
+fn group_that_is_told() -> Group {
+    let told = RaftConfig {
+        host_tells_addresses: true,
+        ..config(Variant::Correct)
+    };
+    let three: &[u64] = &[1, 2, 3];
+    let members = [(1, three), (2, three), (3, three), (4, &[]), (5, &[])];
+    let mut group = Group::with_config(&members, &told);
+    group.elect(s(1));
+    group.settle();
+    group.apply_committed(s(1));
+    group
+}
+
+/// The addresses of servers 4 and 5 that are in `of`. Nobody has a record of the others.
+fn addresses(of: &[u64]) -> BTreeMap<ServerId, Bytes> {
+    let recorded = of.iter().filter(|n| **n > 3);
+    recorded
+        .map(|&n| (s(n), Bytes::from(format!("10.0.0.{n}:7000"))))
+        .collect()
+}
+
+/// Has `leader` take on `voters`. The servers that join, `joins`, catch up, and the leader
+/// waits: it has no joint entry until it has been told of each. Then its heartbeats and what
+/// follows from them go between the servers that `reaches` names.
+// D-223: a configuration carries its voters' addresses.
+fn change_told(
+    group: &mut Group,
+    leader: u64,
+    voters: &[u64],
+    joins: &[u64],
+    reaches: impl Fn(u64) -> bool,
+) {
+    let before = group.membership(s(leader)).clone();
+    let outputs = group.step(s(leader), Input::Change(ids(voters)));
+    assert!(!rejected(&outputs), "{voters:?}: the change was accepted");
+    group.settle();
+    group.tick(s(leader), 4);
+    group.settle();
+    for &n in joins {
+        let last = group.rounds(n).last().copied();
+        assert!(last.is_some_and(|(_, _, done)| done), "{n} caught up");
+    }
+    assert_eq!(group.membership(s(leader)), &before, "the entry waits");
+    let core = group.cores.get_mut(&s(leader)).expect("the leader");
+    assert_eq!(core.addresses_wanted().collect::<Vec<_>>(), ids(joins));
+    for &n in joins {
+        core.tell_address(s(n), addresses(&[n]).remove(&s(n)));
+    }
+    // One that the change does not add is not kept.
+    core.tell_address(s(9), Some(Bytes::from_static(b"10.0.0.9:7000")));
+    assert_eq!(core.addresses_wanted().count(), 0);
+    group.tick(s(leader), 4);
+    group.settle_where(|from, to, _| reaches(from.0) && reaches(to.0));
+}
+
+/// A leader of {1, 2, 3} takes 4 on, later 5, and then has 2 and 3 back. Each joint entry waits
+/// for the word on every server that joins, and the word that nobody has a record of 2 and 3
+/// is one. The joint entry and `C_new` carry each address, on every server that has them, and
+/// `C_new` takes them from the joint entry. A voter that leaves takes its address along, and
+/// with no address left the configuration is the one of a group without any.
+// D-223: a configuration carries its voters' addresses.
+#[test]
+fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
+    type Servers = &'static [u64];
+    let mut group = group_that_is_told();
+    assert_eq!(group.cores[&s(1)].addresses_wanted().count(), 0);
+    let changes: [(Servers, Servers, Servers, Servers); 3] = [
+        (&[1, 2, 4], &[4], &[4], &[4]),
+        (&[1, 4, 5], &[5], &[4, 5], &[4, 5]),
+        (&[1, 2, 3], &[2, 3], &[4, 5], &[]),
+    ];
+    for (voters, joins, in_joint, in_new) in changes {
+        change_told(&mut group, 1, voters, joins, |_| true);
+        group.apply_committed(s(1));
+        for &n in voters {
+            let log = group.cores[&s(n)].log().iter();
+            let configurations: Vec<&Configuration> = log
+                .filter_map(|entry| match &entry.payload {
+                    Payload::Config(config) => Some(config),
+                    _ => None,
+                })
+                .collect();
+            let [.., joint, last] = configurations[..] else {
+                panic!("{voters:?}: server {n} has no joint entry and `C_new`");
+            };
+            let named = format!("{voters:?}: server {n}");
+            assert_eq!(joint.new_voters, Some(ids(voters)), "{named}");
+            assert_eq!(joint.addresses, addresses(in_joint), "{named}");
+            assert_eq!(last.voters, ids(voters), "{named}");
+            assert_eq!(last.addresses, addresses(in_new), "{named}");
+            assert_eq!(group.membership(s(n)), last, "{named}");
+        }
+    }
+    assert_eq!(group.membership(s(1)), &Configuration::of(&ids(&[1, 2, 3])));
+}
+
+/// A server that had caught up and fell behind while its leader waited for the word on it does
+/// not come into force at its first answer (thesis §4.2.1).
+///
+/// Leader 1 takes on 4 and 5 for 2 and 3. Both catch up, and only the word on 4 stays away. In
+/// the wait 4 hears nothing, and the range takes eight writes. With the word both have one round
+/// more to run, to the eighth write. Server 5 ends its round at its next answer, and that brings
+/// no joint entry. The first answer of 4 acknowledges one write of the eight and brings none
+/// either. The entry goes out once 4 has them all.
+// D-223: a configuration carries its voters' addresses.
+#[test]
+fn a_learner_that_fell_behind_in_the_wait_for_its_address_catches_up_again() {
+    let mut group = group_that_is_told();
+    let before = group.membership(s(1)).clone();
+    let tell = |group: &mut Group, n: u64| {
+        let leader = group.cores.get_mut(&s(1)).expect("the leader");
+        leader.tell_address(s(n), addresses(&[n]).remove(&s(n)));
+    };
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 4, 5])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let noop = group.cores[&s(1)].last_index();
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    for n in [4, 5] {
+        assert_eq!(group.rounds(n), [(0, noop, true)], "{n} caught up");
+    }
+    tell(&mut group, 5);
+    for value in 0..8 {
+        group.step(s(1), Input::Propose(Bytes::from(vec![value])));
+    }
+    let without_4 = |from: ServerId, to: ServerId, _: &Message| from != s(4) && to != s(4);
+    group.settle_where(without_4);
+    tell(&mut group, 4);
+
+    let last = group.cores[&s(1)].last_index();
+    assert_eq!(last, noop + 8);
+    group.tick(s(1), 4);
+    group.settle_where(without_4);
+    // The whole configuration: 1, 2, 3 and 5 could take the change to its end without 4.
+    assert_eq!(group.membership(s(1)), &before, "4 has not answered");
+    assert_eq!(group.rounds(5), [(0, noop, true), (noop, last, true)]);
+
+    let first = std::cell::Cell::new(true);
+    group.settle_where(|from, to, _| from == s(4) || to == s(4) && first.replace(false));
+    assert_eq!(group.cores[&s(4)].last_index(), noop + 1, "one write of 8");
+    assert_eq!(group.membership(s(1)), &before, "4 is seven writes behind");
+    assert_eq!(group.rounds(4), [(0, noop, true)], "its round goes on");
+
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    assert_eq!(group.rounds(4), [(0, noop, true), (noop, last, true)]);
+    assert_eq!(group.membership(s(1)).voters, ids(&[1, 4, 5]));
+    assert_eq!(group.membership(s(1)).addresses, addresses(&[4, 5]));
+    group.check_13().unwrap();
+}
+
+/// A change that waits for the word on a server that joins refuses every other change, also one
+/// that only removes a voter, and the range counts as one that changes, which is what a split is
+/// refused under (`Raft::changing`). The same change is not refused, and a write commits. The
+/// wait ends with the lead: server 2 takes it over and brings another change to its end, though
+/// nobody has said a word about the server that was to join.
+// D-223: a configuration carries its voters' addresses.
+#[test]
+fn a_change_that_waits_for_an_address_refuses_every_other_until_the_lead_moves() {
+    let mut group = group_that_is_told();
+    let before = group.membership(s(1)).clone();
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    assert!(!rejected(&outputs), "the change was accepted");
+    let noop = group.cores[&s(1)].last_index();
+    group.settle();
+    group.tick(s(1), 4);
+    group.settle();
+    assert_eq!(group.rounds(4), [(0, noop, true)], "4 caught up");
+
+    let others: [&[u64]; 4] = [&[1, 2], &[1, 2, 5], &[1, 2, 3], &[1, 2, 3, 4]];
+    for other in others {
+        let outputs = group.step(s(1), Input::Change(ids(other)));
+        assert!(rejected(&outputs), "{other:?} was let in");
+    }
+    assert!(group.cores[&s(1)].changing(), "a split would be let in");
+    let outputs = group.step(s(1), Input::Change(ids(&[1, 2, 4])));
+    assert!(!rejected(&outputs), "the change under way");
+    group.step(s(1), Input::Propose(Bytes::from_static(b"in the wait")));
+    group.settle();
+    assert_eq!(group.commit(s(1)), noop + 1, "the write commits");
+    assert_eq!(group.membership(s(1)), &before, "the entry waits");
+
+    group.step(s(1), Input::Transfer(s(2)));
+    group.settle();
+    assert_eq!(group.cores[&s(2)].role(), Role::Leader, "the lead moved");
+    assert!(group.cores[&s(1)].change_in_flight().is_none());
+    group.apply_committed(s(2));
+    let outputs = group.step(s(2), Input::Change(ids(&[1, 2])));
+    assert!(!rejected(&outputs), "another change is let in");
+    group.settle();
+    group.tick(s(2), 4);
+    group.settle();
+    for n in [1, 2] {
+        assert_eq!(group.membership(s(n)), &Configuration::of(&ids(&[1, 2])));
+    }
+    invariants::all(&group.events).unwrap();
+}
+
+/// A joint entry that is taken back takes its addresses along, and the ones of the
+/// configuration before it are in force again.
+///
+/// Servers 1, 2 and 4 are the voters, and 4's address is in force. Server 1 appends the joint
+/// entry for {1, 4, 5}, which reaches server 5 alone. Servers 2 and 4 hear no more of server 1
+/// and elect server 2, whose log takes the entry back on server 1. Server 2 makes the change
+/// again. It asks for itself where server 5 is, and its entries carry both addresses.
+// D-223: a configuration carries its voters' addresses.
+#[test]
+fn a_joint_entry_that_is_taken_back_leaves_the_addresses_in_force_before_it() {
+    let mut group = group_that_is_told();
+    change_told(&mut group, 1, &[1, 2, 4], &[4], |_| true);
+    group.apply_committed(s(1));
+    let in_force = group.membership(s(1)).clone();
+    assert_eq!(in_force.addresses, addresses(&[4]));
+
+    change_told(&mut group, 1, &[1, 4, 5], &[5], |n| n == 1 || n == 5);
+    for n in [1, 5] {
+        let joint = group.membership(s(n));
+        assert_eq!(joint.new_voters, Some(ids(&[1, 4, 5])), "server {n}");
+        assert_eq!(joint.addresses, addresses(&[4, 5]), "server {n}");
+    }
+    group.inbox.clear();
+    group.tick(s(4), 10);
+    group.inbox.clear();
+    for _ in 0..200 {
+        if group.cores[&s(2)].role() == Role::Leader {
+            break;
+        }
+        group.tick(s(2), 1);
+        group.settle_where(|from, to, _| [2, 4].contains(&from.0) && [2, 4].contains(&to.0));
+    }
+    assert_eq!(group.cores[&s(2)].role(), Role::Leader);
+    assert!(group.membership(s(1)).new_voters.is_some(), "still there");
+
+    group.inbox.clear();
+    group.tick(s(2), 4);
+    group.settle();
+    for n in [1, 2, 4] {
+        assert_eq!(group.membership(s(n)), &in_force, "server {n}");
+    }
+    group.apply_committed(s(2));
+    change_told(&mut group, 2, &[1, 4, 5], &[5], |_| true);
+    for n in [1, 4, 5] {
+        let last = group.membership(s(n));
+        assert_eq!((&last.voters, &last.new_voters), (&ids(&[1, 4, 5]), &None));
+        assert_eq!(last.addresses, addresses(&[4, 5]), "server {n}");
+    }
+}
+
 /// The early joint entry (`RaftConfig::joint_before_caught_up`), on and off. The leader
 /// of {1, 2, 3} is asked to add 4, whose log is empty. On, the step that accepts the
 /// change appends the joint entry and nothing before it, and the change completes with no
@@ -2192,7 +2446,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
     let joint = Configuration {
         voters: ids(&[1, 2, 3]),
         new_voters: Some(ids(&[1, 2, 3, 4, 5])),
-        learners: Vec::new(),
+        ..Configuration::default()
     };
     let outputs = follower.step(Input::Message {
         from: s(1),
@@ -2261,7 +2515,7 @@ fn a_restart_restores_the_latest_configuration_entry_from_the_log() {
     let joint = Configuration {
         voters: ids(&[1, 2, 3]),
         new_voters: Some(ids(&[1, 2, 3, 4, 5])),
-        learners: Vec::new(),
+        ..Configuration::default()
     };
     let restored = Raft::restore(
         s(2),
