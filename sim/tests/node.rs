@@ -80,6 +80,7 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection;
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
+use ananke_sim::split::crash::crash_splitting;
 use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
     VariantOutcome, assert_decided, lease, node_as_found, raft_as_found, ranges_as_found, seeds,
@@ -2585,8 +2586,9 @@ fn routing_variant_on(name: &str, variants: &[RangeVariant], seeds: u64) -> Vec<
             misapplied,
             splits: raft::splits_of(&report.records).applied,
             resumed: report.splits.from_restarted_done,
+            // D-224: with what waited until the run's end.
             tripped: invariants::folded(&report.records)
-                .verdicts()
+                .ends()
                 .into_iter()
                 .filter_map(|(fold, verdict)| verdict.is_err().then_some(fold))
                 .collect(),
@@ -3530,10 +3532,9 @@ fn node_records(seed: u64, taken: &[RangeVariant]) -> Vec<TraceRecord> {
 /// variants"), each fed in chunks against its fold over the whole prefix; and no fold
 /// that stops a run trips ([`Fold::VERDICT`]), which the correct node's sweep asserts
 /// of the checker's one verdict on every seed. Check 7 runs here and under every pair
-/// below; no variant of Stage C's §10 set trips it, and it is asserted against
-/// `SplitNotAtomicWithDescriptor` in Stage D, which builds that variant (SHARD.md §12)
-/// — `AnyFreshNodeBootstraps`, D-096's instrument, trips it on the membership scenario
-/// below.
+/// below; no variant of Stage C's §10 set trips it. `SplitNotAtomicWithDescriptor` does, on a
+/// crash at a split's apply, and `AnyFreshNodeBootstraps`, D-096's instrument, on the
+/// membership scenario, both below.
 ///
 /// **Check 8** runs here and under every pair below too, its clauses a fold each
 /// (D-107, D-116, D-128). Its install clause trips on no run of the correct node; its
@@ -4520,7 +4521,7 @@ fn the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_blo
 /// among its voters (D-096): a second value at index 0 of every range. Measured: every
 /// seed (D-096: 1 000 of 1 000), so asserted on every compared seed. This is check 7
 /// seen to trip under the test, by D-096's instrument; §12 asserts check 7 against
-/// `SplitNotAtomicWithDescriptor`, Stage D's (above). The pair's correct half is the
+/// `SplitNotAtomicWithDescriptor` (below, D-181). The pair's correct half is the
 /// correct membership node on the same seeds, compared fold by fold too, on which no
 /// fold trips.
 ///
@@ -4703,6 +4704,73 @@ fn the_range_layers_folds_agree_one_by_one_and_check_14_trips_under_collection_a
             );
         }
     }
+}
+
+/// Checks 7, 8 and 9 against `SplitNotAtomicWithDescriptor` (SHARD.md §12) on shape (iii) of
+/// `sim/split.rs`, where node 4 crashes after the first of the two batches in which the variant
+/// applies a split, the one with P's applied index. Without the second one node 4 comes back with
+/// P past the split and with its old span, and with no right half. Check 7 trips on the first and
+/// check 8 on the second, both at that start. Node 4 leads P then and takes a write to a key of
+/// the right half from a client with the route from before the split. Check 9 trips at its apply.
+///
+/// Whether the second batch is on the disk at the crash is the disk's draw. The three trip
+/// together on 990 of seeds 0 to 999, on 98 of the first hundred and on each of the first twenty,
+/// so they are asserted at every tier (D-061), and on the other seeds nothing trips. The pair's
+/// correct half is the correct node on the same shape, which trips no fold.
+// D-181
+#[test]
+fn the_range_layers_folds_agree_one_by_one_and_checks_7_8_and_9_trip_under_split_not_atomic() {
+    let compared = range_folds_compared();
+    let correct = range_folds_for_moves(
+        "the correct node on a crash at its apply of a split",
+        compared,
+        |seed| crash_splitting(seed, RangeVariants::correct()).records,
+    );
+    for (seed, outcome) in correct.iter().enumerate() {
+        assert!(
+            outcome.split && outcome.tripped.is_empty(),
+            "seed {seed}: the correct node tripped {:?}",
+            outcome.tripped
+        );
+    }
+    let two = RangeVariants::of(&[RangeVariant::SplitNotAtomicWithDescriptor]);
+    let found = range_folds_for_moves(
+        "SplitNotAtomicWithDescriptor on the same crash",
+        compared,
+        |seed| crash_splitting(seed, two).records,
+    );
+    let words = BTreeMap::from([
+        (
+            Fold::DescriptorAgreement,
+            ["node Some(4)'s replica of range 2 was restated at", "Held"],
+        ),
+        (
+            Fold::RightHalf,
+            [
+                "node 4 is a voter of range 2's configuration at its split",
+                "at its restatement it holds no replica of the right half",
+            ],
+        ),
+        (
+            Fold::ServingWithinSpan,
+            ["server 4 applied index", "(SHARD.md §3, at apply)"],
+        ),
+    ]);
+    let caught = found.iter().filter(|seed| !seed.tripped.is_empty());
+    for outcome in caught.clone() {
+        assert!(
+            outcome.tripped.keys().eq(words.keys())
+                && words
+                    .iter()
+                    .all(|(fold, of)| of.iter().all(|of| outcome.tripped[fold].contains(of))),
+            "SplitNotAtomicWithDescriptor tripped other folds, or in other words: {:?}",
+            outcome.tripped
+        );
+    }
+    assert!(
+        caught.count() > 0,
+        "node 4 had the second batch at each crash of {compared} compared seeds"
+    );
 }
 
 /// A pin of check 8's right half's clause: (seed, node, parent, the split's index, the right half).
@@ -11223,7 +11291,27 @@ fn the_early_joint_move_is_caught(seed: u64, compare: bool) -> Result<(), String
         RangeVariants::of(&[RangeVariant::JointBeforeCaughtUp]),
     );
     asked_for(system, &run, &[&[1, 2, 4]])?;
-    let words = caught_first(system, &run, 13, &took_node_4_on(&run))?;
+    // D-223: this joint entry comes before the leader has asked range 0 where node 4 is, so it
+    // carries no address, and the leader's first request to node 4 has no route. Check 25 names
+    // that. The range layer's checks are read first, so check 13 is asked for its own verdict,
+    // which is also the first of the Raft checks'. A correct leader makes the entry at an
+    // answer of node 4's, for which it needed the address.
+    let unrouted = format!(
+        "server {} has no address of server 4, a voter of range {FIRST_RANGE}: ",
+        run.leader
+    );
+    caught_first(system, &run, 25, &unrouted)?;
+    let raft = run.raft_checks();
+    let words = match (raft.verdict(), raft.incoming_voters()) {
+        (Err(first), Err(words)) if first == words && words.starts_with(&took_node_4_on(&run)) => {
+            words
+        }
+        other => {
+            return Err(format!(
+                "seed {seed}: under {system} the Raft checks and check 13 said {other:?}"
+            ));
+        }
+    };
     if !words.ends_with(" without a completed catch-up round") {
         return Err(format!("seed {seed}: node 4 had a round: {words}"));
     }
@@ -11319,11 +11407,12 @@ struct HeldArms {
 /// collects its replica on the leader's answer (D-166). `RemoveBeforeCaughtUp` removes
 /// node 3 first: check 15 sees the two voters it leaves, and the same write waits for the
 /// stayer. `JointBeforeCaughtUp` takes node 4 on with no learner's round: check 13 sees that
-/// at the joint entry, and the write waits for the stayer again, since the hold keeps X's
-/// snapshot from node 4. `PlaceholderAcknowledges` has node 4 acknowledge what it does not
-/// hold: the write is answered, and checks 3 and 13 see why it should not have been. On the
-/// seeds the tier compares, every arm compares every fold of the range layer at eight
-/// prefixes, and every arm but the removal-first one the Raft checks too.
+/// at the joint entry, check 25 sees that the entry has no address of node 4, and the write
+/// waits for the stayer again, since the hold keeps X's snapshot from node 4.
+/// `PlaceholderAcknowledges` has node 4 acknowledge what it does not hold: the write is
+/// answered, and checks 3 and 13 see why it should not have been. On the seeds the tier
+/// compares, every arm compares every fold of the range layer at eight prefixes, and every
+/// arm but the removal-first one the Raft checks too.
 // D-168
 // D-169: the arm of `JointBeforeCaughtUp`.
 // D-170: the arm of `PlaceholderAcknowledges`.
@@ -11387,8 +11476,9 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         both_ways(arms.iter().map(|arm| arm.removal_first))
     );
     println!(
-        "move (a): JointBeforeCaughtUp: check 13, an unanswered write, and both a snapshot frame of \
-         X dropped and an append of X delivered toward node 4 in the hold on {seeds} seeds"
+        "move (a): JointBeforeCaughtUp: checks 13 and 25, an unanswered write, and both a \
+         snapshot frame of X dropped and an append of X delivered toward node 4 in the hold on \
+         {seeds} seeds"
     );
     println!(
         "move (a): PlaceholderAcknowledges: checks 3 and 13 and an answered write on {seeds} \
@@ -11445,8 +11535,9 @@ fn an_unsynced_removal_is_undone_or_not(
          removed"
     );
     let caught = window.back.then_some((Fold::RemovalDurability, &words[..]));
+    // D-224: with what waited until the run's end.
     let said: Vec<(Fold, String)> = invariants::folded_for_moves(&run.records)
-        .verdicts()
+        .ends()
         .into_iter()
         .filter_map(|(fold, verdict)| verdict.err().map(|words| (fold, words)))
         .collect();
