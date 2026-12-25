@@ -13,7 +13,8 @@
 //! share the servers' socket. [`invariants`] are the four log properties of Figure 3
 //! and three folds of the rules behind them, over trace events. [`node`] runs a core
 //! under the `Environment` as the `raft`, `net` and `apply` tasks, joined by
-//! [`queue`]s; the sweep and the linearizability checker live in `sim/`.
+//! [`queue`]s, and [`ticker`] says when such a server steps its ticks; the sweep and the
+//! linearizability checker live in `sim/`.
 //!
 //! # Fault-model tests
 //!
@@ -31,7 +32,44 @@ pub mod node;
 pub mod queue;
 pub mod snapshot;
 pub mod store;
+pub mod ticker;
 pub mod types;
+
+/// Trial only.
+pub mod trial {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static KIND: AtomicU64 = AtomicU64::new(0);
+    static ARG: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static INSTALLS: Cell<u64> = const { Cell::new(0) };
+        static CHUNKS: Cell<u64> = const { Cell::new(0) };
+    }
+    /// Chooses the broken server.
+    pub fn set(kind: u64, arg: u64) {
+        KIND.store(kind, Ordering::SeqCst);
+        ARG.store(arg, Ordering::SeqCst);
+    }
+    /// Which broken server runs, and its argument.
+    pub fn plant() -> (u64, u64) {
+        (KIND.load(Ordering::SeqCst), ARG.load(Ordering::SeqCst))
+    }
+    /// A run starts on this thread.
+    pub fn starts() {
+        INSTALLS.set(0);
+        CHUNKS.set(0);
+    }
+    /// One install more in this run.
+    pub fn installs() {
+        INSTALLS.set(INSTALLS.get() + 1);
+        assert!(INSTALLS.get() <= 1_000, "TRIAL: more than 1,000 installs in one run");
+    }
+    /// One chunk more in this run.
+    pub fn chunk() {
+        CHUNKS.set(CHUNKS.get() + 1);
+        assert!(CHUNKS.get() <= 100_000, "TRIAL: more than 100,000 chunks in one run");
+    }
+}
 
 pub use apply::{Command, Outcome};
 pub use core::{Input, Output, Persist, Raft, RaftConfig, Role, Variant};
