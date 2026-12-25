@@ -2418,15 +2418,16 @@ async fn operate<E: Environment>(
                         .map(|d| (d.range.get(), d.generation, d.start.clone(), d.end.clone()))
                         .collect(),
                 });
+                let unheld = !decoded.iter().any(|held| held.range.get() == range);
                 let mut state = lock(shared);
                 state.seq = seq + 1;
                 for descriptor in &decoded {
                     state.cache.learn(descriptor);
                 }
                 (range, generation) = route(&state);
-                // A refusal that carries nothing is that of a node with no replica of the range:
-                // the route stays as it is, and the next server is asked (D-195).
-                target = if decoded.is_empty() {
+                // A refusal without a descriptor of the range that the send named is that of a node
+                // with no replica of it: the next server is asked (D-195's K2 and K4).
+                target = if unheld {
                     who.after(target)
                 } else {
                     let hint = state.cache.hint(RangeId(range));
