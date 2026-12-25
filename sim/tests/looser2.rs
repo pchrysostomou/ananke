@@ -41,17 +41,30 @@ fn kind(verdict: &str) -> String {
 
 fn tell(what: &str, plant: (u64, u64), found: &[(u64, u64, Result<(), String>)]) {
     let acted = found.iter().filter(|f| f.1 > 0).count();
-    println!("Q|{what}|{}:{}|{} runs, the plant acted in {acted}", plant.0, plant.1, found.len());
+    println!(
+        "Q|{what}|{}:{}|{} runs, the plant acted in {acted}",
+        plant.0,
+        plant.1,
+        found.len()
+    );
     let mut by: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for (seed, acts, verdict) in found {
         match verdict {
             Err(why) => by.entry(kind(why)).or_default().push(*seed),
-            Ok(()) if *acts > 0 => by.entry("ACTED AND PASSES".to_owned()).or_default().push(*seed),
+            Ok(()) if *acts > 0 => by
+                .entry("ACTED AND PASSES".to_owned())
+                .or_default()
+                .push(*seed),
             Ok(()) => {}
         }
     }
     for (why, seeds) in by {
-        println!("Q|{what}|{}:{}|{} x {why}|{seeds:?}", plant.0, plant.1, seeds.len());
+        println!(
+            "Q|{what}|{}:{}|{} x {why}|{seeds:?}",
+            plant.0,
+            plant.1,
+            seeds.len()
+        );
     }
 }
 
@@ -62,11 +75,21 @@ fn e_seeds() {
         trial::set(plant.0, plant.1);
         let found = sweep(seeds, |seed| {
             trial::start_run();
-            let report = shard::run_of(seed, core(), NodeVariants::correct(), RangeVariants::correct());
+            let report = shard::run_of(
+                seed,
+                core(),
+                NodeVariants::correct(),
+                RangeVariants::correct(),
+            );
             (seed, trial::run_acts(), report.check())
         });
         tell("sharded", plant, &found);
-        println!("Q|sharded|{}:{}|a voter's split made no right half: it held one or a part of one, or had left it: {:?}", plant.0, plant.1, trial::notes());
+        println!(
+            "Q|sharded|{}:{}|a voter's split made no right half: it held one or a part of one, or had left it: {:?}",
+            plant.0,
+            plant.1,
+            trial::notes()
+        );
     }
 }
 
@@ -89,5 +112,59 @@ fn f_installs() {
             });
             tell(what, plant, &found);
         }
+    }
+}
+
+/// The timer check in the batch's form and in main's, on the same traces.
+#[test]
+fn g_timers() {
+    use ananke_sim::raft::TimerResets;
+    let seeds: u64 = var("LOOSER_SEEDS", "20").parse().unwrap();
+    for plant in plants() {
+        trial::set(plant.0, plant.1);
+        let found = sweep(seeds, |seed| {
+            let report = shard::run_of(
+                seed,
+                core(),
+                NodeVariants::correct(),
+                RangeVariants::correct(),
+            );
+            let raft = &report.checked;
+            let gaps = |resets| !raft.timer_gaps(resets).is_empty();
+            let (new, old) = (
+                gaps(TimerResets::ALL),
+                gaps(TimerResets::WITHOUT_COLLECTION_HOLD),
+            );
+            (seed, raft.uniform(), new, old)
+        });
+        let of = |keep: &dyn Fn(bool, bool, bool) -> bool| -> Vec<u64> {
+            found
+                .iter()
+                .filter(|r| keep(r.1, r.2, r.3))
+                .map(|r| r.0)
+                .collect()
+        };
+        println!(
+            "G|{}:{}|asked {}, the batch's form {}, main's form {}, main's alone {:?}, the batch's alone {:?}",
+            plant.0,
+            plant.1,
+            of(&|u, _, _| u).len(),
+            of(&|_, n, _| n).len(),
+            of(&|_, _, o| o).len(),
+            of(&|_, n, o| o && !n),
+            of(&|_, n, o| n && !o)
+        );
+        println!(
+            "G|{}:{}|asked and no gap in either form {:?}",
+            plant.0,
+            plant.1,
+            of(&|u, n, o| u && !n && !o)
+        );
+        println!(
+            "G|{}:{}|not asked {:?}",
+            plant.0,
+            plant.1,
+            of(&|u, _, _| !u)
+        );
     }
 }
