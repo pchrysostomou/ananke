@@ -13,6 +13,7 @@ use std::task::{Wake, Waker};
 
 use moirae_sched::{Pcg32, Policy, Scheduler, stream};
 
+use super::clock::NodeClock;
 use super::fs::NodeFs;
 use super::net::Fabric;
 use super::rng::SimRng;
@@ -52,8 +53,7 @@ impl Shared {
 }
 
 pub(super) struct Node {
-    pub(super) skew_nanos: i64,
-    pub(super) drift_ppm: i64,
+    pub(super) clock: NodeClock,
     /// The node's protocol stream, `n{id}/protocol` (D-017).
     pub(super) protocol: SimRng,
     /// The node's scheduling stream, `n{id}/sched`; what `race` draws from (D-017).
@@ -93,11 +93,17 @@ pub(super) struct State {
     pub(super) tasks: BTreeMap<TaskId, Task>,
     runnable: Vec<TaskId>,
     queued: BTreeSet<TaskId>,
+    /// The nodes whose process stands still ([`super::Sim::pause`]), each with the tasks that
+    /// were woken and wait for it, in the order they were woken. They are `queued` as the
+    /// runnable ones are.
+    // D-215
+    paused: BTreeMap<NodeId, Vec<TaskId>>,
     timers: BTreeMap<(Instant, u64), Waker>,
     pub(super) nodes: BTreeMap<NodeId, Node>,
     pub(super) fabric: Fabric,
     pub(super) fs: BTreeMap<NodeId, NodeFs>,
     pub(super) trace: Vec<TraceRecord>,
+    pub(super) holds: crate::trial::Holds,
 }
 
 impl State {
@@ -105,6 +111,8 @@ impl State {
         let seed = config.seed;
         let policy = config.policy.unwrap_or_else(|| Policy::for_seed(seed));
         let scheduler = policy.scheduler(seed, config.run_length_hint);
+        let us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        let holds = crate::trial::Holds::new(seed, (us(config.fs.latency_min), us(config.fs.latency_max)));
         Self {
             config,
             now: Instant::ZERO,
@@ -119,11 +127,13 @@ impl State {
             tasks: BTreeMap::new(),
             runnable: Vec::new(),
             queued: BTreeSet::new(),
+            paused: BTreeMap::new(),
             timers: BTreeMap::new(),
             nodes: BTreeMap::new(),
             fabric: Fabric::default(),
             fs: BTreeMap::new(),
             trace: Vec::new(),
+            holds,
         }
     }
 
@@ -152,6 +162,7 @@ impl State {
                 if received.instant() > decided),
             "a message received after the step that took it: {event:?} decided at {decided:?}"
         );
+        self.holds.saw(self.now.as_nanos(), node.map(|n| u64::from(n.get())), &event);
         self.trace.push(TraceRecord {
             at: self.now,
             decided: decided.min(self.now),
@@ -200,20 +211,12 @@ impl State {
 
     /// What `node`'s clock reads when global virtual time is `global`.
     pub(super) fn node_time(&self, node: NodeId, global: Instant) -> Instant {
-        let n = &self.nodes[&node];
-        clock_reads(n.skew_nanos, n.drift_ppm, global)
+        self.nodes[&node].clock.reads(global)
     }
 
     /// The earliest global time at which `node`'s clock reads at least `local`.
     pub(super) fn global_time(&self, node: NodeId, local: Instant) -> Instant {
-        let n = &self.nodes[&node];
-        let t = i128::from(local.as_nanos()) - i128::from(n.skew_nanos);
-        if t <= 0 {
-            return Instant::ZERO;
-        }
-        let den = 1_000_000 + i128::from(n.drift_ppm);
-        let g = (t * 1_000_000 + den - 1) / den;
-        Instant::from_nanos(u64::try_from(g.min(i128::from(u64::MAX))).unwrap_or(u64::MAX))
+        self.nodes[&node].clock.is_read_at(local)
     }
 
     // --- tasks -----------------------------------------------------------------------
@@ -248,10 +251,44 @@ impl State {
         id
     }
 
+    /// Queues `id` to be polled, once however often it is woken. A task of a node that
+    /// stands still waits until the node runs again.
     pub(super) fn make_runnable(&mut self, id: TaskId) {
-        if self.tasks.contains_key(&id) && self.queued.insert(id) {
-            self.runnable.push(id);
+        let Some(node) = self.tasks.get(&id).map(|task| task.node) else {
+            return;
+        };
+        if !self.queued.insert(id) {
+            return;
         }
+        match self.paused.get_mut(&node) {
+            Some(waiting) => waiting.push(id),
+            None => self.runnable.push(id),
+        }
+    }
+
+    /// Stops `node`'s process: whatever it would run now waits. Whether it ran until now.
+    // D-215
+    pub(super) fn pause(&mut self, node: NodeId) -> bool {
+        if self.paused.contains_key(&node) {
+            return false;
+        }
+        let (waiting, runnable) = std::mem::take(&mut self.runnable)
+            .into_iter()
+            .partition(|id| self.tasks.get(id).is_some_and(|task| task.node == node));
+        self.runnable = runnable;
+        self.paused.insert(node, waiting);
+        true
+    }
+
+    /// Lets `node`'s process run again, with everything that woke meanwhile runnable, in the
+    /// order it woke. Whether it stood still until now.
+    // D-215
+    pub(super) fn resume(&mut self, node: NodeId) -> bool {
+        let Some(waiting) = self.paused.remove(&node) else {
+            return false;
+        };
+        self.runnable.extend(waiting);
+        true
     }
 
     /// Asks the policy which runnable task polls next (D-016).
@@ -372,14 +409,4 @@ impl TaskControl for SimTask {
         };
         drop(future);
     }
-}
-
-/// What a clock with `skew_nanos` and `drift_ppm` reads when global virtual time is
-/// `global`: [`State::node_time`]'s reading, and [`super::RunHeader::node_time`]'s after the
-/// run.
-// PROPOSED(D-137): shared with the run's header.
-pub(super) fn clock_reads(skew_nanos: i64, drift_ppm: i64, global: Instant) -> Instant {
-    let g = i128::from(global.as_nanos());
-    let t = g + (g * i128::from(drift_ppm)).div_euclid(1_000_000) + i128::from(skew_nanos);
-    Instant::from_nanos(u64::try_from(t.clamp(0, i128::from(u64::MAX))).unwrap_or(u64::MAX))
 }

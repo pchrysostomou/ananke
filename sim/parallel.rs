@@ -204,6 +204,7 @@ pub fn sweep<T: Send>(count: u64, run: impl Fn(u64) -> T + Sync + Send) -> Vec<T
     let site = CallSite::new(Location::caller());
     let failures = Mutex::new(Failures::default());
     let said = Mutex::new(BTreeMap::new());
+    let trial = ananke_env::trial::name();
     let results: Vec<_> = (0..count)
         .into_par_iter()
         .filter_map(|input| {
@@ -213,9 +214,11 @@ pub fn sweep<T: Send>(count: u64, run: impl Fn(u64) -> T + Sync + Send) -> Vec<T
             // list that was here before it comes back when it ends. An input that says
             // nothing allocates nothing and takes no lock.
             let before = SAID.replace(Some(Vec::new()));
+            let was = ananke_env::trial::set_name(Some(trial.clone()));
             let result = catch_sim_panic(AssertUnwindSafe(|| run(input)));
             let lines = SAID.replace(before).unwrap_or_default();
             PARENT.set(parent);
+            ananke_env::trial::set_name(was);
             if !lines.is_empty() {
                 tally(&said).insert(input, lines);
             }
@@ -263,6 +266,10 @@ pub fn say(line: impl Into<String>) {
 
 /// Locks a tally that the inputs of one [`sweep`] share. Every lock they share is taken
 /// here (D-198).
+///
+/// The lock is held to the end of the statement that takes it. So what is added is computed in
+/// a statement before that one: in `*tally(&sum) += fold(trace)` the lock comes first, and the
+/// other workers wait for the fold.
 ///
 /// An input that panics while it holds the tally poisons it. Taking the poison as an
 /// error would fail every input that reaches the tally later. Which ones those are
