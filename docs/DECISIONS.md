@@ -37526,8 +37526,42 @@ it, node 3 leads term 1, node 1 leads term 2, and node 4 is the learner:
 3. The answer reaches node 3, which still leads term 1. Node 3 ends the round at 14 and appends its
    joint entry.
 
-Every server is right, and the check failed. So the check now asks for what a joint entry rests
-on, and for no more.
+Every server is right, and the check failed. So the check asks a new question, for what a joint
+entry rests on. The question that it had stays beside it.
+
+**Both questions stand.** The one from before is the strict one: as the joint entry is traced, the
+new voter's own log holds the round's target. It is asked wherever a checker is made with
+`for_membership`, and a run that fails it fails `verdict()`.
+
+It stays because the new question believes the leader about what it has heard. A leader that ignores
+the answer of a new voter's new store (`IgnoreIncarnation`, D-042) never says that it heard one. The
+lost store goes on counting, and the new question passes a joint entry that names an empty server.
+The check before this entry named it. In 20,000 random worlds of real cores with such a leader it
+named 3,852, and the new question alone named none
+([51780656469](https://github.com/pchrysostomou/ananke/actions/runs/51780656469)). With both
+questions `verdict()` names those 3,852
+([51783382270](https://github.com/pchrysostomou/ananke/actions/runs/51783382270)).
+
+**A scenario can leave the strict question out by name** (`learners_can_lose_their_logs`). It does so
+only if a correct run of it fails the question, and it says there why. A correct learner can lose the
+log that it answered with before the joint entry is traced. Its node refuses the store or removes the
+replica, or a later leader cuts the log, as on seed 822. In the same worlds with the correct leader
+the servers lose their stores at random too, and there the strict question names 1,645 that the new
+one passes.
+
+No scenario of this tree leaves it out, because no correct run here fails it. Two runs asked both
+questions everywhere: the gate's tests at 20 seeds
+([51783308357](https://github.com/pchrysostomou/ananke/actions/runs/51783308357)) and the premerge
+tier at 1,000 ([51783323466](https://github.com/pchrysostomou/ananke/actions/runs/51783323466)).
+Six tests failed in each, all of them this entry's own traces of a learner that had lost its log.
+Those tests say now what each question answers.
+
+**What stays open.** Where a scenario leaves the strict question out, a leader that ignores the answer
+of a new store passes. A clause that goes by the answers that reached the leader, and not by the
+leader's word, would name it. It is for the change that lets sweeps draw moves, the first that can
+need the name.
+
+The rest of this section is about the new question.
 
 **What a joint entry rests on.** A leader of term T accepts a change, and in the same step it
 appends a no-op of its term. The first round of a server that the change adds runs to that no-op,
@@ -37631,8 +37665,8 @@ one. So such a run needs a leader that stands still for as long, and the simulat
 node. The walks of D-211 run real cores whose servers leave and come back,
 and the reviews of this change had leaders stand still there while an answer was on its way. Of
 40,000 such walks the first form failed 17, and the check before this entry one
-([51451933221](https://github.com/pchrysostomou/ananke/actions/runs/51451933221)). This form fails
-none of 200,000, with leaders that stand still in half of them. On the core before D-196 it fails 55
+([51451933221](https://github.com/pchrysostomou/ananke/actions/runs/51451933221)). The new question
+fails none of 200,000, with leaders that stand still in half of them. On the core before D-196 it fails 55
 of 200,000. There a server came back with its first store, and had held the old target since before
 the change. Those joint entries did no harm, but nothing in the trace says that the answer was not
 an old one ([51623519033](https://github.com/pchrysostomou/ananke/actions/runs/51623519033)).
@@ -37862,13 +37896,17 @@ that sweeps the correct node folds the three a second time, to print what they h
 
 ### Not chosen
 
+- **The new question of check 13 alone.** It passes a leader that ignores the answer of a new store
+  (section 1).
+- **The strict question alone.** It fails correct runs once replicas move (#354).
 - **Check 13 without the terms: a log that ever reached the target counts.** It is the ruling's
   first form, and it lets go what section 1 names. So do the entry's second form and the proposal
   of its review, both of which section 1 describes.
 - **Dropping every store that has ended once the leader hears another one**, for check 13. The last
   review proposed it. The answer can be of a store that is lost too by then. The leader has not heard
   of that, and its joint entry is right.
-  `a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13` runs this on the cores.
+  `a_new_voter_whose_loss_its_leader_has_not_heard_fails_the_strict_question_alone` runs this on the
+  cores.
 - **An answer that there is no store as the word of a later one**, for check 13. It fails a leader
   that is right (section 1).
 - **A `SpanInstalled` after a removal as the sign of a new replica**, for check 21. Section 2 says
@@ -37902,8 +37940,8 @@ It is the owner's text, edited under the delegation. Seven places of §8 change,
   `RaftConfig`, and what each learner takes into its log, by its terms". The round is one that the
   leader ended "since it accepted the change". "and `d`'s replayed log, entries or floor, reaches
   that round's `to_index`" is: "and since then a store of `d` took the leader's log through that
-  round's `to_index`, while `d` was at no later term". Six sentences are new behind it, from "An
-  entry is the leader's" to "takes it back too (D-216)."
+  round's `to_index`, while `d` was at no later term". Eight sentences are new behind it, from "An
+  entry is the leader's" to "leaves this out by name (D-216)." The last two are the strict question.
 - *Check 21.* It was: "A restatement or a `RaftRecovered` of range X on node `n` after `n`'s
   `RangeRemoved` of X, with no `RangeCreated` of X on `n` between, is a violation: the deletion did
   not survive the crash." It is: "After `n`'s `RangeRemoved` of X, a `RaftRecovered` of X on `n` at
@@ -37949,7 +37987,7 @@ creations on another node and of another range, which end no removal, are among 
 **Check 13** (`crates/ananke-raft/tests/invariants.rs`).
 
 - `a_cut_under_a_later_term_says_nothing_against_the_leader_that_heard_the_answer` is the schedule
-  of section 1.
+  of section 1. The strict question names it, and the new one passes it.
 - `check_13_reads_the_log_the_learner_had_in_the_leaders_term` has the lines on the learner's log: 36
   traces of what it did once the leader had accepted the change, and 10 that begin before that.
 - `a_round_counts_for_the_change_that_its_leader_accepted_last` has the lines on the round and its
@@ -37959,6 +37997,8 @@ creations on another node and of another range, which end no removal, are among 
   the later store has the lower one. In eight of them it hears that there is none.
   In two more it heard that before the change. In four the word is another leader's, or about
   another range.
+- Each of these 36, 10 and 24 traces says what both questions answer together, and what the new one
+  answers alone. 19 pass both. The strict question alone names 18, and the new one names 33.
 - `check_13_agrees_with_the_learners_own_history_on_every_short_one` takes a learner through every
   short history. It has up to four steps, and the leader's acceptance of the change is one of them.
   Where that comes first, four more follow. A step is a later term, a log that grows or is cut, or a
@@ -37968,7 +38008,9 @@ creations on another node and of another range, which end no removal, are among 
   than the one it heard last, or that there is none. The entries have terms, so a log can also reach
   the target with those of another leader. Of 292,884 histories 247,998 fail. 14,751 pass whose log
   is short at the joint entry, or gone, and 84,161 fail whose log is long enough. The check before
-  this entry went by the log at the joint entry, so it had both wrong. 4,288 fail where the learner
+  this entry went by the log at the joint entry, so it had both wrong. The strict question names
+  8,042 of the 14,751. In the others the trace still shows the log, or the floor, of a store
+  that is gone. 4,288 fail where the learner
   had reached the target before the change and not since. 1,230 fail where it had reached it since,
   and the leader has heard a later store, or last that there is none.
 - `check_13_names_a_joint_entry_on_the_answer_of_a_store_gone_before_the_change`
@@ -37980,13 +38022,18 @@ creations on another node and of another range, which end no removal, are among 
   `a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13` (the same file) are the
   two schedules of the last review, on the core before D-212 (`ReseededCountsAtOnce`). In the first
   two servers join, and one loses its store after its round. The correct core takes that round back.
+  A third core ignores the answer of another store there (`IgnoreIncarnation`), and the strict
+  question alone names its joint entry.
   In the second one server joins, and the lost store's answer comes last. There the correct core
-  names the server too. `a_new_voter_whose_loss_its_leader_has_not_heard_passes_check_13` has a
-  server that loses two stores, and its leader hears the second one after that is lost.
+  names the server too. `a_new_voter_whose_loss_its_leader_has_not_heard_fails_the_strict_question_alone`
+  has a server that loses two stores, and its leader hears the second one after that is lost.
 - `a_new_voter_that_has_said_that_it_has_no_store_fails_check_13` and
-  `a_new_voter_whose_answer_from_before_its_store_comes_late_passes_check_13` have the same core and
-  a server that answers with the number 0. In the first it has lost the store that ended the round.
-  In the second it had none yet, and the store that ends the round is lost before the joint entry.
+  `a_new_voter_whose_answer_from_before_its_store_comes_late_fails_the_strict_question_alone` have the
+  same core and a server that answers with the number 0. In the first it has lost the store that ended
+  the round. In the second it had none yet, and the store that ends the round is lost before the joint
+  entry.
+- The arms of `JointBeforeCaughtUp` and `PlaceholderAcknowledges` in the move of shape (a)
+  (`sim/tests/node.rs`) ask check 13 again with the strict question left out. It says the same words.
 - `a_voter_that_went_on_is_judged_by_the_log_it_had_under_the_leader_that_names_it`
   (`sim/ranges/deposed.rs`) has on the correct node what no sweep comes to. A leader is cut off, the
   others elect the next one, and both take the same server on. Every message takes 1 ms, and the next
@@ -38083,8 +38130,8 @@ traces is one by a merge, of which a node keeps nothing. What a collection keeps
 
 **Each line taken out**, one at a time, beside controls that passed. Every plant was caught. The
 tables give the tests by their first words. Five begin with `a_new_voter_`. In three of them check
-13 fails the run, and the first two of these are the last review's. In two it passes. The runs for
-check 13:
+13 fails the run, and the first two of these are the last review's. In two the new question passes
+it. The runs for check 13:
 [51623612955](https://github.com/pchrysostomou/ananke/actions/runs/51623612955),
 [51623638074](https://github.com/pchrysostomou/ananke/actions/runs/51623638074) and
 [51624990965](https://github.com/pchrysostomou/ananke/actions/runs/51624990965). The last one
@@ -38107,6 +38154,8 @@ The older runs had the tests without the records put in, and the tests have only
 
 | Check 13 | Tests that failed |
 |---|---|
+| the strict question is not asked by default, or its name does not leave it out ([51785139187](https://github.com/pchrysostomou/ananke/actions/runs/51785139187)) | `a_cut_under_…`, `check_13_reads_…`, `check_13_counts_…`, `a_new_voter_whose_empty_store_…`, `a_new_voter_whose_loss_…`, `a_new_voter_whose_answer_from_before_…` |
+| the strict question does not count a snapshot's floor (the same run) | `an_incoming_…`, `check_13_reads_…` |
 | an acceptance forgets nothing, or not the store that is there | `check_13_names_…`, `a_round_counts_…`, `check_13_reads_…`, `check_13_counts_…`, `check_13_agrees_…` |
 | the later of two stores is the one with the higher number ([51635576795](https://github.com/pchrysostomou/ananke/actions/runs/51635576795)) | `check_13_counts_…` |
 | it does not forget the stores that ended, or the last of them alone | `check_13_names_…`, `check_13_reads_…`, `check_13_agrees_…` |

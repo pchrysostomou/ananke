@@ -1499,7 +1499,10 @@ when its consequence lands.
     names a store of `d` that it has heard, and what the stores before that one took counts no
     more. With the incarnation 0 it says that `d` has no store, and while that is the last the
     leader has heard, no store that has ended counts. A cut at the leader's own term takes it
-    back too (D-216).
+    back too (D-216). A second question, the strict one, believes no leader: as the
+    `RaftConfig` is traced, `d`'s replayed log, entries or floor, still reaches that
+    `to_index`. A scenario in which a correct `d` can have lost its log by then leaves this out
+    by name (D-216).
     A violation otherwise. Cheap.
 14. **A replica is collected only after its removal committed** (a rule fold, D-033, D-213).
     Fold `RangeRemoved` and `RangeCollectionAnswered` with check 7's map and each leader's
