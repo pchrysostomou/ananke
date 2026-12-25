@@ -877,6 +877,80 @@ impl IncomingVoters {
     }
 }
 
+#[derive(Default)]
+struct OldIncomingVoters {
+    minimum_ticks: u64,
+    rounds: BTreeMap<(Group, u64), BTreeMap<u64, (Term, Index)>>,
+}
+
+impl OldIncomingVoters {
+    fn push(
+        &mut self,
+        traced: Traced<'_>,
+        leaders: &BTreeMap<(Group, u64), Term>,
+        logs: &Logs,
+    ) -> Result<(), String> {
+        match traced.event {
+            TraceEvent::RaftLearnerRound {
+                range,
+                learner,
+                to_index,
+                ticks,
+                caught_up: true,
+                ..
+            } if *ticks < self.minimum_ticks => {
+                if let Some(server) = traced.node
+                    && let Some(term) = leaders.get(&(*range, server))
+                {
+                    self.rounds
+                        .entry((*range, server))
+                        .or_default()
+                        .insert(*learner, (*term, *to_index));
+                }
+            }
+            TraceEvent::RaftConfig {
+                range,
+                server,
+                old,
+                new,
+                joint: true,
+                ..
+            } => {
+                let key = (*range, *server);
+                let Some(term) = leaders.get(&key) else {
+                    return Ok(());
+                };
+                let rounds = self.rounds.get(&key);
+                for learner in new.iter().filter(|v| !old.contains(v)) {
+                    let Some((_, target)) = rounds
+                        .and_then(|r| r.get(learner))
+                        .filter(|(round_term, _)| round_term == term)
+                    else {
+                        return Err(format!(
+                            "incoming voters: leader {server} added {learner} to group {range} in term {term} without a completed catch-up round"
+                        ));
+                    };
+                    if logs.at(*range, *learner, *target) == Cell::Absent {
+                        return Err(format!(
+                            "incoming voters: leader {server} added {learner} to group {range} in term {term} before the learner's log reached its round target {target}"
+                        ));
+                    }
+                }
+            }
+            TraceEvent::RaftConfig {
+                range,
+                server,
+                joint: false,
+                ..
+            } => {
+                self.rounds.remove(&(*range, *server));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// Every check of this module, folded over the events it is given, with the state
 /// of each kept across calls (D-046): feeding a run's new events costs
 /// only those events, where folding from the first record costs the run's whole
@@ -911,6 +985,8 @@ impl IncomingVoters {
 /// );
 /// ```
 pub struct Checker {
+    old_incoming: Option<OldIncomingVoters>,
+    old_verdict: Option<String>,
     /// The voters of the initial configuration of a group whose creation the trace
     /// does not hold, or holds naming no voters: servers 1 through `servers`.
     initial: Vec<u64>,
@@ -984,6 +1060,11 @@ impl Checker {
     #[must_use]
     pub fn for_membership(servers: usize, minimum_ticks: u64) -> Self {
         Self {
+            old_incoming: Some(OldIncomingVoters {
+                minimum_ticks,
+                ..OldIncomingVoters::default()
+            }),
+            old_verdict: None,
             incoming: Some(IncomingVoters {
                 minimum_ticks,
                 asks_own_log: true,
@@ -1034,6 +1115,8 @@ impl Checker {
             checks_majority: false,
             logs: Logs::default(),
             incoming: None,
+            old_incoming: None,
+            old_verdict: None,
             logs_stopped: false,
             is_leader: BTreeMap::new(),
             leaders: BTreeMap::new(),
@@ -1075,6 +1158,12 @@ impl Checker {
             && let Err(why) = self.election_safety(traced.event)
         {
             self.verdicts.election_safety = Some(why);
+        }
+        if self.old_verdict.is_none()
+            && let Some(old) = &mut self.old_incoming
+            && let Err(why) = old.push(traced, &self.is_leader, &self.logs)
+        {
+            self.old_verdict = Some(why);
         }
         if self.verdicts.log_matching.is_none()
             && let Err(why) = self.log_matching(traced.event)
@@ -1156,6 +1245,14 @@ impl Checker {
     /// [`Self::learners_can_lose_their_logs`] leaves out the last.
     // D-169
     // D-216: under that leader, since the change began. And the voter's own log beside it.
+    pub fn old_incoming_voters(&self) -> Result<(), String> {
+        self.old_verdict.clone().map_or(Ok(()), Err)
+    }
+    /// Check 13.
+    ///
+    /// # Errors
+    ///
+    /// Its first violation.
     pub fn incoming_voters(&self) -> Result<(), String> {
         verdict(&self.verdicts.incoming_voters)
     }

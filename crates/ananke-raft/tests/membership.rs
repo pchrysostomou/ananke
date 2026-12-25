@@ -3762,3 +3762,124 @@ fn only_a_leader_that_a_newer_term_deposes_waits() {
     assert!(next.is_some(), "within one election timeout");
     assert_eq!(stands(&mut back), next);
 }
+
+/// Never committed. Two servers join in one change, over random deliveries, and server 4 loses its
+/// store at a random step. What check 13 of the batch, check 13 of main and the other checks say.
+#[test]
+fn looser_13() {
+    let cores: [(&str, Variants); 4] = [
+        ("correct", Variants::correct()),
+        ("before D-212", Variants::of(&[Variant::ReseededCountsAtOnce])),
+        ("ignores the incarnation", Variants::of(&[Variant::IgnoreIncarnation])),
+        (
+            "ignores the incarnation and the mark",
+            Variants::of(&[Variant::IgnoreIncarnation, Variant::ReseededCountsAtOnce]),
+        ),
+    ];
+    for (name, variants) in cores {
+        let config = config(variants);
+        let mut tally: BTreeMap<&str, (u64, Vec<u64>)> = BTreeMap::new();
+        let mut words: BTreeMap<String, u64> = BTreeMap::new();
+        for seed in 0..20_000_u64 {
+            let state = std::cell::Cell::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let draw = |below: u64| {
+                let mut x = state.get();
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                state.set(x);
+                (x >> 20) % below
+            };
+            let (mut group, target) = adding(&[4, 5], &config);
+            let lose = draw(24);
+            let (of_4, of_5) = (30 + draw(70), 5 + draw(95));
+            let mut empty = false;
+            for step in 0..60 {
+                if step == lose {
+                    group.lose_store(s(4));
+                }
+                group.deliver_where(&|from, to, _| {
+                    let one = |id| from == s(id) || to == s(id);
+                    draw(100) < if one(5) { of_5 } else if one(4) { of_4 } else { 80 }
+                });
+                if !empty && group.takes_on(4) && group.cores[&s(4)].last_index() < target {
+                    empty = true;
+                }
+                if step % 3 == 0 {
+                    group.tick(s(1), 1);
+                }
+                if step % 5 == 0 && group.cores[&s(1)].role() == Role::Leader {
+                    group.propose(s(1), "w");
+                }
+            }
+            let traced = || {
+                let of = |event| invariants::Traced::new(Some(1), event);
+                group.events.iter().map(of)
+            };
+            let mut checker = invariants::Checker::for_membership(3, config.election_ticks.0);
+            checker.extend(traced());
+            let mut others = invariants::Checker::new(3);
+            others.extend(traced());
+            let (new, old) = (checker.incoming_voters(), checker.old_incoming_voters());
+            let make = || invariants::Checker::for_membership(3, config.election_ticks.0);
+            let mut lenient = make().learners_can_lose_their_logs();
+            lenient.extend(traced());
+            let (lenient, verdict) = (lenient.incoming_voters(), checker.verdict());
+            let mut pieces = make();
+            let mut apart = false;
+            for (at, event) in traced().enumerate() {
+                pieces.push(event);
+                if at % 61 == 60 {
+                    let mut whole = make();
+                    whole.extend(traced().take(at + 1));
+                    apart |= (pieces.verdict(), pieces.incoming_voters())
+                        != (whole.verdict(), whole.incoming_voters());
+                }
+            }
+            for (what, holds) in [
+                ("a joint entry names 4", group.takes_on(4)),
+                ("and 4 lacks the target then", empty),
+                ("check 13 with both questions", new.is_err()),
+                ("check 13 with the strict one left out", lenient.is_err()),
+                ("the strict question alone names it", new.is_err() && lenient.is_ok()),
+                ("verdict() with both questions", verdict.is_err()),
+                ("main's form names it and verdict() passes", old.is_err() && verdict.is_ok()),
+                (
+                    "both are not main's or the new form's",
+                    new.is_err() != (old.is_err() || lenient.is_err()),
+                ),
+                ("in pieces it says something else", apart),
+                ("check 13 of main", old.is_err()),
+                ("main's alone", old.is_err() && new.is_ok()),
+                ("the batch's alone", new.is_err() && old.is_ok()),
+                ("the other checks", others.verdict().is_err()),
+                (
+                    "main's alone, and no other check",
+                    old.is_err() && new.is_ok() && others.verdict().is_ok(),
+                ),
+                (
+                    "main's alone, no other check, and the leader reset 4",
+                    old.is_err() && new.is_ok() && others.verdict().is_ok() && group.resets(4) > 0,
+                ),
+            ] {
+                if holds {
+                    let row = tally.entry(what).or_default();
+                    row.0 += 1;
+                    if row.1.len() < 8 {
+                        row.1.push(seed);
+                    }
+                }
+            }
+            if let Err(why) = others.verdict() {
+                let why: String = why.chars().filter(|c| !c.is_ascii_digit()).take(80).collect();
+                *words.entry(why).or_default() += 1;
+            }
+        }
+        for (what, (count, first)) in tally {
+            println!("L|13|{name}|{what}|{count} of 20000|first {first:?}");
+        }
+        for (why, count) in words {
+            println!("L|13|{name}|others|{count} x {why}");
+        }
+    }
+}
