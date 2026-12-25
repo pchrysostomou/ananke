@@ -81,7 +81,9 @@ impl Taken {
     /// of 0 and store incarnation 0. Read it as it leaves, stamped: a node whose store
     /// for the range opened meanwhile stamps that store's incarnation, and is no
     /// placeholder's any more. `local`, the sender's clock, is stamped too and says
-    /// nothing: a leader reads it only beside an echo.
+    /// nothing: a leader reads it only beside an echo. The re-seeded mark may be there or
+    /// not: it says what the node lost before, and a node that lost an engine is the one
+    /// that most needs this way back (D-212).
     pub(crate) fn rejection(self, to: ServerId, frame: &Frame) -> Option<Rejection> {
         let Message::AppendEntriesResponse {
             term,
@@ -93,6 +95,7 @@ impl Taken {
             local: _,
             incarnation: 0,
             refused: true,
+            reseeded: _,
         } = frame.message
         else {
             return None;
@@ -199,6 +202,7 @@ mod tests {
             entries: Vec::new(),
             commit: 11,
             sent: 70,
+            settled: false,
         }
     }
 
@@ -219,6 +223,7 @@ mod tests {
             local: 90,
             incarnation: 0,
             refused: true,
+            reseeded: false,
         }
     }
 
@@ -233,9 +238,10 @@ mod tests {
     }
 
     /// The gate is on what the message says (D-180). A placeholder's rejection of the
-    /// append passes it. The same message with any one field changed does not, `local`
-    /// aside, which is the sender's clock and says nothing without an echo. Nor does it
-    /// pass when it goes to another server than the append's.
+    /// append passes it. The same message with any one field changed does not, but for two:
+    /// `local`, the sender's clock, which says nothing without an echo, and the re-seeded
+    /// mark, which speaks of what the node lost. Nor does it pass when it goes to another
+    /// server than the append's.
     #[test]
     fn only_a_placeholders_rejection_of_the_append_it_answers_may_go_back() {
         let passes = |to, message| taken().rejection(to, &from_me(message)).is_some();
@@ -254,6 +260,7 @@ mod tests {
                 local,
                 incarnation,
                 refused,
+                reseeded,
             } = &mut message
             else {
                 unreachable!("a refusal is an append's response");
@@ -271,11 +278,14 @@ mod tests {
                 "another clock" => *local = 0,
                 "a store's incarnation" => *incarnation = 1,
                 "no refused mark" => *refused = false,
+                "the re-seeded mark" => *reseeded = true,
                 other => unreachable!("{other}"),
             }
             message
         };
         assert!(passes(LEADER, changed("another clock")));
+        // D-212: a placeholder on a node that a re-seed rebuilt says so, and goes back too.
+        assert!(passes(LEADER, changed("the re-seeded mark")));
         for change in [
             "a higher term",
             "a lower term",
@@ -319,6 +329,7 @@ mod tests {
                 local: 90,
                 incarnation: 0,
                 refused: false,
+                reseeded: false,
             },
         ] {
             let frame = from_me(message);

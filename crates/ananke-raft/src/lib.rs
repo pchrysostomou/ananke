@@ -13,7 +13,8 @@
 //! share the servers' socket. [`invariants`] are the four log properties of Figure 3
 //! and three folds of the rules behind them, over trace events. [`node`] runs a core
 //! under the `Environment` as the `raft`, `net` and `apply` tasks, joined by
-//! [`queue`]s; the sweep and the linearizability checker live in `sim/`.
+//! [`queue`]s, and [`ticker`] says when such a server steps its ticks; the sweep and the
+//! linearizability checker live in `sim/`.
 //!
 //! # Fault-model tests
 //!
@@ -31,7 +32,33 @@ pub mod node;
 pub mod queue;
 pub mod snapshot;
 pub mod store;
+pub mod ticker;
 pub mod types;
+
+/// Trial only.
+#[allow(missing_docs)]
+pub mod trial {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    static KIND: AtomicU64 = AtomicU64::new(0);
+    static ARG: AtomicU64 = AtomicU64::new(0);
+    static ACTS: AtomicU64 = AtomicU64::new(0);
+    #[must_use]
+    pub fn plant() -> (u64, u64) {
+        (KIND.load(SeqCst), ARG.load(SeqCst))
+    }
+    pub fn set(kind: u64, arg: u64) {
+        KIND.store(kind, SeqCst);
+        ARG.store(arg, SeqCst);
+        ACTS.store(0, SeqCst);
+    }
+    pub fn act() {
+        ACTS.fetch_add(1, SeqCst);
+    }
+    #[must_use]
+    pub fn acts() -> u64 {
+        ACTS.load(SeqCst)
+    }
+}
 
 pub use apply::{Command, Outcome};
 pub use core::{Input, Output, Persist, Raft, RaftConfig, Role, Variant};
