@@ -132,6 +132,12 @@ pub const LIVENESS_TIMEOUTS: u32 = 10;
 /// A follower that hears from no current leader and grants no vote for this many
 /// maximum election timeouts must have started an election.
 pub const TIMER_TIMEOUTS: u32 = 2;
+/// How long the timer check excuses a replica whose core its node holds to delete it, in
+/// minimum election timeouts by the node's own clock. A leader checks its quorum once in such
+/// a window. A replica that is held for longer than this many of them has no excuse at all.
+/// D-166 says how the number was measured.
+// D-166
+pub const COLLECTION_HOLD_WINDOWS: u32 = 3;
 /// The bound on the rate at which two servers' clocks may drift apart, in parts per
 /// million, that the lease assumes (RAFT.md §1).
 pub const DRIFT_BOUND_PPM: u64 = 1_000;
@@ -6316,9 +6322,21 @@ impl Report {
     /// timeouts by its own clock, which a slow clock takes longer to measure in
     /// global time.
     fn timer_bound(&self, server: u64) -> Duration {
+        self.by_its_clock(server, election_max() * TIMER_TIMEOUTS)
+    }
+
+    /// The longest hold for a deletion that excuses a replica of `server` in the timer check:
+    /// [`COLLECTION_HOLD_WINDOWS`] minimum election timeouts by its own clock.
+    // D-166
+    fn collection_hold_bound(&self, server: u64) -> Duration {
+        self.by_its_clock(server, ELECTION_MIN * COLLECTION_HOLD_WINDOWS)
+    }
+
+    /// The global time in which the clock of `server` measures `span`.
+    fn by_its_clock(&self, server: u64, span: Duration) -> Duration {
         let ppm = self.schedule.drifts[server as usize - 1];
         let rate = (1_000_000 + ppm) as f64 / 1_000_000.0;
-        (election_max() * TIMER_TIMEOUTS).div_f64(rate)
+        span.div_f64(rate)
     }
 
     /// Whether the `RaftSnapshot` at `index` is the restatement's re-trace of the
@@ -6388,19 +6406,26 @@ impl Report {
             )
     }
 
-    /// Whether anything ends the hold of a collection that the record at `index` opens: the
-    /// deletion, or the release where nothing was deleted. A crash does not. It cuts the hold,
-    /// and the trace does not say what the node would have done. Another hold of the same replica
-    /// does not either. A held core cannot be held again, so the node had let the core go before
-    /// that and had not said so.
+    /// How long the hold of a collection lasts that the record at `index` opens, and whether
+    /// anything ends it: the deletion, or the release where nothing was deleted. A crash does
+    /// not. It cuts the hold, and the trace does not say what the node would have done. Another
+    /// hold of the same replica does not either. A held core cannot be held again, so the node
+    /// had let the core go before that and had not said so. A hold that is cut lasts until
+    /// then, and one that is open when the trace ends lasts until its last record.
     ///
     /// An install's hold is not asked this. It has no record before its switch or its release,
     /// so one that comes to neither exempts nothing. One whose switch is traced and whose core
     /// is never given back does exempt its replica, until the node crashes or the run ends
     /// (PROPOSED D-091, D-134).
     // D-166
-    fn collection_ends(records: &[TraceRecord], index: usize, range: u64, server: u64) -> bool {
-        let ended = records[index + 1..].iter().find_map(|r| match &r.event {
+    fn collection_hold(
+        records: &[TraceRecord],
+        index: usize,
+        range: u64,
+        server: u64,
+    ) -> (Duration, bool) {
+        let from = records[index].at;
+        let ended = |r: &TraceRecord| match &r.event {
             TraceEvent::RangeRemoved { range: g, .. } => {
                 let on = r.node.map(|node| u64::from(node.get()));
                 ((*g, on) == (range, Some(server))).then_some(true)
@@ -6415,8 +6440,12 @@ impl Report {
             } => ((*g, *s) == (range, server)).then_some(false),
             TraceEvent::NodeCrashed { node } => (u64::from(node.get()) == server).then_some(false),
             _ => None,
-        });
-        ended == Some(true)
+        };
+        let (until, ends) = records[index + 1..]
+            .iter()
+            .find_map(|r| ended(r).map(|ends| (r.at, ends)))
+            .unwrap_or((records.last().map_or(from, |last| last.at), false));
+        (until.duration_since(from), ends)
     }
 
     /// The timer check's replay, with the reset arms `resets` names switched on,
@@ -6494,7 +6523,8 @@ impl Report {
         let mut removed: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut terms: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         let mut clocks = TimerClocks::default();
-        let mut reported: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
+        // By replica, and by whether it is the silence of its core or the length of its hold.
+        let mut reported: BTreeMap<((u64, u64), bool), Instant> = BTreeMap::new();
         let mut replay = TimerReplay::default();
         // D-047: the replay's order; stable, so ties keep record order. Every record is
         // replayed at its `time`, and a hold let go with no switch once more, at its
@@ -6880,10 +6910,12 @@ impl Report {
                 // of the replica, which is asked by itself.
                 TraceEvent::RangeCollectionHeld { server, range } if resets.collection_hold => {
                     let replica = (*range, *server);
-                    if up.remove(&replica) {
+                    let (lasts, ends) =
+                        Self::collection_hold(&self.records, index, *range, *server);
+                    if lasts <= self.collection_hold_bound(*server) && up.remove(&replica) {
                         held.insert(replica);
                     }
-                    if Self::collection_ends(&self.records, index, *range, *server) {
+                    if ends {
                         endless.remove(&replica);
                     } else {
                         endless.insert(replica, at);
@@ -6961,9 +6993,13 @@ impl Report {
                 _ => {}
             }
             let mut flagged = BTreeSet::new();
-            for &(range, server) in up.iter().chain(endless.keys()) {
-                // D-166: since when a hold that nothing ends has lasted.
-                let hold = endless.get(&(range, server)).copied();
+            // D-166: and since when a hold that nothing ends has lasted. A replica in a hold past
+            // the bound of the excuse is asked for its silence too.
+            let running = up.iter().map(|&replica| (replica, None));
+            let holds = endless
+                .iter()
+                .map(|(&replica, &since)| (replica, Some(since)));
+            for ((range, server), hold) in running.chain(holds) {
                 if hold.is_none()
                     && (leaders.contains(&(range, server))
                         || reseeded.contains(&(range, server))
@@ -6982,9 +7018,9 @@ impl Report {
                     .or_else(|| clocks.last_reset.get(&(range, server)).copied())
                     .unwrap_or(at);
                 if at.duration_since(since) > bound_for(server)
-                    && reported.get(&(range, server)) != Some(&since)
+                    && reported.get(&((range, server), hold.is_some())) != Some(&since)
                 {
-                    reported.insert((range, server), since);
+                    reported.insert(((range, server), hold.is_some()), since);
                     flagged.insert((range, server));
                     let found = TimerGap {
                         server,
