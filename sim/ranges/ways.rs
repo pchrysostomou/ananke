@@ -29,6 +29,7 @@ const JOINER: u64 = NODES + 1;
 const ALL: [u64; 3] = [1, 2, 3];
 const KEYS: [&str; 4] = ["k1", "k10", "k11", "k12"];
 
+/// What meets the range that comes back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Case {
     /// #248, 2: P's log holds old values of the right half's keys.
@@ -43,6 +44,7 @@ pub enum Case {
     Later,
 }
 
+/// The cases that begin with a replay of the parent's log.
 pub const REPLAYS: [Case; 4] = [Case::Values, Case::Outside, Case::Described, Case::Worse];
 
 fn ms(n: u64) -> Duration {
