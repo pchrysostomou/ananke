@@ -1506,6 +1506,7 @@ fn an_identity_change_restarts_the_staging() {
                     4,
                     5,
                     1,
+                    0,
                     file.clone(),
                     offset,
                     total,
@@ -1523,6 +1524,7 @@ fn an_identity_change_restarts_the_staging() {
                     9,
                     5,
                     1,
+                    0,
                     file.clone(),
                     64,
                     total,
@@ -1534,7 +1536,7 @@ fn an_identity_change_restarts_the_staging() {
             assert!(matches!(fed, Feed::Restart), "resuming across identities");
             // The same new identity starting at offset 0 begins a fresh stream.
             let fed = assembler
-                .on_chunk(ServerId(1), 9, 5, 1, file, 0, total, false, data)
+                .on_chunk(ServerId(1), 9, 5, 1, 0, file, 0, total, false, data)
                 .await
                 .unwrap();
             assert!(matches!(fed, Feed::Ack { .. }));
@@ -1705,7 +1707,7 @@ fn a_stream_survives_a_newer_take_and_the_shared_directory_does_not() {
                 panic!("a chunk")
             };
             let fed = assembler
-                .on_chunk(ServerId(1), 4, 5, 1, file, offset, total, false, data)
+                .on_chunk(ServerId(1), 4, 5, 1, 0, file, offset, total, false, data)
                 .await
                 .unwrap();
             let Feed::Ack { file, offset } = fed else {
@@ -1750,7 +1752,7 @@ fn a_stream_survives_a_newer_take_and_the_shared_directory_does_not() {
                 panic!("a chunk")
             };
             let fed = assembler
-                .on_chunk(ServerId(1), 4, 5, 1, file, offset, total, false, data)
+                .on_chunk(ServerId(1), 4, 5, 1, 0, file, offset, total, false, data)
                 .await
                 .unwrap();
             let Feed::Ack { file, offset } = fed else {
