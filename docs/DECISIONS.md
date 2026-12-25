@@ -45675,9 +45675,11 @@ message. So the rule does there what it says, and nothing else begins a differen
 - **Seed 5's pin asks for more than before.** Any marker that is not exactly a whole store's refuses the
   store, because a crash can cut short the write that marks a loss (D-044). The trace says so in nearly
   the same words, and the pin took both. It asks for the mark of the loss itself now.
-- **One situation is rarer.** `FollowerNeverCompacts` breaks its bound on 1 of the first thousand seeds
-  against 5, and on 3 of the first two thousand. Its test runs a seed and no sweep, so it asserts the
-  catch at every tier.
+- **One situation looked rarer, by chance.** `FollowerNeverCompacts` breaks its bound on 1 of the first
+  thousand seeds against 5, and on 3 of the first two thousand against 8. Over ten thousand it does on 33
+  against 23, and the log that never gets shorter ends longer than before on 4,969 of them and shorter on
+  4,984 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51859682249)). So a read that is served earlier takes nothing from this catch. Its test
+  runs a seed and no sweep, and asserts the catch at every tier.
 - **The correct server passes** seeds 0 to 16,999 of the sweep, 0 to 999 of the directed schedule, and 0
   to 999 and 1969 to 2968 of the membership scenario on nodes.
 
