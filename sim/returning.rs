@@ -1957,94 +1957,40 @@ mod tests {
         assert!(!trace[took..=made].iter().any(by_5));
     }
 
-    /// Walk 655 with any checkpoint let in. Its leaders do not stand still, and the strict question
-    /// of check 13 alone fails it. So a walk of this kind asks that question.
+    /// Walk 885 718 with any checkpoint let in. Its leaders do not stand still, and of Raft's
+    /// checks the strict question of check 13 alone fails it. So a walk of this kind asks that
+    /// question.
     ///
-    /// The learner's own log holds the target here, whatever the question says: the checks had
-    /// stopped reading the logs. Server 1 takes a checkpoint from before its removal and leads term
-    /// 3 without entries that term 2 had committed. Server 2 gives those up for the new leader's,
-    /// and takes a checkpoint at 10, in term 3. Server 6 has one at 10 in term 2. The checks read
-    /// no log after two checkpoints that disagree. Leader 5 then takes server 2 on and feeds it
-    /// the target, 12, which the question does not find.
-    ///
-    /// Of 700,000 walks of this kind with this rule 17 fail the strict question alone. In 16 of them
-    /// the learner's log holds the target, and in one (885,718) it was lost.
+    /// Leader 1 of term 4 takes servers 2 and 3 on. Server 3 ends its round at 17, and the joint
+    /// entry waits for 2. Server 4 leads term 5 meanwhile and tells 3 that it is out, so node 3
+    /// removes the replica. A checkpoint from before that removal makes it another one, whose log
+    /// ends at 7. Then 2 ends its round too, and leader 1 names both.
     // D-216
     #[test]
     fn a_walk_whose_leaders_do_not_stand_still_asks_the_strict_question() {
-        const WALK: u64 = 655;
+        const WALK: u64 = 885_718;
         let any_checkpoint = Rules {
             generation: false,
             ..Rules::CORRECT
         };
         let mut group = played(WALK, any_checkpoint, false);
-        let named = "incoming voters: leader 5 added 2 to group 2 in term 4 when the learner's \
-                     own log no longer held its round target 12";
+        let named = "incoming voters: leader 1 added 3 to group 2 in term 4 when the learner's \
+                     own log no longer held its round target 17";
         assert_eq!(group.thirteen().0.as_deref(), Some(named));
-        // The new question passes the same trace.
+        // The new question passes the same trace, and so do Raft's other checks.
         group.leaders_stand_still = true;
         assert_eq!(group.thirteen().0, None);
+        assert_eq!(group.broken(), None);
 
         let trace = &group.trace;
         let next = |what: &str, after: usize, is: &dyn Fn(u64, &TraceEvent) -> bool| {
             next(trace, what, after, is)
         };
-        let removed = next("removal", 0, &|node, event| {
-            let TraceEvent::RangeRemoved {
-                kept: Some(kept), ..
-            } = event
-            else {
-                return false;
-            };
-            (node, kept.excluded_at) == (1, 2)
-        });
-        let back = next("replica from before it", removed, &|node, event| {
-            let TraceEvent::RangeCreated {
-                generation,
-                floor_index,
-                ..
-            } = event
-            else {
-                return false;
-            };
-            (node, *generation, *floor_index) == (1, 1, 4)
-        });
-        let led = next("leader without the entries", back, &|_, event| {
-            let TraceEvent::RaftLeader {
-                server,
-                term,
-                last_index,
-                ..
-            } = event
-            else {
-                return false;
-            };
-            (*server, *term, *last_index) == (1, 3, 4)
-        });
-        let stopped = next("checkpoint that disagrees", led, &|_, event| {
-            let TraceEvent::RaftSnapshot {
-                server,
-                last_index,
-                last_term,
-                ..
-            } = event
-            else {
-                return false;
-            };
-            (*server, *last_index, *last_term) == (2, 10, 3)
-        });
-        // It is the first one that does, so the checks read the logs up to here.
-        let disagree = "log matching: server 2's snapshot at index 10 of group 2 has term 3 but \
-                        server 6's snapshot there has term 2";
-        let until = |end: usize| invariants::log_matching(crate::traced(&trace[..end]));
-        assert_eq!(until(stopped), Ok(()));
-        assert_eq!(until(stopped + 1), Err(disagree.to_string()));
-
-        let accepted = next("change", stopped, &|node, event| {
+        let accepted = next("change", 0, &|node, event| {
             let TraceEvent::RaftChangeAccepted { voters, term, .. } = event else {
                 return false;
             };
-            (node, *term) == (5, 4) && voters.contains(&2)
+            (node, *term) == (1, 4) && voters.contains(&2) && voters.contains(&3)
         });
         let took = next("target in the learner's log", accepted, &|_, event| {
             let TraceEvent::RaftAppend {
@@ -2056,21 +2002,45 @@ mod tests {
             else {
                 return false;
             };
-            (*server, *index, *entry_term) == (2, 12, 4)
+            (*server, *index, *entry_term) == (3, 17, 4)
         });
-        let ended = next("round", took, &|node, event| {
-            let TraceEvent::RaftLearnerRound {
-                learner,
-                to_index,
-                caught_up,
+        let round = |of: u64| {
+            move |node: u64, event: &TraceEvent| {
+                let TraceEvent::RaftLearnerRound {
+                    learner,
+                    to_index,
+                    caught_up,
+                    ..
+                } = event
+                else {
+                    return false;
+                };
+                (node, *learner, *to_index, *caught_up) == (1, of, 17, true)
+            }
+        };
+        let ended = next("round of the learner", took, &round(3));
+        let removed = next("removal", ended, &|node, event| {
+            let TraceEvent::RangeRemoved {
+                kept: Some(kept), ..
+            } = event
+            else {
+                return false;
+            };
+            (node, kept.excluded_at) == (3, 3)
+        });
+        let made = next("replica from before it", removed, &|node, event| {
+            let TraceEvent::RangeCreated {
+                generation,
+                floor_index,
                 ..
             } = event
             else {
                 return false;
             };
-            (node, *learner, *to_index, *caught_up) == (5, 2, 12, true)
+            (node, *generation, *floor_index) == (3, 2, 7)
         });
-        let joint = next("joint entry", ended, &|node, event| {
+        let other = next("round of the other learner", made, &round(2));
+        let joint = next("joint entry", other, &|node, event| {
             let TraceEvent::RaftConfig {
                 index,
                 joint,
@@ -2081,15 +2051,17 @@ mod tests {
             else {
                 return false;
             };
-            (node, *index, *joint) == (5, 15, true) && !old.contains(&2) && new.contains(&2)
+            (node, *index, *joint) == (1, 18, true) && !old.contains(&3) && new.contains(&3)
         });
-        // Nothing has taken the target from the learner's log by then.
-        for record in &trace[took..=joint] {
-            let adds = matches!(
+        // The learner's log still ends at 7 by then, so it does not hold the target.
+        for record in &trace[made + 1..=joint] {
+            let fills = matches!(
                 record.event,
-                TraceEvent::RaftAppend { .. } | TraceEvent::RaftCommit { .. }
+                TraceEvent::RaftAppend { .. }
+                    | TraceEvent::RaftSnapshot { .. }
+                    | TraceEvent::RangeCreated { .. }
             );
-            assert!(adds || record.node != Some(NodeId::new(2)), "{record:?}");
+            assert!(!fills || record.node != Some(NodeId::new(3)), "{record:?}");
         }
     }
 }

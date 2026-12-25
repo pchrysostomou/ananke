@@ -38067,12 +38067,15 @@ creations on another node and of another range, which end no removal, are among 
   (`sim/returning.rs`) is walk 44,239, one of the 6 of section 1. Its own verdict passes. The same
   trace judged as another walk fails, by the strict question alone, and the test follows its way
   record by record.
-- `a_walk_whose_leaders_do_not_stand_still_asks_the_strict_question` (the same file) is walk 655 with
-  any checkpoint let in. The strict question alone fails it, though the learner's log holds the
-  target. The checks read no log after two snapshots that disagree, which this rule leads to, and the
-  learner takes the target later. So the test shows that these walks ask the question, and not that
-  it is right there. Of 700,000 such walks 17 fail the strict question alone. In one of them, 885,718,
-  the learner had lost its log ([51789837717](https://github.com/pchrysostomou/ananke/actions/runs/51789837717)
+- `a_walk_whose_leaders_do_not_stand_still_asks_the_strict_question` (the same file) is walk 885,718
+  with any checkpoint let in. A leader takes on servers 2 and 3. Server 3 ends its round, and the
+  joint entry waits for 2. The next leader has node 3 remove its replica meanwhile, and a checkpoint
+  from before that removal makes it another one, whose log ends below the target. Then 2 ends its
+  round too, and the first leader names both. Of Raft's checks the strict question alone fails the
+  walk, and check 23 names the checkpoint ([51796291891](https://github.com/pchrysostomou/ananke/actions/runs/51796291891)).
+  Of 700,000 such walks 17 fail the strict question and pass the new one. In this one the learner's
+  log was lost. In the other 16 the checks had stopped reading the logs, after two snapshots that
+  disagree, and the learner's log holds the target ([51789837717](https://github.com/pchrysostomou/ananke/actions/runs/51789837717)
   and [51793866986](https://github.com/pchrysostomou/ananke/actions/runs/51793866986)).
 - The harness of the walks states what a node states: a crash, the whole of a start, and what an
   install leaves. No walk goes another way for it. The steps of 100,000 walks, and of 100,000 with any
@@ -38252,7 +38255,7 @@ The older runs had the tests without the records put in, and the tests have only
 | **in the simulator:** the runs of D-180 ask check 13 nothing, or owe one voter more | the eight tests that count the voters |
 | **in the walks:** a store's end leaves nothing | 232 of 100,000 right walks fail where leaders stand still, and 3 where they do not |
 | an acceptance forgets nothing | the leader from before D-196 is caught on none of 200,000 |
-| the walks whose leaders stand still ask the strict question too ([51794618829](https://github.com/pchrysostomou/ananke/actions/runs/51794618829)) | `a_learner_that_lost_its_log_…`, `a_walk_whose_leaders_…` |
+| the walks whose leaders stand still ask the strict question too ([51796933787](https://github.com/pchrysostomou/ananke/actions/runs/51796933787)) | `a_learner_that_lost_its_log_…`, `a_walk_whose_leaders_…` |
 | no walk asks it (the same run) | `a_learner_that_lost_its_log_…`, `a_walk_whose_leaders_…` |
 | the other walks do not ask it (the same run) | `a_walk_whose_leaders_…` |
 | leaders stand still in the other walks too (the same run) | `a_server_that_comes_back_…` |
