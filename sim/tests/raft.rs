@@ -41,9 +41,12 @@ fn same_seed_gives_byte_identical_trace() {
 /// It was `63099038ab531265` until the batch of D-209 to D-220. The first record that differs
 /// is at 2.869 s: server 1, a leader that had just stepped down, campaigned at its next tick,
 /// and waits for an election timeout now (D-219). D-212 and D-215 move the run further.
+/// It was `27d69a7de32d2221` until D-226: the chunks of a snapshot's stream and the answers
+/// to them name their take, and the studio's decoding shows it. No record moved.
+// D-226: the value with the take in the decoding.
 // D-221: the value after D-212, D-215 and D-219.
 // D-105: seed 42's one-group trace asserted, not only written (#97).
-const SEED_42_BODY_HASH: &str = "27d69a7de32d2221";
+const SEED_42_BODY_HASH: &str = "2498307871ef924b";
 
 /// The seed-42 trace is written for the studio, and its body hashes to the pinned
 /// value. The run is the studio's example and not a seed a sweep found, so what is
@@ -5096,4 +5099,31 @@ fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count(
             }
         }
     }
+}
+
+// f383, never committed: what each seed of a broken server's sweep comes to.
+fn zz_line(name: &str, seed: u64, report: &raft::Report) -> String {
+    let hash = report.jsonl().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let verdict = report.check().map_or_else(
+        |v| v.split_once(": ").map_or(v.clone(), |(_, rest)| rest.split(':').next().unwrap().replace(' ', "_").chars().take(40).collect()),
+        |()| "ok".into(),
+    );
+    let scrambled = report.retakes_under_streams().iter().any(|r| !r.installed_after);
+    format!(
+        "RUN {name} {seed} {hash:016x} {verdict} fired={} scrambled={scrambled} aimed={}",
+        retook_at_one_index(report), report.aimed_streams > 0,
+    )
+}
+fn zz_all(name: &str, run: impl Fn(u64) -> raft::Report + Sync) {
+    for line in sweep(1000, |seed| zz_line(name, seed, &run(seed))) {
+        println!("{line}");
+    }
+}
+#[test]
+fn zz_rates() {
+    zz_all("raft-shared", |seed| raft::run(seed, Variant::SharedSnapshotDir));
+    zz_all("raft-pair", |seed| raft::run(seed, Variants::of(&[Variant::IgnoreIncarnation, Variant::SharedSnapshotDir])));
+    zz_all("raft-notake", |seed| raft::run(seed, Variant::StreamOfNoTake));
 }
