@@ -42127,7 +42127,7 @@ The repair after the review was measured on its own ([51781261352](https://githu
 | one server of three goes right after the shrink | that clause, membership on the node at 20 seeds |
 | the same with the clause left out | nothing: the test passes |
 
-No row of `.github/nightly-shards.txt` moves. The three tests that run the open half were weighed twice each at
+No row of `scripts/nightly-shards.txt` moves. The three tests that run the open half were weighed twice each at
 10,000 seeds ([51771488823](https://github.com/pchrysostomou/ananke/actions/runs/51771488823)). The open
 half takes 2,004.8 and 1,929.2 CPU s, and its row says 2,026.1.
 `on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count` takes 668.0 and 660.0, against
