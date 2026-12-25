@@ -373,6 +373,7 @@ fn the_time_stands_still_while_too_few_can_vote() {
         applied: 1,
         last_index: 1,
         incarnation: 1,
+        state: ananke_env::RecoveredAs::Neither,
     };
     let cases: [(&[TraceEvent], TraceEvent); 4] = [
         (&[refused(2)], made.clone()),
