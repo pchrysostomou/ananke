@@ -36321,6 +36321,10 @@ that the timer check reads servers 1 to 3 alone, and that its bound is 314 ms; t
 test, which seven had not; and that D-214 had added steps to the test of check 8. And a hold that nothing ended was
 exempt to the end of the run, one that ended however long it lasted, and a release started the clock anew.
 
+**Amended by D-227.** The longest correct hold that was seen is 246 ms and not 206. A hold that its
+node writes down only at its end can pass. The second reading takes from the check whether a replica
+runs, leads or may stand.
+
 ---
 
 ## D-214 — A split's apply leaves what its node already holds of the right half, and an install into a placeholder asks the overlap rule once more before its switch (SHARD.md §5, §8; #248, window 1; amends D-107, D-109, D-116, D-138, D-141 and D-142; decided under the owner's delegation)
@@ -44265,4 +44269,58 @@ place, where it did so in several.
 
 ---
 
-_Next entry: D-227. Add one before implementing anything not covered above._
+## D-227 — What D-166 says of its longest hold, of a hold written down late and of its second reading is put right, and four parts of its excuse have tests (`sim/raft.rs`; #390; amends D-166; decided under the owner's delegation)
+
+The timer check names a replica that was silent for longer than its election timeout allows and did not
+stand for election. A node that deletes a replica holds the replica's Raft core meanwhile, and a held core
+cannot stand. So D-166 takes that hold off the silence, if it ended within 300 ms and is the only one in it.
+The last review of D-166 found that the rule is right and that three sentences about it are not. It also
+broke four parts of the rule with every test green.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**1. The longest correct hold that was seen is 246 ms, and not 206.** It is in a uniform run of the correct
+node, seed 33,864 of the membership scenario on the tree of D-222
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51825073640)). Server 5 starts to delete its
+replica of range 2 while it takes in snapshots of ranges 5 and 3. One task of the node does all these jobs,
+one after the other, so the deletion waits for both installs, which take 114 and 131 ms. Then it asks once
+more whether the leader of range 2 is still silent. The leader has written to the replica in between, so
+the node keeps the replica and lets its core go.
+
+So a hold is as long as the jobs before it, and 300 ms is 1.2 times the longest hold that was seen, where
+D-166 says one and a half times. Three installs before a deletion would take longer than 300 ms. Such a hold
+excuses nothing, and the check could then name a correct node. It has not: of 35,000 correct seeds it names
+none, with the excuse or without it. The bound stays as it is, because a higher one lets more broken nodes
+pass (D-166 has the table). Before nodes collect in a scenario with more installs, their holds have to be
+measured, as D-166 says of a slower disk.
+
+**2. A hold that a node writes down late.** D-166 says that a hold is read as the node took it and ended it,
+also if the node wrote either down later. That holds if the record says when it was decided. A broken node
+that ends its hold 0.275 s late, and writes only then that it took it, as if it took it then, looks like a
+correct one in the trace. The check before D-166 names it on 479 of 500 runs, and this one on 270
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51815435202)). No reading of the trace can do
+better there. The node's own test `a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go`
+catches such a node.
+
+**3. The second reading.** D-166 says that a second reading of the trace, written apart from the check, agrees
+with it at every record of 30 million random traces. That reading finds the holds and the silences by itself.
+Whether a replica runs, leads or may stand it takes from the check. So it is a second reading of the holds.
+
+**4. Four parts of the excuse have a test now.** Each change below passed every test. Now one fails for each
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51818416111)):
+
+| The change | What the check would then do | The test that fails now |
+|---|---|---|
+| A hold that begins only after the silence counts as a second one in it | name a correct node | `a_second_hold_in_one_silence_excuses_nothing` |
+| The release of an install ends the hold | take a hold that is too long for a short one, and excuse it | `a_hold_for_a_deletion_changes_nothing_that_the_timer_replay_knows` |
+| The creation of the replica ends the hold | the same | the same test |
+| The reason `FlagMovedBack` is measured from the later of two resets | give a reason that is not the right one | `a_timer_catch_is_given_its_reason_where_a_hold_is_left_out` |
+
+No server and no check changes.
+
+Replay with `cargo test -p ananke-sim --all-features --lib raft::`.
+
+---
+
+_Next entry: D-228. Add one before implementing anything not covered above._
