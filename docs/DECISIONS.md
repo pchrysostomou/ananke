@@ -44451,8 +44451,16 @@ Each clause has a test and a plant that the test fails. The runs are on GitHub.
 - **One receive slot** and the same three streams: some stream waits, one of the two without a route is fed
   first, and all three are fed.
 
-Every test name is in the tests' comments. The plants ran in runs 51831324284, 51831826609, 51831918388 and
+The plants ran in runs 51831324284, 51831826609, 51831918388 and
 51836252229.
+
+### What moves
+
+The traces of 1,000 seeds each of five sweeps (the node, the shards, membership on the node, the install and the
+ranges) are the same, record for record, on the code before this decision, on this code, and on this code with
+`UnroutedAnswerDropped` (runs 51836490489 and 51836476506). No answer went back in any of these 5,000 runs: with
+D-223 a node there always has the address of a server that asks it. So the sweeps do not move, and they do not
+reach this rule either. The directed scenarios above are what tests it.
 
 ### Checks that changed
 
