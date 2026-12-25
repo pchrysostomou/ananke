@@ -39,11 +39,17 @@
 //! the split and one with the new routes are served by both. Under
 //! `SplitNotAtomicWithDescriptor` (D-181) it comes back with P as it was before the split, and a
 //! write that the old route takes is lost.
+//!
+//! `sim/split/restated.rs`, at every tier (D-NNN): P's leader crashes with the split on its disk
+//! and before it has traced it, with both followers down. On every seed it comes back, votes in
+//! the right half and tells the meta range of the left one, and checks 20 and 16 take that for
+//! what it is.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
 // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
 // D-179: shape (iii).
 // D-181: shape (iii) under `SplitNotAtomicWithDescriptor`.
+// D-NNN: a leader that comes back with a split no node has traced.
 
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
@@ -54,6 +60,7 @@ use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
+use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
     lin, r#move, raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace,
 };
@@ -2664,6 +2671,100 @@ fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
     );
 }
 
+/// Whether check 20 holds node 3's vote in the right half by its restatement and by nothing else:
+/// with every `RangesRestated` out of the trace the vote is one of a node that holds no replica.
+fn votes_by_its_restatement(run: &Restated, order: &Order) -> Result<(), String> {
+    let mut unstated = invariants::PlaceholderGrantsNothing::default();
+    for record in &run.records {
+        if !matches!(record.event, TraceEvent::RangesRestated { .. }) {
+            unstated.push(record);
+        }
+    }
+    let said = unstated.verdict().err().unwrap_or_default();
+    let vote = format!("node {} granted range {}'s", restated::LEADER, order.right);
+    if said.contains(&vote) && said.contains("from a node that holds no replica of it") {
+        return Ok(());
+    }
+    let seed = run.seed;
+    Err(format!(
+        "seed {seed}: check 20 without a restatement says {said:?}"
+    ))
+}
+
+/// Whether check 16 lets what the meta range names of P wait for the first apply of the split
+/// that a node traces, and no longer, and lets it wait for node 3's statement alone: with that
+/// out of the trace it fails at the record where the meta range names P. How many it let wait.
+// D-192
+fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, String> {
+    let (seed, records) = (run.seed, &run.records[..]);
+    let split = |record: &TraceRecord| {
+        matches!(record.event, TraceEvent::RangeDescriptor { range: split::PARENT, generation, .. }
+            if generation == order.generation)
+    };
+    let landed = records[order.traced..].iter().position(split);
+    let landed = order.traced + landed.ok_or_else(|| format!("seed {seed}: P was not split"))?;
+    let mut checker = invariants::folded(&records[..=order.named]);
+    let mut counts = vec![(checker.meta().waiting(), checker.meta().agreed())];
+    checker.extend(&records[order.named + 1..landed]);
+    counts.push((checker.meta().waiting(), checker.meta().agreed()));
+    checker.extend(&records[landed..=landed]);
+    counts.push((checker.meta().waiting(), checker.meta().agreed()));
+    let waited = checker.meta().waited();
+    if waited == 0 || counts != [(1, 0), (waited, 0), (0, waited)] {
+        return Err(format!(
+            "seed {seed}: check 16 let {waited} descriptors wait, and stood at {counts:?} where the \
+             meta range named P, before the first apply of the split, and after it"
+        ));
+    }
+    let mut unstated = invariants::folded(&records[..order.crashed]);
+    for record in &records[order.crashed..=order.named] {
+        if !split(record) {
+            unstated.push(record);
+        }
+    }
+    let said = unstated.verdict_of(Fold::MetaNeverGoesBack);
+    let said = said.err().unwrap_or_default();
+    let names = format!(
+        "names range {} at generation {}",
+        split::PARENT,
+        order.generation
+    );
+    if said.contains(&names) && said.contains("which check 7 had not traced before it") {
+        return Ok(waited);
+    }
+    Err(format!(
+        "seed {seed}: check 16 without node 3's statement says {said:?}"
+    ))
+}
+
+/// P's leader crashes once the split is on its disk and before it has traced it, with both
+/// followers down (`sim/split/restated.rs`). On every seed it says at its next start that it
+/// holds both halves, before any node has traced the split; the meta range applies what it says of
+/// P before that too; and it votes in the right half, though it never traced how it came by it.
+/// Every check passes to the run's end. Check 20 holds the vote, and check 16 lets the meta
+/// range's descriptor wait, by the statement alone: without it each fails there. Before this,
+/// check 20 had one seed of the sharded sweep for it (9699), and check 16 had none.
+// D-NNN
+#[test]
+fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range() {
+    let count = seeds();
+    let outcomes = sweep(count, |seed| -> Result<usize, String> {
+        let run = crash_before_the_trace(seed);
+        run.check()?;
+        let order = run.order()?;
+        votes_by_its_restatement(&run, &order)?;
+        waits_for_the_first_apply(&run, &order)
+    });
+    let waited = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let waited = waited.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a restated split: {count} seeds; the meta range named the left half before its first \
+         trace {} times, {} of the seeds more than once",
+        waited.iter().sum::<usize>(),
+        waited.iter().filter(|times| **times > 1).count()
+    );
+}
+
 /// Shape (iii) where a split's apply is two batches. The crash falls after the first, the applied
 /// index. If the second is not on the disk by then, node 4 comes back with P past the split and
 /// with its old span, and with no right half. At that start check 7 says that P's descriptor is
@@ -2745,4 +2846,218 @@ fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
         caught as u64 >= at_least,
         "{caught} of {count} crashes fell between the two batches, and {at_least} should (D-181)"
     );
+}
+
+/// The review's probe of `sim/split/restated.rs`: how long each step takes on each seed, against
+/// the bound that the driver has for it. Trial only.
+#[test]
+fn review_probe_of_the_restated_run() {
+    use std::time::{Duration, Instant as Host};
+    let ms = |of: Duration| of.as_secs_f64() * 1e3;
+    let rows = sweep(seeds(), |seed| {
+        let began = Host::now();
+        let run = crash_before_the_trace(seed);
+        let drove = began.elapsed();
+        let began = Host::now();
+        run.check().unwrap_or_else(|why| panic!("{why}"));
+        let checked = began.elapsed();
+        let order = run.order().unwrap_or_else(|why| panic!("{why}"));
+        let began = Host::now();
+        votes_by_its_restatement(&run, &order).unwrap_or_else(|why| panic!("{why}"));
+        let voted = began.elapsed();
+        let began = Host::now();
+        let waited = waits_for_the_first_apply(&run, &order).unwrap_or_else(|why| panic!("{why}"));
+        let waits = began.elapsed();
+        let records = &run.records;
+        let on = |record: &TraceRecord, node: u64| {
+            record.node.map(|at| u64::from(at.get())) == Some(node)
+        };
+        let after = |from: usize, is: &dyn Fn(&TraceRecord) -> bool| {
+            records[from..].iter().position(is).map(|at| from + at)
+        };
+        let split = records[..order.crashed]
+            .iter()
+            .rposition(|record| {
+                matches!(
+                    record.event,
+                    TraceEvent::RaftProposed {
+                        server: 3,
+                        range: 2,
+                        client: 80,
+                        ..
+                    }
+                )
+            })
+            .expect("asked");
+        let TraceEvent::RaftProposed { index, .. } = records[split].event else {
+            unreachable!()
+        };
+        let committed = after(split, &|record| {
+            matches!(record.event, TraceEvent::RaftCommit { server: 3, range: 2, index: to, .. } if to >= index)
+        })
+        .expect("committed");
+        let back = after(
+            order.restated,
+            &|record| matches!(record.event, TraceEvent::NodeRestarted { node } if node.get() == 4),
+        )
+        .expect("node 4 is back");
+        let led = after(back, &|record| {
+            matches!(
+                record.event,
+                TraceEvent::RaftLeader {
+                    server: 3,
+                    range: 2,
+                    ..
+                }
+            )
+        })
+        .expect("led");
+        let healed = after(led, &|record| {
+            matches!(record.event, TraceEvent::LinkUnblocked { .. })
+        })
+        .expect("healed");
+        let right = order.right;
+        let first = after(order.crashed, &|record| {
+            matches!(record.event, TraceEvent::RaftLeader { range, .. } if range == right)
+        })
+        .expect("R is led");
+        let of_node_4 = after(order.crashed, &|record| {
+            matches!(record.event, TraceEvent::RaftLeader { server: 4, range, .. } if range == right)
+        })
+        .expect("node 4 leads R");
+        let TraceEvent::RaftLeader { term, .. } = records[first].event else {
+            unreachable!()
+        };
+        let looked = records[order.traced].at + Duration::from_secs(1);
+        let asked = records[of_node_4].at >= looked;
+        let last = after(
+            order.traced,
+            &|record| matches!(record.event, TraceEvent::NodeRestarted { node } if node.get() == 2),
+        )
+        .expect("node 2 is back");
+        let lost = records[led..order.traced]
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record.event,
+                    TraceEvent::RaftQuorumLost {
+                        server: 3,
+                        range: 2,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let meta = after(order.restated, &|record| {
+            matches!(record.event, TraceEvent::RaftLeader { range: 1, .. })
+        });
+        let since = |from: usize, to: usize| ms(records[to].at.duration_since(records[from].at));
+        if seed == 0 {
+            for record in records[committed..=order.restated].iter().filter(|record| {
+                on(record, 3)
+                    && !matches!(
+                        record.event,
+                        TraceEvent::MessageSent { .. }
+                            | TraceEvent::MessageDelivered { .. }
+                            | TraceEvent::MessageDropped { .. }
+                    )
+            }) {
+                let mut said = format!("{:?}", record.event);
+                said.truncate(150);
+                println!("PROBE0 {:?} {said}", record.at);
+            }
+        }
+        let window: Vec<String> = records[committed + 1..order.crashed]
+            .iter()
+            .filter(|record| on(record, 3))
+            .map(|record| {
+                let said = format!("{:?}", record.event);
+                said.split([' ', '{']).next().unwrap_or_default().to_owned()
+            })
+            .collect();
+        let times: Vec<(&'static str, f64)> = vec![
+            ("proposed to commit, of 3000", since(split, committed)),
+            ("commit to sync, of 3000", since(committed, order.crashed)),
+            (
+                "node 3 back to meta's leader (1000 pass before node 4)",
+                meta.map_or(-1.0, |at| since(order.crashed, at)),
+            ),
+            ("node 4 back to node 3 leads P, of 3000", since(back, led)),
+            (
+                "node 3 leads P to meta names P, of 3000",
+                since(led, order.named),
+            ),
+            (
+                "heal to node 4 splits, of 3000",
+                since(healed, order.traced),
+            ),
+            (
+                "node 4 splits to R's first leader, of 1000",
+                since(order.traced, first),
+            ),
+            (
+                "looked to node 4 leads R, of 1300",
+                if asked {
+                    ms(records[of_node_4].at.duration_since(looked))
+                } else {
+                    -1.0
+                },
+            ),
+            ("R's first leader's term", term as f64),
+            ("P's quorum lost in the cut", lost as f64),
+            ("the split's index in P", index as f64),
+            (
+                "start to node 4's crash, ms",
+                ms(records[split].at.duration_since(records[0].at)),
+            ),
+            ("records", records.len() as f64),
+            (
+                "records after node 2 is back",
+                (records.len() - last) as f64,
+            ),
+            ("waited", waited as f64),
+            ("host ms drive", ms(drove)),
+            ("host ms check", ms(checked)),
+            ("host ms votes", ms(voted)),
+            ("host ms waits", ms(waits)),
+        ];
+        (seed, asked, window, times)
+    });
+    println!(
+        "PROBE {} seeds; a transfer of R asked on {}",
+        rows.len(),
+        rows.iter().filter(|row| row.1).count()
+    );
+    for at in 0..rows[0].3.len() {
+        let mut of: Vec<(f64, u64)> = rows.iter().map(|row| (row.3[at].1, row.0)).collect();
+        of.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let pick = |share: f64| of[((of.len() - 1) as f64 * share) as usize].0;
+        let top: Vec<String> = of
+            .iter()
+            .rev()
+            .take(8)
+            .map(|(value, seed)| format!("{value:.1}@{seed}"))
+            .collect();
+        let sum: f64 = of.iter().map(|(value, _)| value).sum();
+        println!(
+            "PROBE {:<55} min {:.1} p50 {:.1} p90 {:.1} p99 {:.1} sum {:.0} top {}",
+            rows[0].3[at].0,
+            of[0].0,
+            pick(0.5),
+            pick(0.9),
+            pick(0.99),
+            sum,
+            top.join(" ")
+        );
+    }
+    let mut kinds: std::collections::BTreeMap<Vec<String>, usize> =
+        std::collections::BTreeMap::new();
+    for row in &rows {
+        *kinds.entry(row.2.clone()).or_default() += 1;
+    }
+    let mut kinds: Vec<_> = kinds.into_iter().collect();
+    kinds.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    for (window, n) in kinds.iter().take(12) {
+        println!("PROBE window on {n} seeds: {}", window.join(" "));
+    }
 }
