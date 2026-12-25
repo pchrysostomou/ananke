@@ -1673,6 +1673,75 @@ fn a_change_asked_again_appends_a_no_op_only_when_taken_on_anew() {
     invariants::commit_majority(&group.events, 3).unwrap();
 }
 
+/// A leader of {1, 2, 3} is told where 4 is while 4 catches up, and later where 5 is. The
+/// joint entry and `C_new` carry each address, on every server that has them, and `C_new`
+/// takes them from the joint entry. A voter that leaves takes its address along, and with no
+/// address left the configuration is the one that a group without any would have.
+// D-NNN: a configuration carries its voters' addresses.
+#[test]
+fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
+    let mut group = Group::new(
+        &[
+            (1, &[1, 2, 3]),
+            (2, &[1, 2, 3]),
+            (3, &[1, 2, 3]),
+            (4, &[]),
+            (5, &[]),
+        ],
+        Variant::Correct,
+    );
+    group.elect(s(1));
+    group.settle();
+    group.apply_committed(s(1));
+    let address = |n: u64| Bytes::from(format!("10.0.0.{n}:7000"));
+    let carried = |of: &[u64]| -> BTreeMap<ServerId, Bytes> {
+        of.iter().map(|&n| (s(n), address(n))).collect()
+    };
+    assert_eq!(group.cores[&s(1)].addresses_wanted().count(), 0);
+    let changes: [(&[u64], &[u64], &[u64], &[u64]); 3] = [
+        (&[1, 2, 4], &[4], &[4], &[4]),
+        (&[1, 4, 5], &[5], &[4, 5], &[4, 5]),
+        (&[1, 2, 3], &[], &[4, 5], &[]),
+    ];
+    for (voters, told, in_joint, in_new) in changes {
+        let outputs = group.step(s(1), Input::Change(ids(voters)));
+        assert!(!rejected(&outputs), "{voters:?}: the change was accepted");
+        let leader = group.cores.get_mut(&s(1)).expect("the leader");
+        for &n in told {
+            assert!(leader.addresses_wanted().any(|server| server == s(n)));
+            leader.tell_address(s(n), address(n));
+            assert!(!leader.addresses_wanted().any(|server| server == s(n)));
+        }
+        // One that the change does not name is not kept.
+        leader.tell_address(s(9), address(9));
+        group.settle();
+        group.apply_committed(s(1));
+        for &n in voters {
+            let configurations: Vec<&Configuration> = group.cores[&s(n)]
+                .log()
+                .iter()
+                .filter_map(|entry| match &entry.payload {
+                    Payload::Config(config) => Some(config),
+                    _ => None,
+                })
+                .collect();
+            let [.., joint, last] = configurations[..] else {
+                panic!("{voters:?}: server {n} has no joint entry and `C_new`");
+            };
+            assert_eq!(
+                joint.new_voters,
+                Some(ids(voters)),
+                "{voters:?}: server {n}"
+            );
+            assert_eq!(joint.addresses, carried(in_joint), "{voters:?}: server {n}");
+            assert_eq!(last.voters, ids(voters), "{voters:?}: server {n}");
+            assert_eq!(last.addresses, carried(in_new), "{voters:?}: server {n}");
+            assert_eq!(group.membership(s(n)), last, "{voters:?}: server {n}");
+        }
+    }
+    assert_eq!(group.membership(s(1)), &Configuration::of(&ids(&[1, 2, 3])));
+}
+
 /// The early joint entry (`RaftConfig::joint_before_caught_up`), on and off. The leader
 /// of {1, 2, 3} is asked to add 4, whose log is empty. On, the step that accepts the
 /// change appends the joint entry and nothing before it, and the change completes with no
@@ -2156,7 +2225,7 @@ fn a_truncation_reverts_the_configuration_and_the_persist_carries_it() {
     let joint = Configuration {
         voters: ids(&[1, 2, 3]),
         new_voters: Some(ids(&[1, 2, 3, 4, 5])),
-        learners: Vec::new(),
+        ..Configuration::default()
     };
     let outputs = follower.step(Input::Message {
         from: s(1),
@@ -2225,7 +2294,7 @@ fn a_restart_restores_the_latest_configuration_entry_from_the_log() {
     let joint = Configuration {
         voters: ids(&[1, 2, 3]),
         new_voters: Some(ids(&[1, 2, 3, 4, 5])),
-        learners: Vec::new(),
+        ..Configuration::default()
     };
     let restored = Raft::restore(
         s(2),

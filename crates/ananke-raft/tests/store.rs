@@ -305,7 +305,7 @@ fn the_config_key_comes_back_consistent_and_a_mismatch_is_refused() {
     let joint = Configuration {
         voters: vec![ServerId(1), ServerId(2), ServerId(3)],
         new_voters: Some(vec![ServerId(1), ServerId(2), ServerId(3), ServerId(4)]),
-        learners: Vec::new(),
+        ..Configuration::default()
     };
     let config_entry = Entry {
         term: 1,

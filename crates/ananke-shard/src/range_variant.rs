@@ -381,6 +381,19 @@ pub enum RangeVariant {
     /// well, the task is the one before D-209 in everything (`meta_sender`).
     // D-209
     RefillTurnMovesTwice,
+    /// A configuration entry carries no address of its voters, and a node keeps none of a
+    /// configuration, as before D-NNN: a voter that the bootstrap does not name is found
+    /// through range 0 alone. Without a leader there, two of a range's three voters that hold
+    /// its whole log elect nobody (issue #320). A test instrument outside §10's count: check 25
+    /// and D-NNN's directed tests catch it.
+    // D-NNN
+    EntryLeavesOutAddresses,
+    /// A node does not read the addresses of its ranges' configurations when it starts. It
+    /// reads those of a configuration that it takes afterwards, so it is as it should be until
+    /// its first restart. A test instrument outside §10's count: check 25 and D-NNN's directed
+    /// tests catch it.
+    // D-NNN
+    StartIgnoresAddresses,
 }
 
 impl RangeVariant {
@@ -415,6 +428,8 @@ impl RangeVariant {
         RangeVariant::AppliedCopyDropped,
         RangeVariant::MetaHintOutlivesItsLeader,
         RangeVariant::RefillTurnMovesTwice,
+        RangeVariant::EntryLeavesOutAddresses,
+        RangeVariant::StartIgnoresAddresses,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -481,6 +496,8 @@ impl RangeVariant {
             RangeVariant::ReturnsBelowRemoval => 1 << 27,
             RangeVariant::LeaseAnswersACollector => 1 << 29,
             RangeVariant::ReturnsInTheStreamsTerm => 1 << 30,
+            RangeVariant::EntryLeavesOutAddresses => 1 << 31,
+            RangeVariant::StartIgnoresAddresses => 1 << 32,
         }
     }
 
@@ -518,7 +535,9 @@ impl RangeVariant {
             | RangeVariant::SplitIgnoresHeldRightHalf
             | RangeVariant::AppliedCopyDropped
             | RangeVariant::MetaHintOutlivesItsLeader
-            | RangeVariant::RefillTurnMovesTwice => false,
+            | RangeVariant::RefillTurnMovesTwice
+            | RangeVariant::EntryLeavesOutAddresses
+            | RangeVariant::StartIgnoresAddresses => false,
         }
     }
 
@@ -555,6 +574,8 @@ impl RangeVariant {
             RangeVariant::AppliedCopyDropped => "AppliedCopyDropped",
             RangeVariant::MetaHintOutlivesItsLeader => "MetaHintOutlivesItsLeader",
             RangeVariant::RefillTurnMovesTwice => "RefillTurnMovesTwice",
+            RangeVariant::EntryLeavesOutAddresses => "EntryLeavesOutAddresses",
+            RangeVariant::StartIgnoresAddresses => "StartIgnoresAddresses",
         }
     }
 }
@@ -697,9 +718,10 @@ mod tests {
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
-        // for a split's apply as built, and D-209's two and D-210's one for the `meta`
-        // task and its commands as they were, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 29);
+        // for a split's apply as built, D-209's two and D-210's one for the `meta`
+        // task and its commands as they were, and D-NNN's two for a voter's address, none
+        // of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 31);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -718,8 +740,9 @@ mod tests {
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
-        // client as built and K3 as first ruled, D-214's split as built, and D-210's and
-        // D-209's, which keep the `meta` task and its commands as they were.
+        // client as built and K3 as first ruled, D-214's split as built, D-210's and
+        // D-209's, which keep the `meta` task and its commands as they were, and D-NNN's two
+        // for a voter's address.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -740,7 +763,9 @@ mod tests {
                 "SplitIgnoresHeldRightHalf",
                 "AppliedCopyDropped",
                 "MetaHintOutlivesItsLeader",
-                "RefillTurnMovesTwice"
+                "RefillTurnMovesTwice",
+                "EntryLeavesOutAddresses",
+                "StartIgnoresAddresses"
             ],
             "the range layer's instruments outside §10's count"
         );

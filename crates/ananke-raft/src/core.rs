@@ -926,6 +926,10 @@ struct Change {
     new_voters: Vec<ServerId>,
     /// The learners catching up, each with its round under way.
     learners: BTreeMap<ServerId, Learner>,
+    /// The addresses for the joint entry: those of the configuration in force, and those
+    /// that the host has said since ([`Raft::tell_address`]).
+    // D-NNN: a configuration carries its voters' addresses.
+    addresses: BTreeMap<ServerId, Bytes>,
 }
 
 /// One learner's catch-up (thesis §4.2.1), measured in the leader's ticks: a round
@@ -1530,6 +1534,31 @@ impl Raft {
             new_voters: &change.new_voters,
             learners: change.learners.keys().copied().collect(),
         })
+    }
+
+    /// The voters of the change in flight that this leader has no address of. The host
+    /// tells it the ones it has been told itself ([`Raft::tell_address`]).
+    // D-NNN: a configuration carries its voters' addresses.
+    pub fn addresses_wanted(&self) -> impl Iterator<Item = ServerId> + '_ {
+        self.change.iter().flat_map(|change| {
+            let known = |server: &ServerId| change.addresses.contains_key(server);
+            change.new_voters.iter().copied().filter(move |s| !known(s))
+        })
+    }
+
+    /// Where `server`, a voter of the change in flight, is. The joint entry carries it and
+    /// so does `C_new`, and with them it reaches every server that has the configuration.
+    /// Nothing else follows from it: no message, and no other entry.
+    ///
+    /// The host says it before the step that ends the catch-up. It can, because it needed
+    /// the address itself to send that server what it has just acknowledged.
+    // D-NNN: a configuration carries its voters' addresses.
+    pub fn tell_address(&mut self, server: ServerId, address: Bytes) {
+        if let Some(change) = &mut self.change
+            && change.new_voters.contains(&server)
+        {
+            change.addresses.entry(server).or_insert(address);
+        }
     }
 
     /// The configuration in force: the latest configuration entry in the log,
@@ -2892,6 +2921,7 @@ impl Raft {
                 self.change = Some(Change {
                     new_voters: target,
                     learners: tracked,
+                    addresses: self.membership.addresses.clone(),
                 });
                 self.append_local(vec![Entry {
                     term: self.term,
@@ -2933,16 +2963,23 @@ impl Raft {
     /// Appends the joint entry `C_old,new` and replicates it: from here elections
     /// and commits need majorities of both voter sets, on this leader at once and
     /// on every server the entry reaches (thesis §4.3).
+    ///
+    /// The entry carries every address that this leader has of a voter of either set.
     fn append_joint(&mut self, new_voters: Vec<ServerId>) {
-        self.change = None;
+        // D-NNN: a configuration carries its voters' addresses.
+        let known = self.change.take().map_or_else(
+            || self.membership.addresses.clone(),
+            |change| change.addresses,
+        );
+        let joint = Configuration {
+            voters: self.membership.voters.clone(),
+            new_voters: Some(new_voters),
+            ..Configuration::default()
+        };
         let entry = Entry {
             term: self.term,
             index: self.last_index() + 1,
-            payload: Payload::Config(Configuration {
-                voters: self.membership.voters.clone(),
-                new_voters: Some(new_voters),
-                learners: Vec::new(),
-            }),
+            payload: Payload::Config(joint.with_addresses(&known)),
         };
         self.append_local(vec![entry]);
         for peer in self.replication_peers() {
@@ -3052,7 +3089,8 @@ impl Raft {
     /// once the joint entry is committed, propose `C_new`; once `C_new` is
     /// committed and this leader is not in it, step down. Both run on whichever
     /// leader holds the configuration when its commit index gets there, so a
-    /// change survives the leader that started it.
+    /// change survives the leader that started it. So do the addresses of the voters,
+    /// which `C_new` takes from the joint entry.
     fn after_commit(&mut self) {
         if self.role != Role::Leader
             || self.membership_index == 0
@@ -3064,11 +3102,10 @@ impl Raft {
             let entry = Entry {
                 term: self.term,
                 index: self.last_index() + 1,
-                payload: Payload::Config(Configuration {
-                    voters: new,
-                    new_voters: None,
-                    learners: Vec::new(),
-                }),
+                // D-NNN: a configuration carries its voters' addresses.
+                payload: Payload::Config(
+                    Configuration::of(&new).with_addresses(&self.membership.addresses),
+                ),
             };
             self.append_local(vec![entry]);
             for peer in self.replication_peers() {

@@ -138,6 +138,8 @@ mod readd;
 pub use installed::{InstallCounts, Installed, installs_compared};
 pub use judged::{Judged, judged};
 pub use readd::{DelayedAnswer, ReaddWindow};
+mod routes;
+pub use routes::Routes;
 mod removal;
 use removal::RemovalEvidence;
 mod returning;
@@ -3546,6 +3548,8 @@ pub struct Checker {
     // D-168
     factor: Option<factor::ReplicationFactor>,
     readd: ReaddWindow,
+    // D-NNN
+    routes: Routes,
 }
 
 impl Checker {
@@ -3603,6 +3607,14 @@ impl Checker {
             factor.push(record);
         }
         self.readd.push(record);
+        self.routes.push(record);
+    }
+
+    /// Check 25's fold as it stands (D-NNN).
+    // D-NNN
+    #[must_use]
+    pub fn routes(&self) -> &Routes {
+        &self.routes
     }
 
     /// The re-add window, including delayed progress resets that the sweep pins.
@@ -3699,6 +3711,7 @@ impl Checker {
             .into_iter()
             .try_for_each(|fold| self.verdict_of(fold))
             .and_then(|()| self.readd.verdict())
+            .and_then(|()| self.routes.verdict())
     }
 
     /// Check 16's fold as it stands: how many named descriptors waited on a statement,

@@ -38,9 +38,12 @@ use std::net::SocketAddr;
 
 use ananke_env::{Decision, Environment};
 use ananke_raft::core::SnapshotAction;
+use ananke_raft::types::Configuration;
 use ananke_raft::{Index, Input, Message, Output, Persist, Raft, ServerId};
+use bytes::Bytes;
 
 use crate::RangeId;
+use crate::registry::PeerLookup;
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// The stamps a step's outputs carry.
@@ -285,6 +288,11 @@ pub struct Cores {
     /// are read at the step that produced it, where `after` has to be known.
     applied: BTreeMap<RangeId, Index>,
     meters: Meters,
+    /// The addresses this node has been told, which its tasks look their routes up in. A
+    /// core's configuration adds to them the moment the core has it, and a leader's change
+    /// takes from them the ones its entries carry ([`Cores::share_addresses`]).
+    // D-NNN: a configuration carries its voters' addresses.
+    addresses: Option<PeerLookup>,
 }
 
 impl Cores {
@@ -297,6 +305,7 @@ impl Cores {
             held_bytes: 0,
             applied: BTreeMap::new(),
             meters: Meters::default(),
+            addresses: None,
         }
     }
 
@@ -360,12 +369,36 @@ impl Cores {
     // PROPOSED(D-086): the applied watermark is the core's at every start, not zero —
     // the same fix, found under `sim/raft.rs`'s arms.
     pub fn insert(&mut self, range: RangeId, core: Raft) {
+        self.read_addresses(core.membership());
         if !self.variants.contains(NodeVariant::RestartAppliesFromZero) {
             self.applied.insert(range, core.applied());
         }
         if let Some(replaced) = self.slots.insert(range, Slot::new(core)) {
             let held: usize = replaced.held.iter().map(|held| held.bytes).sum();
             self.held_bytes = self.held_bytes.saturating_sub(held);
+        }
+    }
+
+    /// Has the cores put what they learn of their voters' addresses into `addresses`, and
+    /// take from there what a change's entries carry. The configurations of the cores that
+    /// are on the node are read at once, so a node that starts has them before it asks for
+    /// its first vote, whether range 0 can answer it or not. `read_those_held` is false for
+    /// [`RangeVariant::StartIgnoresAddresses`](crate::RangeVariant::StartIgnoresAddresses).
+    // D-NNN: a configuration carries its voters' addresses.
+    pub(crate) fn share_addresses(&mut self, addresses: PeerLookup, read_those_held: bool) {
+        self.addresses = Some(addresses);
+        if read_those_held {
+            for slot in self.slots.values() {
+                self.read_addresses(slot.core.membership());
+            }
+        }
+    }
+
+    /// Keeps the addresses that `config` carries, where there is something to keep them in.
+    // D-NNN: a configuration carries its voters' addresses.
+    fn read_addresses(&self, config: &Configuration) {
+        if let Some(addresses) = &self.addresses {
+            addresses.read(config);
         }
     }
 
@@ -506,6 +539,10 @@ impl Cores {
         // PROPOSED(D-083): the applied watermark moves with the replica a switch
         // builds.
         self.applied.insert(range, core.applied());
+        // D-NNN: the snapshot's configuration carries its voters' addresses.
+        if let Some(addresses) = &self.addresses {
+            addresses.read(core.membership());
+        }
         slot.core = core;
         slot.installing = false;
         // The outputs of the replaced core's last persist are not the new core's:
@@ -711,7 +748,32 @@ impl Cores {
             .variants
             .contains(ananke_raft::core::Variant::SendBeforePersist);
         let prefix_before = slot.core.snapshot().0;
+        // D-NNN: a configuration carries its voters' addresses. The leader has the one of
+        // a server that catches up from the lookup that its first frame to it asked for, so
+        // it has it here before the answer that ends the catch-up.
+        if let Some(addresses) = &self.addresses {
+            let told: Vec<(ServerId, Bytes)> = slot
+                .core
+                .addresses_wanted()
+                .filter_map(|server| Some((server, addresses.told(server)?)))
+                .collect();
+            for (server, address) in told {
+                slot.core.tell_address(server, address);
+            }
+        }
         let outputs = slot.core.step(input);
+        // D-NNN: a configuration is in force from its append, and so are its addresses.
+        if let Some(addresses) = &self.addresses {
+            for output in &outputs {
+                if let Output::Persist(Persist {
+                    config: Some((_, config)),
+                    ..
+                }) = output
+                {
+                    addresses.read(config);
+                }
+            }
+        }
         // A compaction the step took carries the watermark up with it. The indices it
         // drops were applied — a take or a record is written at the `apply` task's own
         // applied index, the rule `RaftStore::open` reads as `applied.max(snap_index)` —

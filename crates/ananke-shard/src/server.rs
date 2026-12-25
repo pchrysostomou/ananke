@@ -5163,6 +5163,12 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
     let (peer_lookup, root_answers) = PeerLookup::new(meta_jobs.clone(), resend);
+    // D-NNN: a configuration carries its voters' addresses, so a node that starts can reach
+    // the voters of its ranges before range 0 has a leader.
+    if !range_variants.contains(RangeVariant::EntryLeavesOutAddresses) {
+        let read_those_held = !range_variants.contains(RangeVariant::StartIgnoresAddresses);
+        cores.share_addresses(peer_lookup.clone(), read_those_held);
+    }
     let host = ServerHost {
         env: env.clone(),
         id,
@@ -8583,7 +8589,7 @@ mod tests {
         let joint = Configuration {
             voters: vec![ServerId(1), ServerId(2)],
             new_voters: Some(vec![ServerId(1)]),
-            learners: Vec::new(),
+            ..Configuration::default()
         };
         let core = elect(Raft::restore_compacted(
             ServerId(1),
@@ -9297,7 +9303,7 @@ mod tests {
         let joint = Configuration {
             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
             new_voters: Some(vec![ServerId(1), ServerId(2), ServerId(4)]),
-            learners: Vec::new(),
+            ..Configuration::default()
         };
         for id in [ServerId(1), ServerId(4)] {
             let found = split_on(id, joint.clone());
