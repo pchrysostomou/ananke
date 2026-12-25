@@ -2015,6 +2015,7 @@ async fn snapshot_task<E: Environment>(
                         term,
                         last_index,
                         last_term,
+                        take,
                         file,
                         offset,
                         total,
@@ -2022,13 +2023,15 @@ async fn snapshot_task<E: Environment>(
                         data,
                     },
             } => {
+                // D-NNN: every answer names the stream of its chunk, the take included.
+                let echoed = (last_index, last_term, take);
                 if term < store.term() {
                     // A stale leader's stream: let it time out.
                     continue;
                 }
                 if store.applied() >= last_index {
                     // Everything the snapshot carries is already here: say so.
-                    let message = snapshot::installed(store.term(), (last_index, last_term));
+                    let message = snapshot::installed(store.term(), echoed);
                     send_message(&env, &sock, &addrs, id, from, message, store.incarnation()).await;
                     continue;
                 }
@@ -2038,18 +2041,17 @@ async fn snapshot_task<E: Environment>(
                 }
                 let fed = assembler
                     .on_chunk(
-                        from, term, last_index, last_term, file, offset, total, done, data,
+                        from, term, last_index, last_term, take, file, offset, total, done, data,
                     )
                     .await;
                 match fed {
                     Ok(Feed::Ack { file, offset }) => {
-                        let message =
-                            snapshot::ack(store.term(), (last_index, last_term), file, offset);
+                        let message = snapshot::ack(store.term(), echoed, file, offset);
                         send_message(&env, &sock, &addrs, id, from, message, store.incarnation())
                             .await;
                     }
                     Ok(Feed::Restart) => {
-                        let message = snapshot::start_over(store.term(), (last_index, last_term));
+                        let message = snapshot::start_over(store.term(), echoed);
                         send_message(&env, &sock, &addrs, id, from, message, store.incarnation())
                             .await;
                     }
@@ -2062,7 +2064,7 @@ async fn snapshot_task<E: Environment>(
                     }
                     Err(_) => {
                         assembler.abandon().await;
-                        let message = snapshot::start_over(store.term(), (last_index, last_term));
+                        let message = snapshot::start_over(store.term(), echoed);
                         send_message(&env, &sock, &addrs, id, from, message, store.incarnation())
                             .await;
                     }
@@ -2074,7 +2076,7 @@ async fn snapshot_task<E: Environment>(
                 // are durable when it is traced.
                 let installing = env.decision();
                 let Some(ready) = staged.take() else { continue };
-                let identity = (ready.last_index, ready.last_term);
+                let identity = ready.echoed();
                 let to = ready.from;
                 match assembler.finish(&ready, &repair).await {
                     Ok(()) => {
@@ -2126,8 +2128,7 @@ async fn snapshot_task<E: Environment>(
             }
             Snap::Skip => {
                 let Some(ready) = staged.take() else { continue };
-                let message =
-                    snapshot::installed(store.term(), (ready.last_index, ready.last_term));
+                let message = snapshot::installed(store.term(), ready.echoed());
                 send_message(
                     &env,
                     &sock,
@@ -2147,6 +2148,7 @@ async fn snapshot_task<E: Environment>(
                     Message::InstallSnapshotResponse {
                         last_index,
                         last_term,
+                        take,
                         file,
                         offset,
                         status,
@@ -2162,6 +2164,13 @@ async fn snapshot_task<E: Environment>(
                     || out.sender.last_index != last_index
                     || out.sender.last_term != last_term
                 {
+                    continue;
+                }
+                // D-NNN: a stream is known by its take as well. What an answer to a stream
+                // of another take says of its place or its files is nothing about this
+                // stream's. That the snapshot is installed is true whichever take it came
+                // from.
+                if out.sender.take != take && status != SnapshotStatus::Installed {
                     continue;
                 }
                 let mut ended = false;
@@ -2272,33 +2281,44 @@ async fn start_stream<E: Environment>(
     term: Term,
 ) -> Option<Outbound> {
     let env = &task.env;
-    let (dir, last_index, last_term) = if task.config.variants.contains(Variant::SharedSnapshotDir)
-    {
-        match task.store.snapshot_record().await {
-            Ok(Some(record)) if record.taken && !record.dir.is_empty() => (
-                PathBuf::from(&record.dir),
-                record.last_index,
-                record.last_term,
-            ),
-            _ => {
-                // No checkpoint of our own to stream: ask for a fresh take.
-                task.inbox.push(Event::StreamFailed { to, retake: true });
-                return None;
+    let (dir, last_index, last_term, take) =
+        if task.config.variants.contains(Variant::SharedSnapshotDir) {
+            match task.store.snapshot_record().await {
+                Ok(Some(record)) if record.taken && !record.dir.is_empty() => (
+                    PathBuf::from(&record.dir),
+                    record.last_index,
+                    record.last_term,
+                    // One directory for every take at its index: no stream can say which.
+                    0,
+                ),
+                _ => {
+                    // No checkpoint of our own to stream: ask for a fresh take.
+                    task.inbox.push(Event::StreamFailed { to, retake: true });
+                    return None;
+                }
             }
-        }
+        } else {
+            match snapshot::find_version(env, &task.engine_dir, index).await {
+                Ok(Some((dir, take))) => (dir, index, term, take),
+                _ => {
+                    // No complete version of that index: the take is still in
+                    // flight, a crash cut it short, or the record is an install's.
+                    // Ask for a take; the `raft` loop waits out one in flight.
+                    task.inbox.push(Event::StreamFailed { to, retake: true });
+                    return None;
+                }
+            }
+        };
+    // D-NNN: a stream is known by its take as well. The variant's streams do not say it,
+    // which is the server as it was, on both ends: nothing tells two takes apart.
+    let take = if task.config.variants.contains(Variant::StreamOfNoTake) {
+        0
     } else {
-        match snapshot::find_version(env, &task.engine_dir, index).await {
-            Ok(Some((dir, _))) => (dir, index, term),
-            _ => {
-                // No complete version of that index: the take is still in
-                // flight, a crash cut it short, or the record is an install's.
-                // Ask for a take; the `raft` loop waits out one in flight.
-                task.inbox.push(Event::StreamFailed { to, retake: true });
-                return None;
-            }
-        }
+        take
     };
-    let sender = Sender::open(env, &dir, to, last_index, last_term, task.store.term()).await;
+    let sender = Sender::open(env, &dir, to, last_index, last_term, task.store.term())
+        .await
+        .map(|sender| sender.of_take(take));
     match sender {
         Ok(sender) => {
             let mut out = Outbound {
@@ -2413,24 +2433,27 @@ async fn reseed<E: Environment>(
                 term,
                 last_index,
                 last_term,
+                take,
                 file,
                 offset,
                 total,
                 done,
                 data,
             } => {
+                // D-NNN: every answer names the stream of its chunk, the take included.
+                let echoed = (last_index, last_term, take);
                 let fed = assembler
                     .on_chunk(
-                        from, term, last_index, last_term, file, offset, total, done, data,
+                        from, term, last_index, last_term, take, file, offset, total, done, data,
                     )
                     .await;
                 match fed {
                     Ok(Feed::Ack { file, offset }) => {
-                        let message = snapshot::ack(term, (last_index, last_term), file, offset);
+                        let message = snapshot::ack(term, echoed, file, offset);
                         send_message(env, sock, addrs, id, from, message, 0).await;
                     }
                     Ok(Feed::Restart) => {
-                        let message = snapshot::start_over(term, (last_index, last_term));
+                        let message = snapshot::start_over(term, echoed);
                         send_message(env, sock, addrs, id, from, message, 0).await;
                     }
                     Ok(Feed::Staged(ready)) => {
@@ -2459,7 +2482,7 @@ async fn reseed<E: Environment>(
                             settled: false,
                             incarnation,
                         };
-                        let identity = (ready.last_index, ready.last_term);
+                        let identity = ready.echoed();
                         let sender = ready.from;
                         match assembler.finish(&ready, &repair).await {
                             Ok(()) => {
@@ -2490,7 +2513,7 @@ async fn reseed<E: Environment>(
                     }
                     Err(_) => {
                         assembler.abandon().await;
-                        let message = snapshot::start_over(term, (last_index, last_term));
+                        let message = snapshot::start_over(term, echoed);
                         send_message(env, sock, addrs, id, from, message, 0).await;
                     }
                 }
