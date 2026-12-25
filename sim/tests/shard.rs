@@ -1183,6 +1183,25 @@ const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client wri
 const UNWRITTEN_PINNED: u64 = 868;
 const LATE_PINNED: u64 = 925;
 
+/// Whether the seed's schedule is uniform, and what the write bound says of such a run under
+/// `ClientIgnoresMismatch`, taken to its end.
+// D-113
+fn write_bound_under_a_client_that_ignores_a_mismatch(seed: u64) -> (bool, Option<String>) {
+    let report = shard::run_to_the_end(
+        seed,
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::of(&[RangeVariant::ClientIgnoresMismatch]),
+    );
+    let uniform = report.checked.uniform();
+    (
+        uniform,
+        uniform
+            .then(|| report.checked.liveness_by_final_range().err())
+            .flatten(),
+    )
+}
+
 /// §10's second catch of `ClientIgnoresMismatch`, "the liveness bound a client that never
 /// converges": the write bound read on the uniform seeds, each run taken to its end since check
 /// 17 would otherwise stop it first. A client that resends to the range it knew gets nothing
@@ -1210,21 +1229,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
     } else {
         share()
     };
-    let bound = |seed| {
-        let report = shard::run_to_the_end(
-            seed,
-            Variants::default(),
-            NodeVariants::correct(),
-            RangeVariants::of(&[RangeVariant::ClientIgnoresMismatch]),
-        );
-        let uniform = report.checked.uniform();
-        (
-            uniform,
-            uniform
-                .then(|| report.checked.liveness_by_final_range().err())
-                .flatten(),
-        )
-    };
+    let bound = write_bound_under_a_client_that_ignores_a_mismatch;
     // D-221: each arm on its pin, at every tier.
     for (seed, words) in [
         (UNWRITTEN_PINNED, NO_WRITE_COMPLETED),
@@ -2372,6 +2377,19 @@ fn pinned_of(
     )
 }
 
+/// The cores of a pin's run whose seed was found before D-231, and on all that came before it: what
+/// D-231 changed is off, and nothing else.
+// D-231
+fn before_d231(cores: impl Into<Variants>) -> Variants {
+    [
+        Variant::ConfirmedReadWaitsForSuccess,
+        Variant::JointEntryBesideAnOpenFence,
+        Variant::LostStoreEndsTheOpenRound,
+    ]
+    .iter()
+    .fold(cores.into(), |set, variant| set.with(*variant))
+}
+
 /// D-195: the node set a pin's seed was found on: a node with no replica of a range drops a
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
@@ -2507,12 +2525,19 @@ fn seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands() {
                     .any(|empty| empty.restarted.is_some())
         },
     );
+    a_new_runs_empty_block_refuses_a_split(&report, 1);
+}
+
+/// The mechanism of seed 286's pin: the one `NoRangeId` of the run is `node`'s, on a new run of it
+/// that no block was granted to yet.
+// D-113
+fn a_new_runs_empty_block_refuses_a_split(report: &shard::Report, node: u64) {
     report.check().unwrap();
     assert!(report.refusals().is_empty(), "no store refused");
     let empties = report.no_range_ids();
     assert_eq!(empties.len(), 1, "one `NoRangeId`: {empties:?}");
     let empty = empties[0];
-    assert_eq!(empty.node, 1);
+    assert_eq!(empty.node, node);
     assert!(empty.restarted.is_some(), "its node restarted before it");
     assert!(!empty.leased_since_restart, "no block granted since then");
     assert!(
@@ -3562,8 +3587,24 @@ fn caught_by_its_vote(report: &shard::Report, node: u64, range: u64) {
 // D-225: re-pinned from seed 329, and on the correct node again.
 #[test]
 fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
-    let (seed, node, parent, right, split) = (313, 3, 2, 13, 101);
-    let correct = pinned(seed);
+    a_restart_restates_a_quarantine_taken_at_a_split(313, Variants::default(), 3, (2, 13, 101));
+}
+
+/// The mechanism of seed 313's pin, on a run with these numbers: the node, and the split of `parent`
+/// at `split` that makes `right`.
+// D-130
+fn a_restart_restates_a_quarantine_taken_at_a_split(
+    seed: u64,
+    cores: Variants,
+    node: u64,
+    (parent, right, split): (u64, u64, u64),
+) {
+    let correct = pinned_of(
+        seed,
+        cores,
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -3638,7 +3679,7 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 
     let variant = pinned_of(
         seed,
-        Variants::default(),
+        cores,
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
         RangeVariants::correct(),
     );
@@ -3691,9 +3732,19 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 // D-225: re-pinned from seed 68, and on the correct node again.
 #[test]
 fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too() {
-    let (seed, node) = (300, 2);
-    // The links, in order: the parent on the node, the right half it makes and the split's index.
     let chain = [(2, 35, 112), (35, 19, 214), (19, 20, 245)];
+    a_chain_of_splits_carries_a_quarantine_down(300, Variants::default(), 2, chain);
+}
+
+/// The mechanism of seed 300's pin, on a run with these numbers: the node, and the links in order,
+/// each the parent on the node, the right half it makes and the split's index.
+// D-130
+fn a_chain_of_splits_carries_a_quarantine_down(
+    seed: u64,
+    cores: Variants,
+    node: u64,
+    chain: [(u64, u64, u64); 3],
+) {
     let made_on = |record: &TraceRecord, parent: u64, right: u64, split: u64| {
         node_of(record) == Some(node)
             && matches!(record.event, TraceEvent::RangeCreated {
@@ -3708,7 +3759,12 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
         matches!(record.event, TraceEvent::RaftVote { server, range, granted: true, .. }
             if server == node && range == right)
     };
-    let correct = pinned(seed);
+    let correct = pinned_of(
+        seed,
+        cores,
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -3727,8 +3783,8 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
     );
     let reseeded = at(
         refused,
-        "range 2 marked again",
-        &|record| matches!(record.event, TraceEvent::RaftReseeded { server, range: 2 } if server == node),
+        "the first parent marked again",
+        &|record| matches!(record.event, TraceEvent::RaftReseeded { server, range } if server == node && range == chain[0].0),
     );
     let mut from = reseeded;
     let mut made_at = Vec::new();
@@ -3799,7 +3855,7 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
 
     let variant = pinned_of(
         seed,
-        Variants::default(),
+        cores,
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
         RangeVariants::correct(),
     );
@@ -4662,8 +4718,13 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
 // D-225: re-pinned from seed 992, on the sweep's schedule and the correct node.
 #[test]
 fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
-    let seed = 156;
-    let on = |range| shard::run_of(seed, Variants::default(), NodeVariants::correct(), range);
+    a_retry_refused_once_the_refill_lands_takes_no_effect(156, Variants::default());
+}
+
+/// The mechanism of seed 156's pin, on `seed` with these cores.
+// PROPOSED(D-137)
+fn a_retry_refused_once_the_refill_lands_takes_no_effect(seed: u64, cores: Variants) {
+    let on = |range| shard::run_of(seed, cores, NodeVariants::correct(), range);
     let report = on(RangeVariants::of(&[RangeVariant::RefusedAfterRefill]));
     let asked = report.retries_asked();
     let retried = asked
