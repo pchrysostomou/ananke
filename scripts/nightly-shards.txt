@@ -314,7 +314,7 @@
 18	raft	0.3	seed_102_no_longer_reaches_a_lost_state_refusal	6
 18	ranges	0.2	a_core_that_asks_for_a_snapshot_action_fails_the_run	6
 18	wal	0.1	same_seed_gives_byte_identical_trace	6
-# shard 19: 6307.2 cpu s
+# shard 19: 6351.6 cpu s
 19	raft	2150.7	a_leader_that_shares_one_snapshot_directory_and_streams_one_follower_at_a_time_is_caught	2
 19	raft	1843.6	a_server_that_resets_its_timer_on_any_message_is_caught	4
 19	ranges	850.8	a_node_that_steps_a_core_while_its_persist_is_outstanding_is_caught	6
