@@ -1767,7 +1767,32 @@ impl<E: Environment> Task<E> {
             take,
         };
         let bytes = data.len();
-        match self.plan.on_chunk(range, from, at, bytes, done) {
+        let begins = self.plan.begins(range, from);
+        let landing = self.plan.on_chunk(range, from, at, bytes, done);
+        // D-NNN: an assembly begins with the first byte of a file and in an empty directory.
+        // What lies there is of a stream that this task no longer holds: one from before the
+        // node's restart, which the task forgets and the disk does not, one whose assembly was
+        // displaced, or one that was told to start over. It can be another take's, and a file
+        // of it would stand in this stream's store. It goes here, in front of the first write,
+        // so a crash on the way leaves files that no assembly holds, and the next one begins
+        // here again. A chunk from the middle of a stream begins none: what came before it is
+        // gone, and the sender starts over at once.
+        let into = if begins { landing.stages_into() } else { None };
+        if let Some(dir) = into {
+            let refused = if offset == 0 {
+                self.empty(dir).await.err().map(|_| StartOver::Unusable)
+            } else {
+                Some(StartOver::Identity)
+            };
+            if let Some(reason) = refused {
+                self.plan.not_begun(range, from);
+                return self
+                    .start_over(range, from, reason, held_term(), echoed)
+                    .await;
+            }
+            self.receiving.insert((range, from), Inbound::default());
+        }
+        match landing {
             Landing::Waiting { .. } => {
                 // The node is assembling as many streams as its cap allows and this is
                 // not one of them: nothing was written and no other assembly was
@@ -1812,8 +1837,8 @@ impl<E: Environment> Task<E> {
                 let answer = snapshot::installed(held_term(), echoed);
                 self.answer(range, from, answer, incarnation()).await;
             }
-            Landing::Restarted { dir, .. } => {
-                self.clear(&dir).await;
+            Landing::Restarted { .. } => {
+                // The chunk that begins the assembly anew empties the directory (D-NNN).
                 self.receiving.insert((range, from), Inbound::default());
                 self.start_over(range, from, StartOver::Identity, held_term(), echoed)
                     .await;
@@ -3001,6 +3026,25 @@ impl<E: Environment> Task<E> {
             let _ = fs.remove_file(&dir.join(name)).await;
         }
         let _ = fs.sync_dir(dir).await;
+    }
+
+    /// Empties the directory in which an assembly is to begin, or says that it could not: a
+    /// file that stays would stand among the new stream's.
+    // D-NNN: an assembly begins with an empty directory.
+    async fn empty(&self, dir: &Path) -> io::Result<()> {
+        let fs = self.env.fs();
+        let names = match fs.read_dir(dir).await {
+            Ok(names) => names,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if names.is_empty() {
+            return Ok(());
+        }
+        for name in names {
+            fs.remove_file(&dir.join(name)).await?;
+        }
+        fs.sync_dir(dir).await
     }
 
     /// Empties the staging directory an install has just read: this one alone.

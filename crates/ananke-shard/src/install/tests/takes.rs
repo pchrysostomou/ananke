@@ -160,6 +160,15 @@ enum Late {
     AnswerAlone(usize),
     /// Its chunk number so-and-so, at the receiver.
     Chunk(usize),
+    /// Its chunk number `chunk`, among restarts of the receiver's process.
+    Restarts {
+        chunk: usize,
+        /// What happens, in order: `c` the chunk arrives, `r` the process starts anew over
+        /// what is on the disk, `x` the first `gone` files of the staging directory are
+        /// deleted and no more, as by a process that dies while it empties the directory.
+        how: &'static str,
+        gone: usize,
+    },
 }
 
 /// How the newer take's stream ended.
@@ -190,7 +199,8 @@ fn case(
         let held = [range()];
         let (mut leader, from, _raft, sent) =
             task_at(&env, small_tables(LEADER_DIR), 7100, R2, &held).await;
-        let (mut receiver, to, _local, answered) = task_on(&env, R2, &held).await;
+        let (mut receiver, mut to, _local, mut answered) = task_on(&env, R2, &held).await;
+        let mut port = 7200;
         for task in [&mut leader, &mut receiver] {
             task.variants = variants;
             task.config.snapshot_chunk = chunk;
@@ -233,6 +243,36 @@ fn case(
                 }
                 Some((Late::Chunk(i), place)) if place == round => {
                     receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
+                }
+                Some((
+                    Late::Restarts {
+                        chunk: i,
+                        how,
+                        gone,
+                    },
+                    place,
+                )) if place == round => {
+                    for step in how.chars() {
+                        if step == 'c' {
+                            receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
+                        } else if step == 'x' {
+                            let dir = receiver.plan.staging(R2, FOLLOWER);
+                            let names = env.fs().read_dir(&dir).await.unwrap_or_default();
+                            for name in names.into_iter().take(gone) {
+                                let file = dir.join(name);
+                                env.fs().remove_file(&file).await.expect("a staged file");
+                            }
+                        } else {
+                            // All that the process knew is gone. The disk stays.
+                            drop((receiver, to, answered));
+                            let disk = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
+                            (receiver, to, _, answered) =
+                                task_at(&env, disk, port, R2, &held).await;
+                            receiver.variants = variants;
+                            receiver.config.snapshot_chunk = chunk;
+                            port += 10;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -348,9 +388,124 @@ fn an_installed_answer_ends_the_stream_whichever_take_it_names() {
     assert_eq!(ended, [true; 3]);
 }
 
+/// A node that starts anew is sent the chunk that is owed to it, from the middle of a file. What
+/// came before that chunk is gone with the assembly. The node says so at once, and stages
+/// nothing until the stream begins again.
+// D-NNN: an assembly begins with an empty directory.
+#[test]
+fn a_chunk_from_the_middle_of_a_file_begins_no_assembly() {
+    let (seen, _) = on_a_node(|env| async move {
+        let (mut receiver, _to, _local, answered) = task_on(&env, R2, &[range()]).await;
+        let dir = receiver.plan.staging(R2, FOLLOWER);
+        let mut seen = Vec::new();
+        for offset in [700, 0, 700] {
+            let chunk = Message::InstallSnapshot {
+                term: AT.1,
+                last_index: AT.0,
+                last_term: AT.1,
+                take: take_mark(TAKES[0]),
+                file: Bytes::from_static(b"000001.sst"),
+                offset,
+                total: 2000,
+                done: false,
+                data: Bytes::from(vec![b'x'; 700]),
+            };
+            receiver.chunk(R2, FOLLOWER, chunk).await;
+            let staged = env.fs().read_dir(&dir).await.unwrap_or_default().len();
+            for answer in arriving(&env, &answered).await {
+                if let Message::InstallSnapshotResponse { status, offset, .. } = answer {
+                    seen.push((status, offset, staged));
+                }
+            }
+        }
+        seen
+    });
+    let (restart, more) = (SnapshotStatus::Restart, SnapshotStatus::More);
+    assert_eq!(seen, [(restart, 0, 0), (more, 700, 1), (more, 1400, 1)]);
+}
+
+/// An answer to a chunk of another take is no sign of life: the leader gives its stream up
+/// after as many resends as with no answer at all.
+// D-NNN: a stream is known by its take as well.
+#[test]
+fn an_answer_to_another_take_does_not_keep_a_stream_alive() {
+    let (rounds, _) = on_a_node(|env| async move {
+        let (mut leader, from, _raft, _sent) =
+            task_at(&env, small_tables(LEADER_DIR), 7100, R2, &[range()]).await;
+        fill(&from, 1).await;
+        take(&env, &from, LEADER_DIR, TAKES[1]).await;
+        let mut rounds = Vec::new();
+        for answered in [false, true] {
+            leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+            let mut round = 0;
+            while leader.sending.contains_key(&(R2, FOLLOWER)) && round < ROUNDS {
+                round += 1;
+                env.clock().sleep(leader.chunk_timeout()).await;
+                leader.due().await;
+                if answered {
+                    let named = (AT.0, AT.1, take_mark(TAKES[0]));
+                    let answer = snapshot::ack(AT.1, named, Bytes::new(), 0);
+                    leader.response(R2, FOLLOWER, answer).await;
+                }
+            }
+            rounds.push(round);
+        }
+        rounds
+    });
+    assert!((2..ROUNDS).contains(&rounds[0]), "given up: {rounds:?}");
+    assert_eq!(rounds[0], rounds[1], "the other take's answers kept it");
+}
+
 /// How many of `wrong` ended so.
 fn count(wrong: &[(String, End)], ended: impl Fn(&End) -> bool) -> usize {
     wrong.iter().filter(|(_, end)| ended(end)).count()
+}
+
+/// A process that starts anew does not know whose files lie in its staging directories. A late
+/// chunk with a whole table of the older take, between two restarts within the newer take's
+/// stream, put that table into the newer take's store. An assembly begins with an empty
+/// directory now, also after a crash that came while the directory was emptied.
+// D-NNN: an assembly begins with an empty directory.
+#[test]
+fn a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key() {
+    let layouts = layouts();
+    let moved = layouts.iter().find(|layout| layout.moved).expect("one");
+    let mut orders = vec![("r", 0), ("rr", 0), ("rc", 0), ("cr", 0), ("rcr", 0)];
+    for gone in 1..=3 {
+        orders.extend([("rxr", gone), ("rcxr", gone)]);
+    }
+    let mut all = Vec::new();
+    for (how, gone) in orders {
+        for bytes in [4096, 300] {
+            if bytes == 300 && !["rcr", "rcxr"].contains(&how) {
+                continue;
+            }
+            let (messages, _) = case(NodeVariants::correct(), moved, bytes, None);
+            let (mut cases, mut wrong) = (0, Vec::new());
+            for chunk in 0..messages {
+                for place in 0..2 * messages + 4 {
+                    cases += 1;
+                    let late = Late::Restarts { chunk, how, gone };
+                    let (_, end) = case(NodeVariants::correct(), moved, bytes, Some((late, place)));
+                    if end != End::Whole {
+                        wrong.push((format!("{late:?} in front of round {place}"), end));
+                    }
+                }
+            }
+            println!(
+                "TAKES| restarts {how}, {gone} files gone, chunk {bytes}: {cases} cases, {} lost \
+                 keys, {} given up, {} never ended; the first three: {:?}",
+                count(&wrong, |end| matches!(end, End::Lost(_))),
+                count(&wrong, |end| *end == End::GivenUp),
+                count(&wrong, |end| *end == End::Never),
+                &wrong[..wrong.len().min(3)],
+            );
+            all.extend(wrong);
+        }
+    }
+    let lost = count(&all, |end| matches!(end, End::Lost(_)));
+    assert_eq!(lost, 0, "a key is gone: {all:?}");
+    assert!(all.is_empty(), "a stream that did not end whole: {all:?}");
 }
 
 #[test]
