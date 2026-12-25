@@ -42063,7 +42063,7 @@ removed, or its node refuses its store.
    apply has traced the latest configuration below it, whatever was stated. In check 19 it can be
    any statement of any replica, for a range that another replica stated can fill the gap.
    Everything else is judged at once, as before.
-2. In checks 9, 10 and 18 what waits is judged by the map on the record with which the statement
+2. In checks 9, 10 and 18 what waits is judged by the map with the apply with which the statement
    lands. The statement is never the value. A value above the statement's index is not what was
    stated, and ends no wait.
 3. **Check 9.** What the replica does must also agree with its own statement. If it does not, that
@@ -42164,7 +42164,7 @@ The fault, on the checks as they were (446526b2):
   of the others (run 51778264574).
 
 Both sides, by hand: 47 tests in `invariants/tests/restated.rs`, two of them for checks 14 and 21
-(run 51816200855). An independent review put eight plants of its own into the checks, and five of
+(run 51822952456). An independent review put eight plants of its own into the checks, and five of
 them failed no test. Each has a test now. Then the lines of the change that forget, keep or judge a
 thing that waits got 44 more. Where one failed no test, there is a test now, or the line is gone.
 All 79 plants in the checks up to there fail a test each (run 51816200855). A last review put 21
@@ -42179,7 +42179,7 @@ Six traces in three of these tests hold a wrong act that an earlier form of this
 old checks name each at once. They also name a wrong read beside that overlap (run
 51797394886).
 
-Faults that a node states, on both trees (runs 51781407896 and 51781898013 on 446526b2, 51797715879
+Faults that a node states, on both trees (runs 51781407896 and 51781898013 on 446526b2, 51828468466
 here):
 
 - by hand, 24 traces. The old checks fail all of them, and one of them is right. The new checks pass
@@ -42188,8 +42188,9 @@ here):
 - on the real node, five faults at 200 seeds each. The old checks catch 177, 181, 172, 181 and 122
   seeds, and the new ones 180, 181, 175, 181 and 124. No seed is lost.
 
-At random, with both forms of the checks on one trace (run 51808282725). A generator makes histories
-with crashes, moves, installs and splits, and puts one of twelve faults into each:
+At random, with both forms of the checks on one trace (runs 51828453519 and 51828937933; the earlier
+form of check 10 is in 51808282725). A generator makes histories with crashes, moves, installs and
+splits, and puts one of twelve faults into each:
 
 - 5,000 correct histories. The old checks fail 1,456. The new ones fail 619 of these and no other.
   An earlier form of check 10 failed 13 that the old checks pass, by the two writes above. Of 20,000
