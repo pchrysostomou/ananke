@@ -64,7 +64,7 @@ const OPERATOR: u64 = 77;
 pub enum Stage {
     /// It had no chunk of X's snapshot.
     BeforeTheFirstChunk,
-    /// It had a chunk, and no replica of X.
+    /// It had a chunk, and no replica of X yet. It can make one still, if it has them all.
     InTheMiddle,
     /// It had made its replica of X from the snapshot.
     Installed,
@@ -152,6 +152,28 @@ impl Retried {
         let gave_up = times(Said::Ended(RebalancePhase::Abandoned)).next()?.0;
         let again = times(Said::Began).nth(1)?.0;
         (told > 0).then(|| (told, again.duration_since(gave_up)))
+    }
+
+    /// Whether node 4 had made a replica of X before the operator began again. It does so once
+    /// it has every chunk, even if the leader that sent them has crashed by then.
+    #[must_use]
+    pub fn made_by_the_first(&self) -> bool {
+        let begun = |record: &&TraceRecord| {
+            matches!(
+                record.event,
+                TraceEvent::RebalanceMove {
+                    phase: RebalancePhase::Began,
+                    ..
+                }
+            )
+        };
+        let again = self.records.iter().filter(begun).nth(1);
+        let before = |record: &&TraceRecord| again.is_none_or(|again| record.at < again.at);
+        let first: Vec<TraceRecord> = (self.records[self.asked..].iter())
+            .take_while(before)
+            .cloned()
+            .collect();
+        fed(&first).installed.is_some()
     }
 
     /// That the run is of the shape it was built for: X's leader crashed after it had accepted the
@@ -363,7 +385,7 @@ fn drawn(seed: u64, variants: RangeVariants) -> (Stage, Instant) {
 }
 
 /// One seed: the move, the crash of X's leader while it feeds node 4, and what the operator makes
-/// of it. Under a variant whose operator never says an end the run stops [`LIMIT`] after the crash.
+/// of it. Under a variant whose operator never says an end the run stops `LIMIT` after the crash.
 ///
 /// # Panics
 ///

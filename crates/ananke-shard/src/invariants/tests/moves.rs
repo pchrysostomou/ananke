@@ -101,7 +101,7 @@ fn a_move_is_said_to_have_ended_within_the_bound() {
             folded(&run([begun.clone(), (3000, OPERATOR, moved(phase))])).moves_ended();
         assert_eq!((took, ended), (Duration::from_millis(2990), 1));
     }
-    assert_eq!(found_out(&[begun.clone()]), IN_TIME);
+    assert_eq!(found_out(std::slice::from_ref(&begun)), IN_TIME);
     assert_eq!(bound(&run([begun.clone(), (4010, 8, tick())])), Ok(()));
     // The checker's verdict names it.
     let records = run([begun, (4011, 8, tick())]);
@@ -126,8 +126,90 @@ fn each_move_that_was_begun_needs_a_word_of_its_own() {
     ] {
         assert_eq!(found_out(&[begun.clone(), word.clone()]), found, "{word:?}");
     }
-    let twice = [begun.clone(), begun, (20, OPERATOR, moved(Abandoned))];
-    assert_eq!(found_out(&twice), Some(3991));
+}
+
+/// An operator that begins a move of a range says first how its last one there ended. If it does
+/// not, that is found at once, whatever it says later, and whichever move of the range it begins.
+#[test]
+fn an_operator_says_how_its_move_ended_before_it_begins_another_of_the_range() {
+    let begins = |range, to| TraceEvent::RebalanceMove {
+        range,
+        from: 3,
+        to,
+        phase: Began,
+    };
+    let begun = (10, OPERATOR, moved(Began));
+    for to in [4, 5] {
+        let events = [begun.clone(), (3000, OPERATOR, begins(6, to))];
+        assert_eq!(found_out(&events), Some(0), "to node {to}");
+        let ends = (3010, OPERATOR, moved(Done));
+        let why = bound(&run(events.into_iter().chain([ends.clone(), ends])));
+        let why = why.expect_err("its first move has no end");
+        let last = "has not said how its move from node 3 to node 4 ended, which it began at ";
+        assert!(
+            why.starts_with("move bound: ") && why.contains(last),
+            "{why}"
+        );
+    }
+    // One that has said it, one with another range's move, and another operator are right to begin.
+    let said = [
+        begun.clone(),
+        (2100, OPERATOR, moved(Abandoned)),
+        (3000, OPERATOR, moved(Began)),
+        (3010, OPERATOR, moved(Done)),
+    ];
+    assert_eq!(found_out(&said), None);
+    for (on, range) in [(OPERATOR, 7), (7, 6)] {
+        let events = [begun.clone(), (3000, on, begins(range, 4))];
+        assert_eq!(
+            found_out(&events),
+            Some(1011),
+            "node {on} and range {range}"
+        );
+    }
+}
+
+/// An end belongs to the move that was begun last, the operator's own before another's. What an
+/// operator began before its node crashed stays open under the bound until somebody ends it: what
+/// runs there now may begin anew, and does not end the first move by that.
+#[test]
+fn an_end_belongs_to_the_move_that_was_begun_last() {
+    let crash = |ms| {
+        let node = node(OPERATOR);
+        [
+            (ms, OPERATOR, TraceEvent::NodeCrashed { node }),
+            (ms + 10, OPERATOR, TraceEvent::NodeRestarted { node }),
+        ]
+    };
+    let begun = |ms, on| (ms, on, moved(Began));
+    let done = |ms, on| (ms, on, moved(Done));
+    let left_open = |events: &[(u64, u64, TraceEvent)], first: u64| {
+        let late = (3_600_000, 8, tick());
+        let why = bound(&run(events.iter().cloned().chain([late])));
+        let why = why.expect_err("one move has no end");
+        let at = format!("at {:?}, and", Instant::from_nanos(first * 1_000_000));
+        assert!(why.contains(&at), "{at} in {why}");
+    };
+    let [down, up] = crash(1000);
+    let again = [begun(10, OPERATOR), down, up, begun(1100, OPERATOR)];
+    left_open(&again, 10);
+    let mut ended = again.to_vec();
+    ended.push(done(1200, OPERATOR));
+    // The first one's time began anew as the node came back, at 1010 ms.
+    assert_eq!(found_out(&ended), Some(3811));
+    left_open(&ended, 10);
+    ended.push(done(1300, OPERATOR));
+    assert_eq!(found_out(&ended), None, "and one more word ends the first");
+
+    // Node 7 has begun the same move: its word ends its own, and the first stays open.
+    let both = [begun(10, OPERATOR), begun(20, 7)];
+    left_open(&[both[0].clone(), both[1].clone(), done(30, 7)], 10);
+    left_open(&[both[0].clone(), both[1].clone(), done(30, OPERATOR)], 20);
+    // A third node's ends the later one first.
+    let third = [both[0].clone(), both[1].clone(), done(30, 5)];
+    left_open(&third, 10);
+    let ends = third.into_iter().chain([done(40, 5)]);
+    assert_eq!(found_out(&ends.collect::<Vec<_>>()), None);
 }
 
 /// The time runs from the last fault that came or went at a voter, at the destination or at the

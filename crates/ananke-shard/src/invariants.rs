@@ -105,7 +105,8 @@
 //!
 //! **The bound on a move** (§8, which gives it no number) asks that a move traced `begun` is traced
 //! `done` or `abandoned` in time, once a majority of the range's voters and the operator have been
-//! up and in contact for that long (D-NNN).
+//! up and in contact for that long, and that an operator which begins a move of a range has said how
+//! its last one there ended (D-NNN).
 //!
 //! **Check 22** requires a membership change to follow a recorded apply in the leader's
 //! term, on that replica, at or before the index recorded on the acceptance.
@@ -3926,8 +3927,9 @@ pub enum Fold {
     /// goes on in the old one's term with its vote.
     // D-211
     ReturnAfterRemoval,
-    /// §8's bound on a move: one that is traced `begun` is traced `done` or `abandoned` in time.
-    /// It is one of §8's checks about time, which have no number.
+    /// §8's bound on a move: one that is traced `begun` is traced `done` or `abandoned` in time, and
+    /// before its operator begins another of the range. It is one of §8's checks about time, which
+    /// have no number.
     // D-NNN
     MoveBound,
     /// Check 24: an install puts down what its take held. It is asked at a run's end

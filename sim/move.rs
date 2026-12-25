@@ -491,6 +491,45 @@ pub fn departed(records: &[TraceRecord]) -> Vec<Departed> {
     departed
 }
 
+/// The median, the 95th of a hundred and the longest of `times`, which are in order, as text.
+// D-NNN
+#[must_use]
+pub fn percentiles(times: &[Duration]) -> String {
+    let Some(last) = times.len().checked_sub(1) else {
+        return "none".to_owned();
+    };
+    format!(
+        "{:?} at the median, {:?} at the 95th of 100, {:?} at most, of {}",
+        times[last / 2],
+        times[last * 95 / 100],
+        times[last],
+        last + 1
+    )
+}
+
+/// What `departed` comes to, as two lines for `run`: how long the replicas stayed, and why leaders
+/// refused the questions about them before they went (Q39; Q27's ten maximum election timeouts are
+/// 2 s).
+// D-NNN
+#[must_use]
+pub fn departures<'a>(run: &str, departed: impl Iterator<Item = &'a Departed>) -> String {
+    let (later, own): (Vec<&Departed>, Vec<&Departed>) = departed.partition(|one| one.later);
+    let line = |what: &str, of: &[&Departed]| {
+        let mut times: Vec<Duration> = of.iter().map(|one| one.after).collect();
+        times.sort_unstable();
+        let mut refused: BTreeMap<String, usize> = BTreeMap::new();
+        for cause in of.iter().flat_map(|one| &one.refused) {
+            *refused.entry(format!("{cause:?}")).or_default() += 1;
+        }
+        format!(
+            "{run}: from the commit of the configuration without a node to its deletion of the \
+             replica, on an answer of {what} generation: {}; refused before it: {refused:?}",
+            percentiles(&times)
+        )
+    };
+    format!("{}\n{}", line("a later", &later), line("its own", &own))
+}
+
 /// [`raft_checker`]'s checks, folded over `records`.
 fn raft_checks(records: &[TraceRecord]) -> Checker {
     let mut raft = raft_checker();

@@ -294,8 +294,7 @@ fn the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal() 
     let mut refused = |initial: RangeDescriptor, from, to| {
         let told = start_move(&mut cluster, initial, from, to);
         cluster.sim.run_for(Duration::from_millis(250));
-        let told = *told.lock().unwrap();
-        told
+        *told.lock().unwrap()
     };
     let back = refused(final_descriptor, 4, leader);
     assert_eq!(back, Some(MoveResult::Occupied));
