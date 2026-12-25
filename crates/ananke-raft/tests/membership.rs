@@ -1680,6 +1680,7 @@ fn a_change_asked_again_appends_a_no_op_only_when_taken_on_anew() {
 // D-NNN: a configuration carries its voters' addresses.
 #[test]
 fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
+    type Servers = &'static [u64];
     let mut group = Group::new(
         &[
             (1, &[1, 2, 3]),
@@ -1698,7 +1699,7 @@ fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
         of.iter().map(|&n| (s(n), address(n))).collect()
     };
     assert_eq!(group.cores[&s(1)].addresses_wanted().count(), 0);
-    let changes: [(&[u64], &[u64], &[u64], &[u64]); 3] = [
+    let changes: [(Servers, Servers, Servers, Servers); 3] = [
         (&[1, 2, 4], &[4], &[4], &[4]),
         (&[1, 4, 5], &[5], &[4, 5], &[4, 5]),
         (&[1, 2, 3], &[], &[4, 5], &[]),

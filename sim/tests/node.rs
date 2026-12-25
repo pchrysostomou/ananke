@@ -11200,7 +11200,27 @@ fn the_early_joint_move_is_caught(seed: u64, compare: bool) -> Result<(), String
         RangeVariants::of(&[RangeVariant::JointBeforeCaughtUp]),
     );
     asked_for(system, &run, &[&[1, 2, 4]])?;
-    let words = caught_first(system, &run, 13, &took_node_4_on(&run))?;
+    // D-NNN: this joint entry comes before the leader has asked range 0 where node 4 is, so it
+    // carries no address, and the leader's first request to node 4 has no route. Check 25 names
+    // that. The range layer's checks are read first, so check 13 is asked for its own verdict,
+    // which is also the first of the Raft checks'. A correct leader makes the entry at an
+    // answer of node 4's, for which it needed the address.
+    let unrouted = format!(
+        "server {} has no address of server 4, a voter of range {FIRST_RANGE}: ",
+        run.leader
+    );
+    caught_first(system, &run, 25, &unrouted)?;
+    let raft = run.raft_checks();
+    let words = match (raft.verdict(), raft.incoming_voters()) {
+        (Err(first), Err(words)) if first == words && words.starts_with(&took_node_4_on(&run)) => {
+            words
+        }
+        other => {
+            return Err(format!(
+                "seed {seed}: under {system} the Raft checks and check 13 said {other:?}"
+            ));
+        }
+    };
     if !words.ends_with(" without a completed catch-up round") {
         return Err(format!("seed {seed}: node 4 had a round: {words}"));
     }
@@ -11294,7 +11314,7 @@ struct HeldArms {
 /// collects its replica on the leader's answer (D-166). `RemoveBeforeCaughtUp` removes
 /// node 3 first: check 15 sees the two voters it leaves, and the same write waits for the
 /// stayer. `JointBeforeCaughtUp` takes node 4 on with no learner's round: check 13 sees that
-/// at the joint entry, and the write waits for the stayer again, since the hold keeps X's
+/// at the joint entry, check 25 sees that the entry has no address of it, and the write waits for the stayer again, since the hold keeps X's
 /// snapshot from node 4. `PlaceholderAcknowledges` has node 4 acknowledge what it does not
 /// hold: the write is answered, and checks 3 and 13 see why it should not have been. On the
 /// seeds the tier compares, every arm compares every fold of the range layer at eight
@@ -11362,7 +11382,7 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         both_ways(arms.iter().map(|arm| arm.removal_first))
     );
     println!(
-        "move (a): JointBeforeCaughtUp: check 13, an unanswered write, and both a snapshot frame of \
+        "move (a): JointBeforeCaughtUp: checks 13 and 25, an unanswered write, and both a snapshot frame of \
          X dropped and an append of X delivered toward node 4 in the hold on {seeds} seeds"
     );
     println!(

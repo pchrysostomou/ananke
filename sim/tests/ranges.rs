@@ -47,9 +47,10 @@ use ananke_shard::invariants::{self, Judged};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_sim::ranges::addresses::{self, Outage, Restarted};
 use ananke_sim::ranges::held::{self, Beside, Case, Found};
 use ananke_sim::ranges::left;
-use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
+use ananke_sim::ranges::placeholder::{self, Arm, Third, Traffic};
 use ananke_sim::ranges::queued;
 use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
@@ -1228,6 +1229,16 @@ fn a_placeholder_with_a_configured_route_is_fed_without_range_zero() {
     cut_off(share(), Arm::Configured);
 }
 
+/// The same cut, with the leader a voter of the other range from before node 5's crash. The
+/// configuration of that range is on node 5 and carries the address (D-NNN), so the correct
+/// node needs no configured one: it answers its leader over that route from its start on, sends
+/// nothing back to a sender, asks range 0 for nothing and is fed inside the cut. On every seed.
+// D-NNN
+#[test]
+fn a_placeholder_whose_leader_another_range_names_is_fed_without_range_zero() {
+    cut_off(share(), Arm::Named);
+}
+
 /// The pair, `PlaceholderRefusalDropped`, the node before D-180, in the same cut: the
 /// leader's appends reach it, it sends its leader nothing, and no stream is opened. On every
 /// seed.
@@ -1310,12 +1321,25 @@ fn slots(what: &str, slots: &[placeholder::Slots]) {
 fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
     let asked = Asked::default();
     let held = each(seeds(), |seed| {
-        let run = placeholder::three_streams(seed, NodeVariants::correct())?;
+        let run = placeholder::three_streams(seed, NodeVariants::correct(), Third::NamesAnother)?;
         asked.add(&run.records);
         run.check()
     });
     asked.print("two streams no answer leaves for and one with a route, the correct node");
     slots("the correct node", &held);
+}
+
+/// The same three streams, with the leader of the first two a voter of the third range. The
+/// snapshot of the third brings its address (D-NNN), so the node can answer the first two from
+/// there on and is fed them too, while range 0 has no leader. On every seed.
+// D-NNN
+#[test]
+fn a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges() {
+    let fed = each(share(), |seed| {
+        let node = NodeVariants::correct();
+        placeholder::three_streams(seed, node, Third::NamesTheLeader)?.told_by_a_snapshot()
+    });
+    slots("the third names the leader of the two", &fed);
 }
 
 /// The pair, `UnanswerableStreamTakesASlot`: the two hold both slots, and the third waits
@@ -1325,9 +1349,87 @@ fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
 fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
     let node = NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]);
     let caught = each(share(), |seed| {
-        placeholder::three_streams(seed, node)?.starved()
+        placeholder::three_streams(seed, node, Third::NamesAnother)?.starved()
     });
     slots("UnanswerableStreamTakesASlot", &caught);
+}
+
+/// Runs two voters that start again while range 0 has no leader, and prints how soon each range
+/// had one of them for its leader.
+// D-NNN
+fn elect_again(
+    what: &str,
+    seeds: u64,
+    run: impl Fn(u64) -> Result<Restarted, String> + Sync + Send,
+) {
+    let asked = Asked::default();
+    let elected = each(seeds, |seed| {
+        let run = run(seed)?;
+        asked.add(&run.records);
+        run.check()
+    });
+    asked.print(what);
+    for (at, half) in ["the range", "its right half"].iter().enumerate() {
+        if elected[0].len() > at {
+            let (least, most) = spread(&elected, |after| after[at].as_millis() as u64);
+            println!("ranges: {what}: {half} led after {least} to {most} ms on {seeds} seeds");
+        }
+    }
+}
+
+/// Two voters that joined start again on their own stores. They are most of their range and hold
+/// all of its log. Every node is up, and range 0 has no voter that may lead
+/// (`addresses::restarted`). The configuration on each carries the other's address (SHARD.md
+/// §7), so they elect a leader and ask range 0 for nothing. On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_elect_a_leader_while_range_zero_has_none() {
+    elect_again(
+        "two voters that joined, range 0 without a leader",
+        seeds(),
+        |seed| addresses::restarted(seed, Outage::NobodyMayLead, RangeVariants::correct()),
+    );
+}
+
+/// The same with every bootstrap node down, in a range that has split: its right half has the
+/// addresses in the configuration that the split's apply wrote. On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_lead_both_halves_with_every_bootstrap_node_down() {
+    elect_again("two halves, every bootstrap node down", share(), |seed| {
+        addresses::restarted(seed, Outage::AllDown, RangeVariants::correct())
+    });
+}
+
+/// Two voters that joined under `variant`, in each outage: nobody is elected in five seconds,
+/// each drops its requests to the other and asks range 0 in vain, and check 25 says so.
+// D-NNN
+fn no_route_between_them(variant: RangeVariant) {
+    for outage in [Outage::NobodyMayLead, Outage::AllDown] {
+        let words = each(share(), |seed| {
+            addresses::restarted(seed, outage, RangeVariants::of(&[variant]))?.caught()
+        });
+        println!(
+            "ranges: {variant:?}, {outage:?}: on {} seeds: {}",
+            words.len(),
+            words[0]
+        );
+    }
+}
+
+/// The pair, `EntryLeavesOutAddresses`, the server before D-NNN. On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_elect_nobody_where_the_entry_leaves_their_addresses_out() {
+    no_route_between_them(RangeVariant::EntryLeavesOutAddresses);
+}
+
+/// The pair, `StartIgnoresAddresses`: the entry carries them and the start does not read them.
+/// On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_elect_nobody_where_a_start_ignores_their_addresses() {
+    no_route_between_them(RangeVariant::StartIgnoresAddresses);
 }
 
 /// Builds a split beside its right half as `case` says on each of `seeds` seeds, every node
