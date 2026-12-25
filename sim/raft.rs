@@ -5427,10 +5427,10 @@ impl Report {
     /// for two seconds while it answers every read. Then the time from the heal is the
     /// clients' and says nothing of the range. So three things are asked instead:
     ///
-    /// - No server heard a write of the range in the first three quarters of the bound
-    ///   ([`heard`]). One that the network lost says nothing of the range (D-222). One that a
-    ///   server heard and did not answer counts like any other, so a range that had a write
-    ///   early is judged from the heal.
+    /// - No server heard a write of the range that was asked for in the first three quarters
+    ///   of the bound ([`heard`]). One that the network lost says nothing of the range
+    ///   (D-222). One that a server heard and did not answer counts like any other, so a range
+    ///   that had a write early is judged from the heal.
     /// - The write completed within the bound of the first one that a server heard.
     /// - Until then the range was not silent for longer than the bound, from the heal on:
     ///   between two of its answers there is never more. So it did come back in time. A
@@ -18378,6 +18378,8 @@ mod tests {
     // D-NNN
     #[test]
     fn a_first_write_that_is_asked_for_late_is_not_the_ranges_delay() {
+        // Not at the start of the run, so that a time read from there is not the time from the heal.
+        const HEAL: u64 = 3000;
         const READ: bool = false;
         const WRITE: bool = true;
         const HEARD: bool = true;
@@ -18390,16 +18392,22 @@ mod tests {
                 term_of(1, SINGLE_GROUP, 1, "follower"),
             )];
             for &(at, write, delivered, returned) in before {
-                records.extend(asked_for(at, write, delivered, returned));
+                records.extend(asked_for(
+                    at + HEAL,
+                    write,
+                    delivered,
+                    returned.map(|at| at + HEAL),
+                ));
             }
-            records.extend(asked_for(call, WRITE, HEARD, Some(ret)));
+            records.extend(asked_for(call + HEAL, WRITE, HEARD, Some(ret + HEAL)));
             records.sort_by_key(|record| record.at);
             Report {
                 history: History {
-                    ops: vec![put_at("k0", call, Some(ret))],
+                    ops: vec![put_at("k0", call + HEAL, Some(ret + HEAL))],
                     ..History::default()
                 },
-                ended: ms(9000),
+                last_heal: ms(HEAL),
+                ended: ms(9000 + HEAL),
                 ..report(records, Vec::new())
             }
         };
