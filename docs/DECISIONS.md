@@ -43989,7 +43989,23 @@ Check 23 says a word too: what the node keeps is no answer's (its second clause)
 14's, which is asked first. No other check of the range layer says anything, and no Raft check: the others never
 hear of node 3 again, and have no need of it.
 
-@FIGURES@
+1,000 seeds of each arm ([51834063227](https://github.com/pchrysostomou/ananke/actions/runs/51834063227)), counted
+from the cut or from the heal:
+
+| | the least | the median | the most |
+|---|---|---|---|
+| node 3 gives up its office, after the cut | 96.7 ms | 188.5 ms | 196.7 ms |
+| an entry in the place of its own has committed, after the cut | 100.8 ms | 130.0 ms | 444.7 ms |
+| the correct node asks whether it is out of X, after the cut | 2.097 s | 2.189 s | 2.197 s |
+| the correct node deletes its replica, after the heal | 1.653 s | 1.745 s | 1.770 s |
+| the broken node's deletion, before any replica applied the change | 12.7 ms | 81.6 ms | 331.2 ms |
+
+The entry in that place was the first later leader's on every seed. The last row is thin. It never fell below zero
+here, so check 14 named the missing descriptor on every seed of the thousand. The test does not rest on that.
+
+Node 3 has three other ranges and asks about those as well, some 0.2 s earlier, since it led none of them. The
+question about X is told from them by the key that it looks up. An early form of the test took the first question of
+any range for it.
 
 The variant is caught on every seed, so its arm runs a tenth of the tier, and at least twenty seeds (D-061). Each
 arm also compares every check that is fed the run in pieces with one folded over the whole, at eight prefixes, on
@@ -44005,7 +44021,29 @@ seed gives the same trace alone and inside the parallel driver (`sim/tests/paral
 
 ### What holds each rule
 
-@PLANTS@
+Each plant is one break of the tree beside a control that passed, at 20 seeds, and what the test said of it. "The
+shape" is `a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told`, "the host" is
+`a_host_collects_on_a_durable_append_under_the_variant_alone`, and "the reading" the tests in `superseded.rs`.
+
+| planted | the test | it said |
+|---|---|---|
+| a correct node deletes on silence alone | the shape | 4 replicas were deleted, not one |
+| a replica's descriptor follows what it appends, so that a leader answers from one that is not applied | the shape | the one deletion was of generation 2 |
+| every node goes by its log, not the variant alone | the shape, the host | node 3 deleted its replica in the cut; the correct host |
+| nobody deletes anything | the shape | 0 replicas were deleted, not one |
+| nobody asks whether it is out | the shape | 0 replicas were deleted, not one |
+| a node asks a second later than the rule says, and so after the heal | the shape | node 3 asked nobody in the cut |
+| the broken node waits for proof | the shape | node 3 kept its replica through the cut |
+| check 14 takes any descriptor for one that leaves the node out | the shape | other words of check 14 |
+| check 23 takes a mark that no answer stands behind | the shape | one fold is not in violation |
+| the cut comes one entry early, at the joint one | the shape | node 3's last entry before the cut was no removal of its own |
+| the cut comes one entry late, when the last one has committed | the shape | node 3 did not lead X as it was cut off |
+| the cut comes 0.2 ms late | the shape | node 3 was not cut off as it appended the last configuration |
+| the variant's hook runs before the append is durable | the host | asked before it is durable |
+| the hook takes a joint entry, a learner or a system range | the host, three plants | each by its name |
+| only the first leader's entry counts | the reading | the second leader's is refused |
+
+The runs: @RUNS@
 
 ### SHARD.md
 

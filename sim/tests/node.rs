@@ -11538,17 +11538,17 @@ fn a_replaced_configuration_takes_no_replica(
     let system = "the correct node";
     let run = superseded::cut_off_leader(seed, RangeVariants::correct());
     let replaced = run.replaced()?;
+    let Gone::AfterTheHeal(late) = run.removed()? else {
+        return Err(format!(
+            "seed {seed}: node 3 deleted its replica in the cut"
+        ));
+    };
     if replaced.asked.is_none() {
         return Err(format!(
             "seed {seed}: node 3 asked nobody in the cut whether it is out, so that it kept its \
              replica says nothing"
         ));
     }
-    let Gone::AfterTheHeal(late) = run.removed()? else {
-        return Err(format!(
-            "seed {seed}: node 3 deleted its replica in the cut"
-        ));
-    };
     let incoming = run.checked()?;
     if compare {
         compare_moves_folds(system, (seed, &run.records), None)?;

@@ -227,8 +227,8 @@ impl CutOffLeader {
             .filter(|record| office(record).is_some_and(|(_, role)| role != "leader"))
             .map(|record| record.at.duration_since(cut_at))
             .next();
-        // Node 3 has a second range, whose leader it no longer hears either. A node asks first
-        // where a range is, by the start of its span.
+        // Node 3 has other ranges, whose leaders it no longer hears either, and it asks about those
+        // too. A node asks first where a range is, by the start of its span.
         let start = self.records.iter().find_map(|record| match &record.event {
             TraceEvent::RangeCreated {
                 range: FIRST_RANGE,
