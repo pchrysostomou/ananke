@@ -935,6 +935,7 @@ pub fn studio(payload: &[u8]) -> Json {
         Message::InstallSnapshot {
             last_index,
             last_term,
+            take,
             file,
             offset,
             total,
@@ -949,10 +950,14 @@ pub fn studio(payload: &[u8]) -> Json {
             fields.push(("total", int(*total)));
             fields.push(("len", int(data.len() as u64)));
             fields.push(("done", Json::Bool(*done)));
+            if *take != 0 {
+                fields.push(("take", int(u64::from(*take))));
+            }
         }
         Message::InstallSnapshotResponse {
             last_index,
             last_term,
+            take,
             file,
             offset,
             status,
@@ -965,6 +970,9 @@ pub fn studio(payload: &[u8]) -> Json {
             fields.push(("offset", int(*offset)));
             fields.push(("status", Json::str(status.name())));
             fields.push(("incarnation", int(*incarnation)));
+            if *take != 0 {
+                fields.push(("take", int(u64::from(*take))));
+            }
         }
     }
     Json::obj(fields)
@@ -1251,6 +1259,114 @@ mod tests {
 
     /// The studio names the word and both marks where they are set, and says nothing where
     /// they are not.
+    /// A chunk and an answer of a stream of the take marked `take`, with the largest size
+    /// and the largest place that a frame can name.
+    fn of_a_take(take: u32) -> [Message; 2] {
+        let file = Bytes::from_static(b"000001.sst");
+        [
+            Message::InstallSnapshot {
+                term: 3,
+                last_index: 40,
+                last_term: 2,
+                take,
+                file: file.clone(),
+                offset: 4096,
+                total: SIZE_LIMIT - 1,
+                done: true,
+                data: Bytes::from_static(b"sixteen bytes!!!"),
+            },
+            Message::InstallSnapshotResponse {
+                term: 3,
+                last_index: 40,
+                last_term: 2,
+                take,
+                file,
+                offset: SIZE_LIMIT - 1,
+                status: SnapshotStatus::More,
+                incarnation: 7,
+            },
+        ]
+    }
+
+    /// The take's mark goes round beside the largest size, in a frame as long as one that
+    /// says no take, and the two frames differ in three bytes alone: the upper ones of the
+    /// size. A frame of a build before D-NNN has zeros there, so it is read as one that says
+    /// no take, and a frame that says none is that build's, byte for byte.
+    // D-NNN: a stream is known by its take as well.
+    #[test]
+    fn a_takes_mark_goes_round_in_the_three_bytes_above_a_size() {
+        for (kind, none) in of_a_take(0).into_iter().enumerate() {
+            let before = encoded(none.clone());
+            assert_eq!(
+                Frame::decode(before.clone()).expect("a frame").message,
+                none
+            );
+            for mark in [1, 0x01_0203, 0xFF_FFFF] {
+                let message = of_a_take(mark)[kind].clone();
+                let frame = encoded(message.clone());
+                assert_eq!(
+                    Frame::decode(frame.clone()).expect("a frame").message,
+                    message
+                );
+                assert_eq!(frame.len(), before.len(), "no frame is longer");
+                let differ: Vec<(usize, u8)> = frame
+                    .iter()
+                    .zip(&before)
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(at, (a, _))| (at, *a))
+                    .collect();
+                let bytes = mark.to_le_bytes();
+                assert!(differ.iter().all(|(_, byte)| bytes[..3].contains(byte)));
+                assert_eq!(differ.len(), bytes.iter().filter(|b| **b != 0).count());
+                assert!(differ.windows(2).all(|two| two[0].0 + 1 == two[1].0));
+            }
+        }
+    }
+
+    /// The mark is the number's last 24 bits: two takes that follow each other never share
+    /// it, and the count goes round behind 16,777,215.
+    #[test]
+    fn two_takes_that_follow_each_other_have_two_marks() {
+        for take in [0, 1, 9, 0xFF_FFFE, 0xFF_FFFF, 0x100_0000, u64::MAX - 1] {
+            assert_ne!(take_mark(take), take_mark(take + 1), "take {take}");
+            assert_eq!(u64::from(take_mark(take)), take % 0x100_0000);
+        }
+    }
+
+    /// A size that no frame can name is never cut: nothing encodes it.
+    #[test]
+    #[should_panic(expected = "a size of 2^40 bytes or more in a frame")]
+    fn a_size_of_two_to_the_fortieth_is_not_encoded() {
+        let _ = marked(SIZE_LIMIT, 1);
+    }
+
+    /// Nor is a mark that does not fit: it would be read as another take's.
+    #[test]
+    #[should_panic(expected = "a mark of more than 24 bits")]
+    fn a_mark_of_twenty_five_bits_is_not_encoded() {
+        let _ = marked(1, 0x100_0000);
+    }
+
+    /// The studio names the take where a frame says one, and the size without it.
+    #[test]
+    fn the_studio_names_the_take_of_a_stream_that_says_one() {
+        for (take, named) in [(0, None), (12, Some(Json::Int(12)))] {
+            for message in of_a_take(take) {
+                let Json::Object(fields) = studio(&encoded(message)) else {
+                    panic!("an object")
+                };
+                let field = |name: &str| {
+                    let found = fields.iter().find(|(key, _)| key == name);
+                    found.map(|(_, value)| value.clone())
+                };
+                assert_eq!(field("take"), named);
+                let size = field("total").or_else(|| field("offset"));
+                assert_eq!(size, Some(int(SIZE_LIMIT - 1)));
+            }
+        }
+    }
+
     // D-212: a re-seeded follower counts behind a fence.
     #[test]
     fn the_studio_names_the_word_and_the_marks_only_where_they_are_set() {

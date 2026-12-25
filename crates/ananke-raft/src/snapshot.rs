@@ -757,10 +757,7 @@ impl Sender {
             let file = fs
                 .open(&dir.join(&name), OpenOptions::new().read(true))
                 .await?;
-            let size = file.size().await?;
-            if size >= SIZE_LIMIT {
-                return Err(bad("a checkpoint file of 2^40 bytes or more"));
-            }
+            let size = nameable(file.size().await?)?;
             let text = name.to_str().ok_or_else(|| bad("checkpoint file name"))?;
             files.push((Bytes::copy_from_slice(text.as_bytes()), size));
         }
@@ -1625,6 +1622,17 @@ impl<E: Environment> Assembler<E> {
     }
 }
 
+/// The size of a checkpoint's file, where a frame can name it. A longer file is refused as
+/// the stream opens, and never sent under a size that was cut.
+// D-NNN: the bits above a size carry the take's mark.
+fn nameable(size: u64) -> io::Result<u64> {
+    if size < SIZE_LIMIT {
+        Ok(size)
+    } else {
+        Err(bad("a checkpoint file of 2^40 bytes or more"))
+    }
+}
+
 /// What an answer echoes of its stream's identity: the snapshot's last index, that
 /// entry's term, and the mark of the take. The sender knows by it which of its streams the
 /// answer is to (D-NNN).
@@ -1732,6 +1740,17 @@ mod tests {
 
     /// A table's entries, in key order: (user key, sequence number, value).
     type Table = Vec<(Bytes, u64, Value)>;
+
+    /// A file is refused from 2^40 bytes on, and one byte less is named whole.
+    // D-NNN: the bits above a size carry the take's mark.
+    #[test]
+    fn a_file_that_no_frame_can_name_is_refused() {
+        assert_eq!(nameable(SIZE_LIMIT - 1).expect("it fits"), SIZE_LIMIT - 1);
+        for size in [SIZE_LIMIT, SIZE_LIMIT + 1, u64::MAX] {
+            let refused = nameable(size).expect_err("it does not fit");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        }
+    }
 
     /// Writes `tables` into `dir` as a checkpoint directory: each a table of its own,
     /// numbered from 1, one manifest listing them oldest first, and `CURRENT` last.

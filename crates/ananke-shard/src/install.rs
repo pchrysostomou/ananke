@@ -3250,6 +3250,7 @@ impl<E: Environment> Task<E> {
                 term,
                 last_index,
                 last_term,
+                take,
                 file,
                 offset,
                 status,
@@ -3258,7 +3259,7 @@ impl<E: Environment> Task<E> {
                 term,
                 last_index,
                 last_term,
-                take: 0,
+                take,
                 file,
                 offset,
                 status,
@@ -3524,6 +3525,10 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Two takes at one index, and a late message of the older one's stream.
+    // D-NNN
+    mod takes;
 
     const R2: RangeId = RangeId(2);
     const R5: RangeId = RangeId(5);
@@ -4408,22 +4413,34 @@ pub(crate) mod tests {
         Queue<crate::server::Local>,
         Follower<E>,
     ) {
+        let config = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
+        task_at(env, config, 7000, range, held).await
+    }
+
+    /// [`task_on`], with its engine under `config` and its socket at `port`: the socket handed
+    /// back is three ports above it. A test that needs both ends of a stream builds two.
+    // D-NNN
+    async fn task_at<E: Environment>(
+        env: &E,
+        config: ananke_storage::EngineConfig,
+        port: u16,
+        range: RangeId,
+        held: &[RangeDescriptor],
+    ) -> (
+        Task<E>,
+        Arc<RaftStore<E>>,
+        Queue<crate::server::Local>,
+        Follower<E>,
+    ) {
         let prefix = KeyPrefix::group(range.get());
-        let (store, _) = RaftStore::open_dir(
-            env.clone(),
-            ananke_storage::EngineConfig::new(PathBuf::from("/n1")),
-            prefix.clone(),
-        )
-        .await
-        .expect("the store opens");
+        let dir = config.dir.clone();
+        let (store, _) = RaftStore::open_dir(env.clone(), config, prefix.clone())
+            .await
+            .expect("the store opens");
         let store = Arc::new(store);
-        let sock = Arc::new(
-            env.net()
-                .bind("10.0.0.1:7000".parse().expect("an address"))
-                .await
-                .expect("a socket"),
-        );
-        let at: SocketAddr = "10.0.0.1:7003".parse().expect("an address");
+        let here = |port: u16| SocketAddr::from(([10, 0, 0, 1], port));
+        let sock = Arc::new(env.net().bind(here(port)).await.expect("a socket"));
+        let at = here(port + 3);
         let follower = Arc::new(env.net().bind(at).await.expect("the follower's socket"));
         let stores = Arc::new(std::sync::Mutex::new(
             [(range, store.clone())].into_iter().collect(),
@@ -4431,7 +4448,7 @@ pub(crate) mod tests {
         let descriptors = Arc::new(std::sync::Mutex::new(
             held.iter().map(|held| (held.range, held.clone())).collect(),
         ));
-        let mut plan = Snapshots::new("/n1", ServerId(1), 4, NodeVariants::correct());
+        let mut plan = Snapshots::new(&dir, ServerId(1), 4, NodeVariants::correct());
         let span = held.iter().find(|held| held.range == range).map_or_else(
             || key("k0")..key("k9"),
             |held| held.start.clone()..held.end.clone(),
@@ -4446,7 +4463,7 @@ pub(crate) mod tests {
             stores,
             RaftConfig::default(),
             NodeVariants::correct(),
-            PathBuf::from("/n1"),
+            dir,
             descriptors,
             Arc::default(),
             plan,
@@ -5417,7 +5434,7 @@ pub(crate) mod tests {
             task.snaps.push(SnapJob::Response {
                 range: R2,
                 from: FOLLOWER,
-                message: snapshot::ack(2, (30, 2, 0), Bytes::new(), 0),
+                message: snapshot::ack(2, (30, 2, 1), Bytes::new(), 0),
             });
             task.due().await;
             let out = &task.sending[&(R2, FOLLOWER)];
