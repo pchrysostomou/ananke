@@ -18,7 +18,7 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-eight**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Sixteen are built:
+//!   rule with a reference, built by the stage §12 assigns it. Seventeen are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
@@ -30,8 +30,9 @@
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168),
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
 //!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166) and
-//!   [`RangeVariant::RemovalNotDurable`] (the same, D-167), and three that
-//!   break D-211's rules for it, [`RangeVariant::LeaseAnswersACollector`],
+//!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
+//!   [`RangeVariant::SplitNotAtomicWithDescriptor`] (a split's apply, D-181), and three that
+//!   break D-211's rules for collection, [`RangeVariant::LeaseAnswersACollector`],
 //!   [`RangeVariant::ReturnsBelowRemoval`] and
 //!   [`RangeVariant::ReturnsInTheStreamsTerm`]. The
 //!   stale descriptor is both a server's trust and a client's: Q38 ships
@@ -91,6 +92,7 @@
 // D-214: a split's apply as built, on a node that holds the right half or a part of it.
 // D-209, D-210: the `meta` task and its two commands as they were.
 // D-167: `RemovalNotDurable`, §10's variant for a collection's deletion.
+// D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
 
 use std::fmt;
 
@@ -381,6 +383,15 @@ pub enum RangeVariant {
     /// well, the task is the one before D-209 in everything (`meta_sender`).
     // D-209
     RefillTurnMovesTwice,
+    /// A voter applies a split in two batches (SHARD.md §5, §10): P's applied index in the first,
+    /// and both halves' descriptors and the right half's Raft state in a second one after it. A
+    /// node that crashes between the two starts again with the split applied, P's old span and no
+    /// right half, and no entry comes that would bring them. If it leads P then, it takes a write
+    /// to a key of the right half, which the right half's readers never see. Check 7 catches it at
+    /// that start, at a descriptor other than the one that the other replicas have at the same
+    /// applied index, and check 8 at the right half that is not there.
+    // D-181
+    SplitNotAtomicWithDescriptor,
 }
 
 impl RangeVariant {
@@ -415,6 +426,7 @@ impl RangeVariant {
         RangeVariant::AppliedCopyDropped,
         RangeVariant::MetaHintOutlivesItsLeader,
         RangeVariant::RefillTurnMovesTwice,
+        RangeVariant::SplitNotAtomicWithDescriptor,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -481,6 +493,9 @@ impl RangeVariant {
             RangeVariant::ReturnsBelowRemoval => 1 << 27,
             RangeVariant::LeaseAnswersACollector => 1 << 29,
             RangeVariant::ReturnsInTheStreamsTerm => 1 << 30,
+            // Bits 31 to 34 are left to a branch that this tree does not carry.
+            // D-181: a split's apply in two batches.
+            RangeVariant::SplitNotAtomicWithDescriptor => 1 << 35,
         }
     }
 
@@ -505,7 +520,8 @@ impl RangeVariant {
             | RangeVariant::LeaseAnswersACollector
             | RangeVariant::ReturnsBelowRemoval
             | RangeVariant::ReturnsInTheStreamsTerm
-            | RangeVariant::RemovalNotDurable => true,
+            | RangeVariant::RemovalNotDurable
+            | RangeVariant::SplitNotAtomicWithDescriptor => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -555,6 +571,7 @@ impl RangeVariant {
             RangeVariant::AppliedCopyDropped => "AppliedCopyDropped",
             RangeVariant::MetaHintOutlivesItsLeader => "MetaHintOutlivesItsLeader",
             RangeVariant::RefillTurnMovesTwice => "RefillTurnMovesTwice",
+            RangeVariant::SplitNotAtomicWithDescriptor => "SplitNotAtomicWithDescriptor",
         }
     }
 }
@@ -691,15 +708,15 @@ mod tests {
         // overlap rule, D-131's one for the read check, D-168's one for a move, D-169's
         // one for its learner, D-170's second one for placeholders, D-166's one for a
         // leader's answer to a collector, D-211's three, for what that answer rests on
-        // and for how the node comes back, and D-167's one for the deletion itself, all of
-        // them §10's; and the two instruments
+        // and for how the node comes back, D-167's one for the deletion itself, and D-181's
+        // one for a split's batch, all of them §10's; and the two instruments
         // PROPOSED D-108 moved here from the node's set, D-113's one for D-092's refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, and D-209's two and D-210's one for the `meta`
         // task and its commands as they were, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 29);
+        assert_eq!(RangeVariant::BUGS.len(), 30);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -712,7 +729,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 16, "§10's sixteen built so far");
+        assert_eq!(counted, 17, "§10's seventeen built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
