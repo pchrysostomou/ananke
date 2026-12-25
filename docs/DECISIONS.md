@@ -35623,15 +35623,51 @@ but nothing said that a node let one go. So there are two new records, each trac
 `RangeCollectionHeld`, and `RangeCollectionReleased` where the core goes on with nothing deleted. One record
 with both ends, as D-134 has for an install, would say nothing of a hold that a crash or the run's end cuts.
 
-From its `RangeCollectionHeld` on, that one replica owes no election. `RangeRemoved` ends that for good, as
-before. A `RangeCollectionReleased` puts the replica back, and its clock starts there. The node's other ranges
-are measured all through, and a silence that was past the bound before the hold is still a gap. No run holds a
-core for that long, so only traces written by hand hold the exemption. Each of its lines has one, and one has
-a real gap that it must not hide.
+From its `RangeCollectionHeld` on, that one replica owes no election, if the hold lasts no longer than 300 ms.
+`RangeRemoved` ends that for good, as before. A `RangeCollectionReleased` puts the replica back, and its clock
+starts there. The node's other ranges are measured all through, and a silence that was past the bound before the
+hold is still a gap. In 10,000 membership seeds no run of a correct node needs the excuse, so only traces written by
+hand hold it. Each of its lines has one, and one has a real gap that it must not hide.
 
-**Only a hold that ends is exempt**, at the deletion or at the release. A collection's hold has a record where it
-begins, and at first it exempted its replica to the end of the run where nothing ended it. A node that never let a
-core go passed. Now such a hold is a gap itself, once it has lasted longer than the bound, by the clock of its node.
+**A longer hold excuses nothing.** The replica is then asked as one that its node never held. Its silence counts
+from when it last campaigned, voted or heard its leader, and the end of the hold does not start its clock again.
+The bound is three minimum election timeouts by the clock of the node (`COLLECTION_HOLD_WINDOWS`). A leader checks
+its quorum once in each. Only the first hold in a silence excuses. So a node cannot put the check off by letting
+the core go and holding it again. A correct node asks for a proof once in two seconds, and does not do that.
+
+At first a hold that ended excused its replica however long it lasted. So of the 500 membership runs whose
+deletions ended one second late, 209 passed, and the check without the excuse names all 500 (the last table here).
+A review found it ([51781068201](https://github.com/pchrysostomou/ananke/actions/runs/51781068201)).
+
+*How the bound was measured.* It has to be above every correct hold, and as low as that allows. The longest correct
+hold of any run is 206 ms (below), so 300 ms is about one and a half times that. On this tree the longest are:
+
+| | seeds | holds | the longest |
+|---|---|---|---|
+| the membership sweep on the correct node ([51786743182](https://github.com/pchrysostomou/ananke/actions/runs/51786743182)) | 10,000 | 87,388 | 196 ms |
+| every test of the suite that runs a node and collects, those of broken nodes too ([51786578815](https://github.com/pchrysostomou/ananke/actions/runs/51786578815)) | 1,000 | 36,776 | 202 ms |
+
+The check without any excuse names no run of the first row. The excuse is there all the same: a correct replica
+can be silent for one election timeout, up to 200 ms, and be held after that.
+
+*What it sees of a deletion that ends late.* The runs that each form of the check names, in 1,000 membership seeds,
+of which 500 are uniform (the first run of the table):
+
+| the deletion ends | no excuse | bound of 300 ms | of 350 ms | of 400 ms | no bound |
+|---|---|---|---|---|---|
+| 0.3 s late | 492 | 492 | 481 | 356 | 0 |
+| 0.5 s late | 499 | 499 | 499 | 499 | 8 |
+| 1 s late | 500 | 500 | 500 | 500 | 291 |
+| 3 s late | 499 | 500 | 500 | 500 | 499 |
+| never | 496 | 500 | 500 | 500 | 500 |
+
+With the bound of 300 ms the check names every run that it names without the excuse. It names five more, in which
+the hold itself is a gap. In these runs each hold was judged by itself. The rule that only the first hold in a silence
+excuses came after them, and it can only name more.
+
+**A hold that nothing ends is a gap itself.** A collection's hold has a record where it begins, and at first it
+exempted its replica to the end of the run where nothing ended it. A node that never let a core go passed. Now such a
+hold is a gap itself, once it has lasted longer than the bound of 400 ms, by the clock of its node.
 The check asks for the length of the hold alone. An append that reaches the node does not put the gap off, since a
 held core takes none. That the replica is a learner does not excuse it, nor that it leads, was re-seeded or has no
 term in the trace yet. A crash cuts a hold and does not end it. The next hold of the same replica cuts it too. A held
@@ -35644,18 +35680,18 @@ check reads its core as one that runs. One whose switch is traced and whose core
 exempt, until its node crashes or the run ends (D-091). That gap is older than this entry, which leaves it open
 (#376).
 
-In the membership sweep a correct node has room: the longest hold of 10,000 membership seeds is 206 ms, half the
-bound, and none was open when its run ended
+In the membership sweep a correct node has room here: the longest hold of 10,000 membership seeds is 206 ms, half
+the bound of 400 ms, and none was open when its run ended
 ([51467311718](https://github.com/pchrysostomou/ananke/actions/runs/51467311718),
 [51467517186](https://github.com/pchrysostomou/ananke/actions/runs/51467517186) and
 [51468216259](https://github.com/pchrysostomou/ananke/actions/runs/51468216259)).
 
-Three limits stay. A hold that does end is exempt however long it lasted, as an install's is. The tests of runs
-that collect print the longest. The timer check is asked of uniform runs alone, and of ranges with a majority up.
-And a hold that a crash or the end of the run cuts past the bound fails a correct node. A hold lasts as long as the
-disk takes, and as long as the jobs before it in the queue of the snapshot task take. Neither has to do with an
-election. No run of this tree has such a hold. Where the disk takes up to 10 ms for an operation and not 2, the
-check fails four of 200 membership seeds, whose runs end inside one
+Three limits stay. An install's hold is exempt however long it lasted. The timer check is asked of uniform runs
+alone, and of ranges with a majority up. And a hold that is longer than 300 ms can fail a correct node. A hold lasts
+as long as the disk takes, and as long as the jobs before it in the queue of the snapshot task take. Neither has to
+do with an election. No run of this tree has such a hold: the disk takes up to 2 ms for an operation wherever a
+node collects. A scenario with a slower disk has to measure its holds first. Where the disk takes up to 10 ms, runs
+of a correct node end inside a hold of more than 400 ms, in four of 200 membership seeds
 ([51591146716](https://github.com/pchrysostomou/ananke/actions/runs/51591146716)). The installs of the
 sharded sweep wait in the same queue, and hold a core for up to 959 ms: 225 of their 8,556 holds at 1,000 seeds are
 past 400 ms ([51590088826](https://github.com/pchrysostomou/ananke/actions/runs/51590088826)). So before
@@ -35895,8 +35931,10 @@ passages first. Each edit of this entry since:
   round ends only on an answer that is itself at or past that no-op (D-196)."
 - **§8, the timer check.** Among the replicas it leaves out now stands: "one whose node holds its core to delete
   it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to its
-  `RangeCollectionReleased`, where its clock starts again (D-166)". And after them: "A hold to delete a replica that
-  neither record ends is a gap itself, once it has lasted longer than the bound (D-166)", and "The membership
+  `RangeCollectionReleased`, where its clock starts again, if that hold lasts no longer than three minimum election
+  timeouts of the node's clock (D-166)". And after them: "A longer hold excuses nothing, and neither does a second
+  one before the replica campaigned, voted or heard its leader. A hold to delete a replica that neither record ends
+  is a gap itself too, once it has lasted longer than the bound (D-166)", and "The membership
   scenario on the node, whose servers delete the replicas of the ranges they left, is asked the check too (D-166)."
 - **§10, the row of `GcBeforeRemovalCommitted`.** It was: "a removed replica is collected only once a descriptor
   that excludes it at a higher generation is applied". It is: "a removed replica is collected only once a
@@ -35928,9 +35966,11 @@ passages first. Each edit of this entry since:
   answers (D-166)."
 - **RAFT.md §2, the timer check.** After its sentence on an install's hold now follows: "A node also holds a
   replica of its own that it is about to delete (SHARD.md §7, step 5), and the bound is not asked of that one from
-  its `RangeCollectionHeld` on. Where nothing was deleted, its `RangeCollectionReleased` ends the hold and its
-  clock starts there. A hold of this kind that neither the deletion nor the release ends fails the check itself,
-  once it has lasted longer than the bound (D-166)."
+  its `RangeCollectionHeld` on, if the hold lasts no longer than three minimum election timeouts of the node's
+  clock. Where nothing was deleted, its `RangeCollectionReleased` ends the hold and its clock starts there. A longer
+  hold excuses nothing: the replica is silent for all of its time, and its release starts no clock. Neither does a
+  second hold excuse it before it has campaigned, voted or heard its leader. A hold of this kind that neither the
+  deletion nor the release ends fails the check itself too, once it has lasted longer than the bound (D-166)."
 
 Read and left as they are: the rule by which meta takes a descriptor of a higher generation for a part of a span
 (§1); what §5 says of a node that is given R only after its stale P is collected, and §6 of a replica of R on a
@@ -36110,6 +36150,8 @@ fails [51593581846](https://github.com/pchrysostomou/ananke/actions/runs/5159358
 | a hold is ended by the end of the replica's next one; the next one leaves the first counting, or does not start a count of its own; the hold of another range or another server cuts it | `a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold`, each |
 | a hold that nothing ends is measured by a true clock, or by another server's; it is excused on a replica that leads, that was re-seeded, or that has no term in the trace | the same, each |
 | a crash of another node cuts a hold, or forgets one that nothing ends | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound`, each |
+| a hold has no bound, is measured by a true clock, or by its beginning alone where nothing ends it; its bound is a window longer, or is past itself ([51788750005](https://github.com/pchrysostomou/ananke/actions/runs/51788750005)) | `a_hold_excuses_its_replica_up_to_its_bound_and_not_at_all_past_it`, each |
+| a second hold in one silence excuses too, or leaves the first one's excuse; a release is a sign of life, or a campaign is none (the same run) | `a_second_hold_in_one_silence_excuses_nothing`, each |
 | a deletion that the engine refuses counts as done; one whose switch fails gives the core back | `a_deletion_that_the_engine_refuses_or_fails_never_counts_as_done`, each |
 | the host lets a core go on after an error of its deletion | `a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go` |
 | the snapshot task does not say that it deleted nothing, so the core stays held for good | `a_collection_that_deletes_nothing_says_so`. In 1,000 membership seeds the timer check finds it on the two that reach it, 80 and 289 |
@@ -36142,6 +36184,9 @@ fails [51593581846](https://github.com/pchrysostomou/ananke/actions/runs/5159358
   without any exemption finds nothing more on either
   ([51465409226](https://github.com/pchrysostomou/ananke/actions/runs/51465409226)).
 - **A wider bound for the timer check.** It would hide a gap of that length in every other replica.
+- **A bound of 400 ms for a hold**, as the check has for a silence. It misses 136 of the 492 membership runs whose
+  deletions end 0.3 s late, and one of 350 ms misses 11 of them. The bound of 300 ms misses none (the table under
+  "The hold").
 
 ### What is left
 
@@ -36167,7 +36212,7 @@ applied it itself; that the old leader waits for a higher one; that the name bes
 a move back gave the node the last written value, which the test reads from the range; that two gaps stay open;
 that the timer check reads servers 1 to 3 alone, and that its bound is 314 ms; that each line of the rule had a
 test, which seven had not; and that D-214 had added steps to the test of check 8. And a hold that nothing ended was
-exempt to the end of the run.
+exempt to the end of the run, and one that ended however long it lasted.
 
 ---
 
