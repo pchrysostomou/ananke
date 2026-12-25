@@ -328,6 +328,76 @@ fn joins_again(dead: u8) -> Setting {
     )
 }
 
+/// L moved from node 3 onto node 2 before the merge, so that both ranges have the same voters. Node 3 has
+/// not collected its L yet, and L may move back onto it. SHARD.md §7 has nobody choose such a node, but no
+/// leader checks that. One of L's other voters may go down for good.
+fn one_that_left_joins_again(dead: u8) -> Setting {
+    let ranges = [(L, (2, 4), 1, 0b1011, 0), TWO[1]];
+    let leaves = [
+        Step::Change(L, 0b111),
+        Step::Install(L, 2),
+        Step::Joint(L),
+        Step::Commit(L, 2),
+        Step::Commit(L, 3),
+    ];
+    let left = Budget {
+        requests: 1,
+        changes: 1,
+        dead,
+        ..Budget::default()
+    };
+    Setting {
+        name: "a node that left before the merge joins after it",
+        start: World::new(&ranges, Budget::default()),
+        splits: &[],
+        changes: &[(L, 0b111), (L, 0b1011)],
+        down: 0,
+        dead: 0b011,
+        ..left_behind(0, 1)
+    }
+    .after(&leaves, left)
+}
+
+/// Node 2 loses its store once all have applied `f` and `Merge` is proposed. [`left_behind`] has it
+/// down at any time.
+fn a_store_lost_after_the_freeze() -> Setting {
+    let left = Budget {
+        down: 1,
+        lost: 1,
+        splits: 1,
+        changes: 1,
+        ..Budget::default()
+    };
+    Setting {
+        name: "a store lost after the freeze",
+        ..left_behind(1, 1)
+    }
+    .after(&UP_TO_MERGE, left)
+}
+
+/// R's leader has accepted a change to nodes 0, 1 and 3 before the freeze. Its joint entry stands above `f`
+/// and has not committed. [`voters_change`] has the change come at any time.
+fn a_joint_entry_above_the_freeze() -> Setting {
+    let begins = [
+        Step::Request(L, R),
+        Step::Commit(L, 2),
+        Step::Change(R, 0b1011),
+        Step::Install(R, 3),
+        Step::Send(L, true),
+        Step::Joint(R),
+        Step::Commit(R, 2),
+    ];
+    let left = Budget {
+        offices: [0, 0, 2, 0, 0],
+        ..Budget::default()
+    };
+    Setting {
+        name: "a joint entry above the freeze",
+        ..voters_change(true)
+    }
+    .after(&begins, left)
+}
+
 /// As [`split_after_it`], from `Merge` on, and one node may go down for good.
 fn a_node_dies_after_it() -> Setting {
     let left = Budget {
@@ -364,6 +434,13 @@ fn holds(setting: Setting, rules: Rules) {
 fn holds_at_night(setting: Setting, rules: Rules) {
     if at_night() {
         holds(setting, rules);
+    }
+}
+
+/// As [`shows`], where only a tier that builds optimized has the time.
+fn shows_at_night(setting: Setting, rule: Rule, harm: Harm) {
+    if at_night() {
+        shows(setting, rule, harm);
     }
 }
 
@@ -547,6 +624,16 @@ fn a_replica_from_before_the_merge_joins_after_it() {
     holds(joins_again(1), Rules::ALL);
 }
 
+/// The same with a node that was a voter of L once and left before the merge.
+#[test]
+fn a_replica_that_left_before_the_merge_joins_after_it() {
+    let rule = Rule::JoinsPastMerge;
+    let one = one_that_left_joins_again;
+    shows(one(0), rule, Harm::NeedlessStall);
+    shows(one(1), rule, Harm::NoLeader);
+    holds(one(1), Rules::ALL);
+}
+
 /// Without the rule on takes the new voter stalls while it catches up, and needs a second snapshot.
 #[test]
 fn a_move_of_l_after_the_merge_is_right() {
@@ -609,11 +696,11 @@ fn the_coordinator_reads_r_last_and_the_freeze_first() {
 
 #[test]
 fn the_read_of_r_is_linearizable() {
-    shows(
-        voters_change(true),
-        Rule::ConfirmedRead,
-        Harm::GenerationNotAbove,
-    );
+    let rule = Rule::ConfirmedRead;
+    let near = a_joint_entry_above_the_freeze();
+    shows(near, rule, Harm::GenerationNotAbove);
+    holds(near, Rules::ALL);
+    shows_at_night(voters_change(true), rule, Harm::GenerationNotAbove);
 }
 
 #[test]
@@ -635,7 +722,10 @@ fn a_snapshot_ends_an_r_that_was_left_behind_and_no_other() {
 
 #[test]
 fn a_placeholder_of_l_needs_no_r() {
-    shows(left_behind(1, 1), Rule::NeedyHasData, Harm::NeverInstalled);
+    let rule = Rule::NeedyHasData;
+    let near = a_store_lost_after_the_freeze();
+    shows(near, rule, Harm::NeverInstalled);
+    shows_at_night(left_behind(1, 1), rule, Harm::NeverInstalled);
 }
 
 /// The second of D-208's three conditions is what holds where the fourth is missing.

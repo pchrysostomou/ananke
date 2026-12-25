@@ -391,12 +391,6 @@ impl Group {
         self.change != 0 || self.config(self.len).1 != 0 || self.tail().iter().any(changes)
     }
 
-    /// The last merge that took effect.
-    fn merged(&self) -> Option<u8> {
-        let ends = |index: u8| self.at[usize::from(index)].desc.end;
-        (1..=self.committed).rfind(|index| ends(*index) > ends(index - 1))
-    }
-
     fn tail(&self) -> &[Entry] {
         &self.log[usize::from(self.committed)..usize::from(self.len)]
     }
@@ -699,6 +693,19 @@ impl World {
                 self.state_on(usize::from(leader), range),
             )
         })
+    }
+
+    /// The index of the range's last merge, as its leader has it. The merge's batch keeps it in the
+    /// range's table, so a replica has it by what it has applied, and by a snapshot too (D-208, point 6).
+    /// While there is no leader it is the range's own.
+    fn merged(&self, range: usize) -> Option<u64> {
+        let group = &self.groups[range];
+        let applied = self.led(range).map_or(group.committed, |(leader, _)| {
+            self.replicas[leader][range].applied
+        });
+        let ends = |index: u8| group.at[usize::from(index)].desc.end;
+        let last = (1..=applied).rfind(|index| ends(*index) > ends(index - 1));
+        last.map(u64::from)
     }
 
     /// Whether the range's leader has applied an entry of its own term.
@@ -1168,7 +1175,7 @@ impl World {
         };
         let group = &self.groups[range];
         let (voters, _) = group.config(group.len);
-        let merged = group.merged().map(u64::from);
+        let merged = self.merged(range);
         let ready = nodes(self.with(range, &[Kind::Eager, Kind::Slow]))
             .filter(|node| {
                 let applied = self.replicas[*node][range].applied;
@@ -1831,7 +1838,7 @@ impl World {
         if !group.born {
             return;
         }
-        let merged = group.merged();
+        let merged = self.merged(range);
         for index in 1..group.committed {
             let state = group.at[usize::from(index)];
             if state == group.at[usize::from(index) + 1] {
@@ -1839,7 +1846,7 @@ impl World {
             }
             let (old, new) = group.config(index);
             let mut to = old | new;
-            if may_send(index.into(), merged.map(u64::from), model.rules) {
+            if may_send(index.into(), merged, model.rules) {
                 for later in index..=group.len {
                     let (old, new) = group.config(later);
                     to |= old | new;

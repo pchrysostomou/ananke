@@ -282,10 +282,10 @@ pub enum Rule {
     /// L's leader sends no snapshot from below a merge that it has applied. Left out, a node that joins
     /// L later comes to `m` without R (SHARD.md §6, what the merged range inherits).
     FreshTake,
-    /// A server that a change adds counts as caught up only once it has *applied* the last merge, and
-    /// not when it has the log. It stands in no approved text yet: see D-NNN. Left out, it can become a
-    /// voter with an L from below `m` and no R, and come to `m` then. With one failure more L can be
-    /// left with no leader for good.
+    /// A server that a change adds counts as caught up only once it has *applied* the last merge that
+    /// the leader has applied, or has installed a snapshot from at or above it, and not when it has the
+    /// log (D-208, point 6). Left out, it can become a voter with an L from below `m` and no R, and
+    /// come to `m` then. With one failure more L can be left with no leader for good.
     JoinsPastMerge,
 }
 
@@ -995,7 +995,8 @@ pub fn second_proof(
 }
 
 /// Whether a leader may send the snapshot that it took at `take`, where `merged` is the index of the last
-/// merge that its range has applied. A replica fed an older one replays that merge and has no R for it.
+/// merge that it has applied. The merge's batch keeps that index in the range's table, and a snapshot of the
+/// range takes it along, so each later leader has it too (D-208, point 6). A replica fed an older one replays that merge and has no R for it.
 /// One that is on its way already still comes in, but only to a voter that had R.
 #[must_use]
 pub fn may_send(take: u64, merged: Option<u64>, rules: Rules) -> bool {
@@ -1003,8 +1004,9 @@ pub fn may_send(take: u64, merged: Option<u64>, rules: Rules) -> bool {
 }
 
 /// Whether a server that a change adds to a range has come far enough for the joint entry, as far as
-/// merges go. `applied` is how far its replica has applied, and `merged` is as for [`may_send`]. A replica
-/// that a change given up earlier left there is from below the merge, and has no R for it.
+/// merges go (D-208, point 6). `applied` is how far its replica has come, by the log or by a snapshot, and
+/// `merged` is as for [`may_send`]. A replica that is there from before the merge has no R for it: a change
+/// that was given up left it, or the node was a voter once.
 #[must_use]
 pub fn may_join(applied: u64, merged: Option<u64>, rules: Rules) -> bool {
     !rules.hold(Rule::JoinsPastMerge) || merged.is_none_or(|merged| applied >= merged)
