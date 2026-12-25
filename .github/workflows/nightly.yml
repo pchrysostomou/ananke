@@ -19,6 +19,22 @@ env:
   RUSTDOCFLAGS: -D warnings
 
 jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - &identify
+        name: Record commit and tree
+        run: git rev-parse HEAD 'HEAD^{tree}'
+      # No argument: rustup installs the toolchain and components pinned in
+      # rust-toolchain.toml, so CI and local runs use the same compiler.
+      - run: rustup toolchain install
+      - run: cargo fmt --all -- --check
+
   clippy:
     name: clippy + direct I/O check
     runs-on: ubuntu-latest
