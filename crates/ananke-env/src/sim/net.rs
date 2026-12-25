@@ -5,8 +5,6 @@
 //! configured range. Different delays reorder messages. Partitions are checked again at
 //! delivery, so a message in flight when a partition starts is lost; so are frame-length
 //! limits, the path-MTU black hole a scenario can put on one direction of a link (D-049).
-//! A scenario can also keep what is under way in one direction there for as long as it likes
-//! ([`super::Sim::hold_frames`]).
 //!
 //! Every frame that survives the send's checks joins its sending socket's queue to its
 //! destination, as `RealEnv`'s does (D-015): one frame at a time is written, at the
@@ -93,10 +91,6 @@ pub(super) struct Fabric {
     // destination), drained at a modelled per-link rate.
     queues: BTreeMap<(u64, SocketAddr), SendQueue>,
     blocked: BTreeSet<(NodeId, NodeId)>,
-    /// What a scenario keeps under way in each direction of a link, in the order in which it was
-    /// due ([`super::Sim::hold_frames`]).
-    // D-215
-    held: BTreeMap<(NodeId, NodeId), Vec<Delivery>>,
     /// The symmetric partition in force, if any, as recorded in the trace.
     pub(super) active_partition: Option<Vec<Vec<NodeId>>>,
     /// Link directions blocked individually, as recorded in the trace.
@@ -137,40 +131,6 @@ impl Fabric {
 
     pub(super) fn heal(&mut self) {
         self.blocked.clear();
-    }
-
-    /// Takes every delivery from `from` to `to` that is under way out of the fabric's, and keeps
-    /// it. How many that is. A frame whose last byte is not written yet has not left.
-    // D-215
-    pub(super) fn hold(&mut self, from: NodeId, to: NodeId, now: Instant) -> usize {
-        let queued: BTreeSet<(Instant, u64)> = self
-            .queues
-            .values()
-            .flat_map(|queue| &queue.frames)
-            .filter(|frame| frame.written > now)
-            .flat_map(|frame| {
-                let deliveries = frame.deliveries.iter();
-                deliveries.map(|&(delay, seq)| (frame.written + delay, seq))
-            })
-            .collect();
-        let under_way: Vec<(Instant, u64)> = self
-            .deliveries
-            .iter()
-            .filter(|(key, delivery)| {
-                delivery.from_node == from
-                    && self.known.get(&delivery.to) == Some(&to)
-                    && !queued.contains(key)
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        let frames = under_way.len();
-        if frames > 0 {
-            let taken = under_way
-                .into_iter()
-                .filter_map(|key| self.deliveries.remove(&key));
-            self.held.entry((from, to)).or_default().extend(taken);
-        }
-        frames
     }
 
     /// Whether a frame of `len` bytes from `from` to `to` is longer than the limit
@@ -279,19 +239,6 @@ impl Fabric {
 }
 
 impl State {
-    /// Makes every delivery that [`Fabric::hold`] kept between the two nodes due now. How many
-    /// that is.
-    // D-215
-    pub(super) fn release_frames(&mut self, from: NodeId, to: NodeId) -> usize {
-        let held = self.fabric.held.remove(&(from, to)).unwrap_or_default();
-        let frames = held.len();
-        for delivery in held {
-            let key = (self.now, self.next_seq());
-            self.fabric.deliveries.insert(key, delivery);
-        }
-        frames
-    }
-
     fn net_bind(&mut self, node: NodeId, mut addr: SocketAddr) -> io::Result<(SocketAddr, u64)> {
         if addr.port() == 0 {
             loop {

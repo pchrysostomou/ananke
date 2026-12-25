@@ -2,25 +2,9 @@
 //! the same seed run inside the driver, beside its neighbours on other threads,
 //! produce the same trace, byte for byte, for every scenario. Every pinned hash and
 //! every failing seed therefore means the same thing whichever way the sweep ran.
-//!
-//! The same runs show that a panic after a scenario's report leaves the scenario's own
-//! trace, with its messages decoded (D-198).
 
-use std::panic::{AssertUnwindSafe, resume_unwind};
-
-use ananke_env::sim::catch_sim_panic;
-use ananke_raft::core::{Variant as RaftVariant, Variants};
-use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::variant::NodeVariants;
-use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
-use ananke_sim::raft::Cluster;
-use ananke_sim::ranges::held::{self, Case};
-use ananke_sim::ranges::left;
-use ananke_sim::ranges::placeholder::{self, Arm};
-use ananke_sim::{
-    collection, echo, engine, install, lease, left_out, membership, r#move, quorum, raft, ranges,
-    reseed, shard, split, sweep, wal,
-};
+use ananke_raft::core::Variant as RaftVariant;
+use ananke_sim::{echo, engine, raft, sweep, wal};
 use ananke_storage::Variant as WalVariant;
 use moirae_trace::trace_hash;
 
@@ -36,293 +20,38 @@ fn a_seed_inside_the_driver_gives_the_sequential_trace() {
     });
     assert_eq!(alone, together, "echo");
 
-    same_inside_the_driver("wal", |seed| wal::run(seed, WalVariant::Correct).jsonl);
-    same_inside_the_driver("engine", |seed| {
-        engine::run(seed, engine::Variant::Correct).jsonl
+    let alone = trace_hash(&wal::run(42, WalVariant::Correct).jsonl);
+    let together = sweep(4, |seed| {
+        trace_hash(&wal::run(40 + seed, WalVariant::Correct).jsonl)
     });
+    assert_eq!(together[2], alone, "wal");
+
+    let alone = trace_hash(&engine::run(42, engine::Variant::Correct).jsonl);
+    let together = sweep(4, |seed| {
+        trace_hash(&engine::run(40 + seed, engine::Variant::Correct).jsonl)
+    });
+    assert_eq!(together[2], alone, "engine");
+
     // PROPOSED(D-054): the live install's crash test is the engine scenario with
     // installs and crashes aimed at them.
-    same_inside_the_driver("engine with installs", |seed| {
-        engine::run_with(seed, engine::Schedule::install(), engine::Variant::Correct).jsonl
-    });
-    same_inside_the_driver("raft", |seed| raft::run(seed, RaftVariant::Correct).jsonl());
-    // It starts its simulator in a place of its own, and so names its decoder there (D-198).
-    same_inside_the_driver("one group's quorum", |seed| {
-        quorum::run(seed, RaftVariant::Correct, quorum::Half::Open).jsonl()
-    });
-    // D-213: a change whose leader is gone.
-    same_inside_the_driver("one group's unfinished change", |seed| {
-        left_out::unfinished(Cluster::OneGroup, seed, RaftVariant::Correct).jsonl()
-    });
-    same_inside_the_driver("one group's restart of a server that is out", |seed| {
-        let removal = left_out::Removal::Applied;
-        left_out::started_again(Cluster::OneGroup, seed, RaftVariant::Correct, removal).jsonl()
-    });
-    // D-219: a leader that an answer deposes.
-    same_inside_the_driver("one group's lead handed over", |seed| {
-        left_out::handed_over(Cluster::OneGroup, seed, RaftVariant::Correct).jsonl()
-    });
-    the_shapes_of_a_lease_inside_the_driver(Cluster::OneGroup);
-}
-
-/// The three shapes of `sim/lease.rs`, each a scenario of its own.
-// D-215
-fn the_shapes_of_a_lease_inside_the_driver(cluster: Cluster) {
-    type Shape = fn(Cluster, u64, Variants) -> lease::Report;
-    let shapes: [(&str, Shape); 3] = [
-        ("a read at a leader that handed over", lease::hand_over),
-        ("a read after a follower's restart", lease::restart),
-        ("a hand-over that is lost", lease::lost_hand_over),
-    ];
-    for (name, shape) in shapes {
-        same_inside_the_driver(&format!("{name}, {cluster:?}"), |seed| {
-            shape(cluster, seed, Variants::default()).checked.jsonl()
-        });
-    }
-}
-
-/// A scenario's seed 42 run alone and the same seed inside the driver beside its
-/// neighbours give one trace, for `trace`, the scenario's trace as text. A panic after the
-/// report then leaves a trace that reads like it (D-198), in which every packet is shown as
-/// what it is (D-166). The correct system sends nothing that a receiver cannot read, so a
-/// packet that shows as malformed was given to the wrong decoder.
-fn same_inside_the_driver(name: &str, trace: impl Fn(u64) -> String + Sync + Send) {
-    let alone = trace(42);
-    let together = sweep(4, |seed| match 40 + seed {
-        42 => with_what_a_panic_leaves(|| trace(42)),
-        seed => (trace(seed), String::new()),
-    });
-    let (own, left) = &together[2];
-    assert!(*own == alone, "{name}");
-    assert!(
-        reads_like(name, left, own),
-        "{name}: a panic after the report leaves a trace that reads otherwise"
+    let alone = trace_hash(
+        &engine::run_with(42, engine::Schedule::install(), engine::Variant::Correct).jsonl,
     );
-    let unread = left.lines().find(|line| line.contains(r#"malformed""#));
-    assert_eq!(unread, None, "{name}: its decoder does not know a packet");
-}
-
-/// `trace`'s text, and the trace that a panic leaves once it is read.
-fn with_what_a_panic_leaves(trace: impl FnOnce() -> String) -> (String, String) {
-    let mut own = String::new();
-    let stopped = catch_sim_panic::<()>(AssertUnwindSafe(|| {
-        own = trace();
-        // `panic!` would print its message in the log of a test that passes.
-        resume_unwind(Box::new("after the report"))
-    }));
-    let left = stopped
-        .err()
-        .and_then(|panic| panic.trace)
-        .expect("the scenario ran a simulation");
-    (own, left.jsonl().expect("the trace exports to moirae v2"))
-}
-
-/// Whether `left`, the trace of a panic after the report, reads like `own`, the scenario's.
-fn reads_like(name: &str, left: &str, own: &str) -> bool {
-    if !own.starts_with('{') {
-        // `own` is the records, with no message decoded. Decoded, they are the node's batches.
-        return left.contains(r#""type":"shard.batch""#);
-    }
-    // Split's scenarios take their header before their last address is bound, so their own
-    // export has no node for the messages from it. The panic's has one, and must show more of
-    // them than their length. Nothing else may differ.
-    let early = name.starts_with("split's");
-    let named_only_here = |left: &str, own: &str| {
-        own.contains("ananke.net.unmapped") && !left.contains(r#""type":"bytes""#)
-    };
-    left.lines().count() == own.lines().count()
-        && left
-            .lines()
-            .zip(own.lines())
-            .enumerate()
-            .all(|(line, (left, own))| {
-                left == own || early && (line == 0 || named_only_here(left, own))
-            })
-}
-
-/// The scenarios that run the node of SHARD.md §4, each on one seed among its neighbours:
-/// every Phase 3 scenario's pinned seed means the same whichever way its sweep ran.
-/// `sim/reseed.rs`, `sim/install.rs`, `sim/move.rs`, `sim/ranges/placeholder.rs`,
-/// `sim/ranges/held.rs` and `sim/ranges/left.rs` keep no moirae header in their reports, so
-/// theirs is the records themselves, which is the moirae export's whole input but for the header.
-///
-/// A scenario's directed runs join it beside its sweep, each on the correct system. Each
-/// builds a shape of its own and its tests sweep it or pin seeds of it, so it is a scenario
-/// of its own here (SHARD.md §11, env 7). The sharded sweep joins on each of the three
-/// schedules `shard::Schedule` builds, since its pins run all three: the one its sweep draws
-/// (`shard::run`); `shard::Schedule::shaped`, the sweep's before `Fault::MetaReorder`, which
-/// the pins found there run (`shaped_of` in `sim/tests/shard.rs`); and
-/// `shard::Schedule::plain`, which the pins found on the schedule with no shape run (`pinned`
-/// and `pinned_of` there).
-// D-113: the node scenarios join the driver's proof.
-// SHARD.md §11, env 7: the directed runs Stage C added join it (#162's S13).
-#[test]
-fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
-    let (cores, node, range) = (
-        Variants::default(),
-        NodeVariants::correct(),
-        RangeVariants::correct(),
-    );
-    same_inside_the_driver("the node under the raft sweep's arms", |seed| {
-        raft::run_on_the_node(seed, cores, node, range).jsonl()
-    });
-    same_inside_the_driver("the node scenario", |seed| {
-        ranges::run(seed, cores, node).checked.jsonl()
-    });
-    // D-180
-    same_inside_the_driver("a placeholder cut off from range 0", |seed| {
-        let run = placeholder::cut(seed, Arm::Correct).expect("the cut is built");
-        format!("{:?}", run.records)
-    });
-    same_inside_the_driver("a voter lost while range 0 has no leader", |seed| {
-        let run = placeholder::lost_voter(seed, node).expect("the voter is lost");
-        format!("{:?}", run.records)
-    });
-    same_inside_the_driver("three streams at two receive slots", |seed| {
-        let run = placeholder::three_streams(seed, node).expect("the streams are opened");
-        format!("{:?}", run.records)
-    });
-    // D-214
-    for case in [Case::Voter, Case::NonVoter, Case::Part] {
-        same_inside_the_driver("a split beside its right half", |seed| {
-            let run = held::beside(seed, case, range).expect("the split is built");
-            format!("{:?}", run.records)
-        });
-    }
-    // D-211
-    same_inside_the_driver("a split after its right half was left", |seed| {
-        let run = left::split_after(seed, range).expect("the split is built");
-        format!("{:?}", run.records)
-    });
-    same_inside_the_driver("membership on the node", |seed| {
-        membership::run_on_node(Cluster::Node, seed, cores, node, range).jsonl()
-    });
-    same_inside_the_driver("quorum on the node", |seed| {
-        quorum::node_run(seed, cores, node).jsonl()
-    });
-    // D-213: a change whose leader is gone.
-    same_inside_the_driver("the unfinished change on the node", |seed| {
-        left_out::unfinished(Cluster::Node, seed, cores).jsonl()
-    });
-    same_inside_the_driver("the restart of a server that is out on the node", |seed| {
-        let removal = left_out::Removal::Applied;
-        left_out::started_again(Cluster::Node, seed, cores, removal).jsonl()
-    });
-    // D-219: a leader that an answer deposes.
-    same_inside_the_driver("the lead handed over on the node", |seed| {
-        left_out::handed_over(Cluster::Node, seed, cores).jsonl()
-    });
-    same_inside_the_driver("the install scenario", |seed| {
-        format!("{:?}", install::run(seed, cores, node).records)
-    });
-    same_inside_the_driver("the install scenario's joiner re-seeded", |seed| {
-        format!("{:?}", install::run_joiner_reseed(seed).records)
-    });
-    same_inside_the_driver("the re-seed scenario", |seed| {
-        format!("{:?}", reseed::run(seed, cores, node).records)
-    });
-    same_inside_the_driver("the re-seed scenario restarted again", |seed| {
-        format!(
-            "{:?}",
-            reseed::run_restarted_again(seed, cores, node).records
+    let together = sweep(4, |seed| {
+        trace_hash(
+            &engine::run_with(
+                40 + seed,
+                engine::Schedule::install(),
+                engine::Variant::Correct,
+            )
+            .jsonl,
         )
     });
-    same_inside_the_driver("the re-seed after a split", |seed| {
-        format!("{:?}", reseed::run_after_split(seed).records)
+    assert_eq!(together[2], alone, "engine with installs");
+
+    let alone = trace_hash(&raft::run(42, RaftVariant::Correct).jsonl());
+    let together = sweep(4, |seed| {
+        trace_hash(&raft::run(40 + seed, RaftVariant::Correct).jsonl())
     });
-    same_inside_the_driver("the split after a re-seed", |seed| {
-        format!("{:?}", reseed::run_split_after_reseed(seed, node).records)
-    });
-    same_inside_the_driver("the split of a replayed range", |seed| {
-        format!(
-            "{:?}",
-            reseed::run_split_of_a_replayed_range(seed, node).records
-        )
-    });
-    same_inside_the_driver("the unconfirmable reads, stalled", |seed| {
-        format!(
-            "{:?}",
-            reseed::run_unconfirmable_reads_stalled(seed).records
-        )
-    });
-    same_inside_the_driver("the unconfirmable reads", |seed| {
-        format!("{:?}", reseed::run_unconfirmable_reads(seed, cores).records)
-    });
-    same_inside_the_driver("split's vote shape", |seed| split::run(seed, range).jsonl());
-    same_inside_the_driver("split's overlap shape", |seed| {
-        split::run_overlap(seed, range).jsonl()
-    });
-    same_inside_the_driver("split's overlap shape with R split again", |seed| {
-        split::run_overlap_resplit(seed, node).jsonl()
-    });
-    same_inside_the_driver("split's follower cut from the start", |seed| {
-        split::run_cut_from_the_start(seed).jsonl()
-    });
-    // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
-    same_inside_the_driver("split's late copy", |seed| {
-        split::run_late_copy(seed, range).jsonl()
-    });
-    // D-166: the collector's directed runs, one shape for each case. They share one fixture.
-    for shape in collection::Shape::ALL {
-        same_inside_the_driver(shape.name(), |seed| {
-            collection::run(seed, shape, range).jsonl()
-        });
-    }
-    // D-195: the directed client runs, one shape for each case.
-    for (name, case) in [
-        (
-            "split's client whose hint names a node with no replica",
-            split::ClientCase::HintOnNoReplica,
-        ),
-        (
-            "split's client with a cache from before the split",
-            split::ClientCase::AfterSplit,
-        ),
-        (
-            "split's client whose lookups reach a node with no replica",
-            split::ClientCase::LookupPastNoReplica,
-        ),
-        (
-            "split's client that every server refuses",
-            split::ClientCase::EveryServerRefuses,
-        ),
-        (
-            "split's copy of a write to the leader",
-            split::ClientCase::CopyToLeader,
-        ),
-        (
-            "split's late copy after a `NotLeader`",
-            split::ClientCase::LateDuplicate,
-        ),
-        (
-            "split's late copy at a follower",
-            split::ClientCase::LateDuplicateAtFollower {
-                first: split::NODES,
-            },
-        ),
-    ] {
-        same_inside_the_driver(name, |seed| {
-            split::run_unheld_client(seed, (range, node), case, split::ClientNet::Lossless).jsonl()
-        });
-    }
-    // D-215
-    the_shapes_of_a_lease_inside_the_driver(Cluster::Node);
-    // D-168: a move with a stayer down.
-    same_inside_the_driver("the move's hold", |seed| {
-        format!("{:?}", r#move::crash_stayer(seed, range).records)
-    });
-    // D-167: a move whose outgoing node crashes at its collection, by both ways to its proof.
-    for leaves in Leaves::ALL {
-        same_inside_the_driver(
-            &format!("the move's crash at a collection, {leaves:?}"),
-            |seed| format!("{:?}", crash_collecting(seed, leaves, range).records),
-        );
-    }
-    same_inside_the_driver("the sharded sweep", |seed| shard::run(seed).jsonl());
-    same_inside_the_driver("the sharded sweep on the shaped schedule", |seed| {
-        shard::run_with(seed, shard::Schedule::shaped(seed), cores, node, range).jsonl()
-    });
-    same_inside_the_driver("the sharded sweep on the plain schedule", |seed| {
-        shard::run_with(seed, shard::Schedule::plain(seed), cores, node, range).jsonl()
-    });
+    assert_eq!(together[2], alone, "raft");
 }

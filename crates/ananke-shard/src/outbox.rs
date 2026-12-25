@@ -384,7 +384,6 @@ mod tests {
                 entries: Vec::new(),
                 commit: 6,
                 sent: 123_456_789,
-                settled: false,
             },
         }
     }
@@ -405,7 +404,6 @@ mod tests {
                 }],
                 commit: 6,
                 sent: 123_456_789,
-                settled: false,
             },
         }
     }

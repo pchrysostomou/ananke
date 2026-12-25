@@ -1,0 +1,6 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	cores	a_leader_that_lets_a_confirmed_read_wait_is_caught	1000	100
+1	2	N	cores	a_leader_whose_joint_entry_goes_in_beside_an_open_fence_is_caught	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	cores	a_leader_that_lets_a_confirmed_read_wait_is_caught	1000	100
+2	2	N	cores	a_leader_whose_joint_entry_goes_in_beside_an_open_fence_is_caught	1000	100

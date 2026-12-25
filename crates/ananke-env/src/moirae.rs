@@ -13,10 +13,6 @@
 //! | `PartitionStarted` / `PartitionHealed`   | `fault` `partition` / `heal`                  |
 //! | `LinkBlocked` / `LinkUnblocked`          | `log` `ananke.link.blocked` / `.unblocked`    |
 //! | `LinkLimited` / `LinkUnlimited`          | `log` `ananke.link.limited` / `.unlimited`    |
-//! | `NodePaused` / `NodeResumed`             | `log` `ananke.node.paused` / `.resumed`       |
-//! | `DiskDelaySet`                           | `log` `ananke.fs.delay-set`                   |
-//! | `ClockStarted`                           | `log` `ananke.clock.started`                  |
-//! | `FramesHeld` / `FramesReleased`          | `log` `ananke.link.held` / `.released`        |
 //! | `TaskSpawned` / `TaskPolled` / `TaskCompleted` | `log` `ananke.task.*`; polls are optional |
 //! | `PollBudgetExceeded`                     | `log` `ananke.task.budget-exceeded`           |
 //! | `FsyncLost` / `WriteTorn`                | `log` `ananke.fs.fsync-lost` / `.write-torn`  |
@@ -40,28 +36,18 @@
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding`                     | `log` `ananke.raft.reads-outstanding`           |
-//! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
 //! | `RaftConfig` / `RaftSnapshot`            | `log` `ananke.raft.config` / `.snapshot`      |
 //! | `RaftCompacted` / `RaftReseeded` / `RaftSnapshotResumed` / `RaftAdopted` | `log` `ananke.raft.compacted` / `.reseeded` / `.snapshot-resumed` / `.adopted` |
 //! | `RaftProgressReset`                      | `log` `ananke.raft.progress-reset`            |
-//! | `RaftFenced` / `RaftReseedSettled`       | `log` `ananke.raft.fenced` / `.reseed-settled` |
 //! | `RaftSnapshotDeleted` / `RaftSnapshotReused` / `RaftSnapshotStreams` | `log` `ananke.raft.snapshot-deleted` / `.snapshot-reused` / `.snapshot-streams` |
 //! | `RaftSnapshotStartOver` / `RaftSnapshotState` | `log` `ananke.raft.snapshot-start-over` / `.snapshot-state` |
-//! | `RaftSnapshotLeft`                       | `log` `ananke.raft.snapshot-left`             |
-//! | `RaftSnapshotReleased`                   | `log` `ananke.raft.snapshot-released`         |
-//! | `RaftSwitchWaited`                       | `log` `ananke.raft.switch-waited`             |
 //! | `RaftSnapshotOverlapped` / `RaftSnapshotRestream` | `log` `ananke.raft.snapshot-overlapped` / `.snapshot-restream` |
-//! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
-//! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
-//! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
-//! | `RangeCollectionHeld` / `RangeCollectionReleased` | `log` `ananke.range.collection-held` / `.collection-released` |
-//! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
@@ -235,7 +221,7 @@ fn write<S: Sink>(
 ) -> Result<S, Error> {
     let mut w = Writer::new(sink);
     w.header(&header(run))?;
-    for (node, _) in &run.clocks {
+    for (node, _, _) in &run.clocks {
         w.emit(&Event::Init {
             t: 0,
             node: node.get(),
@@ -278,11 +264,11 @@ fn header(run: &RunHeader) -> Header {
     let clocks = run
         .clocks
         .iter()
-        .map(|(node, clock)| {
+        .map(|(node, skew, drift)| {
             Json::obj(vec![
                 ("node", node_json(*node)),
-                ("skewNs", Json::Int(clock.skew_nanos)),
-                ("driftPpm", Json::Int(clock.drift_ppm)),
+                ("skewNs", Json::Int(*skew)),
+                ("driftPpm", Json::Int(*drift)),
             ])
         })
         .collect();
@@ -599,8 +585,6 @@ fn convert(
             number,
             first_seq,
             max_seq,
-            first_key,
-            last_key,
             reason,
         } => log(
             "ananke.sst.dropped",
@@ -608,8 +592,6 @@ fn convert(
                 ("number", int(*number)),
                 ("firstSeq", int(*first_seq)),
                 ("maxSeq", int(*max_seq)),
-                ("firstKey", Json::str(&hex(first_key))),
-                ("lastKey", Json::str(&hex(last_key))),
                 ("reason", Json::str(reason)),
             ])),
         ),
@@ -953,78 +935,6 @@ fn convert(
                 ("applied", int(*applied)),
             ])),
         ),
-        TraceEvent::RangeDescriptorRead {
-            server,
-            range,
-            index,
-            lease,
-            applied,
-            generation,
-            voters,
-        } => log(
-            "ananke.range.descriptor-read",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("index", int(*index)),
-                ("lease", Json::Bool(*lease)),
-                ("applied", int(*applied)),
-                ("generation", generation.map_or(Json::Null, int)),
-                ("voters", ids(voters)),
-            ])),
-        ),
-        TraceEvent::RangeCollectionAnswered {
-            server,
-            range,
-            asker,
-            seq,
-            index,
-            lease,
-            applied,
-            generation,
-            voters,
-        } => log(
-            "ananke.range.collection-answered",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("asker", int(*asker)),
-                ("seq", int(*seq)),
-                ("index", int(*index)),
-                ("lease", Json::Bool(*lease)),
-                ("applied", int(*applied)),
-                ("generation", generation.map_or(Json::Null, int)),
-                ("voters", ids(voters)),
-            ])),
-        ),
-        TraceEvent::RangeCollectionRefused {
-            server,
-            range,
-            asker,
-            cause,
-        } => log(
-            "ananke.range.collection-refused",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("asker", int(*asker)),
-                ("cause", Json::str(cause.as_str())),
-            ])),
-        ),
-        TraceEvent::RangeCollectionHeld { server, range } => log(
-            "ananke.range.collection-held",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-            ])),
-        ),
-        TraceEvent::RangeCollectionReleased { server, range } => log(
-            "ananke.range.collection-released",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-            ])),
-        ),
         TraceEvent::RaftLeaseRevoked {
             server,
             range,
@@ -1058,7 +968,7 @@ fn convert(
                 ("range", int(*range)),
                 ("term", int(*term)),
             ];
-            // D-049: written only when a follower that answered went uncounted, so a
+            // D-049: written only when a refused follower went uncounted, so a
             // step-down the rule did not touch exports as it did before.
             if !uncounted.is_empty() {
                 fields.push((
@@ -1133,38 +1043,6 @@ fn convert(
                 ("outstanding", int(*outstanding)),
             ])),
         ),
-        // D-129: a leader refuses a read it can never confirm.
-        TraceEvent::RaftReadsConfirmable {
-            server,
-            range,
-            term,
-            confirmable,
-            follower,
-            dropped,
-        } => log(
-            "ananke.raft.reads-confirmable",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("term", int(*term)),
-                ("confirmable", Json::Bool(*confirmable)),
-                ("follower", int(*follower)),
-                ("dropped", int(*dropped)),
-            ])),
-        ),
-        // D-129: a leader refuses a read it can never confirm.
-        TraceEvent::RaftReadRefused {
-            server,
-            range,
-            term,
-        } => log(
-            "ananke.raft.read-refused",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("term", int(*term)),
-            ])),
-        ),
         TraceEvent::RaftServerFailed { server, reason } => log(
             "ananke.raft.failed",
             Some(Json::obj(vec![
@@ -1222,15 +1100,6 @@ fn convert(
                 ("offset", int(*offset)),
             ])),
         ),
-        // PROPOSED(D-127): the resend bound's give-up is traced.
-        TraceEvent::RaftSnapshotGaveUp { server, range, to } => log(
-            "ananke.raft.snapshot-gave-up",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("to", int(*to)),
-            ])),
-        ),
         // D-042: store incarnations.
         TraceEvent::RaftProgressReset {
             server,
@@ -1244,36 +1113,6 @@ fn convert(
                 ("range", int(*range)),
                 ("follower", int(*follower)),
                 ("incarnation", int(*incarnation)),
-            ])),
-        ),
-        // D-212: a re-seeded follower counts behind a fence.
-        TraceEvent::RaftFenced {
-            server,
-            range,
-            term,
-            follower,
-            index,
-        } => log(
-            "ananke.raft.fenced",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("term", int(*term)),
-                ("follower", int(*follower)),
-                ("index", int(*index)),
-            ])),
-        ),
-        // D-212: a re-seeded follower counts behind a fence.
-        TraceEvent::RaftReseedSettled {
-            server,
-            range,
-            term,
-        } => log(
-            "ananke.raft.reseed-settled",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("term", int(*term)),
             ])),
         ),
         // D-043: snapshot versions and the streams pinned to them.
@@ -1341,53 +1180,7 @@ fn convert(
                 ("log_keys", int(*log_keys)),
             ])),
         ),
-        // D-216: what stands in the part of the span that an install gave up.
-        TraceEvent::RaftSnapshotLeft {
-            server,
-            range,
-            last_index,
-            last_term,
-            older,
-            newer,
-        } => log(
-            "ananke.raft.snapshot-left",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("last_index", int(*last_index)),
-                ("last_term", int(*last_term)),
-                (
-                    "older",
-                    Json::Array(older.iter().map(|key| Json::str(&hex(key))).collect()),
-                ),
-                (
-                    "newer",
-                    Json::Array(newer.iter().map(|key| Json::str(&hex(key))).collect()),
-                ),
-            ])),
-        ),
-        // PROPOSED(D-134): a hold let go with no switch is traced.
-        TraceEvent::RaftSnapshotReleased { server, range } => log(
-            "ananke.raft.snapshot-released",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-            ])),
-        ),
-        // D-220: a job of a range and the range's install, one of which waited.
-        TraceEvent::RaftSwitchWaited {
-            server,
-            range,
-            install,
-        } => log(
-            "ananke.raft.switch-waited",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("range", int(*range)),
-                ("install", Json::Bool(*install)),
-            ])),
-        ),
-        // D-110: the leader's half of the overlap rule.
+        // PROPOSED(D-110): the leader's half of the overlap rule.
         TraceEvent::RaftSnapshotOverlapped {
             server,
             range,
@@ -1402,7 +1195,7 @@ fn convert(
                 ("last_index", int(*last_index)),
             ])),
         ),
-        // D-110: the leader's half of the overlap rule.
+        // PROPOSED(D-110): the leader's half of the overlap rule.
         TraceEvent::RaftSnapshotRestream {
             server,
             range,
@@ -1566,53 +1359,13 @@ fn convert(
                 ("state", Json::str(state.as_str())),
             ])),
         ),
-        // PROPOSED(D-137): the run stated at the node's start.
-        TraceEvent::RangesRestated {
-            ranges,
-            run,
-            departed,
-        } => {
-            let mut fields = vec![("ranges", ids(ranges)), ("run", int(*run))];
-            // D-211: written only by a node that has left a range, so every other start
-            // exports as it did before.
-            if !departed.is_empty() {
-                fields.push((
-                    "departed",
-                    Json::Array(
-                        departed
-                            .iter()
-                            .map(|(range, generation)| {
-                                Json::obj(vec![
-                                    ("range", int(*range)),
-                                    ("generation", int(*generation)),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ));
-            }
-            log("ananke.range.restated", Some(Json::obj(fields)))
-        }
+        TraceEvent::RangesRestated { ranges } => log(
+            "ananke.range.restated",
+            Some(Json::obj(vec![("ranges", ids(ranges))])),
+        ),
         TraceEvent::RangeReplicaCreated { range } => log(
             "ananke.range.replica-created",
             Some(Json::obj(vec![("range", int(*range))])),
-        ),
-        // D-180
-        TraceEvent::PlaceholderRefusalReturned {
-            server,
-            leader,
-            range,
-            term,
-            prev_index,
-        } => log(
-            "ananke.range.refusal-returned",
-            Some(Json::obj(vec![
-                ("server", int(*server)),
-                ("leader", int(*leader)),
-                ("range", int(*range)),
-                ("term", int(*term)),
-                ("prev_index", int(*prev_index)),
-            ])),
         ),
         TraceEvent::RangeSplit {
             range,
@@ -1713,23 +1466,15 @@ fn convert(
             generation,
             incarnation,
             cause,
-            kept,
-        } => {
-            let mut fields = vec![
+        } => log(
+            "ananke.range.removed",
+            Some(Json::obj(vec![
                 ("range", int(*range)),
                 ("generation", int(*generation)),
                 ("incarnation", int(*incarnation)),
                 ("cause", Json::str(cause.as_str())),
-            ];
-            // D-211: what a collected replica leaves behind.
-            if let Some(kept) = kept {
-                fields.push(("answer", int(kept.seq)));
-                fields.push(("excludedAt", int(kept.excluded_at)));
-                fields.push(("term", int(kept.term)));
-                fields.push(("vote", kept.vote.map_or(Json::Null, int)));
-            }
-            log("ananke.range.removed", Some(Json::obj(fields)))
-        }
+            ])),
+        ),
         TraceEvent::RangeMismatchSent {
             range,
             client,
@@ -1743,35 +1488,6 @@ fn convert(
                 ("client", int(*client)),
                 ("seq", int(*seq)),
                 ("at", Json::str(at.as_str())),
-                (
-                    "descriptors",
-                    Json::Array(
-                        descriptors
-                            .iter()
-                            .map(|(range, generation)| {
-                                Json::obj(vec![
-                                    ("range", int(*range)),
-                                    ("generation", int(*generation)),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-            ])),
-        ),
-        TraceEvent::RangeUnheldAnswered {
-            range,
-            client,
-            seq,
-            creating,
-            descriptors,
-        } => log(
-            "ananke.range.unheld-answered",
-            Some(Json::obj(vec![
-                ("range", int(*range)),
-                ("client", int(*client)),
-                ("seq", int(*seq)),
-                ("creating", Json::Bool(*creating)),
                 (
                     "descriptors",
                     Json::Array(
@@ -1950,45 +1666,6 @@ fn convert(
             t,
             node: node.get(),
         }),
-        TraceEvent::NodePaused { node } => Some(Event::Log {
-            t,
-            node: node.get(),
-            event: "ananke.node.paused".to_owned(),
-            data: None,
-        }),
-        TraceEvent::NodeResumed { node } => Some(Event::Log {
-            t,
-            node: node.get(),
-            event: "ananke.node.resumed".to_owned(),
-            data: None,
-        }),
-        TraceEvent::DiskDelaySet { node, min, max } => Some(Event::Log {
-            t,
-            node: node.get(),
-            event: "ananke.fs.delay-set".to_owned(),
-            data: Some(Json::obj(vec![
-                (
-                    "minNs",
-                    int(u64::try_from(min.as_nanos()).unwrap_or(u64::MAX)),
-                ),
-                (
-                    "maxNs",
-                    int(u64::try_from(max.as_nanos()).unwrap_or(u64::MAX)),
-                ),
-            ])),
-        }),
-        TraceEvent::ClockStarted { node } => Some(Event::Log {
-            t,
-            node: node.get(),
-            event: "ananke.clock.started".to_owned(),
-            data: None,
-        }),
-        TraceEvent::FramesHeld { from, to, frames } => {
-            Some(frames_of("ananke.link.held", t, *from, *to, *frames))
-        }
-        TraceEvent::FramesReleased { from, to, frames } => {
-            Some(frames_of("ananke.link.released", t, *from, *to, *frames))
-        }
         TraceEvent::PartitionStarted { groups } => Some(Event::Partition {
             t,
             groups: groups_of(groups),
@@ -2037,20 +1714,6 @@ fn convert(
     }
 }
 
-/// A line of the sender about the frames that the network holds between two nodes.
-fn frames_of(event: &str, t: u64, from: NodeId, to: NodeId, frames: usize) -> Event {
-    Event::Log {
-        t,
-        node: from.get(),
-        event: event.to_owned(),
-        data: Some(Json::obj(vec![
-            ("from", node_json(from)),
-            ("to", node_json(to)),
-            ("frames", int(u64::try_from(frames).unwrap_or(u64::MAX))),
-        ])),
-    }
-}
-
 fn groups_of(groups: &[Vec<NodeId>]) -> Vec<Vec<u32>> {
     groups
         .iter()
@@ -2068,10 +1731,7 @@ mod tests {
 
     use super::*;
     use crate::sim::{Sim, SimConfig};
-    use crate::{
-        Clock, CollectionRefusal, Environment, File, FileSystem, Instant, Network, OpenOptions,
-        RangeRemovedCause, RemovalKept, Socket,
-    };
+    use crate::{Clock, Environment, File, FileSystem, Instant, Network, OpenOptions, Socket};
 
     fn addr(n: u16) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, 1], n))
@@ -2175,63 +1835,6 @@ mod tests {
         assert!(
             has("\"unit\":\"ns\"") && has("\"t\":20000000,"),
             "t is in nanoseconds"
-        );
-    }
-
-    /// What a scenario did to a node's process, its disk or its clock, and to what was under
-    /// way from it, is on the node's own line.
-    // D-215
-    #[test]
-    fn what_a_scenario_does_to_a_node_is_a_line_of_the_node() {
-        let mut sim = Sim::new(SimConfig::new(1));
-        let (peer, node) = (sim.add_node(), sim.add_node());
-        sim.set_disk_delay(node, Duration::from_millis(1), Duration::from_millis(2));
-        sim.pause(node);
-        sim.run_until(Instant::from_nanos(5));
-        sim.resume(node);
-        let env = sim.env(node);
-        env.clone().spawn("sender", async move {
-            let socket = env.net().bind(addr(2)).await.unwrap();
-            socket
-                .send(addr(1), Bytes::from_static(b"m"))
-                .await
-                .unwrap();
-        });
-        let env = sim.env(peer);
-        env.clone().spawn("receiver", async move {
-            let _bound = env.net().bind(addr(1)).await.unwrap();
-            env.clock().sleep(Duration::from_millis(9)).await;
-        });
-        sim.run_for(Duration::from_micros(500));
-        assert_eq!(sim.hold_frames(node, peer), 1);
-        assert_eq!(sim.release_frames(node, peer), 1);
-        sim.crash(node);
-        sim.start_clock(node);
-        let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
-        let has = |needle: &str| jsonl.contains(needle);
-        assert!(
-            has(
-                "\"node\":2,\"event\":\"ananke.fs.delay-set\",\"data\":{\"minNs\":1000000,\"maxNs\":2000000}"
-            ),
-            "{jsonl}"
-        );
-        assert!(
-            has("\"node\":2,\"event\":\"ananke.node.paused\""),
-            "{jsonl}"
-        );
-        assert!(
-            has("\"node\":2,\"event\":\"ananke.node.resumed\""),
-            "{jsonl}"
-        );
-        for held in ["ananke.link.held", "ananke.link.released"] {
-            let line = format!(
-                "\"node\":2,\"event\":\"{held}\",\"data\":{{\"from\":2,\"to\":1,\"frames\":1}}"
-            );
-            assert!(has(&line), "{jsonl}");
-        }
-        assert!(
-            has("\"node\":2,\"event\":\"ananke.clock.started\""),
-            "{jsonl}"
         );
     }
 
@@ -2431,122 +2034,6 @@ mod tests {
             "a message received as its step decided writes nothing new"
         );
         early.verify_moirae(&jsonl, &export).unwrap();
-    }
-
-    /// A collection's records are exported field by field. The number of an answered read
-    /// starts at a nonce, so one past what an integer line holds goes out as text; a version
-    /// with no descriptor has no generation; and a refusal says why. The hold that a collection
-    /// takes, and the one it lets go with nothing deleted, name the replica.
-    // D-166
-    #[test]
-    fn a_collectors_answer_its_refusal_and_its_hold_are_exported_by_name() {
-        let mut sim = Sim::new(SimConfig::new(5));
-        let node = sim.add_node();
-        let env = sim.env(node);
-        let answered = |seq, generation, voters| TraceEvent::RangeCollectionAnswered {
-            server: 1,
-            range: 2,
-            asker: 3,
-            seq,
-            index: 7,
-            lease: true,
-            applied: 8,
-            generation,
-            voters,
-        };
-        env.trace(answered(18, Some(5), vec![1, 2, 4]));
-        env.trace(answered(u64::MAX, None, Vec::new()));
-        for cause in [
-            CollectionRefusal::Named,
-            CollectionRefusal::InChange,
-            CollectionRefusal::Voided,
-            CollectionRefusal::Mismatch,
-        ] {
-            env.trace(TraceEvent::RangeCollectionRefused {
-                server: 1,
-                range: 2,
-                asker: 3,
-                cause,
-            });
-        }
-        let (server, range) = (3, 2);
-        env.trace(TraceEvent::RangeCollectionHeld { server, range });
-        env.trace(TraceEvent::RangeCollectionReleased { server, range });
-        let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
-        let lines: Vec<&str> = jsonl
-            .lines()
-            .filter_map(|line| {
-                line.split_once("\"event\":\"ananke.range.")
-                    .map(|cut| cut.1)
-            })
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                "collection-answered\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"seq\":18,\"index\":7,\"lease\":true,\"applied\":8,\"generation\":5,\"voters\":[1,2,4]}}",
-                "collection-answered\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"seq\":\"18446744073709551615\",\"index\":7,\"lease\":true,\"applied\":8,\"generation\":null,\"voters\":[]}}",
-                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"named\"}}",
-                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"in-change\"}}",
-                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"voided\"}}",
-                "collection-refused\",\"data\":{\"server\":1,\"range\":2,\"asker\":3,\"cause\":\"mismatch\"}}",
-                "collection-held\",\"data\":{\"server\":3,\"range\":2}}",
-                "collection-released\",\"data\":{\"server\":3,\"range\":2}}",
-            ]
-        );
-    }
-
-    /// What a node keeps of a replica it collected is on the removal's line, and a start names
-    /// each range it has left. A start that has left none, and a replica that a merge ended,
-    /// are exported as before there was anything to keep.
-    // D-211
-    #[test]
-    fn what_a_collection_leaves_behind_is_exported_where_there_is_any() {
-        let mut sim = Sim::new(SimConfig::new(5));
-        let node = sim.add_node();
-        let env = sim.env(node);
-        let removed = |cause, kept| TraceEvent::RangeRemoved {
-            range: 2,
-            generation: 4,
-            incarnation: 9,
-            cause,
-            kept,
-        };
-        let kept = |vote| {
-            Some(RemovalKept {
-                seq: 18,
-                excluded_at: 5,
-                term: 7,
-                vote,
-            })
-        };
-        env.trace(removed(RangeRemovedCause::Merged, None));
-        env.trace(removed(RangeRemovedCause::Collected, kept(Some(3))));
-        env.trace(removed(RangeRemovedCause::Collected, kept(None)));
-        for departed in [Vec::new(), vec![(2, 5), (7, 1)]] {
-            env.trace(TraceEvent::RangesRestated {
-                ranges: vec![0, 1],
-                run: 6,
-                departed,
-            });
-        }
-        let jsonl = sim.to_moirae(&Export::new(&bytes_decoder)).unwrap();
-        let lines: Vec<&str> = jsonl
-            .lines()
-            .filter_map(|line| {
-                line.split_once("\"event\":\"ananke.range.")
-                    .map(|cut| cut.1)
-            })
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"merged\"}}",
-                "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"collected\",\"answer\":18,\"excludedAt\":5,\"term\":7,\"vote\":3}}",
-                "removed\",\"data\":{\"range\":2,\"generation\":4,\"incarnation\":9,\"cause\":\"collected\",\"answer\":18,\"excludedAt\":5,\"term\":7,\"vote\":null}}",
-                "restated\",\"data\":{\"ranges\":[0,1],\"run\":6}}",
-                "restated\",\"data\":{\"ranges\":[0,1],\"run\":6,\"departed\":[{\"range\":2,\"generation\":5},{\"range\":7,\"generation\":1}]}}",
-            ]
-        );
     }
 
     #[test]

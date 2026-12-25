@@ -35,23 +35,20 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ananke_env::{Clock, Decision, Either, Environment, Rng, race};
-use ananke_raft::core::{SnapshotAction, Variants};
+use ananke_raft::core::SnapshotAction;
 use ananke_raft::queue::Queue;
-use ananke_raft::ticker::Ticker;
 use ananke_raft::{Entry, Index, Input, Message, Output, Persist, Raft, ServerId};
 use bytes::Bytes;
 
 use crate::inbox::{Inbox, Received};
 use crate::outbox::Outbox;
 use crate::range::RangeId;
-use crate::returned::{Returns, Taken};
-use crate::round::{Act, Cores, Meters, Receipt, Round, Unheld};
+use crate::round::{Act, Cores, Meters, Round, Unheld};
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// A future a host hands back, borrowing the host and awaited before the task takes
@@ -64,9 +61,6 @@ pub type Boxed<'h, T> = Pin<Box<dyn Future<Output = T> + Send + 'h>>;
 /// futures it hands back are held side by side while the round's persists share one
 /// group commit.
 pub trait Host {
-    /// The existing Raft ticker also advances replica collection.
-    fn ticked(&self, _cores: &Cores) {}
-
     /// What the node's own tasks and its clients hand the `raft` task besides the
     /// peer messages on its inbox: a client's request (a range is on every client
     /// message, SHARD.md §4), an index the `apply` task made durable. A host with no
@@ -80,11 +74,6 @@ pub trait Host {
     /// stepped or held, so a client's request waits for its own range's persist and
     /// for no other's (SHARD.md §4).
     fn local_range(&self, local: &Self::Local) -> RangeId;
-    /// Answers a node-local inventory request, including for a range with no core.
-    /// The Raft task only drains its queue after initial recovery.
-    fn inspect_local(&self, _local: &Self::Local, _has_core: bool) -> bool {
-        false
-    }
 
     /// The input a node-local event steps into its range's core, with that core as
     /// it stands. `None` when there is nothing to step: a duplicate request whose
@@ -113,25 +102,8 @@ pub trait Host {
     /// because the incarnation is the store's.
     fn stamp(&self, range: RangeId, message: &mut Message);
 
-    /// Puts one frame on the socket, addressed to `to`, and says whether it had an
-    /// address to put it to. `false` is a frame dropped for want of a route, as a lost
-    /// packet would be (D-159), which the node counts ([`Frames::unrouted`]).
-    // D-180: the drop is counted.
-    fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, bool>;
-
-    /// Whether this node holds no route to `to`: no address in configuration, and none
-    /// range 0 registered that the node has looked up (SHARD.md §2, Q8; D-159). A host
-    /// that looks addresses up starts the lookup here as [`Host::ship`] does, so a
-    /// placeholder's rejection that goes back to its sender still asks for the route.
-    // D-180
-    fn unrouted(&self, to: ServerId) -> bool;
-
-    /// Puts one frame of placeholders' rejections on the socket, back to `sender`, the
-    /// transport sender of the appends they answer (SHARD.md §5; D-180). Every other Raft
-    /// message the `raft` task sends is addressed by a server id ([`Host::ship`]). The
-    /// address is used once, for a node with no route to the leader, and kept nowhere.
-    // D-180
-    fn send_back(&self, sender: SocketAddr, frame: Bytes) -> Boxed<'_, ()>;
+    /// Puts one frame on the socket, addressed to `to`.
+    fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, ()>;
 
     /// A read the core confirmed: serve it from the state machine and trace it
     /// (SHARD.md §8, §11 raft 15).
@@ -199,8 +171,8 @@ pub trait Host {
     }
     /// A local input that adds a range to the node: the right half a split's apply
     /// created, with the core the `apply` task built for it and the parent it split
-    /// from (SHARD.md §5; D-100), or a replica a placeholder's install created,
-    /// which has no parent (§5, Q22; D-109). Asked only for a range the node
+    /// from (SHARD.md §5; PROPOSED D-100), or a replica a placeholder's install created,
+    /// which has no parent (§5, Q22; PROPOSED D-109). Asked only for a range the node
     /// does not hold; `None` for every other input.
     fn local_insert(&self, local: &Self::Local) -> Option<(Box<Raft>, Option<RangeId>)> {
         let _ = local;
@@ -214,22 +186,10 @@ pub trait Host {
     /// nothing to persist. The correct placeholder answers an `AppendEntries` as a
     /// refused server does and grants nothing. The default, a host with no
     /// placeholders, does nothing with it.
-    // D-109: a message for a range not held is the placeholder's.
+    // PROPOSED(D-109): a message for a range not held is the placeholder's.
     fn unheld(&self, range: RangeId, from: ServerId, message: Message) -> Vec<Output> {
         let _ = (range, from, message);
         Vec::new()
-    }
-
-    /// A node-local input for a range this node holds no core of, already counted as
-    /// an input for a range not held (D-076): the host answers what of it is owed an
-    /// answer, a client's request, which a node with no replica of the range answers at
-    /// receipt (SHARD.md §3; D-195), and drops the rest. It sits beside
-    /// [`Host::unheld`], which takes a peer's Raft message for such a range. Nothing is
-    /// created for it: no core, no placeholder. The default, a host with nothing to
-    /// answer, drops every one.
-    // D-195: a node without the range answers a client.
-    fn unheld_local(&self, local: Self::Local) {
-        let _ = local;
     }
     /// `range` was added beside its parent, whose replica here leads if `led`.
     fn range_added(&self, range: RangeId, parent: RangeId, led: bool) {
@@ -248,12 +208,6 @@ pub trait Host {
 /// bookkeeping inside the Raft core, which knows nothing about a node's engine.
 // PROPOSED(D-083): a live install holds one range and replaces its replica.
 pub enum CoreWork {
-    /// A storage switch left the shared engine quiesced. Recovery must reopen it.
-    Failed(io::Error),
-    /// A proved collection completed its durable switch. Retire this incarnation. The
-    /// inputs held across the switch are then inputs for a range not held
-    /// ([`Host::unheld_local`]).
-    Remove,
     /// An ordinary local input: step it into the core ([`Host::local_input`]).
     Step,
     /// Hold the range: its messages and its node-local inputs queue where a persisting
@@ -289,8 +243,6 @@ pub trait Applier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyWork {
-    /// After earlier entries and takes finish, hand collection to the snapshot task.
-    Collect(crate::collection::RemovalProof),
     /// Committed entries to apply in order.
     Entries(Vec<Entry>),
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
@@ -330,12 +282,6 @@ pub struct NodeConfig {
     pub tick: Duration,
     /// The node's known-buggy variants (CLAUDE.md's pair rule).
     pub variants: NodeVariants,
-    /// The cores' own, which each core has in its configuration too. The `raft` task reads
-    /// one of them here, [`ananke_raft::Variant::LateTicksAfterMessages`]: what it does when it
-    /// is late is the same rule as the one-group server's, and a node can be late with no core
-    /// on it.
-    // D-215: an append of its core's own term or of a later one waits for the ticks of a late loop.
-    pub cores: Variants,
 }
 
 /// The frames and flushes the node's rounds cost: the measurement §4 leaves to this
@@ -370,15 +316,6 @@ pub struct Frames {
     /// Messages refused by the outbox because they would not fit a frame of their
     /// own (D-072).
     pub outbox_oversized: u64,
-    /// Of `frames`, those the host dropped because it held no route to their peer
-    /// (D-159). Counted and not traced, as the outbox's drops are.
-    // D-180
-    pub unrouted: u64,
-    /// Frames of placeholders' rejections sent back to the transport sender of the
-    /// appends they answer (SHARD.md §5; D-180), beside `frames`, which counts what left
-    /// the outbox. Each rejection in one is traced `PlaceholderRefusalReturned`.
-    // D-180
-    pub returned: u64,
 }
 
 /// A round whose persists are still outstanding, and the frames it has cost so far.
@@ -471,86 +408,45 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// so a later round's persists can be submitted behind it (SHARD.md §4, the loaded
     /// case).
     ///
-    /// If the task is late, after a time in which its process did not run, a round's messages
-    /// wait if an append of its core's own term or of a later one is among them. They wait until
-    /// the ticks that were due when the task took them are stepped, all but one
-    /// ([`ananke_raft::ticker`], D-215). They are at most what the inbox may hold, and they are not
-    /// counted against its bound while they wait, as a round's messages are not while they are
-    /// stepped. The answers among them wait with the append, so of the ranges that the node leads
-    /// one or another can lose its leader to check quorum where the lot might have kept it. D-215
-    /// says how many.
-    ///
     /// # Errors
     ///
     /// The first persist that fails: a node whose disk failed under it cannot go on.
     pub async fn raft(&mut self, inbox: &Inbox, local: &Queue<H::Local>) -> io::Result<()> {
         let mut persists = Persists::default();
-        let now = self.env.clock().now();
-        let mut ticker = Ticker::new(now, self.config.tick, self.config.cores);
-        // What the task has taken and steps next.
-        let mut taken = None;
+        let mut next_tick = self.env.clock().now() + self.config.tick;
         loop {
-            let event = if ticker.goes_first() {
-                ticker.step();
-                Event::Tick
-            } else if let Some(event) = taken.take() {
-                event
-            } else {
+            let event = {
                 let pop = pin!(inbox.pop());
-                let timer = pin!(self.env.clock().sleep_until(ticker.due()));
+                let timer = pin!(self.env.clock().sleep_until(next_tick));
                 let arrived = pin!(race(&self.env, pop, timer));
                 let resolved = pin!(persists.next(&self.env));
                 let peers = pin!(race(&self.env, arrived, resolved));
                 let mine = pin!(local.pop());
-                let event = match race(&self.env, peers, mine).await {
-                    // The message that woke the task and everything queued behind it now.
-                    Either::Left(Either::Left(Either::Left(Some(first)))) => {
-                        let mut drained = vec![first];
-                        while let Some(next) = inbox.take() {
-                            drained.push(next);
-                        }
-                        Event::Messages(drained)
-                    }
+                match race(&self.env, peers, mine).await {
+                    Either::Left(Either::Left(Either::Left(Some(first)))) => Event::Messages(first),
                     Either::Left(Either::Left(Either::Left(None))) => return Ok(()),
-                    Either::Left(Either::Left(Either::Right(()))) => Event::Tick,
+                    Either::Left(Either::Left(Either::Right(()))) => {
+                        next_tick += self.config.tick;
+                        Event::Tick
+                    }
                     Either::Left(Either::Right(resolved)) => Event::Resolved(resolved),
                     Either::Right(Some(mine)) => Event::Local(mine),
                     // The node's own tasks are done with it: nothing local can
                     // arrive again, and the loop goes on serving its peers.
                     Either::Right(None) => return Ok(()),
-                };
-                // D-215: an append of its core's own term or of a later one waits for the ticks of
-                // a late loop, and the round with it. One for a range with no core here waits too.
-                // The clock is read once a round's messages are all out of the inbox. A core that
-                // is held steps its append later, and an install may have made it anew by then. Its
-                // term is no lower for that: the new core begins in the term of the old one.
-                let waits = |one: &Received| {
-                    let term = self.cores.core(one.range).map_or(0, Raft::term);
-                    Ticker::waits(&one.message, term)
-                };
-                if let Event::Messages(drained) = &event
-                    && drained.iter().any(waits)
-                {
-                    ticker.took_append(self.env.clock().now());
                 }
-                if !matches!(event, Event::Tick) {
-                    taken = Some(event);
-                    continue;
-                }
-                ticker.step();
-                event
             };
             let round = match event {
                 // A round is a tick's steps, ...
-                Event::Tick => {
-                    self.host.ticked(&self.cores);
-                    self.cores.tick(&self.env)
-                }
-                // ... or the messages drained since the last round.
-                Event::Messages(drained) => {
-                    let env = &self.env;
-                    let drained = drained.into_iter().map(|message| received(env, message));
-                    self.cores.drained(env, drained)
+                Event::Tick => self.cores.tick(&self.env),
+                // ... or the messages drained since the last round: the one that woke
+                // the task and everything queued behind it now.
+                Event::Messages(first) => {
+                    let mut drained = vec![received(&self.env, first)];
+                    while let Some(next) = inbox.take() {
+                        drained.push(received(&self.env, next));
+                    }
+                    self.cores.messages(&self.env, drained)
                 }
                 Event::Resolved(Resolved {
                     range,
@@ -623,12 +519,6 @@ impl<E: Environment, H: Host> Node<E, H> {
     // of its range is.
     async fn local(&mut self, mine: H::Local, persists: &mut Persists) -> io::Result<()> {
         let range = self.host.local_range(&mine);
-        if self
-            .host
-            .inspect_local(&mine, self.cores.core(range).is_some())
-        {
-            return Ok(());
-        }
         // A live install's two asks of the core are not steps of it (D-066). The
         // replacement is taken *before* the hold is consulted, because it is what
         // releases the hold; the hold is taken after it, so an install decided while
@@ -686,21 +576,6 @@ impl<E: Environment, H: Host> Node<E, H> {
             None => CoreWork::Step,
         };
         match work {
-            CoreWork::Failed(error) => {
-                self.host.failed(error.to_string());
-                return Err(error);
-            }
-            CoreWork::Remove => {
-                self.cores.remove(range);
-                // The inputs held across the switch find no core here any more. Each is
-                // handed over as one that arrives after the removal is, or a client's
-                // request that waited behind the switch would go unanswered.
-                // D-195: a node without the range answers a client.
-                for waited in self.deferred.remove(&range).unwrap_or_default() {
-                    self.unheld_local(waited);
-                }
-                return Ok(());
-            }
             CoreWork::Restore(core) => return self.restore(range, Some(*core), persists).await,
             CoreWork::Release => return self.restore(range, None, persists).await,
             CoreWork::Hold => {
@@ -710,7 +585,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             CoreWork::Step => {}
         }
         if self.cores.core(range).is_none() {
-            // A range added at a split's apply (SHARD.md §5; D-100): the
+            // A range added at a split's apply (SHARD.md §5; PROPOSED D-100): the
             // right half's core takes its place on the node, and where this node's
             // parent leads, the new replica pre-votes at once and every heartbeat
             // interval until it hears from a leader (Q21).
@@ -719,7 +594,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                 // node and nothing more: it was not born at a split, so no parent of
                 // it here led, and its first election is its own timer's (SHARD.md §5,
                 // Q22).
-                // D-109
+                // PROPOSED(D-109)
                 let Some(parent) = parent else {
                     self.cores.insert(range, *core);
                     return Ok(());
@@ -738,7 +613,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                 }
                 return Ok(());
             }
-            self.unheld_local(mine);
+            self.cores.count_input_for_a_range_not_held();
             return Ok(());
         }
         let Some(core) = self.cores.core(range) else {
@@ -756,21 +631,6 @@ impl<E: Environment, H: Host> Node<E, H> {
             self.host.local_stepped(range, core, decided);
         }
         Ok(())
-    }
-
-    /// A node-local input for a range this node holds no core of: counted as an input
-    /// for a range not held (D-076), then handed to the host to answer.
-    /// `UnheldLocalDropped` keeps the node as built, which dropped it unanswered.
-    // D-195: a node without the range answers a client.
-    fn unheld_local(&mut self, mine: H::Local) {
-        self.cores.count_input_for_a_range_not_held();
-        if !self
-            .config
-            .variants
-            .contains(NodeVariant::UnheldLocalDropped)
-        {
-            self.host.unheld_local(mine);
-        }
     }
 
     /// Holds `range` across its live install, from the install's decision to its
@@ -860,11 +720,25 @@ impl<E: Environment, H: Host> Node<E, H> {
             // The placeholders' answers first: they wait on nothing (SHARD.md §5, Q22). A
             // message a placeholder sends nothing for leaves the round as empty as it was,
             // so a round of those alone flushes nothing, as it never did.
-            // D-109: a message for a range not held is the placeholder's.
+            // PROPOSED(D-109): a message for a range not held is the placeholder's.
             let mut answered = false;
-            let mut returns = Returns::new(self.outbox.frame_cap());
-            for unheld in std::mem::take(&mut round.unheld) {
-                answered |= self.answer_unheld(unheld, &mut returns).await?;
+            for Unheld {
+                range,
+                from,
+                message,
+                stamps,
+            } in std::mem::take(&mut round.unheld)
+            {
+                for output in self.host.unheld(range, from, message) {
+                    answered |= matches!(output, Output::Send { .. });
+                    self.act(Act {
+                        range,
+                        stamps,
+                        output,
+                        entries: None,
+                    })
+                    .await?;
+                }
             }
             if round.is_empty() && !answered && credit.is_none() {
                 continue;
@@ -877,14 +751,6 @@ impl<E: Environment, H: Host> Node<E, H> {
             // and the later flush of the core whose persist resolved when it is a
             // resolution's.
             let frames = self.flush().await;
-            // And the round's rejections that had no route, each back to the sender of
-            // its append (SHARD.md §5; D-180). They leave in the round that took the
-            // append, before its sync, and nothing of them is kept past it.
-            // D-180
-            for (sender, frame) in returns.frames() {
-                self.frames.returned += 1;
-                self.host.send_back(sender, frame).await;
-            }
             match credit {
                 Some(id) => self.credit(id, &frames),
                 None if round.persists.is_empty() => {
@@ -947,79 +813,6 @@ impl<E: Environment, H: Host> Node<E, H> {
         Ok(())
     }
 
-    /// What a placeholder does with one message (SHARD.md §5, Q22), executed as a core's
-    /// early outputs are. `true` if it answered.
-    ///
-    /// An answer goes through the outbox like every Raft message this task sends, unless it
-    /// is the placeholder's rejection of the append it was handed and the node holds no
-    /// route to the leader. That one goes in `returns`, back to the sender of the frame
-    /// the append came in. The path is chosen on the message as it leaves and not on this
-    /// call ([`Taken::rejection`]). A placeholder that wrongly acknowledged, or granted a
-    /// vote, would have its answer dropped here for want of a route, as every other
-    /// message is.
-    // D-180
-    async fn answer_unheld(&mut self, unheld: Unheld, returns: &mut Returns) -> io::Result<bool> {
-        let Unheld {
-            range,
-            from,
-            sender,
-            message,
-            stamps,
-        } = unheld;
-        let mut append = Taken::append(range, from, sender, &message);
-        let mut answered = false;
-        for output in self.host.unheld(range, from, message) {
-            let Output::Send { to, mut message } = output else {
-                self.act(Act {
-                    range,
-                    stamps,
-                    output,
-                    entries: None,
-                })
-                .await?;
-                continue;
-            };
-            answered = true;
-            self.host.stamp(range, &mut message);
-            let frame = ananke_raft::Frame {
-                from: self.config.id,
-                message,
-            };
-            let dropped = self
-                .config
-                .variants
-                .contains(NodeVariant::PlaceholderRefusalDropped);
-            let returned = append
-                .take()
-                .and_then(|append| append.rejection(to, &frame))
-                .filter(|_| !dropped && self.host.unrouted(to));
-            let Some(rejection) = returned else {
-                self.queue(to, range, &frame);
-                continue;
-            };
-            if returns.push(&rejection) {
-                self.env.trace_decided(stamps.decided, rejection.event());
-            } else {
-                self.frames.outbox_oversized += 1;
-            }
-        }
-        Ok(answered)
-    }
-
-    /// Queues one stamped message for `to` in the outbox.
-    fn queue(&mut self, to: ServerId, range: RangeId, frame: &ananke_raft::Frame) {
-        // PROPOSED(D-073): the outbox's drops are counted here and not yet
-        // traced. `TraceEvent` has no kind for them; adding one belongs with
-        // the slice that puts the node under the sweeps, where the pinned
-        // trace hashes move anyway and the event can be seen to fire.
-        match self.outbox.push(to, range, frame) {
-            Ok(dropped) => self.frames.outbox_dropped += dropped.len() as u64,
-            // A message that cannot fit a frame of its own is the wire's own
-            // refusal (D-072): it is dropped, never cut.
-            Err(_) => self.frames.outbox_oversized += 1,
-        }
-    }
-
     /// One output of one core.
     async fn act(&mut self, act: Act) -> io::Result<()> {
         let Act {
@@ -1038,7 +831,16 @@ impl<E: Environment, H: Host> Node<E, H> {
                     from: self.config.id,
                     message,
                 };
-                self.queue(to, range, &frame);
+                // PROPOSED(D-073): the outbox's drops are counted here and not yet
+                // traced. `TraceEvent` has no kind for them; adding one belongs with
+                // the slice that puts the node under the sweeps, where the pinned
+                // trace hashes move anyway and the event can be seen to fire.
+                match self.outbox.push(to, range, &frame) {
+                    Ok(dropped) => self.frames.outbox_dropped += dropped.len() as u64,
+                    // A message that cannot fit a frame of its own is the wire's own
+                    // refusal (D-072): it is dropped, never cut.
+                    Err(_) => self.frames.outbox_oversized += 1,
+                }
             }
             Output::Apply { through } => {
                 // The entries were read from the core at the step that asked for the
@@ -1156,9 +958,7 @@ impl<E: Environment, H: Host> Node<E, H> {
         for (to, frame) in frames {
             *per_peer.entry(to).or_default() += 1;
             self.frames.frames += 1;
-            if !self.host.ship(to, frame).await {
-                self.frames.unrouted += 1;
-            }
+            self.host.ship(to, frame).await;
         }
         self.frames.flushes += 1;
         per_peer
@@ -1196,8 +996,8 @@ impl<E: Environment, H: Host> Node<E, H> {
 enum Event<L> {
     /// The ticker.
     Tick,
-    /// A message, and whatever was queued behind it.
-    Messages(Vec<Received>),
+    /// A message, and whatever is queued behind it.
+    Messages(Received),
     /// A persist resolved.
     Resolved(Resolved),
     /// One of the node's own inputs: a client's request, an applied index.
@@ -1205,15 +1005,16 @@ enum Event<L> {
 }
 
 /// One message from the inbox as the round takes it.
-fn received<E: Environment>(env: &E, message: Received) -> (RangeId, Input, Receipt, usize) {
+fn received<E: Environment>(
+    env: &E,
+    message: Received,
+) -> (RangeId, Input, Option<Decision>, usize) {
     // PROPOSED(D-050): when the frame reached the node, for the term change the step
-    // may trace: the `net` task's stamp, which the inbox entry carries. Until PROPOSED
-    // D-118 the node took the stamp here, as the round drained the message (D-073,
-    // item 4), so a message that waited in the inbox — through the node's start, which
-    // the `net` task is already receiving through — read as received when it was
-    // stepped. A term change from a frame that reached a node before an isolation and
-    // was drained inside it then read as raised inside it (#167, seed 358).
-    // PROPOSED(D-118): the inbox carries the `net` task's receipt stamp.
+    // may trace. The inbox does not carry the stamp yet, so the node takes one as it
+    // hands the message to its core; the wire's stamp is the wire slice's to add.
+    // PROPOSED(D-073): the receipt is taken here until the inbox carries the `net`
+    // task's.
+    let at = env.decision();
     let bytes = message.bytes;
     (
         message.range,
@@ -1222,10 +1023,7 @@ fn received<E: Environment>(env: &E, message: Received) -> (RangeId, Input, Rece
             message: message.message,
             now: now_nanos(env),
         },
-        Receipt {
-            at: Some(message.received),
-            sender: Some(message.sender),
-        },
+        Some(at),
         bytes,
     )
 }
@@ -1257,7 +1055,7 @@ pub async fn apply<A: Applier>(jobs: &Queue<ApplyJob>, applier: &A, variants: No
 /// has a job pending. A range that stops committing holds the rest for as long as it
 /// is quiet; a closed queue drops what is pending, as the correct task's close drops
 /// nothing.
-// D-095: the variant the apply-lag and cross-range hold folds trip on.
+// PROPOSED(D-095): the variant the apply-lag and cross-range hold folds trip on.
 async fn apply_waiting_for_every_range<A: Applier>(jobs: &Queue<ApplyJob>, applier: &A) {
     let mut pending: BTreeMap<RangeId, VecDeque<ApplyJob>> = BTreeMap::new();
     while let Some(job) = jobs.pop().await {
@@ -1423,11 +1221,10 @@ impl<E: Environment> Future for Next<'_, E> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use ananke_env::TraceEvent;
     use ananke_env::sim::{Sim, SimConfig, SimEnv};
     use ananke_raft::message::Message;
     use ananke_raft::types::{Configuration, Entry, Payload, Term};
-    use ananke_raft::{Raft, RaftConfig, Variant};
+    use ananke_raft::{Raft, RaftConfig};
 
     use super::*;
     use crate::frame::decode;
@@ -1435,10 +1232,6 @@ mod tests {
 
     const R1: RangeId = RangeId(1);
     const R2: RangeId = RangeId(2);
-    /// Two ranges no node here holds: a check that gives its host a placeholder sends it
-    /// their messages (D-180).
-    const R8: RangeId = RangeId(8);
-    const R9: RangeId = RangeId(9);
     const ME: ServerId = ServerId(1);
     const LEADER: ServerId = ServerId(2);
     const TICK: Duration = Duration::from_millis(10);
@@ -1475,24 +1268,9 @@ mod tests {
         Asked(RangeId),
         /// The host asked for a range to be held across its live install.
         Held(RangeId),
-        /// The host abandoned the install and released the original replica.
-        Abandoned(RangeId),
         /// The host handed back the replica a switch built.
         Restored(RangeId),
-        /// The host's collection removed the replica.
-        Removed(RangeId),
-        /// A node-local input for a range with no core here was handed to the host to
-        /// answer, and which one it was (D-195).
-        Unheld(RangeId, u64),
-        /// A frame went back to a transport sender, carrying these ranges' messages
-        /// (D-180).
-        Returned(SocketAddr, Vec<RangeId>),
     }
-
-    /// What a check makes a placeholder of the host send for one message of a range with
-    /// no core here: the server's own answer, or a wrong one.
-    // D-180
-    type Placeholder = fn(ServerId, &Message) -> Vec<Output>;
 
     /// What one node-local input asks of its range's core, so a check can drive the
     /// two halves of a live install through the node.
@@ -1502,9 +1280,6 @@ mod tests {
         Step,
         Hold,
         Restore,
-        Abandon,
-        /// What the server returns for a collection whose switch is durable.
-        Remove,
     }
 
     /// The term the replica a switch builds carries, so a check can tell it from the
@@ -1523,7 +1298,6 @@ mod tests {
     /// What one [`Note::Applied`] carries.
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum Job {
-        Collect,
         /// The indices of the entries, in the order the job carries them.
         Entries(Vec<Index>),
         /// A checkpoint, between two applies.
@@ -1536,7 +1310,6 @@ mod tests {
     impl Job {
         fn of(work: &ApplyWork) -> Self {
             match work {
-                ApplyWork::Collect(_) => Job::Collect,
                 ApplyWork::Entries(entries) => {
                     Job::Entries(entries.iter().map(|entry| entry.index).collect())
                 }
@@ -1581,21 +1354,7 @@ mod tests {
         /// How long the socket takes a frame: zero unless a check needs the node's
         /// loop to come back round with something else already due.
         ship: Duration,
-        /// What this host's placeholders send, `None` for a host that has none.
-        // D-180
-        placeholder: Option<Placeholder>,
-        /// The peers this host holds no route to. A frame to one is dropped.
-        // D-180
-        unrouted: Vec<ServerId>,
-        /// Every frame that went back to a transport sender, message by message.
-        // D-180
-        returned: Arc<Mutex<Vec<Back>>>,
     }
-
-    /// One frame that went back to a transport sender: who it went to, and each message
-    /// with the range it is tagged with.
-    // D-180
-    type Back = (SocketAddr, Vec<(RangeId, Message)>);
 
     /// What [`Probe::stamp`] writes into a response's `local`: a value no core
     /// produces, so a frame carrying it was stamped by the host on its way out and a
@@ -1618,9 +1377,6 @@ mod tests {
                 failures: Arc::default(),
                 delays: delays.iter().copied().collect(),
                 ship: Duration::ZERO,
-                placeholder: None,
-                unrouted: Vec::new(),
-                returned: Arc::default(),
             }
         }
 
@@ -1640,7 +1396,7 @@ mod tests {
         }
 
         fn local_releases(&self, mine: &Self::Local) -> bool {
-            matches!(mine.work, Work::Restore | Work::Abandon | Work::Remove)
+            matches!(mine.work, Work::Restore)
         }
 
         fn local_core(&self, mine: &Self::Local, _core: &Raft) -> CoreWork {
@@ -1650,15 +1406,6 @@ mod tests {
                 Work::Hold => {
                     self.note(Note::Held(mine.range));
                     CoreWork::Hold
-                }
-                // PROPOSED(D-134): the server returns Release for SnapAnswer::Abandoned.
-                Work::Abandon => {
-                    self.note(Note::Abandoned(mine.range));
-                    CoreWork::Release
-                }
-                Work::Remove => {
-                    self.note(Note::Removed(mine.range));
-                    CoreWork::Remove
                 }
                 Work::Restore => {
                     self.note(Note::Restored(mine.range));
@@ -1683,15 +1430,6 @@ mod tests {
             }
         }
 
-        fn unheld_local(&self, mine: Self::Local) {
-            self.note(Note::Unheld(mine.range, mine.n));
-        }
-
-        fn unheld(&self, _range: RangeId, from: ServerId, message: Message) -> Vec<Output> {
-            self.placeholder
-                .map_or_else(Vec::new, |answers| answers(from, &message))
-        }
-
         fn local_input(&self, mine: Self::Local, _core: &Raft) -> Option<Input> {
             self.note(Note::Local(mine.range, mine.n));
             // Stepped as a client's proposal is, so that a held input goes through
@@ -1714,7 +1452,7 @@ mod tests {
             })
         }
 
-        fn stamp(&self, range: RangeId, message: &mut Message) {
+        fn stamp(&self, _range: RangeId, message: &mut Message) {
             // What a real host puts here is the follower's clock for the leader's
             // drift guard and its store incarnation (RAFT.md §1, D-042); what this one
             // puts here is a pair of values no core produces, so that a check can see
@@ -1724,35 +1462,11 @@ mod tests {
             } = message
             {
                 *local = STAMPED_LOCAL;
-                // A placeholder's range has no store here, and its answer leaves with the
-                // incarnation of none, as a server's does (D-109).
-                if ![R8, R9].contains(&range) {
-                    *incarnation = STAMPED_INCARNATION;
-                }
+                *incarnation = STAMPED_INCARNATION;
             }
         }
 
-        fn unrouted(&self, to: ServerId) -> bool {
-            self.unrouted.contains(&to)
-        }
-
-        fn send_back(&self, sender: SocketAddr, frame: Bytes) -> Boxed<'_, ()> {
-            let decoded = decode(&frame).expect("the node's own frame decodes");
-            let messages: Vec<_> = decoded
-                .messages
-                .into_iter()
-                .map(|tagged| (tagged.range, tagged.frame.message))
-                .collect();
-            let ranges = messages.iter().map(|(range, _)| *range).collect();
-            self.note(Note::Returned(sender, ranges));
-            self.returned
-                .lock()
-                .expect("the returned frames")
-                .push((sender, messages));
-            Box::pin(async {})
-        }
-
-        fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, bool> {
+        fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, ()> {
             let decoded = decode(&frame).expect("the node's own frame decodes");
             let ranges = decoded.messages.iter().map(|tagged| tagged.range).collect();
             self.stamped
@@ -1781,12 +1495,10 @@ mod tests {
             self.note(Note::Shipped(to, ranges));
             let env = self.env.clone();
             let ship = self.ship;
-            let routed = !self.unrouted.contains(&to);
             Box::pin(async move {
                 if !ship.is_zero() {
                     env.clock().sleep(ship).await;
                 }
-                routed
             })
         }
 
@@ -1839,16 +1551,6 @@ mod tests {
         Raft::new(ME, Configuration::of(&[ME, LEADER, ServerId(3)]), config, 7)
     }
 
-    /// The same core as a start makes it from a store that is in `term` already.
-    fn core_in_term(range: RangeId, term: Term, config: RaftConfig) -> Raft {
-        let config = RaftConfig {
-            range: range.get(),
-            ..config
-        };
-        let voters = Configuration::of(&[ME, LEADER, ServerId(3)]);
-        Raft::restore(ME, voters, config, 7, term, None, Vec::new())
-    }
-
     /// One range on the node: what a mutation about *which* ranges are touched has to
     /// be run against before it may claim a single-range world could not catch it.
     fn one_range() -> Vec<(RangeId, Raft)> {
@@ -1881,19 +1583,6 @@ mod tests {
         vec![(R1, core_with(R1, config)), (R2, core(R2))]
     }
 
-    /// An append of `term` with nothing in it, from the start of the log.
-    fn heartbeat(term: Term) -> Message {
-        Message::AppendEntries {
-            term,
-            prev_index: 0,
-            prev_term: 0,
-            entries: Vec::new(),
-            commit: 0,
-            sent: 1,
-            settled: false,
-        }
-    }
-
     /// An AppendEntries carrying one entry: a follower that takes it appends, so its
     /// step asks for a `Persist` and answers after it (RAFT.md §3).
     fn append(index: Index, term: u64) -> Message {
@@ -1908,55 +1597,15 @@ mod tests {
             }],
             commit: 0,
             sent: 0,
-            settled: false,
         }
-    }
-
-    /// An AppendEntries that commits the entry it carries. The follower requests
-    /// a persist and an apply in the same step.
-    fn committing(index: Index) -> Received {
-        let mut message = append(index, 1);
-        if let Message::AppendEntries { commit, .. } = &mut message {
-            *commit = index;
-        }
-        arrival(R1, message)
     }
 
     fn arrival(range: RangeId, message: Message) -> Received {
         Received {
             range,
             from: LEADER,
-            sender: address(LEADER),
             message,
             bytes: 64,
-            received: unstamped(),
-        }
-    }
-
-    /// Where `server`'s frames come from, which no host here holds as its route.
-    fn address(server: ServerId) -> SocketAddr {
-        let host = u8::try_from(server.0).expect("a small id");
-        SocketAddr::from(([10, 0, 0, host], 7000))
-    }
-
-    /// The stamp an arrival carries until the harness admits it, at the start of a
-    /// simulation of its own: [`run_with`] stamps every arrival as it admits it, as the
-    /// `net` task does (`on_the_wire`), so no step reads this one.
-    fn unstamped() -> Decision {
-        static STAMP: std::sync::OnceLock<Decision> = std::sync::OnceLock::new();
-        *STAMP.get_or_init(|| {
-            let mut sim = Sim::new(SimConfig::new(0));
-            let node = sim.add_node();
-            sim.env(node).decision()
-        })
-    }
-
-    /// `message` as the `net` task admits it: stamped as it reaches the node (D-050).
-    // PROPOSED(D-118): the inbox carries the `net` task's receipt stamp.
-    fn on_the_wire(env: &SimEnv, message: &Received) -> Received {
-        Received {
-            received: env.decision(),
-            ..message.clone()
         }
     }
 
@@ -1983,9 +1632,6 @@ mod tests {
         charged_most: usize,
         /// Whether each of the setup's fed arrivals was admitted, in order.
         fed: Vec<bool>,
-        /// Every frame that went back to a transport sender, in order.
-        // D-180
-        returned: Vec<Back>,
     }
 
     /// What the `raft` task leaves behind when it stops: what it measured, and each
@@ -2016,23 +1662,6 @@ mod tests {
         duration: Duration,
         /// How long the socket takes a frame.
         ship: Duration,
-        /// What the host's placeholders send, if it has any.
-        // D-180
-        placeholder: Option<Placeholder>,
-        /// The peers the host holds no route to.
-        // D-180
-        unrouted: &'a [ServerId],
-        /// How long the node takes to start before its `raft` task first drains the
-        /// inbox: what a restarted node spends opening its engine while its `net` task
-        /// is already receiving (PROPOSED D-118).
-        start_after: Duration,
-        /// The cores' variants, as the node's configuration has them.
-        // D-215
-        raft: Variants,
-        /// From when to when the node's process stands still, if it does, in whole
-        /// milliseconds from the start. What is fed meanwhile waits in the inbox.
-        // D-215
-        still: Option<(Duration, Duration)>,
         /// The simulation's seed, which is also the scheduling stream's.
         seed: u64,
     }
@@ -2049,11 +1678,6 @@ mod tests {
                 locals: &[],
                 duration: Duration::from_millis(80),
                 ship: Duration::ZERO,
-                placeholder: None,
-                unrouted: &[],
-                start_after: Duration::ZERO,
-                raft: Variants::correct(),
-                still: None,
                 seed: 11,
             }
         }
@@ -2067,9 +1691,6 @@ mod tests {
         let env = sim.env(id);
         let mut probe = Probe::new(&env, setup.delays);
         probe.ship = setup.ship;
-        probe.placeholder = setup.placeholder;
-        probe.unrouted = setup.unrouted.to_vec();
-        let returned = probe.returned.clone();
         let log = probe.log.clone();
         let sent = probe.sent.clone();
         let stamped = probe.stamped.clone();
@@ -2085,30 +1706,24 @@ mod tests {
                 id: ME,
                 tick: TICK,
                 variants,
-                cores: setup.raft,
             },
             cores,
             Outbox::new(),
             probe,
         );
         for arrival in setup.arrivals {
-            assert!(inbox.admit(on_the_wire(&env, arrival)).is_admitted());
+            assert!(inbox.admit(arrival.clone()).is_admitted());
         }
         let taken: Arc<Mutex<Option<Taken>>> = Arc::default();
         // The node's local queue, held here so a check can push the node its own
         // inputs while it runs. The `raft` task races it against the inbox and the
         // ticker whether or not anything is ever pushed.
         let local: Queue<Mine> = Queue::new();
-        let start_after = setup.start_after;
         env.clone().spawn("raft", {
-            let env = env.clone();
             let inbox = inbox.clone();
             let taken = taken.clone();
             let local = local.clone();
             async move {
-                if !start_after.is_zero() {
-                    env.clock().sleep(start_after).await;
-                }
                 let _ = node.raft(&inbox, &local).await;
                 let terms = node
                     .cores()
@@ -2126,20 +1741,8 @@ mod tests {
         let step = Duration::from_millis(1);
         let mut elapsed = Duration::ZERO;
         while elapsed < setup.duration {
-            if let Some((from, until)) = setup.still {
-                if from == elapsed {
-                    sim.pause(id);
-                }
-                if until == elapsed {
-                    sim.resume(id);
-                }
-            }
             while next < setup.feed.len() && setup.feed[next].0 <= elapsed {
-                fed.push(
-                    inbox
-                        .admit(on_the_wire(&env, &setup.feed[next].1))
-                        .is_admitted(),
-                );
+                fed.push(inbox.admit(setup.feed[next].1.clone()).is_admitted());
                 next += 1;
             }
             while next_local < setup.locals.len() && setup.locals[next_local].0 <= elapsed {
@@ -2175,7 +1778,6 @@ mod tests {
             held_bytes_seen,
             charged_most,
             fed,
-            returned: returned.lock().expect("the returned frames").clone(),
         }
     }
 
@@ -2210,218 +1812,15 @@ mod tests {
     /// started and nothing of it is durable (thesis §9.6). It is how a round gets an
     /// output before its sync.
     fn prevote(range: RangeId) -> Received {
-        arrival(
+        Received {
             range,
-            Message::PreVote {
+            from: LEADER,
+            message: Message::PreVote {
                 term: 1,
                 last_index: 0,
                 last_term: 0,
             },
-        )
-    }
-
-    /// A node that stood still owes the ticks that fell due meanwhile, and an append can wait
-    /// for it. It steps those ticks first, all but one, so the promise that it makes with its
-    /// answer is as long as the leader's lease takes it to be: it refuses a pre-vote that comes
-    /// 70 ms after the append was sent, and grants one that comes once the promise is over. So it
-    /// does for a heartbeat, for an append with an entry, and for a heartbeat of a leader in a
-    /// later term. The append is neither the first message of its round nor the last, and the
-    /// others are of a range whose core is in a later term than the append.
-    ///
-    /// The pair: `LateTicksAfterMessages` is the node that lets the lot say which comes first. On
-    /// some seeds it counts the old ticks against the new promise, and grants the first pre-vote
-    /// while the leader's lease runs.
-    // D-215: an append of its core's own term or of a later one waits for the ticks of a late loop.
-    #[test]
-    fn a_node_that_stood_still_steps_its_ticks_before_an_append() {
-        let ms = Duration::from_millis;
-        let cores = || {
-            let other = core_in_term(R2, 9, RaftConfig::default());
-            vec![(R1, core(R1)), (R2, other)]
-        };
-        let other = ServerId(3);
-        let question = Received {
-            from: other,
-            sender: address(other),
-            ..arrival(
-                R1,
-                Message::PreVote {
-                    term: 3,
-                    last_index: 1,
-                    last_term: 1,
-                },
-            )
-        };
-        // Its range asked for no pre-vote, so this one says nothing to it.
-        let beside = arrival(
-            R2,
-            Message::PreVoteResponse {
-                term: 9,
-                granted: false,
-            },
-        );
-        let answers = |seed, waiting: &Message, raft: Variants| -> Vec<bool> {
-            let feed = [
-                (ms(5), arrival(R1, heartbeat(1))),
-                (ms(79), beside.clone()),
-                (ms(80), arrival(R1, waiting.clone())),
-                (ms(81), beside.clone()),
-                (ms(150), question.clone()),
-                (ms(185), question.clone()),
-            ];
-            let run = run_with(Setup {
-                cores,
-                feed: &feed,
-                duration: ms(200),
-                still: Some((ms(8), ms(88))),
-                raft,
-                seed,
-                ..Setup::new(NodeVariants::correct(), &[])
-            });
-            let votes = run.trace.iter().filter_map(|record| match record.event {
-                TraceEvent::RaftVote { granted, pre, .. } => {
-                    assert!(pre, "nobody asks for a vote");
-                    Some(granted)
-                }
-                _ => None,
-            });
-            votes.collect()
-        };
-        for waiting in [heartbeat(1), append(1, 1), heartbeat(2)] {
-            let mut broken = 0;
-            for seed in 0..20 {
-                assert_eq!(
-                    answers(seed, &waiting, Variants::correct()),
-                    [false, true],
-                    "seed {seed}, {waiting:?}"
-                );
-                let late = answers(seed, &waiting, Variant::LateTicksAfterMessages.into());
-                assert!(
-                    late[1],
-                    "seed {seed}: the promise is over by then: {late:?}"
-                );
-                broken += usize::from(late[0]);
-            }
-            assert!(broken > 0, "the lot never gives it first: {waiting:?}");
-        }
-    }
-
-    /// The node reads its clock once for a round with an append in it, and steps every tick that
-    /// was due then but the last. A tick can take it longer than a tick is long. Its socket takes
-    /// 15 ms for a frame here, and whenever its timer fires it asks two peers for a pre-vote. The
-    /// ticks that fall due meanwhile are younger than the append and come after it. If they went
-    /// first too, a node whose ticks are slow would never come to its messages.
-    ///
-    /// The timer tells which ticks were stepped, since it always runs for ten of them. The node
-    /// stands still until 228 ms, and 21 ticks go before the heartbeat that waits. The tenth and
-    /// the twentieth fire the timer, 30 ms apart. The tenth from the last one that was due does it
-    /// again, at 310 ms.
-    // D-215: the loop reads its clock once for an append, and no tick is left out.
-    #[test]
-    fn a_late_node_steps_the_ticks_that_were_due_when_it_took_an_append() {
-        let ms = Duration::from_millis;
-        let campaigns_every_100_ms = || {
-            let config = RaftConfig {
-                election_ticks: (10, 11),
-                ..RaftConfig::default()
-            };
-            vec![(R1, core_in_term(R1, 1, config))]
-        };
-        for seed in 0..20 {
-            let run = run_with(Setup {
-                cores: campaigns_every_100_ms,
-                feed: &[(ms(220), arrival(R1, heartbeat(1)))],
-                duration: ms(360),
-                ship: ms(15),
-                still: Some((ms(8), ms(228))),
-                seed,
-                ..Setup::new(NodeVariants::correct(), &[])
-            });
-            let asks = run.trace.iter().filter_map(|record| match record.event {
-                TraceEvent::RaftTerm {
-                    role: "pre-candidate",
-                    ..
-                } => Some(record.decided.as_nanos() / 1_000_000),
-                _ => None,
-            });
-            assert_eq!(asks.collect::<Vec<_>>(), [228, 258, 310], "seed {seed}");
-        }
-    }
-
-    /// A node can stand still while it leads. The answers that keep it in office wait then beside
-    /// the ticks that fell due. A round waits for late ticks only if an append in it does, so a
-    /// round of answers has its turn by lot. If it waited too, check quorum's window would end
-    /// before it, and the node would give up an office that its followers confirm. On none of
-    /// these seeds do ten ticks win the lot one after another.
-    ///
-    /// An append of an earlier term than its core is in does not wait, and the round does not wait
-    /// for it. Here one is in front of the answers, of the former leader of the range that the
-    /// node leads, or of another range, where the node follows.
-    // D-215: an append of its core's own term or of a later one waits for the ticks of a late loop,
-    // and nothing else does.
-    #[test]
-    fn a_node_that_stood_still_takes_the_answers_that_waited() {
-        let ms = Duration::from_millis;
-        let campaigns_at_100_ms = || {
-            let config = RaftConfig {
-                election_ticks: (10, 11),
-                ..RaftConfig::default()
-            };
-            let other = core_in_term(R2, 9, RaftConfig::default());
-            vec![(R1, core_in_term(R1, 4, config)), (R2, other)]
-        };
-        let granted = true;
-        let (pre_vote, vote) = (
-            Message::PreVoteResponse { term: 5, granted },
-            Message::RequestVoteResponse { term: 5, granted },
-        );
-        let taken = Message::AppendEntriesResponse {
-            term: 5,
-            success: true,
-            prev_index: 0,
-            match_index: 1,
-            hint: 0,
-            echo: 1,
-            local: 1,
-            incarnation: 1,
-            refused: false,
-            reseeded: false,
-        };
-        // It leads from 102 ms on, and its windows end at 200 ms and at 300 ms.
-        let office = [
-            (ms(101), arrival(R1, pre_vote)),
-            (ms(102), arrival(R1, vote)),
-            (ms(150), arrival(R1, taken.clone())),
-        ];
-        let answer = (ms(205), arrival(R1, taken));
-        for old in [None, Some((R1, 4)), Some((R2, 8))] {
-            let mut feed = office.to_vec();
-            feed.extend(old.map(|(range, term)| (ms(205), arrival(range, heartbeat(term)))));
-            feed.push(answer.clone());
-            for seed in 0..20 {
-                let run = run_with(Setup {
-                    cores: campaigns_at_100_ms,
-                    feed: &feed,
-                    duration: ms(330),
-                    still: Some((ms(201), ms(316))),
-                    seed,
-                    ..Setup::new(NodeVariants::correct(), &[])
-                });
-                let events = || run.trace.iter().map(|record| &record.event);
-                let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
-                assert!(events().any(leads), "seed {seed}: it is never elected");
-                let refused = run.sent.iter().find(|(_, kind)| *kind == "append-response");
-                assert_eq!(
-                    refused.map(|(range, _)| *range),
-                    old.map(|(range, _)| range),
-                    "seed {seed}: it refuses the old append"
-                );
-                let lost = |event: &TraceEvent| matches!(event, TraceEvent::RaftQuorumLost { .. });
-                assert!(
-                    !events().any(lost),
-                    "seed {seed}, with an old append of {old:?}: it gives up its office"
-                );
-            }
+            bytes: 64,
         }
     }
 
@@ -2684,215 +2083,6 @@ mod tests {
         );
     }
 
-    /// The first held append needs entry 1 on the old replica. The second needs
-    /// entry 2 from the first, so reversing their order loses the last append.
-    // PROPOSED(D-134): release the install hold when the switch was abandoned.
-    #[test]
-    fn an_abandoned_install_replays_its_inbox_messages_once_in_arrival_order() {
-        let hold = Mine {
-            range: R1,
-            n: 0,
-            work: Work::Hold,
-        };
-        let abandon = Mine {
-            work: Work::Abandon,
-            ..hold
-        };
-        let run = run_with(Setup {
-            cores: one_range,
-            arrivals: &[committing(1)],
-            feed: &[
-                (Duration::from_millis(3), committing(2)),
-                (Duration::from_millis(4), committing(3)),
-            ],
-            locals: &[
-                (Duration::from_millis(2), hold),
-                (Duration::from_millis(6), abandon),
-            ],
-            duration: Duration::from_millis(12),
-            ..Setup::new(NodeVariants::correct(), &[(R1, Duration::from_millis(1))])
-        });
-
-        assert_eq!(run.fed, [true, true]);
-        assert_eq!(
-            run.held_bytes_seen, 128,
-            "both 64-byte appends were held together"
-        );
-        let steps: Vec<_> = run
-            .log
-            .into_iter()
-            .filter(|note| {
-                matches!(
-                    note,
-                    Note::Held(_) | Note::Abandoned(_) | Note::Applied(_, _)
-                )
-            })
-            .collect();
-        assert_eq!(
-            steps,
-            [
-                Note::Applied(R1, Job::Entries(vec![1])),
-                Note::Held(R1),
-                Note::Abandoned(R1),
-                Note::Applied(R1, Job::Entries(vec![2])),
-                Note::Applied(R1, Job::Entries(vec![3])),
-            ]
-        );
-        // A duplicate append can be acknowledged without applying the entry again.
-        assert_eq!(run.sent, [(R1, "append-response"); 3]);
-    }
-
-    /// A request for a range the node holds no core of is counted as an input for a range
-    /// not held, once, and handed to the host's `unheld_local` once, which answers it
-    /// (SHARD.md §3; D-195); no core is created for it, and an input for a range the node
-    /// holds is stepped as before. The pair: under `UnheldLocalDropped` the path is reached
-    /// as often and counted as often, and nothing is handed on, which is the node as built.
-    // D-195
-    #[test]
-    fn a_request_for_a_range_with_no_core_is_counted_and_handed_to_the_host_once() {
-        const R3: RangeId = RangeId(3);
-        let delays: [(RangeId, Duration); 0] = [];
-        let locals = [
-            (
-                Duration::from_millis(1),
-                Mine {
-                    range: R3,
-                    n: 1,
-                    work: Work::Step,
-                },
-            ),
-            (
-                Duration::from_millis(2),
-                Mine {
-                    range: R2,
-                    n: 2,
-                    work: Work::Step,
-                },
-            ),
-        ];
-        let setup = |variants| Setup {
-            locals: &locals,
-            ..Setup::new(variants, &delays)
-        };
-        let handed = |run: &Run| {
-            run.log
-                .iter()
-                .filter(|note| matches!(note, Note::Unheld(..)))
-                .cloned()
-                .collect::<Vec<Note>>()
-        };
-        let correct = run_with(setup(NodeVariants::correct()));
-        assert_eq!(
-            correct.meters.messages_for_ranges_not_held, 1,
-            "the input for r3 is counted once: {:?}",
-            correct.log
-        );
-        assert_eq!(
-            handed(&correct),
-            [Note::Unheld(R3, 1)],
-            "the input for r3 is handed to the host once: {:?}",
-            correct.log
-        );
-        assert!(
-            !correct.log.contains(&Note::Local(R3, 1)),
-            "an input for a range with no core reached a core: {:?}",
-            correct.log
-        );
-        assert!(
-            correct.log.contains(&Note::Local(R2, 2)),
-            "the input for r2, which the node holds, was not stepped: {:?}",
-            correct.log
-        );
-        assert!(
-            !correct.terms.contains_key(&R3),
-            "a core was created for r3: {:?}",
-            correct.terms
-        );
-
-        // The pair: the node as built, which counts the input and drops it.
-        let buggy = run_with(setup(
-            NodeVariants::correct().with(NodeVariant::UnheldLocalDropped),
-        ));
-        assert_eq!(
-            buggy.meters.messages_for_ranges_not_held, 1,
-            "the variant reaches the path"
-        );
-        assert_eq!(
-            handed(&buggy),
-            Vec::<Note>::new(),
-            "the variant handed the host an input for a range with no core: {:?}",
-            buggy.log
-        );
-        assert!(!buggy.terms.contains_key(&R3));
-    }
-
-    /// The inputs held across a collection's switch are handed to the host once the core is
-    /// gone, in the order they arrived and before one that arrives later (D-166, D-195): a
-    /// client's request that waited behind the switch is owed the answer of a node with no
-    /// replica. Each is counted as an input for a range not held, none reaches a core, and
-    /// the other range keeps its own. The pair: under `UnheldLocalDropped` the same three are
-    /// counted and none is handed on.
-    #[test]
-    fn the_inputs_held_across_a_removal_are_handed_to_the_host_in_order() {
-        let delays: [(RangeId, Duration); 0] = [];
-        let mine = |range, n, work| Mine { range, n, work };
-        let locals = [
-            (Duration::from_millis(1), mine(R1, 0, Work::Hold)),
-            (Duration::from_millis(2), mine(R1, 1, Work::Step)),
-            (Duration::from_millis(3), mine(R1, 2, Work::Step)),
-            (Duration::from_millis(4), mine(R2, 9, Work::Step)),
-            (Duration::from_millis(5), mine(R1, 0, Work::Remove)),
-            (Duration::from_millis(7), mine(R1, 3, Work::Step)),
-        ];
-        let setup = |variants| Setup {
-            locals: &locals,
-            ..Setup::new(variants, &delays)
-        };
-        let after_the_removal = |run: &Run| {
-            let removed = position(&run.log, &Note::Removed(R1));
-            run.log[removed + 1..]
-                .iter()
-                .filter(|note| matches!(note, Note::Unheld(..) | Note::Local(..)))
-                .cloned()
-                .collect::<Vec<Note>>()
-        };
-        let correct = run_with(setup(NodeVariants::correct()));
-        assert_eq!(
-            correct.meters.locals_held, 2,
-            "two inputs of r1 waited behind the switch: {:?}",
-            correct.log
-        );
-        assert_eq!(
-            after_the_removal(&correct),
-            [
-                Note::Unheld(R1, 1),
-                Note::Unheld(R1, 2),
-                Note::Unheld(R1, 3)
-            ],
-            "the held inputs and the later one are the host's to answer: {:?}",
-            correct.log
-        );
-        assert_eq!(correct.meters.messages_for_ranges_not_held, 3);
-        assert!(
-            correct.log.contains(&Note::Local(R2, 9)),
-            "r2's input was not stepped: {:?}",
-            correct.log
-        );
-        assert_eq!(
-            correct.terms.keys().copied().collect::<Vec<_>>(),
-            [R2],
-            "r1's core is gone and r2's is not"
-        );
-
-        // The pair: the node as built before D-195, which counts them and drops them.
-        let buggy = run_with(setup(
-            NodeVariants::correct().with(NodeVariant::UnheldLocalDropped),
-        ));
-        assert_eq!(after_the_removal(&buggy), Vec::<Note>::new());
-        assert_eq!(buggy.meters.messages_for_ranges_not_held, 3);
-        assert!(!buggy.terms.contains_key(&R1));
-    }
-
     #[test]
     fn a_local_input_for_a_persisting_core_is_held_and_stepped_in_order() {
         // r1's disk is slow and r2's is never asked: an input for r1 arriving while
@@ -2997,52 +2187,6 @@ mod tests {
             1,
             "the variant drops only what is held: {:?}",
             buggy.log
-        );
-    }
-
-    /// A term change carries when the `net` task received the message that caused it,
-    /// the stamp the inbox entry carries, and not when the round drained the message
-    /// (D-050, PROPOSED D-118). The shape is #167's seed 358: a frame of a higher term
-    /// reaches a node that is still starting, and sits in the inbox until the round
-    /// first drains it. Until D-118 the node took the stamp at the drain (D-073, item
-    /// 4), so this change read as received the 30 ms the start took after the frame
-    /// arrived, and a pre-vote check whose isolation began inside those 30 ms read a
-    /// follower taking a leader's term from a message received before it as a raise
-    /// inside it.
-    // PROPOSED(D-118): the inbox carries the `net` task's receipt stamp.
-    #[test]
-    fn a_term_change_carries_the_nets_receipt_and_not_the_rounds_drain() {
-        let arrivals = [arrival(R1, append(1, 1))];
-        let delays = [
-            (R1, Duration::from_millis(5)),
-            (R2, Duration::from_millis(5)),
-        ];
-        let start_after = Duration::from_millis(30);
-        let run = run_with(Setup {
-            arrivals: &arrivals,
-            start_after,
-            ..Setup::new(NodeVariants::correct(), &delays)
-        });
-        let raised = run
-            .trace
-            .iter()
-            .find(|record| {
-                matches!(
-                    record.event,
-                    ananke_env::TraceEvent::RaftTerm { range, term: 1, .. } if range == R1.get()
-                )
-            })
-            .expect("r1 takes the leader's term from the append");
-        let received = raised
-            .received()
-            .expect("a term change from a peer's message carries its receipt");
-        assert!(
-            raised.decided.duration_since(received) >= start_after,
-            "r1's term change was decided at {:?} and carries a receipt of {received:?}, \
-             where the frame reached the node {start_after:?} before the round first \
-             drained it: the receipt is the drain's and not the `net` task's (PROPOSED \
-             D-118)",
-            raised.decided
         );
     }
 
@@ -3666,6 +2810,16 @@ mod tests {
     /// again at the first index. The same check catches both.
     #[test]
     fn the_applies_reach_the_task_after_their_persists_and_partition_the_log() {
+        /// An AppendEntries that commits what it carries: the follower appends and
+        /// pushes an `Apply` in the same step (core.rs:2514-2522).
+        fn committing(index: Index) -> Received {
+            let mut message = append(index, 1);
+            if let Message::AppendEntries { commit, .. } = &mut message {
+                *commit = index;
+            }
+            arrival(R1, message)
+        }
+
         let arrivals = [committing(1)];
         // Each append reaches a core whose previous persist has resolved, so each is
         // its own round and each names one more index.
@@ -3777,7 +2931,6 @@ mod tests {
                     entries: vec![entry(1), entry(2)],
                     commit: 1,
                     sent: 0,
-                    settled: false,
                 },
             )
         }
@@ -3793,7 +2946,6 @@ mod tests {
                     entries: Vec::new(),
                     commit: 2,
                     sent: 0,
-                    settled: false,
                 },
             )
         }
@@ -3887,7 +3039,6 @@ mod tests {
                     id: ME,
                     tick: TICK,
                     variants,
-                    cores: Variants::correct(),
                 },
                 cores,
                 Outbox::new(),
@@ -4008,7 +3159,6 @@ mod tests {
                     id: ME,
                     tick: TICK,
                     variants,
-                    cores: Variants::correct(),
                 },
                 cores,
                 Outbox::new(),
@@ -4088,241 +3238,6 @@ mod tests {
         ])));
         assert!(!failed, "{failures:?}");
         assert_eq!(log, vec![Note::Applied(R1, Job::Entries(vec![1, 2]))]);
-    }
-
-    /// An AppendEntries with nothing in it, as a leader sends a peer it is probing.
-    fn empty_append(term: Term, prev_index: Index) -> Message {
-        Message::AppendEntries {
-            term,
-            prev_index,
-            prev_term: 0,
-            entries: Vec::new(),
-            commit: 0,
-            sent: 0,
-            settled: false,
-        }
-    }
-
-    /// A placeholder's rejection of the append at `prev_index` of `term` (SHARD.md §5,
-    /// Q22), with the clock its host stamps on it.
-    fn rejection(term: Term, prev_index: Index, local: u64) -> Message {
-        Message::AppendEntriesResponse {
-            term,
-            success: false,
-            prev_index,
-            match_index: 0,
-            hint: 1,
-            echo: 0,
-            local,
-            incarnation: 0,
-            refused: true,
-            reseeded: false,
-        }
-    }
-
-    /// The server's placeholder: it rejects an append and answers nothing else.
-    fn refuses(leader: ServerId, message: &Message) -> Vec<Output> {
-        let Message::AppendEntries {
-            term, prev_index, ..
-        } = *message
-        else {
-            return Vec::new();
-        };
-        vec![Output::Send {
-            to: leader,
-            message: rejection(term, prev_index, 0),
-        }]
-    }
-
-    /// A placeholder's rejection, where the node holds no route to the leader, goes back
-    /// to the transport sender of the append it answers: once, in the round that takes the
-    /// append, in a frame of such rejections to that sender alone (SHARD.md §5; D-180).
-    /// Where there is a route it goes the way every message goes, and nothing goes back.
-    ///
-    /// One round takes an append R1 persists, a pre-vote R2 answers at once, and four
-    /// appends of ranges the node holds nothing of: three from server 2 and one from
-    /// server 4.
-    ///
-    /// The pair: `PlaceholderRefusalDropped`, the node before D-180, puts each rejection
-    /// in the outbox for a server it holds no address for, and the frame is dropped.
-    // D-180
-    #[test]
-    fn a_placeholders_rejection_goes_back_to_its_sender_only_without_a_route() {
-        const OTHER: ServerId = ServerId(4);
-        let from_other = Received {
-            from: OTHER,
-            sender: address(OTHER),
-            ..arrival(R8, empty_append(5, 7))
-        };
-        let arrivals = [
-            arrival(R1, append(1, 1)),
-            prevote(R2),
-            arrival(R8, empty_append(3, 11)),
-            arrival(R9, empty_append(3, 0)),
-            from_other,
-            arrival(R8, empty_append(3, 11)),
-        ];
-        let delays = [(R1, Duration::from_millis(40))];
-        let run = |variants, unrouted| {
-            run_with(Setup {
-                arrivals: &arrivals,
-                placeholder: Some(refuses),
-                unrouted,
-                ..Setup::new(variants, &delays)
-            })
-        };
-        let traced = |run: &Run| -> Vec<(u64, u64, Term, Index)> {
-            run.trace
-                .iter()
-                .filter_map(|record| match record.event {
-                    TraceEvent::PlaceholderRefusalReturned {
-                        server,
-                        leader,
-                        range,
-                        term,
-                        prev_index,
-                    } => {
-                        assert_eq!(server, ME.0);
-                        Some((leader, range, term, prev_index))
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        let correct = NodeVariants::correct();
-        let to_leader = (
-            address(LEADER),
-            vec![
-                (R8, rejection(3, 11, STAMPED_LOCAL)),
-                (R9, rejection(3, 0, STAMPED_LOCAL)),
-                (R8, rejection(3, 11, STAMPED_LOCAL)),
-            ],
-        );
-        let to_other = (address(OTHER), vec![(R8, rejection(5, 7, STAMPED_LOCAL))]);
-
-        // No route to either: a rejection for each append, back to the append's sender.
-        let neither = run(correct, &[LEADER, OTHER]);
-        assert_eq!(neither.returned, [to_leader.clone(), to_other.clone()]);
-        assert_eq!(
-            traced(&neither),
-            [(2, 8, 3, 11), (2, 9, 3, 0), (4, 8, 5, 7), (2, 8, 3, 11)],
-            "each is traced once, as it is put in its frame"
-        );
-        // In the round that took them, before its sync, and never again in the ticks after.
-        let submitted = position(&neither.log, &Note::Submitted(R1));
-        for (sender, messages) in &neither.returned {
-            let ranges = messages.iter().map(|(range, _)| *range).collect();
-            let returned = position(&neither.log, &Note::Returned(*sender, ranges));
-            assert!(returned < submitted, "{:?}", neither.log);
-        }
-        // Beside nothing else: the cores' answers are queued as they were, and the host
-        // drops their frames, which the node counts.
-        let cores = [(R2, "pre-vote-response"), (R1, "append-response")];
-        assert_eq!(neither.sent, cores);
-        let frames = neither.frames;
-        assert_eq!((frames.returned, frames.frames, frames.unrouted), (2, 2, 2));
-
-        // A route to server 2 alone: its three rejections go that way.
-        let one = run(correct, &[OTHER]);
-        assert_eq!(one.returned, [to_other]);
-        assert_eq!(traced(&one), [(4, 8, 5, 7)]);
-        assert_eq!((one.frames.returned, one.frames.unrouted), (1, 0));
-
-        // A route to both, and nothing goes back.
-        let both = run(correct, &[]);
-        assert!(both.returned.is_empty(), "{:?}", both.returned);
-        assert!(traced(&both).is_empty());
-        assert_eq!((both.frames.returned, both.frames.unrouted), (0, 0));
-        // The outbox's rotation over the ranges, the pre-vote's answer beside them.
-        let beside = Note::Shipped(LEADER, vec![R2, R8, R9, R8]);
-        assert!(both.log.contains(&beside), "{:?}", both.log);
-        assert!(both.log.contains(&Note::Shipped(OTHER, vec![R8])));
-
-        // The pair: the frames are the routed run's, and the host drops them.
-        let buggy = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
-        let dropped = run(buggy, &[LEADER, OTHER]);
-        assert!(dropped.returned.is_empty(), "{:?}", dropped.returned);
-        assert!(traced(&dropped).is_empty());
-        assert_eq!(dropped.log, both.log);
-        let frames = dropped.frames;
-        assert_eq!((frames.returned, frames.frames, frames.unrouted), (0, 3, 3));
-    }
-
-    /// The return path is gated on what a message says as it leaves, not on which host
-    /// call built it (SHARD.md §5; D-180). A placeholder that answers an append wrongly
-    /// sends nothing back: a false acknowledgement, a vote, or a rejection addressed to
-    /// another server is dropped for want of a route, as every message is. And one append
-    /// sends back one rejection, however many its placeholder gives.
-    // D-180
-    #[test]
-    fn only_one_rejection_of_an_append_goes_back_whatever_a_placeholder_sends() {
-        fn acknowledges(leader: ServerId, message: &Message) -> Vec<Output> {
-            let mut outputs = refuses(leader, message);
-            for output in &mut outputs {
-                if let Output::Send {
-                    message:
-                        Message::AppendEntriesResponse {
-                            success, refused, ..
-                        },
-                    ..
-                } = output
-                {
-                    (*success, *refused) = (true, false);
-                }
-            }
-            outputs
-        }
-        fn grants(candidate: ServerId, message: &Message) -> Vec<Output> {
-            let Message::PreVote { term, .. } = *message else {
-                return Vec::new();
-            };
-            vec![Output::Send {
-                to: candidate,
-                message: Message::PreVoteResponse {
-                    term,
-                    granted: true,
-                },
-            }]
-        }
-        fn refuses_another(_: ServerId, message: &Message) -> Vec<Output> {
-            refuses(ServerId(3), message)
-        }
-        fn refuses_twice(leader: ServerId, message: &Message) -> Vec<Output> {
-            let mut outputs = refuses(leader, message);
-            outputs.extend(refuses(leader, message));
-            outputs
-        }
-
-        let run = |placeholder: Placeholder, message: Message| {
-            let arrivals = [Received {
-                message,
-                ..arrival(R8, empty_append(1, 11))
-            }];
-            run_with(Setup {
-                arrivals: &arrivals,
-                placeholder: Some(placeholder),
-                unrouted: &[LEADER, ServerId(3)],
-                ..Setup::new(NodeVariants::correct(), &[])
-            })
-        };
-        let append = empty_append(1, 11);
-        let vote = prevote(R8).message;
-        for (what, placeholder, message) in [
-            ("an acknowledgement", acknowledges as Placeholder, &append),
-            ("a vote", grants, &vote),
-            ("another's rejection", refuses_another, &append),
-        ] {
-            let run = run(placeholder, message.clone());
-            assert!(run.returned.is_empty(), "{what}: {:?}", run.returned);
-            assert_eq!(run.sent.len(), 1, "{what} was queued: {:?}", run.sent);
-            assert_eq!((run.frames.frames, run.frames.unrouted), (1, 1), "{what}");
-        }
-
-        let twice = run(refuses_twice, append);
-        let once = vec![(R8, rejection(1, 11, STAMPED_LOCAL))];
-        assert_eq!(twice.returned, [(address(LEADER), once)]);
-        assert_eq!(twice.sent, [(R8, "append-response")]);
-        assert_eq!((twice.frames.returned, twice.frames.unrouted), (1, 1));
     }
 
     /// The round arms its persists: they are polled in one pass **before the task
