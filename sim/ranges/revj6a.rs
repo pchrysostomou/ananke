@@ -112,6 +112,8 @@ pub fn left(seed: u64, node: NodeVariants, what: What, feed: u64, streams: bool)
         }
         What::Stays => run.sim().run_for(Duration::from_millis(500)),
     }
+    // Longer than a leader goes on with a stream that nobody answers.
+    run.sim().run_for(Duration::from_secs(2));
     let healed = run.sim().trace_len();
     let healed_at = run.sim().now();
     run.sim().heal();
