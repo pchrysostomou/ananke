@@ -35630,12 +35630,14 @@ but nothing said that a node let one go. So there are two new records, each trac
 with both ends, as D-134 has for an install, would say nothing of a hold that a crash or the run's end cuts.
 
 From its `RangeCollectionHeld` on, that one replica owes no election, if the node ends the hold within 300 ms.
-`RangeRemoved` ends that for good, as before. A `RangeCollectionReleased` puts the replica back, and its clock goes on
-from where the hold stopped it, as the core's own timer does. The node's other ranges are measured all through, and
-a silence that was past the bound before the hold is still a gap. In 10,000 membership seeds no run of a correct node
-needs the excuse. With clocks that run 20 % fast or slow, one of 1,000 does (seed 392). The sweep's
-clocks are at most 333 parts per million off, so in the suite only traces written by hand hold the excuse. Each of
-its lines has one, and one has a real gap that it must not hide.
+`RangeRemoved` ends that for good, as before. A `RangeCollectionReleased` puts the replica back, and its clock goes
+on without the time of the hold. A correct core needs no longer than that. It counts the hold: as the hold ends, it
+steps all the ticks that it missed, and campaigns at once if its timeout ran out meanwhile
+(`Cores::release_install`). The node's other ranges are measured all through, and a silence that was past the bound
+before the hold is still a gap. In 10,000 membership seeds no run of a correct node needs the excuse. With clocks
+that run 20 % fast or slow, one of 1,000 does (seed 392). The sweep's clocks are at most 333 parts per million off,
+so in the suite only traces written by hand hold the excuse. There is one for each part of it, and one has a real
+gap that it must not hide.
 
 **Any other hold excuses nothing:** a longer one, one that a crash or the end of the run cuts, and two in one
 silence. The replica is then asked as one that its node never held. Its silence counts from when it last campaigned,
@@ -35644,13 +35646,19 @@ clock of the node (`COLLECTION_HOLD_WINDOWS`). A leader checks its quorum once i
 off by letting the core go and holding it again, nor by a crash in each hold. A correct node asks for a proof once in
 two seconds, and by then its replica has campaigned, voted or heard its leader.
 
-Two reviews found the check looser than this. At first a hold that ended excused its replica however long it lasted
-([51781068201](https://github.com/pchrysostomou/ananke/actions/runs/51781068201)). So of the 500 membership runs whose
-deletions ended one second late, 209 passed, and the check without the excuse names all 500
-([51786743182](https://github.com/pchrysostomou/ananke/actions/runs/51786743182)). Then the bound was there, but a
-release started the clock anew, and a hold that a crash cut was excused. A node that let its core go after 250 ms and
-held it again, for 0.2 s longer than the deletion took, passed in all 500
-([51795825731](https://github.com/pchrysostomou/ananke/actions/runs/51795825731)).
+A term that the node states of a follower while it holds it is none of these signs. It is no start of the replica
+either, which would give it a new clock. A node would state one that builds the core again before it gives it back,
+or that makes the core a follower as it holds it. A correct node does neither, and none of the 39,579 holds of its
+uniform runs has a term in it ([51802394771](https://github.com/pchrysostomou/ananke/actions/runs/51802394771); the run is red, because a third broken node in it, whose held core
+takes messages, stops at an assertion of its own).
+
+Three reviews found the check looser than this. At first a hold that ended excused its replica however long it
+lasted ([51781068201](https://github.com/pchrysostomou/ananke/actions/runs/51781068201)). So of the 500 membership runs whose deletions ended one second late, 209 passed, and the
+check without the excuse names all 500 ([51786743182](https://github.com/pchrysostomou/ananke/actions/runs/51786743182)). Then the bound was there, but a release started the clock
+anew, and a hold that a crash cut was excused. A node that let its core go after 250 ms and held it again, for 0.2 s
+longer than the deletion took, passed in all 500 ([51795825731](https://github.com/pchrysostomou/ananke/actions/runs/51795825731)). Last, a term stated in a hold was taken for a
+start. A node that let its core go after 250 ms, stated its term as it did, and held it again until the deletion
+passed in all 500, and the check without the excuse names 457 of them ([51802394771](https://github.com/pchrysostomou/ananke/actions/runs/51802394771)).
 
 *How the bound was measured.* It has to be above every correct hold, and as low as that allows. The longest correct
 hold of any run is 206 ms (below), so 300 ms is about one and a half times that. On this tree the longest are:
@@ -35664,7 +35672,8 @@ The check without any excuse names no run of the first row. The excuse is there 
 can be silent for one election timeout, up to 200 ms, and be held after that.
 
 *What it sees of a node that is late.* The runs that the check names, in 1,000 membership seeds of each kind, of which
-500 are uniform ([51799636770](https://github.com/pchrysostomou/ananke/actions/runs/51799636770)):
+500 are uniform ([51799636770](https://github.com/pchrysostomou/ananke/actions/runs/51799636770), and
+[51805792038](https://github.com/pchrysostomou/ananke/actions/runs/51805792038) for the rows with a stated term):
 
 | the node | the check without the excuse | the check |
 |---|---|---|
@@ -35687,6 +35696,10 @@ can be silent for one election timeout, up to 200 ms, and be held after that.
 | lets it go twenty times, after 0.25 s each, and the last hold ends 0.25 s late | 500 | 500 |
 | lets the core go at once, and it never ticks again | 496 | 496 |
 | the same, after 0.1 s | 496 | 496 |
+| lets the core go after 0.25 s and states its term as it does, holds it again, and deletes at once | 457 | 457 |
+| the same, five times after 0.1 s each, and the last hold ends 0.1 s late | 499 | 499 |
+| the same, twenty times after 0.25 s each, and deletes at once | 496 | 496 |
+| the same, two hundred times, so that its run ends before it deletes | 496 | 496 |
 | ends no hold, and is started again 0.15 s after each begins | 0 | 0 |
 | the same, 0.25 s after | 136 | 136 |
 | the same, 0.28 s after | 302 | 302 |
@@ -35695,7 +35708,8 @@ The excuse costs something where a hold ends 0.1 to 0.25 s late. In the runs tha
 that hides a silence ends within 300 ms, and a correct node on a slower disk can look like that. From 0.275 s on it
 names every run that it names without the excuse, and five more in which the hold itself is a gap. The 29 shapes of
 `collection` say the same, at 100 seeds of each. Both forms name 546 runs where a hold ends 0.3 s late, and 835 where
-the core is held again as well. Where it ends 0.2 s late, they name 53 and 3.
+the core is held again as well. Where it ends 0.2 s late, they name 53 and 3. Where a term is stated in each of twenty
+holds of 0.25 s, both name 783, whether it is stated as a hold begins or as it ends.
 
 **A hold that nothing ends is a gap itself.** A collection's hold has a record where it begins, and at first it
 exempted its replica to the end of the run where nothing ended it. A node that never let a core go passed. Now such a
@@ -35998,14 +36012,16 @@ passages first. Each edit of this entry since:
 - **"Decided after the approvals", on Q27's trigger.** After "The implementing entry (Stage D) says so." now
   follows: "As built, meta names a range's voters and no leader. The replica asks each of them, and only the leader
   answers (D-166)."
-- **RAFT.md §2, the timer check.** After its sentence on an install's hold now follows: "A node also holds a
-  replica of its own that it is about to delete (SHARD.md §7, step 5), and the bound is not asked of that one from
-  its `RangeCollectionHeld` on, if the node ends the hold within three minimum election timeouts of its clock.
-  Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its clock goes on from where the hold
-  stopped it, as the core's timer does. A longer hold excuses nothing, nor does one that a crash cuts: the replica is
-  silent for all of its time. A second hold before the replica has campaigned, voted or heard its leader excuses
-  nothing either, and takes the excuse of the first back. A hold of this kind that neither the deletion nor the
-  release ends fails the check itself too, once it has lasted longer than the bound (D-166)."
+- **RAFT.md §2, the timer check.** After its sentence on an install's hold now follows: "A node also holds a replica
+  of its own that it is about to delete (SHARD.md §7, step 5), and the bound is not asked of that one from its
+  `RangeCollectionHeld` on, if the node ends the hold within three minimum election timeouts of its clock. Where
+  nothing was deleted, its `RangeCollectionReleased` ends the hold, and its clock goes on without the time of the
+  hold. The core needs no longer than that: as the hold ends, it steps the ticks that it missed. A longer hold
+  excuses nothing, nor does one that a crash cuts: the replica is silent for all of its time. A second hold before
+  the replica has campaigned, voted or heard its leader excuses nothing either, and takes the excuse of the first
+  back. A term that the node states of a follower in the hold is none of these, and no start of the replica. A hold
+  of this kind that neither the deletion nor the release ends fails the check itself too, once it has lasted longer
+  than the bound (D-166)."
 
 Read and left as they are: the rule by which meta takes a descriptor of a higher generation for a part of a span
 (§1); what §5 says of a node that is given R only after its stale P is collected, and §6 of a replica of R on a
@@ -36189,6 +36205,9 @@ fails [51593581846](https://github.com/pchrysostomou/ananke/actions/runs/5159358
 | a hold that nothing ends is excused; the release starts the clock anew, or leaves the hold in the silence (the same run) | that one and `a_core_held_for_its_deletion_owes_no_election_until_the_hold_ends`, each |
 | a second hold in one silence is excused too, or leaves the first one its excuse; a release is a sign of life, or a campaign is none (the same run) | `a_second_hold_in_one_silence_excuses_nothing`, each |
 | a hold with no excuse is forgotten when the next one comes (the same run) | `a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold` |
+| a term that is stated in a hold is a start ([51805957748](https://github.com/pchrysostomou/ananke/actions/runs/51805957748)) | `a_term_that_is_stated_in_a_hold_is_no_start` |
+| the release of a collection ends the hold of an install too (the same run) | `the_release_of_a_collection_ends_no_hold_of_an_install` |
+| a clock that is later only by a hold that was left out counts as one that was reset later (the same run) | `a_timer_catch_removed_by_the_flag_record_alone_where_a_hold_moves_the_clock` |
 | a deletion that the engine refuses counts as done; one whose switch fails gives the core back | `a_deletion_that_the_engine_refuses_or_fails_never_counts_as_done`, each |
 | the host lets a core go on after an error of its deletion | `a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go` |
 | the snapshot task does not say that it deleted nothing, so the core stays held for good | `a_collection_that_deletes_nothing_says_so`. In 1,000 membership seeds the timer check finds it on the two that reach it, 80 and 289 |
@@ -37729,17 +37748,22 @@ replica, or a later leader cuts the log, as on seed 822. In the same worlds with
 the servers lose their stores at random too, and there the strict question names 1,645 that the new
 one passes.
 
-**One scenario leaves it out: the walks of D-211 whose leaders stand still** (`sim/returning.rs`). A
-learner's true answer is on its way there while its leader stands still. A later leader leads
-meanwhile. The learner's node hears that it is out and removes the replica, and that leader's
-checkpoint makes it another one, whose log begins below the target. The first leader goes on, hears
-the answer and names the learner. Of 450,000 such walks 6 fail, each by the strict question alone
-([51787591238](https://github.com/pchrysostomou/ananke/actions/runs/51787591238)). Of 850,000 walks
-whose leaders do not stand still none fails, so those keep the question (the same run and
-[51790858142](https://github.com/pchrysostomou/ananke/actions/runs/51790858142)). That is a
-measurement and no proof, since a server can stand still for a while in them too. The nightly tier
-makes 100,000 walks of each kind, and walk 44,239 is one of the 6. `returning` came with D-211 and is
-not on `main`, so nothing that `main` asks is lost.
+**One scenario leaves it out: the walks of D-211 in which a leader was made to stand still**
+(`sim/returning.rs`). A learner's true answer is on its way there while its leader stands still. A
+later leader leads meanwhile. The learner's node hears that it is out and removes the replica, and
+that leader's checkpoint makes it another one, whose log begins below the target. The first leader
+goes on, hears the answer and names the learner. Every second walk of the sweep tries this. In
+91,964 of 450,000 such walks a leader was made to stand still, and 6 of those fail, each by the
+strict question alone ([51787591238](https://github.com/pchrysostomou/ananke/actions/runs/51787591238) and [51801139110](https://github.com/pchrysostomou/ananke/actions/runs/51801139110)). Walk 44,239 is one of the 6. In the other
+358,036 no leader was, and those keep the question. None of them fails it.
+
+**The plain walks keep it too, and one correct walk of 2,850,000 fails it:** 2,581,982
+([51787591238](https://github.com/pchrysostomou/ananke/actions/runs/51787591238), [51790858142](https://github.com/pchrysostomou/ananke/actions/runs/51790858142) and [51800277608](https://github.com/pchrysostomou/ananke/actions/runs/51800277608), which a review cancelled in its last case, after
+these walks were done). A server can stand still for a while in them as well, and this leader did.
+The nightly tier makes the walks 0 to 99,999 of each kind, and none of those plain ones fails. But a
+change of the core gives every walk another course. So if the nightly fails after one with "no
+longer held" in a plain walk, it can be this and no fault. `returning` came with D-211, in the pull
+request that brings this entry, so `main` asked nothing of these walks before.
 
 No other scenario leaves it out. Two runs asked both questions everywhere: the gate's tests at 20 seeds
 ([51783308357](https://github.com/pchrysostomou/ananke/actions/runs/51783308357)) and the premerge
@@ -38271,16 +38295,15 @@ creations on another node and of another range, which end no removal, are among 
   What an install states changes no verdict there. It is stated because a node does so.
 - `a_leader_from_before_the_noop_is_caught_by_check_13_on_random_schedules` has the leader from
   before D-196 in these walks. The new question fails 34 of 100,000, and 13 of 100,000 where leaders
-  stand still. Half of the test's walks are of each kind, so 26 of its 100,000 at the nightly's
-  count fail. They were 28 while the strict question was asked where leaders stand still too
-  ([51789837717](https://github.com/pchrysostomou/ananke/actions/runs/51789837717)). That is one seed of
-  about 400, and the nightly alone asserts it. The leader from before D-212 is caught on none of
-  100,000 walks, and on one of 100,000 where leaders stand still
-  ([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822)). No tier can
-  assert that, so `a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13` stays its test.
-  In that one walk (45,032) a leader takes on two servers. The first one's round has ended when the
-  next leader has its replica removed. The old leader hears that the server has no store, goes on, and
-  names it once the second one's round has ended. The correct core passes that walk.
+  stand still ([51789837717](https://github.com/pchrysostomou/ananke/actions/runs/51789837717)). Half of the test's walks are of each kind, and 26 of its 100,000 at
+  the nightly's count fail ([51806132933](https://github.com/pchrysostomou/ananke/actions/runs/51806132933)). They were 28 while the strict question was asked of
+  every walk (the run before). That is one seed of about 400, and the nightly alone asserts it. The
+  leader from before D-212 is caught on none of 100,000 walks, and on one of 100,000 where leaders
+  stand still ([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822)). No tier can assert that, so
+  `a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13` stays its test. In that one
+  walk (45,032) a leader takes on two servers. The first one's round has ended when the next leader
+  has its replica removed. The old leader hears that the server has no store, goes on, and names it
+  once the second one's round has ended. The correct core passes that walk.
 - The 20,000 runs of the review that found #354, with a deposed leader on real cores: none fails.
   43,277 logs were compared, and 452 of them were read as they were before a later term
   ([51623564354](https://github.com/pchrysostomou/ananke/actions/runs/51623564354)). With the old
@@ -38445,6 +38468,8 @@ The older runs had the tests without the records put in, and the tests have only
 | the other walks do not ask it (the same run) | `a_walk_whose_leaders_…` |
 | leaders stand still in the other walks too (the same run) | `a_server_that_comes_back_…` |
 | check 13 fails every schedule of `sim/returning.rs` (the same run) | the seven tests of `sim/tests/returning.rs`, and the two above |
+| a walk's verdict leaves out what check 13 says ([51805957748](https://github.com/pchrysostomou/ananke/actions/runs/51805957748)) | `a_walk_whose_leaders_…` |
+| a leader that is made to stand still is not noted, so its walk asks the strict question (the same run) | `a_learner_that_lost_its_log_…` |
 | those runs do not ask for the count | `a_runs_verdict_asks_for_every_voter_…` |
 | the logs compared are not counted | the eight, `a_voter_that_went_on_…` and 2 more |
 | those of a learner at a later term are not | `a_voter_that_went_on_…` |
