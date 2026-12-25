@@ -1,8 +1,11 @@
 //! A learner that applies a split from the log (SHARD.md §5, Q23; §10). X splits, and the
-//! operator moves X's left half from node 3 to node 4 at once. X's last checkpoint is from before
-//! the split, so node 4 installs X with its old span, right half and all, and then applies the
-//! split as any follower does. It is a learner by then and no voter, so it narrows X, deletes the
-//! right half's keys and makes no replica of the right half. Nodes 1, 2 and 3 make one each.
+//! operator moves X's left half from node 3 to node 4 at once. X's last checkpoint is from
+//! before the split, so node 4 installs X with its old span, right half and all, and then
+//! applies the split as any follower does. X's configuration at the split's index does not name
+//! it as a voter, so it narrows X, deletes the right half's keys and makes no replica of the
+//! right half. The entries that give it a vote lie above the split, and they are in its log
+//! already when it applies the split: the rule asks the index and not the moment. Nodes 1, 2
+//! and 3 make one each.
 //!
 //! **What is asserted per seed**: the shape itself, from the trace ([`ReplayedSplit::learner`]).
 //! Node 4's install lies below the split and holds a key of the right half, node 4 applies the
@@ -20,7 +23,7 @@ use super::*;
 /// before X's checkpoint ([`compact_first_range`]).
 const CUT: &[u8] = b"k1";
 
-/// One run in which node 4 applies X's split as a learner.
+/// One run in which node 4 applies X's split, at whose index it is no voter.
 pub struct ReplayedSplit {
     /// The seed.
     pub seed: u64,
@@ -60,7 +63,7 @@ impl ReplayedSplit {
         checked(self.seed, &self.records)
     }
 
-    /// What node 4 did at the split, once the trace shows that it applied it as a learner.
+    /// What node 4 did at the split, once the trace shows that it was no voter at its index.
     ///
     /// # Errors
     ///

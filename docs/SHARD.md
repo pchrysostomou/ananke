@@ -1525,8 +1525,8 @@ only when its consequence lands.
    it again (D-218). A node that is not a voter there traces no
    `RangeCreated { cause: split }` of R. P's configuration at `s` is the committed one that
    check 18 reads. Where a later one at or below `s` was appended and no apply of it has
-   been traced, the creation is judged once one has, and else at the run's end, as in
-   check 18 (D-NNN). And the spans an
+   been traced, the creation is judged once one has, and else at the run's end, by what
+   has been traced by then (D-NNN). And the spans an
    install replaces, `SpanInstalled`, overlap no span the node holds of a replica other
    than the one installed, which its Raft keys among the spans name: a descriptor says
    what a replica claims and a switch what it removes (D-128). Nor do they overlap the span
@@ -2170,8 +2170,8 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   an unsynced write is the disk's draw. And the replayed split (D-NNN): X's leader takes a
   checkpoint, X splits, and the left half moves from node 3 to node 4 at once. Node 4
   installs the checkpoint from before the split, with a key of the right half in it, and
-  applies the split as a learner. The correct node deletes the right half's keys and makes
-  no replica of it.
+  applies the split, at whose index it is no voter yet. The correct node deletes the right
+  half's keys and makes no replica of it.
 - `sim/collection.rs`, directed, every seed, on four nodes: what a range's leader answers a
   collector while the range changes (D-166), and how a range comes back to a node that left
   it (D-211): from a checkpoint of before the removal, which a leader that adds the node

@@ -43973,16 +43973,20 @@ and must delete the keys.
 6. **The run** is `sim/move/replaying.rs`. The first user range, X, takes a checkpoint, then splits,
    and its left half moves at once from node 3 to node 4. The leader feeds node 4 the checkpoint,
    which lies before the split and holds a key of the right half. Node 4 then applies the split from
-   the log, and the change that gives it a vote comes after that. The run asserts each of these from
-   the trace. It would fail if the checkpoint were later, or if node 4 were a voter by then.
+   the log. The change that gives it a vote lies above the split. On seeds 0 to 999 it was in node
+   4's log already when node 4 applied the split (run 51839318444). So the run also shows that the
+   server asks the configuration at the split's index, and not the latest one that it has. The run
+   asserts each of these places in the log from the trace. It would fail if the checkpoint were
+   later, or if an entry at or below the split made node 4 a voter.
 
 ### What holds each rule
 
-- Eight tests in `invariants/tests/nonvoter.rs`, on traces by hand: a voter, a learner that makes
+- Twelve tests in `invariants/tests/nonvoter.rs`, on traces by hand: a voter, a learner that makes
   nothing and one that makes the right half; both sets of a joint configuration; a later
   configuration, and what the creation claims; an overwritten entry; the wait, for a right node and
   a wrong one; the run's end; the parent that nobody has traced; the history after a violation of
-  check 18.
+  check 18; two creations that one record lands or that the run's end judges; a right creation after
+  a wrong one; and a restart on a compacted log.
 - `a_learner_that_replays_a_split_deletes_the_right_half_and_makes_none`: the correct node, with
   every check of a run with moves.
 - `a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8`: the variant. The clause is
@@ -44035,13 +44039,16 @@ and must delete the keys.
 2. The sharded sweep draws no moves yet. When it does, it will reach this case at a rate.
 3. A node that has left the right half, and is no voter either, does what a learner does. Only D-211
    has a run for it.
+4. A right half that a crash cuts from the trace. The clause reads `RangeCreated`. If a learner of
+   the variant crashes between the durable apply of the split and its trace, its next start states
+   the replica, and no check of the range layer asks how it came there.
 
 ### SHARD.md
 
 - §8, check 8. Old: "A node that is not a voter there traces no `RangeCreated { cause: split }` of
   R." New: the same, and then "P's configuration at `s` is the committed one that check 18 reads.
   Where a later one at or below `s` was appended and no apply of it has been traced, the creation is
-  judged once one has, and else at the run's end, as in check 18."
+  judged once one has, and else at the run's end, by what has been traced by then."
 - §10, the variant's row. Old: "the sharded sweep's move just after a split". New: "`sim/move.rs`,
   the replayed split; the sharded sweep's move just after a split".
 - §10, `sim/move.rs`: new, the replayed split. §12, the stage's list: "and the replayed split".

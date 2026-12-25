@@ -217,3 +217,93 @@ fn the_history_goes_on_past_a_violation_of_check_18() {
     let why = says(&[&records[..], &again(3)].concat()).unwrap_err();
     assert!(why.contains("right half 7 at range 2's split at index 12, where the voters of range 2 were [1, 2, 4]"), "{why}");
 }
+
+#[test]
+fn a_later_right_half_takes_no_violation_back() {
+    names(
+        says(&[made_on(&three_voters(), 4), a_split_on(1, true)].concat()),
+        4,
+        "[1, 2, 3]",
+    );
+}
+
+#[test]
+fn two_that_land_together_are_both_judged() {
+    let records = [
+        three_voters(),
+        committed(7, 17, &[1, 2, 3], &[1, 2, 4]),
+        appended(8, 18, &[1, 2, 4], &[]).to_vec(),
+    ]
+    .concat();
+    for (first, second) in [(4, 3), (3, 4)] {
+        let made = [
+            made_on(&records, first),
+            a_split_on(second, true),
+            vec![entry(8, 18)],
+        ]
+        .concat();
+        names(says(&made), 3, "[1, 2, 4]");
+    }
+}
+
+#[test]
+fn two_that_wait_at_the_end_are_both_judged() {
+    let records = [three_voters(), appended(8, 18, &[1, 2, 4], &[]).to_vec()].concat();
+    for (first, second) in [(3, 5), (5, 3)] {
+        names(
+            ends(&[made_on(&records, first), a_split_on(second, true)].concat()),
+            5,
+            "[1, 2, 3]",
+        );
+    }
+}
+
+/// Node 1 splits range 2 at 9, compacts its whole log there and starts again: the start states the
+/// configuration in force at its floor, and the split's old append is not its entry.
+#[test]
+fn a_restart_on_a_compacted_log_pairs_no_old_append() {
+    let (server, range) = (1, 2);
+    let start = [
+        TraceEvent::RaftTruncate {
+            server,
+            range,
+            from_index: 10,
+        },
+        TraceEvent::RaftSnapshot {
+            server,
+            range,
+            last_index: 9,
+            last_term: 2,
+            taken: true,
+        },
+        TraceEvent::RaftConfig {
+            server,
+            range,
+            index: 9,
+            old: vec![1, 2, 3],
+            new: vec![],
+            joint: false,
+            learners: vec![],
+        },
+    ]
+    .map(|event| record(server, event));
+    let append = record(
+        server,
+        TraceEvent::RaftAppend {
+            server,
+            range,
+            index: 9,
+            entry_term: 2,
+            hash: 0,
+        },
+    );
+    let records = [
+        before_a_split(),
+        vec![append],
+        a_split_on(1, true),
+        start.to_vec(),
+        a_split_on(2, true),
+    ]
+    .concat();
+    assert_eq!(folded(&records).verdict_of(Fold::SplitLineage), Ok(()));
+}

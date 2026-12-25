@@ -11713,9 +11713,9 @@ fn made_by_no_voter(run: &ReplayedSplit) -> Result<String, String> {
 }
 
 /// A move of X just after X has split (`sim/move.rs`): node 4 is fed a checkpoint from before the
-/// split and applies the split as a learner. The correct node deletes the right half's keys there
-/// and makes no replica, and passes every check. The range layer's folds are compared one by one
-/// too, on [`range_folds_compared`]'s seeds, and none is in violation.
+/// split and applies the split, at whose index it is no voter yet. The correct node deletes the
+/// right half's keys there and makes no replica, and passes every check. The range layer's folds
+/// are compared one by one too, on [`range_folds_compared`]'s seeds, and none is in violation.
 // D-NNN
 #[test]
 fn a_learner_that_replays_a_split_deletes_the_right_half_and_makes_none() {
@@ -11746,7 +11746,8 @@ fn a_learner_that_replays_a_split_deletes_the_right_half_and_makes_none() {
 
 /// Check 8's clause on a node that is no voter, against `SplitCreatesRightOnNonVoter` (SHARD.md
 /// §10, §12) on the same run: node 4 makes the right half and deletes nothing. The clause is the
-/// first violation of the run and the only fold of the range layer in violation, on every seed.
+/// first violation of the run on every seed, and on [`range_folds_compared`]'s seeds the only fold
+/// of the range layer in violation.
 // D-NNN
 #[test]
 fn a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8() {
