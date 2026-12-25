@@ -7423,7 +7423,8 @@ pub enum HoldEnd {
     Switched,
     /// The node let the core go with no switch.
     Released,
-    /// The node took a hold of the same core again, and so had let it go and not said so.
+    /// The node took a hold of the same core again and never said that it had let it go. Such a
+    /// hold goes on in the next one ([`install_holds`]).
     HeldAgain,
     /// The node deleted the replica.
     Removed,
@@ -7436,7 +7437,7 @@ pub enum HoldEnd {
 /// Every hold of a core for a live install of its range, in the order in which the nodes took
 /// them. Holds of one replica that follow each other, each let go with no switch and the next one
 /// taken less than a minimum election timeout later, are one hold: in between the core cannot have
-/// stood for election.
+/// stood for election. So are two of which nothing says that the node let the first one go.
 // D-NNN
 #[must_use]
 pub fn install_holds(records: &[TraceRecord]) -> Vec<InstallHold> {
@@ -7448,7 +7449,7 @@ pub fn install_holds(records: &[TraceRecord]) -> Vec<InstallHold> {
             .find(|before| (before.range, before.server) == (hold.range, hold.server));
         match before {
             Some(before)
-                if before.end == HoldEnd::Released
+                if matches!(before.end, HoldEnd::Released | HoldEnd::HeldAgain)
                     && hold.from.duration_since(before.until) < ELECTION_MIN =>
             {
                 (before.until, before.end) = (hold.until, hold.end);
@@ -12700,7 +12701,8 @@ mod tests {
     }
 
     /// A hold of an install may last [`INSTALL_HOLD_TIMEOUTS`] and no longer, however it ends: at
-    /// the switch, let go with no switch, in a second hold, in a crash, or with the run. Until its
+    /// the switch, let go with no switch, in a crash, or with the run. A node that takes it a second
+    /// time and never said that it had let it go has held the core all the while. Until a hold's
     /// start had a record, a hold that a crash or the run's end cut was read as a core that runs,
     /// and the check named a correct node (#376).
     // D-NNN
@@ -12713,21 +12715,25 @@ mod tests {
         };
         /// The records with which a hold ends at an instant.
         type EndsAt<'a> = &'a dyn Fn(Instant) -> Vec<TraceRecord>;
-        let ends: [(HoldEnd, EndsAt<'_>); 5] = [
-            (HoldEnd::Switched, &|at| {
+        // Whether the check before this one named such a hold, at any length.
+        const NAMED: bool = true;
+        const UNNAMED: bool = false;
+        let again = from + bound / 2;
+        let ends: [(HoldEnd, bool, EndsAt<'_>); 5] = [
+            (HoldEnd::Switched, UNNAMED, &|at| {
                 live_install(from, at, 1, SINGLE_GROUP)
             }),
-            (HoldEnd::Released, &|at| vec![install_released(from, at)]),
-            (HoldEnd::HeldAgain, &|at| {
-                vec![
-                    install_hold(at),
-                    install_released(at, at + Duration::from_millis(1)),
-                ]
+            (HoldEnd::Released, UNNAMED, &|at| {
+                vec![install_released(from, at)]
             }),
-            (HoldEnd::Crashed, &|at| vec![crash(at)]),
-            (HoldEnd::RunEnded, &|at| vec![silence(at)]),
+            // Taken a second time halfway, with no word that the node had let it go.
+            (HoldEnd::Released, NAMED, &|at| {
+                vec![install_hold(again), install_released(again, at)]
+            }),
+            (HoldEnd::Crashed, NAMED, &|at| vec![crash(at)]),
+            (HoldEnd::RunEnded, NAMED, &|at| vec![silence(at)]),
         ];
-        for (end, ends_at) in ends {
+        for (end, named, ends_at) in ends {
             for over in [Duration::ZERO, Duration::from_millis(1)] {
                 let mut records = vec![
                     record(ms(0), ms(0), Some(1), term(1, 1, "follower", None)),
@@ -12737,8 +12743,9 @@ mod tests {
                 ];
                 records.extend(ends_at(from + bound + over));
                 let run = report(records, Vec::new());
-                let hold = run.install_holds()[0];
-                assert_eq!((hold.lasted(), hold.end), (bound + over, end));
+                let holds = run.install_holds();
+                assert_eq!(holds.len(), 1, "{holds:?}");
+                assert_eq!((holds[0].lasted(), holds[0].end), (bound + over, end));
                 let verdict = run.timers_fire();
                 if over.is_zero() {
                     assert_eq!(verdict, Ok(()), "{end:?}, within the bound");
@@ -12752,8 +12759,7 @@ mod tests {
                 }
                 // The check before names the cut holds, at any length, and none that ended.
                 let before = run.timer_gaps(TimerResets::WITHOUT_INSTALL_HOLD);
-                let cut = !matches!(end, HoldEnd::Switched | HoldEnd::Released);
-                assert_eq!(!before.is_empty(), cut, "{end:?}: {before:?}");
+                assert_eq!(!before.is_empty(), named, "{end:?}: {before:?}");
             }
         }
     }
@@ -12823,6 +12829,14 @@ mod tests {
         );
         assert_eq!(again_and_again(9, ELECTION_MIN).timers_fire(), Ok(()));
         assert_eq!(again_and_again(9, ELECTION_MIN).install_holds().len(), 9);
+        // And a node that never says that it lets the core go: one hold, whatever number it takes.
+        let mut records = vec![follower.clone()];
+        records.extend((0..9).map(|n| install_hold(ms(100 + 250 * n))));
+        records.push(silence(ms(2_350)));
+        let never_let_go = report(records, Vec::new());
+        let why = never_let_go.timers_fire().unwrap_err();
+        assert!(why.contains("for 2.25s and over 2s (RunEnded)"), "{why}");
+        assert_eq!(never_let_go.install_holds().len(), 1);
         // Each of them had its start all the same.
         assert_eq!(long.install_holds_have_their_start(), Ok(()));
     }

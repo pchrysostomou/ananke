@@ -45370,7 +45370,8 @@ window's end: the broken one above is named on each seed on which it was named b
 change under way at a retry. The correct system's sweep has met no such refusal in 10,000 seeds, and its
 1,000 traces are the same to the byte with the old asker and the new one. Seed 896 has to be looked at
 again in the change that draws moves. So has the bound: a correct move that lasts longer than the window
-fails the check, and how long a move takes after a fault has not been measured.
+fails the check. The sweep that is to move replicas has shown moves of up to 2.30 s ([run](https://github.com/pchrysostomou/ananke/actions/runs/51857357615)), which is
+longer. The change that draws moves has to settle that first.
 
 ### 2. A core that an install holds is asked for how long (#376)
 
@@ -45397,13 +45398,14 @@ it cannot stand, and the check leaves it out (D-091, D-134). That left two holes
    replica led when it was held says nothing more once a switch has replaced it.
 3. **A hold is asked for its own length.** One that lasts longer than ten maximum election timeouts, 2 s
    by its node's clock, fails the check. It does not matter what ends it: the switch, a release without
-   one, a second hold, the removal of the replica, a crash, or the end of the run.
+   one, the removal of the replica, a crash, or the end of the run.
 4. **Holds that follow each other at once count as one.** A node can give a hold up with nothing switched
    and take the next one of the same replica at once. A correct node does so where two leaders have each
    sent it a whole state: it keeps one stream for each sender, and gives the first up if its store has
    caught up meanwhile. A broken node could do it for ever, and each hold would be short. The core cannot
    stand for election in between, so holds with less than the minimum election timeout between them are
-   asked for their length together.
+   asked for their length together. So are two holds where the second begins and nothing says that the
+   first one ended. No correct node writes that, since it takes no second hold of a core that it holds.
 5. **`Report::timer_removal` has a reason for two more shapes.** This function says why a gap that shows
    when the records are read in the order in which they were written is none when they are read in the
    order in which they were decided. It had no answer where the gap shows at the first record of a switch,
@@ -45450,15 +45452,18 @@ reading for a second hold in one silence: it brought back none of the 11 ([run](
 correct node with two streams.
 
 **What holds it.** Traces written by hand: a hold of exactly the bound and one of a millisecond more, for
-each of five ends; holds that follow each other at once, of a correct node and of a broken one; a term
-that was decided as the hold began and written inside it; a replica that led when it was held; and the
-shapes of point 4. The sharded sweep asserts that every install that replaced a replica, and every
-release, ends a hold that began where that install was decided. Twelve changes were made against these
-tests, one at a time, and each fails the tests that it should ([run](https://github.com/pchrysostomou/ananke/actions/runs/51856167354)).
+each of four ends and for one that is taken again halfway; holds that follow each other at once, of a
+correct node and of two broken ones; a term that was decided as the hold began and written inside it; a
+replica that led when it was held; and the shapes of point 4. The sharded sweep asserts that every install
+that replaced a replica, and every release, ends a hold that began where that install was decided.
+Thirteen changes were made against these tests, one at a time, and each fails the tests that it should
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51856167354), RUN-AGAIN).
 
 **What is not covered.** A release without a switch gives the replica a fresh clock, as before (D-134). So
 a node that takes the hold again and again, and leaves the core the minimum election timeout in between
-each time, is not named by the length.
+each time, is not named by the length. And a hold's length counts the time in which its node stood still,
+which check 13 takes off. No sweep makes a server stand still today (#378). The change that does has to
+settle that, since a correct node could pass 2 s there.
 
 ### 3. A new voter is asked for by the answers that its leader had (#386)
 
