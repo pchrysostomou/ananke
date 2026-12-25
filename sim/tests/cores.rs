@@ -8,14 +8,15 @@
 //! seven hundred commits two entries at one index under the leader before D-212.
 //!
 //! - no schedule commits two entries at one index, serves a read that misses a commit, fails a
-//!   check that every trace is asked, or has a joint entry bring in a server whose loss is not
-//!   settled, or which has not been told so;
+//!   check that every trace is asked, leaves a confirmed read waiting, or has a joint entry go in
+//!   beside an open fence, or bring in a server that has not been told that its loss is settled or
+//!   that its leader knows not to have caught up;
 //! - a leader that counts a re-seeded follower at once ([`Variant::ReseededCountsAtOnce`], the
 //!   leader before D-212) is caught, and so is one that tells the follower before its fence is
 //!   committed ([`Variant::ReseededToldAtOnce`]);
 //! - a group that lost a minority of its stores commits again once its servers hear each
 //!   other: the fence leaves no group stuck. The changes of voters here keep their number. One
-//!   to fewer voters can stop a group, and has a directed schedule.
+//!   to fewer voters has a directed schedule.
 
 use std::ops::Range;
 

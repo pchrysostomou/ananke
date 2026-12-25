@@ -1336,12 +1336,16 @@ fn a_late_answer_of_a_lost_store_ends_no_round() {
         hears(&mut group, 4, Holds(7, target));
         group
     };
-    for before in ends {
-        assert!(run(Variant::Correct, before).takes_on(4), "{before:?}");
-    }
+    // Every row is asked before the test fails, so that its output shows each one that is wrong.
+    let stays_open = |before: &&&[Says]| !run(Variant::Correct, before).takes_on(4);
+    let kept: Vec<_> = ends.iter().filter(stays_open).collect();
+    let ended: Vec<_> = ends_none.iter().filter(|row| !stays_open(row)).collect();
+    assert!(
+        kept.is_empty() && ended.is_empty(),
+        "the round stays open after {kept:?}, and a late answer ends it after {ended:?}"
+    );
     for before in ends_none {
         let mut group = run(Variant::Correct, before);
-        assert!(!group.takes_on(4), "{before:?}");
         // The store that is there takes the no-op behind which the catch-up starts over.
         let last = group.cores[&s(1)].last_index();
         hears(&mut group, 4, Refuses(8));

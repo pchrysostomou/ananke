@@ -43761,18 +43761,24 @@ D-212 names four ways for a node to come to this.
 
 ### Which form of rule 3, and why
 
-Three forms were compared. All close the four ways of D-212.
+Three forms were compared, each on the same thirteen rows of answers and on the directed schedules of
+the cores ([51831889823](https://github.com/pchrysostomou/ananke/actions/runs/51831889823)). D-212's
+four ways differ in how the next store came about. To the leader they are one order of answers: it
+hears another store, whose answer has no mark, and then the late one. Each of the three forms closes
+that order.
 
 - **The narrower one**: only a success from another store than the last one takes the open round
-  back. It leaves a fifth way. The link from the learner holds two answers of the lost store, a
-  rejection and then the success. The leader hears the next store, then the late rejection, which
-  puts the lost store's number back, and then the late success, which comes from the store heard
-  last. The answer of a snapshot's install does the same as the rejection.
-- **The wider one**: each change of the number takes the round back, a change to 0 too. It closes all
-  five. In D-211's re-add with a late answer of the replica that was removed (`collection-held-success`)
-  it takes back a round in which nothing was lost.
-- **The one that was taken** is the wider one with the 0 read as above. It closes all five, and that
-  re-add stays as it is.
+  back. A late answer still ends the round after three of the rows. In the first the leader hears the
+  next store, then a late rejection of the lost one, which puts that store's number back, and then
+  its late success, which comes from the store heard last. In the second the answer of a snapshot's
+  install does what the rejection did. In the third the server has said that it has no store, and the
+  success is of the store before that. So this form was not taken. The first two take one late
+  message more than the four ways.
+- **The wider one**: each change of the number takes the round back, a change to 0 too. No late answer
+  ends a round. But it takes the round back after the answers of D-211's re-add as well: a late one of
+  the replica that was removed, one that says 0, and the install. Nothing was lost there.
+- **The one that was taken** is the wider one with the 0 read as above. No late answer ends a round,
+  and the round of that re-add goes on.
 
 ### What it costs
 
@@ -43803,6 +43809,9 @@ Three forms were compared. All close the four ways of D-212.
 - The random schedules of the cores ask check 13 now: a joint entry names no server that its leader
   knows to be short of the round's target. Their question about a joint entry asks for every open
   fence, and no longer for that of an arriving server alone.
+
+Eighteen breaks, one at a time, each fail the tests that they are about, beside two controls that
+pass ([51831214467](https://github.com/pchrysostomou/ananke/actions/runs/51831214467)).
 
 The three old behaviours are variants of the core: `ConfirmedReadWaitsForSuccess`,
 `JointEntryBesideAnOpenFence` and `LostStoreEndsTheOpenRound` (bits 34 to 36). Each is on in a run as
