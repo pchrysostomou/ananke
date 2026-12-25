@@ -921,7 +921,7 @@ pub struct DriverStats {
     /// Admins still asking.
     pub outstanding: u64,
     /// Operators of a move still at work. The liveness window does not wait for them: a range takes
-    /// a write while a replica of it moves, as at any other time.
+    /// a write while a replica of it moves, as at any other time. The run's end does.
     // D-NNN
     pub operating: u64,
 }
@@ -2212,6 +2212,13 @@ fn run_watched(
         advance(&mut sim, schedule.settle - held, &mut watch);
     } else {
         advance(&mut sim, schedule.settle, &mut watch);
+    }
+    // A move that is open here has part of its bound to come, and a run that ended now would say
+    // nothing of an operator that never says how its move ended. So the run goes on, its clients
+    // too, until each operator has finished or its time is up (D-NNN). The window above has closed.
+    let drain = (last_step + DRIVER_DRAIN).max(sim.now());
+    while watch.checks.stopped.is_none() && lock(&driver).operating > 0 && sim.now() < drain {
+        advance(&mut sim, SLICE, &mut watch);
     }
     let ended = sim.now();
     let records = sim.trace();

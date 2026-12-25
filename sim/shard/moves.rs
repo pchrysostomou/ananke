@@ -769,7 +769,15 @@ mod tests {
             said.contains("the move of range 2 from node 3 to node 4 began"),
             "{said}"
         );
-        // One voter of three cannot vote: the other two elect a leader.
+        // One voter of three cannot vote: the other two elect a leader. The run has a replica of
+        // the range, as every run of the sweep has. The rule on who can vote asks of no other range.
+        let leads = TraceEvent::RaftLeader {
+            server: 1,
+            range: 2,
+            term: 1,
+            last_index: 0,
+        };
+        report.checked.records.push(record(5, 1, leads));
         let refused = |server| TraceEvent::RaftReplicaRefused { server, range: 2 };
         report.checked.records.push(record(500, 1, refused(1)));
         assert!(report.moves_without_an_end().is_err());
