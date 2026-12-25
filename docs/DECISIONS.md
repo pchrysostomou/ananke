@@ -45019,13 +45019,17 @@ each sweep ([head](https://github.com/pchrysostomou/ananke/actions/runs/51854267
 | re-seed | 1,000 | 0 | 0 | 1.5 s, 1.5 s |
 | re-seed, node started again | 1,000 | 0 | 0 | 7.2 s, 7.2 s |
 | split of a replayed range | 1,000 | 0 | 0 | 1.0 s, 1.0 s |
+| split before a re-seed | 1,000 | 0 | 0 | 1.0 s, 1.0 s |
+| split after a re-seed | 1,000 | 0 | 0 | 1.0 s, 1.0 s |
 | quorum on the node | 1,000 | 0 | 0 | 0.05 s, 0.05 s |
 
 In one of the thousand runs of the node sweep a slot went although the stream's leader was still sending it: twice, on
-seed 80. Every range of that run that a snapshot was begun for was installed by its end. On seed 650 a leader had given its
-stream up and began it again later. OPEN: at the end of that run two ranges that had been answered have no install, and
-in the run before none; why. The sweeps do not show that a range comes back sooner. The case above does. Since runs move,
-`StuckSlotIsKept` stays in the set of faults that the as-found node has.
+seed 80. Every range of that run that a snapshot was begun for was installed by its end. On seed 650 a leader had given
+its stream up and began it again later. At the end of that run two ranges count as answered and not installed, and
+before the rule none did. Both were installed. A last `Waiting` went out 3.1 ms after the one install and 32 ms after the
+other, and the count read it as a new beginning. Both ranges apply entries afterwards
+([51856229831](https://github.com/pchrysostomou/ananke/actions/runs/51856229831)). The sweeps do not show that a range comes back sooner. The case above
+does. Since runs move, `StuckSlotIsKept` stays in the set of faults that the as-found node has.
 
 ### What is not covered
 
