@@ -18,7 +18,7 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-eight**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Seventeen are built:
+//!   rule with a reference, built by the stage §12 assigns it. Eighteen are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
@@ -31,7 +31,8 @@
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
 //!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166) and
 //!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
-//!   [`RangeVariant::SplitNotAtomicWithDescriptor`] (a split's apply, D-181), and three that
+//!   [`RangeVariant::SplitNotAtomicWithDescriptor`] (a split's apply, D-181),
+//!   [`RangeVariant::SplitCreatesRightOnNonVoter`] (the same on a learner, D-NNN), and three that
 //!   break D-211's rules for collection, [`RangeVariant::LeaseAnswersACollector`],
 //!   [`RangeVariant::ReturnsBelowRemoval`] and
 //!   [`RangeVariant::ReturnsInTheStreamsTerm`]. The
@@ -92,6 +93,7 @@
 // D-214: a split's apply as built, on a node that holds the right half or a part of it.
 // D-209, D-210: the `meta` task and its two commands as they were.
 // D-167: `RemovalNotDurable`, §10's variant for a collection's deletion.
+// D-NNN: `SplitCreatesRightOnNonVoter`, §10's variant for a split on a learner.
 // D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
 
 use std::fmt;
@@ -412,6 +414,12 @@ pub enum RangeVariant {
     /// applied index, and check 8 at the right half that is not there.
     // D-181
     SplitNotAtomicWithDescriptor,
+    /// Every replica that applies a split makes the right half, also one that is no voter of the
+    /// parent's configuration there (SHARD.md §5, Q23). The correct node makes it on a voter
+    /// alone, and on a learner deletes the right half's keys. The learner of this variant holds a
+    /// replica that no configuration names. Its bit is the one that was kept for it.
+    // D-NNN
+    SplitCreatesRightOnNonVoter,
 }
 
 impl RangeVariant {
@@ -450,6 +458,7 @@ impl RangeVariant {
         RangeVariant::StartIgnoresAddresses,
         RangeVariant::LeaderTrustsItsFile,
         RangeVariant::SplitNotAtomicWithDescriptor,
+        RangeVariant::SplitCreatesRightOnNonVoter,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -522,6 +531,8 @@ impl RangeVariant {
             // Bit 34 is left to a branch that this tree does not carry.
             // D-181: a split's apply in two batches.
             RangeVariant::SplitNotAtomicWithDescriptor => 1 << 35,
+            // D-NNN
+            RangeVariant::SplitCreatesRightOnNonVoter => 1 << 23,
         }
     }
 
@@ -547,7 +558,8 @@ impl RangeVariant {
             | RangeVariant::ReturnsBelowRemoval
             | RangeVariant::ReturnsInTheStreamsTerm
             | RangeVariant::RemovalNotDurable
-            | RangeVariant::SplitNotAtomicWithDescriptor => true,
+            | RangeVariant::SplitNotAtomicWithDescriptor
+            | RangeVariant::SplitCreatesRightOnNonVoter => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -604,6 +616,7 @@ impl RangeVariant {
             RangeVariant::StartIgnoresAddresses => "StartIgnoresAddresses",
             RangeVariant::LeaderTrustsItsFile => "LeaderTrustsItsFile",
             RangeVariant::SplitNotAtomicWithDescriptor => "SplitNotAtomicWithDescriptor",
+            RangeVariant::SplitCreatesRightOnNonVoter => "SplitCreatesRightOnNonVoter",
         }
     }
 }
@@ -749,7 +762,7 @@ mod tests {
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, and D-223's three for a voter's address,
         // none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 33);
+        assert_eq!(RangeVariant::BUGS.len(), 34);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -762,7 +775,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 17, "§10's seventeen built so far");
+        assert_eq!(counted, 18, "§10's eighteen built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's

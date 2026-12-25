@@ -3118,7 +3118,14 @@ impl<E: Environment> ServerApplier<E> {
             voters: config.voters.clone(),
             state: RangeState::Live,
         };
-        let makes = !right_is_here && !right_was_left && config.voters.contains(&self.id);
+        // Only a voter of the parent makes R. `SplitCreatesRightOnNonVoter` makes it on every
+        // replica that applies the split.
+        // D-NNN: §10's variant for the rule.
+        let is_voter = config.voters.contains(&self.id)
+            || self
+                .range_variants
+                .contains(RangeVariant::SplitCreatesRightOnNonVoter);
+        let makes = !right_is_here && !right_was_left && is_voter;
         // R's incarnation, from the node's generator and never from R's stream
         // (Q26); `IncarnationPerRangeStream` draws it from the stream.
         // PROPOSED(D-108): the instrument read from the range layer's set.

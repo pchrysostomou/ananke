@@ -11742,3 +11742,86 @@ fn both_ways(traffic: impl Iterator<Item = (usize, usize)>) -> usize {
         .filter(|(dropped, delivered)| *dropped > 0 && *delivered > 0)
         .count()
 }
+
+use ananke_sim::r#move::replaying::{Did, ReplayedSplit, replay_a_split};
+
+/// What check 8 says of node 4's right half in `run`, up to the reference: node 4 was no voter of
+/// X at the split.
+// D-NNN
+fn made_by_no_voter(run: &ReplayedSplit) -> Result<String, String> {
+    let learner = run.learner()?;
+    Ok(format!(
+        "one owner per key: node 4 made right half {} at range {FIRST_RANGE}'s split at index {}, \
+         where the voters of range {FIRST_RANGE} were [1, 2, 3] (",
+        learner.right, learner.split
+    ))
+}
+
+/// A move of X just after X has split (`sim/move.rs`): node 4 is fed a checkpoint from before the
+/// split and applies the split, at whose index it is no voter yet. The correct node deletes the
+/// right half's keys there and makes no replica, and passes every check. The range layer's folds
+/// are compared one by one too, on [`range_folds_compared`]'s seeds, and none is in violation.
+// D-NNN
+#[test]
+fn a_learner_that_replays_a_split_deletes_the_right_half_and_makes_none() {
+    let (seeds, compared) = (seeds(), range_folds_compared());
+    let outcomes = sweep(seeds, |seed| -> Result<IncomingJudged, String> {
+        let run = replay_a_split(seed, RangeVariants::correct());
+        let incoming = run.check()?;
+        let learner = run.learner()?;
+        let right = Did {
+            deleted: true,
+            made: false,
+        };
+        if learner.did != right || incoming.voters != 1 {
+            return Err(format!("seed {seed}: node 4: {learner:?}, and {incoming}"));
+        }
+        if seed < compared {
+            let system = "the correct node on a replayed split";
+            compare_moves_folds(system, (seed, &run.records), None)?;
+        }
+        Ok(incoming)
+    });
+    let mut incoming = IncomingJudged::default();
+    for outcome in outcomes {
+        incoming += outcome.unwrap_or_else(|why| panic!("{why}"));
+    }
+    println!("move, the replayed split: {seeds} seeds, node 4 made no right half; {incoming}");
+}
+
+/// Check 8's clause on a node that is no voter, against `SplitCreatesRightOnNonVoter` (SHARD.md
+/// §10, §12) on the same run: node 4 makes the right half and deletes nothing. The clause is the
+/// first violation of the run on every seed, and on [`range_folds_compared`]'s seeds the only fold
+/// of the range layer in violation.
+// D-NNN
+#[test]
+fn a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8() {
+    let (seeds, compared) = (high_rate_share(), range_folds_compared());
+    let variant = RangeVariants::of(&[RangeVariant::SplitCreatesRightOnNonVoter]);
+    let outcomes = sweep(seeds, |seed| -> Result<(), String> {
+        let system = "SplitCreatesRightOnNonVoter";
+        let run = replay_a_split(seed, variant);
+        let learner = run.learner()?;
+        let wrong = Did {
+            deleted: false,
+            made: true,
+        };
+        let caught = format!("seed {seed}: {}", made_by_no_voter(&run)?);
+        let said = run.check().map(|_| ());
+        let words = match &said {
+            Err(why) if learner.did == wrong && why.starts_with(&caught) => {
+                why.trim_start_matches(&format!("seed {seed}: ")).to_owned()
+            }
+            _ => return Err(format!("seed {seed}: {system}: {learner:?}, and {said:?}")),
+        };
+        if seed < compared {
+            let tripped = Some((Fold::NonVoterSplit, words.as_str()));
+            compare_moves_folds(system, (seed, &run.records), tripped)?;
+        }
+        Ok(())
+    });
+    if let Err(violation) = verdict(&outcomes) {
+        panic!("{violation}");
+    }
+    println!("move, the replayed split: {seeds} seeds, the variant caught by check 8 on every one");
+}
