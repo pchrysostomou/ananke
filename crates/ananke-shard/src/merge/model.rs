@@ -9,20 +9,25 @@
 //!
 //! **Two kinds of steps.** *Progress* is what the system does by itself: elect, commit, ask, install,
 //! collect, catch up, come back up. *Trouble* is what the setting's budget pays for: an office lost, a
-//! replica that applies late, a node down or with its store lost, a copy of a command, an operator's
-//! request. A wait's bound may pass at any moment, since no safety rests on it.
+//! replica that applies late, a node down for a time or for good or with its store lost, a snapshot from
+//! before the last state of its range, a copy of a command, an operator's request. A wait's bound may pass at any moment, since no safety rests on it.
 //!
 //! **What is asked.** In every state, that no harm of the first half of [`Harm`] has happened. And
 //! wherever no progress is left, which is called a *rest*, that every range has a leader, all its voters
 //! and its place in meta, and that nothing is frozen or left over. From each state some progress leads
 //! to a rest, so nothing goes round for ever.
 //!
+//! **A node that lost its store** gets every range back by a snapshot, through a placeholder that gives no
+//! vote and answers for nothing (D-225). The snapshot can be older than a merge, whose entry then comes by
+//! the log.
+//!
 //! **What bounds it.** The budget and the short lists of a [`Setting`]. Not in it: time, reads and
-//! writes of keys, the marks (D-211), the holds and the installs that cross (D-220), quarantine
+//! writes of keys, the holds and the installs that cross (D-220), quarantine
 //! (D-035, D-212), and a leader that still acts after a new one was elected. What such a leader can do is
 //! covered where it matters: its messages can come late, and its entries can come back.
 
 use std::collections::VecDeque;
+use std::fmt;
 
 use super::*;
 
@@ -436,6 +441,9 @@ enum Harm {
     VoterDeleted,
     /// A node that lost no data cannot apply a `Merge`.
     NeedlessStall,
+    /// A split finds a replica in the place of its right half (D-214). That does no harm by itself. D-225
+    /// says that no node comes to it, and asks whether a merge changes that.
+    SplitFindsHalf,
     FrozenForGood,
     MergingForGood,
     NoLeader,
@@ -447,7 +455,7 @@ enum Harm {
     WrongInMeta,
 }
 
-const HARMS: [Harm; 15] = [
+const HARMS: [Harm; 16] = [
     Harm::DifferentVoters,
     Harm::LostWrites,
     Harm::GenerationNotAbove,
@@ -456,6 +464,7 @@ const HARMS: [Harm; 15] = [
     Harm::TwoOnOneNode,
     Harm::VoterDeleted,
     Harm::NeedlessStall,
+    Harm::SplitFindsHalf,
     Harm::FrozenForGood,
     Harm::MergingForGood,
     Harm::NoLeader,
@@ -477,6 +486,35 @@ struct Budget {
     requests: u8,
     splits: u8,
     changes: u8,
+    /// Snapshots from before the last state of their range.
+    old: u8,
+    /// Nodes that go down and never come back.
+    dead: u8,
+}
+
+impl fmt::Display for Budget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let offices = "KLRNO".chars().zip(self.offices);
+        let offices = offices.map(|(range, count)| (count, format!("offices of {range}")));
+        let rest = [
+            (self.slow, "late"),
+            (self.down, "down"),
+            (self.lost, "stores lost"),
+            (self.copies, "copies"),
+            (self.requests, "requests"),
+            (self.splits, "splits"),
+            (self.changes, "changes"),
+            (self.old, "old snapshots"),
+            (self.dead, "dead"),
+        ];
+        let rest = rest.map(|(count, name)| (count, name.to_owned()));
+        let some: Vec<String> = offices
+            .chain(rest)
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, name)| format!("{count} {name}"))
+            .collect();
+        f.write_str(&some.join(", "))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -486,6 +524,11 @@ struct World {
     up: u8,
     /// The nodes that lost their store once.
     lost: u8,
+    /// The nodes that never come back.
+    dead: u8,
+    /// Below which generation a node takes no state of a range it has removed; all ones: none at all
+    /// (D-211). Only an old snapshot can come from below.
+    marks: [[u8; RANGES]; NODES],
     /// For each piece of the keys, the range that meta names and its generation.
     meta: [(u8, u8); SEGMENTS],
     left: Budget,
@@ -528,6 +571,9 @@ enum Step {
     Lose(usize),
     Slow(usize, usize),
     Down(usize),
+    Die(usize),
+    /// The node takes a snapshot of the range as it was at this index.
+    Old(usize, usize, u8),
 }
 
 /// What a run may do beyond the budget: the operator's requests by name.
@@ -540,7 +586,9 @@ struct Setting {
     changes: &'static [(usize, u8)],
     /// The replicas that may apply late, by range and mask of nodes.
     slow: &'static [(usize, u8)],
+    /// The nodes that may go down, and those that may do so for good.
     down: u8,
+    dead: u8,
     /// Whether a tail that an election cut can come back.
     forks: bool,
 }
@@ -584,6 +632,8 @@ impl World {
             replicas: [[ABSENT; RANGES]; NODES],
             up: bit(NODES) - 1,
             lost: 0,
+            dead: 0,
+            marks: [[0; RANGES]; NODES],
             meta: [(NONE, 0); SEGMENTS],
             left,
             harms: 0,
@@ -683,8 +733,10 @@ impl World {
         }
     }
 
-    fn drop_replica(&mut self, node: usize, range: usize) {
+    /// The node's replica ends. `mark` is what it takes back from now on: [`NONE`] is nothing.
+    fn drop_replica(&mut self, node: usize, range: usize, mark: u8) {
         self.replicas[node][range] = ABSENT;
+        self.marks[node][range] = mark;
         if usize::from(self.groups[range].leader) == node {
             self.unseat(range);
         }
@@ -745,9 +797,8 @@ impl World {
         let before = group.now();
         let (old, new) = group.config(index);
         let at = Configuration {
-            voters: servers(old),
             new_voters: (new != 0).then(|| servers(new)),
-            learners: Vec::new(),
+            ..Configuration::of(&servers(old))
         };
         let left = before.desc.real();
         let mut after = before;
@@ -796,7 +847,7 @@ impl World {
                 let entry = Merge {
                     right: right.real(),
                     begun: begun.into(),
-                    index: f.into(),
+                    right_index: f.into(),
                 };
                 match merge(&left, &at, &entry, rules) {
                     MergeEffect::Nothing => {}
@@ -924,7 +975,7 @@ impl World {
                 let entry = Merge {
                     right: right.real(),
                     begun: begun.into(),
-                    index: f.into(),
+                    right_index: f.into(),
                 };
                 let taken = usize::from(right.range);
                 let held = self.held(node);
@@ -941,10 +992,10 @@ impl World {
                     }
                     return;
                 }
-                if !here.is_some_and(|held| held.initialised && held.applied >= entry.index) {
+                if !here.is_some_and(|held| held.initialised && held.applied >= entry.right_index) {
                     self.harm(Harm::LostWrites);
                 }
-                self.drop_replica(node, taken);
+                self.drop_replica(node, taken, NONE);
             }
             Entry::Split { right, .. } if after.end != before.end => {
                 let half = usize::from(right);
@@ -960,10 +1011,11 @@ impl World {
                         || desc.end <= born.start
                         || born.end <= desc.start
                 });
-                if free
-                    && born.voters & bit(node) != 0
-                    && matches!(has, Kind::Absent | Kind::Placeholder)
-                {
+                let free = free && matches!(has, Kind::Absent | Kind::Placeholder);
+                if !free {
+                    self.harm(Harm::SplitFindsHalf);
+                }
+                if free && born.voters & bit(node) != 0 {
                     let kind = if self.groups[half].committed == 0 {
                         Kind::Eager
                     } else {
@@ -1025,7 +1077,7 @@ impl World {
             self.asks(range, model, out);
             self.coordinates(range, model, out);
         }
-        for node in nodes(!self.up) {
+        for node in nodes(!self.up & !self.dead) {
             self.returns(node, out);
         }
     }
@@ -1153,14 +1205,7 @@ impl World {
             }
             if let Ok(ended) = replaced(&incoming, &self.held(node), model.rules) {
                 let mut world = *self;
-                for other in ended {
-                    world.drop_replica(node, usize::from(small(other.get())));
-                }
-                world.replicas[node][range] = Replica {
-                    kind: Kind::Eager,
-                    applied: group.committed,
-                };
-                world.check_node(node);
+                world.takes(node, range, group.committed, &ended);
                 out.push((Step::Install(range, node), world));
             }
         }
@@ -1176,9 +1221,21 @@ impl World {
                 continue;
             }
             let own = self.state_on(node, range).desc;
-            let named = usize::from(self.meta[usize::from(own.start)].0);
+            let group = &self.groups[range];
+            let (old, new) = group.config(group.len);
+            // A collector asks by its own start key. A frozen range that has a leader asks as one.
+            let silent = group.leader == NONE || (old | new | group.change) & bit(node) == 0;
+            let mut keys = vec![own.start];
+            if !silent {
+                keys.extend(keys_to_ask(&own.real(), rules).iter().map(|key| key[0]));
+            }
+            let own_key = silent
+                || matches!(own.state, State::Frozen { .. } if rules.hold(Rule::AskByOwnStart));
             for other in 0..RANGES {
-                if !self.groups[other].born || (other != named && rules.hold(Rule::ProofCovers)) {
+                let names = |key: &u8| usize::from(self.meta[usize::from(*key)].0) == other;
+                let asked =
+                    names(&own.start) && (own_key || other == range) || keys[1..].iter().any(names);
+                if !self.groups[other].born || (!asked && rules.hold(Rule::ProofCovers)) {
                     continue;
                 }
                 let Some((_, answer)) = self.led(other) else {
@@ -1193,15 +1250,13 @@ impl World {
                 let proof = if other == range {
                     answer.desc.voters & bit(node) == 0 && answer.desc.generation >= own.generation
                 } else {
-                    let silent = self.groups[range].leader == NONE;
-                    (silent || rules.hold(Rule::AskByOwnStart))
-                        && second_proof(
-                            ServerId(node as u64),
-                            &own.real(),
-                            &answer.desc.real(),
-                            &self.held(node),
-                            rules,
-                        )
+                    second_proof(
+                        ServerId(node as u64),
+                        &own.real(),
+                        &answer.desc.real(),
+                        &self.held(node),
+                        rules,
+                    )
                 };
                 if proof {
                     let mut world = *self;
@@ -1210,7 +1265,12 @@ impl World {
                     if !group.ended && (old | new) & bit(node) != 0 {
                         world.harm(Harm::VoterDeleted);
                     }
-                    world.drop_replica(node, range);
+                    let mark = if other == range {
+                        answer.desc.generation
+                    } else {
+                        NONE
+                    };
+                    world.drop_replica(node, range, mark);
                     out.push((Step::Collect(range, node, other), world));
                 }
             }
@@ -1404,7 +1464,7 @@ impl World {
                 world.groups[range].push(Entry::Merge {
                     right: Desc::of(&merge.right),
                     begun: small(merge.begun),
-                    index: small(merge.index),
+                    index: small(merge.right_index),
                 });
                 Step::Propose(range)
             }
@@ -1714,22 +1774,97 @@ impl World {
                 }
             }
         }
-        for node in nodes(setting.down & self.up) {
-            if self.left.down > 0 {
-                let mut world = *self;
+        for node in nodes(self.up) {
+            if self.left.down > 0 && setting.down & bit(node) != 0 {
+                let mut world = self.without(node);
                 world.left.down -= 1;
-                world.up &= !bit(node);
-                for range in 0..RANGES {
-                    if world.replicas[node][range].kind == Kind::Eager {
-                        world.replicas[node][range].kind = Kind::Slow;
-                    }
-                    if usize::from(world.groups[range].leader) == node {
-                        world.unseat(range);
-                    }
-                }
                 out.push((Step::Down(node), world));
             }
+            if self.left.dead > 0 && setting.dead & bit(node) != 0 {
+                let mut world = self.without(node);
+                world.left.dead -= 1;
+                world.dead |= bit(node);
+                out.push((Step::Die(node), world));
+            }
         }
+        if self.left.old > 0 {
+            for range in 0..RANGES {
+                self.old_snapshots(range, model, out);
+            }
+        }
+    }
+
+    /// The same without a node that has gone down.
+    fn without(&self, node: usize) -> Self {
+        let mut world = *self;
+        world.up &= !bit(node);
+        for range in 0..RANGES {
+            if world.replicas[node][range].kind == Kind::Eager {
+                world.replicas[node][range].kind = Kind::Slow;
+            }
+            if usize::from(world.groups[range].leader) == node {
+                world.unseat(range);
+            }
+        }
+        world
+    }
+
+    /// A snapshot that was taken earlier comes in now: one that was on its way, or one that the leader
+    /// kept. Then the log follows. [`World::feeds`] has the ones that are taken now.
+    fn old_snapshots(&self, range: usize, model: &Model, out: &mut Vec<(Step, World)>) {
+        let group = &self.groups[range];
+        if !group.born {
+            return;
+        }
+        let ends = |index: u8| group.at[usize::from(index)].desc.end;
+        let merged = (1..=group.committed).rfind(|index| ends(*index) > ends(index - 1));
+        for index in 1..group.committed {
+            let state = group.at[usize::from(index)];
+            if state == group.at[usize::from(index) + 1] {
+                continue;
+            }
+            let (old, new) = group.config(index);
+            let mut to = old | new;
+            if may_send(index.into(), merged.map(u64::from), model.rules) {
+                for later in index..=group.len {
+                    let (old, new) = group.config(later);
+                    to |= old | new;
+                }
+                to |= group.change;
+            }
+            for node in nodes(self.up & to) {
+                let replica = self.replicas[node][range];
+                let wants = match replica.kind {
+                    Kind::Eager | Kind::Slow => false,
+                    Kind::Absent | Kind::Placeholder => true,
+                    Kind::Behind | Kind::Stalled => replica.applied < index,
+                };
+                let mark = self.marks[node][range];
+                if !wants || mark == NONE || state.desc.generation < mark {
+                    continue;
+                }
+                let held = self.held(node);
+                if let Ok(ended) = replaced(&state.desc.real(), &held, model.rules) {
+                    let mut world = *self;
+                    world.left.old -= 1;
+                    world.takes(node, range, index, &ended);
+                    world.replicas[node][range].kind = Kind::Slow;
+                    out.push((Step::Old(range, node, index), world));
+                }
+            }
+        }
+    }
+
+    /// The node installs the range as it was at `index`, over the replicas that this ends.
+    fn takes(&mut self, node: usize, range: usize, index: u8, ended: &[RangeId]) {
+        for other in ended {
+            self.drop_replica(node, usize::from(small(other.get())), NONE);
+        }
+        self.replicas[node][range] = Replica {
+            kind: Kind::Eager,
+            applied: index,
+        };
+        self.check_node(node);
     }
 
     fn begin_pending(&self, range: usize) -> bool {
@@ -1784,7 +1919,7 @@ impl World {
         for range in 0..RANGES {
             let group = self.groups[range];
             let (old, new) = group.config(group.len);
-            for node in 0..NODES {
+            for node in nodes(!self.dead) {
                 let kind = self.replicas[node][range].kind;
                 let holds = !matches!(kind, Kind::Absent | Kind::Placeholder);
                 if group.born && holds && (group.ended || (old | new) & bit(node) == 0) {
@@ -1795,13 +1930,14 @@ impl World {
                     self.harm(Harm::NeverInstalled);
                 }
             }
-            if !group.born || group.ended {
+            // Without a majority of its nodes a range owes nothing.
+            if !group.born || group.ended || !quorum((old, new), !self.dead) {
                 continue;
             }
             if group.leader == NONE {
                 self.harm(Harm::NoLeader);
             }
-            if group.changing() {
+            if group.changing() && group.change & self.dead == 0 {
                 self.harm(Harm::MoveNeverEnds);
             }
             let desc = group.now().desc;
@@ -1866,12 +2002,22 @@ impl World {
         out.extend([
             self.up,
             self.lost,
+            self.dead,
             left.slow,
             left.down,
             left.lost,
             left.copies,
         ]);
-        out.extend([left.requests, left.splits, left.changes]);
+        out.extend([
+            left.requests,
+            left.splits,
+            left.changes,
+            left.old,
+            left.dead,
+        ]);
+        if left.old > 0 {
+            out.extend(self.marks.iter().flatten());
+        }
         out.extend(left.offices);
     }
 }
@@ -1953,6 +2099,46 @@ struct Run {
     rests: usize,
     /// The first state with a harm: its harms, and the steps to it.
     found: Option<(Vec<Harm>, Vec<Step>)>,
+}
+
+impl Setting {
+    /// The same setting from the state after these steps, with `left` to spend from there. The steps are
+    /// taken with every rule, so the state is one that the system can come to.
+    fn after(mut self, way: &[Step], left: Budget) -> Self {
+        let model = Model {
+            rules: Rules::ALL,
+            setting: self,
+        };
+        let mut world = self.start;
+        world.left = Budget {
+            offices: [9; RANGES],
+            slow: 9,
+            down: 9,
+            lost: 9,
+            copies: 9,
+            requests: 9,
+            splits: 9,
+            changes: 9,
+            old: 9,
+            dead: 0,
+        };
+        for (place, step) in way.iter().enumerate() {
+            let mut steps = Vec::new();
+            world.progress(&model, &mut steps);
+            world.trouble(&model, &mut steps);
+            let known: Vec<Step> = steps.iter().map(|(step, _)| *step).collect();
+            let next = steps.into_iter().find(|(other, _)| other == step);
+            let name = self.name;
+            let Some((_, next)) = next else {
+                panic!("{name}: step {place}, {step:?}, is none of {known:?}");
+            };
+            assert_eq!(next.harms, 0, "{name}: step {place}, {step:?}, does harm");
+            world = next;
+        }
+        world.left = left;
+        self.start = world;
+        self
+    }
 }
 
 impl Model {

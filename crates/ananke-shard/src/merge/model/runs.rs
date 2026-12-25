@@ -1,4 +1,8 @@
 //! The settings, and what each run of them has to show.
+//!
+//! The small settings run at every tier. The largest run where a tier has a thousand seeds or more, since
+//! those tiers build optimized: [`at_night`]. A setting can begin in the middle, by the steps that lead
+//! there from its first state.
 
 use super::*;
 
@@ -25,6 +29,7 @@ fn one_merge([left, right, slow, copies, splits]: [u8; 5]) -> Setting {
         changes: &[],
         slow: &[(L, 0b011), (R, 0b101)],
         down: 0,
+        dead: 0,
         forks: false,
     }
 }
@@ -47,6 +52,7 @@ fn voters_change(forks: bool) -> Setting {
         changes: &[(R, 0b1011), (R, 0b11001)],
         slow: &[],
         down: 0,
+        dead: 0,
         forks,
     }
 }
@@ -65,10 +71,11 @@ fn left_behind(lost: u8, changes: u8) -> Setting {
         name: "a node left behind",
         start: World::new(&TWO, left),
         merges: &[(L, R)],
-        splits: &[(L, 3), (L, 4)],
+        splits: &[(L, 3), (L, 4), (L, 5)],
         changes: &[(L, 0b1011)],
         slow: &[],
         down: 0b100,
+        dead: 0,
         forks: false,
     }
 }
@@ -91,6 +98,7 @@ fn records() -> Setting {
         changes: &[],
         slow: &[],
         down: 0,
+        dead: 0,
         forks: false,
     }
 }
@@ -112,34 +120,238 @@ fn split_after_it() -> Setting {
         changes: &[(N, 0b1011)],
         slow: &[(L, 0b100)],
         down: 0,
+        dead: 0,
         forks: false,
     }
 }
 
+/// L asks for the merge of R, and R freezes. L has read R and has proposed `Merge`.
+const UP_TO_MERGE: [Step; 8] = [
+    Step::Request(L, R),
+    Step::Commit(L, 2),
+    Step::Send(L, true),
+    Step::Commit(R, 2),
+    Step::LookFreeze(L),
+    Step::LookChange(L),
+    Step::Answer(L),
+    Step::Propose(L),
+];
+
+/// L moves from nodes 0 to 2 onto the nodes 0, 3 and 4.
+const L_MOVES: [Step; 6] = [
+    Step::Change(L, 0b11001),
+    Step::Install(L, 3),
+    Step::Install(L, 4),
+    Step::Joint(L),
+    Step::Commit(L, 4),
+    Step::Commit(L, 5),
+];
+
+fn way(parts: &[&[Step]]) -> Vec<Step> {
+    parts.concat()
+}
+
+/// K and L have each had an attempt with the same `h`. K's was given up, so K has a record of it. L's
+/// merged. Nodes 1 and 2 left L's voters before they had come to `m`, and are still a majority of R's.
+/// Then K may take L in.
+fn an_heir_with_a_record_of_its_own(offices: [u8; RANGES]) -> Setting {
+    let ranges = [(K, (0, 2), 1, 0b111, 0), TWO[0], TWO[1]];
+    let gives_up = [
+        Step::Request(K, L),
+        Step::Commit(K, 2),
+        Step::Lose(K),
+        Step::Elect(K, 0, 2, false),
+        Step::Commit(K, 3),
+        Step::GiveUp(K),
+        Step::Commit(K, 4),
+    ];
+    let late = [Step::Slow(L, 1), Step::Slow(L, 2), Step::Commit(L, 3)];
+    let k_moves = [
+        Step::Change(K, 0b11001),
+        Step::Install(K, 3),
+        Step::Install(K, 4),
+        Step::Joint(K),
+        Step::Commit(K, 5),
+        Step::Commit(K, 6),
+    ];
+    let left = Budget {
+        offices,
+        requests: 1,
+        ..Budget::default()
+    };
+    Setting {
+        name: "an heir of L with a record of its own",
+        start: World::new(&ranges, Budget::default()),
+        changes: &[(K, 0b11001), (L, 0b11001)],
+        slow: &[(L, 0b110)],
+        ..records()
+    }
+    .after(
+        &way(&[&gives_up, &UP_TO_MERGE, &late, &L_MOVES, &k_moves]),
+        left,
+    )
+}
+
+/// The same two nodes have a majority of R after the merge, and L is split.
+fn a_majority_of_r_is_left(splits: &'static [(usize, u8)], offices: [u8; RANGES]) -> Setting {
+    let late = [Step::Slow(L, 1), Step::Slow(L, 2), Step::Commit(L, 3)];
+    let left = Budget {
+        offices,
+        splits: 1,
+        ..Budget::default()
+    };
+    Setting {
+        name: "a majority of R left behind",
+        splits,
+        changes: &[(L, 0b11001)],
+        slow: &[(L, 0b110)],
+        ..split_after_it()
+    }
+    .after(&way(&[&UP_TO_MERGE, &late, &L_MOVES]), left)
+}
+
+/// Node 2 is cut off after `f`. L has merged R and moved off that node. K may take L in and move onto it.
+fn an_heir_moves_onto_the_node(offices: [u8; RANGES]) -> Setting {
+    let ranges = [(K, (0, 2), 1, 0b1011, 0), TWO[0], TWO[1]];
+    let cut_off = [
+        Step::Down(2),
+        Step::Commit(L, 3),
+        Step::Change(L, 0b1011),
+        Step::Install(L, 3),
+        Step::Joint(L),
+        Step::Commit(L, 4),
+        Step::Commit(L, 5),
+    ];
+    let left = Budget {
+        offices,
+        requests: 1,
+        changes: 1,
+        ..Budget::default()
+    };
+    Setting {
+        name: "an heir of L moves onto a node left behind",
+        start: World::new(&ranges, Budget::default()),
+        splits: &[],
+        changes: &[(L, 0b1011), (K, 0b111)],
+        down: 0b100,
+        ..records()
+    }
+    .after(&way(&[&UP_TO_MERGE, &cut_off]), left)
+}
+
+/// L has given an attempt up, and its coordinator lost office before it could unfreeze R. Then K may take
+/// L in, move and be split, in any order.
+fn the_record_moves(changes: u8, splits: u8) -> Setting {
+    let ranges = [(K, (0, 2), 1, 0b111, 0), TWO[0], TWO[1]];
+    let gives_up = [
+        Step::Request(L, R),
+        Step::Commit(L, 2),
+        Step::Send(L, true),
+        Step::Commit(R, 2),
+        Step::Lose(L),
+        Step::Elect(L, 0, 2, false),
+        Step::Commit(L, 3),
+        Step::GiveUp(L),
+        Step::Commit(L, 4),
+        Step::Lose(L),
+    ];
+    let left = Budget {
+        requests: 1,
+        splits,
+        changes,
+        ..Budget::default()
+    };
+    Setting {
+        name: "the record of L goes along",
+        start: World::new(&ranges, Budget::default()),
+        changes: &[(K, 0b1011)],
+        ..records()
+    }
+    .after(&gives_up, left)
+}
+
+/// All have applied `f`, and `Merge` is proposed. Node 2 loses its store. Snapshots of L from below `m`
+/// and of R from below `f` can come back to it, while L is split at `k`, below it or above it.
+fn both_come_back_from_below(splits: u8, old: u8) -> Setting {
+    let left = Budget {
+        down: 1,
+        lost: 1,
+        splits,
+        old,
+        ..Budget::default()
+    };
+    Setting {
+        name: "a store lost before the merge applies",
+        ..left_behind(1, 0)
+    }
+    .after(&UP_TO_MERGE, left)
+}
+
+/// L has merged R. It moves onto a node that never had R, and an old snapshot of it may go there.
+fn l_moves_after_the_merge() -> Setting {
+    let left = Budget {
+        changes: 1,
+        old: 1,
+        ..Budget::default()
+    };
+    Setting {
+        name: "a move of L after the merge",
+        ..left_behind(0, 1)
+    }
+    .after(&way(&[&UP_TO_MERGE, &[Step::Commit(L, 3)]]), left)
+}
+
+/// As [`split_after_it`], from `Merge` on, and one node may go down for good.
+fn a_node_dies_after_it() -> Setting {
+    let left = Budget {
+        slow: 1,
+        splits: 1,
+        changes: 1,
+        dead: 1,
+        ..Budget::default()
+    };
+    Setting {
+        name: "a split after the merge, and a node that dies",
+        dead: 0b001,
+        ..split_after_it()
+    }
+    .after(&UP_TO_MERGE, left)
+}
+
+/// Whether this tier has a thousand seeds or more. The nightly has, in both of its tiers, and builds its
+/// tests optimized.
+fn at_night() -> bool {
+    std::env::var("ANANKE_SEEDS")
+        .is_ok_and(|seeds| seeds.parse().is_ok_and(|seeds: u64| seeds >= 1_000))
+}
+
 /// The rules leave no harm in any order.
 fn holds(setting: Setting, rules: Rules) {
-    let name = setting.name;
+    let name = format!("{} ({})", setting.name, setting.start.left);
     let run = Model { rules, setting }.run(None);
-    println!(
-        "{name}: {} states, {} rests, {:?}",
-        run.states, run.rests, run.found
-    );
+    println!("{name}: {} states, {} rests", run.states, run.rests);
     assert!(run.found.is_none(), "{name}: {:?}", run.found);
+}
+
+/// The same, where only a tier that builds optimized has the time.
+fn holds_at_night(setting: Setting, rules: Rules) {
+    if at_night() {
+        holds(setting, rules);
+    }
+}
+
+/// Without `rules` there is an order that ends in `harm`.
+fn finds(setting: Setting, rules: Rules, harm: Harm) {
+    let name = format!("{} ({})", setting.name, setting.start.left);
+    let run = Model { rules, setting }.run(Some(harm));
+    println!("{name}, {harm:?}: {} states, {:?}", run.states, run.found);
+    assert!(run.found.is_some(), "{name}: no {harm:?}");
 }
 
 /// Without `rule` there is an order that ends in `harm`.
 fn shows(setting: Setting, rule: Rule, harm: Harm) {
-    let name = setting.name;
-    let run = Model {
-        rules: Rules::without(rule),
-        setting,
-    }
-    .run(Some(harm));
-    println!(
-        "{name}, without {rule:?}: {} states, {:?}",
-        run.states, run.found
-    );
-    assert!(run.found.is_some(), "{name}: no {harm:?} without {rule:?}");
+    print!("without {rule:?}: ");
+    finds(setting, Rules::without(rule), harm);
 }
 
 #[test]
@@ -173,13 +385,25 @@ fn one_merge_both_lose_their_leaders_without_the_gate() {
 }
 
 #[test]
+fn one_merge_and_a_copy() {
+    holds(one_merge([1, 0, 0, 1, 0]), Rules::ALL);
+    holds(one_merge([1, 0, 0, 1, 0]), Rules::without(Rule::Gate));
+}
+
+#[test]
+fn one_merge_and_a_split() {
+    holds(one_merge([1, 0, 0, 0, 1]), Rules::ALL);
+    holds(one_merge([1, 0, 0, 0, 1]), Rules::without(Rule::Gate));
+}
+
+#[test]
 fn one_merge_copies_and_a_split() {
-    holds(one_merge([1, 0, 0, 1, 1]), Rules::ALL);
+    holds_at_night(one_merge([1, 0, 0, 1, 1]), Rules::ALL);
 }
 
 #[test]
 fn one_merge_copies_and_a_split_without_the_gate() {
-    holds(one_merge([1, 0, 0, 1, 1]), Rules::without(Rule::Gate));
+    holds_at_night(one_merge([1, 0, 0, 1, 1]), Rules::without(Rule::Gate));
 }
 
 #[test]
@@ -189,22 +413,22 @@ fn a_change_of_voters_is_right() {
 
 #[test]
 fn a_change_of_voters_with_forks_is_right() {
-    holds(voters_change(true), Rules::ALL);
+    holds_at_night(voters_change(true), Rules::ALL);
 }
 
 #[test]
 fn a_node_left_behind_is_right() {
-    holds(left_behind(0, 1), Rules::ALL);
+    holds_at_night(left_behind(0, 1), Rules::ALL);
 }
 
 #[test]
 fn a_node_left_behind_that_lost_its_store_is_right() {
-    holds(left_behind(1, 1), Rules::ALL);
+    holds_at_night(left_behind(1, 1), Rules::ALL);
 }
 
 #[test]
 fn three_ranges_is_right() {
-    holds(records(), Rules::ALL);
+    holds_at_night(records(), Rules::ALL);
 }
 
 #[test]
@@ -255,14 +479,84 @@ fn a_freeze_needs_its_attempt_and_its_leader_asks_again() {
     );
 }
 
-/// D-208's three conditions of the second proof, without the fourth that the plan adds.
+/// The first three conditions of the second proof, without the fourth. One such node and one failure
+/// more leave L with no leader for good.
 #[test]
 fn a_collector_takes_the_r_that_its_own_l_still_needs() {
+    let rule = Rule::ProofSparesNeeded;
+    shows(split_after_it(), rule, Harm::NeedlessStall);
+    shows(a_node_dies_after_it(), rule, Harm::NoLeader);
+}
+
+#[test]
+fn a_node_that_dies_after_the_merge_is_right() {
+    holds(a_node_dies_after_it(), Rules::ALL);
+}
+
+/// D-225 asks whether a merge brings D-214's case back, a split that finds its right half on the node. L's
+/// entry `m` widens its claim, and the right half can be there first, if R is not. The node's own check at
+/// `m` is what stops L there.
+#[test]
+fn a_node_that_lost_its_store_takes_no_merge_without_r() {
+    holds(both_come_back_from_below(1, 1), Rules::ALL);
+    holds_at_night(both_come_back_from_below(1, 2), Rules::ALL);
+    let rule = Rule::EveryRightApplied;
+    shows(both_come_back_from_below(1, 1), rule, Harm::TwoOnOneNode);
+    shows(both_come_back_from_below(1, 1), rule, Harm::SplitFindsHalf);
+}
+
+#[test]
+fn an_r_from_below_the_freeze_ends_with_the_snapshot_of_l() {
+    holds(both_come_back_from_below(0, 2), Rules::ALL);
+}
+
+#[test]
+fn l_is_not_fed_from_below_a_merge() {
+    holds(l_moves_after_the_merge(), Rules::ALL);
     shows(
-        split_after_it(),
-        Rule::ProofSparesNeeded,
+        l_moves_after_the_merge(),
+        Rule::FreshTake,
         Harm::NeedlessStall,
     );
+}
+
+#[test]
+fn an_abort_record_names_l() {
+    let none = [0; RANGES];
+    let setting = an_heir_with_a_record_of_its_own(none);
+    shows(setting, Rule::RecordNamesLeft, Harm::TwoOwners);
+    holds(setting, Rules::ALL);
+    let more = an_heir_with_a_record_of_its_own([1, 1, 1, 0, 0]);
+    holds_at_night(more, Rules::ALL);
+}
+
+#[test]
+fn the_leader_of_r_asks_by_its_own_start_key_too() {
+    let none = [0; RANGES];
+    for splits in [&[(L, 4)], &[(L, 3)]] {
+        let setting = a_majority_of_r_is_left(splits, none);
+        shows(setting, Rule::AskByOwnStart, Harm::LeftOver);
+    }
+    let any = &[(L, 3), (L, 4), (L, 5)];
+    holds(a_majority_of_r_is_left(any, none), Rules::ALL);
+    let more = a_majority_of_r_is_left(any, [0, 1, 1, 1, 0]);
+    holds_at_night(more, Rules::ALL);
+}
+
+#[test]
+fn an_l_that_the_same_snapshot_ends_needs_no_r() {
+    let none = an_heir_moves_onto_the_node([0; RANGES]);
+    shows(none, Rule::NeedyEndsToo, Harm::MoveNeverEnds);
+    holds(none, Rules::ALL);
+    let more = an_heir_moves_onto_the_node([1, 1, 0, 0, 0]);
+    holds_at_night(more, Rules::ALL);
+}
+
+#[test]
+fn the_record_of_l_goes_with_its_start_key() {
+    holds(the_record_moves(0, 1), Rules::ALL);
+    holds(the_record_moves(1, 0), Rules::ALL);
+    holds_at_night(the_record_moves(1, 1), Rules::ALL);
 }
 
 #[test]
@@ -290,8 +584,9 @@ fn the_read_of_r_is_linearizable() {
 
 #[test]
 fn an_abort_record_follows_the_start_key_of_l() {
-    shows(records(), Rule::RecordFollowsMerge, Harm::FrozenForGood);
-    shows(records(), Rule::RecordFollowsSplit, Harm::FrozenForGood);
+    let setting = the_record_moves(0, 1);
+    shows(setting, Rule::RecordFollowsMerge, Harm::FrozenForGood);
+    shows(setting, Rule::RecordFollowsSplit, Harm::FrozenForGood);
 }
 
 #[test]
@@ -315,12 +610,7 @@ fn a_collectors_proof_leaves_its_node_out() {
     let three = Rules::without(Rule::ProofSparesNeeded);
     holds(one_merge([0, 0, 1, 0, 0]), three);
     let two = three.and_without(Rule::ProofLeavesNodeOut);
-    let run = Model {
-        rules: two,
-        setting: one_merge([0, 0, 1, 0, 0]),
-    }
-    .run(Some(Harm::NeedlessStall));
-    assert!(run.found.is_some(), "a voter keeps the R that it needs");
+    finds(one_merge([0, 0, 1, 0, 0]), two, Harm::NeedlessStall);
 }
 
 #[test]

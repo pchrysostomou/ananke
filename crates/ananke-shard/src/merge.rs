@@ -10,6 +10,7 @@
 //! Nothing here reads a disk, sends a message or looks at a clock. The node reads, calls and then
 //! writes what it was told:
 //!
+//! - **Between the log and the rules**: [`Entry`] reads a [`Command`] and gives one back.
 //! - **At an entry's apply**: [`begin`], [`subsume`], [`merge`] with [`right_is_here`], [`abort`] and
 //!   [`unfreeze`]. Each takes the descriptor before the entry and the configuration at the entry's own
 //!   index, and gives the descriptor after it, or says that the entry applies as nothing. All but
@@ -18,132 +19,192 @@
 //! - **On R's leader**: [`Question`] is the coordinator's read of R. [`keys_to_ask`], [`ask_is_due`] and
 //!   [`unfreeze_on`] are how a frozen R finds out for itself what became of the attempt.
 //! - **Where a replica of R ends**: [`second_proof`] for a collector, and [`replaced`] for a snapshot.
+//! - **What L's leader feeds a replica after the merge**: [`may_send`].
 //! - **Abort records**: [`AbortRecord`], [`records_after_merge`] and [`records_after_split`].
 //!
 //! [`Rule`] names each rule that can be left out, with the harm that follows. `merge/model.rs` runs all
 //! of this in a small model, in every order that the model's bounds allow: once with every rule, and once
 //! without each.
 
+use std::io;
+
+use ananke_env::RangeState;
+use ananke_raft::types::Configuration;
+use ananke_raft::{Command, ServerId};
 use bytes::Bytes;
 
-use ananke_raft::ServerId;
-use ananke_raft::types::Configuration;
-
+use crate::descriptor::RangeDescriptor;
 use crate::range::RangeId;
-
-pub use types::{Merge, MergeAbort, MergeBegin, RangeDescriptor, RangeState, Subsume, Unfreeze};
 
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+mod tests;
 
-/// The types that the merge's first pull request (M1) brings, with the names and the fields that
-/// D-208 and SHARD.md §1 and §6 give them. Until it lands they stand here. Then
-/// `ananke_env::RangeState` and `crate::descriptor::RangeDescriptor` take the place of the first two
-/// by the `use` line above, and the five entries are filled from the commands of the same names.
-pub mod types {
-    use super::{Bytes, RangeId, ServerId};
+/// The entry in L's log that begins an attempt. Its index is `h`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeBegin {
+    /// The right range.
+    pub right: u64,
+    /// The right range's generation.
+    pub right_generation: u64,
+    /// The key where L ends and R begins.
+    pub boundary: Bytes,
+    /// The voters of both ranges.
+    pub voters: Vec<ServerId>,
+}
 
-    /// A range's state (SHARD.md §1).
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum RangeState {
-        /// Serving.
-        Live,
-        /// The left range of a merge that is under way.
-        Merging {
-            /// The right range.
-            right: u64,
-            /// The right range's generation when the merge began.
-            right_generation: u64,
-            /// The index of the `MergeBegin` in this range's log: `h`.
-            begun: u64,
-        },
-        /// The right range of a merge, frozen.
-        Subsumed {
-            /// The left range.
-            into: u64,
-            /// The left range's start key, by which meta finds it.
-            into_start: Bytes,
-            /// `h`, an index of the left range's log.
-            begun: u64,
-            /// The index of the `Subsume` in this range's log: `f`.
-            index: u64,
-        },
+/// The entry in R's log that freezes it. Its index is `f`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Subsume {
+    /// The left range.
+    pub into: u64,
+    /// The left range's start key.
+    pub into_start: Bytes,
+    /// `h`.
+    pub begun: u64,
+    /// R's generation.
+    pub right_generation: u64,
+    /// The voters of both ranges.
+    pub voters: Vec<ServerId>,
+}
+
+/// The entry in L's log that merges. Its index is `m`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Merge {
+    /// R's descriptor at `f`.
+    pub right: RangeDescriptor,
+    /// `h`.
+    pub begun: u64,
+    /// `f`.
+    pub right_index: u64,
+}
+
+/// The entry in L's log that ends an attempt without a merge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeAbort {
+    /// The right range.
+    pub right: u64,
+    /// `h`.
+    pub begun: u64,
+}
+
+/// The entry in R's log that ends its freeze.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unfreeze {
+    /// The left range of the attempt.
+    pub from: u64,
+    /// `h`.
+    pub begun: u64,
+    /// `f`.
+    pub index: u64,
+}
+
+/// One of the merge's five entries, as the rules read it. The log holds the [`Command`] of the same
+/// name, which has the voters as numbers and R's descriptor as bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// [`Command::MergeBegin`], for [`begin`].
+    Begin(MergeBegin),
+    /// [`Command::Subsume`], for [`subsume`].
+    Subsume(Subsume),
+    /// [`Command::Merge`], for [`merge`] and [`right_is_here`].
+    Merge(Merge),
+    /// [`Command::MergeAbort`], for [`abort`].
+    Abort(MergeAbort),
+    /// [`Command::Unfreeze`], for [`unfreeze`].
+    Unfreeze(Unfreeze),
+}
+
+impl Entry {
+    /// The entry that `command` is, or nothing where it is none of a merge's. The operator's request and
+    /// the read `MergeStatus` are none: no log holds them.
+    ///
+    /// # Errors
+    ///
+    /// R's descriptor in a `Merge` does not decode.
+    pub fn of(command: &Command) -> io::Result<Option<Self>> {
+        let servers = |voters: &[u64]| voters.iter().copied().map(ServerId).collect();
+        Ok(Some(match command {
+            Command::MergeBegin {
+                right,
+                right_generation,
+                boundary,
+                voters,
+            } => Self::Begin(MergeBegin {
+                right: *right,
+                right_generation: *right_generation,
+                boundary: boundary.clone(),
+                voters: servers(voters),
+            }),
+            Command::Subsume {
+                into,
+                into_start,
+                begun,
+                right_generation,
+                voters,
+            } => Self::Subsume(Subsume {
+                into: *into,
+                into_start: into_start.clone(),
+                begun: *begun,
+                right_generation: *right_generation,
+                voters: servers(voters),
+            }),
+            Command::Merge {
+                right,
+                begun,
+                right_index,
+            } => Self::Merge(Merge {
+                right: RangeDescriptor::decode(right.clone())?,
+                begun: *begun,
+                right_index: *right_index,
+            }),
+            Command::MergeAbort { right, begun } => Self::Abort(MergeAbort {
+                right: *right,
+                begun: *begun,
+            }),
+            Command::Unfreeze { from, begun, index } => Self::Unfreeze(Unfreeze {
+                from: *from,
+                begun: *begun,
+                index: *index,
+            }),
+            _ => return Ok(None),
+        }))
     }
 
-    /// A range's descriptor (SHARD.md §1).
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct RangeDescriptor {
-        /// The range.
-        pub range: RangeId,
-        /// The span's first key.
-        pub start: Bytes,
-        /// The key past the span's last.
-        pub end: Bytes,
-        /// Rises at every split, merge and change of the voters.
-        pub generation: u64,
-        /// The plain configuration that the range last committed.
-        pub voters: Vec<ServerId>,
-        /// The range's state.
-        pub state: RangeState,
-    }
-
-    /// The entry in L's log that begins an attempt. Its index is `h`.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct MergeBegin {
-        /// The right range.
-        pub right: u64,
-        /// The right range's generation.
-        pub right_generation: u64,
-        /// The key where L ends and R begins.
-        pub boundary: Bytes,
-        /// The voters of both ranges.
-        pub voters: Vec<ServerId>,
-    }
-
-    /// The entry in R's log that freezes it. Its index is `f`.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Subsume {
-        /// The left range.
-        pub into: u64,
-        /// The left range's start key.
-        pub into_start: Bytes,
-        /// `h`.
-        pub begun: u64,
-        /// R's generation.
-        pub right_generation: u64,
-        /// The voters of both ranges.
-        pub voters: Vec<ServerId>,
-    }
-
-    /// The entry in L's log that merges. Its index is `m`.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Merge {
-        /// R's descriptor at `f`.
-        pub right: RangeDescriptor,
-        /// `h`.
-        pub begun: u64,
-        /// `f`.
-        pub index: u64,
-    }
-
-    /// The entry in L's log that ends an attempt without a merge.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct MergeAbort {
-        /// The right range.
-        pub right: u64,
-        /// `h`.
-        pub begun: u64,
-    }
-
-    /// The entry in R's log that ends its freeze.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Unfreeze {
-        /// The left range of the attempt.
-        pub from: u64,
-        /// `h`.
-        pub begun: u64,
-        /// `f`.
-        pub index: u64,
+    /// The command that the log holds for it.
+    #[must_use]
+    pub fn command(&self) -> Command {
+        let numbers = |voters: &[ServerId]| voters.iter().map(|voter| voter.0).collect();
+        match self {
+            Self::Begin(entry) => Command::MergeBegin {
+                right: entry.right,
+                right_generation: entry.right_generation,
+                boundary: entry.boundary.clone(),
+                voters: numbers(&entry.voters),
+            },
+            Self::Subsume(entry) => Command::Subsume {
+                into: entry.into,
+                into_start: entry.into_start.clone(),
+                begun: entry.begun,
+                right_generation: entry.right_generation,
+                voters: numbers(&entry.voters),
+            },
+            Self::Merge(entry) => Command::Merge {
+                right: entry.right.encode(),
+                begun: entry.begun,
+                right_index: entry.right_index,
+            },
+            Self::Abort(entry) => Command::MergeAbort {
+                right: entry.right,
+                begun: entry.begun,
+            },
+            Self::Unfreeze(entry) => Command::Unfreeze {
+                from: entry.from,
+                begun: entry.begun,
+                index: entry.index,
+            },
+        }
     }
 }
 
@@ -203,9 +264,9 @@ pub enum Rule {
     /// The proof covers R's start key at a higher generation than R's. Left out, a voter of a live
     /// range deletes its replica.
     ProofCovers,
-    /// A collector keeps an R that the node's own L still needs. This one stands in the plan for
-    /// this file and not in D-208: see D-NNN. Left out, voters of L delete the R that they still
-    /// need once L was split again after the merge.
+    /// A collector keeps an R that the node's own L still needs. Left out, voters of L delete the R
+    /// that they still need once L was split again after the merge, and with one failure more L can
+    /// be left with no leader for good.
     ProofSparesNeeded,
     /// A snapshot of another range that holds R's start key at a higher generation ends R. Left
     /// out, an R that the merge left behind keeps that range off its node for good.
@@ -218,6 +279,9 @@ pub enum Rule {
     /// Nor does an L need one that the same snapshot ends. Left out, an L that has ended too keeps
     /// the range out that took it in, as long as that range's leader lives.
     NeedyEndsToo,
+    /// L's leader sends no snapshot from below a merge that it has applied. Left out, a node that joins
+    /// L later comes to `m` without R (SHARD.md §6, what the merged range inherits).
+    FreshTake,
 }
 
 /// Which rules hold. A node passes [`Rules::ALL`], or leaves one out under a variant.
@@ -257,11 +321,6 @@ fn plain(at: &Configuration, voters: &[ServerId], rules: Rules) -> bool {
     at.new_voters.is_none()
         && at.learners.is_empty()
         && (!rules.hold(Rule::SameVoters) || same(&at.voters, voters))
-}
-
-/// Whether `descriptor`'s span holds `key`.
-fn covers(descriptor: &RangeDescriptor, key: &Bytes) -> bool {
-    descriptor.start <= *key && *key < descriptor.end
 }
 
 /// Whether a leader takes a split or a change of the voters of its range, as far as merges go: not of
@@ -410,7 +469,7 @@ pub fn merge(
     }
     let holds = entry.right.range.get() == right
         && entry.right.generation == right_generation
-        && entry.right.state == frozen_for(left, begun, entry.index)
+        && entry.right.state == frozen_for(left, begun, entry.right_index)
         && left.end == entry.right.start
         && plain(at, &entry.right.voters, rules);
     if !holds {
@@ -461,7 +520,7 @@ pub fn right_is_here(right: Option<&Held>, entry: &Merge, rules: Rules) -> bool 
     !rules.hold(Rule::EveryRightApplied)
         || right.is_some_and(|held| {
             held.initialised
-                && held.applied >= entry.index
+                && held.applied >= entry.right_index
                 && held.descriptor.state == entry.right.state
         })
 }
@@ -835,7 +894,7 @@ impl Coordinator {
         vec![Act::Merge(Merge {
             right: right.clone(),
             begun: self.begun,
-            index,
+            right_index: index,
         })]
     }
 }
@@ -908,7 +967,7 @@ fn needed_by<'a>(right: &RangeDescriptor, held: &'a [Held], rules: Rules) -> Opt
 /// rising generations (SHARD.md §1).
 #[must_use]
 pub fn merged_away(own: &RangeDescriptor, other: &RangeDescriptor) -> bool {
-    other.range != own.range && covers(other, &own.start) && other.generation > own.generation
+    other.range != own.range && other.contains(&own.start) && other.generation > own.generation
 }
 
 /// Whether `node` may delete its replica `own` on the descriptor of another range: a collector's
@@ -928,6 +987,14 @@ pub fn second_proof(
         && (!answer.voters.contains(&node) || !rules.hold(Rule::ProofLeavesNodeOut))
         && (merged_away(own, answer) || !rules.hold(Rule::ProofCovers))
         && (needed_by(own, held, rules).is_none() || !rules.hold(Rule::ProofSparesNeeded))
+}
+
+/// Whether a leader may send the snapshot that it took at `take`, where `merged` is the index of the last
+/// merge that its range has applied. A replica fed an older one replays that merge and has no R for it.
+/// One that is on its way already still comes in, but only to a voter that had R.
+#[must_use]
+pub fn may_send(take: u64, merged: Option<u64>, rules: Rules) -> bool {
+    !rules.hold(Rule::FreshTake) || merged.is_none_or(|merged| take >= merged)
 }
 
 /// The replicas of other ranges that a snapshot of `incoming` ends on a node that holds `held`: each
