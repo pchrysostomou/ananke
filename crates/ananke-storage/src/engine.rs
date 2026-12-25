@@ -2523,6 +2523,7 @@ impl<E: Environment> Shared<E> {
         let mut writer = SstWriter::new();
         let mut last_user: Option<Bytes> = None;
         let mut keys = 0;
+        let mut trial_seen = 0;
         while let Some((key, value)) = merge.next().await? {
             let (user, source_seq) = ikey::decode(&key)?;
             if last_user.as_ref() == Some(&user) {
@@ -2544,6 +2545,21 @@ impl<E: Environment> Shared<E> {
             }
             if value == Value::Tombstone {
                 continue;
+            }
+            let mut value = value;
+            match crate::trial::takes(&user, &mut trial_seen) {
+                Some(true) => continue,
+                Some(false) => {
+                    if let Value::Live(old) = &value {
+                        let mut bytes = old.to_vec();
+                        match bytes.last_mut() {
+                            Some(last) => *last ^= 1,
+                            None => bytes.push(b'x'),
+                        }
+                        value = Value::Live(Bytes::from(bytes));
+                    }
+                }
+                None => {}
             }
             if writer.entries() > 0 && writer.bytes_so_far() as u64 >= self.config.sst_bytes {
                 let full = std::mem::take(&mut writer);

@@ -33,6 +33,49 @@ pub mod snapshot;
 pub mod store;
 pub mod types;
 
+/// Trial only.
+#[allow(missing_docs)]
+pub mod trial {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    static KIND: AtomicU64 = AtomicU64::new(0);
+    static ARG: AtomicU64 = AtomicU64::new(0);
+    static ACTS: AtomicU64 = AtomicU64::new(0);
+    static NOTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    std::thread_local! {
+        static RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    pub fn start_run() {
+        RUN.set(0);
+    }
+    #[must_use]
+    pub fn run_acts() -> u64 {
+        RUN.get()
+    }
+    pub fn note(which: usize) {
+        NOTES[which].fetch_add(1, SeqCst);
+    }
+    pub fn notes() -> [u64; 2] {
+        [NOTES[0].swap(0, SeqCst), NOTES[1].swap(0, SeqCst)]
+    }
+    #[must_use]
+    pub fn plant() -> (u64, u64) {
+        (KIND.load(SeqCst), ARG.load(SeqCst))
+    }
+    pub fn set(kind: u64, arg: u64) {
+        KIND.store(kind, SeqCst);
+        ARG.store(arg, SeqCst);
+        ACTS.store(0, SeqCst);
+    }
+    pub fn act() {
+        RUN.set(RUN.get() + 1);
+        ACTS.fetch_add(1, SeqCst);
+    }
+    #[must_use]
+    pub fn acts() -> u64 {
+        ACTS.load(SeqCst)
+    }
+}
+
 pub use apply::{Command, Outcome};
 pub use core::{Input, Output, Persist, Raft, RaftConfig, Role, Variant};
 pub use message::{Frame, Message};
