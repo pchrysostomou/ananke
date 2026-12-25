@@ -3682,7 +3682,8 @@ no verdict changed on a seed whose trace did not.
 **Amended by D-212.** A quarantined follower counts for check quorum once its fence is committed.
 
 **Amended by D-222.** The cut of the open half lasts 2.5 s, and its follower may need three snapshots at
-most. The leader has to commit within 100 ms of the last one.
+most. The re-seed may not stand still. The leader has to commit within 100 ms once the last snapshot is
+installed and it has an entry to commit, and within a time from the cut that goes by the number of snapshots.
 
 ---
 
@@ -41920,71 +41921,110 @@ the open half also fails on each of these, up to the leader's first commit:
 
 1. The follower installs more than three snapshots (`MOST_INSTALLS`).
 2. It installs a snapshot that is not later than the one before.
-3. The commit comes more than 100 ms after both are there: the follower's last snapshot, and an entry
+3. The re-seed stands still on its way to the last install: for more than 30 ms within one snapshot
+   (`STEP_AFTER`), or for more than 60 ms between two (`NEXT_SNAPSHOT_AFTER`). A step is an answer to a
+   chunk that says what no answer before it said, or the follower's start on a store that an install
+   built. The sweep's disk takes time of its own, so this is asked only where the disk takes none.
+4. The commit comes more than 100 ms after both are there: the follower's last snapshot, and an entry
    for the leader to commit (`COMMIT_AFTER_INSTALL`).
-4. The commit comes more than 1.25 s after the cut with one snapshot, 1.75 s with two, or 2.5 s with
-   three (`COMMIT_AFTER_CUT`).
+5. The commit comes more than 1.5 s after the cut with one snapshot, 1.75 s with two, or 2.5 s with
+   three (`COMMIT_AFTER_CUT`). With one that is the old bound.
 
-The test prints how many runs needed one, two and three.
+The test prints how many runs needed one, two and three. It fails if more than two runs and one in 500
+commit later than the old 1.5 s. So a fault that the old bound named on more runs than that fails the
+sweep, also where each run by itself looks like a correct one.
 
-**What the first version lost.** It had the longer cut and the first clause only. A review then broke the
-leader on purpose and found that the check saw less than before. A leader that counts the follower one
-second late failed 684 of 1,000 seeds under the old cut, and none under the new one. No other test saw
-that leader. Clauses 2 to 4 are the repair.
+**What the first two versions lost.** The first had the longer cut and clause 1 only. A review broke the
+leader on purpose. One that counts the follower a second late failed 684 of 1,000 seeds under the old
+cut, and none under the new one. No other test saw it. The second version added clauses 2, 4 and 5. The
+next review broke the stream. A leader that misses each tenth answer failed on 222 seeds under the old
+cut and on 87 under that version, and one that starts each stream 50 ms late on 9 and on none. A total
+says little about a stream that stands still, since two snapshots may take 1.75 s and three 2.5 s.
+Clause 3 and the count over the sweep are for that. The second version also gave one snapshot 1.25 s only,
+and a correct run came within 41 ms of it (seed 38787).
 
-**The bounds.** They come from 10,000 seeds of the correct leader ([51781261352](https://github.com/pchrysostomou/ananke/actions/runs/51781261352)). Times are in ms.
-"Ready" is the later of the last install and the first entry to commit.
+**The bounds.** They come from 60,000 seeds of the correct leader ([run](https://github.com/pchrysostomou/ananke/actions/runs/51788871317)). None of them fails.
 
-| Snapshots | Runs | From the cut: median, 99.9 %, largest | From ready: median, 99.9 %, largest |
+| Snapshots | Runs | The commit after the cut: median, largest | Its bound |
 |---|---|---|---|
-| 1 | 5,985 | 517, 806, 932 | 23.6, 45.7, 49.4 |
-| 2 | 4,008 | 1,031, 1,431, 1,510 | 12.6, 23.9, 26.2 |
-| 3 | 7 | 1,631, –, 1,923 | 11.9, –, 18.9 |
+| 1 | 35,947 | 0.52 s, 1.209 s | 1.5 s |
+| 2 | 23,995 | 1.03 s, 1.594 s | 1.75 s |
+| 3 | 58 | 1.6 s, 2.021 s | 2.5 s |
 
-- From ready, a correct leader needs a few messages of at most 10 ms each. The bound is one check-quorum
-  window, twice the slowest run.
-- From the cut, one snapshot takes about half a second. The bounds leave 0.32 s and 0.24 s over the
-  slowest runs with one and two, which is about half of that.
-- The entry is part of "ready" because nothing makes a client write in time. In 2 of the 10,000 runs it
-  came after the last install, up to 0.38 s later.
+- *Within a snapshot* the longest silence was 20.0 ms. The next chunk and its answer are two messages of at
+  most 10 ms each, and on this disk nothing else takes time. The bound has a tick more. From the cut to
+  the first step it was 19.6 ms.
+- *Between two snapshots* it was 48.2 ms. The leader's next heartbeat comes at most 20 ms later. Four
+  messages follow: the heartbeat, the follower's refusal, the next snapshot's first chunk and its answer.
+  That makes the bound.
+- *After the last install* a correct leader needs a few messages. "Ready" is the later of that install and
+  the first entry to commit. The slowest commit of 40,000 seeds came 51 ms after it
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51785167739)), and the bound is one check-quorum window.
+- The entry is part of "ready" because nothing makes a client write in time. The slowest run with one
+  snapshot shows it: seed 38787 had its snapshot after 0.38 s and nothing to commit for 0.83 s more.
+- 49 of the 60,000 runs commit later than 1.5 s, and at most 12 of 10,000 seeds in a row. The sweep's
+  bound there is 22.
 
 **What the check sees now.** Runs that fail, of the same 1,000 seeds. "Old" is the check before this
-entry, and "first" is this entry's first version, both by the review
-([51773518542](https://github.com/pchrysostomou/ananke/actions/runs/51773518542), [51773503320](https://github.com/pchrysostomou/ananke/actions/runs/51773503320)). "Now" is [51781277254](https://github.com/pchrysostomou/ananke/actions/runs/51781277254), and [51782459432](https://github.com/pchrysostomou/ananke/actions/runs/51782459432) for the last three rows.
+entry, asked of the same runs with the hold ended 1.5 s after the cut. "Second" is this entry's second
+version.
 
-| Broken server | Old | First | Now |
+| Broken server | Old | Second | Now |
 |---|---|---|---|
-| the leader counts the follower 0.2 s late | 7 | – | 1,000 |
-| 0.4 s late | 112 | – | 1,000 |
-| 0.6 s late | 305 | 0 | 1,000 |
-| 1 s late | 684 | 0 | 1,000 |
-| 1.5 s late | 1,000 | 215 | 1,000 |
-| each chunk of the stream waits 5 ms | 942 | 929 | 950 |
-| 10 ms | 972 | 964 | 979 |
-| 20 ms | 993 | 986 | 993 |
+| the leader counts the follower 0.08 s late | 2 | 29 | 29 |
+| 0.1 s late | 3 | 780 | 780 |
+| 0.2 s late | 7 | 1,000 | 1,000 |
+| 0.6 s late | 305 | 1,000 | 1,000 |
+| 1 s late | 684 | 1,000 | 1,000 |
+| 1.5 s late | 1,000 | 1,000 | 1,000 |
+| the leader starts each stream 0.05 s late | 9 | 0 | 502 |
+| 0.08 s late | 23 | 6 | 613 |
+| it starts each stream but the first 0.2 s late | 14 | 105 | 508 |
+| 0.5 s late | 253 | 152 | 508 |
+| 0.6 s late | 350 | 208 | 508 |
+| it misses each fifth answer to a chunk | 505 | 619 | 1,000 |
+| each tenth | 222 | 87 | 868 |
+| each chunk of the stream waits 1 ms | 713 | 721 | 846 |
+| 5 ms | 942 | 950 | 978 |
+| 20 ms | 993 | 993 | 1,000 |
+| the follower opens its installed store 0.06 s late | 4 | 0 | 1,000 |
+| it says that it has started, and hears nothing for 0.06 s | 4 | 3 | 372 |
+| for 0.12 s | 387 | 1,000 | 1,000 |
+| the leader commits 5 entries too low | 188 | 785 | 785 |
 | the leader asks for the same snapshot again, once | 0 | 0 | 0 |
-| 99 times | 2 | 0 | 62 |
-| the same once, and the follower installs it again | 370 | – | 375 |
-| the same twice | 663 | – | 758 |
-| 99 times | – | – | 803 |
+| 99 times | 2 | 62 | 62 |
+| the same once, and the follower installs it again | 370 | 375 | 447 |
+| the same twice | 661 | 758 | 769 |
+| 99 times | 795 | 803 | 803 |
+| the leader takes no client's request while it streams, and for 0.1 s after | 34 | – | 18 |
+| for 0.3 s after | 72 | – | 47 |
+| for 0.9 s after | 443 | – | 440 |
 
-The review did not have the rows for 0.2 s and 0.4 s. There "old" is the old bound of 1.5 s, asked of the
-runs of "now".
+The runs are [51788871317](https://github.com/pchrysostomou/ananke/actions/runs/51788871317) and [51790147265](https://github.com/pchrysostomou/ananke/actions/runs/51790147265), and for "second"
+[51785204743](https://github.com/pchrysostomou/ananke/actions/runs/51785204743), [51781277254](https://github.com/pchrysostomou/ananke/actions/runs/51781277254) and [51782459432](https://github.com/pchrysostomou/ananke/actions/runs/51782459432).
 
-A snapshot that the follower already has costs one message, so asking once is no fault that a time shows.
+- *Streams.* A run with one snapshot has no later stream, so a fault of the later ones shows in at most the
+  half that has them.
+- *A snapshot that the follower has already* costs one message, so asking for it once is no fault that a time
+  shows.
+- *In the three rows of installs again* the leader's stream often never ends, and the trace grows until no
+  memory is left. There the trial made the follower a correct one after 20,000 chunks. In 18 runs of each
+  row the stream went on all the same, and the leader then sent one chunk a millisecond at most
+  ([51783940239](https://github.com/pchrysostomou/ananke/actions/runs/51783940239)). All these runs fail.
+- *The rows of the last fault are the only ones below the old check.* No clause can be asked there, because
+  clients need not write: seed 38787 of the correct leader had nothing to commit for 1.2 s. In the runs
+  that pass now the follower had two snapshots, and the commit came between 1.5 s and 1.75 s after the cut.
+- *Beside that fault, 25 runs of all these rows failed the old bound and pass now.* In each the
+  follower had two or three snapshots, each later than the one before, without a silence, and the leader
+  committed in time after the last. A correct run can look the same. The count over the sweep is what
+  sees such a fault when it is in more than a few runs.
 
-In the last three rows the leader's stream often never ends, and the trace grows until no memory is left.
-There the trial made the follower a correct one after 20,000 chunks. In 18 runs of each row the stream went
-on all the same, and the leader then sent one chunk a millisecond at most
-([51783940239](https://github.com/pchrysostomou/ananke/actions/runs/51783940239)). All these runs fail.
+Clause 3 rests on a network that loses nothing, as this scenario's is. A lost chunk is sent again only
+after 50 ms.
 
-In 51 runs of the first of the three rows and in 9 of the second, the old bound of 1.5 s failed a run that
-passes now. The follower had installed two or three snapshots there, each later than the one before, and the
-leader committed in time after the last. A correct run can look the same.
-
-The same half on the sweep's disk has the same clauses. Most runs fail there whatever the leader
-counts, because it loses its office while the follower opens its new store (D-049). Of 10,000 seeds
-729 commit under the correct leader, and none of them breaks a new clause ([51781261352](https://github.com/pchrysostomou/ananke/actions/runs/51781261352)). In 110 of the 729 the entry came after
+The same half on the sweep's disk has the same clauses but the third. Most runs fail there whatever the
+leader counts, because it loses its office while the follower opens its new store (D-049). Of 10,000 seeds
+729 commit under the correct leader, and none of them breaks a new clause ([51790179850](https://github.com/pchrysostomou/ananke/actions/runs/51790179850)). In 110 of the 729 the entry came after
 the last install, up to 0.8 s later. Of 1,000 seeds, those that failed without a step-down were 6 under
 the correct leader and 8 under `RefusedCountsForQuorum`
 ([before](https://github.com/pchrysostomou/ananke/actions/runs/51762051463)), and are none and 2.
@@ -42005,7 +42045,7 @@ runs of 10,000 seeds: the network lost the only write. It drops one message in t
 that gets no answer to a write does not send it again.
 
 Seed 4088 is that case. After the heal range 2 was asked for one write, and the network dropped the
-request. Server 1 led the range all the time. Its servers heard 11 reads, and 10 were answered. The last
+request. Server 1 led the range all the time. Its servers heard 11 reads, and 10 were answered. The other
 one reached the leader 1 ms before its client gave up. Only uniform runs are asked for this. Of the
 15,000 uniform runs on each tree, no other left a range without a completed write
 ([with D-209 to D-221](https://github.com/pchrysostomou/ananke/actions/runs/51768929262),
@@ -42077,7 +42117,7 @@ membership scenario over more seeds, is in the second run,
 [51771424039](https://github.com/pchrysostomou/ananke/actions/runs/51771424039).
 
 - The open half passes 10,000 seeds: 5,985 with one snapshot, 4,008 with two and 7 with three, as in the
-  table above.
+  first table above.
 - The membership scenario on the node passes 10,000 seeds. Range 2 of seed 4088 is the only range in
   the uniform runs that was asked for a write after the heal and had none that a server heard.
 - `seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal` holds the seed to its mechanism:
@@ -42099,7 +42139,9 @@ membership scenario over more seeds, is in the second run,
 | a write counts only if the history has it | the write that was heard and never proposed |
 | at most one snapshot, in place of three | the open half at 20 seeds |
 
-The repair after the review was measured on its own ([51781261352](https://github.com/pchrysostomou/ananke/actions/runs/51781261352)):
+The second version was measured on its own ([51781261352](https://github.com/pchrysostomou/ananke/actions/runs/51781261352)). That run is red for one case,
+the unit tests of the membership scenario. Its test for a server that is gone was then put right, and passes in
+[51782213200](https://github.com/pchrysostomou/ananke/actions/runs/51782213200):
 
 - The open half passes 10,000 seeds on the disk that takes no time, and membership passes 10,000 seeds
   on each cluster. The six tests of the quorum scenario pass at 1,000 seeds, and the planted bugs are
@@ -42108,10 +42150,6 @@ The repair after the review was measured on its own ([51781261352](https://githu
 - `a_server_that_is_gone_after_the_last_heal_fails_the_run_and_no_other_drop_does` holds the new clause on
   both clusters, in uniform runs and in others. The splice test asks its lost write again with each
   reason for a drop. Its write cases wait as long as a write's client does, 60 ms, and no longer 250 ms.
-- `each_clause_of_the_open_half_fails_a_run_that_breaks_no_other` holds each of the four clauses by itself.
-  It takes the run of seed 0 and moves its records. At the bound the run passes, and one nanosecond later it
-  fails. With any one of the clauses taken out it fails, and so it does with one bound for any number of
-  snapshots, and if the entry is no part of "ready" ([51784332165](https://github.com/pchrysostomou/ananke/actions/runs/51784332165)).
 - The plants above were run again, and these were added
   ([51782291585](https://github.com/pchrysostomou/ananke/actions/runs/51782291585)). That run is red, because two
   more broken servers were caught by other words than the trial had named: a stream that waits 1 ms at each
@@ -42119,13 +42157,25 @@ The repair after the review was measured on its own ([51781261352](https://githu
 
 | Plant | Caught by |
 |---|---|
-| the leader counts the follower 0.6 s late | clause 3, the open half at 100 seeds |
+| the leader counts the follower 0.6 s late | clause 4, the open half at 100 seeds |
 | every drop counts as heard | the write that was dropped; seed 4088 |
 | a write's client waits as a read's | the write that was heard and never proposed |
 | the clause for a server that is gone is left out | its own test, and the write that found no server |
 | it holds for uniform runs only, for any address, before the heal too, or for any reason | its own test, each |
 | one server of three goes right after the shrink | that clause, membership on the node at 20 seeds |
 | the same with the clause left out | nothing: the test passes |
+
+The second repair of the open half has runs of its own:
+
+- 60,000 seeds of the correct leader pass, with the longest silences and the slowest commits as given above
+  ([51788871317](https://github.com/pchrysostomou/ananke/actions/runs/51788871317)).
+- The six tests of the quorum scenario pass at 1,000 seeds, and the planted bugs are caught as often as
+  before. On the sweep's disk 10,000 seeds behave as before ([51790179850](https://github.com/pchrysostomou/ananke/actions/runs/51790179850)).
+- `each_clause_of_the_open_half_fails_a_run_that_breaks_no_other` holds each clause by itself, and the one
+  that the leader commits at all. It takes the run of seed 0 and moves its records. At each bound the run
+  passes, and one nanosecond later it fails. Each clause was taken out or changed in one place, in 15 ways:
+  one bound for any number of snapshots, for instance, a silence that a copy of an answer ends, or the time
+  counted from the first install. The test fails each time ([51792420052](https://github.com/pchrysostomou/ananke/actions/runs/51792420052)).
 
 No row of `scripts/nightly-shards.txt` moves. The three tests that run the open half were weighed twice each at
 10,000 seeds ([51771488823](https://github.com/pchrysostomou/ananke/actions/runs/51771488823)). The open
