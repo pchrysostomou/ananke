@@ -65,6 +65,8 @@ pub struct Replaced {
     pub after: Duration,
     /// Whether that was the first leader after the cut.
     pub by_the_first: bool,
+    /// How long after the cut node 3 gave up its office, if its core was not held by then.
+    pub led_on: Option<Duration>,
     /// How long after the cut node 3 first asked whether it is out, if it did in the cut.
     pub asked: Option<Duration>,
 }
@@ -72,8 +74,9 @@ pub struct Replaced {
 /// When node 3 deleted its replica of X.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gone {
-    /// In the cut, so long before any replica had applied a descriptor that leaves node 3 out.
-    InTheCut(Duration),
+    /// In the cut: so long before any replica had applied a descriptor that leaves node 3 out, or
+    /// `None` where one had.
+    InTheCut(Option<Duration>),
     /// So long after the heal, and after such a descriptor was applied. An applied entry has
     /// committed, so a majority of X had it.
     AfterTheHeal(Duration),
@@ -116,6 +119,16 @@ impl CutOffLeader {
     pub fn replaced(&self) -> Result<Replaced, String> {
         let cut_at = self.records[self.cut].at;
         let own = self.records[..self.cut].iter().rev();
+        let office = |record: &TraceRecord| match record.event {
+            TraceEvent::RaftTerm {
+                server: OUTGOING,
+                range: FIRST_RANGE,
+                term,
+                role,
+                ..
+            } => Some((term, role)),
+            _ => None,
+        };
         let last = own.clone().find_map(|record| match record.event {
             TraceEvent::RaftAppend {
                 server: OUTGOING,
@@ -132,6 +145,9 @@ impl CutOffLeader {
             } if *at == index && !old.contains(&OUTGOING))
         {
             return Err(self.lost("node 3's last entry before the cut was no removal of its own"));
+        }
+        if own.clone().find_map(office) != Some((term, "leader")) {
+            return Err(self.lost("node 3 did not lead X as it was cut off"));
         }
         let taken: BTreeSet<(u64, u64)> = self.records[self.cut..]
             .iter()
@@ -205,6 +221,11 @@ impl CutOffLeader {
             )));
         }
         let first = led.range(term + 1..).next();
+        let in_the_cut = self.records[self.cut..self.healed].iter();
+        let led_on = in_the_cut
+            .filter(|record| office(record).is_some_and(|(_, role)| role != "leader"))
+            .map(|record| record.at.duration_since(cut_at))
+            .next();
         let asked = self.records[self.cut..self.healed]
             .iter()
             .find(|record| {
@@ -216,6 +237,7 @@ impl CutOffLeader {
         Ok(Replaced {
             after: at.duration_since(cut_at),
             by_the_first: first.is_some_and(|(&first, _)| first == of),
+            led_on,
             asked,
         })
     }
@@ -224,8 +246,8 @@ impl CutOffLeader {
     ///
     /// # Errors
     ///
-    /// Another number of deletions or another one, or one that came on the wrong side of the
-    /// first descriptor that leaves node 3 out.
+    /// Another number of deletions or another one, or one that came after the heal and before any
+    /// descriptor that leaves node 3 out.
     pub fn removed(&self) -> Result<Gone, String> {
         let removals: Vec<usize> = (0..self.records.len())
             .filter(|&at| matches!(self.records[at].event, TraceEvent::RangeRemoved { .. }))
@@ -256,13 +278,15 @@ impl CutOffLeader {
         let left_out = left_out.ok_or_else(|| self.lost("no descriptor leaves node 3 out"))?;
         let at = |place: usize| self.records[place].at;
         match (removal < self.healed, removal < left_out) {
-            (true, true) => Ok(Gone::InTheCut(at(left_out).duration_since(at(removal)))),
+            (true, early) => Ok(Gone::InTheCut(
+                early.then(|| at(left_out).duration_since(at(removal))),
+            )),
             (false, false) => Ok(Gone::AfterTheHeal(
                 at(removal).duration_since(at(self.healed)),
             )),
-            (in_the_cut, _) => Err(self.lost(&format!(
-                "node 3 deleted its replica at {:?}, in the cut: {in_the_cut}, and the first \
-                 descriptor that leaves it out was applied at {:?}",
+            (false, true) => Err(self.lost(&format!(
+                "node 3 deleted its replica at {:?}, and the first descriptor that leaves it out \
+                 was applied at {:?}",
                 at(removal),
                 at(left_out)
             ))),
@@ -440,7 +464,7 @@ mod tests {
     #[test]
     fn a_cut_that_lacks_a_part_says_which() {
         type Doctor = fn(&mut CutOffLeader);
-        let lacks: [(Doctor, &str); 6] = [
+        let lacks: [(Doctor, &str); 7] = [
             (
                 |run| {
                     let joint = run.records[..run.appended].iter().rposition(|record| {
@@ -457,6 +481,22 @@ mod tests {
                     run.appended = joint.expect("a joint entry");
                 },
                 "node 3's last entry before the cut was no removal of its own",
+            ),
+            (
+                |run| {
+                    for record in &mut run.records[..run.cut] {
+                        if let TraceEvent::RaftTerm {
+                            server: OUTGOING,
+                            range: FIRST_RANGE,
+                            role,
+                            ..
+                        } = &mut record.event
+                        {
+                            *role = "follower";
+                        }
+                    }
+                },
+                "node 3 did not lead X as it was cut off",
             ),
             (
                 |run| {
@@ -561,10 +601,20 @@ mod tests {
         assert!(why.contains("the one deletion was"), "{why}");
 
         run.records.clone_from(&records);
-        run.healed = run.records.len() - 1;
+        let healed = std::mem::replace(&mut run.healed, records.len() - 1);
+        assert_eq!(run.removed(), Ok(Gone::InTheCut(None)));
+
+        run.healed = run.cut;
+        let removal = run.records.remove(gone);
+        run.records.insert(run.cut, removal);
         let why = run
             .removed()
-            .expect_err("in the cut, and after the descriptor");
-        assert!(why.contains("in the cut: true"), "{why}");
+            .expect_err("after the heal and before the descriptor");
+        assert!(
+            why.contains("and the first descriptor that leaves it out"),
+            "{why}"
+        );
+        run.healed = healed;
+        assert!(matches!(run.removed(), Ok(Gone::InTheCut(Some(_)))));
     }
 }

@@ -11558,13 +11558,18 @@ fn a_replaced_configuration_takes_no_replica(
     Ok((replaced, late, (judged, incoming)))
 }
 
-/// The same under `GcBeforeRemovalCommitted`: node 3 deletes its replica in the cut, before any
-/// replica has applied a descriptor that leaves it out, and never again. Check 14 is the verdict.
+/// The same under `GcBeforeRemovalCommitted`: node 3 deletes its replica in the cut, and never
+/// again. Check 14 is the verdict.
 /// Check 23 says a word too, since what the node keeps is no answer's. No other fold of the range
-/// layer does, and no Raft check. How long before the first such descriptor the deletion came:
-/// a descriptor before it would be half of the evidence that check 14 asks for.
+/// layer does, and no Raft check. Check 14 asks for a descriptor that leaves the node out first,
+/// and then for a leader's answer. The others can have applied such a descriptor by then. So its
+/// words are the ones that the order of the two calls for, and the answer is missing on every
+/// seed. How long before the first such descriptor the deletion came, if it did.
 // D-NNN
-fn a_collection_on_an_append_is_caught(seed: u64, compare: bool) -> Result<Duration, String> {
+fn a_collection_on_an_append_is_caught(
+    seed: u64,
+    compare: bool,
+) -> Result<Option<Duration>, String> {
     let system = "GcBeforeRemovalCommitted";
     let variants = RangeVariants::of(&[RangeVariant::GcBeforeRemovalCommitted]);
     let run = superseded::cut_off_leader(seed, variants);
@@ -11574,9 +11579,13 @@ fn a_collection_on_an_append_is_caught(seed: u64, compare: bool) -> Result<Durat
             "seed {seed}: under {system} node 3 kept its replica through the cut"
         ));
     };
+    let missing = match early {
+        Some(_) => "its preceding evidence",
+        None => "its leader's answer",
+    };
     let evidence = format!(
         "removal proof: node 3 removed range {FIRST_RANGE} at generation 1 as collected without \
-         its preceding evidence"
+         {missing}"
     );
     let kept = format!(
         "return after removal: node 3 left range {FIRST_RANGE} at generation 1, which no leader \
@@ -11619,7 +11628,8 @@ fn a_collection_on_an_append_is_caught(seed: u64, compare: bool) -> Result<Durat
 fn a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told() {
     let (seeds, share) = (seeds(), high_rate_share());
     let compared = range_folds_compared();
-    let outcomes: Vec<Result<(OutlivedCut, Option<Duration>), String>> = sweep(seeds, |seed| {
+    type Early = Option<Option<Duration>>;
+    let outcomes: Vec<Result<(OutlivedCut, Early), String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
         let kept = a_replaced_configuration_takes_no_replica(seed, compare)?;
         let early = (seed < share).then(|| a_collection_on_an_append_is_caught(seed, compare));
@@ -11632,13 +11642,14 @@ fn a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_
     if let Err(violation) = verdict(&failed) {
         panic!("{violation}");
     }
-    let runs: Vec<(OutlivedCut, Option<Duration>)> = outcomes.into_iter().flatten().collect();
+    let runs: Vec<(OutlivedCut, Early)> = outcomes.into_iter().flatten().collect();
     let shapes = || runs.iter().map(|((replaced, ..), _)| replaced);
     println!(
-        "move (b): {seeds} seeds, a cut of {:?}: the entry in the place of node 3's committed {} \
-         after the cut, on {} seeds by the first leader after it. Node 3 asked whether it is out \
-         {} after the cut, and deleted its replica {} after the heal",
+        "move (b): {seeds} seeds, a cut of {:?}: node 3 led on for {}. The entry in the place of \
+         its own committed {} after the cut, on {} seeds by the first leader after it. Node 3 \
+         asked whether it is out {} after the cut, and deleted its replica {} after the heal",
         superseded::stretch(),
+        spread(shapes().filter_map(|replaced| replaced.led_on)),
         spread(shapes().map(|replaced| replaced.after)),
         shapes().filter(|replaced| replaced.by_the_first).count(),
         spread(shapes().filter_map(|replaced| replaced.asked)),
@@ -11651,10 +11662,14 @@ fn a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_
     }
     println!("move (b): the correct node: {judged}");
     println!("move (b): the correct node: {incoming}");
+    let early: Vec<Duration> = runs.iter().filter_map(|(_, early)| (*early)?).collect();
     println!(
-        "move (b): GcBeforeRemovalCommitted: check 14 on all of {share} seeds, and check 23. Node \
-         3 deleted its replica {} before any replica applied a descriptor that leaves it out",
-        spread(runs.iter().filter_map(|(_, early)| *early)),
+        "move (b): GcBeforeRemovalCommitted: check 14 on all of {share} seeds, and check 23. On {} \
+         node 3 deleted its replica before any replica applied a descriptor that leaves it out, by \
+         {}. On the other {} only the answer was missing",
+        early.len(),
+        spread(early.iter().copied()),
+        share.min(seeds) - early.len() as u64,
     );
 }
 

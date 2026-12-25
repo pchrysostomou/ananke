@@ -43979,9 +43979,11 @@ never deletes anything.
 
 **`GcBeforeRemovalCommitted`** deletes the replica once, in the cut, and check 14 says so in the words that it had:
 "node 3 removed range 2 at generation 1 as collected without its preceding evidence". Check 14 asks for a stated
-descriptor that leaves the node out first, and for the leader's answer second. If another replica had applied the
-change before the deletion, it would name the missing answer instead. So the time between the two is what makes
-the words sure, and the test prints the smallest.
+descriptor that leaves the node out first, and for the leader's answer second. The others elect a leader and end
+the move while node 3 still deletes. Where one of them has applied the change by then, check 14 names the missing
+answer instead: "as collected without its leader's answer". No leader ever answers node 3 in the cut, so one of the
+two is missing on every seed, whatever comes first. The test reads the order off the trace, asks for the words that
+belong to it, and prints how often each came.
 
 Check 23 says a word too: what the node keeps is no answer's (its second clause). The verdict of the run is check
 14's, which is asked first. No other check of the range layer says anything, and no Raft check: the others never
