@@ -247,6 +247,19 @@ pub struct Identity {
     pub last_index: Index,
     /// That entry's term.
     pub last_term: Term,
+    /// The mark of the take that the stream is of
+    /// ([`take_mark`](ananke_raft::message::take_mark)), or 0 where nothing says it.
+    // D-NNN: a stream is known by its take as well.
+    pub take: u32,
+}
+
+impl Identity {
+    /// What an answer to this stream echoes of it.
+    // D-NNN: a stream is known by its take as well.
+    #[must_use]
+    pub const fn echoed(&self) -> (Index, Term, u32) {
+        (self.last_index, self.last_term, self.take)
+    }
 }
 
 impl fmt::Display for Identity {
@@ -310,7 +323,8 @@ pub enum Landing {
     // because nothing here carries the chunk's offset and so nothing can tell a chunk
     // that starts the new stream from one in the middle of it (snapshot.rs:1018-1027).
     Restarted {
-        /// The staging directory, started over and holding nothing.
+        /// The staging directory, which the node empties: here, or where the next assembly in
+        /// it begins, if that fails ([`Snapshots::begins`]).
         dir: PathBuf,
         /// What the assembly has staged now: none of it. The sender's next chunk is
         /// the new stream's first byte.
@@ -454,6 +468,22 @@ pub struct Streams {
     pub duplicates: usize,
     /// `RaftAdopted` events. One per fresh directory, none per install.
     pub adoptions: usize,
+}
+
+impl Landing {
+    /// The directory that the chunk is to be staged into, where it is to be staged at all.
+    // D-NNN: an assembly begins with an empty directory.
+    #[must_use]
+    pub fn stages_into(&self) -> Option<&Path> {
+        match self {
+            Self::Staged { dir, .. } => Some(dir),
+            Self::Complete(install) => Some(&install.source),
+            Self::Restarted { .. }
+            | Self::Waiting { .. }
+            | Self::NotHosted
+            | Self::Installed { .. } => None,
+        }
+    }
 }
 
 /// One assembly: one (range, sender)'s staging directory and what it holds.
@@ -765,10 +795,15 @@ impl Snapshots {
         staging_name(range, self.me)
     }
 
-    /// Whether a stream to this (range, follower) is running, at this identity.
+    /// Whether a stream to this (range, follower) is running at this identity, of this
+    /// take or of another: a stream stays with the take it opened (D-043), and a newer take
+    /// at its index is no reason for a second stream beside it (PROPOSED D-086, D-NNN).
     #[must_use]
     pub fn is_streaming(&self, range: RangeId, to: ServerId, at: Identity) -> bool {
-        self.sending.get(&(range, to)).is_some_and(|s| s.at == at)
+        self.sending.get(&(range, to)).is_some_and(|running| {
+            let take = at.take;
+            Identity { take, ..running.at } == at
+        })
     }
 
     /// Ends the stream to this (range, follower).
@@ -963,6 +998,29 @@ impl Snapshots {
         Landing::Staged { dir, staged }
     }
 
+    /// Whether the next chunk of (range, `from`) begins an assembly: this task has staged
+    /// nothing of the stream. What lies in [`staging`](Self::staging) then is of a stream that
+    /// the task no longer holds, and nobody can say of which: a restart of the node forgets the
+    /// streams and leaves their files. So the node empties the directory before it stages the
+    /// chunk, unless it knows that nothing lies there.
+    // D-NNN: an assembly begins with an empty directory.
+    #[must_use]
+    pub fn begins(&self, range: RangeId, from: ServerId) -> bool {
+        self.receiving
+            .get(&self.key(range, from))
+            .is_none_or(|assembly| assembly.at.is_none())
+    }
+
+    /// Puts the assembly of (range, `from`) back to where no chunk has landed, in the slot
+    /// that it has: the chunk that was to begin it was not staged.
+    // D-NNN: an assembly begins with an empty directory.
+    pub(crate) fn not_begun(&mut self, range: RangeId, from: ServerId) {
+        let key = self.key(range, from);
+        if let Some(assembly) = self.receiving.get_mut(&key) {
+            *assembly = Assembly::default();
+        }
+    }
+
     /// Ends the assembly for this (range, sender) — its install switched, or its
     /// stream gave up — and frees its slot under the receive cap.
     ///
@@ -1136,11 +1194,13 @@ mod tests {
         term: 4,
         last_index: 9,
         last_term: 3,
+        take: 0,
     };
     const LATER: Identity = Identity {
         term: 5,
         last_index: 12,
         last_term: 5,
+        take: 0,
     };
 
     /// The node these checks run on: not one of the peers it streams to or from, so a
@@ -1534,6 +1594,13 @@ mod tests {
         // And it is only running where one is: not at another identity, not to a
         // follower nothing was started to, and not after the stream ends.
         assert!(!correct.is_streaming(R1, S3, LATER), "another identity");
+        // D-NNN: a stream stays with the take it opened, and a newer take of its snapshot is
+        // no reason for a second stream beside it.
+        let anew = Identity { take: 1, ..AT };
+        assert!(
+            correct.is_streaming(R1, S3, anew),
+            "the snapshot taken anew"
+        );
         assert!(!correct.is_streaming(R2, S3, AT), "no stream to R2's S3");
         correct.sent(R1, S3);
         assert!(!correct.is_streaming(R1, S3, AT), "the stream ended");
