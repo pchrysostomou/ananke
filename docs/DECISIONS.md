@@ -10631,6 +10631,9 @@ asserts that path absent, and its own `snapshot_threshold` is what keeps it so"*
 two variants of this entry's review take bits 45 and 46, after D-083's, D-081's and
 D-090's, and the set is forty-seven.
 
+**Amended by D-235.** Where no client asks a range for a write in time, and the range answers until
+then, the 2 s run from the first write of it that a server heard.
+
 ---
 
 ## PROPOSED D-077 — Q15's whole-node refusal: every replica refused with its node, the re-seed in a new directory beside the refused one, and a refusal that marks down only the ranges its node held
@@ -45529,4 +45532,59 @@ The new row of the shard table costs 2,190 cpu s by its own weighing (run 518489
 
 ---
 
-_Next entry: D-235. Add one before implementing anything not covered above._
+## D-235 — The time in which a range has to come back does not run while no client asks it for a write (`sim/raft.rs`; amends D-076; decided under the owner's delegation; closes #397)
+
+After the last fault of a run has healed, each range has 2 s to complete a client's write (D-076). The
+time ran from the heal, whatever the clients did. D-076 took that into account: "a span two keys wide
+waits on no one key's draw". That holds nearly always. The clients draw their keys at random, and once in
+some ten thousand runs none of them draws a write on a range's two keys in those 2 s. Then a correct run
+failed.
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**What was seen.** Two such runs, both of the correct node:
+
+| Seed | Tree | From the heal to the first write | What the clients asked the range for until then |
+|---|---|---|---|
+| 880 (#397) | the branch for #387 | 2.013 s, range 5 | 13 reads, all answered |
+| 4377 | with D-231, which moved the run | 2.062 s, range 4 | 15 reads, all answered. Its leader was there 0.18 s after the heal |
+
+The write itself took 47 ms and 33 ms.
+
+**The rule.** A range that completes its first write more than 2 s after the heal still fails, unless both
+of these hold:
+
+1. The write completed within 2 s of the first write of the range that a server *heard*. A write that the
+   network lost says nothing of the range, as D-222 decided for the membership scenario. A write that a
+   server heard and nobody answered starts the time like any other.
+2. From the heal until then the range was never silent for more than 2 s: between two of its answers, reads
+   or writes, there was never more. So it did come back in time.
+
+Nothing else moves. Each run that passed still passes, and the 2 s are the same. What was asked for and
+heard is read off the clients' own records and not off the history, which leaves out a write that no leader
+proposed. The reading is the one of D-222, which both scenarios now share (`raft::heard`).
+
+**What it can no longer see.** A range that answers its reads and could not have committed a write, if no
+client asked it for one in all of the 2 s, and the first one that comes is answered in time. Nothing in
+such a run shows the fault. #397 named two traps:
+
+- *A range that nobody writes to is no longer judged.* It is, by its answers: if it is silent too, it fails.
+- *A wedged range beside a live one must still be named.* It is. Its clients ask it for writes, and one of
+  them is heard.
+
+The node's sweep prints the ranges that are judged so and fails if there are more than two and one in 2,000
+seeds. MEASURED
+
+**The tests, and the break that each one catches.**
+
+| Test | What it shows | Broken on purpose |
+|---|---|---|
+| `a_first_write_that_is_asked_for_late_is_not_the_ranges_delay` | seven runs written by hand. No write is asked for, or the network loses the only one, or one read goes unanswered: the range is not at fault. A write is heard and not answered, the range answers nothing, it answers once and then falls silent, nobody asks it for anything: it fails as before | the time runs from the heal again; a silent range is let go; an unanswered write is let go; a lost write counts as asked; a heard write does not |
+| `seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal` | the run above: 15 reads and one write, all answered | the time runs from the heal again |
+
+RUNS
+
+---
+
+_Next entry: D-236. Add one before implementing anything not covered above._

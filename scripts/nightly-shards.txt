@@ -366,7 +366,7 @@
 20	engine	0.2	seed_420_which_the_first_nightly_found_stays_green	1
 20	returning	0.2	a_lease_that_outlived_its_leader_takes_a_voters_entries	4
 20	split	0.1	a_node_configured_with_other_than_three_bootstrap_nodes_stops_and_says_why	5
-# shard 21: 7666.5 cpu s
+# shard 21: 7667.2 cpu s
 21	engine	2302.2	the_range_delete_crash_test_passes_every_seed	3
 21	node	1939.8	a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start	6
 21	engine	1193.9	a_compaction_that_deletes_its_inputs_before_the_manifest_is_caught	2
@@ -382,6 +382,7 @@
 21	node	3.8	the_node_names_the_same_tied_read_peak_with_one_worker_and_four	3
 21	reseed	1.3	seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shape	6
 21	node	0.7	seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tail	5
+21	node	0.7	seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal	5
 21	shard	0.6	seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound	5
 21	shard	0.4	seed_1032_a_retry_another_split_left_outside_its_range_is_answered_truly	6
 21	raft	0.2	seed_119_which_pinned_the_refusal_that_is_not_durable_before_the_layout_refuses_nothing	4
