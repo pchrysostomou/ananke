@@ -2667,6 +2667,10 @@ fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
 /// then, and takes the write by the old route, which the right half's reader does not find: the
 /// clients' history has no order on that key. If the second batch is there, the run is the
 /// correct one's.
+///
+/// Whether it is there is the disk's draw. Over seeds 0 to 999 it was missing on 990, all of the
+/// first twenty and 98 of the first hundred among them. So one seed is asked for at every tier,
+/// and nine seeds in ten from a thousand on (D-061).
 // D-181
 #[test]
 fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
@@ -2717,8 +2721,9 @@ fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
         "split (iii): under SplitNotAtomicWithDescriptor node 4 came back with P as it was before \
          the split, and a write was lost, on {caught}/{count} seeds"
     );
+    let at_least = if count >= 1_000 { count * 9 / 10 } else { 1 };
     assert!(
-        caught > 0,
-        "no crash of {count} fell between the two batches (D-181)"
+        caught as u64 >= at_least,
+        "{caught} of {count} crashes fell between the two batches, and {at_least} should (D-181)"
     );
 }

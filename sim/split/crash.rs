@@ -96,6 +96,7 @@ impl Fault {
 }
 
 /// One run of shape (iii).
+#[derive(Clone)]
 pub struct SplitCrash {
     /// The seed.
     pub seed: u64,
@@ -611,5 +612,441 @@ pub fn crash_splitting(seed: u64, variants: RangeVariants) -> SplitCrash {
         seed,
         seq,
         records: cluster.sim.trace(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! What a run of shape (iii) must not lose: each part of [`SplitCrash::check`], and each thing
+    //! that [`SplitCrash::window`], [`SplitCrash::recovered`], [`SplitCrash::lost`] and
+    //! [`SplitCrash::both_halves_serve`] read off the trace.
+
+    use ananke_shard::range_variant::RangeVariant;
+
+    use super::*;
+    use crate::raft::run_end::{STILL_WAITS, left_waiting};
+
+    type Doctor = fn(&mut SplitCrash);
+
+    fn correct() -> SplitCrash {
+        crash_splitting(0, RangeVariants::correct())
+    }
+
+    fn in_two_batches() -> SplitCrash {
+        let two = RangeVariants::of(&[RangeVariant::SplitNotAtomicWithDescriptor]);
+        crash_splitting(0, two)
+    }
+
+    /// Doctors `run`'s records one way at a time, and asks that `reading` fails each time in the
+    /// words beside it. It names every change that it did not tell.
+    fn each_is_told<T>(
+        run: &SplitCrash,
+        reading: fn(&SplitCrash) -> Result<T, String>,
+        doctors: &[(Doctor, &str)],
+    ) {
+        assert!(reading(run).is_ok(), "seed 0 reads well as it is");
+        let untold = doctors
+            .iter()
+            .enumerate()
+            .filter_map(|(at, (doctor, words))| {
+                let mut doctored = run.clone();
+                doctor(&mut doctored);
+                let said = reading(&doctored).err().unwrap_or_default();
+                let told = said.starts_with(&format!("seed 0: {words}"));
+                (!told).then(|| format!("change {at}, {words:?}: {said:?}"))
+            });
+        let untold: Vec<_> = untold.collect();
+        assert!(untold.is_empty(), "not told: {untold:#?}");
+    }
+
+    /// The places among the records of the request for the split and of the crash.
+    fn places(run: &SplitCrash) -> Range<usize> {
+        run.window().expect("the run is of its shape").places
+    }
+
+    /// Node 4's last record at `places` whose event `is`.
+    fn last_of_4(
+        run: &mut SplitCrash,
+        places: Range<usize>,
+        is: impl Fn(&TraceEvent) -> bool,
+    ) -> &mut TraceRecord {
+        let mut last = run.records[places].iter_mut().rev();
+        last.find(|record| on_victim(record) && is(&record.event))
+            .expect("the run has one")
+    }
+
+    /// What node 4 stated of `range` last before the split was asked for, or, `again`, when it
+    /// started after the crash.
+    fn stated(run: &mut SplitCrash, right: bool, again: bool) -> &mut TraceEvent {
+        let window = run.window().expect("the run is of its shape");
+        let range = if right { window.right } else { PARENT };
+        let places = if again {
+            window.places.end..run.back_at(&window).expect("node 4 started again")
+        } else {
+            0..window.places.start
+        };
+        &mut last_of_4(
+            run,
+            places,
+            |event| matches!(event, TraceEvent::RangeDescriptor { range: of, .. } if *of == range),
+        )
+        .event
+    }
+
+    /// Drops node 4's records whose event `is`.
+    fn drop_of_4(run: &mut SplitCrash, is: fn(&TraceEvent) -> bool) {
+        run.records
+            .retain(|record| !(on_victim(record) && is(&record.event)));
+    }
+
+    fn is_sync(event: &TraceEvent) -> bool {
+        matches!(event, TraceEvent::WalSynced { .. })
+    }
+
+    fn is_crash(record: &TraceRecord) -> bool {
+        matches!(record.event, TraceEvent::NodeCrashed { .. })
+    }
+
+    /// The last entry that node 4 had applied in P before the record at `asked`.
+    fn applied_before(run: &mut SplitCrash, asked: usize) -> &mut TraceRecord {
+        last_of_4(run, 0..asked, |event| {
+            matches!(event, TraceEvent::RaftApply { range: PARENT, .. })
+        })
+    }
+
+    /// The place among the records of the sync that node 4 crashed at.
+    fn the_sync(run: &SplitCrash) -> usize {
+        let mut window = places(run).rev();
+        window
+            .find(|at| on_victim(&run.records[*at]) && is_sync(&run.records[*at].event))
+            .expect("the run has one")
+    }
+
+    /// The `nth` answer that `client` had.
+    fn answer(run: &mut SplitCrash, client: u64, nth: usize) -> &mut TraceRecord {
+        let answers = run.records.iter_mut().filter(|record| {
+            matches!(record.event, TraceEvent::ClientReturn { client: of, .. } if of == client)
+        });
+        answers.skip(nth).next().expect("the client was answered")
+    }
+
+    fn answer_with(run: &mut SplitCrash, client: u64, nth: usize, with: ClientResult) {
+        if let TraceEvent::ClientReturn { result, .. } = &mut answer(run, client, nth).event {
+            *result = with;
+        }
+    }
+
+    /// Seed 0's run passes. It fails with one more thing wrong in its records, which only its part
+    /// of the verdict sees: a descriptor that still waits at the run's end, a second leader of a
+    /// term, and a read that finds nothing of a write that was answered before it.
+    #[test]
+    fn a_crash_at_a_split_asks_both_layers_to_the_runs_end_and_the_clients_history() {
+        let run = correct();
+        assert_eq!(run.check(), Ok(()));
+        let failing = |doctor: Doctor, words: &str| {
+            let mut doctored = run.clone();
+            doctor(&mut doctored);
+            let why = doctored.check().expect_err(words);
+            assert!(why.contains(words), "{why}");
+        };
+        failing(|run| run.records = left_waiting(&run.records), STILL_WAITS);
+        failing(
+            |run| {
+                let led = run.records.iter().rev().find(|record| {
+                    matches!(record.event, TraceEvent::RaftLeader { range: PARENT, .. })
+                });
+                let mut second = led.expect("P has a leader").clone();
+                if let TraceEvent::RaftLeader { server, .. } = &mut second.event {
+                    *server = *server % 4 + 1;
+                }
+                run.records.push(second);
+            },
+            "seed 0: election safety: ",
+        );
+        failing(
+            |run| answer_with(run, FRESH, 0, ClientResult::Value(None)),
+            "seed 0: linearizability: key \"k15\"",
+        );
+    }
+
+    /// Each thing that the shape is made of is read off the trace, and a run whose records lack one
+    /// says which.
+    #[test]
+    fn a_split_crash_that_lacks_a_part_of_its_shape_says_which() {
+        let run = correct();
+        let lacks: [(Doctor, &str); 14] = [
+            (|run| run.seq += 1, "nobody proposed the split"),
+            (
+                |run| {
+                    drop_of_4(run, |event| {
+                        matches!(event, TraceEvent::RangeDescriptor { range: PARENT, .. })
+                    });
+                },
+                "node 4 stated no range 2",
+            ),
+            (
+                |run| {
+                    if let TraceEvent::RangeDescriptor { voters, .. } = stated(run, false, false) {
+                        voters[0] = LEAVES;
+                    }
+                },
+                "node 4 held P with voters [1, 3, 4]",
+            ),
+            (
+                |run| {
+                    let asked = places(run).start;
+                    let after = asked..run.records.len();
+                    let created = last_of_4(run, after, |event| {
+                        matches!(event, TraceEvent::RangeCreated { .. })
+                    });
+                    let created = created.clone();
+                    run.records.insert(asked, created);
+                },
+                "node 4 held P with voters [2, 3, 4], or another range beside it",
+            ),
+            (
+                |run| {
+                    let asked = places(run).start;
+                    if let TraceEvent::RaftApply { index, .. } =
+                        &mut applied_before(run, asked).event
+                    {
+                        *index -= 1;
+                    }
+                },
+                "node 4 had applied Some((",
+            ),
+            (
+                |run| {
+                    let asked = places(run).start;
+                    applied_before(run, asked).at = run.records[asked].at;
+                },
+                "node 4 had applied Some((",
+            ),
+            (
+                |run| {
+                    drop_of_4(run, |event| {
+                        matches!(event, TraceEvent::RaftCommit { range: PARENT, .. })
+                    });
+                },
+                "node 4 did not commit the split",
+            ),
+            (
+                |run| {
+                    drop_of_4(run, |event| {
+                        matches!(event, TraceEvent::RaftAppend { range: PARENT, .. })
+                    });
+                },
+                "node 4 committed the split before it appended it",
+            ),
+            (
+                |run| drop_of_4(run, is_sync),
+                "node 4 synced nothing after its commit",
+            ),
+            (
+                |run| run.records.retain(|record| !is_crash(record)),
+                "node 4 did not crash",
+            ),
+            (
+                |run| {
+                    let crash = places(run).end;
+                    run.records[crash].at += LOOK;
+                },
+                "node 4 crashed at",
+            ),
+            (
+                |run| {
+                    let sync = the_sync(run);
+                    run.records.remove(sync);
+                },
+                "node 4 crashed at",
+            ),
+            (
+                |run| {
+                    let sync = the_sync(run);
+                    if let TraceEvent::WalSynced { up_to, .. } = &mut run.records[sync].event {
+                        *up_to += 1;
+                    }
+                },
+                "node 4's log was synced up to",
+            ),
+            (
+                |run| {
+                    run.records
+                        .retain(|record| !matches!(record.event, TraceEvent::RangeSplit { .. }));
+                },
+                "no node split P at k1 by the entry",
+            ),
+        ];
+        each_is_told(&run, SplitCrash::window, &lacks);
+    }
+
+    /// A second sync before the crash is told, because the crash is then not at the first alone.
+    #[test]
+    fn a_second_sync_before_the_crash_is_told() {
+        let mut run = correct();
+        assert!(run.window().is_ok_and(|window| !window.again));
+        let sync = the_sync(&run);
+        run.records.insert(sync, run.records[sync].clone());
+        if let TraceEvent::WalSynced { up_to, .. } = &mut run.records[sync + 1].event {
+            *up_to += 1;
+        }
+        assert!(run.window().is_ok_and(|window| window.again));
+    }
+
+    /// Node 4 came back with both halves, or with P as it was before the split. With one part of
+    /// either changed in what it stated, it is neither.
+    #[test]
+    fn a_restart_that_lacks_a_part_of_both_halves_or_of_the_old_parent_is_neither() {
+        const NEITHER: &str = "node 4 came back with ";
+        fn change(run: &mut SplitCrash, right: bool, by: fn(&mut u64, &mut u64, &mut Vec<u64>)) {
+            if let TraceEvent::RangeDescriptor {
+                applied,
+                generation,
+                voters,
+                ..
+            } = stated(run, right, true)
+            {
+                by(applied, generation, voters);
+            }
+        }
+        fn cut(run: &mut SplitCrash, right: bool, at: fn(&mut Bytes, &mut Bytes)) {
+            if let TraceEvent::RangeDescriptor { start, end, .. } = stated(run, right, true) {
+                at(start, end);
+            }
+        }
+        fn held(run: &mut SplitCrash) -> &mut Vec<u64> {
+            let window = run.window().expect("the run is of its shape");
+            let back = run.back_at(&window).expect("node 4 started again");
+            match &mut run.records[back].event {
+                TraceEvent::RangesRestated { ranges, .. } => ranges,
+                other => unreachable!("{other:?}"),
+            }
+        }
+        let of_the_parent: [(Doctor, &str); 6] = [
+            (
+                |run| change(run, false, |applied, _, _| *applied -= 1),
+                NEITHER,
+            ),
+            (|run| change(run, false, |_, at, _| *at -= 1), NEITHER),
+            (
+                |run| change(run, false, |_, _, voters| voters[0] = LEAVES),
+                NEITHER,
+            ),
+            (
+                |run| cut(run, false, |start, _| *start = user_key(b"k01")),
+                NEITHER,
+            ),
+            (
+                |run| cut(run, false, |_, end| *end = user_key(b"k01")),
+                NEITHER,
+            ),
+            (
+                |run| {
+                    let crash = places(run).end;
+                    run.records.truncate(crash + 1);
+                },
+                "node 4 did not start again",
+            ),
+        ];
+        let of_the_right_half: [(Doctor, &str); 6] = [
+            (|run| held(run).truncate(1), NEITHER),
+            (
+                |run| change(run, true, |applied, _, _| *applied -= 1),
+                NEITHER,
+            ),
+            (|run| change(run, true, |_, at, _| *at -= 1), NEITHER),
+            (
+                |run| change(run, true, |_, _, voters| voters[0] = LEAVES),
+                NEITHER,
+            ),
+            (
+                |run| cut(run, true, |start, _| *start = user_key(b"k11")),
+                NEITHER,
+            ),
+            (
+                |run| cut(run, true, |_, end| *end = user_key(b"k11")),
+                NEITHER,
+            ),
+        ];
+        let run = correct();
+        assert_eq!(run.recovered(), Ok(Recovered::BothHalves));
+        each_is_told(&run, SplitCrash::recovered, &of_the_parent);
+        each_is_told(&run, SplitCrash::recovered, &of_the_right_half);
+        let run = in_two_batches();
+        assert_eq!(run.recovered(), Ok(Recovered::ParentAsItWas));
+        each_is_told(&run, SplitCrash::recovered, &of_the_parent);
+        each_is_told(
+            &run,
+            SplitCrash::recovered,
+            &[(|run| held(run).push(99), NEITHER)],
+        );
+    }
+
+    /// The new route's read says whether the old route's write was lost only where the write was
+    /// answered `Done` before the read of its key began, and the read found it or nothing.
+    #[test]
+    fn a_write_is_lost_only_where_a_read_after_its_answer_finds_nothing() {
+        fn drop_client(run: &mut SplitCrash, of: u64) {
+            run.records.retain(|record| {
+                !matches!(record.event, TraceEvent::ClientInvoke { client, .. } if client == of)
+            });
+        }
+        fn first_asked(run: &mut SplitCrash) -> &mut TraceRecord {
+            let mut asked = run.records.iter_mut();
+            asked
+                .find(|record| {
+                    matches!(record.event, TraceEvent::ClientInvoke { client: FRESH, .. })
+                })
+                .expect("the client asked")
+        }
+        let run = correct();
+        assert_eq!(run.lost(), Ok(false));
+        assert_eq!(in_two_batches().lost(), Ok(true));
+        let unread: [(Doctor, &str); 6] = [
+            (|run| drop_client(run, STALE), "a client did nothing"),
+            (|run| drop_client(run, FRESH), "a client did nothing"),
+            (
+                |run| answer_with(run, STALE, 0, ClientResult::Swapped(true)),
+                "Op {",
+            ),
+            (
+                |run| {
+                    if let TraceEvent::ClientInvoke { op, .. } = &mut first_asked(run).event {
+                        let key = Bytes::from_static(LEFT_KEY.as_bytes());
+                        *op = ClientOp::Get { key };
+                    }
+                },
+                "Op {",
+            ),
+            (
+                |run| {
+                    let asked = first_asked(run).at;
+                    answer(run, STALE, 0).at = asked;
+                },
+                "Op {",
+            ),
+            (
+                |run| {
+                    let third = Bytes::from_static(VALUES[2].as_bytes());
+                    answer_with(run, FRESH, 0, ClientResult::Value(Some(third)));
+                },
+                "the new route's first read got",
+            ),
+        ];
+        each_is_told(&run, SplitCrash::lost, &unread);
+    }
+
+    /// Each of the six answers that the client with the new routes has after its first read is
+    /// asked for.
+    #[test]
+    fn a_half_that_answers_one_thing_wrong_does_not_serve() {
+        let run = correct();
+        assert_eq!(run.both_halves_serve(), Ok(()));
+        let unasked = (1..=6).filter(|nth| {
+            let mut doctored = run.clone();
+            answer_with(&mut doctored, FRESH, *nth, ClientResult::Swapped(true));
+            doctored.both_halves_serve().is_ok()
+        });
+        assert_eq!(unasked.collect::<Vec<usize>>(), [0; 0]);
     }
 }
