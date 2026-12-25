@@ -2586,7 +2586,7 @@ fn routing_variant_on(name: &str, variants: &[RangeVariant], seeds: u64) -> Vec<
             misapplied,
             splits: raft::splits_of(&report.records).applied,
             resumed: report.splits.from_restarted_done,
-            // D-NNN: with what waited until the run's end.
+            // D-224: with what waited until the run's end.
             tripped: invariants::folded(&report.records)
                 .ends()
                 .into_iter()
@@ -11535,7 +11535,7 @@ fn an_unsynced_removal_is_undone_or_not(
          removed"
     );
     let caught = window.back.then_some((Fold::RemovalDurability, &words[..]));
-    // D-NNN: with what waited until the run's end.
+    // D-224: with what waited until the run's end.
     let said: Vec<(Fold, String)> = invariants::folded_for_moves(&run.records)
         .ends()
         .into_iter()

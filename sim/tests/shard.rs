@@ -1036,7 +1036,7 @@ fn under(
         let folded = invariants::folded(report.records());
         Under {
             outcome: VariantOutcome::reported(report.check()),
-            // D-NNN: with what waited until the run's end.
+            // D-224: with what waited until the run's end.
             tripped: folded
                 .ends()
                 .into_iter()

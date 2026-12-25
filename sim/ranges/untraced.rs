@@ -9,7 +9,7 @@
 //! The run puts the crash there. Every disk operation takes [`DISK`]. A first run of a seed finds
 //! the sync that covers the split's batch, and a second one crashes the leader just before that
 //! sync ends. The crash model keeps the batch on about half of the seeds.
-// D-NNN
+// D-224
 
 use std::time::Duration;
 
@@ -164,7 +164,7 @@ fn splits(event: &TraceEvent, split: u64) -> bool {
 /// The restarted leader refuses the put by the split that it alone states, and check 9 waits for
 /// the split's first trace and passes the refusal. Where the crash took the split's batch with it,
 /// the leader applies the split again and traces it, and nothing waits.
-// D-NNN
+// D-224
 #[test]
 fn a_write_refused_by_a_split_that_no_replica_has_traced_is_right() {
     let mut kept = Vec::new();

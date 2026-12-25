@@ -1544,7 +1544,14 @@ only when its consequence lands.
    range's descriptor in force before its index, or whose descriptor is subsumed, is a
    violation; so is one whose effect is `out_of_span` for a key inside it. A `RaftRead`
    whose key lies outside the span of the descriptor at its `applied`, or on a subsumed
-   one, is a violation. Cheap, exact.
+   one, is a violation. Where the replica had stated a later generation of its range
+   than any value traced at or below that index — a restatement or an install, after a
+   crash between a durable apply and its trace — what it did must agree with its own
+   statement. It is then judged by check 7's map once a value of that generation is
+   traced at or below the statement's index, and again at each later value of the range.
+   If none is when the whole run ends, it is a violation there if the map made it one at
+   once, or if the map as it stands does. The statement only defers the verdict and is
+   never the value, as in check 16 (D-224). Cheap, exact.
 10. **Owners' generations rise.** Fold the first `RaftApply` of each (range, index) with
     effect `applied` and a key, with the generation of its range's descriptor in force
     before that index from check 7: a map from key to the (generation, range) that last
@@ -1553,7 +1560,15 @@ only when its consequence lands.
     `g + 1`, so without the range a left half writing a key its right sibling had written
     would pass. Reads are not folded: a read whose read index lies below a split may be
     served after the right half has written, and still linearizes before that write
-    (§9). Cheap. It is §1's rule, which meta and the client cache merge by.
+    (§9). A write by a replica that had stated a later generation than any traced counts
+    at the stated generation, and waits as in check 9 where the map alone does not show
+    it to be right. It is then judged by the generations that the map gives to it and to
+    the write before it, once a value of the stated generation is traced, and again at
+    each later value of either range. Where the run ends, it is judged as in check 9.
+    Within one range the log orders the writes, not the trace: a crash can put the first
+    trace of an index behind that of a later one. Raft's check 4 asks the order of each
+    server's applies (D-224). Cheap. It is §1's rule, which meta and the client cache
+    merge by.
 11. **A merge applies only where its preconditions hold.** Fold `RangeMerged` with
     `RangeSubsumed`, check 7's map, a history per (range, index) of the configuration in
     force, built from each `RaftConfig`'s `index` (check 3 keeps only the latest per
@@ -1653,13 +1668,21 @@ only when its consequence lands.
     block a `RangeIdsLeased` traced before it granted to the node that led P in the
     split entry's term, carrying the run that node's last `RangesRestated` before it
     took office in that term stated (D-137: the run, not only the node, §5's second
-    rule). Cheap, exact.
+    rule). The clauses on values and on configurations wait, as in check 9, where the
+    replica had stated a value below the change that no apply has traced, or where no
+    apply has traced the latest configuration below it. A node can have a range before
+    the split that makes it is traced, by an install or as the parent of a split. That
+    split then lies at or below the replica's index, and the map comes to the replica's
+    generation. If not, the id was taken twice (D-224). Cheap, exact.
 19. **The ranges tile the keyspace.** Fold check 7's map, in record order by first apply:
     the latest value of every range, with a range dropped at the first `RangeMerged` that
     names it as `right` until a later new value of it is traced. After every event no two
     of those spans overlap, and after every `RaftApply` of a range command they cover the
-    addressable keyspace with no gap. Where check 8 is one node, this is the cluster.
-    Incremental: an interval map.
+    addressable keyspace with no gap. Where check 8 is one node, this is the cluster. A
+    gap that descriptors stated past the latest values hold wholly waits, and so does an
+    overlap with a range that was stated clear of it. Either is over once the spans are
+    right and what was stated is traced, and is a violation where the whole run ends
+    before that (D-224). Incremental: an interval map.
 20. **A placeholder grants nothing** (a rule fold, Q22). Fold `RangeReplicaCreated`,
     `RangeCreated`, `RangesRestated`, `RangeRemoved`, `RaftRefused` and `RaftVote`. A
     `RaftVote` with `granted`, vote or pre-vote, of range R on node `n` when `n` has traced

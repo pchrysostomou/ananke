@@ -18212,6 +18212,9 @@ and `reseed` first folded them in D-098 (e4a8063), and the sharded quorum scenar
 never folded them (D-098's note; #140).
 Code line numbers in this note are those of commit 0284c13 (D-104).
 
+**Amended by D-224.** Check 9 waits where a replica acts by a change that it has stated and that no
+apply has traced yet.
+
 ---
 
 ## D-098 — The root and the meta range: `MetaUpdate` applied as a maximum by generation, sent by each leader on taking office and resent until acknowledged, and lookups through ranges 0 and 1 by the bounded seek
@@ -21070,6 +21073,9 @@ the first measurement's.
   falls the other way. The alternatives: a test instrument that grants a block twice,
   outside §10's count, which would reach the disjointness branch the recommended one
   cannot; or check 18 read as one check, which `IdBlockResumed` trips.
+
+**Amended by D-224.** Checks 9, 10, 18 and 19 can still have something waiting at the end of a run,
+and judge it there.
 
 ---
 
@@ -30571,6 +30577,9 @@ configuration. On the fixed-address transport the first snapshot never
 arrived. These checks cover Q8. Stage D's move completion and Stage E's policy
 use the drain state to move replicas off the node.
 
+**Amended by D-223.** A node also takes an address from the configurations of its ranges. Each of
+these came from an answer of range 0.
+
 ---
 
 ## D-160 — A committed membership change advances the range descriptor
@@ -34428,6 +34437,9 @@ approved the entry and named these. No rule changes.
   next tick, and it won the lead back. It costs an election and no safety. It is the core's
   behaviour at main and is not changed here.
 
+**Amended by D-223.** A configuration gives a node a route as well, and a frame that is dropped for
+want of a route is traced.
+
 ---
 
 ## D-168 — A move keeps three voters, and a range takes a write in the middle of one: check 15, the hold check, `RemoveBeforeCaughtUp` and shape (a) of `sim/move.rs` (SHARD.md §7, §8, §10; Stage D)
@@ -35259,6 +35271,9 @@ waits for the moves workload, and its seed has to be found on the tree that draw
 
 **Amended by D-213.** Rule 3 loses its second sentence, and a range is live also where a server that its
 configuration leaves out can be elected.
+
+**Amended by D-223.** The second exception stands only for a voter that lags behind the
+configuration.
 
 ---
 
@@ -43421,7 +43436,7 @@ verdict that it had.
 
 ---
 
-## D-NNN — Checks 9, 10, 18 and 19 wait for a change that only a replica's own statement holds, as check 16 does (SHARD.md §8; follows D-192, amends D-097, D-106 and D-140)
+## D-224 — Checks 9, 10, 18 and 19 wait for a change that only a replica's own statement holds, as check 16 does (SHARD.md §8; follows D-192, amends D-097, D-106 and D-140)
 
 The words first. A range is one Raft group that holds one span of the keys. Its descriptor names the
 span, the voters and a generation, which rises when the descriptor changes. A split at a key leaves

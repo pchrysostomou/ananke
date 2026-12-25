@@ -1270,7 +1270,7 @@ fn a_success_of_a_collected_replica_ends_no_round_of_the_new_one() {
 /// A node of a finished run states its range one generation later over a span that nobody
 /// committed, and serves a read by it. Check 9 waits for that generation until the run's end, so
 /// the verdict that leaves the re-add window out has to ask check 9 there.
-// D-NNN
+// D-224
 #[test]
 fn a_verdict_beside_the_readd_window_asks_what_waits_at_the_runs_end() {
     let caught = sweep(seeds(), |seed| {

@@ -1,5 +1,5 @@
 //! What checks 9, 10, 18 and 19 say of a replica that goes by a descriptor which only its own
-//! statement holds (D-NNN), on traces written by hand.
+//! statement holds (D-224), on traces written by hand.
 //!
 //! Range 2 is `[a, z)` on nodes 1, 2 and 3. Its split at index 5 leaves it `[a, m)` and makes
 //! range 6 `[m, z)`. Node 3 has applied the split durably when it crashes, and has not traced

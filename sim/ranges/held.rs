@@ -323,7 +323,7 @@ impl Beside {
         {
             wrong.push(why);
         }
-        // D-NNN: with what waited until the run's end, where `sound` does not come to it.
+        // D-224: with what waited until the run's end, where `sound` does not come to it.
         for (fold, verdict) in folds.ends() {
             if let Err(why) = verdict
                 && (early, fold) != (true, Fold::Overlap)
@@ -381,7 +381,7 @@ impl Beside {
     pub fn caught(&self) -> Result<Found, String> {
         let folds = invariants::folded_for_moves(&self.records);
         let mut wrong = Vec::new();
-        // D-NNN: with what waited until the run's end.
+        // D-224: with what waited until the run's end.
         let failed: Vec<Fold> = folds
             .ends()
             .into_iter()
@@ -598,7 +598,7 @@ mod tests {
     /// and serves a read by it. Check 9 waits for that generation until the run's end. Where
     /// check 8 names an overlap on the correct node, [`sound`] ends there, so [`Beside::check`]
     /// has to ask each check its end.
-    // D-NNN
+    // D-224
     #[test]
     fn a_verdict_beside_the_overlap_asks_what_waits_at_the_runs_end() {
         for case in [Case::Twice, Case::NonVoter, Case::NonVoterPart] {

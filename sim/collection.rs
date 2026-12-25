@@ -860,7 +860,7 @@ impl Report {
     /// The first violation of any other check, with the seed.
     pub fn check_beside_the_readd_window(&self) -> Result<IncomingJudged, String> {
         self.checked_by(|records| {
-            // D-NNN: every end that waits is asked, and not check 16's alone.
+            // D-224: every end that waits is asked, and not check 16's alone.
             ananke_shard::invariants::folded(records).ended_beside_the_readd_window()
         })
     }
