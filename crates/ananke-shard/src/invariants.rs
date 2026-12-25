@@ -1998,12 +1998,14 @@ impl ServingWithinSpan {
 ///
 /// A write is taken at the generation its replica had stated where the map has none as late
 /// yet. One that breaks the rule by that generation is a violation at once. One that the map does
-/// not show to be right waits until the map has a value of that generation. If none lands, it is a
-/// violation at the run's end where the map made it one at once, and where the map as it stands
-/// does ([`GenerationsRise::ended`]). For that the map gives the generation of both writes: what a
-/// replica stated for the first is not held against what the map has for the second. And within one
-/// range the log orders the writes, not the trace: a crash can hide the first apply of an index
-/// until after a later index of the same range was applied and traced.
+/// not show to be right waits until the map has a value of that generation. It is judged by the
+/// map then, and again at each later value of its range or of the range that wrote the key before
+/// it. If none lands, it is a violation at the run's end where the map made it one at once, and
+/// where the map as it stands does ([`GenerationsRise::ended`]). For all this the map gives the
+/// generation of both writes: what a replica stated for the first is not held against what the map
+/// has for the second. And within one range the log orders the writes, not the trace: a crash can
+/// hide the first apply of an index until after a later index of the same range was applied and
+/// traced.
 // D-NNN: the generation that only the replica has stated, and the order of one range's writes.
 #[derive(Clone, Debug, Default)]
 pub struct GenerationsRise {
@@ -2011,7 +2013,8 @@ pub struct GenerationsRise {
     seen: BTreeMap<(u64, u64), ()>,
     /// Per key, the write that came last.
     last: BTreeMap<Bytes, Written>,
-    /// The writes that the map did not show to be right, in trace order.
+    /// The writes that wait or have waited, for the map did not show them to be right, in trace
+    /// order.
     // D-NNN
     waiting: Vec<Unshown>,
     /// How many have waited.
@@ -2043,7 +2046,7 @@ struct Unshown {
     stated: (u64, u64),
     /// The range and the index of the write that it came after.
     after: Option<(u64, u64)>,
-    /// The violation that it was by the map when it began to wait.
+    /// The violation that it was by the map when it began to wait, while it waits.
     at_once: Option<String>,
 }
 
@@ -2096,14 +2099,10 @@ impl GenerationsRise {
                 effect: ApplyEffect::Applied,
                 ..
             } => (*range, *index, key),
-            // The records that can put the value some wait for. By that generation none of
-            // them broke the rule.
+            // The records that can put the value some wait for.
             // D-NNN
             TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeDescriptor { range, .. } => {
-                self.waiting.retain(|write| {
-                    let (at, generation) = write.stated;
-                    write.range != *range || !descriptors.reaches(*range, at, generation)
-                });
+                self.landed(*range, descriptors);
                 return;
             }
             _ => return,
@@ -2157,6 +2156,24 @@ impl GenerationsRise {
                 };
                 self.last.insert(key.clone(), written);
             }
+        }
+    }
+
+    /// Judges what waited, wherever the map has caught up with the statement, where the map's new
+    /// value is of the range of the write or of the one before it. By the stated generation the
+    /// write kept the rule, against the generation that the one before it was taken at. The map can
+    /// give that one a later generation, for its replica may not have traced a change below it.
+    // D-NNN
+    fn landed(&mut self, range: u64, descriptors: &Descriptors) {
+        for write in &mut self.waiting {
+            let (at, generation) = write.stated;
+            let of = write.range == range || write.after.is_some_and(|(by, _)| by == range);
+            if !of || !descriptors.reaches(write.range, at, generation) {
+                continue;
+            }
+            write.at_once = None;
+            let fault = write.fault(descriptors);
+            self.violation = self.violation.take().or(fault);
         }
     }
 
@@ -2397,7 +2414,7 @@ pub struct SplitLineage {
     /// The ids that are taken: of each right half that a split named, of each range made at the
     /// bootstrap, and of each that was installed or split where check 7's map had a value of it.
     named: BTreeSet<u64>,
-    /// What nodes had of ranges whose ids were not taken yet.
+    /// What nodes had of ranges that check 7's map had no value of at that index.
     // D-NNN
     early: BTreeMap<u64, Vec<Early>>,
     /// The first `RangeSplit` of each (parent, index): the right half and the key.
@@ -2458,15 +2475,12 @@ fn taken_before(range: u64, index: u64, right: u64) -> String {
 }
 
 impl SplitLineage {
-    /// Notes that a node had `range` at `index` with no value of it in check 7's map. An id that
-    /// is taken already has nothing to wait for.
+    /// Notes that a node had `range` at `index` with no value of it in check 7's map.
     // D-NNN
     fn had_early(&mut self, range: u64, index: u64, generation: u64) {
-        if !self.named.contains(&range) {
-            let early = self.early.entry(range).or_default();
-            early.push(Early { index, generation });
-            self.waited += 1;
-        }
+        let early = self.early.entry(range).or_default();
+        early.push(Early { index, generation });
+        self.waited += 1;
     }
 
     fn fail(&mut self, what: String) {

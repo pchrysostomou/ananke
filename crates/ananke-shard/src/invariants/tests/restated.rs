@@ -481,6 +481,21 @@ fn a_change_above_an_untraced_configuration_waits_for_it() {
     passes_at_every_prefix(&records);
     assert_eq!(all(&records), Ok(()));
 
+    // The same, and another leader's entry took the place of a configuration at index 6. What the
+    // change at index 7 starts from is still the joint entry.
+    let lost = a_committed_configuration(6, 99, &[1, 2, 3], &[], false);
+    let mut records = begin();
+    records.extend(joint[..2].to_vec());
+    records.extend(lost[..2].to_vec());
+    records.extend(starts(5, vec![stated(1, 2, 5, b"a", b"z", 1)]));
+    records.push(applied(1, 2, 6, b"b", ApplyEffect::Applied));
+    records.extend(last[..2].to_vec());
+    records.extend(moved(1, 7));
+    passes_at_every_prefix(&records);
+    records.push(late(&joint[2]));
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+
     // The final one is.
     for voters in [[1, 2, 4], [1, 2, 3]] {
         let mut records = begin();
@@ -503,11 +518,16 @@ fn a_change_above_an_untraced_configuration_waits_for_it() {
     }
 }
 
-/// [`started`] with range 3 `[z, zz)` on nodes 4, 5 and 7, and then `more`.
-fn beside_range_3(more: &[Vec<TraceRecord>]) -> Vec<TraceRecord> {
-    let mut records: Vec<_> = [4, 5, 7]
+/// Range 3 `[z, zz)` on nodes 4, 5 and 7.
+fn range_3() -> Vec<TraceRecord> {
+    [4, 5, 7]
         .map(|node| created(node, 3, b"z", b"zz", 1, &[4, 5, 7]))
-        .to_vec();
+        .to_vec()
+}
+
+/// [`started`] with range 3, and then `more`.
+fn beside_range_3(more: &[Vec<TraceRecord>]) -> Vec<TraceRecord> {
+    let mut records = range_3();
     records.extend(started(b"m", 2));
     records.extend(more.concat());
     records
@@ -631,6 +651,405 @@ fn each_end_is_asked_of_a_whole_run() {
             assert!(ended.ends_with(UNTRACED), "{ended}");
         }
     }
+}
+
+/// The verdict of `fold` alone on `records`, which has to begin with `words`.
+fn names(fold: Fold, records: &[TraceRecord], words: &str) {
+    let named = folded(records).verdict_of(fold).expect_err(words);
+    assert!(named.starts_with(words), "{named}");
+}
+
+/// Node 1 applies the split at index 5 without its effect, and writes `x` in range 2 behind it.
+/// Range 6 writes `x` by node 3's statement, which is right. Once node 2 has traced the split, the
+/// map has both writes at its generation.
+#[test]
+fn a_write_is_judged_by_the_map_when_its_statement_lands() {
+    let run = |right: bool| {
+        let mut records = started(b"m", 2);
+        if right {
+            records.extend(split_traced());
+            records.push(applied(1, 2, 6, b"x", ApplyEffect::OutOfSpan));
+        } else {
+            let mut without = split_traced().split_off(3);
+            if let TraceEvent::RaftApply { effect, .. } = &mut without[0].event {
+                *effect = ApplyEffect::None;
+            }
+            records.extend(without);
+            records.push(applied(1, 2, 6, b"x", ApplyEffect::Applied));
+        }
+        records.push(applied(3, 6, 6, b"x", ApplyEffect::Applied));
+        records.push(applied(3, 6, 7, b"t", ApplyEffect::Applied));
+        records.extend(split_records(2, 2, 5, 2, b"m", b"a", b"z", 1, 6));
+        records
+    };
+    passes_at_every_prefix(&run(true));
+    assert_eq!(all(&run(true)), Ok(()));
+    let wrong = run(false);
+    let lands = wrong.len() - 2;
+    passes_at_every_prefix(&wrong[..lands]);
+    let words = "owners' generations: range 6 wrote b\"x\" at index 6 at generation 2, after range 2 \
+                 wrote it at generation 2";
+    let caught = folded(&wrong[..=lands]).verdict().expect_err(words);
+    assert!(caught.starts_with(words), "{caught}");
+    assert!(all(&wrong).is_err());
+}
+
+/// Range 2 is at generation 3 where node 1 writes `x` in it, and node 1 has traced neither change.
+/// The statement by which range 6 writes `x` lands first. The value of range 2 comes behind it.
+#[test]
+fn a_change_of_the_range_before_is_asked_of_a_write_that_landed() {
+    let mut records = started(b"m", 2);
+    records.push(applied(1, 2, 9, b"x", ApplyEffect::Applied));
+    records.extend([
+        crashed(3),
+        recovered(3, 6, 8),
+        stated(3, 6, 8, b"m", b"z", 3),
+        restated(3, &[6]),
+        applied(3, 6, 9, b"x", ApplyEffect::Applied),
+        stated(2, 6, 8, b"m", b"z", 3),
+    ]);
+    let rises = |records: &[TraceRecord]| folded(records).ended_of(Fold::GenerationsRise);
+    assert_eq!(rises(&records), Ok(()));
+    records.push(stated(2, 2, 8, b"a", b"f", 3));
+    let words =
+        "owners' generations: range 6 wrote b\"x\" at index 9 at generation 3, after range 2";
+    names(Fold::GenerationsRise, &records, words);
+}
+
+/// Node 3 is held to the generation that it stated, although the map is behind.
+#[test]
+fn a_write_as_low_as_the_last_one_by_its_own_statement_is_a_violation_at_once() {
+    let words =
+        "owners' generations: range 2 wrote b\"x\" at index 6 at generation 2, after range 6";
+    let mut records = started(b"m", 2);
+    records.push(applied(3, 6, 6, b"x", ApplyEffect::Applied));
+    assert_eq!(folded(&records).verdict(), Ok(()));
+    records.push(applied(3, 2, 6, b"x", ApplyEffect::Applied));
+    names(Fold::GenerationsRise, &records, words);
+    // Node 3 states that range 2 kept its whole span, and node 1 has range 6 by an install. Each does
+    // what its own statement asks for, and only check 10 has both.
+    let mut records = started(b"z", 2);
+    records.retain(|record| !matches!(record.event, TraceEvent::RangeDescriptor { range: 6, .. }));
+    records.extend(installs(1));
+    records.push(applied(1, 6, 7, b"x", ApplyEffect::Applied));
+    passes_at_every_prefix(&records);
+    records.push(applied(3, 2, 6, b"x", ApplyEffect::Applied));
+    let caught = folded(&records).verdict().expect_err(words);
+    assert!(caught.starts_with(words), "{caught}");
+}
+
+/// A write traced late, at a lower generation, takes nothing from the one that is the last.
+#[test]
+fn a_late_write_of_a_lower_generation_leaves_the_last_one_as_it_was() {
+    let mut records = started(b"m", 2);
+    records.push(applied(3, 2, 6, b"b", ApplyEffect::Applied));
+    records.push(applied(1, 2, 4, b"b", ApplyEffect::Applied));
+    records.extend(split_traced());
+    assert_eq!(folded(&records).verdict(), Ok(()));
+    records.push(applied(1, 6, 6, b"b", ApplyEffect::Applied));
+    let words =
+        "owners' generations: range 6 wrote b\"b\" at index 6 at generation 2, after range 2";
+    names(Fold::GenerationsRise, &records, words);
+    // The same by the map alone. Range 6 writes by a generation that nobody commits, and takes
+    // generation 3 below that write only later.
+    let mut records = [started(b"m", 2), split_traced()].concat();
+    records.extend([
+        applied(1, 2, 7, b"b", ApplyEffect::Applied),
+        applied(1, 2, 4, b"b", ApplyEffect::Applied),
+        crashed(3),
+        recovered(3, 6, 8),
+        stated(3, 6, 8, b"m", b"z", 9),
+        restated(3, &[6]),
+        applied(3, 6, 9, b"b", ApplyEffect::Applied),
+    ]);
+    records.extend(split_records(1, 6, 7, 2, b"t", b"m", b"z", 2, 11));
+    let words =
+        "owners' generations: range 6 wrote b\"b\" at index 9 at generation 2, after range 2";
+    let ended = folded(&records).ended_of(Fold::GenerationsRise);
+    let ended = ended.expect_err(words);
+    assert!(ended.starts_with(words), "{ended}");
+}
+
+/// A removed replica's statement goes with it. What its node still does for the range is judged by
+/// the map at once.
+#[test]
+fn a_removal_ends_the_statement_of_the_replica() {
+    let after = |gone: TraceRecord| {
+        let mut records = started(b"m", 2);
+        records.push(gone);
+        records.push(applied(3, 2, 6, b"x", ApplyEffect::OutOfSpan));
+        records
+    };
+    let words = "serving within span: server 3 refused index 6 of range 2";
+    names(Fold::ServingWithinSpan, &after(removed_at(3, 2, 5)), words);
+    // Another range's removal and another node's leave it.
+    for gone in [removed_at(3, 6, 5), removed_at(1, 2, 5)] {
+        let checker = folded(&after(gone));
+        assert_eq!(checker.verdict_of(Fold::ServingWithinSpan), Ok(()));
+    }
+}
+
+/// A node that refuses its store has none of the replicas that it had stated.
+#[test]
+fn a_refused_store_ends_the_statements_of_its_node() {
+    let after = |server: u64| {
+        let mut records = started(b"m", 2);
+        let reason = "a trial".to_string();
+        records.push(record(server, TraceEvent::RaftRefused { server, reason }));
+        records.push(applied(3, 2, 6, b"x", ApplyEffect::OutOfSpan));
+        records
+    };
+    let words = "serving within span: server 3 refused index 6 of range 2";
+    let caught = folded(&after(3)).verdict().expect_err(words);
+    assert!(caught.starts_with(words), "{caught}");
+    passes_at_every_prefix(&after(1));
+}
+
+/// A split gives node 3 range 6 anew. What it had stated of a range 6 before that counts no more.
+#[test]
+fn a_creation_ends_the_statement_of_the_replica_before_it() {
+    let mut records = started(b"t", 9);
+    records.extend(split_records(3, 2, 5, 2, b"m", b"a", b"z", 1, 6));
+    records.push(applied(3, 6, 6, b"p", ApplyEffect::OutOfSpan));
+    let words = "serving within span: server 3 refused index 6 of range 6";
+    names(Fold::ServingWithinSpan, &records, words);
+}
+
+/// Node 3 stated range 2 at index 5. That says nothing of what it does at index 4.
+#[test]
+fn a_statement_says_nothing_of_the_indexes_below_it() {
+    let then = |record: TraceRecord| [started(b"m", 2), vec![record]].concat();
+    let words = "serving within span: server 3 refused index 4 of range 2";
+    let refused = then(applied(3, 2, 4, b"x", ApplyEffect::OutOfSpan));
+    let caught = folded(&refused).verdict().expect_err(words);
+    assert!(caught.starts_with(words), "{caught}");
+    let served = then(read(3, 2, b"x", 4));
+    passes_at_every_prefix(&served);
+    assert_eq!(all(&served), Ok(()));
+}
+
+/// The map has range 2 at generation 3 from index 7 on, and not yet the split at index 5. That is
+/// later than what node 3 stated, so what it does at index 9 waits for nothing.
+#[test]
+fn a_value_above_the_statement_judges_at_once() {
+    let mut records = started(b"m", 2);
+    records.push(stated(1, 2, 7, b"a", b"f", 3));
+    records.push(applied(3, 2, 9, b"g", ApplyEffect::Applied));
+    let words = "serving within span: server 3 applied index 9 of range 2";
+    let caught = folded(&records).verdict().expect_err(words);
+    assert!(caught.starts_with(words), "{caught}");
+}
+
+/// A refusal waits for a value of its own range. One of range 3, as late, says nothing of it. And
+/// where one deed is wrong when the split lands, a right one behind it does not hide it.
+#[test]
+fn each_deed_waits_for_its_own_range_and_is_judged_for_itself() {
+    let refused = applied(3, 2, 6, b"x", ApplyEffect::OutOfSpan);
+    let of_3 = voters_of(vec![stated(4, 3, 5, b"z", b"zz", 2)], &[4, 5, 7]);
+    let records = beside_range_3(&[vec![refused], of_3, split_traced()]);
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+    let mut records = started(b"k", 2);
+    records.push(applied(3, 2, 6, b"l", ApplyEffect::OutOfSpan));
+    records.push(applied(3, 2, 7, b"b", ApplyEffect::Applied));
+    records.extend(split_traced());
+    let words = "serving within span: server 3 refused index 6 of range 2";
+    names(Fold::ServingWithinSpan, &records, words);
+}
+
+/// The first of two changes lands, and the second waits on. It is asked where the run ends.
+#[test]
+fn a_change_that_waits_is_kept_where_another_one_lands() {
+    let mut records = started(b"m", 2);
+    records.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10));
+    records.extend([
+        crashed(3),
+        recovered(3, 2, 11),
+        stated(3, 2, 11, b"a", b"d", 4),
+        restated(3, &[2]),
+        leader(3, 2, 4, 11),
+    ]);
+    records.extend(split_records(3, 2, 13, 4, b"b", b"a", b"d", 4, 12));
+    records.extend(split_traced());
+    let checker = folded(&records);
+    assert_eq!(checker.verdict_of(Fold::SplitLineage), Ok(()));
+    let words = "descriptor lineage: range 2's value at its split's index 13";
+    let ended = checker.ended_of(Fold::SplitLineage).expect_err(words);
+    assert!(ended.starts_with(words), "{ended}");
+}
+
+/// The restated leader splits again, and gives the right half an id of node 1's block. The values
+/// wait, and the id does not.
+#[test]
+fn the_id_of_a_split_that_waits_is_judged_at_once() {
+    let mut records = started(b"m", 2);
+    records.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 7));
+    let words = "descriptor lineage: right half 7 of range 2's split at index 8 lies in a block";
+    let caught = folded(&records).verdict().expect_err(words);
+    assert!(caught.starts_with(words), "{caught}");
+}
+
+/// Only a statement past a range's latest value can hold a gap. Range 6 ends at `t` here, and range
+/// 2 was `[a, z)` by a statement of the generation before the split, or of the split's own.
+#[test]
+fn a_gap_waits_for_no_statement_that_the_map_has_passed() {
+    for generation in [1, 2] {
+        let mut records = started(b"z", generation);
+        let of_6 =
+            |event: &TraceEvent| matches!(event, TraceEvent::RangeDescriptor { range: 6, .. });
+        records.retain(|record| !of_6(&record.event));
+        records.extend(split_records(1, 2, 5, 2, b"m", b"a", b"t", 1, 6));
+        let words = "ranges tile the keyspace: after node Some(1)'s apply of range 2's index 5";
+        names(Fold::Tiling, &records, words);
+    }
+}
+
+/// An overlap waits only for a statement that has the other range clear of it. Range 3 takes
+/// `[m, z)`, and node 3 had stated that range 2 gave up all of that, or only `[t, z)`.
+#[test]
+fn an_overlap_waits_for_no_statement_that_overlaps_too() {
+    let words = "ranges tile the keyspace: range 3's latest span";
+    let grown = |end: &[u8]| vec![stated(4, 3, 5, b"m", end, 2)];
+    let begun = |key: &[u8]| [range_3(), started(key, 2)].concat();
+    passes_at_every_prefix(&[begun(b"m"), grown(b"zz")].concat());
+    let caught = folded(&[begun(b"t"), grown(b"zz")].concat());
+    let caught = caught.verdict().expect_err(words);
+    assert!(caught.starts_with(words), "{caught}");
+    // Nor does one overlap that waits hide another, with range 5 `[zz, zzz)`, which nobody stated.
+    let of_5 = vec![created(8, 5, b"zz", b"zzz", 1, &[8, 9, 10])];
+    let over_both = [of_5, begun(b"m"), grown(b"zzz")].concat();
+    let caught = folded(&over_both).verdict().expect_err(words);
+    assert!(caught.contains("overlaps range 5's"), "{caught}");
+}
+
+/// Node 3's second split leaves the gap `[m, z)`, which its statement of range 6 holds. The gap at
+/// the end of range 3 is in no statement, so it does not wait beside the first.
+#[test]
+fn a_gap_that_waits_hides_no_other() {
+    let second = split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10);
+    let short = split_records(4, 3, 50, 2, b"zm", b"z", b"zt", 1, 12);
+    let mut records = beside_range_3(&[second]);
+    passes_at_every_prefix(&records);
+    records.extend(short);
+    let words = "ranges tile the keyspace: after node Some(4)'s apply of range 3's index 50";
+    names(Fold::Tiling, &records, words);
+}
+
+/// What was stated has landed, and the latest spans are still not right: they are of a later index.
+/// So the gap and the overlap wait on, and are violations where the run ends.
+#[test]
+fn a_statement_that_lands_excuses_no_span_that_is_still_wrong() {
+    let ends = |records: &[TraceRecord], words: &str| {
+        let checker = folded(records);
+        assert_eq!(checker.verdict_of(Fold::Tiling), Ok(()));
+        let ended = checker.ended_of(Fold::Tiling).expect_err(words);
+        assert!(ended.starts_with(words), "{ended}");
+    };
+    // Range 6 is `[m, t)` from index 8 on.
+    let mut gap = started(b"m", 2);
+    gap.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10));
+    gap.push(stated(1, 6, 8, b"m", b"t", 3));
+    gap.extend(split_traced()[..3].to_vec());
+    ends(
+        &gap,
+        "ranges tile the keyspace: after node Some(3)'s apply of range 2's index 8",
+    );
+    // Range 2 is `[a, z)` at index 8, at the generation before the split.
+    let whole = vec![stated(1, 2, 8, b"a", b"z", 1)];
+    let grown = vec![stated(4, 3, 5, b"m", b"zz", 2)];
+    let mut overlap = beside_range_3(&[whole, grown, split_traced()[..2].to_vec()]);
+    ends(&overlap, "ranges tile the keyspace: range 3's latest span");
+    // A merge takes range 3 away, and the overlap with it.
+    overlap.push(record(
+        4,
+        TraceEvent::RangeMerged {
+            range: 1,
+            right: 3,
+            begun: 6,
+            index: 7,
+            right_index: 6,
+            right_generation: 2,
+            right_applied: 6,
+        },
+    ));
+    assert_eq!(folded(&overlap).ended_of(Fold::Tiling), Ok(()));
+}
+
+/// A right run in which what was stated last lands by a change that makes no range, and one in which
+/// it never lands, and an earlier statement is enough.
+#[test]
+fn spans_are_let_go_by_the_statement_that_makes_them_right() {
+    let mut records = started(b"m", 2);
+    for record in &mut records {
+        if let TraceEvent::RaftRecovered {
+            range: 6, applied, ..
+        } = &mut record.event
+        {
+            *applied = 9;
+        }
+        if let TraceEvent::RangeDescriptor {
+            range: 6,
+            index,
+            applied,
+            generation,
+            ..
+        } = &mut record.event
+        {
+            (*index, *applied, *generation) = (9, 9, 3);
+        }
+    }
+    records.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10));
+    records.extend(split_traced());
+    let ended = |records: &[TraceRecord]| folded(records).ended_of(Fold::Tiling);
+    assert!(ended(&records).is_err(), "nobody has traced range 6 at 9");
+    records.push(stated(1, 6, 9, b"m", b"z", 3));
+    assert_eq!(ended(&records), Ok(()));
+    let mut records = started(b"m", 2);
+    records.extend([
+        crashed(3),
+        recovered(3, 2, 8),
+        stated(3, 2, 8, b"a", b"f", 3),
+        recovered(3, 6, 5),
+        stated(3, 6, 5, b"m", b"z", 2),
+        restated(3, &[2, 6]),
+        leader(3, 6, 2, 5),
+    ]);
+    records.extend(split_records(3, 6, 8, 2, b"t", b"m", b"z", 2, 11));
+    assert!(ended(&records).is_err(), "nobody has traced the split at 5");
+    records.extend(split_traced());
+    assert_eq!(ended(&records), Ok(()));
+}
+
+/// What a node has of a range that a split made already says nothing of its id. And a snapshot
+/// taken at the split itself is of the range that the split makes.
+#[test]
+fn an_install_of_a_range_beside_its_split_takes_no_id() {
+    let on_node_9 =
+        |floor, generation| vec![installed_as_created(9, 6, floor, b"m", b"z", generation)];
+    for more in [
+        [split_traced(), on_node_9(100, 5)],
+        [on_node_9(5, 2), split_traced()],
+    ] {
+        let records = beside_range_3(&more);
+        passes_at_every_prefix(&records);
+        assert_eq!(all(&records), Ok(()));
+    }
+}
+
+/// Node 9 installs range 6 below the split at index 5, which the trace has. That split did not make
+/// what it installed. The same id is taken twice where the map has a value of range 6 and nobody has
+/// traced its split: an install takes the id, and then the split of range 3 takes it again.
+#[test]
+fn an_install_that_is_of_no_traced_split_is_a_second_use_of_the_id() {
+    let install = |floor| vec![installed_as_created(9, 6, floor, b"m", b"z", 2)];
+    let below = beside_range_3(&[split_traced(), install(3)]);
+    passes_at_every_prefix(&below);
+    let words = "descriptor lineage: range 2's split at index 5 names right half 6, which";
+    ends_with(&below, words);
+    let value = vec![stated(1, 6, 5, b"m", b"z", 2)];
+    let records = beside_range_3(&[value, install(100), split_with_the_same_id()]);
+    let words = "descriptor lineage: range 3's split at index 50 names right half 6, which";
+    names(Fold::SplitLineage, &records, words);
 }
 
 /// Check 10 takes the order of one range's writes from the log. A server that applies its log
