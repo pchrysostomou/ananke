@@ -81,8 +81,8 @@ use std::time::Duration;
 use ananke_env::moirae::{Decoder, Export};
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
 use ananke_env::{
-    ApplyEffect, ClientOp, ClientResult, Clock, Either, Environment, Instant, MismatchAt, Network,
-    NodeId, RangeState, Rng, Socket, TraceEvent, race,
+    ApplyEffect, ClientOp, ClientResult, Clock, Either, Environment, Instant, MessageId,
+    MismatchAt, Network, NodeId, RangeState, Rng, Socket, TraceEvent, race,
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, user_key};
 use ananke_raft::client::{Reply, Request, Response};
@@ -98,6 +98,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
+use ananke_storage::engine::Variant as EngineVariant;
 use bytes::Bytes;
 use moirae_sched::Policy;
 
@@ -432,21 +433,36 @@ impl Cluster {
         node: NodeVariants,
         range: RangeVariants,
     ) {
+        self.spawn_on(EngineVariant::Correct, sim, id, variants, node, range);
+    }
+
+    /// [`Cluster::spawn`], with the server's storage engine under `engine` ([`run_on_engine`]).
+    // D-233
+    fn spawn_on(
+        self,
+        engine: EngineVariant,
+        sim: &Sim,
+        id: u64,
+        variants: Variants,
+        node: NodeVariants,
+        range: RangeVariants,
+    ) {
         let env = sim.env(node_of_server(id));
         let inner = env.clone();
         match self {
             Self::OneGroup => {
                 env.spawn("raft", async move {
-                    let _ = run_server(inner, node_config(id, variants)).await;
+                    let mut config = node_config(id, variants);
+                    config.engine.variant = engine;
+                    let _ = run_server(inner, config).await;
                 });
             }
             Self::Node => {
                 env.spawn("node", async move {
-                    let _ = ananke_shard::server::run(
-                        inner,
-                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD),
-                    )
-                    .await;
+                    let mut config =
+                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD);
+                    config.engine.variant = engine;
+                    let _ = ananke_shard::server::run(inner, config).await;
                 });
             }
         }
@@ -2543,6 +2559,99 @@ pub struct Report {
     pub splits: SplitStats,
 }
 
+/// One client operation that says something of the servers ([`heard`]).
+// D-222
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Heard {
+    /// When its client asked for it.
+    pub(crate) asked: Instant,
+    /// Whether it is a write.
+    pub(crate) write: bool,
+    /// When it returned, if it did.
+    pub(crate) returned: Option<Instant>,
+}
+
+/// The client operations on the keys that `ours` names, asked for at or after `since`, that say
+/// something of the servers. One that returned does. So does one of which a request was
+/// delivered to a server, if its client's wait for it ([`WRITE_TIMEOUT`], or [`OP_TIMEOUT`] for
+/// a read) was over before the run ended.
+///
+/// A request that was dropped says nothing of the servers: the network lost it, cut the link or
+/// let no frame of that length through, or the client's own send queue was full. One that was
+/// dropped because no server had a socket there does say something. The membership scenario
+/// fails such a run by itself (`gone_after_heal`). Here it counts as not heard. All this is
+/// read off the clients' own records and not off the history, which leaves out an operation
+/// that returned nothing and was never proposed (D-103).
+// D-222
+pub(crate) fn heard(
+    records: &[TraceRecord],
+    cluster: Cluster,
+    since: Instant,
+    ours: impl Fn(&Bytes) -> bool,
+) -> Vec<Heard> {
+    let end = records.last().map_or(since, |r| r.at);
+    // Each operation, by its client and its own number: when it was asked for, whether it is a
+    // write, and whether its client's wait was over at the end.
+    let mut asked: BTreeMap<(u64, u64), (Instant, bool, bool)> = BTreeMap::new();
+    let mut sends: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    let mut under_way: BTreeMap<MessageId, (u64, u64)> = BTreeMap::new();
+    let mut heard: BTreeMap<(u64, u64), Heard> = BTreeMap::new();
+    for record in records {
+        match &record.event {
+            TraceEvent::ClientInvoke { client, seq, op }
+                if record.at >= since && ours(op.key()) =>
+            {
+                let write = op.is_write();
+                let wait = if write { WRITE_TIMEOUT } else { OP_TIMEOUT };
+                asked.insert((*client, *seq), (record.at, write, record.at + wait < end));
+            }
+            TraceEvent::ClientSend {
+                client,
+                seq,
+                invoked,
+                ..
+            } if asked.contains_key(&(*client, *invoked)) => {
+                sends.insert((*client, *seq), *invoked);
+            }
+            TraceEvent::MessageSent {
+                id, from, payload, ..
+            } if server_of(*from).is_none() => {
+                if let Some(request) = cluster.decode_request(payload.clone())
+                    && let Some(invoked) = sends.get(&(request.client, request.seq))
+                {
+                    under_way.insert(*id, (request.client, *invoked));
+                }
+            }
+            TraceEvent::MessageDelivered { id, .. } => {
+                if let Some(operation) = under_way.get(id)
+                    && let (asked, write, true) = asked[operation]
+                {
+                    heard.entry(*operation).or_insert(Heard {
+                        asked,
+                        write,
+                        returned: None,
+                    });
+                }
+            }
+            TraceEvent::ClientReturn { client, seq, .. } => {
+                if let Some(&(asked, write, _)) = asked.get(&(*client, *seq)) {
+                    let returned = Some(record.at);
+                    heard.insert(
+                        (*client, *seq),
+                        Heard {
+                            asked,
+                            write,
+                            returned,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    heard.into_values().collect()
+}
+
 /// A range's first client write after the last heal
 /// ([`Report::recoveries_by_final_range`]).
 // D-113: the write bound per range the run ended with.
@@ -4254,23 +4363,22 @@ impl Report {
     /// configuration, a majority of voters that are able and whose logs are no more up to date
     /// than its own. Whether that server is itself a voter makes no difference (D-213).
     ///
-    /// - It never calls a range live that could elect nobody, with two exceptions. Take the
+    /// - It never calls a range live that could elect nobody, with one exception. Take the
     ///   server it finds. If that server may stand, its timer fires, and each of those voters
     ///   grants, since a vote looks at the log and never at who is a member. The same voters
     ///   then acknowledge its entries. If it may not, its configuration leaves it out, and it
     ///   knows two entries to be committed: the one of that configuration, and one of the last
     ///   term in its log. Then one of those voters holds both. Of all of them the one with the
-    ///   best log has the same configuration, may stand and wins (D-213). The first exception is
+    ///   best log has the same configuration, may stand and wins (D-213). The exception is
     ///   a right half that needs the vote of a placeholder, which grants nothing (Q22). SHARD.md
     ///   §5 says where no apply ends it: an install put that voter's replica of the parent past
     ///   the split, or it has no replica of the parent (#220), or the parent left its node first.
     ///   Only a leader of the right half could then install it there, and nobody is elected. The
     ///   range is called live all the same, as it was before.
     ///   [`crate::shard::RightHalf::excused`] answers for #220's shape in the meta convergence
-    ///   bound alone (D-113, D-142). The second is a voter that has no address of another one
-    ///   while range 0 has no leader to give it (#320). The rule reads no routes, so it counts
-    ///   the two as able to elect each other. No sweep on main reaches that: every node there has
-    ///   every address in its configuration.
+    ///   bound alone (D-113, D-142). The rule reads no routes, and it needs none. The one that
+    ///   stands has the address of every voter of its configuration (D-223), and a voter without
+    ///   the address of the one that stands answers it where its request came from (D-230, #320).
     /// - It never excuses a range that a majority could serve. Nobody else can win, but with a
     ///   vote that was given before: a replica that is down or removed does not answer, a
     ///   quarantined one refuses, and so does one with a more up-to-date log. A sitting leader
@@ -4884,8 +4992,9 @@ impl Report {
     /// over every write is passed by a wedged range beside a live one, since the
     /// live one's writes complete — and not by key, because which key a client draws
     /// next is the client's business and not the cluster's. Every range of a
-    /// scenario this is asked of is written to within milliseconds of any moment its
-    /// clients are running, so this minimum waits on no draw the way one key's does.
+    /// scenario this is asked of is written to within milliseconds of nearly any moment its
+    /// clients are running, so this minimum hardly ever waits on a draw the way one key's
+    /// does. Where it does, the check says so ([`Report::first_writes_asked_late`]).
     ///
     /// **A split does not change this map**, so after one a parent and its right half,
     /// two logs, are one range here, and one minimum over the two is passed by a wedged
@@ -5148,7 +5257,8 @@ impl Report {
     /// ([`Report::writes_after_heal_by_starting_range`]). The per-key reading measures
     /// each write from its own call and so cannot carry that; the per-range one waits on
     /// no client's choice of key and so is not the client's idleness read as the
-    /// cluster's (D-076).
+    /// cluster's (D-076). Once in some ten thousand runs it does wait on that choice, and
+    /// then the range is judged from its first write (D-NNN).
     ///
     /// **And of each range a split cut, from its own first write** (PROPOSED D-121,
     /// #148). The reading from the heal is of the ranges the run started with, and a
@@ -5276,7 +5386,9 @@ impl Report {
 
     /// The recovery time proper (D-076): per range of [`Report::key_range`] with a majority
     /// up, of those in `live`, the first write completed within the bound of **the heal**
-    /// ([`Report::writes_after_heal_by_starting_range`]).
+    /// ([`Report::writes_after_heal_by_starting_range`]). A range that the clients asked for
+    /// its first write too late for that is judged from that write
+    /// (`Report::first_write_was_asked_late`).
     // PROPOSED(D-076): the recovery time proper is asked per range.
     // D-113: read beside the per-range arm from the first call.
     fn recovery_from_the_heal(&self, live: &BTreeSet<u64>) -> Result<(), String> {
@@ -5287,6 +5399,8 @@ impl Report {
             }
             match took {
                 Some(took) if took <= bound => {}
+                // D-NNN
+                Some(took) if self.first_write_was_asked_late(range, took) => {}
                 Some(took) => {
                     return Err(format!(
                         "liveness: range {range} took {took:?} after the last heal to complete a client write, over {bound:?}"
@@ -5304,6 +5418,77 @@ impl Report {
             }
         }
         Ok(())
+    }
+
+    /// Whether it was the clients that made `range`'s first write after the last heal late,
+    /// and not the range. That write completed `took` after the heal, which is over the bound.
+    ///
+    /// The clients draw their keys, and a range of two keys of eight can go without a write
+    /// for two seconds while it answers every read. Then the time from the heal is the
+    /// clients' and says nothing of the range. So three things are asked instead:
+    ///
+    /// - No server heard a write of the range that was asked for in the first three quarters
+    ///   of the bound ([`heard`]). One that the network lost says nothing of the range
+    ///   (D-222). One that a server heard and did not answer counts like any other, so a range
+    ///   that had a write early is judged from the heal.
+    /// - The write completed within the bound of the first one that a server heard.
+    /// - Until then the range was not silent for longer than the bound, from the heal on:
+    ///   between two of its answers there is never more. So it did come back in time. A
+    ///   range that comes back too late is silent for longer, whatever it was asked for.
+    ///
+    /// A run without the clients' records, like a history written by hand, shows neither and
+    /// is judged from the heal.
+    // D-NNN
+    fn first_write_was_asked_late(&self, range: u64, took: Duration) -> bool {
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        let completed = self.last_heal + took;
+        let heard = heard(&self.records, self.cluster, self.last_heal, |key| {
+            (self.key_range)(key) == range
+        });
+        let first = heard.iter().filter(|it| it.write).map(|it| it.asked).min();
+        let within = |from: Instant, to: Instant| to.checked_duration_since(from);
+        let late = first.and_then(|first| within(self.last_heal, first));
+        let asked_late = late.is_some_and(|late| late >= bound * 3 / 4);
+        let in_time = first
+            .and_then(|first| within(first, completed))
+            .is_some_and(|took| took <= bound);
+        let mut answers: Vec<Instant> = heard
+            .iter()
+            .filter_map(|it| it.returned)
+            .filter(|at| *at < completed)
+            .collect();
+        answers.sort_unstable();
+        answers.push(completed);
+        let mut last = self.last_heal;
+        let never_silent = answers.into_iter().all(|at| {
+            let silent = at.duration_since(last);
+            last = at;
+            silent <= bound
+        });
+        asked_late && in_time && never_silent
+    }
+
+    /// The live ranges that took longer than the bound from the last heal to complete a
+    /// client's write, and are not at fault for it (`Report::first_write_was_asked_late`),
+    /// each with that time. Empty on a run that liveness is not asked of. A sweep counts
+    /// them, since they have to be few.
+    // D-NNN
+    #[must_use]
+    pub fn first_writes_asked_late(&self) -> Vec<(u64, Duration)> {
+        if !self.uniform() {
+            return Vec::new();
+        }
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        let live = self.ranges_with_a_majority_up();
+        self.writes_after_heal_by_starting_range()
+            .into_iter()
+            .filter_map(|(range, took)| Some((range, took?)))
+            .filter(|(range, took)| {
+                live.contains(range)
+                    && *took > bound
+                    && self.first_write_was_asked_late(*range, *took)
+            })
+            .collect()
     }
 
     /// The per-range arm read from each range's first post-heal write in the history
@@ -10942,6 +11127,36 @@ pub fn run_on(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
+    run_on_engine(
+        |_| EngineVariant::Correct,
+        cluster,
+        seed,
+        schedule,
+        variants,
+        node_variants,
+        range_variants,
+    )
+}
+
+/// [`run_on`], with the storage engine of server `id` under `engines(id)`. It is for a pin of a
+/// broken server whose fault reached a store before the engine compared each table with its
+/// entry in the manifest: with [`EngineVariant::OpenIgnoresEntry`] beside the server's own
+/// variant the wrong table is installed as it was. No sweep draws it from a seed, and
+/// [`run_on`] runs the correct engine.
+///
+/// On one group this is the engine alone. The end of a snapshot's stream compares there
+/// whatever the engine does (`Assembler::verify`).
+// D-233
+#[must_use]
+pub fn run_on_engine(
+    engines: impl Fn(u64) -> EngineVariant,
+    cluster: Cluster,
+    seed: u64,
+    schedule: Schedule,
+    variants: impl Into<Variants>,
+    node_variants: NodeVariants,
+    range_variants: RangeVariants,
+) -> Report {
     let variants = variants.into();
     let mut sim = Sim::with_panic_decoder(config_on(cluster, seed, &schedule), cluster.decoder());
     let servers: Vec<NodeId> = (0..SERVERS as usize)
@@ -10951,7 +11166,14 @@ pub fn run_on(
     let admin = sim.add_node();
     let stats: Vec<SharedStats> = (0..CLIENTS).map(|_| SharedStats::default()).collect();
     for id in 1..=SERVERS {
-        cluster.spawn(&sim, id, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(id),
+            &sim,
+            id,
+            variants,
+            node_variants,
+            range_variants,
+        );
     }
     for (i, &node) in clients.iter().enumerate() {
         let env = sim.env(node);
@@ -10988,7 +11210,14 @@ pub fn run_on(
     advance(&mut sim, schedule.warmup, &mut watch);
     let restart = |sim: &mut Sim, server: u64| {
         sim.restart(node_of_server(server));
-        cluster.spawn(sim, server, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(server),
+            sim,
+            server,
+            variants,
+            node_variants,
+            range_variants,
+        );
     };
     // The lease trials: the operator hands leadership to the slowest clock, which
     // leads for a while and is then cut off with client 1; twice, so the variant's
@@ -18058,6 +18287,188 @@ mod tests {
                  after the last heal to complete one, over {bound:?}"
             ))
         );
+    }
+
+    /// One operation on `k0` as the clients' records tell it: its call at `at`, its request to
+    /// server 1, the request's delivery unless the network lost it, and the answer if one came.
+    fn asked_for(at: u64, write: bool, delivered: bool, returned: Option<u64>) -> Vec<TraceRecord> {
+        let key = Bytes::from_static(b"k0");
+        let op = if write {
+            ClientOp::Put {
+                key,
+                value: Bytes::from_static(b"v"),
+            }
+        } else {
+            ClientOp::Get { key }
+        };
+        let (client, seq, id) = (1, at, MessageId::new(at));
+        let (from, to) = (client_addr(1), server_addr(1));
+        let payload = Cluster::OneGroup.encode(
+            SINGLE_GROUP,
+            1,
+            Request {
+                client,
+                seq,
+                command: to_command(&op),
+            },
+        );
+        let len = payload.len();
+        let mut events = vec![
+            (at, TraceEvent::ClientInvoke { client, seq, op }),
+            (
+                at,
+                TraceEvent::ClientSend {
+                    client,
+                    seq,
+                    range: SINGLE_GROUP,
+                    generation: 1,
+                    to: 1,
+                    invoked: seq,
+                },
+            ),
+            (
+                at,
+                TraceEvent::MessageSent {
+                    id,
+                    from,
+                    to,
+                    payload,
+                },
+            ),
+        ];
+        if delivered {
+            let dup = false;
+            events.push((
+                at + 5,
+                TraceEvent::MessageDelivered {
+                    id,
+                    from,
+                    to,
+                    len,
+                    dup,
+                },
+            ));
+        }
+        if let Some(returned) = returned {
+            let result = if write {
+                ClientResult::Done
+            } else {
+                ClientResult::Value(None)
+            };
+            events.push((
+                returned,
+                TraceEvent::ClientReturn {
+                    client,
+                    seq,
+                    result,
+                },
+            ));
+        }
+        events
+            .into_iter()
+            .map(|(at, event)| record(ms(at), ms(at), None, event))
+            .collect()
+    }
+
+    /// The recovery time is the range's and not the clients' (D-076). A range that is asked for
+    /// its first write late, and answers what it is asked until then, is judged from that write.
+    /// In each run here the range completes its first write 2.14 s after the heal, 40 ms after
+    /// the call, which is over the bound of 2 s from the heal. What differs is what the clients
+    /// asked before, and whether they were answered.
+    // D-NNN
+    #[test]
+    fn a_first_write_that_is_asked_for_late_is_not_the_ranges_delay() {
+        // Not at the start of the run, so that a time read from there is not the time from the heal.
+        const HEAL: u64 = 3000;
+        const READ: bool = false;
+        const WRITE: bool = true;
+        const HEARD: bool = true;
+        const LOST: bool = false;
+        let run = |before: &[(u64, bool, bool, Option<u64>)], call: u64, ret: u64| {
+            let mut records = vec![record(
+                ms(0),
+                ms(0),
+                Some(1),
+                term_of(1, SINGLE_GROUP, 1, "follower"),
+            )];
+            for &(at, write, delivered, returned) in before {
+                records.extend(asked_for(
+                    at + HEAL,
+                    write,
+                    delivered,
+                    returned.map(|at| at + HEAL),
+                ));
+            }
+            records.extend(asked_for(call + HEAL, WRITE, HEARD, Some(ret + HEAL)));
+            records.sort_by_key(|record| record.at);
+            Report {
+                history: History {
+                    ops: vec![put_at("k0", call + HEAL, Some(ret + HEAL))],
+                    ..History::default()
+                },
+                last_heal: ms(HEAL),
+                ended: ms(9000 + HEAL),
+                ..report(records, Vec::new())
+            }
+        };
+        let read = |at: u64| (at, READ, HEARD, Some(at + 20));
+        let took = Duration::from_millis(2140);
+        // Nobody asks for a write in 2.1 s, or the network loses the only one.
+        for before in [
+            vec![read(100), read(1500)],
+            vec![(60, WRITE, LOST, None), read(100), read(1500)],
+            vec![read(100), (300, READ, HEARD, None), read(1500)],
+            // The first one that a server hears comes in the last quarter of the bound.
+            vec![read(100), read(1200), (1500, WRITE, HEARD, None)],
+        ] {
+            let asked_late = run(&before, 2100, 2140);
+            assert_eq!(asked_late.liveness(), Ok(()), "{before:?}");
+            assert_eq!(asked_late.liveness_by_final_range(), Ok(()), "{before:?}");
+            assert_eq!(
+                asked_late.first_writes_asked_late(),
+                [(SINGLE_GROUP, took)],
+                "{before:?}"
+            );
+        }
+        // Each of these is the range's own delay, and fails as it did.
+        let own = [
+            // A server heard a write, and nobody answered it: over the bound from there, and
+            // twice within the bound of it, but asked for in good time.
+            vec![(60, WRITE, HEARD, None), read(100), read(1500)],
+            vec![(200, WRITE, HEARD, None), read(100), read(1500)],
+            vec![(1499, WRITE, HEARD, None), read(100), read(1500)],
+            // The range answers nothing until the write.
+            vec![(100, READ, HEARD, None), (1500, READ, HEARD, None)],
+            // It answers once, right after the heal, by a lease that outlives it.
+            vec![
+                read(10),
+                (300, READ, HEARD, None),
+                (1500, READ, HEARD, None),
+            ],
+            // Nobody asks it for anything, so nothing shows that it came back.
+            vec![],
+        ];
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        for before in own {
+            let late = run(&before, 2100, 2140);
+            let says = Err(format!(
+                "liveness: range {SINGLE_GROUP} took {took:?} after the last heal to complete \
+                 a client write, over {bound:?}"
+            ));
+            assert_eq!(late.liveness(), says, "{before:?}");
+            assert_eq!(late.liveness_by_final_range(), says, "{before:?}");
+            assert!(late.first_writes_asked_late().is_empty(), "{before:?}");
+        }
+        // And a write that takes over the bound by itself, on a range that answers its reads.
+        let slow = run(&[read(100), read(1500), read(3000)], 2100, 4150);
+        assert_eq!(
+            slow.liveness_of_the_ranges(),
+            Err(format!(
+                "liveness: range {SINGLE_GROUP} took 4.15s after the last heal to complete a \
+                 client write, over {bound:?}"
+            ))
+        );
+        assert!(slow.first_writes_asked_late().is_empty());
     }
 
     // PROPOSED(D-102): the exemption asks for the range shown live.
