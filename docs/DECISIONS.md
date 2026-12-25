@@ -39871,6 +39871,12 @@ allowed. On the sharded sweep it is 0.80 s, as it was.
   `a_leader_that_an_answer_deposes_waits_an_election_timeout` runs the hand-over with the new leader's
   messages late. The lead stays where it was handed. With `DeposedLeaderStandsAtOnce` (bit 29), the
   core as built before, the old leader stands at once and has the lead in the end.
+  `a_left_out_leader_that_an_answer_deposes_waits_an_election_timeout` is the same for a leader that
+  its own configuration leaves out (D-213). Its successor has that configuration too, and does not ask
+  it for a vote. With the variant it takes the lead back, leaves office as soon as it has committed, and
+  the group elects once more. Where such a leader alone does not wait, this is the one that fails of 460
+  tests of the core and its harnesses
+  ([51766858755](https://github.com/pchrysostomou/ananke/actions/runs/51766858755)).
   `a_leader_whose_log_beats_its_successors_stands_at_its_next_tick` holds the exception, and
   `only_a_leader_that_a_newer_term_deposes_waits` holds that a candidate and a leader without its
   quorum stay as they were. `a_deposed_leader_waits_the_timeout_that_it_had_drawn` measures the wait
