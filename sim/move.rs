@@ -25,11 +25,16 @@
 //!
 //! **Shape (c)**, a crash at the collection of node 3's replica, is in [`collecting`]. Shape (b),
 //! X's leader cut off with the last configuration uncommitted, is not built here yet.
+//!
+//! **The replayed split**, a move of X just after X has split, whose incoming learner applies the
+//! split from X's log, is in [`replaying`].
 // D-168
 // D-216: the receiver's restart.
 // D-167: shape (c).
+// D-NNN: the replayed split.
 
 pub mod collecting;
+pub mod replaying;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
