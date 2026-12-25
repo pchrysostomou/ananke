@@ -1688,7 +1688,7 @@ fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
             (4, &[]),
             (5, &[]),
         ],
-        &config(Variant::Correct),
+        Variant::Correct,
     );
     group.elect(s(1));
     group.settle();

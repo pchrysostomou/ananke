@@ -718,9 +718,10 @@ mod tests {
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
-        // for a split's apply as built, and D-209's two and D-210's one for the `meta`
-        // task and its commands as they were, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 29);
+        // for a split's apply as built, D-209's two and D-210's one for the `meta`
+        // task and its commands as they were, and D-NNN's two for a voter's address, none
+        // of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 31);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
