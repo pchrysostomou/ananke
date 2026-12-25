@@ -151,6 +151,7 @@ pub(super) async fn server_over(
         addrs: BTreeMap::new(),
         peer_lookup: None,
         quiet: None,
+        local: local.clone(),
         stores: applier.stores.clone(),
         replicas: applier.replicas.clone(),
         jobs: Queue::new(),
@@ -1364,6 +1365,99 @@ fn a_proof_that_its_replica_has_moved_on_from_holds_no_core() {
     }
 }
 
+/// Under `GcBeforeRemovalCommitted` a host asks for the deletion of its replica when the replica
+/// has made a configuration durable that leaves its node out, and not before the disk says so. The
+/// core is held, and what is to go is the replica as it stands, on no leader's answer. The correct
+/// host asks for nothing. Neither does the broken one where the configuration still names the node
+/// on one side, where the replica is a learner's, whose descriptor never named the node, or where
+/// the range is a system range, which nobody collects.
+// D-NNN
+#[test]
+fn a_host_collects_on_a_durable_append_under_the_variant_alone() {
+    let broken = RangeVariants::of(&[RangeVariant::GcBeforeRemovalCommitted]);
+    let member = described(1, &[1, 2, 3]);
+    let system = RangeDescriptor {
+        range: META_RANGE,
+        ..member.clone()
+    };
+    for (what, variants, held, voters, collects) in [
+        ("the removal", broken, &member, plain(&[2, 3]), true),
+        (
+            "the correct host",
+            RangeVariants::correct(),
+            &member,
+            plain(&[2, 3]),
+            false,
+        ),
+        (
+            "a joint entry",
+            broken,
+            &member,
+            joint(&[1, 2, 3], &[2, 3]),
+            false,
+        ),
+        (
+            "a learner",
+            broken,
+            &described(1, &[2, 3]),
+            plain(&[2, 3]),
+            false,
+        ),
+        ("a system range", broken, &system, plain(&[2, 3]), false),
+    ] {
+        let held = held.clone();
+        let ((), trace) = on_a_node(move |env| async move {
+            let local = Queue::new();
+            let (mut host, _) = server_one(&env, &held, &local).await;
+            host.range_variants = variants;
+            let persist = Persist {
+                term: 1,
+                vote: None,
+                truncate_from: None,
+                append: vec![Entry {
+                    term: 1,
+                    index: 1,
+                    payload: Payload::Config(voters.clone()),
+                }],
+                config: Some((1, voters)),
+                compact_to: None,
+                settled: false,
+            };
+            let mut writing = host.persist(held.range, persist);
+            let early = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(writing.as_mut().poll(cx).is_ready())
+            })
+            .await;
+            assert!(!early, "{what}: the disk takes time");
+            assert_eq!(
+                local.count(|_| true),
+                0,
+                "{what}: asked before it is durable"
+            );
+            writing.await.expect("the append is durable");
+            let asked = local.remove_first(|_| true);
+            assert_eq!(asked.is_some(), collects, "{what}");
+            let Some(asked) = asked else { return };
+
+            let core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
+            assert!(matches!(host.local_core(&asked, &core), CoreWork::Hold));
+            let job = host.jobs.remove_first(|_| true).expect("a job");
+            let incarnation = lock(&host.stores)[&X].incarnation();
+            let order = Collection::Appended {
+                descriptor: held.clone(),
+                incarnation,
+            };
+            assert_eq!(order.out_at(), (0, 1), "no answer, and its own generation");
+            assert_eq!(job.work, ApplyWork::Collect(order));
+        });
+        let holds = trace.iter().filter(|record| {
+            matches!(record.event, TraceEvent::RangeCollectionHeld { server: 1, range }
+                if range == X.get())
+        });
+        assert_eq!(holds.count(), usize::from(collects), "{what}");
+    }
+}
+
 /// The host traces where it holds its replica's core to delete it, and where it lets the core
 /// go on with nothing deleted. A core that takes no tick owes no election, so the timer check
 /// reads both. A proof it does not act on, since the leader was heard after it, holds nothing.
@@ -1714,7 +1808,7 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
             applier.run(ApplyJob { range: X, work }).await;
         }
         let proof = silent(&env, &mut host);
-        host.snaps.push(SnapJob::Collect(proof));
+        host.snaps.push(SnapJob::Collect(Collection::Proven(proof)));
         snapshot_task(&env, &host, &local).run().await;
     });
     let removed = |record: &TraceRecord| matches!(record.event, TraceEvent::RangeRemoved { .. });
