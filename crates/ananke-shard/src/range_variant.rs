@@ -18,7 +18,7 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-eight**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Sixteen are built:
+//!   rule with a reference, built by the stage §12 assigns it. Seventeen are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
@@ -30,8 +30,9 @@
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168),
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
 //!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166) and
-//!   [`RangeVariant::RemovalNotDurable`] (the same, D-167), and three that
-//!   break D-211's rules for it, [`RangeVariant::LeaseAnswersACollector`],
+//!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
+//!   [`RangeVariant::SplitNotAtomicWithDescriptor`] (a split's apply, D-181), and three that
+//!   break D-211's rules for collection, [`RangeVariant::LeaseAnswersACollector`],
 //!   [`RangeVariant::ReturnsBelowRemoval`] and
 //!   [`RangeVariant::ReturnsInTheStreamsTerm`]. The
 //!   stale descriptor is both a server's trust and a client's: Q38 ships
@@ -91,6 +92,7 @@
 // D-214: a split's apply as built, on a node that holds the right half or a part of it.
 // D-209, D-210: the `meta` task and its two commands as they were.
 // D-167: `RemovalNotDurable`, §10's variant for a collection's deletion.
+// D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
 
 use std::fmt;
 
@@ -247,8 +249,9 @@ pub enum RangeVariant {
     /// kept across its restarts, the owner's reading R of D-107. A node that is no bootstrap
     /// node drops every replica at its restart, one that a move put there too. No check but
     /// check 23's fourth clause sees that (D-211, D-216). A test instrument outside
-    /// §10's count: §10's variant for the clause, `SplitNotAtomicWithDescriptor`, is
-    /// Stage D's, and the clause is asserted from Stage C (PROPOSED D-141).
+    /// §10's count: §10's variant for the clause is
+    /// [`RangeVariant::SplitNotAtomicWithDescriptor`], and this one asserts it from Stage C
+    /// (PROPOSED D-141).
     // PROPOSED(D-141)
     // D-216: and on a node that is no bootstrap node.
     RestartDropsRightHalves,
@@ -381,6 +384,40 @@ pub enum RangeVariant {
     /// well, the task is the one before D-209 in everything (`meta_sender`).
     // D-209
     RefillTurnMovesTwice,
+    /// A configuration entry carries no address of its voters, and a node keeps none of a
+    /// configuration, as before D-223: a voter that the bootstrap does not name is found
+    /// through range 0 alone. Without a leader there, two of a range's three voters that hold
+    /// its whole log elect nobody (issue #320). A test instrument outside §10's count: check 25
+    /// and D-223's directed tests catch it.
+    // D-223
+    EntryLeavesOutAddresses,
+    /// A node does not read the addresses of its ranges' configurations when it starts. It
+    /// reads those of a configuration that it takes afterwards, so it is as it should be until
+    /// its first restart. A test instrument outside §10's count: check 25 and D-223's directed
+    /// tests catch it.
+    // D-223
+    StartIgnoresAddresses,
+    /// A leader takes the address of a joining server that its own configuration file has for
+    /// one that every node has. It neither asks range 0 nor puts the address in, so a voter
+    /// whose file lacks the server cannot reach it without range 0. An instrument outside
+    /// §10's count.
+    // D-223
+    LeaderTrustsItsFile,
+    /// A voter applies a split in two batches (SHARD.md §5, §10): P's applied index in the first,
+    /// and both halves' descriptors and the right half's Raft state in a second one after it. A
+    /// node that crashes between the two starts again with the split applied, P's old span and no
+    /// right half, and no entry comes that would bring them. If it leads P then, it takes a write
+    /// to a key of the right half, which the right half's readers never see. Check 7 catches it at
+    /// that start, at a descriptor other than the one that the other replicas have at the same
+    /// applied index, and check 8 at the right half that is not there.
+    // D-181
+    SplitNotAtomicWithDescriptor,
+    /// A node drops an answer that it has no route for, as before D-NNN, but for a placeholder's
+    /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
+    /// arrives, and with range 0 silent nobody is elected (issue #320). It drops the chunks of a
+    /// stream that it cannot answer too, as D-180 had it. An instrument outside §10's count.
+    // D-NNN
+    UnroutedAnswerDropped,
 }
 
 impl RangeVariant {
@@ -415,6 +452,11 @@ impl RangeVariant {
         RangeVariant::AppliedCopyDropped,
         RangeVariant::MetaHintOutlivesItsLeader,
         RangeVariant::RefillTurnMovesTwice,
+        RangeVariant::EntryLeavesOutAddresses,
+        RangeVariant::StartIgnoresAddresses,
+        RangeVariant::LeaderTrustsItsFile,
+        RangeVariant::SplitNotAtomicWithDescriptor,
+        RangeVariant::UnroutedAnswerDropped,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -481,6 +523,12 @@ impl RangeVariant {
             RangeVariant::ReturnsBelowRemoval => 1 << 27,
             RangeVariant::LeaseAnswersACollector => 1 << 29,
             RangeVariant::ReturnsInTheStreamsTerm => 1 << 30,
+            RangeVariant::EntryLeavesOutAddresses => 1 << 31,
+            RangeVariant::StartIgnoresAddresses => 1 << 32,
+            RangeVariant::LeaderTrustsItsFile => 1 << 33,
+            RangeVariant::UnroutedAnswerDropped => 1 << 34,
+            // D-181: a split's apply in two batches.
+            RangeVariant::SplitNotAtomicWithDescriptor => 1 << 35,
         }
     }
 
@@ -505,7 +553,8 @@ impl RangeVariant {
             | RangeVariant::LeaseAnswersACollector
             | RangeVariant::ReturnsBelowRemoval
             | RangeVariant::ReturnsInTheStreamsTerm
-            | RangeVariant::RemovalNotDurable => true,
+            | RangeVariant::RemovalNotDurable
+            | RangeVariant::SplitNotAtomicWithDescriptor => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -518,7 +567,11 @@ impl RangeVariant {
             | RangeVariant::SplitIgnoresHeldRightHalf
             | RangeVariant::AppliedCopyDropped
             | RangeVariant::MetaHintOutlivesItsLeader
-            | RangeVariant::RefillTurnMovesTwice => false,
+            | RangeVariant::RefillTurnMovesTwice
+            | RangeVariant::EntryLeavesOutAddresses
+            | RangeVariant::StartIgnoresAddresses
+            | RangeVariant::LeaderTrustsItsFile
+            | RangeVariant::UnroutedAnswerDropped => false,
         }
     }
 
@@ -555,6 +608,11 @@ impl RangeVariant {
             RangeVariant::AppliedCopyDropped => "AppliedCopyDropped",
             RangeVariant::MetaHintOutlivesItsLeader => "MetaHintOutlivesItsLeader",
             RangeVariant::RefillTurnMovesTwice => "RefillTurnMovesTwice",
+            RangeVariant::EntryLeavesOutAddresses => "EntryLeavesOutAddresses",
+            RangeVariant::StartIgnoresAddresses => "StartIgnoresAddresses",
+            RangeVariant::LeaderTrustsItsFile => "LeaderTrustsItsFile",
+            RangeVariant::SplitNotAtomicWithDescriptor => "SplitNotAtomicWithDescriptor",
+            RangeVariant::UnroutedAnswerDropped => "UnroutedAnswerDropped",
         }
     }
 }
@@ -691,15 +749,16 @@ mod tests {
         // overlap rule, D-131's one for the read check, D-168's one for a move, D-169's
         // one for its learner, D-170's second one for placeholders, D-166's one for a
         // leader's answer to a collector, D-211's three, for what that answer rests on
-        // and for how the node comes back, and D-167's one for the deletion itself, all of
-        // them §10's; and the two instruments
+        // and for how the node comes back, D-167's one for the deletion itself, and D-181's
+        // one for a split's batch, all of them §10's; and the two instruments
         // PROPOSED D-108 moved here from the node's set, D-113's one for D-092's refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
-        // for a split's apply as built, and D-209's two and D-210's one for the `meta`
-        // task and its commands as they were, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 29);
+        // for a split's apply as built, D-209's two and D-210's one for the `meta`
+        // task and its commands as they were, D-223's three for a voter's address, and
+        // D-NNN's one for an answer without a route, none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 34);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -712,14 +771,15 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 16, "§10's sixteen built so far");
+        assert_eq!(counted, 17, "§10's seventeen built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
-        // client as built and K3 as first ruled, D-214's split as built, and D-210's and
-        // D-209's, which keep the `meta` task and its commands as they were.
+        // client as built and K3 as first ruled, D-214's split as built, D-210's and
+        // D-209's, which keep the `meta` task and its commands as they were, and D-223's
+        // three for a voter's address.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -740,7 +800,11 @@ mod tests {
                 "SplitIgnoresHeldRightHalf",
                 "AppliedCopyDropped",
                 "MetaHintOutlivesItsLeader",
-                "RefillTurnMovesTwice"
+                "RefillTurnMovesTwice",
+                "EntryLeavesOutAddresses",
+                "StartIgnoresAddresses",
+                "LeaderTrustsItsFile",
+                "UnroutedAnswerDropped"
             ],
             "the range layer's instruments outside §10's count"
         );
