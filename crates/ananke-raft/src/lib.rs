@@ -13,7 +13,8 @@
 //! share the servers' socket. [`invariants`] are the four log properties of Figure 3
 //! and three folds of the rules behind them, over trace events. [`node`] runs a core
 //! under the `Environment` as the `raft`, `net` and `apply` tasks, joined by
-//! [`queue`]s; the sweep and the linearizability checker live in `sim/`.
+//! [`queue`]s, and [`ticker`] says when such a server steps its ticks; the sweep and the
+//! linearizability checker live in `sim/`.
 //!
 //! # Fault-model tests
 //!
@@ -31,7 +32,37 @@ pub mod node;
 pub mod queue;
 pub mod snapshot;
 pub mod store;
+pub mod ticker;
 pub mod types;
+
+/// Trial only.
+pub mod trial {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static KIND: AtomicU64 = AtomicU64::new(0);
+    static ARG: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+        static DONE: Cell<u64> = const { Cell::new(0) };
+        static LAST: Cell<u64> = const { Cell::new(0) };
+    }
+    /// Chooses the broken server.
+    pub fn set(kind: u64, arg: u64) { KIND.store(kind, Ordering::SeqCst); ARG.store(arg, Ordering::SeqCst); }
+    /// Which broken server runs, and its argument.
+    pub fn plant() -> (u64, u64) { (KIND.load(Ordering::SeqCst), ARG.load(Ordering::SeqCst)) }
+    /// A run starts on this thread.
+    pub fn starts() { COUNT.set(0); DONE.set(0); LAST.set(0); }
+    /// One more of what the plant counts.
+    pub fn count() -> u64 { COUNT.set(COUNT.get() + 1); COUNT.get() }
+    /// A stream of a leader has ended with an install.
+    pub fn installed() { DONE.set(DONE.get() + 1); }
+    /// The leader's stream is alive at `now`.
+    pub fn mark(now: u64) { LAST.set(now); }
+    /// When it last was.
+    pub fn last() -> u64 { LAST.get() }
+    /// How many have.
+    pub fn done() -> u64 { DONE.get() }
+}
 
 pub use apply::{Command, Outcome};
 pub use core::{Input, Output, Persist, Raft, RaftConfig, Role, Variant};
