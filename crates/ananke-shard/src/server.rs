@@ -42,6 +42,7 @@ use std::net::SocketAddr;
 use std::ops::Range as KeyRange;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -86,7 +87,7 @@ use crate::node::{
 use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
-use crate::registry::{self, NodeRecord, PeerLookup, RootAnswers};
+use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
 use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
@@ -634,6 +635,15 @@ pub enum MetaJob {
     },
     /// Resolve a peer that has no configured address through range 0 (Q8).
     LookupNode(ServerId),
+    /// Ask range 0 for its record of a server that joins a range which this node leads
+    /// (SHARD.md §7), and say so where it has none.
+    // D-223: a configuration carries its voters' addresses.
+    LookupJoining {
+        /// The server.
+        node: ServerId,
+        /// Set once range 0 has answered that it has no record.
+        no_record: Arc<AtomicBool>,
+    },
     /// A core of `range` took office: its descriptor goes to the meta range.
     Send {
         /// The range.
@@ -705,6 +715,13 @@ pub fn meta_client(id: ServerId) -> u64 {
 // cannot acknowledge a refill or a meta update sent by this socket.
 fn lookup_client(id: ServerId) -> u64 {
     meta_client(id) ^ (1 << 63)
+}
+
+/// The client id a leader asks under for the record of a server that joins. Its requests have
+/// the `meta` task's own numbers.
+// D-223: a configuration carries its voters' addresses.
+fn joining_client(id: ServerId) -> u64 {
+    lookup_client(id) ^ (1 << 61)
 }
 
 /// The client id a node's collector asks under. The read names its node beside it, and
@@ -4352,6 +4369,8 @@ async fn meta_sender<E: Environment>(
     // (SHARD.md §5, Q17; D-099).
     let mut refill: Option<(u64, u64)> = None;
     let mut refills = Target::new(variants);
+    // D-223: the questions about servers that join, each under one number.
+    let mut joining = Joining::default();
     loop {
         let due = if before_d209 {
             (!pending.is_empty() || refill.is_some()).then(|| env.clock().now() + resend)
@@ -4406,6 +4425,44 @@ async fn meta_sender<E: Environment>(
                 // on the next send after the minimum election timeout.
                 for addr in voters.iter().filter_map(|voter| addrs.get(voter)) {
                     let _ = sock.send(*addr, request.clone()).await;
+                }
+            }
+            // D-223: the same question under a number of its own, because its answer may be
+            // that there is no record, and then only the number says whom it is about.
+            Either::Left(Either::Left(Some(MetaJob::LookupJoining { node, no_record }))) => {
+                let number = joining.number(node, &no_record, || {
+                    seq = seq.wrapping_add(1);
+                    seq
+                });
+                let request = RangedRequest {
+                    range: ROOT_RANGE,
+                    generation: root_generation,
+                    request: Request {
+                        client: joining_client(id),
+                        seq: number,
+                        command: Command::LookupNode { node: node.0 },
+                    },
+                }
+                .encode();
+                for addr in voters.iter().filter_map(|voter| addrs.get(voter)) {
+                    let _ = sock.send(*addr, request.clone()).await;
+                }
+            }
+            Either::Left(Either::Right(Some(RangedResponse { response, .. })))
+                if response.client == joining_client(id) =>
+            {
+                if let Some((node, asker)) = joining.about(response.seq)
+                    && let Reply::Outcome(Outcome::Value(value)) = response.reply
+                {
+                    match value.map(|bytes| NodeRecord::decode(&bytes)) {
+                        Some(Ok(record)) => root_answers.learn(*node, record.address),
+                        Some(Err(_)) => {}
+                        None => {
+                            if let Some(no_record) = asker.upgrade() {
+                                no_record.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
                 }
             }
             Either::Left(Either::Right(Some(RangedResponse { response, .. })))
@@ -4577,6 +4634,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-169: every core of this server is built from this configuration, at a start, at an
     // install and at a split.
     raft.joint_before_caught_up |= range_variants.contains(RangeVariant::JointBeforeCaughtUp);
+    // D-223: a configuration carries its voters' addresses, and the joint entry waits for them.
+    raft.host_tells_addresses = !range_variants.contains(RangeVariant::EntryLeavesOutAddresses);
     let server = id.0;
     let variants = raft.variants;
     // SHARD.md §2: exactly three bootstrap nodes, the replication factor (Q7, Q32). A
@@ -4705,7 +4764,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                             });
                         } else if answered.response.client == meta_client(id)
                             || (answered.range == ROOT_RANGE
-                                && answered.response.client == lookup_client(id)
+                                && [lookup_client(id), joining_client(id)]
+                                    .contains(&answered.response.client)
                                 && root_peers.contains(&from))
                         {
                             // An answer to one of the node's own requests, for the `meta`
@@ -4718,6 +4778,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 let Ok(decoded) = decode(&bytes) else {
                     continue;
                 };
+                // D-NNN: answers that went back to where a request came from. Another server can
+                // be at that address, and they are not for it.
+                if decoded.to.is_some_and(|to| to != id) {
+                    continue;
+                }
                 // D-050: when the frame reached the node, a stamp that reads the time
                 // and nothing else (D-047), so it moves no schedule. It rides the
                 // inbox entry of every message of the frame, and the step that takes
@@ -4774,11 +4839,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         {
                             let _ = sock.send(from, answer).await;
                         }
+                        let sender = from;
                         let from = tagged.frame.from;
                         snaps.push(match tagged.frame.message {
                             message @ Message::InstallSnapshot { .. } => SnapJob::Chunk {
                                 range,
                                 from,
+                                sender,
                                 message,
                             },
                             message => SnapJob::Response {
@@ -4789,8 +4856,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         });
                         continue;
                     }
-                    // D-180: with the address `recv` gave the frame (D-015), which a
-                    // placeholder's rejection goes back to where the node has no route.
+                    // D-180: with the address `recv` gave the frame (D-015), which an answer
+                    // goes back to where the node has no route (D-NNN).
                     let admission = inbox.admit(Received::stamped(tagged, from, received));
                     for dropped in admission.dropped() {
                         env.trace(TraceEvent::RaftInboxDropped {
@@ -5163,6 +5230,19 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
     let (peer_lookup, root_answers) = PeerLookup::new(meta_jobs.clone(), resend);
+    // D-223: a configuration carries its voters' addresses, so a node that starts can reach
+    // the voters of its ranges before range 0 has a leader.
+    if !range_variants.contains(RangeVariant::EntryLeavesOutAddresses) {
+        let read_those_held = !range_variants.contains(RangeVariant::StartIgnoresAddresses);
+        let file = addrs.keys().copied();
+        // `LeaderTrustsItsFile`: whom the leader's own file names, every node knows.
+        let named = if range_variants.contains(RangeVariant::LeaderTrustsItsFile) {
+            peer_lookup.clone().naming(file.clone(), file)
+        } else {
+            peer_lookup.clone().naming(bootstrap.iter().copied(), file)
+        };
+        cores.share_addresses(named, read_those_held);
+    }
     let host = ServerHost {
         env: env.clone(),
         id,
@@ -5362,6 +5442,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             tick: Duration::from_nanos(raft.tick_nanos),
             variants: node_variants,
             cores: variants,
+            ranges: range_variants,
         },
         cores,
         Outbox::new(),
@@ -7323,6 +7404,7 @@ mod tests {
                     let task = TaskConfig {
                         id: host.id,
                         tick: Duration::from_secs(2),
+                        ranges: RangeVariants::correct(),
                         variants: host.node,
                         cores: Variants::correct(),
                     };
@@ -7706,6 +7788,7 @@ mod tests {
                         tick: Duration::from_secs(2),
                         variants,
                         cores: Variants::correct(),
+                        ranges: RangeVariants::correct(),
                     };
                     let cores = Cores::new(variants);
                     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -7796,6 +7879,94 @@ mod tests {
         );
     }
 
+    /// A grant that went back to where a request came from counts for the server that its frame
+    /// names, and for no other (SHARD.md §5; D-NNN). Server 1 stands for election, and server 3
+    /// grants it each vote: in a frame for server 1, and then in a frame for server 2, as it comes
+    /// where an address leads to another server than the one that asked. The first elects server
+    /// 1. With the second it stands again and again and leads nothing. Server 3 grants the
+    /// pre-votes in ordinary frames, so that server 1 asks for votes in both.
+    // D-NNN: an answer without a route goes back to its request's sender.
+    #[test]
+    fn a_returned_grant_elects_only_the_server_that_its_frame_names() {
+        use ananke_env::sim::{Sim, SimConfig};
+        use ananke_raft::Frame;
+
+        use crate::frame::Builder;
+
+        let at = |id: u8| SocketAddr::from(([10, 0, 0, id], 7000));
+        let run_with_grants_for = |named: u64| {
+            let config = ServerConfig {
+                id: ServerId(1),
+                listen: at(1),
+                servers: [1, 2, 3].map(|id| (ServerId(id.into()), at(id))).to_vec(),
+                ranges: Vec::new(),
+                bootstrap: [1, 2, 3].map(ServerId).to_vec(),
+                raft: RaftConfig::default(),
+                engine: EngineConfig::new(PathBuf::from("/n1")),
+                inbox_bytes: 1 << 20,
+                snapshot_cap: 4,
+                id_block: 8,
+                refill_at: 2,
+                node: NodeVariants::correct(),
+                range_variants: RangeVariants::correct(),
+            };
+            let mut sim = Sim::new(SimConfig::new(7));
+            let (node, other) = (sim.add_node(), sim.add_node());
+            let env = sim.env(node);
+            env.clone().spawn("node", async move {
+                run(env, config).await.expect("the node runs");
+            });
+            let votes: Arc<Mutex<u32>> = Arc::default();
+            let env = sim.env(other);
+            env.clone().spawn("grants", {
+                let votes = votes.clone();
+                async move {
+                    let socket = env.net().bind(at(3)).await.expect("a bind");
+                    while let Ok((from, frame)) = socket.recv().await {
+                        for asked in decode(&frame).expect("a batch frame").messages {
+                            let cap = ananke_env::MAX_FRAME_LEN;
+                            let granted = true;
+                            let (mut answer, message) = match asked.frame.message {
+                                Message::PreVote { term, .. } => (
+                                    Builder::new(cap),
+                                    Message::PreVoteResponse { term, granted },
+                                ),
+                                Message::RequestVote { term, .. } => {
+                                    *lock(&votes) += 1;
+                                    (
+                                        Builder::for_one(cap, ServerId(named)),
+                                        Message::RequestVoteResponse { term, granted },
+                                    )
+                                }
+                                _ => continue,
+                            };
+                            let from_three = Frame {
+                                from: ServerId(3),
+                                message,
+                            };
+                            answer.push(asked.range, &from_three.encode());
+                            socket.send(from, answer.finish()).await.expect("a send");
+                        }
+                    }
+                }
+            });
+            sim.run_for(Duration::from_secs(5));
+            let trace = sim.trace();
+            let led = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
+            let led = trace.iter().filter(|record| led(&record.event)).count();
+            let votes = *lock(&votes);
+            (votes, led)
+        };
+
+        let (votes, led) = run_with_grants_for(1);
+        println!("grants for server 1: {votes} votes asked for, a leader {led} times");
+        assert!(votes > 0 && led > 0, "server 1 counts its own grants");
+        let (votes, led) = run_with_grants_for(2);
+        println!("grants for server 2: {votes} votes asked for, a leader {led} times");
+        assert!(votes > 2, "server 1 asks again and again: {votes}");
+        assert_eq!(led, 0, "a vote for server 2 elected server 1");
+    }
+
     /// A node that holds a placeholder of a range answers the range's leader (SHARD.md §5,
     /// Q22), and the placeholder changes nothing of what the node tells anybody else. A client
     /// and an operator ask the node for the range before the append that makes the placeholder,
@@ -7826,6 +7997,7 @@ mod tests {
                     tick: Duration::from_secs(2),
                     variants: host.node,
                     cores: Variants::correct(),
+                    ranges: RangeVariants::correct(),
                 };
                 let cores = Cores::new(host.node);
                 let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -8259,11 +8431,13 @@ mod tests {
     /// configuration is in force, committed or not, and while the configuration in force is
     /// not committed as the leader knows it: `C_new` appended and uncommitted, whether or
     /// not a later entry follows it or the leader is in it, or an earlier term's `C_new` that
-    /// a newly elected leader has not yet seen commit (`Raft::changing`). The test drives the
-    /// host's own `local_input` with a core in each state, beside two leaders with no change
-    /// under way, whose splits take an id and are proposed: one before any change, and the
-    /// newly elected leader once its first commit covers `C_new`. No schedule reaches this
-    /// refusal: no scenario of the tree both changes a range's configuration and splits it.
+    /// a newly elected leader has not yet seen commit (`Raft::changing`). It is under way too
+    /// while the leader waits for range 0's word on a server that has caught up (D-223). The
+    /// test drives the host's own `local_input` with a core in each state, beside two leaders
+    /// with no change under way, whose splits take an id and are proposed: one before any
+    /// change, and the newly elected leader once its first commit covers `C_new`. No schedule
+    /// of the tree reaches this refusal: a scenario that both changes a range's configuration
+    /// and splits it waits for the change to end first.
     ///
     /// The block holds ids throughout, so "no id taken" reads the ids left, not an empty
     /// block's zero. Each answer is read before `changing()` is asked, so a core that stops
@@ -8583,7 +8757,7 @@ mod tests {
         let joint = Configuration {
             voters: vec![ServerId(1), ServerId(2)],
             new_voters: Some(vec![ServerId(1)]),
-            learners: Vec::new(),
+            ..Configuration::default()
         };
         let core = elect(Raft::restore_compacted(
             ServerId(1),
@@ -8712,6 +8886,36 @@ mod tests {
              refused at once, and takes no id"
         );
         assert!(core.changing());
+
+        // D-223
+        // (h) A leader of one adds server 2, which has caught up, and waits for range 0's word
+        // on where it is. The configuration in force is plain and committed, and the word is
+        // all that the joint entry waits for: with it the next answer brings the entry.
+        let told = RaftConfig {
+            host_tells_addresses: true,
+            ..config.clone()
+        };
+        let mut core = Raft::new(ServerId(1), Configuration::of(&[ServerId(1)]), told, 7);
+        core.step(Input::Campaign);
+        core.step(Input::Applied(1));
+        let outputs = core.step(Input::Change(vec![ServerId(1), ServerId(2)]));
+        assert!(!rejected(&outputs), "the change is accepted");
+        ack(&mut core, 1, 1, 2);
+        assert_eq!(
+            core.membership(),
+            &Configuration::of(&[ServerId(1)]),
+            "no joint entry without the word"
+        );
+        assert_eq!(
+            ask(&core, 10),
+            (None, Some(refused(10)), 8),
+            "a split asked while a change waits for an address is refused at once, and takes no \
+             id"
+        );
+        assert!(core.changing());
+        core.tell_address(ServerId(2), None);
+        ack(&mut core, 1, 2, 2);
+        assert!(core.membership().new_voters.is_some(), "the word was all");
     }
 
     /// What [`split_with_no_descriptor`] found once the split's apply was done: its effect
@@ -9297,7 +9501,7 @@ mod tests {
         let joint = Configuration {
             voters: vec![ServerId(1), ServerId(2), ServerId(3)],
             new_voters: Some(vec![ServerId(1), ServerId(2), ServerId(4)]),
-            learners: Vec::new(),
+            ..Configuration::default()
         };
         for id in [ServerId(1), ServerId(4)] {
             let found = split_on(id, joint.clone());
@@ -9558,6 +9762,35 @@ mod tests {
         );
         assert_eq!(found.added, 1, "R's core is queued");
         assert_eq!(found.table, case.after);
+    }
+
+    /// The right half has its voters' addresses from the split on (SHARD.md §7). Server 3 of
+    /// {1, 2, 3} joined, and P's configuration says where it is. The split writes that into both
+    /// of R's keys that hold a configuration, the configuration's own and the snapshot record's.
+    // D-223: a configuration carries its voters' addresses.
+    #[test]
+    fn a_split_writes_its_voters_addresses_into_the_right_half() {
+        use ananke_raft::store::PURPOSE_SNAPSHOT;
+
+        let address = Bytes::from_static(b"10.0.0.3:7000");
+        let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)])
+            .with_addresses(&BTreeMap::from([(ServerId(3), address.clone())]));
+        let found = split_on(ServerId(1), config);
+        assert_eq!(found.answered, Some((ApplyEffect::Took, Outcome::Done)));
+        let prefix = KeyPrefix::group(split_case().r.get());
+        let mut holds = vec![
+            prefix.key(PURPOSE_CONFIG, b"config"),
+            prefix.key(PURPOSE_SNAPSHOT, b"snapshot"),
+        ];
+        holds.sort();
+        let has_it = |value: &Bytes| value.windows(address.len()).any(|at| at == address);
+        let keys: Vec<Bytes> = found
+            .right_state
+            .iter()
+            .filter(|(_, value)| has_it(value))
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert_eq!(keys, holds, "R's keys that say where server 3 is");
     }
 
     /// A split leaves what its node holds of its right half already as it is (D-214): on node 1,
@@ -10272,8 +10505,8 @@ mod tests {
     /// both system ranges. Each is a socket that notes what reaches it and answers nothing: the
     /// answers are the test's, in `script`, each at its millisecond. The resend period is
     /// 100 ms and a message takes 1. The run's nonce is 1, so the first job's request is
-    /// number 2. The node holds a replica of range 0. Returns every request but the lookups in
-    /// the order they arrived, and the node's block of ids.
+    /// number 2. The node holds a replica of range 0. Returns every request but the lookups of
+    /// a peer in the order they arrived, and the node's block of ids.
     // D-209
     fn meta_task(
         variants: &[RangeVariant],
@@ -10323,7 +10556,8 @@ mod tests {
                         while let Ok((_, bytes)) = socket.recv().await {
                             let RangedRequest { range, request, .. } =
                                 RangedRequest::decode(bytes).expect("a request");
-                            if request.client != meta_client(NODE) {
+                            if ![meta_client(NODE), joining_client(NODE)].contains(&request.client)
+                            {
                                 continue;
                             }
                             let at = host.clock().now() - start;
@@ -10432,6 +10666,39 @@ mod tests {
                 leader: leader.map(ServerId),
             },
         )
+    }
+
+    /// A question about a joining server goes out again under its own number while range 0 is
+    /// silent, so it stays one entry of the task's ([`Joining`]). The question of another change
+    /// about the same server has a number of its own, and the word that there is no record,
+    /// given to the one, is none for the other.
+    // D-223: a configuration carries its voters' addresses.
+    #[test]
+    fn a_question_about_a_joining_server_goes_out_again_under_its_number() {
+        let [first, second]: [Arc<AtomicBool>; 2] = Default::default();
+        let ask = |asker: &Arc<AtomicBool>| {
+            Does::Job(MetaJob::LookupJoining {
+                node: ServerId(9),
+                no_record: asker.clone(),
+            })
+        };
+        let script = vec![
+            (0, ask(&first)),
+            (100, ask(&first)),
+            (200, ask(&second)),
+            (300, ask(&first)),
+        ];
+        let says: Says = Arc::new(|server, at| {
+            (server == 1 && at > 300).then(|| (1, Reply::Outcome(Outcome::Value(None))))
+        });
+        let (asked, _) = meta_task_among(&[], 320, script, says);
+        let of_server_1: Vec<Asked> = asked.into_iter().filter(|asked| asked.1 == 1).collect();
+        assert_eq!(
+            of_server_1,
+            [(1, 1, 2), (101, 1, 2), (201, 1, 3), (301, 1, 2)]
+        );
+        assert!(first.load(Ordering::Relaxed), "the first has its answer");
+        assert!(!second.load(Ordering::Relaxed), "the second waits on");
     }
 
     const OUTLIVES: RangeVariant = RangeVariant::MetaHintOutlivesItsLeader;
