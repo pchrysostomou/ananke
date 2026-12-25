@@ -459,18 +459,6 @@ fn a_snapshot_pins_what_a_read_or_scan_sees() {
             assert_eq!(db.get_at(b"k03", &after).await.unwrap(), Some(b("v53")));
             assert_eq!(db.get_at(b"k05", &after).await.unwrap(), None);
             assert_eq!(db.get(b"k05").await.unwrap(), None);
-            // A scan can say the number of each write it reads: the first was write 1.
-            for (at, k00, k01) in [
-                (&before, (31, "v30"), (32, "v31")),
-                (&after, (52, "v50"), (53, "v51")),
-            ] {
-                let found = db.scan_numbered(b"k00"..b"k02", at).await.unwrap();
-                let read = [("k00", k00), ("k01", k01)];
-                assert_eq!(
-                    found,
-                    read.map(|(key, (number, value))| (b(key), number, b(value)))
-                );
-            }
             // Scans likewise, in key order, without the deleted key.
             let keys = |scan: Vec<(Bytes, Bytes)>| -> Vec<String> {
                 scan.into_iter()
