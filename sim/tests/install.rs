@@ -11,9 +11,10 @@
 //! compacted past them.
 
 use ananke_raft::core::Variants;
+use ananke_shard::invariants::{self, Judged};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::install::{self, Report};
-use ananke_sim::{seeds, sweep, verdict};
+use ananke_sim::{seeds, sweep, tally, verdict};
 
 /// The correct node.
 fn correct(seed: u64) -> Report {
@@ -107,7 +108,15 @@ const SEEDS: u64 = 32;
 /// the seed rather than letting the rest of the check pass against a silence.
 #[test]
 fn the_correct_node_installs_on_every_seed() {
-    let results = sweep(SEEDS, |seed| correct(seed).check());
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
+    let results = sweep(SEEDS, |seed| {
+        let report = correct(seed);
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
+        report.check()
+    });
+    println!("install: {}", judged.into_inner().unwrap());
     verdict(&results).expect("the correct node passes every seed");
 }
 
@@ -262,10 +271,25 @@ fn a_joiner_reseeded_gets_its_replicas_back_quarantined_and_grants_nothing() {
          (JOINER_TIER_CAP={JOINER_TIER_CAP}, PROPOSED D-109)",
         ananke_sim::seeds()
     );
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = install::run_joiner_reseed(seed);
+        let at_the_end = install::joiner_voter_of(&report.records);
+        let brought: Vec<u64> = at_the_end.difference(&report.voter_of).copied().collect();
+        println!(
+            "PROBE seed {seed}: voter of {} ranges at the loss, of {} at the end, brought in after it {brought:?}",
+            report.voter_of.len(),
+            at_the_end.len()
+        );
+        let had = invariants::judged(&report.records);
+        *tally(&judged) += had;
         (judge(seed, &report), report.answered_after_refusal())
     });
+    println!(
+        "install: the joiner's re-seed: {}",
+        judged.into_inner().unwrap()
+    );
     let asked: Vec<usize> = outcomes.iter().map(|(_, asked)| *asked).collect();
     println!(
         "install: a re-seeded joiner over {seeds} seeds answered vote or pre-vote requests \
