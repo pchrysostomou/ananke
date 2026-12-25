@@ -43,7 +43,7 @@ use std::ops::Range as KeyRange;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::{
@@ -87,7 +87,7 @@ use crate::node::{
 use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
-use crate::registry::{self, NodeRecord, PeerLookup, RootAnswers};
+use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
 use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
@@ -4369,8 +4369,8 @@ async fn meta_sender<E: Environment>(
     // (SHARD.md §5, Q17; D-099).
     let mut refill: Option<(u64, u64)> = None;
     let mut refills = Target::new(variants);
-    // D-NNN: the questions about servers that join, by their numbers, each with its asker.
-    let mut joining: BTreeMap<u64, (ServerId, Weak<AtomicBool>)> = BTreeMap::new();
+    // D-NNN: the questions about servers that join, each under one number.
+    let mut joining = Joining::default();
     loop {
         let due = if before_d209 {
             (!pending.is_empty() || refill.is_some()).then(|| env.clock().now() + resend)
@@ -4430,15 +4430,16 @@ async fn meta_sender<E: Environment>(
             // D-NNN: the same question under a number of its own, because its answer may be
             // that there is no record, and then only the number says whom it is about.
             Either::Left(Either::Left(Some(MetaJob::LookupJoining { node, no_record }))) => {
-                seq = seq.wrapping_add(1);
-                joining.retain(|_, (_, asker)| asker.strong_count() > 0);
-                joining.insert(seq, (node, Arc::downgrade(&no_record)));
+                let number = joining.number(node, &no_record, || {
+                    seq = seq.wrapping_add(1);
+                    seq
+                });
                 let request = RangedRequest {
                     range: ROOT_RANGE,
                     generation: root_generation,
                     request: Request {
                         client: joining_client(id),
-                        seq,
+                        seq: number,
                         command: Command::LookupNode { node: node.0 },
                     },
                 }
@@ -4450,7 +4451,7 @@ async fn meta_sender<E: Environment>(
             Either::Left(Either::Right(Some(RangedResponse { response, .. })))
                 if response.client == joining_client(id) =>
             {
-                if let Some((node, asker)) = joining.get(&response.seq)
+                if let Some((node, asker)) = joining.about(response.seq)
                     && let Reply::Outcome(Outcome::Value(value)) = response.reply
                 {
                     match value.map(|bytes| NodeRecord::decode(&bytes)) {
@@ -10344,8 +10345,8 @@ mod tests {
     /// both system ranges. Each is a socket that notes what reaches it and answers nothing: the
     /// answers are the test's, in `script`, each at its millisecond. The resend period is
     /// 100 ms and a message takes 1. The run's nonce is 1, so the first job's request is
-    /// number 2. The node holds a replica of range 0. Returns every request but the lookups in
-    /// the order they arrived, and the node's block of ids.
+    /// number 2. The node holds a replica of range 0. Returns every request but the lookups of
+    /// a peer in the order they arrived, and the node's block of ids.
     // D-209
     fn meta_task(
         variants: &[RangeVariant],
@@ -10395,7 +10396,8 @@ mod tests {
                         while let Ok((_, bytes)) = socket.recv().await {
                             let RangedRequest { range, request, .. } =
                                 RangedRequest::decode(bytes).expect("a request");
-                            if request.client != meta_client(NODE) {
+                            if ![meta_client(NODE), joining_client(NODE)].contains(&request.client)
+                            {
                                 continue;
                             }
                             let at = host.clock().now() - start;
@@ -10504,6 +10506,39 @@ mod tests {
                 leader: leader.map(ServerId),
             },
         )
+    }
+
+    /// A question about a joining server goes out again under its own number while range 0 is
+    /// silent, so it stays one entry of the task's ([`Joining`]). The question of another change
+    /// about the same server has a number of its own, and the word that there is no record,
+    /// given to the one, is none for the other.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_question_about_a_joining_server_goes_out_again_under_its_number() {
+        let [first, second]: [Arc<AtomicBool>; 2] = Default::default();
+        let ask = |asker: &Arc<AtomicBool>| {
+            Does::Job(MetaJob::LookupJoining {
+                node: ServerId(9),
+                no_record: asker.clone(),
+            })
+        };
+        let script = vec![
+            (0, ask(&first)),
+            (100, ask(&first)),
+            (200, ask(&second)),
+            (300, ask(&first)),
+        ];
+        let says: Says = Arc::new(|server, at| {
+            (server == 1 && at > 300).then(|| (1, Reply::Outcome(Outcome::Value(None))))
+        });
+        let (asked, _) = meta_task_among(&[], 320, script, says);
+        let of_server_1: Vec<Asked> = asked.into_iter().filter(|asked| asked.1 == 1).collect();
+        assert_eq!(
+            of_server_1,
+            [(1, 1, 2), (101, 1, 2), (201, 1, 3), (301, 1, 2)]
+        );
+        assert!(first.load(Ordering::Relaxed), "the first has its answer");
+        assert!(!second.load(Ordering::Relaxed), "the second waits on");
     }
 
     const OUTLIVES: RangeVariant = RangeVariant::MetaHintOutlivesItsLeader;

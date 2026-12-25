@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ananke_env::{ApplyEffect, Environment, Instant};
@@ -72,6 +72,41 @@ pub(crate) struct Question {
     asked: Option<Instant>,
     /// Range 0 has answered that it has no record.
     no_record: Arc<AtomicBool>,
+}
+
+/// The questions about joining servers that the `meta` task has asked range 0, by the number
+/// that each went out under. A repeat goes out under the question's own number. So a question is
+/// one entry for as long as its change waits, and range 0 may have no leader for a day.
+// D-NNN: a configuration carries its voters' addresses.
+#[derive(Debug, Default)]
+pub(crate) struct Joining {
+    asked: BTreeMap<u64, (ServerId, Weak<AtomicBool>)>,
+}
+
+impl Joining {
+    /// The number for the question about `node` whose asker waits with `no_record`: the one it
+    /// has, and otherwise `next`'s. The questions that nobody waits for any more are dropped.
+    pub(crate) fn number(
+        &mut self,
+        node: ServerId,
+        no_record: &Arc<AtomicBool>,
+        next: impl FnOnce() -> u64,
+    ) -> u64 {
+        self.asked.retain(|_, (_, asker)| asker.strong_count() > 0);
+        let asker = Arc::downgrade(no_record);
+        let mut asked = self.asked.iter();
+        if let Some((number, _)) = asked.find(|(_, (_, other))| other.ptr_eq(&asker)) {
+            return *number;
+        }
+        let number = next();
+        self.asked.insert(number, (node, asker));
+        number
+    }
+
+    /// Whom question `number` is about, and what its asker waits with.
+    pub(crate) fn about(&self, number: u64) -> Option<&(ServerId, Weak<AtomicBool>)> {
+        self.asked.get(&number)
+    }
 }
 
 /// The half of [`PeerLookup`] that writes the cache: the `meta` task's, for range 0's
@@ -474,5 +509,34 @@ mod tests {
         answers.learn(LEADER, address(4));
         let registered = Some(Some(Bytes::from(address(4).to_string())));
         assert_eq!(lookup.joining(LEADER, &mut second, now), registered);
+    }
+
+    /// A question that waits for range 0 is one entry under one number, however often it is
+    /// repeated. The next change asks about the same server under a number of its own, and a
+    /// question whose change has gone is dropped.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_question_that_waits_is_one_entry_however_often_it_is_repeated() {
+        let mut joining = Joining::default();
+        let [first, second]: [Arc<AtomicBool>; 2] = Default::default();
+        let mut last = 0;
+        let mut ask = |joining: &mut Joining, asker: &Arc<AtomicBool>| {
+            joining.number(LEADER, asker, || {
+                last += 1;
+                last
+            })
+        };
+        for _ in 0..1000 {
+            assert_eq!(ask(&mut joining, &first), 1);
+        }
+        assert_eq!(joining.asked.len(), 1);
+        assert_eq!(ask(&mut joining, &second), 2);
+        assert_eq!(ask(&mut joining, &first), 1);
+        assert_eq!(joining.asked.len(), 2);
+        drop(first);
+        assert_eq!(ask(&mut joining, &second), 2);
+        assert_eq!(joining.asked.len(), 1);
+        assert!(joining.about(1).is_none(), "its change has gone");
+        assert_eq!(joining.about(2).map(|(node, _)| *node), Some(LEADER));
     }
 }
