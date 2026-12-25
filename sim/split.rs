@@ -1,7 +1,7 @@
 //! `sim/split.rs` (SHARD.md §10): directed shapes about a split, on four nodes, nodes 1
 //! to 3 the bootstrap nodes and node 4 a node that joins and holds nothing (SHARD.md §2).
-//! This file builds shape (i), *overlap*, and shape (ii), *vote*; (iii), *crash*, is
-//! Stage D's.
+//! This file builds shape (i), *overlap*, and shape (ii), *vote*. Shape (iii), *crash*, a node
+//! that crashes while it applies a split, is in [`crash`].
 //!
 //! **Shape (i)** (SHARD.md:1615-1622): P on nodes 1 to 3, and the same cut-off follower
 //! `x` as (ii), its cut lasting until P's leader and R have compacted past `s`. P's left
@@ -75,6 +75,9 @@
 // D-110: `sim/split.rs` (i).
 // D-116: the run cut off from the first start.
 // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
+// D-179: shape (iii).
+
+pub mod crash;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -2182,10 +2185,38 @@ enum Step {
     Read,
 }
 
+/// Who a client of this file's is: its process in the history, and the three servers that it goes
+/// round where an answer names no leader.
+// D-179
+#[derive(Clone, Copy, Debug)]
+struct Who {
+    client: u64,
+    servers: [u64; 3],
+}
+
+impl Default for Who {
+    /// The late-copy client, which goes round the bootstrap nodes.
+    fn default() -> Self {
+        Self {
+            client: LATE_COPY_CLIENT,
+            servers: [1, 2, 3],
+        }
+    }
+}
+
+impl Who {
+    /// The server to ask after `target`.
+    fn after(self, target: u64) -> u64 {
+        self.servers[usize::try_from(target).expect("small") % self.servers.len()]
+    }
+}
+
 /// What the late-copy client keeps between its operations, and what the driver reads of
 /// it.
 #[derive(Default)]
 struct ClientState {
+    /// Whose operations these are.
+    who: Who,
     /// Its cache of descriptors and leader hints (SHARD.md §3).
     cache: Cache,
     /// The next `seq` it sends under.
@@ -2261,8 +2292,8 @@ async fn late_copy_client<E: Environment>(env: E, shared: SharedClient, step: St
     }
 }
 
-/// One operation of the late-copy client, to `first` if given and otherwise where its cache
-/// says, until it returns.
+/// One operation of the late-copy client, or of the client that `shared` names, to `first` if
+/// given and otherwise where its cache says, until it returns.
 async fn operate<E: Environment>(
     env: &E,
     sock: &<E::Net as Network>::Socket,
@@ -2270,6 +2301,8 @@ async fn operate<E: Environment>(
     op: ClientOp,
     first: Option<u64>,
 ) -> Result<(), String> {
+    let who = lock(shared).who;
+    let client = who.client;
     let key = op.key().clone();
     let encoded = user_key(&key);
     let command = crate::raft::to_command(&op);
@@ -2286,11 +2319,11 @@ async fn operate<E: Environment>(
         let (range, generation) = route(&state);
         let target = first
             .or_else(|| state.cache.hint(RangeId(range)).map(|leader| leader.0))
-            .unwrap_or(1);
+            .unwrap_or(who.servers[0]);
         (state.seq, (range, generation), target)
     };
     env.trace(TraceEvent::ClientInvoke {
-        client: LATE_COPY_CLIENT,
+        client,
         seq: invoked,
         op: op.clone(),
     });
@@ -2298,7 +2331,7 @@ async fn operate<E: Environment>(
     loop {
         let seq = lock(shared).seq;
         env.trace(TraceEvent::ClientSend {
-            client: LATE_COPY_CLIENT,
+            client,
             seq,
             range,
             generation,
@@ -2309,7 +2342,7 @@ async fn operate<E: Environment>(
             range: RangeId(range),
             generation,
             request: Request {
-                client: LATE_COPY_CLIENT,
+                client,
                 seq,
                 command: command.clone(),
             },
@@ -2335,7 +2368,7 @@ async fn operate<E: Environment>(
             match race(env, recv, timer).await {
                 Either::Left(Ok((_, bytes))) => {
                     if let Ok(answer) = RangedResponse::decode(bytes)
-                        && answer.response.client == LATE_COPY_CLIENT
+                        && answer.response.client == client
                         && answer.response.seq == seq
                     {
                         break Some(answer.response.reply);
@@ -2347,7 +2380,7 @@ async fn operate<E: Environment>(
         };
         match reply {
             None if !op.is_write() && env.clock().now() < deadline => {
-                target = target % BOOTSTRAP + 1;
+                target = who.after(target);
             }
             None => {
                 return Err(format!(
@@ -2361,7 +2394,7 @@ async fn operate<E: Environment>(
                 state.seq = seq + 1;
                 drop(state);
                 env.trace(TraceEvent::ClientReturn {
-                    client: LATE_COPY_CLIENT,
+                    client,
                     seq: invoked,
                     result: crate::raft::to_result(outcome),
                 });
@@ -2370,7 +2403,7 @@ async fn operate<E: Environment>(
             Some(Reply::NotLeader { leader: Some(who) }) => target = who.0,
             Some(Reply::NotLeader { leader: None }) => {
                 env.clock().sleep(Duration::from_millis(20)).await;
-                target = target % BOOTSTRAP + 1;
+                target = who.after(target);
             }
             Some(Reply::RangeMismatch { descriptors }) => {
                 let decoded: Vec<RangeDescriptor> = descriptors
@@ -2378,26 +2411,28 @@ async fn operate<E: Environment>(
                     .filter_map(|bytes| RangeDescriptor::decode(bytes.clone()).ok())
                     .collect();
                 env.trace(TraceEvent::ClientMismatch {
-                    client: LATE_COPY_CLIENT,
+                    client,
                     seq,
                     descriptors: decoded
                         .iter()
                         .map(|d| (d.range.get(), d.generation, d.start.clone(), d.end.clone()))
                         .collect(),
                 });
+                let unheld = !decoded.iter().any(|held| held.range.get() == range);
                 let mut state = lock(shared);
                 state.seq = seq + 1;
-                if decoded.is_empty() {
-                    state.cache.evict(&encoded);
-                }
                 for descriptor in &decoded {
                     state.cache.learn(descriptor);
                 }
                 (range, generation) = route(&state);
-                target = state
-                    .cache
-                    .hint(RangeId(range))
-                    .map_or(target, |leader| leader.0);
+                // A refusal without a descriptor of the range that the send named is that of a node
+                // with no replica of it: the next server is asked (D-195's K2 and K4).
+                target = if unheld {
+                    who.after(target)
+                } else {
+                    let hint = state.cache.hint(RangeId(range));
+                    hint.map_or(target, |leader| leader.0)
+                };
             }
         }
         if env.clock().now() >= deadline {

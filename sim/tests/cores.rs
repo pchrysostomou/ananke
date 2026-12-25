@@ -8,15 +8,17 @@
 //! seven hundred commits two entries at one index under the leader before D-212.
 //!
 //! - no schedule commits two entries at one index, serves a read that misses a commit, fails a
-//!   check that every trace is asked, or has a joint entry bring in a server whose loss is not
-//!   settled, or which has not been told so;
+//!   check that every trace is asked, leaves a confirmed read waiting, or has a joint entry go in
+//!   beside an open fence, or bring in a server that has not been told that its loss is settled or
+//!   that its leader knows not to have caught up;
 //! - a leader that counts a re-seeded follower at once ([`Variant::ReseededCountsAtOnce`], the
 //!   leader before D-212) is caught, and so is one that tells the follower before its fence is
 //!   committed ([`Variant::ReseededToldAtOnce`]);
 //! - a group that lost a minority of its stores commits again once its servers hear each
 //!   other: the fence leaves no group stuck. The changes of voters here keep their number. One
-//!   to fewer voters can stop a group, and has a directed schedule.
+//!   to fewer voters has a directed schedule.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use ananke_raft::core::{Variant, Variants};
@@ -143,6 +145,68 @@ fn a_leader_that_counts_a_reseeded_follower_at_once_is_caught() {
 #[test]
 fn a_leader_that_tells_a_follower_before_its_fence_is_committed_is_caught() {
     is_caught(Variant::ReseededToldAtOnce);
+}
+
+/// Whether the leader that `variant` makes is caught for the thing that it does wrong, `what`, on
+/// every one of these seeds, in each world whose name ends with `with`. In the other worlds
+/// nobody reads, or no voter changes, so the leader has no occasion.
+fn is_caught_for(variant: Variant, with: &str, what: &str) {
+    let worlds = swept(HIGH_RATE_SHARE, Variants::of(&[variant]));
+    let mut asked = 0;
+    for (world, runs) in worlds
+        .iter()
+        .filter(|(world, _)| world.name.ends_with(with))
+    {
+        let numbers: Vec<u64> = runs
+            .broken
+            .iter()
+            .filter(|(_, why)| why.contains(what))
+            .map(|(number, _)| *number)
+            .collect();
+        let on: BTreeSet<u64> = numbers.iter().map(|number| number / SCHEDULES).collect();
+        println!(
+            "{variant:?}, {}: caught for \"{what}\" on {} schedules of {}, on {} seeds of \
+             {HIGH_RATE_SHARE}",
+            world.name,
+            numbers.len(),
+            HIGH_RATE_SHARE * SCHEDULES,
+            on.len()
+        );
+        assert!(
+            on.len() as u64 == HIGH_RATE_SHARE,
+            "{variant:?} is not caught for \"{what}\" on each seed with {}, only on {on:?}: {:?}",
+            world.name,
+            runs.tally
+        );
+        asked += 1;
+    }
+    assert_eq!(asked, 2, "two worlds end with {with:?}");
+}
+
+/// A leader that counts a rejection for a read and does not serve the read that it has just
+/// confirmed (#375). No read is wrong by it, and only the harness's question about a read that
+/// waits can see it.
+// D-NNN: a leader serves the reads that a rejection has confirmed.
+#[test]
+fn a_leader_that_lets_a_confirmed_read_wait_is_caught() {
+    is_caught_for(
+        Variant::ConfirmedReadWaitsForSuccess,
+        "reads",
+        "a confirmed read waits",
+    );
+}
+
+/// A leader whose joint entry waits for the fence of a server that arrives and for no other
+/// (#377). The groups here go on all the same, since a change keeps the number of voters. The two
+/// schedules in which the group stops are directed ones, in `sim/cores/tests.rs`.
+// D-NNN: the joint entry waits for every open fence.
+#[test]
+fn a_leader_whose_joint_entry_goes_in_beside_an_open_fence_is_caught() {
+    is_caught_for(
+        Variant::JointEntryBesideAnOpenFence,
+        "change",
+        "and its fence behind server",
+    );
 }
 
 /// The fence leaves no group stuck where a change of voters keeps their number, as each does
