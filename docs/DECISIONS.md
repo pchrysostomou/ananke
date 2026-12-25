@@ -38164,7 +38164,7 @@ The older runs had the tests without the records put in, and the tests have only
 | a creation anywhere that repeats a removed incarnation takes it back | `a_start_with_…` |
 | removals, or recoveries, are not counted | `judged_counts_…` |
 
-| The start's clause, in the fold that it had here | Tests that failed |
+| The start's clause, in the fold that it had here (`the_starts_clause_is_…` went with that fold) | Tests that failed |
 |---|---|
 | a creation shows no replica | `a_start_that_…`, `the_starts_clause_is_…`, `the_starts_clause_fails_…` |
 | a descriptor shows none | `a_start_that_…`, `the_starts_clause_fails_…` |

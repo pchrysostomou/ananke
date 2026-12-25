@@ -8312,8 +8312,8 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
     println!("seed {SEED}: {why}");
 
     // Without the record in which node 3 says what it holds, the read bound speaks, as the
-    // variant's load: the clients' writes complete, and the correct node passes the seed. Without
-    // the records of that too, the run passes every check.
+    // variant's load: the clients' writes complete, and the correct node passes the seed (below).
+    // Without the records of that too, the run passes every check.
     report.records.remove(shape.installed);
     let load = report.check().expect_err("node 2 fails on the read bound");
     assert!(
@@ -8327,8 +8327,12 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
         .check()
         .unwrap_or_else(|violation| panic!("another check sees seed {SEED}: {violation}"));
 
-    // The correct node installs on the seed as well.
-    assert!(!invariants::installs_compared(&correct(SEED).records).is_empty());
+    // The correct node installs on the seed as well, and passes it.
+    let stands = correct(SEED);
+    assert!(!invariants::installs_compared(&stands.records).is_empty());
+    stands
+        .check()
+        .unwrap_or_else(|violation| panic!("the correct node fails seed {SEED}: {violation}"));
 
     // The seed that was the pin: installs to compare, and none that check 24 names.
     let moved = buggy(3478, Variant::SharedSnapshotDir);
