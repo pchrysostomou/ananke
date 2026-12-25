@@ -70,6 +70,7 @@ use std::time::Duration;
 
 use ananke_env::MismatchAt;
 use ananke_env::RecoveredAs;
+use ananke_env::StartOver;
 use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
 use ananke_raft::core::{Variant, Variants};
@@ -86,6 +87,7 @@ use ananke_sim::{
     VariantOutcome, assert_decided, lease, node_as_found, raft_as_found, ranges_as_found, seeds,
     sweep, tally, variant_violation, verdict, violations, write_trace,
 };
+use ananke_storage::engine::Variant as EngineVariant;
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> raft::Report {
@@ -8400,6 +8402,15 @@ fn older_table(report: &raft::Report) -> Option<OlderTable> {
 /// step 3. The pin runs its seed as it was found, on the node before D-226 (`StreamOfNoTake`), and
 /// on the node as it stands no install of the run holds an older table, which is asserted.
 ///
+/// **D-NNN refuses the table of step 4.** The engine compares each table with its entry in the
+/// manifest, and the entry of the snapshot at 227 is not the one of the table from 209. So the pin
+/// runs over an engine that takes any whole table for the one listed (`OpenIgnoresEntry`), as every
+/// engine was. Beside it node 3 alone runs over the engine as it stands. The two runs are the same,
+/// record for record, until node 3 reads the store that it is about to install. There it refuses the
+/// store. It does not get the range again in this run: five more streams open, and then the run
+/// fails on the read bound of node 2, which is this variant's load. That a node has the range whole
+/// after such a refusal is shown by the tests of `install/tests/takes.rs` in `ananke-shard`.
+///
 /// **The pin was seed 3478** until D-221. There no other check failed the run. That run cannot be
 /// made any more: a node that holds a silent replica asks the range's leader about it since D-166,
 /// which moved the seed, and no variant takes the question out. On the node as it stands check 24
@@ -8407,15 +8418,22 @@ fn older_table(report: &raft::Report) -> Option<OlderTable> {
 // D-216
 // D-221: from seed 3478, on the node as it stood.
 // D-226: run as found; the situation asserted absent from the node as it stands.
+// D-NNN: as found over the engine without the comparison; the refusal asserted with it.
 #[test]
 fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it() {
     const SEED: u64 = 1684;
-    let mut report = raft::run_on_the_node(
-        SEED,
-        Variant::SharedSnapshotDir,
-        NodeVariants::of(&[NodeVariant::StreamOfNoTake]),
-        RangeVariants::correct(),
-    );
+    let over = |engines: fn(u64) -> EngineVariant| {
+        raft::run_on_engine(
+            engines,
+            Cluster::Node,
+            SEED,
+            raft::Schedule::draw_on_the_node(SEED),
+            Variant::SharedSnapshotDir,
+            NodeVariants::of(&[NodeVariant::StreamOfNoTake]),
+            RangeVariants::correct(),
+        )
+    };
+    let mut report = over(|_| EngineVariant::OpenIgnoresEntry);
     let shape = older_table(&report)
         .unwrap_or_else(|| panic!("seed {SEED}: no install holds an older snapshot's table"));
     assert_eq!(
@@ -8427,6 +8445,78 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
         shape.takes.len() == 2 && shape.takes[0] == shape.takes[1],
         "seed {SEED}: the takes at 227 before the stream: {shape:?}"
     );
+
+    // Node 3 over the engine as it stands, and the others as found. The two runs are the same,
+    // record for record, until node 3 has read the store that it is about to install. As found it
+    // installs it. Over the engine as it stands it refuses it, and asks for the stream again.
+    let compared = over(|id| match id {
+        3 => EngineVariant::Correct,
+        _ => EngineVariant::OpenIgnoresEntry,
+    });
+    let mut both = compared.records.iter().zip(&report.records);
+    let parted = both.position(|(now, found)| now != found);
+    let parted = parted.expect("the two runs are the same");
+    // What node 3 says next of a snapshot of range 3: that it is refused, or what it holds now.
+    let next = |report: &raft::Report, from: usize| {
+        let mut later = report.records.iter().enumerate().skip(from);
+        later.find_map(|(at, record)| match record.event {
+            TraceEvent::RaftSnapshotStartOver {
+                server: 3,
+                range: 3,
+                reason,
+                ..
+            } => Some((at, Err(reason))),
+            TraceEvent::RaftSnapshotState {
+                server: 3,
+                range: 3,
+                last_index,
+                user_keys,
+                ..
+            } => Some((at, Ok((last_index, user_keys)))),
+            _ => None,
+        })
+    };
+    let found = next(&report, parted);
+    assert_eq!(found, Some((shape.installed, Ok((227, 2)))), "as found");
+    let (refused, why) = next(&compared, parted).expect("node 3 answers");
+    assert_eq!(why, Err(StartOver::Unusable), "seed {SEED}, at {refused}");
+    // What node 3 answers from there on to the streams that follow.
+    let mut answers = Vec::new();
+    let mut from = refused;
+    while let Some((at, said)) = next(&compared, from) {
+        answers.push(said);
+        from = at + 1;
+    }
+    let streams = compared.records[refused..].iter().filter(|record| {
+        matches!(
+            record.event,
+            TraceEvent::RaftSnapshotStreams {
+                range: 3,
+                to: 3,
+                ..
+            }
+        )
+    });
+    println!(
+        "seed {SEED}, node 3 compares: parted at {parted}, refused at {refused}, {} streams later, \
+         answers {answers:?}, the run: {:?}",
+        streams.count(),
+        compared.check()
+    );
+    assert!(
+        !answers.contains(&Ok((227, 2))),
+        "seed {SEED}: the older table went in after all: {answers:?}"
+    );
+    // So it is where every node compares: no install puts an older table down. There node 2
+    // refuses another one ten seconds earlier, whose user keys were the right ones.
+    let all = over(|_| EngineVariant::Correct);
+    for (who, now) in [("node 3", &compared), ("every node", &all)] {
+        assert!(older_table(now).is_none(), "{who} compares: an older table");
+        assert!(!invariants::installs_compared(&now.records).is_empty());
+        invariants::folded(&now.records)
+            .verdict_of(Fold::InstalledState)
+            .unwrap_or_else(|violation| panic!("seed {SEED}, {who} compares: {violation}"));
+    }
 
     // Check 24 names the run.
     let why = report.check().expect_err("the install is wrong");
