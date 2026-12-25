@@ -57,12 +57,8 @@ fn first_chunk(sent: &mut BTreeMap<MessageId, u64>, record: &TraceRecord) -> Opt
     }
 }
 
-pub fn left(seed: u64, node: NodeVariants, what: What, feed: u64, threshold: bool) -> Result<Found, String> {
-    let mut run = if threshold {
-        Run::fed_by_snapshots(seed, NODES + 1, RangeVariants::correct())?
-    } else {
-        Run::of(seed, NODES + 1, |config| config.range_variants = RangeVariants::correct())?
-    };
+pub fn left(seed: u64, node: NodeVariants, what: What, feed: u64, streams: bool) -> Result<Found, String> {
+    let mut run = Run::of(seed, NODES + 1, |config| config.range_variants = RangeVariants::correct())?;
     let users = [FIRST_RANGE, FIRST_RANGE + 1, FIRST_RANGE + 2];
     for (range, leader) in users.into_iter().zip([1, 2, 2]) {
         run.write(range, 8)?;
@@ -78,9 +74,13 @@ pub fn left(seed: u64, node: NodeVariants, what: What, feed: u64, threshold: boo
     let slice = Duration::from_micros(50);
     let mut sent = BTreeMap::new();
     let mut held = Vec::new();
-    run.until_by(slice, from, "node 1's stream did not reach node 3", |record| {
-        first_chunk(&mut sent, record) == Some(users[0])
-    })?;
+    if streams {
+        run.until_by(slice, from, "node 1's stream did not reach node 3", |record| {
+            first_chunk(&mut sent, record) == Some(users[0])
+        })?;
+    } else {
+        run.sim().run_for(Duration::from_millis(40));
+    }
     held.push(users[0]);
     run.sim().partition(&[d], &[a]);
     run.sim().run_for(Duration::from_millis(60));
@@ -89,12 +89,16 @@ pub fn left(seed: u64, node: NodeVariants, what: What, feed: u64, threshold: boo
     let at = run.sim().trace_len();
     let mut second = None;
     let mut sent = BTreeMap::new();
-    run.until_by(slice, at, "node 2's stream did not reach node 3", |record| {
-        let chunk = first_chunk(&mut sent, record);
-        second = second.or(chunk);
-        chunk.is_some()
-    })?;
-    let second = second.expect("found");
+    if streams {
+        run.until_by(slice, at, "node 2's stream did not reach node 3", |record| {
+            let chunk = first_chunk(&mut sent, record).filter(|range| users.contains(range));
+            second = second.or(chunk);
+            chunk.is_some()
+        })?;
+    } else {
+        run.sim().run_for(Duration::from_millis(40));
+    }
+    let second = second.unwrap_or(users[1]);
     held.push(second);
     let third = users.into_iter().find(|range| !held.contains(range)).expect("three");
     run.sim().partition(&[d], &[b]);

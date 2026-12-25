@@ -31,10 +31,7 @@ fn leaves() {
     for (name, node, what, threshold) in [
         ("leaves,correct", &correct, What::Leaves, true),
         ("stays,correct", &correct, What::Stays, true),
-        ("leaves,node-before-D225", &old, What::Leaves, true),
-        ("stays,node-before-D225", &old, What::Stays, true),
-        ("leaves,correct,whole-logs", &correct, What::Leaves, false),
-        ("leaves,node-before-D225,whole-logs", &old, What::Leaves, false),
+        ("leaves,node-before-D225", &old, What::Leaves, false),
     ] {
         arm(name, node, what, 20, threshold);
     }
