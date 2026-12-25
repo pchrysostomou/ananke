@@ -1014,8 +1014,10 @@ pub enum TraceEvent {
     /// snapshot's is less. `RaftSnapshotState` beside it is of the snapshot's span alone. Traced
     /// only where there is such a key.
     ///
-    /// **Decided where the engine numbered the switch** (D-047). What another range's entry
-    /// wrote there since is not the install's, and SHARD.md §8's check 24 tells the two apart.
+    /// **Decided where the engine numbered the switch** (D-047). The keys are of two kinds, by the
+    /// number of the write that the engine serves each from. An older one is a key that the
+    /// switch left. A newer one was written since. It is not the install's if another range's
+    /// entry wrote it, and SHARD.md §8's check 24 asks that.
     // D-216
     RaftSnapshotLeft {
         /// The server.
@@ -1026,8 +1028,11 @@ pub enum TraceEvent {
         last_index: u64,
         /// That entry's term.
         last_term: u64,
-        /// The keys as the engine holds them, in order.
-        keys: Vec<Bytes>,
+        /// The keys, as the engine holds them and in order, whose write is numbered no later than
+        /// the switch and the repair that it carried.
+        older: Vec<Bytes>,
+        /// Those whose write is numbered after that.
+        newer: Vec<Bytes>,
     },
     /// A range's live install let the range's hold go with no replica restored
     /// (D-066): the install was abandoned (the staged bytes unusable, the snapshot
