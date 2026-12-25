@@ -1,0 +1,425 @@
+//! What checks 9, 10, 18 and 19 say of a replica that goes by a descriptor which only its own
+//! statement holds (D-NNN), on traces written by hand.
+//!
+//! Range 2 is `[a, z)` on nodes 1, 2 and 3. Its split at index 5 leaves it `[a, m)` and makes
+//! range 6 `[m, z)`. Node 3 has applied the split durably when it crashes, and has not traced
+//! it. At its start it states both halves, and then it leads range 2 in term 3. Node 1 is the
+//! first to trace the split.
+
+use super::*;
+
+fn leader(server: u64, range: u64, term: u64, last_index: u64) -> TraceRecord {
+    record(
+        server,
+        TraceEvent::RaftLeader {
+            server,
+            range,
+            term,
+            last_index,
+        },
+    )
+}
+
+/// The run up to node 3's office: its start states range 2 as `[a, key)` and range 6 as
+/// `[key, z)`, both at `generation` and at index 5.
+fn started(key: &[u8], generation: u64) -> Vec<TraceRecord> {
+    let mut records: Vec<_> = (1..=3)
+        .map(|node| created(node, 2, b"a", b"z", 1, &[1, 2, 3]))
+        .collect();
+    records.extend([
+        restated(1, &[2]),
+        restated(3, &[2]),
+        leased(1, 1, run_of(1), 6, 9, 1),
+        leader(1, 2, 2, 3),
+        crashed(3),
+        recovered(3, 2, 5),
+        stated(3, 2, 5, b"a", key, generation),
+        recovered(3, 6, 5),
+        stated(3, 6, 5, key, b"z", generation),
+        restated(3, &[2, 6]),
+        leased(1, 3, run_of(3), 10, 19, 2),
+        leader(3, 2, 3, 5),
+    ]);
+    records
+}
+
+/// Node 1's apply of the split.
+fn split_traced() -> Vec<TraceRecord> {
+    split_records(1, 2, 5, 2, b"m", b"a", b"z", 1, 6)
+}
+
+/// No prefix of `records` stops the run.
+fn passes_at_every_prefix(records: &[TraceRecord]) {
+    let mut checker = Checker::new(true);
+    for (at, record) in records.iter().enumerate() {
+        checker.push(record);
+        assert_eq!(checker.verdict(), Ok(()), "at record {at}, {record:?}");
+    }
+}
+
+fn ends_with(records: &[TraceRecord], words: &str) {
+    let ended = all(records).expect_err(words);
+    assert!(ended.starts_with(words), "{ended}");
+}
+
+/// The shape of seeds 4126 and 14975.
+#[test]
+fn a_refusal_by_a_restated_split_is_right() {
+    let mut records = started(b"m", 2);
+    records.push(applied(3, 2, 6, b"x", ApplyEffect::OutOfSpan));
+    records.push(applied(3, 2, 7, b"b", ApplyEffect::Applied));
+    passes_at_every_prefix(&records);
+    ends_with(&records, "serving within span: server 3 refused index 6");
+    records.extend(split_traced());
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+}
+
+/// The first shape of the issue: the restated leader splits again.
+#[test]
+fn a_second_split_on_a_restated_one_is_right() {
+    let mut records = started(b"m", 2);
+    records.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10));
+    passes_at_every_prefix(&records);
+    ends_with(
+        &records,
+        "descriptor lineage: range 2's value at its split's index 8",
+    );
+    records.extend(split_traced());
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+}
+
+/// Two nodes crashed so, and the right half serves before any replica has traced it.
+#[test]
+fn a_right_half_that_is_only_restated_serves() {
+    let mut records = started(b"m", 2);
+    records.push(applied(3, 6, 6, b"x", ApplyEffect::Applied));
+    records.push(read(3, 6, b"x", 6));
+    passes_at_every_prefix(&records);
+    ends_with(
+        &records,
+        "serving within span: server 3 applied index 6 of range 6",
+    );
+    records.extend(split_traced());
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+}
+
+/// The write at index 4 was durable on node 3 and not traced when it crashed. Node 1 traces it
+/// after node 3's write at index 6, of a later generation.
+#[test]
+fn a_write_first_traced_late_is_not_a_later_write() {
+    let mut records = started(b"z", 1);
+    records.retain(|record| !matches!(record.event, TraceEvent::RangeDescriptor { range: 6, .. }));
+    records.extend(split_records(3, 2, 6, 3, b"m", b"a", b"z", 1, 10));
+    records.push(applied(3, 2, 7, b"b", ApplyEffect::Applied));
+    records.push(applied(1, 2, 4, b"b", ApplyEffect::Applied));
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+}
+
+/// A statement that nobody committed hides nothing: the value that lands judges it and what
+/// was served by it, and where none lands the run's end does.
+#[test]
+fn a_wrong_statement_is_still_caught() {
+    // The wrong span at the right generation.
+    let mut records = started(b"k", 2);
+    records.push(applied(3, 2, 6, b"l", ApplyEffect::OutOfSpan));
+    passes_at_every_prefix(&records);
+    ends_with(&records, "serving within span: server 3 refused index 6");
+    records.extend(split_traced());
+    let folded = folded(&records);
+    let agreement = folded.verdict().expect_err("a wrong span");
+    assert!(
+        agreement.starts_with("descriptor agreement:"),
+        "{agreement}"
+    );
+    assert!(folded.verdict_of(Fold::ServingWithinSpan).is_err());
+    // A generation that the range never takes: a refusal inside the true span, and a write
+    // outside it.
+    for (key, span, effect) in [
+        (b"l", b"k", ApplyEffect::OutOfSpan),
+        (b"x", b"y", ApplyEffect::Applied),
+    ] {
+        let mut records = started(span, 9);
+        records.push(applied(3, 2, 6, key, effect));
+        records.extend(split_traced());
+        passes_at_every_prefix(&records);
+        ends_with(&records, "serving within span: server 3");
+    }
+    // A write outside what the replica itself had stated.
+    let mut records = started(b"m", 2);
+    records.push(applied(3, 2, 6, b"x", ApplyEffect::Applied));
+    let caught = super::folded(&records)
+        .verdict()
+        .expect_err("outside its own statement");
+    assert!(
+        caught.starts_with("serving within span: server 3 applied index 6"),
+        "{caught}"
+    );
+}
+
+/// Node 3's restart after its office, which states both halves as `started` did.
+fn restarts(key: &[u8], generation: u64, applied: u64) -> Vec<TraceRecord> {
+    vec![
+        crashed(3),
+        recovered(3, 2, applied),
+        stated(3, 2, applied, b"a", key, generation),
+        recovered(3, 6, 5),
+        stated(3, 6, 5, key, b"z", generation),
+        restated(3, &[2, 6]),
+    ]
+}
+
+/// The installs that give `node` range 2 past the split and range 6, by node 3's snapshots.
+fn installs(node: u64) -> Vec<TraceRecord> {
+    vec![
+        recovered(node, 2, 7),
+        stated(node, 2, 7, b"a", b"m", 2),
+        installed_as_created(node, 6, 6, b"m", b"z", 2),
+    ]
+}
+
+/// A verdict that waits outlives a crash of the node it is about.
+#[test]
+fn a_crash_ends_no_wait() {
+    // The refusal is wrong: nobody split the range at `k`.
+    let mut records = started(b"k", 2);
+    records.push(applied(3, 2, 6, b"l", ApplyEffect::OutOfSpan));
+    records.extend(restarts(b"k", 2, 6));
+    passes_at_every_prefix(&records);
+    ends_with(&records, "serving within span: server 3 refused index 6");
+    records.extend(split_traced());
+    let folded = folded(&records);
+    assert!(folded.verdict_of(Fold::ServingWithinSpan).is_err());
+    // The refusal is right.
+    let mut records = started(b"m", 2);
+    records.push(applied(3, 2, 6, b"x", ApplyEffect::OutOfSpan));
+    records.extend(restarts(b"m", 2, 6));
+    records.extend(split_traced());
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+}
+
+/// The third shape of the issue. Both followers get node 3's snapshots, so every install is a
+/// statement, and no apply ever traces the split. The trace does not tell a true statement from
+/// an untrue one then, and both fail where the run ends (D-192's fourth clause).
+#[test]
+fn a_split_that_no_apply_ever_traces_fails_where_the_run_ends() {
+    for (key, refused) in [(b"m", b"x"), (b"k", b"l")] {
+        let mut records = started(key, 2);
+        records.push(applied(3, 2, 6, refused, ApplyEffect::OutOfSpan));
+        records.extend(installs(1));
+        records.extend(installs(2));
+        passes_at_every_prefix(&records);
+        ends_with(&records, "serving within span: server 3 refused index 6");
+        let ended = all(&records).expect_err("nothing traced the split");
+        assert!(ended.ends_with(UNTRACED), "{ended}");
+    }
+}
+
+/// The install of a right half names no range either, before the split that made it is traced.
+/// A second split with the same right half is still caught.
+#[test]
+fn an_installed_right_half_leaves_its_split_to_be_traced() {
+    let mut records = started(b"m", 2);
+    records.extend(installs(1));
+    records.extend(split_records(2, 2, 5, 2, b"m", b"a", b"z", 1, 6));
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+    records.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 6));
+    let twice = folded(&records)
+        .verdict_of(Fold::SplitLineage)
+        .expect_err("range 6 is made twice");
+    assert!(twice.contains("names right half 6, which"), "{twice}");
+}
+
+/// Two nodes crashed so, and the restated right half splits before its parent's split is
+/// traced. Its halves overlap the parent's old span until then.
+#[test]
+fn a_restated_right_half_splits_before_its_parents_split_is_traced() {
+    let mut records = started(b"m", 2);
+    records.push(leader(3, 6, 2, 5));
+    records.extend(split_records(3, 6, 8, 2, b"t", b"m", b"z", 2, 11));
+    passes_at_every_prefix(&records);
+    ends_with(
+        &records,
+        "descriptor lineage: range 6 split at index 8 with no descriptor",
+    );
+    let overlap = folded(&records).tiling.ended().expect_err("they overlap");
+    assert!(overlap.contains("overlaps range 2's"), "{overlap}");
+    let mut right = records.clone();
+    right.extend(split_traced());
+    passes_at_every_prefix(&right);
+    assert_eq!(all(&right), Ok(()));
+    for size in 1..=3 {
+        let (mut checker, mut read) = (Checker::new(true), 0);
+        for piece in right.chunks(size) {
+            checker.extend(piece);
+            read += piece.len();
+            assert_eq!(checker.ended(), all(&right[..read]), "{read} by {size}");
+        }
+    }
+    // The split leaves the parent its whole span: the overlap is real.
+    let mut whole = split_traced();
+    let TraceEvent::RangeDescriptor { end, .. } = &mut whole[1].event else {
+        panic!("the parent's value comes second");
+    };
+    *end = user_key(b"z");
+    records.extend(whole);
+    let folded = folded(&records);
+    assert!(folded.verdict_of(Fold::DescriptorAgreement).is_err());
+    assert!(folded.verdict_of(Fold::Tiling).is_err());
+}
+
+/// A second split that is wrong is caught although the first is only stated.
+#[test]
+fn a_wrong_second_split_on_a_restated_one_is_still_caught() {
+    // Its right half ends short. The gap at `l` is in no stated descriptor, so check 19 sees it
+    // at once, and check 18 when the first split is traced.
+    let mut records = started(b"m", 2);
+    records.extend(split_records(3, 2, 8, 3, b"f", b"a", b"l", 2, 10));
+    let gap = folded(&records).verdict().expect_err("nobody holds `l`");
+    assert!(gap.starts_with("ranges tile the keyspace:"), "{gap}");
+    records.extend(split_traced());
+    let short = folded(&records)
+        .verdict_of(Fold::SplitLineage)
+        .expect_err("the right half ends at `l`");
+    assert!(short.contains("right half 10's creation"), "{short}");
+    // It keeps the generation of the first.
+    let mut records = started(b"m", 2);
+    records.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 1, 10));
+    passes_at_every_prefix(&records);
+    records.extend(split_traced());
+    assert!(
+        folded(&records)
+            .verdict_of(Fold::SplitLineage)
+            .expect_err("one generation for two splits")
+            .contains("range 2's value at its split's index 8")
+    );
+    // It starts from a generation that the range never takes.
+    let mut records = started(b"m", 5);
+    records.extend(split_records(3, 2, 8, 3, b"f", b"a", b"m", 5, 10));
+    records.extend(split_traced());
+    passes_at_every_prefix(&records);
+    ends_with(
+        &records,
+        "descriptor lineage: range 2's value at its split's index 8",
+    );
+}
+
+/// A write by a generation that nobody committed. Range 6 had the key by then.
+#[test]
+fn a_write_by_a_generation_that_nobody_committed_fails_check_10_where_the_run_ends() {
+    let mut records = started(b"m", 2);
+    records.extend(split_traced());
+    records.push(applied(1, 6, 6, b"x", ApplyEffect::Applied));
+    let mut restart = restarts(b"m", 2, 5);
+    restart[2] = stated(3, 2, 5, b"a", b"z", 9);
+    records.extend(restart);
+    records.push(applied(3, 2, 7, b"x", ApplyEffect::Applied));
+    let folded = folded(&records);
+    // The node has the key in two of its own spans.
+    assert!(folded.verdict_of(Fold::Overlap).is_err());
+    assert_eq!(folded.verdict_of(Fold::GenerationsRise), Ok(()));
+    let lower = folded.generations.ended().expect_err("2 is not above 2");
+    assert!(lower.starts_with("owners' generations: range 2"), "{lower}");
+    assert!(folded.serving.ended(&folded.descriptors).is_err());
+}
+
+fn voters_of(mut records: Vec<TraceRecord>, of: &[u64]) -> Vec<TraceRecord> {
+    for record in &mut records {
+        if let TraceEvent::RangeDescriptor { voters, .. }
+        | TraceEvent::RangeCreated { voters, .. } = &mut record.event
+        {
+            *voters = of.to_vec();
+        }
+    }
+    records
+}
+
+/// Range 2's value at `index`, by the final configuration that names `[1, 2, 4]`, on `node`.
+fn moved(node: u64, index: u64) -> Vec<TraceRecord> {
+    let last = record(
+        node,
+        TraceEvent::RaftApply {
+            server: node,
+            range: 2,
+            index,
+            entry_term: 2,
+            hash: 88,
+            key: None,
+            effect: ApplyEffect::None,
+        },
+    );
+    let value = stated(node, 2, index, b"a", b"z", 2);
+    let mut both = voters_of(vec![value], &[1, 2, 4]);
+    both.push(last);
+    both
+}
+
+/// Node 1 has applied an entry of a membership change when it crashes, and has not traced it.
+/// It goes on: to the final configuration above a joint one, and to a split above a final one.
+#[test]
+fn a_change_above_an_untraced_configuration_waits_for_it() {
+    let [joint, last] = [
+        a_committed_configuration(5, 77, &[1, 2, 3], &[1, 2, 4], true),
+        a_committed_configuration(7, 88, &[1, 2, 4], &[], false),
+    ];
+    let begin = || {
+        let mut records = before_a_split();
+        records.push(created(2, 2, b"a", b"z", 1, &[1, 2, 3]));
+        records
+    };
+    let starts = |applied: u64, value: Vec<TraceRecord>| {
+        let mut records = vec![crashed(1), recovered(1, 2, applied)];
+        records.extend(value);
+        records.extend([restated(1, &[2]), leader(1, 2, 3, applied)]);
+        records
+    };
+    let late = |apply: &TraceRecord| {
+        let mut apply = apply.clone();
+        apply.node = Some(NodeId::new(2));
+        if let TraceEvent::RaftApply { server, .. } = &mut apply.event {
+            *server = 2;
+        }
+        apply
+    };
+
+    // The joint entry is untraced.
+    let mut records = begin();
+    records.extend(joint[..2].to_vec());
+    records.extend(starts(5, vec![stated(1, 2, 5, b"a", b"z", 1)]));
+    records.extend(last[..2].to_vec());
+    records.extend(moved(1, 7));
+    passes_at_every_prefix(&records);
+    ends_with(
+        &records,
+        "descriptor lineage: range 2's configuration at index 7",
+    );
+    records.push(late(&joint[2]));
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+
+    // The final one is.
+    for voters in [[1, 2, 4], [1, 2, 3]] {
+        let mut records = begin();
+        records.extend(joint.clone());
+        records.extend(last[..2].to_vec());
+        records.extend(starts(7, moved(1, 7)[..1].to_vec()));
+        let mut split = split_records(1, 2, 9, 3, b"m", b"a", b"z", 2, 6);
+        let right = split.split_off(2);
+        records.extend(voters_of(split, &[1, 2, 4]));
+        records.extend(voters_of(right, &voters));
+        passes_at_every_prefix(&records);
+        ends_with(
+            &records,
+            "descriptor lineage: range 2's value at its split's index 9",
+        );
+        records.extend(moved(2, 7));
+        // The right half has the voters of the final configuration, or is caught without them.
+        let judged = folded(&records).verdict_of(Fold::SplitLineage);
+        assert_eq!(judged.is_ok(), voters == [1, 2, 4], "{judged:?}");
+    }
+}
