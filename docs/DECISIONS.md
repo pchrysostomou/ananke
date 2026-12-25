@@ -44030,13 +44030,16 @@ shape" is `a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_u
 |---|---|---|
 | a correct node deletes on silence alone | the shape | 4 replicas were deleted, not one |
 | a replica's descriptor follows what it appends, so that a leader answers from one that is not applied | the shape | the one deletion was of generation 2 |
-| every node goes by its log, not the variant alone | the host | the correct host |
+| every node goes by its log, not the variant alone | the shape, the host | node 3 deleted its replica in the cut; the correct host |
 | nobody deletes anything | the shape | 0 replicas were deleted, not one |
+| nobody asks whether it is out | the shape | 0 replicas were deleted, not one |
+| a node asks a second later than the rule says, and so after the heal | the shape | node 3 asked nobody in the cut |
 | the broken node waits for proof | the shape | node 3 kept its replica through the cut |
 | check 14 takes any descriptor for one that leaves the node out | the shape | other words of check 14 |
 | check 23 takes a mark that no answer stands behind | the shape | one fold is not in violation |
 | the cut comes one entry early, at the joint one | the shape | node 3's last entry before the cut was no removal of its own |
 | the cut comes one entry late, when the last one has committed | the shape | node 3 did not lead X as it was cut off |
+| the cut comes 0.2 ms late | the shape | node 3 was not cut off as it appended the last configuration |
 | the variant's hook runs before the append is durable | the host | asked before it is durable |
 | the hook takes a joint entry, a learner or a system range | the host, three plants | each by its name |
 | only the first leader's entry counts | the reading | the second leader's is refused |
@@ -44047,7 +44050,10 @@ deletion on silence, the descriptor, the broken node that waits, the two checks'
 deletes nothing are in [51834063227](https://github.com/pchrysostomou/ananke/actions/runs/51834063227). The last
 two runs are red for plants that were caught in other words than their manifest asked for; the table has the words
 of the logs. The first of the two is red also for one of the tests on doctored records, which was wrong itself and is
-green in the second, and for a measurement that asked for more seeds than the tool takes.
+green in the second, and for a measurement that asked for more seeds than the tool takes. The node that goes by its
+log, the two rows on asking and the cut that comes 0.2 ms late are in
+[51835023864](https://github.com/pchrysostomou/ananke/actions/runs/51835023864), which is green. It has three of the
+others once more, in the words that they were asked for.
 
 **The cost.** The test's weight is 1,273.6 CPU seconds at the nightly's 10,000 seeds: 305.75 CPU seconds at 1,000
 seeds beside 246.61 of the reference test, on two machines
