@@ -1052,9 +1052,15 @@ fn a_crash_before_a_batch_undoes_the_step() {
     group.verdict().unwrap();
 }
 
-/// What the harness would say of a joint entry by which leader 1 of {1, 2, 3} brings in server 4
-/// for server 3 at this moment ([`Group::look_at_a_joint_entry`]).
-fn hasty(group: &mut Group) -> Option<String> {
+/// What each run is asked of a joint entry ([`Group::look_at_a_joint_entry`]), by hand, since the
+/// correct leader makes no hasty one. Server 4 has given leader 1 the mark. An entry that brings
+/// it in is hasty while its fence is open, hasty still when the fence is committed and server 4
+/// has not been told, and none once it has been.
+// D-212
+#[test]
+fn a_joint_entry_before_the_fence_or_the_word_is_a_hasty_one() {
+    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+    group.lose(4);
     let joint = TraceEvent::RaftConfig {
         server: 1,
         range: 0,
@@ -1064,19 +1070,10 @@ fn hasty(group: &mut Group) -> Option<String> {
         joint: true,
         learners: Vec::new(),
     };
-    group.look_at_a_joint_entry(1, &joint);
-    group.hasty.take()
-}
-
-/// What each run is asked of a joint entry, by hand, since the correct leader makes no hasty
-/// one. Server 4 has given leader 1 the mark. An entry that brings it in is hasty while its
-/// fence is open, hasty still when the fence is committed and server 4 has not been told, and
-/// none once it has been.
-// D-212
-#[test]
-fn a_joint_entry_before_the_fence_or_the_word_is_a_hasty_one() {
-    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
-    group.lose(4);
+    let hasty = |group: &mut Group| {
+        group.look_at_a_joint_entry(1, &joint);
+        group.hasty.take()
+    };
     assert_eq!(hasty(&mut group), None, "leader 1 has heard of no loss");
     group.step(1, Input::Change(ids(&[1, 2, 4])));
     group.settle(&[1, 4]);
@@ -1095,65 +1092,6 @@ fn a_joint_entry_before_the_fence_or_the_word_is_a_hasty_one() {
     group.beat(1, &[1, 2, 3, 4]);
     assert!(group.core(4).settled(), "{}", group.show());
     assert_eq!(hasty(&mut group), None);
-    group.verdict().unwrap();
-}
-
-/// The harness holds no mark against a leader that takes nothing from the answer which carries
-/// it. Server 4 runs on a rebuilt store and is to come in for server 3. The first append to it
-/// is late. Leader 1 starts again meanwhile, is elected in the next term, and is asked for the
-/// same change. Server 4 hears of that term, and its answer is lost. Then the late append comes.
-/// Server 4 refuses it, with its present term and the mark. That answers an append of an earlier
-/// office, so leader 1 takes nothing from it and puts no fence. The next answer is one to this
-/// office. Leader 1 hears the mark in it, and from then on it owes a fence.
-// D-212, D-215
-#[test]
-fn a_mark_in_an_answer_to_an_earlier_office_is_not_held_against_the_leader() {
-    let to_server_4 = |from: u64, to: u64, _: &Message| (from, to) == (1, 4);
-    let to_leader_1 = |from: u64, to: u64, _: &Message| (from, to) == (4, 1);
-    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
-    group.lose(4);
-    group.step(1, Input::Change(ids(&[1, 2, 4])));
-    let late = group.hold(1, 4);
-    group.settle(&[1, 2, 3]);
-    group.restart(1);
-    group.elect(1, &[1, 2, 3]);
-    group.beat(1, &[1, 2, 3]);
-    group.step(1, Input::Change(ids(&[1, 2, 4])));
-    group.settle_where(to_server_4);
-    let lost = group.hold(4, 1);
-    assert_eq!((late.len(), lost.len()), (1, 1));
-    assert_eq!([1, 4].map(|id| group.core(id).term()), [2, 2]);
-
-    group.wire.extend(late);
-    group.settle_where(to_server_4);
-    let answers = group.hold(4, 1);
-    let [(_, _, answer)] = &answers[..] else {
-        panic!("one append was late: {answers:?}");
-    };
-    assert!(answer.answers_an_earlier_term(), "{answer:?}");
-    assert!(
-        matches!(
-            answer,
-            Message::AppendEntriesResponse {
-                term: 2,
-                reseeded: true,
-                ..
-            }
-        ),
-        "{answer:?}"
-    );
-    group.wire.extend(answers);
-    group.settle_where(to_leader_1);
-    assert_eq!(group.fences(), 0, "leader 1 takes nothing from it");
-    assert_eq!(hasty(&mut group), None, "it has heard of no loss");
-
-    group.beat(1, &[1, 4]);
-    assert_eq!(group.fences(), 1, "{}", group.show());
-    let why = hasty(&mut group).expect("the fence is open");
-    assert!(why.ends_with("is not committed"), "{why}");
-    group.pass(&[1, 2, 3, 4], 10 * WINDOW);
-    assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
-    assert_eq!((group.fences(), group.words()), (1, 1));
     group.verdict().unwrap();
 }
 

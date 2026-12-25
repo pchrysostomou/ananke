@@ -39,10 +39,10 @@
 //! how each of the known-buggy alternatives below is caught beside the correct one.
 //!
 //! What this module does *not* decide is the order of the re-seed itself — the fresh
-//! engine opened at once, each range's store created in it, its durable refused mark
+//! engine opened at once, ranges 0 and 1 made in it, the durable refused mark of each
 //! written before it serves, the directory's own marker written after the last of them,
-//! each range installed live as its stream completes. That is [`mod@crate::server`]'s,
-//! where the disks and the sockets are.
+//! each user range installed live as its stream completes (D-NNN). That is
+//! [`mod@crate::server`]'s, where the disks and the sockets are.
 
 use std::path::{Path, PathBuf};
 
