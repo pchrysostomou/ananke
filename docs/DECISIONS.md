@@ -45532,7 +45532,7 @@ The new row of the shard table costs 2,190 cpu s by its own weighing (run 518489
 
 ---
 
-## D-235 — The time in which a range has to come back does not run while no client asks it for a write (`sim/raft.rs`; amends D-076; decided under the owner's delegation; closes #397)
+## D-235 — A range that heard no write in the first three quarters of its time to come back is judged from its first one (`sim/raft.rs`; amends D-076; decided under the owner's delegation; closes #397)
 
 After the last fault of a run has healed, each range has 2 s to complete a client's write (D-076). The
 time ran from the heal, whatever the clients did. D-076 took that into account: "a span two keys wide
@@ -45555,9 +45555,10 @@ The write itself took 47 ms and 33 ms.
 **The rule.** A range that completes its first write more than 2 s after the heal still fails, unless all
 three of these hold:
 
-1. No server *heard* a write of the range in the first 1.5 s after the heal, three quarters of the time. A
-   write that the network lost says nothing of the range, as D-222 decided for the membership scenario. A
-   write that a server heard and nobody answered counts like any other.
+1. No server *heard* a write of the range that was asked for in the first 1.5 s after the heal, three
+   quarters of the time. A write that the network lost says nothing of the range, as D-222 decided for the
+   membership scenario. A write that a server heard and nobody answered counts like any other. One that was
+   asked for before the heal does not count, though a server may hear it after.
 2. The range completed a write within 2 s of the first one that a server heard.
 3. From the heal until then the range was never silent for more than 2 s: between two of its answers,
    reads or writes, there was never more. So it did come back in time.
@@ -45566,9 +45567,9 @@ Nothing else moves. Each run that passed still passes, and the 2 s are the same.
 heard is read off the clients' own records and not off the history, which leaves out a write that no
 leader proposed. The reading is the one of D-222, which both scenarios now share (`raft::heard`).
 
-**What it can no longer see.** A range that answers its reads, was asked for no write in the first 1.5 s,
-and then needs up to 2 s for the first one. A range that was asked sooner is judged from the heal, as
-before. #397 named two traps:
+**What it can no longer see.** A range that answers something at least every 2 s, heard no write that was
+asked for in the first 1.5 s, and completes one within 2 s of the first that it heard. A range that heard
+one sooner is judged from the heal, as before. #397 named two traps:
 
 - *A range that nobody writes to is no longer judged.* One whose first write comes late is judged by its
   answers until then: if it is silent too, it fails. One that gets no write before the run ends is asked
@@ -45581,15 +45582,17 @@ the 2 s as its clients took to ask it. A range that heard a write 0.2 s after th
 and completed one at 2.14 s would have passed.
 
 The node's sweep prints the ranges that are judged so and fails if there are more than two and one in
-2,000 seeds. Over seeds 0 to 9,999 there is one, on seed 4377. Five more ranges completed their first
-write later than 1.5 s after the heal there, and three did before D-231. All nine were asked for it no
-sooner than 1.47 s after the heal, and answered within 35 ms ([run](https://github.com/pchrysostomou/ananke/actions/runs/51856082704)).
+2,000 seeds. Over seeds 0 to 9,999 of the tree of D-231 there is one, on seed 4377. Five more ranges
+completed their first write later than 1.5 s after the heal there, and three did on the tree before D-231.
+In the history, which leaves out a write that no leader proposed, the first write of each of the nine was
+asked for no sooner than 1.47 s after the heal and answered within 35 ms
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51856082704)).
 
 **The tests, and the break that each one catches.**
 
 | Test | What it shows | Broken on purpose |
 |---|---|---|
-| `a_first_write_that_is_asked_for_late_is_not_the_ranges_delay` | eleven runs written by hand. No write is asked for in time, or the network loses the only one, or one read goes unanswered: the range is not at fault. A server hears a write in the first 1.5 s and nobody answers it, the range answers nothing, it answers once and then falls silent, nobody asks it for anything, the write itself takes over 2 s: it fails as before | the time runs from the heal again; a silent range is let go; so is one that was asked early, and one whose write takes too long; a lost write counts as asked; a heard write does not |
+| `a_first_write_that_is_asked_for_late_is_not_the_ranges_delay` | eleven runs written by hand. No write is asked for in time, or the network loses the only one, or one read goes unanswered: the range is not at fault. A server hears a write in the first 1.5 s and nobody answers it, the range answers nothing, it answers once and then falls silent, nobody asks it for anything, the write itself takes over 2 s: it fails as before | the time runs from the heal again; a silent range is let go; so is one that was asked early, and one whose write takes too long; a lost write counts as asked; a heard write does not; the time runs from the start of the run |
 | `seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal` | the run above: 15 reads and one write, all answered | the time runs from the heal again |
 
 RUNS
