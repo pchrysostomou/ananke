@@ -35490,6 +35490,13 @@ were polling several quiet ranges every two seconds. Its high-water mark
 with the collection envelope is eight, and all twenty seeds pass the
 original quarantine assertion with the read-registration bound of 38.
 
+The leader of range 1 answers the first question as it answers every read: in its node's `raft` task. No range
+of that node gets a message or a tick meanwhile. In 1,000 seeds of the membership scenario, with the whole pull
+request, that was 10,499 questions, for 2.5 ms on average and 8.4 ms at most, and 26.1 s together. The clients'
+95,138 reads took 135.1 s. The questions come in rows: the task served up to eight between two ticks, for
+27.5 ms together ([51642324902](https://github.com/pchrysostomou/ananke/actions/runs/51642324902)).
+[#380](https://github.com/pchrysostomou/ananke/issues/380) is to end that.
+
 ### The trace, and check 14
 
 `RangeCollectionAnswered` is a leader's answer, with the asker and the question's number, and
@@ -35608,6 +35615,11 @@ election of it.
 
 32 holds of the shapes are cut by the end of their run. Each deletion must have an open hold before it, which
 both ask. A voter that can help elect nobody is a violation there unless its node lost its store.
+
+Those are this entry's own numbers. With the rest of the pull request the membership scenario removes 8,754
+replicas in 1,000 seeds. 8,760 holds were taken for that, the longest for 189 ms, and 6 let go with nothing
+deleted. 784 removed replicas owed an election, and 774 of them were silent past the bound afterwards
+([51639536519](https://github.com/pchrysostomou/ananke/actions/runs/51639536519)).
 
 **A node's packets in an exported trace.** The scenarios that run nodes wrote them out with the decoder of the
 server that has one range. A batch frame showed as malformed, and so did a client's ranged packet and a
@@ -39970,17 +39982,33 @@ mark or a later one, and it has been told.
 **A round that is still open.** The leader takes a catch-up back where it had ended, or where the
 answer has the mark. Where the round is open and the next store gives no mark, it goes on. An answer
 of the lost store that comes late then ends it, and the joint entry names a server whose log is
-empty. Check 13 fails that run
-(`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`), and neither a sweep nor
-one of 200,000 walks of D-211 comes to it ([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822)). A wider rule closes it: an answer from
-another store than the one heard before takes the open round back as well, but for the first store
-of a server that had said it has none. It passes its tests, and each of its plants fails one
-([51636077184](https://github.com/pchrysostomou/ananke/actions/runs/51636077184)). It is not in, because it moves runs of the correct system ([51635332708](https://github.com/pchrysostomou/ananke/actions/runs/51635332708) without it
-and [51635311568](https://github.com/pchrysostomou/ananke/actions/runs/51635311568) with it). In D-211's `collection-held-success` all 100 seeds change. The first
-answer that the leader hears there is a late one of the replica that was removed before the change,
-and the next one says that there is no store. So the leader takes back a round in which nothing was
-lost, and appends one more no-op. Three of 180,000 schedules of the cores and 38 of 1,000 walks of
-D-211 change too. What stands above holds for every loss but this one.
+empty. Check 13 fails that run.
+`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13` shows it on the core alone.
+Neither a sweep nor one of 200,000 walks of D-211 comes to it
+([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822)).
+
+On a node no joint entry that commits can come of it, by this argument. The lost store took an entry
+of this leader, so it was there after the leader's election. A store that a re-seed built after that
+has the mark until a leader tells it the word (points 1 and 4), and an older leader cannot commit a
+fence any more. So this leader hears the mark and takes the round back. A store without the mark is a
+replica that its node collected and then got again. By D-211 ("Before n counts again") the old one
+cannot have acknowledged the no-op of a change whose joint entry commits. That leaves a leader that
+has been deposed and does not know it yet. It can still name such a server, in an entry that never
+commits, and check 13 then fails a run of the correct node. No sweep moves replicas so far, and
+[#377](https://github.com/pchrysostomou/ananke/issues/377) is to close the case before one does.
+
+A wider rule closes it: an answer from another store than the one heard before takes the open round
+back as well, but for the first store of a server that had said it has none. It passes its tests,
+and each of its plants fails one
+([51636077184](https://github.com/pchrysostomou/ananke/actions/runs/51636077184)). It is not in,
+because it moves runs of the correct system
+([51635332708](https://github.com/pchrysostomou/ananke/actions/runs/51635332708) without it and
+[51635311568](https://github.com/pchrysostomou/ananke/actions/runs/51635311568) with it). In D-211's
+`collection-held-success` all 100 seeds change. The first answer that the leader hears there is a
+late one of the replica that was removed before the change, and the next one says that there is no
+store. So the leader takes back a round in which nothing was lost, and appends one more no-op. Three
+of 180,000 schedules of the cores and 38 of 1,000 walks of D-211 change too. What stands above holds
+for every loss but this one.
 
 **Two ways to get the word wrong.** With five voters each has a short schedule.
 
@@ -41031,6 +41059,12 @@ The first four rules alone change all of these runs but six
 ([51415082772](https://github.com/pchrysostomou/ananke/actions/runs/51415082772)), and rule 5 changes
 45 runs of theirs ([51451615865](https://github.com/pchrysostomou/ananke/actions/runs/51451615865)).
 
+That was this entry's branch. With the rest of the pull request rules 5 and 6 change 32 of 1,000 membership
+runs on the node too ([51635289353](https://github.com/pchrysostomou/ananke/actions/runs/51635289353)). The leader of range 1
+answers questions of D-166 there, and a row of them keeps its loop for longer than a tick
+([51642324902](https://github.com/pchrysostomou/ananke/actions/runs/51642324902),
+[#380](https://github.com/pchrysostomou/ananke/issues/380)).
+
 The lease of the only voter moves none of these runs. The digests are the same with it and without it
 ([51460868222](https://github.com/pchrysostomou/ananke/actions/runs/51460868222)). With the four
 variants on they are still those of the base
@@ -41639,7 +41673,7 @@ No test was taken out and no bound was widened.
 - **D-217 does not prevent that install.** The clean-up goes by the takes' numbers, 127 and 128 on seed 1684, and under the variant the directory's own number stays 0. A copy of the tree that prints the files shows the clean-up empty the directory while the next take writes there ([run](https://github.com/pchrysostomou/ananke/actions/runs/51643391573)). It is rare: none of seeds 0 to 999 has it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51641221581)).
 - **The correct half of check 7's test cannot run as found.** With D-211's rule for a leader's lease out, check 23 names seed 0.
 - **The correct node passes** all checks on seeds 0 to 999 of the node's sweep and of its quorum scenario.
-- **The settled tests pass**: all of these files at 20 seeds, where seed 3478's test alone failed, which seed 1684's replaces, and `shard.rs`, `raft.rs`, `ranges.rs` and the library at 1,000 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51642705198)). Seed 1684's test passes in [its own run](https://github.com/pchrysostomou/ananke/actions/runs/51643964196).
+- **The settled tests pass**: all of these files at 20 seeds, where seed 3478's test alone failed, which seed 1684's replaces, and `node.rs`, `shard.rs`, `raft.rs`, `ranges.rs` and the library at 1,000, where it failed alone as well ([run](https://github.com/pchrysostomou/ananke/actions/runs/51642705198)). Seed 1684's test passes in [its own run](https://github.com/pchrysostomou/ananke/actions/runs/51643964196).
 
 ### What else came out of it
 
