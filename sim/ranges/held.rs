@@ -166,7 +166,7 @@ pub(super) fn replays() -> NodeVariants {
     NodeVariants::of(&[NodeVariant::ReseedMakesUserRanges])
 }
 
-/// The split beside its right half, for `seed`, every node under `range` and [`replays`].
+/// The split beside its right half, for `seed`, every node under `range` and `replays`.
 ///
 /// Where the node was a voter of P, P's leader is cut off from it from its loss until the range
 /// that it is to hold is installed and runs. That range's leader is the third node. Where it was

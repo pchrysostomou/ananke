@@ -2354,23 +2354,6 @@ fn pinned_of(
     )
 }
 
-/// [`pinned_of`], taken to its schedule's end with no check stopping it.
-// PROPOSED(D-131)
-fn pinned_to_the_end(
-    seed: u64,
-    cores: impl Into<Variants>,
-    node: NodeVariants,
-    range: RangeVariants,
-) -> shard::Report {
-    shard::run_to_the_end_with(
-        seed,
-        shard::Schedule::plain(seed),
-        cores.into(),
-        node,
-        range,
-    )
-}
-
 /// D-195: the node set a pin's seed was found on: a node with no replica of a range drops a
 /// client's request for it, as before D-195 (`UnheldLocalDropped`), so the clients' traffic and
 /// the schedule are those the pin was written against. D-195's answers moved the pins that run
@@ -2403,22 +2386,6 @@ fn pinned_of_as_found(
     range: RangeVariants,
 ) -> shard::Report {
     pinned_of(
-        seed,
-        raft_as_found(cores),
-        as_found(node),
-        ranges_as_found(range),
-    )
-}
-
-/// [`pinned_to_the_end`] as its seed was found ([`as_found`]).
-// D-195
-fn pinned_to_the_end_as_found(
-    seed: u64,
-    cores: impl Into<Variants>,
-    node: NodeVariants,
-    range: RangeVariants,
-) -> shard::Report {
-    pinned_to_the_end(
         seed,
         raft_as_found(cores),
         as_found(node),
@@ -3544,98 +3511,6 @@ fn seed_9535_a_right_half_remade_on_a_quarantined_parent_keeps_its_committed_ent
             );
         }
     }
-}
-
-/// Whether a node made a right half by a split's apply, which stated itself quarantined, and a
-/// later start of the node on the same store stated it quarantined again: the shape seed 329 is
-/// pinned for, on whichever node and range.
-// D-195: the situation, where the pin's absence counted the stores refused.
-fn a_restart_restates_a_quarantine_taken_at_a_split(report: &shard::Report) -> bool {
-    /// How far a right half has come since its creation on the node.
-    #[derive(PartialEq)]
-    enum Half {
-        Made,
-        Quarantined,
-        Restarted,
-    }
-    let mut halves: BTreeMap<(u64, u64), Half> = BTreeMap::new();
-    report.records().iter().any(|record| {
-        match record.event {
-            // A refusal loses the store, and its marks with it.
-            TraceEvent::RaftRefused { server, .. } => {
-                halves.retain(|(node, _), _| *node != server);
-            }
-            TraceEvent::RangeCreated {
-                range,
-                cause: RangeCause::Split,
-                ..
-            } => {
-                halves.extend(node_of(record).map(|node| ((node, range), Half::Made)));
-            }
-            TraceEvent::NodeRestarted { node: back } => {
-                for ((node, _), half) in &mut halves {
-                    if *node == u64::from(back.get()) && *half == Half::Quarantined {
-                        *half = Half::Restarted;
-                    }
-                }
-            }
-            TraceEvent::RaftRecovered {
-                server,
-                range,
-                state: RecoveredAs::Quarantined,
-                ..
-            } => match halves.get_mut(&(server, range)) {
-                Some(half) if *half == Half::Made => *half = Half::Quarantined,
-                Some(half) if *half == Half::Restarted => return true,
-                _ => {}
-            },
-            _ => {}
-        }
-        false
-    })
-}
-
-/// Whether a node made a right half by a split's apply on a right half it had made so itself and
-/// that was quarantined, and the new one stated itself quarantined too: the shape seed 68 is
-/// pinned for, on whichever node and ranges.
-// D-195: the situation, where the pin's absence counted the stores refused.
-fn a_right_half_takes_a_right_halfs_quarantine(report: &shard::Report) -> bool {
-    // The right halves each node made since its store was last refused, with whether the parent
-    // was one of `quarantined`, those of them that stated a quarantine.
-    let mut made: BTreeMap<(u64, u64), bool> = BTreeMap::new();
-    let mut quarantined: BTreeSet<(u64, u64)> = BTreeSet::new();
-    report.records().iter().any(|record| match record.event {
-        TraceEvent::RaftRefused { server, .. } => {
-            made.retain(|(node, _), _| *node != server);
-            quarantined.retain(|(node, _)| *node != server);
-            false
-        }
-        TraceEvent::RangeCreated {
-            range,
-            cause: RangeCause::Split,
-            parent: Some(of),
-            ..
-        } => {
-            made.extend(
-                node_of(record).map(|node| ((node, range), quarantined.contains(&(node, of)))),
-            );
-            false
-        }
-        TraceEvent::RaftRecovered {
-            server,
-            range,
-            state: RecoveredAs::Quarantined,
-            ..
-        } => match made.get(&(server, range)) {
-            Some(true) => true,
-            Some(false) => {
-                quarantined.insert((server, range));
-                false
-            }
-            None => false,
-        },
-        _ => false,
-    })
 }
 
 /// Asserts that the run is caught by the vote of `node`'s replica of `range` after the node lost

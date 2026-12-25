@@ -629,7 +629,7 @@ pub struct NodeReport {
     /// When the third node was cut off, and when the hold ended.
     pub cut: Option<(Instant, Instant)>,
     /// How long the scenario waited between the refused node's restart and the cut, at most
-    /// [`SETTLE`].
+    /// `SETTLE`.
     // D-NNN
     pub settled: Duration,
     /// The ranges whose refused replica was not back when that wait ended: none, or the seed is a
