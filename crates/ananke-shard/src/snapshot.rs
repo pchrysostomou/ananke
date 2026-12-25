@@ -19,8 +19,10 @@
 //! - **A per-node cap on what is received and assembled** (Q14). Streams over the cap
 //!   wait: a chunk for an unadmitted (range, sender) is answered with a restart and
 //!   touches nothing, and a freed slot is granted to a waiter on its next chunk — not
-//!   reserved for one, because nothing here has a clock and the waiter whose turn it
-//!   is may be a leader that has since been replaced. The re-seed shape caps two of a
+//!   reserved for one, because the waiter whose turn it is may be a leader that has since
+//!   been replaced. A slot whose stream has got no further for longer than a leader goes on
+//!   unanswered is as good as free, and goes to a stream that asks (D-NNN): this module has
+//!   no clock, and is told the time with each chunk. The re-seed shape caps two of a
 //!   node's four ranges on purpose, "so that re-seeds toward it wait for one another"
 //!   (SHARD.md:2260-2261, where the phrase wraps the line break a grep for it must
 //!   cross).
@@ -52,8 +54,9 @@ use std::fmt;
 use std::io;
 use std::ops::Range as KeyRange;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use ananke_env::{Environment, FileSystem, MAX_FRAME_LEN};
+use ananke_env::{Environment, FileSystem, Instant, MAX_FRAME_LEN};
 use ananke_raft::types::{Index, ServerId, Term};
 use bytes::Bytes;
 
@@ -463,6 +466,9 @@ pub struct Streams {
     /// Assemblies displaced by a chunk of the same range from a sender at a higher
     /// term: the slot of a leader that range's own Raft has superseded.
     pub displaced: usize,
+    /// Slots that went to another stream because their own had stood still for too long.
+    // D-NNN
+    pub passed_on: usize,
     /// Last chunks that arrived again at the identity their assembly had already
     /// completed, answered installed and installed no second time.
     pub duplicates: usize,
@@ -486,6 +492,19 @@ impl Landing {
     }
 }
 
+/// The moment at which a chunk comes to the planner, which reads no clock and no queue itself.
+/// It asks this only for a stream that has no slot, while every slot is taken.
+// D-NNN: a slot whose stream stands still goes to one that asks.
+#[derive(Clone, Copy)]
+pub struct Moment<'a> {
+    /// The time, by the environment's clock.
+    pub now: Instant,
+    /// For how long a stream may get no further and be sure of its slot.
+    pub patience: Duration,
+    /// Whether a chunk of this (range, sender) has reached the node and waits to be taken in.
+    pub waits: &'a dyn Fn(RangeId, ServerId) -> bool,
+}
+
 /// One assembly: one (range, sender)'s staging directory and what it holds.
 ///
 /// `from` and `at` are `None` until the first chunk lands, so that chunk is a stream
@@ -507,13 +526,36 @@ struct Assembly {
     /// node [`finish`](Snapshots::finish)es it. A last chunk whose answer was lost is
     /// resent (RAFT.md:200-202), and the resend must not install a second time.
     complete: Option<Identity>,
+    /// The snapshot that `furthest` is about. It outlives a start-over, as `furthest` does, so
+    /// that a stream which begins again and again does not seem to get on.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    of: Option<Identity>,
+    /// The most bytes of that snapshot that the slot has ever held.
+    // D-NNN
+    furthest: u64,
+    /// When that last became more, or when the stream got the slot. `None` where no stream has
+    /// it yet ([`NodeVariant::SlotReservedForWaiter`]).
+    // D-NNN
+    further_at: Option<Instant>,
 }
 
 impl Assembly {
-    /// Back to where no chunk has landed, in the slot of the same leader.
+    /// The assembly of a stream that gets its slot at `now`.
+    fn given(now: Instant) -> Self {
+        Self {
+            further_at: Some(now),
+            ..Self::default()
+        }
+    }
+
+    /// Back to where no chunk has landed, in the slot of the same leader. How far the slot has
+    /// come, and when, stays.
     fn start_over(&mut self) {
         *self = Self {
             term: self.term,
+            of: self.of,
+            furthest: self.furthest,
+            further_at: self.further_at,
             ..Self::default()
         };
     }
@@ -549,6 +591,9 @@ pub struct Snapshots {
     sending: BTreeMap<(RangeId, ServerId), Sending>,
     receiving: BTreeMap<(RangeId, ServerId), Assembly>,
     waiting: VecDeque<(RangeId, ServerId)>,
+    /// The stream whose slot went to another one last, until the task has traced it.
+    // D-NNN
+    passed_on: Option<(RangeId, ServerId)>,
     /// Ranges installed into each engine directory this task has had: what
     /// [`Snapshots::adopt_fresh`] reads to answer whether a directory is fresh.
     installed: BTreeMap<PathBuf, usize>,
@@ -625,6 +670,7 @@ impl Snapshots {
             sending: BTreeMap::new(),
             receiving: BTreeMap::new(),
             waiting: VecDeque::new(),
+            passed_on: None,
             installed: BTreeMap::new(),
             meters: Streams::default(),
         }
@@ -888,6 +934,9 @@ impl Snapshots {
     /// assembly already completed is answered [`Installed`](Landing::Installed) and
     /// installs nothing a second time.
     ///
+    /// `when` is what tells whether a stream that has no slot, and finds every one taken, gets
+    /// the slot of one that stands still (D-NNN).
+    ///
     /// # Panics
     ///
     /// If `range` completes a stream but was never [`host`](Self::host)ed, which the
@@ -903,6 +952,7 @@ impl Snapshots {
         at: Identity,
         bytes: usize,
         done: bool,
+        when: &Moment<'_>,
     ) -> Landing {
         if !self.hosted.contains_key(&range)
             && !self.variants.contains(NodeVariant::AdmitsAnUnhostedRange)
@@ -915,7 +965,7 @@ impl Snapshots {
             return Landing::NotHosted;
         }
         let key = self.key(range, from);
-        if !self.receiving.contains_key(&key) && !self.admit(key, at) {
+        if !self.receiving.contains_key(&key) && !self.admit(key, at, when) {
             let ahead = self
                 .waiting
                 .iter()
@@ -1027,13 +1077,53 @@ impl Snapshots {
     }
 
     /// Puts the assembly of (range, `from`) back to where no chunk has landed, in the slot
-    /// that it has: the chunk that was to begin it was not staged.
+    /// that it has: the chunk that was to begin it, or its stream's last one, was not staged.
     // D-226: an assembly begins with an empty directory.
+    // D-NNN: and a stream whose last chunk could not be written is not complete (#393).
     pub(crate) fn not_begun(&mut self, range: RangeId, from: ServerId) {
         let key = self.key(range, from);
         if let Some(assembly) = self.receiving.get_mut(&key) {
             assembly.start_over();
         }
+    }
+
+    /// Notes that the assembly of (range, `from`) holds `held` bytes of its snapshot at `now`,
+    /// once its chunk is written.
+    ///
+    /// Its stream gets further when that is more than its slot has ever held of the snapshot. A
+    /// chunk that repeats what is there is no step on, and neither is the first one of a stream:
+    /// a sender sends it without having heard anything. One whose address does not lead back
+    /// hears no answer, gives its stream up and begins it again for as long as it leads, and may
+    /// have a newer snapshot each time.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    pub fn holds(&mut self, range: RangeId, from: ServerId, held: u64, now: Instant) {
+        let key = self.key(range, from);
+        let Some(assembly) = self.receiving.get_mut(&key) else {
+            return;
+        };
+        if assembly.of != assembly.at {
+            assembly.of = assembly.at;
+            assembly.furthest = held;
+        } else if held > assembly.furthest {
+            assembly.furthest = held;
+            assembly.further_at = Some(now);
+        }
+    }
+
+    /// Takes the time that the node's task spent on an install off every slot's: no stream could
+    /// get further meanwhile, since the task takes in nothing else.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    pub fn held_up(&mut self, spent: Duration) {
+        for assembly in self.receiving.values_mut() {
+            assembly.further_at = assembly.further_at.map(|at| at + spent);
+        }
+    }
+
+    /// The stream whose slot went to another one, if that has happened since this was last
+    /// asked: what the task traces.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    pub fn passed_on(&mut self) -> Option<(RangeId, ServerId)> {
+        self.passed_on.take()
     }
 
     /// Ends the assembly for this (range, sender) — its install switched, or its
@@ -1048,8 +1138,7 @@ impl Snapshots {
     /// trace: the slot is *not* reserved for it. A waiter is admitted when its own
     /// next chunk arrives ([`on_chunk`](Self::on_chunk)), because a reservation would
     /// be held for a sender that may never send again — a waiter's leader can change
-    /// while it waits, and nothing here has a clock to reclaim what it left behind.
-    /// That is [`NodeVariant::SlotReservedForWaiter`].
+    /// while it waits. That is [`NodeVariant::SlotReservedForWaiter`].
     // PROPOSED(D-075): a freed slot is granted to the first waiter that asks for it,
     // not reserved for the head of the queue, so a departed sender costs nothing.
     pub fn finish(&mut self, range: RangeId, from: ServerId) -> Option<(RangeId, ServerId)> {
@@ -1120,17 +1209,20 @@ impl Snapshots {
     /// assembly.
     ///
     /// A free slot goes to whichever (range, sender) asks for it — a waiter's next
-    /// chunk, or an arrival's first — and the key it admits leaves the queue. Nothing
-    /// here has a clock, so asking is the only evidence a stream is still there: the
-    /// waiter at the head of the queue may be a leader that was replaced while it
-    /// waited, and a slot held for that one would never be used again. The queue keeps
-    /// the order the waiters asked in, which is what `ahead` reports and what
-    /// [`finish`](Self::finish) hints at, but it is an order among streams that are
-    /// still asking, not a reservation.
-    fn admit(&mut self, key: (RangeId, ServerId), at: Identity) -> bool {
+    /// chunk, or an arrival's first — and the key it admits leaves the queue. Asking is
+    /// the only evidence that a waiter is still there: the one at the head of the queue
+    /// may be a leader that was replaced while it waited, and a slot held for that one
+    /// would never be used again. The queue keeps the order the waiters asked in, which
+    /// is what `ahead` reports and what [`finish`](Self::finish) hints at, but it is an
+    /// order among streams that are still asking, not a reservation.
+    ///
+    /// Where every slot is taken, two kinds of them are given up to the stream that asks:
+    /// that of a leader which the asker's own range has superseded, and after it that of a
+    /// stream which has stood still for too long ([`stands_still`](Self::stands_still)).
+    fn admit(&mut self, key: (RangeId, ServerId), at: Identity, when: &Moment<'_>) -> bool {
         if self.receiving.len() < self.cap {
             self.waiting.retain(|w| *w != key);
-            self.receiving.insert(key, Assembly::default());
+            self.receiving.insert(key, Assembly::given(when.now));
             return true;
         }
         // The one supersession this module can prove on its own: a chunk of *this*
@@ -1139,11 +1231,10 @@ impl Snapshots {
         // stream from a superseded leader can never be installed — the receiver's raft
         // refuses an `InstallSnapshot` below its term. The stale assembly gives up its
         // slot rather than holding it until a `finish` that may never come.
-        // A sender superseded on *another* range is not something a chunk proves, and
-        // the node ends that assembly itself when it learns of the leader change
-        // (RAFT.md:222-225).
+        // A sender superseded on *another* range is not something a chunk proves. If it
+        // is gone its stream stands still, and that is what gives up its slot (D-NNN).
         // PROPOSED(D-075): a full cap displaces an assembly of the same range at a
-        // lower term, and nothing else.
+        // lower term.
         let stale = if self
             .variants
             .contains(NodeVariant::AssemblyHeldForDepartedSender)
@@ -1155,14 +1246,47 @@ impl Snapshots {
         if let Some(stale) = stale {
             self.receiving.remove(&stale);
             self.waiting.retain(|w| *w != key);
-            self.receiving.insert(key, Assembly::default());
+            self.receiving.insert(key, Assembly::given(when.now));
             self.meters.displaced += 1;
+            return true;
+        }
+        // D-NNN: a slot whose stream stands still goes to one that asks.
+        if let Some(still) = self.stands_still(when) {
+            self.receiving.remove(&still);
+            self.waiting.retain(|w| *w != key);
+            self.receiving.insert(key, Assembly::given(when.now));
+            self.meters.passed_on += 1;
+            self.passed_on = Some(still);
             return true;
         }
         if !self.waiting.contains(&key) {
             self.waiting.push_back(key);
         }
         false
+    }
+
+    /// Of the slots whose stream has got no further for longer than it may, the one that has
+    /// stood still longest.
+    ///
+    /// It tells nothing of whether chunks come: a stream can be heard all the time and stand
+    /// still ([`holds`](Self::holds)). Two kinds of slot are kept however long ago their stream
+    /// got further. A stream that is complete has nothing more to send, and its install waits
+    /// for the range or is being made. And a chunk that waits in the node's own queue may be a
+    /// step on, which the node was too busy to take.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    fn stands_still(&self, when: &Moment<'_>) -> Option<(RangeId, ServerId)> {
+        if self.variants.contains(NodeVariant::StuckSlotIsKept) {
+            return None;
+        }
+        self.receiving
+            .iter()
+            .filter(|(_, assembly)| assembly.complete.is_none())
+            .filter_map(|(key, assembly)| Some((assembly.further_at?, *key)))
+            .filter(|&(since, (range, from))| {
+                when.now.duration_since(since) > when.patience && !(when.waits)(range, from)
+            })
+            .min()
+            .map(|(_, key)| key)
     }
 
     /// The assembly of `key`'s range whose identity a chunk at `at` supersedes: one
@@ -1201,6 +1325,15 @@ impl fmt::Debug for Snapshots {
             .finish()
     }
 }
+
+/// One moment for tests that are not about time: no slot is old in it.
+// D-NNN
+#[cfg(test)]
+pub(crate) const ONCE: Moment<'static> = Moment {
+    now: Instant::from_nanos(0),
+    patience: Duration::ZERO,
+    waits: &|_, _| false,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1258,7 +1391,7 @@ mod tests {
 
     /// The receiver's side of one whole stream.
     fn receive(task: &mut Snapshots, range: RangeId, from: ServerId, at: Identity) -> Landing {
-        task.on_chunk(range, from, at, 1_024, false)
+        task.on_chunk(range, from, at, 1_024, false, &ONCE)
     }
 
     #[test]
@@ -1357,7 +1490,7 @@ mod tests {
             receive(&mut correct, R1, from, AT);
         }
         receive(&mut correct, R2, S1, AT);
-        let again = correct.on_chunk(R1, S1, AT, 512, false);
+        let again = correct.on_chunk(R1, S1, AT, 512, false, &ONCE);
         assert!(
             matches!(again, Landing::Staged { staged: 1_536, .. }),
             "S1's assembly kept its bytes: {again:?}"
@@ -1386,7 +1519,7 @@ mod tests {
         let mut task = correct();
         receive(&mut task, R1, S1, AT);
         receive(&mut task, R2, S1, AT);
-        let landing = task.on_chunk(R1, S1, LATER, 64, false);
+        let landing = task.on_chunk(R1, S1, LATER, 64, false, &ONCE);
         let Landing::Restarted { dir, staged } = &landing else {
             panic!("a new identity restarts the assembly: {landing:?}");
         };
@@ -1398,7 +1531,7 @@ mod tests {
         );
         // And the sender's next chunk is the new stream's first byte: the count the
         // receiver acknowledges starts from this chunk, not from the old stream's.
-        let landing = task.on_chunk(R1, S1, LATER, 64, false);
+        let landing = task.on_chunk(R1, S1, LATER, 64, false, &ONCE);
         assert_eq!(
             landing,
             Landing::Staged {
@@ -1408,7 +1541,7 @@ mod tests {
             "the new stream's bytes are its own: {landing:?}"
         );
         // R2's assembly is untouched: its next chunk adds to what it had.
-        let landing = task.on_chunk(R2, S1, AT, 8, false);
+        let landing = task.on_chunk(R2, S1, AT, 8, false, &ONCE);
         assert!(
             matches!(landing, Landing::Staged { staged: 1_032, .. }),
             "R2 kept its bytes: {landing:?}"
@@ -1426,7 +1559,7 @@ mod tests {
         // another's (RAFT.md:203-207).
         let mut task = correct();
         receive(&mut task, R1, S2, AT);
-        let landing = task.on_chunk(R1, S2, LATER, 16, true);
+        let landing = task.on_chunk(R1, S2, LATER, 16, true, &ONCE);
         assert_eq!(
             landing,
             Landing::Restarted {
@@ -1437,7 +1570,7 @@ mod tests {
         );
         assert_eq!(task.meters().installs, 0);
         // The sender restarts from its first byte, and that stream completes.
-        let landing = task.on_chunk(R1, S2, LATER, 16, true);
+        let landing = task.on_chunk(R1, S2, LATER, 16, true, &ONCE);
         let Landing::Complete(install) = landing else {
             panic!("the restarted stream completes on its own bytes: {landing:?}");
         };
@@ -1446,7 +1579,7 @@ mod tests {
 
         let mut buggy = buggy(NodeVariant::CompleteOnRestart);
         receive(&mut buggy, R1, S2, AT);
-        let landing = buggy.on_chunk(R1, S2, LATER, 16, true);
+        let landing = buggy.on_chunk(R1, S2, LATER, 16, true, &ONCE);
         let Landing::Complete(install) = landing else {
             panic!("the variant is meant to install the chunk that restarted it: {landing:?}");
         };
@@ -1465,12 +1598,12 @@ mod tests {
         }
         for range in [RangeId(1), RangeId(2)] {
             assert!(matches!(
-                task.on_chunk(range, S1, AT, 16, false),
+                task.on_chunk(range, S1, AT, 16, false, &ONCE),
                 Landing::Staged { .. }
             ));
         }
         for (range, ahead) in [(RangeId(3), 0), (RangeId(4), 1)] {
-            let landing = task.on_chunk(range, S1, AT, 16, false);
+            let landing = task.on_chunk(range, S1, AT, 16, false, &ONCE);
             assert_eq!(
                 landing,
                 Landing::Waiting { ahead },
@@ -1482,7 +1615,7 @@ mod tests {
         // A refused sender that asks again is one waiter, not two: the queue holds a
         // (range, sender) once, and its place in it does not move.
         assert_eq!(
-            task.on_chunk(RangeId(3), S1, AT, 16, false),
+            task.on_chunk(RangeId(3), S1, AT, 16, false, &ONCE),
             Landing::Waiting { ahead: 0 }
         );
         assert_eq!(task.meters().waiting, 2, "a resend queues nothing new");
@@ -1497,14 +1630,14 @@ mod tests {
         );
         assert_eq!(task.meters().waiting, 1);
         assert_eq!(
-            task.on_chunk(RangeId(4), S1, AT, 16, false),
+            task.on_chunk(RangeId(4), S1, AT, 16, false, &ONCE),
             Landing::Waiting { ahead: 1 },
             "and when it asks again it queues behind the one still asking"
         );
         assert_eq!(task.meters().waiting, 2);
         // Nothing the waiters sent disturbed the two that were admitted.
         assert!(matches!(
-            task.on_chunk(RangeId(1), S1, AT, 16, false),
+            task.on_chunk(RangeId(1), S1, AT, 16, false, &ONCE),
             Landing::Staged { staged: 32, .. }
         ));
         // A slot frees. It is not reserved: the head of the queue is named as a hint,
@@ -1516,13 +1649,13 @@ mod tests {
             "the freed slot is free, not reserved"
         );
         assert!(matches!(
-            task.on_chunk(RangeId(3), S1, AT, 16, false),
+            task.on_chunk(RangeId(3), S1, AT, 16, false, &ONCE),
             Landing::Staged { .. }
         ));
         assert_eq!(task.meters().waiting, 1);
         assert_eq!(task.finish(RangeId(2), S1), Some((RangeId(4), S1)));
         assert!(matches!(
-            task.on_chunk(RangeId(4), S1, AT, 16, false),
+            task.on_chunk(RangeId(4), S1, AT, 16, false, &ONCE),
             Landing::Staged { .. }
         ));
         assert_eq!(task.meters().waiting, 0);
@@ -1533,7 +1666,7 @@ mod tests {
     fn a_freed_slot_goes_to_a_stream_still_asking_for_it() {
         // §12's shape again — four ranges, two slots — with the thing this task exists
         // to survive: a leader changes while its range waits. The waiter that asked
-        // first is S1's, and S1 is gone; nothing here has a clock to notice. The slot
+        // first is S1's, and S1 is gone, which no time has passed to show. The slot
         // must go to the new leader's stream that is asking for it now, or the node
         // re-seeds nothing more (SHARD.md:571-578).
         let mut task = Snapshots::new("/n1", ME, 2, NodeVariants::correct());
@@ -1541,27 +1674,25 @@ mod tests {
             task.host(range, spans(range));
         }
         for range in [RangeId(1), RangeId(2)] {
-            task.on_chunk(range, S1, AT, 16, false);
+            task.on_chunk(range, S1, AT, 16, false, &ONCE);
         }
         for range in [RangeId(3), RangeId(4)] {
-            task.on_chunk(range, S1, AT, 16, false);
+            task.on_chunk(range, S1, AT, 16, false, &ONCE);
         }
         assert_eq!(task.meters().waiting, 2);
-        // S1 is replaced as the leader of r1 and r2. The node ends the assemblies it
-        // held: that is the node's rule for a leader change it observes
-        // (RAFT.md:222-225), and not something this check may assume — what the module
-        // can prove for itself, a higher term on the *same* range, is
+        // S1 is replaced as the leader of r1 and r2, and both of its streams end here. What
+        // the module can prove for itself, a higher term on the *same* range, is
         // `an_assembly_whose_leader_its_range_superseded_gives_up_its_slot`. Its two
         // waiters never send again.
         task.finish(RangeId(1), S1);
         task.finish(RangeId(2), S1);
         assert_eq!(task.meters().receiving, 0);
-        let landing = task.on_chunk(RangeId(3), S2, AT, 16, false);
+        let landing = task.on_chunk(RangeId(3), S2, AT, 16, false, &ONCE);
         assert!(
             matches!(landing, Landing::Staged { .. }),
             "R3's new leader takes a free slot: {landing:?}"
         );
-        let landing = task.on_chunk(RangeId(4), S2, AT, 16, false);
+        let landing = task.on_chunk(RangeId(4), S2, AT, 16, false, &ONCE);
         assert!(
             matches!(landing, Landing::Staged { .. }),
             "and R4's: {landing:?}"
@@ -1581,7 +1712,7 @@ mod tests {
             buggy.host(range, spans(range));
         }
         for range in [RangeId(1), RangeId(2), RangeId(3), RangeId(4)] {
-            buggy.on_chunk(range, S1, AT, 16, false);
+            buggy.on_chunk(range, S1, AT, 16, false, &ONCE);
         }
         buggy.finish(RangeId(1), S1);
         buggy.finish(RangeId(2), S1);
@@ -1592,7 +1723,7 @@ mod tests {
         );
         assert!(
             matches!(
-                buggy.on_chunk(RangeId(3), S2, AT, 16, false),
+                buggy.on_chunk(RangeId(3), S2, AT, 16, false, &ONCE),
                 Landing::Waiting { .. }
             ),
             "the variant is meant to refuse the new leader for ever"
@@ -1739,7 +1870,7 @@ mod tests {
         // The follower's side of the same stream: a node receiving from ME.
         let mut follower = Snapshots::new("/n2", S2, 4, NodeVariants::correct());
         follower.host(R1, spans(R1));
-        let Landing::Staged { dir, .. } = follower.on_chunk(R1, ME, AT, 16, false) else {
+        let Landing::Staged { dir, .. } = follower.on_chunk(R1, ME, AT, 16, false, &ONCE) else {
             panic!("the chunk stages");
         };
         assert_eq!(
@@ -1753,7 +1884,7 @@ mod tests {
     fn an_install_is_a_live_install_of_the_ranges_spans_with_its_repair() {
         let mut task = correct();
         receive(&mut task, R1, S2, AT);
-        let landing = task.on_chunk(R1, S2, AT, 16, true);
+        let landing = task.on_chunk(R1, S2, AT, 16, true, &ONCE);
         let Landing::Complete(install) = landing else {
             panic!("the last chunk completes the stream: {landing:?}");
         };
@@ -1784,7 +1915,7 @@ mod tests {
         // — its Raft state under tenant 0 and its user keys under tenant 2 — and put
         // R2's staged tables there, in one switch, while R1 is running (D-068).
         receive(&mut task, R2, S2, AT);
-        let landing = task.on_chunk(R2, S2, AT, 16, true);
+        let landing = task.on_chunk(R2, S2, AT, 16, true, &ONCE);
         let Landing::Complete(second) = landing else {
             panic!("R2's stream completes: {landing:?}");
         };
@@ -1799,7 +1930,7 @@ mod tests {
 
         let mut wrong = buggy(NodeVariant::InstallWrongRangesSpans);
         receive(&mut wrong, R2, S2, AT);
-        let Landing::Complete(install) = wrong.on_chunk(R2, S2, AT, 16, true) else {
+        let Landing::Complete(install) = wrong.on_chunk(R2, S2, AT, 16, true, &ONCE) else {
             panic!("the stream completes");
         };
         assert_eq!(
@@ -1814,7 +1945,7 @@ mod tests {
 
         let mut buggy = buggy(NodeVariant::InstallWithoutRepair);
         receive(&mut buggy, R1, S2, AT);
-        let Landing::Complete(install) = buggy.on_chunk(R1, S2, AT, 16, true) else {
+        let Landing::Complete(install) = buggy.on_chunk(R1, S2, AT, 16, true, &ONCE) else {
             panic!("the stream completes");
         };
         assert!(
@@ -1835,7 +1966,7 @@ mod tests {
         // Every range's install on the node traces no adoption.
         for range in [R1, R2] {
             receive(&mut task, range, S2, AT);
-            let Landing::Complete(install) = task.on_chunk(range, S2, AT, 16, true) else {
+            let Landing::Complete(install) = task.on_chunk(range, S2, AT, 16, true, &ONCE) else {
                 panic!("the stream completes");
             };
             assert!(!install.adopted);
@@ -1852,7 +1983,7 @@ mod tests {
         // drops them.
         receive(&mut task, R1, S3, AT);
         assert_eq!(
-            task.on_chunk(R2, S3, AT, 16, false),
+            task.on_chunk(R2, S3, AT, 16, false, &ONCE),
             Landing::Waiting { ahead: 0 },
             "the cap of one puts R2's stream in the queue"
         );
@@ -1880,7 +2011,7 @@ mod tests {
 
         let mut buggy = buggy(NodeVariant::AdoptedOnRangeInstall);
         receive(&mut buggy, R1, S2, AT);
-        let Landing::Complete(install) = buggy.on_chunk(R1, S2, AT, 16, true) else {
+        let Landing::Complete(install) = buggy.on_chunk(R1, S2, AT, 16, true, &ONCE) else {
             panic!("the stream completes");
         };
         assert!(
@@ -1899,7 +2030,7 @@ mod tests {
         // be false.
         let mut task = correct();
         receive(&mut task, R1, S2, AT);
-        let Landing::Complete(_) = task.on_chunk(R1, S2, AT, 16, true) else {
+        let Landing::Complete(_) = task.on_chunk(R1, S2, AT, 16, true, &ONCE) else {
             panic!("the stream completes");
         };
         task.finish(R1, S2);
@@ -1925,7 +2056,7 @@ mod tests {
         assert_eq!(first, &Path::new("/n1").join(staging_name(R1, S1)));
         assert_eq!(second, &Path::new("/n1").join(staging_name(R1, S2)));
         // And the bytes are each stream's own, not one count over both.
-        let landing = correct.on_chunk(R1, S1, AT, 8, false);
+        let landing = correct.on_chunk(R1, S1, AT, 8, false, &ONCE);
         assert!(
             matches!(landing, Landing::Staged { staged: 1_032, .. }),
             "S1's stream counts its own bytes: {landing:?}"
@@ -1963,13 +2094,13 @@ mod tests {
         task.host(R1, spans(R1));
         let unhosted = RangeId(7);
         assert_eq!(
-            task.on_chunk(unhosted, S2, AT, 16, false),
+            task.on_chunk(unhosted, S2, AT, 16, false, &ONCE),
             Landing::NotHosted
         );
         // Its last chunk is refused the same way: the node cannot say what spans the
         // switch would take, so there is nothing to install.
         assert_eq!(
-            task.on_chunk(unhosted, S2, AT, 16, true),
+            task.on_chunk(unhosted, S2, AT, 16, true, &ONCE),
             Landing::NotHosted
         );
         let meters = task.meters();
@@ -1981,7 +2112,7 @@ mod tests {
         assert_eq!(meters.unhosted, 2);
         // The range the node does host is admitted, both slots still free to it.
         assert!(matches!(
-            task.on_chunk(R1, S2, AT, 16, false),
+            task.on_chunk(R1, S2, AT, 16, false, &ONCE),
             Landing::Staged { .. }
         ));
 
@@ -1997,14 +2128,14 @@ mod tests {
         for range in [RangeId(7), RangeId(8)] {
             assert!(
                 matches!(
-                    buggy.on_chunk(range, S2, AT, 16, false),
+                    buggy.on_chunk(range, S2, AT, 16, false, &ONCE),
                     Landing::Staged { .. }
                 ),
                 "the variant is meant to admit a range the node does not host"
             );
         }
         assert_eq!(
-            buggy.on_chunk(R1, S2, AT, 16, false),
+            buggy.on_chunk(R1, S2, AT, 16, false, &ONCE),
             Landing::Waiting { ahead: 0 },
             "the variant is meant to starve the node's own range"
         );
@@ -2033,7 +2164,7 @@ mod tests {
             NodeVariants::correct().with(NodeVariant::AdmitsAnUnhostedRange),
         );
         buggy.host(R1, spans(R1));
-        buggy.on_chunk(RangeId(7), S2, AT, 16, true);
+        buggy.on_chunk(RangeId(7), S2, AT, 16, true, &ONCE);
     }
 
     #[test]
@@ -2048,10 +2179,10 @@ mod tests {
             task.host(range, spans(range));
         }
         for range in [RangeId(1), RangeId(2)] {
-            task.on_chunk(range, S1, AT, 16, false);
+            task.on_chunk(range, S1, AT, 16, false, &ONCE);
         }
         assert_eq!(task.meters().receiving, 2);
-        let landing = task.on_chunk(RangeId(1), S2, LATER, 16, false);
+        let landing = task.on_chunk(RangeId(1), S2, LATER, 16, false, &ONCE);
         assert!(
             matches!(landing, Landing::Staged { staged: 16, .. }),
             "r1's new leader takes the slot its superseded leader held: {landing:?}"
@@ -2063,21 +2194,21 @@ mod tests {
             "one assembly displaced, none queued, the cap still two"
         );
         // Only that range's. A chunk of r1 is no evidence about who leads r2, whose
-        // Raft is its own: r2's assembly keeps its slot and its bytes, and the node
-        // ends it itself when it learns r2's leader changed (RAFT.md:222-225).
+        // Raft is its own: r2's assembly keeps its slot and its bytes. If r2's leader is gone
+        // too, its stream stands still, and the slot goes to one that asks (D-NNN).
         assert!(matches!(
-            task.on_chunk(RangeId(2), S1, AT, 16, false),
+            task.on_chunk(RangeId(2), S1, AT, 16, false, &ONCE),
             Landing::Staged { staged: 32, .. }
         ));
         // The superseded sender's own next chunk asks for a slot like anyone else's:
         // it waits, and does not displace its way back in.
         assert_eq!(
-            task.on_chunk(RangeId(1), S1, AT, 16, false),
+            task.on_chunk(RangeId(1), S1, AT, 16, false, &ONCE),
             Landing::Waiting { ahead: 0 }
         );
         // A range with no assembly of its own displaces nothing, whatever its term.
         assert_eq!(
-            task.on_chunk(RangeId(3), S2, LATER, 16, false),
+            task.on_chunk(RangeId(3), S2, LATER, 16, false, &ONCE),
             Landing::Waiting { ahead: 1 }
         );
         assert_eq!(task.meters().displaced, 1);
@@ -2094,11 +2225,11 @@ mod tests {
             buggy.host(range, spans(range));
         }
         for range in [RangeId(1), RangeId(2)] {
-            buggy.on_chunk(range, S1, AT, 16, false);
+            buggy.on_chunk(range, S1, AT, 16, false, &ONCE);
         }
         assert!(
             matches!(
-                buggy.on_chunk(RangeId(1), S2, LATER, 16, false),
+                buggy.on_chunk(RangeId(1), S2, LATER, 16, false, &ONCE),
                 Landing::Waiting { .. }
             ),
             "the variant is meant to hold the superseded assembly's slot"
@@ -2115,12 +2246,12 @@ mod tests {
         let at = |term| Identity { term, ..AT };
         let mut task = Snapshots::new("/n1", ME, 1, NodeVariants::correct());
         task.host(R1, spans(R1));
-        task.on_chunk(R1, S1, at(4), 16, false);
-        let again = task.on_chunk(R1, S1, at(6), 16, false);
+        task.on_chunk(R1, S1, at(4), 16, false, &ONCE);
+        let again = task.on_chunk(R1, S1, at(6), 16, false, &ONCE);
         assert!(matches!(again, Landing::Restarted { .. }), "{again:?}");
-        let late = task.on_chunk(R1, S2, at(5), 16, false);
+        let late = task.on_chunk(R1, S2, at(5), 16, false, &ONCE);
         assert_eq!(late, Landing::Waiting { ahead: 0 });
-        let next = task.on_chunk(R1, S2, at(7), 16, false);
+        let next = task.on_chunk(R1, S2, at(7), 16, false, &ONCE);
         assert!(matches!(next, Landing::Staged { .. }), "{next:?}");
     }
 
@@ -2132,13 +2263,13 @@ mod tests {
         // first switch may already have consumed.
         let mut task = correct();
         receive(&mut task, R1, S2, AT);
-        let Landing::Complete(install) = task.on_chunk(R1, S2, AT, 16, true) else {
+        let Landing::Complete(install) = task.on_chunk(R1, S2, AT, 16, true, &ONCE) else {
             panic!("the stream completes");
         };
         assert_eq!(install.at, AT);
         for _ in 0..2 {
             assert_eq!(
-                task.on_chunk(R1, S2, AT, 16, true),
+                task.on_chunk(R1, S2, AT, 16, true, &ONCE),
                 Landing::Installed { at: AT },
                 "the resend is answered what the first answer said"
             );
@@ -2146,19 +2277,19 @@ mod tests {
         // And a chunk of the installed stream that is not its last one stages nothing
         // either: that stream is over.
         assert_eq!(
-            task.on_chunk(R1, S2, AT, 16, false),
+            task.on_chunk(R1, S2, AT, 16, false, &ONCE),
             Landing::Installed { at: AT }
         );
         let meters = task.meters();
         assert_eq!((meters.installs, meters.duplicates), (1, 3));
         // The sender's *next* snapshot is a stream of its own: a new identity starts
         // the directory over and installs when it completes.
-        let landing = task.on_chunk(R1, S2, LATER, 16, false);
+        let landing = task.on_chunk(R1, S2, LATER, 16, false, &ONCE);
         assert!(
             matches!(landing, Landing::Restarted { staged: 0, .. }),
             "a new identity starts over: {landing:?}"
         );
-        let Landing::Complete(next) = task.on_chunk(R1, S2, LATER, 16, true) else {
+        let Landing::Complete(next) = task.on_chunk(R1, S2, LATER, 16, true, &ONCE) else {
             panic!("the new stream completes");
         };
         assert_eq!(next.at, LATER);
@@ -2167,7 +2298,7 @@ mod tests {
         // finishes a completed assembly only once it has answered the sender.
         task.finish(R1, S2);
         assert!(matches!(
-            task.on_chunk(R1, S2, LATER, 16, true),
+            task.on_chunk(R1, S2, LATER, 16, true, &ONCE),
             Landing::Complete(_)
         ));
         assert_eq!(task.meters().installs, 3);
@@ -2175,9 +2306,12 @@ mod tests {
         // The variant: the resend installs again.
         let mut buggy = buggy(NodeVariant::InstallsADuplicateLastChunk);
         receive(&mut buggy, R1, S2, AT);
-        let _ = buggy.on_chunk(R1, S2, AT, 16, true);
+        let _ = buggy.on_chunk(R1, S2, AT, 16, true, &ONCE);
         assert!(
-            matches!(buggy.on_chunk(R1, S2, AT, 16, true), Landing::Complete(_)),
+            matches!(
+                buggy.on_chunk(R1, S2, AT, 16, true, &ONCE),
+                Landing::Complete(_)
+            ),
             "the variant is meant to install the resend a second time"
         );
         assert_eq!(buggy.meters().installs, 2);
@@ -2285,5 +2419,232 @@ mod tests {
             );
         }
         assert_eq!(caught.len(), NodeVariant::SNAPSHOT.len());
+    }
+
+    /// `millis` after the start, where a stream may stand still for 500 ms and be sure of its
+    /// slot, and no chunk waits in the node's queue.
+    // D-NNN
+    fn after(millis: u64) -> Moment<'static> {
+        Moment {
+            now: Instant::from_nanos(millis * 1_000_000),
+            patience: Duration::from_millis(500),
+            waits: &|_, _| false,
+        }
+    }
+
+    /// Four ranges and two slots, as `variants` says. The streams of ranges 1 and 2 get the slots,
+    /// at the start and 10 ms later.
+    // D-NNN
+    fn both_slots_taken(variants: NodeVariants) -> Snapshots {
+        let mut task = Snapshots::new("/n1", ME, 2, variants);
+        for range in 1..=4 {
+            task.host(RangeId(range), spans(RangeId(range)));
+        }
+        for (range, millis) in [(1, 0), (2, 10)] {
+            let landing = task.on_chunk(RangeId(range), S1, AT, 16, false, &after(millis));
+            assert!(matches!(landing, Landing::Staged { .. }), "{landing:?}");
+        }
+        task
+    }
+
+    /// Whether `range`'s stream has a slot once it has asked for one at `when`, and which stream
+    /// lost its own by that.
+    // D-NNN
+    fn asks(task: &mut Snapshots, range: u64, when: &Moment<'_>) -> (bool, Option<RangeId>) {
+        let landing = task.on_chunk(RangeId(range), S2, AT, 16, false, when);
+        let has = !matches!(landing, Landing::Waiting { .. });
+        assert_eq!(task.meters().receiving, 2, "as many slots as the cap has");
+        (has, task.passed_on().map(|(range, _)| range))
+    }
+
+    /// Every slot is taken by a stream that stands still. The next stream that asks gets the
+    /// one of these that has stood still longest, and not before that is longer than it may.
+    /// The node before gives none away, however long it lasts.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    #[test]
+    fn a_slot_goes_from_the_stream_that_has_stood_still_longest_to_one_that_asks() {
+        let mut task = both_slots_taken(NodeVariants::correct());
+        assert_eq!(asks(&mut task, 3, &after(500)), (false, None));
+        assert_eq!(asks(&mut task, 3, &after(501)), (true, Some(RangeId(1))));
+        // The other one has stood still for 500 ms at 510.
+        assert_eq!(asks(&mut task, 4, &after(510)), (false, None));
+        assert_eq!(asks(&mut task, 4, &after(511)), (true, Some(RangeId(2))));
+        assert_eq!((task.meters().passed_on, task.meters().waiting), (2, 0));
+
+        // Both have stood still for too long: the older one goes, whichever range it is of.
+        for (first_gets_further, oldest) in [(false, 1), (true, 2)] {
+            let mut task = both_slots_taken(NodeVariants::correct());
+            if first_gets_further {
+                for (held, millis) in [(100, 15), (200, 20)] {
+                    task.holds(RangeId(1), S1, held, after(millis).now);
+                }
+            }
+            let lost = Some(RangeId(oldest));
+            assert_eq!(asks(&mut task, 3, &after(600)), (true, lost));
+        }
+
+        let mut kept = both_slots_taken(NodeVariants::of(&[NodeVariant::StuckSlotIsKept]));
+        for millis in [501, 3_600_000] {
+            assert_eq!(asks(&mut kept, 3, &after(millis)), (false, None));
+        }
+    }
+
+    /// A slot that the range's own Raft has superseded goes first, however short a time its
+    /// stream has stood still, and a free one before any that is taken.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    #[test]
+    fn a_superseded_leaders_slot_goes_before_one_whose_stream_stands_still() {
+        let mut task = both_slots_taken(NodeVariants::correct());
+        let landing = task.on_chunk(RangeId(2), S2, LATER, 16, false, &after(600));
+        assert!(matches!(landing, Landing::Staged { .. }), "{landing:?}");
+        let meters = task.meters();
+        assert_eq!((meters.displaced, meters.passed_on), (1, 0));
+        // The next leader's time runs from when it got the slot.
+        assert_eq!(asks(&mut task, 3, &after(1_100)), (true, Some(RangeId(1))));
+        assert_eq!(asks(&mut task, 4, &after(1_100)), (false, None));
+        assert_eq!(asks(&mut task, 4, &after(1_101)), (true, Some(RangeId(2))));
+
+        let mut task = both_slots_taken(NodeVariants::correct());
+        task.finish(RangeId(2), S1);
+        assert_eq!(asks(&mut task, 3, &after(600)), (true, None));
+    }
+
+    /// A stream that is complete keeps its slot for as long as its install takes. If its last
+    /// chunk could not be written it is not complete, and its slot is as any other. The way that
+    /// it goes again then is no step on.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    #[test]
+    fn a_stream_whose_install_waits_keeps_its_slot() {
+        let mut task = both_slots_taken(NodeVariants::correct());
+        for (held, millis) in [(100, 11), (200, 12)] {
+            task.holds(RangeId(2), S1, held, after(millis).now);
+        }
+        for range in [1, 2] {
+            let landing = task.on_chunk(RangeId(range), S1, AT, 16, true, &after(20));
+            assert!(matches!(landing, Landing::Complete(_)), "{landing:?}");
+        }
+        assert_eq!(asks(&mut task, 3, &after(3_600_000)), (false, None));
+        task.not_begun(RangeId(2), S1);
+        for (held, millis) in [(100, 400), (200, 450)] {
+            task.on_chunk(RangeId(2), S1, AT, 16, false, &after(millis));
+            task.holds(RangeId(2), S1, held, after(millis).now);
+        }
+        assert_eq!(asks(&mut task, 3, &after(512)), (false, None));
+        assert_eq!(asks(&mut task, 3, &after(513)), (true, Some(RangeId(2))));
+    }
+
+    /// A chunk that waits in the node's own queue keeps the slot of its stream, and no other.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    #[test]
+    fn a_stream_whose_chunk_waits_in_the_nodes_queue_keeps_its_slot() {
+        let mut task = both_slots_taken(NodeVariants::correct());
+        let of_the_first = |range, from| (range, from) == (RangeId(1), S1);
+        let of_all = |_, _| true;
+        let mut when = after(600);
+        when.waits = &of_all;
+        assert_eq!(asks(&mut task, 3, &when), (false, None));
+        when.waits = &of_the_first;
+        assert_eq!(asks(&mut task, 3, &when), (true, Some(RangeId(2))));
+    }
+
+    /// When a stream gets further, and when it only seems to. Each case is what comes for the
+    /// first slot after its first chunk: the time, the snapshot's index, and how many bytes the
+    /// assembly holds then. The slot is asked for at 700 ms.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    #[test]
+    fn a_stream_gets_further_when_its_slot_holds_more_of_a_snapshot_than_ever() {
+        let first = 100;
+        for (what, chunks, stays) in [
+            ("nothing more", vec![], false),
+            ("more", vec![(300, 9, 200)], true),
+            (
+                "the same again",
+                vec![(300, 9, first), (600, 9, first)],
+                false,
+            ),
+            (
+                "more, long ago, and then the same way again",
+                vec![(100, 9, 200), (300, 9, first), (600, 9, 200)],
+                false,
+            ),
+            (
+                "the same way again, and further",
+                vec![(100, 9, 200), (300, 9, first), (600, 9, 201)],
+                true,
+            ),
+            (
+                "only the first chunk of a newer snapshot, and a larger one each time",
+                vec![(200, 10, 300), (400, 11, 500), (600, 12, 700)],
+                false,
+            ),
+            (
+                "a newer snapshot, and more of it",
+                vec![(200, 10, 40), (300, 10, 50)],
+                true,
+            ),
+        ] {
+            let mut task = both_slots_taken(NodeVariants::correct());
+            task.holds(RangeId(1), S1, first, after(0).now);
+            let mut index = AT.last_index;
+            for (millis, last_index, held) in chunks {
+                let (at, when) = (Identity { last_index, ..AT }, after(millis));
+                if last_index != index {
+                    let landing = task.on_chunk(RangeId(1), S1, at, 16, false, &when);
+                    assert!(matches!(landing, Landing::Restarted { .. }), "{landing:?}");
+                    index = last_index;
+                }
+                let landing = task.on_chunk(RangeId(1), S1, at, 16, false, &when);
+                assert!(matches!(landing, Landing::Staged { .. }), "{landing:?}");
+                task.holds(RangeId(1), S1, held, when.now);
+            }
+            // The other slot's stream is complete, so it is this one or none.
+            let last = task.on_chunk(RangeId(2), S1, AT, 16, true, &after(650));
+            assert!(matches!(last, Landing::Complete(_)), "{last:?}");
+            let passed = (!stays).then_some(RangeId(1));
+            assert_eq!(asks(&mut task, 3, &after(700)), (!stays, passed), "{what}");
+        }
+    }
+
+    /// The time that the task spends on an install counts against no stream.
+    // D-NNN: a slot whose stream stands still goes to one that asks.
+    #[test]
+    fn the_time_of_an_install_counts_against_no_stream() {
+        let mut task = both_slots_taken(NodeVariants::correct());
+        task.held_up(Duration::from_secs(1));
+        assert_eq!(asks(&mut task, 3, &after(1_500)), (false, None));
+        assert_eq!(asks(&mut task, 3, &after(1_501)), (true, Some(RangeId(1))));
+    }
+
+    /// A range that leaves the node takes everything along that this task kept of it: its slots,
+    /// its place in the queue and the streams sent. Another range's stay.
+    // D-NNN: no test held the slots before (#395).
+    #[test]
+    fn a_range_that_leaves_the_node_gives_its_slots_back() {
+        let mut task = Snapshots::new("/n1", ME, 2, NodeVariants::correct());
+        for range in 1..=4 {
+            task.host(RangeId(range), spans(RangeId(range)));
+        }
+        let ask = |task: &mut Snapshots, range, from| {
+            let landing = task.on_chunk(RangeId(range), from, AT, 16, false, &ONCE);
+            matches!(landing, Landing::Staged { .. })
+        };
+        // The first range has both slots, and waits for a third; so does the second range.
+        assert_eq!([S1, S2].map(|from| ask(&mut task, 1, from)), [true; 2]);
+        assert!(!ask(&mut task, 1, S3) && !ask(&mut task, 2, S1));
+        task.stream(RangeId(1), S3, AT);
+        task.stream(RangeId(2), S3, AT);
+        task.forget(RangeId(1));
+        let meters = task.meters();
+        assert_eq!(
+            (meters.receiving, meters.waiting, meters.sending),
+            (0, 1, 1),
+            "{meters:?}"
+        );
+        assert_eq!([3, 4].map(|range| ask(&mut task, range, S1)), [true; 2]);
+        let gone = task.on_chunk(RangeId(1), S1, AT, 16, false, &ONCE);
+        assert_eq!(gone, Landing::NotHosted);
+        // A range that has none gives none back.
+        task.forget(RangeId(2));
+        assert_eq!(task.meters().receiving, 2);
     }
 }
