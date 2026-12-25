@@ -71,7 +71,7 @@ fn the_seed_42_trace_is_written_for_the_studio() {
     );
 }
 
-/// The cores' set of a run as it was before D-231: the leader lets a read that a rejection has
+/// The cores' set of a run with rule 1 of D-231 off: the leader lets a read that a rejection has
 /// confirmed wait for the next success. It is for the pins that were settled after the other
 /// decisions of [`raft_as_found`], which takes those out as well.
 // D-231
@@ -237,10 +237,12 @@ fn seed_385_which_a_local_ten_thousand_seed_run_found_stays_green() {
 ///
 /// Re-audited under D-231, which moves every run that serves a read. The run has 19 adoption
 /// windows and still no gap. **The window itself is back, on other seeds**: the first thousand
-/// have none, and a search of seeds 0..17000 found the gap that D-063's arm exempts on two, 8261
-/// and 16153. The correct server passes both. The test asserts the gap on seed 8261: server 1
-/// last hears its leader at 8.068 s, an install completes in the stretch, and the replay without
-/// the arm flags it at 8.365 s.
+/// have none, and a search of seeds 0..17000 found two, 8261 and 16153, with a gap that holds a
+/// completed install and that the replay flags without D-063's arm and the three later ones. The
+/// correct server passes both. The test asserts the gap on seed 8261: server 1 last hears its
+/// leader at 8.068 s, an install completes in the stretch, and that replay flags it at 8.365 s.
+/// One of the later arms exempts the stretch as well, since the correct server passes the seed
+/// with D-063's arm alone off too. So the pin does not hold that arm by itself.
 /// Seed 2605 under the variant is caught by the liveness check now, which is asked before the
 /// timer check: no client write completes after the last heal. The cause is the variant's bug.
 /// Server 1 last hears a leader at 43.476 s and does not campaign again. Server 2 sends it
@@ -1494,7 +1496,8 @@ fn seed_687_which_the_premerge_found_stays_green() {
 /// What the store's marker says at a refusal on it, if `reason` is such a refusal's. Any marker
 /// that is not exactly a whole store's refuses the store, because a crash can cut short the write
 /// that marks a loss (D-044). So the words after the refusal tell what was left of the mark: the
-/// loss, a part of it, or nothing that can be read.
+/// loss, a part of it, or nothing that can be read. The last can also be a whole store's marker
+/// that the disk damaged.
 // D-231
 fn marker_says(reason: &str) -> Option<&str> {
     reason
