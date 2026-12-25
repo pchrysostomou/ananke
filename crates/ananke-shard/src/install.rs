@@ -9063,7 +9063,7 @@ pub(crate) mod tests {
                 reopens_engine: false,
                 adopted: false,
             };
-            task.install_placeholder(R9, FOLLOWER, install).await;
+            task.install_placeholder(R9, asker(FOLLOWER), install).await;
             assert!(lock(&task.stores).contains_key(&R9), "the install made R9");
             let (_, recovered) = store
                 .open_sibling(KeyPrefix::group(R9.get()))
