@@ -9254,6 +9254,12 @@ pub(crate) mod tests {
                 };
                 *lock(&task.at_the_switch) = Some(Box::pin(job));
                 task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                // D-230: a stream gives its receive slot back when it ends, where the install
+                // switches nothing too.
+                assert!(
+                    buggy || task.plan.meters().receiving == 0,
+                    "a slot is still taken"
+                );
                 let task_at = lock(&task.applied).get(&R2).map(|state| state.index);
                 let on_disk = store
                     .applied_at(&store.engine().snapshot())
