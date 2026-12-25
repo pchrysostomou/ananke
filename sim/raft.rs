@@ -14997,7 +14997,8 @@ mod tests {
     }
     fn draw(x: &mut u64, n: u64) -> u64 { *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17; (*x >> 11) % n }
     /// `late`: a node may write a record down up to 420 ms after it decided it, in any order.
-    fn trace(x: &mut u64, late: bool) -> Vec<Step> {
+    fn trace(x: &mut u64, late: bool, in_order: bool) -> Vec<Step> {
+        let mut own = [0u64; 4];
         let who = |x: &mut u64| [(G, 1), (G, 1), (G, 1), (G, 1), (G + 1, 1), (G, 2)][draw(x, 6) as usize];
         let mut steps = vec![(G, 1), (G + 1, 1), (G, 2)].into_iter().map(|(range, server)| Step { k: Fol, range, server, at: 0, dec: 0 }).collect::<Vec<_>>();
         steps.truncate(1 + draw(x, 3) as usize);
@@ -15009,6 +15010,9 @@ mod tests {
             let range = if k == App { G } else { range };
             let back = [0, 0, 0, 30, 99, 150, 260, 420][draw(x, 8) as usize].min(at);
             let dec = if (late && !matches!(k, App | Quiet)) || matches!(k, Switch | Staged | Aband) { at - back } else { at };
+            let mut dec = dec;
+            if in_order && k == Crash { dec = at; }
+            if in_order && !matches!(k, App | Quiet) { dec = dec.max(own[server as usize]); own[server as usize] = dec; }
             steps.push(Step { k, range, server, at, dec });
         }
         steps
@@ -15030,7 +15034,7 @@ mod tests {
     }
     fn whole(t: Instant) -> u64 { assert_eq!(t.as_nanos() % 1_000_000, 0); t.as_nanos() / 1_000_000 }
     #[derive(Default, Clone, Debug)]
-    struct Seen { traces: u64, asked: u64, main: u64, check: u64, less: u64, held: u64, longest_more: u64, removals: u64, both_reasons: u64, wrong: u64, no_reason_with: u64, no_reason_without: u64, same_gap: u64 }
+    struct Seen { traces: u64, asked: u64, main: u64, check: u64, less: u64, held: u64, longest_more: u64, removals: u64, said_twice: u64, wrong: u64, no_reason_with: u64, no_reason_without: u64, same_gap: u64 }
     fn judge(run: &mut Report, steps: &[Step], time: RecordTime, seen: &mut Seen) -> Option<&'static str> {
         run.records = recs(steps);
         let rates: Vec<u64> = run.schedule.drifts.iter().map(|d| (1_000_000 + d) as u64).collect();
@@ -15072,7 +15076,9 @@ mod tests {
             }
         }
         seen.held += kept.len() as u64;
-        if said(&all, true).into_iter().collect::<BTreeSet<_>>() != kept { return Some("the gaps of the holds that nothing ends"); }
+        let mut first = Vec::new();
+        for g in said(&all, true) { if first.iter().any(|f: &(u64, u64, Instant, usize)| (f.0, f.1, f.2) == (g.0, g.1, g.2)) { seen.said_twice += 1; } else { first.push(g); } }
+        if first.into_iter().collect::<BTreeSet<_>>() != kept { return Some("the gaps of the holds that nothing ends"); }
         None
     }
     /// The reasons of a catch that only the reading by the trace's times makes, under both forms.
@@ -15085,14 +15091,16 @@ mod tests {
             FORM.set(Some(form));
             let said = run.timer_removal(&gap);
             FORM.set(None);
-            Some(((gap.record, gap.since), said))
+            Some(((gap.range, gap.server, gap.record, gap.since), said))
         };
         let (with, without) = (why(TimerResets::ALL), why(TimerResets::WITHOUT_COLLECTION_HOLD));
         seen.removals += u64::from(with.is_some());
         seen.no_reason_with += u64::from(with.as_ref().is_some_and(|w| w.1.is_err()));
         seen.no_reason_without += u64::from(without.as_ref().is_some_and(|w| w.1.is_err()));
+        let switched = steps.iter().any(|s| matches!(s.k, Switch));
         let holds = steps.iter().any(|s| s.k == Held);
         match (with, without) {
+            (Some((_, Err(_))), _) if switched => Some("REASON none, with a live install's switch in the trace"),
             (Some((a, Ok(with))), Some((b, Ok(main)))) if a == b => { seen.same_gap += 1; if main.iter().any(|m| !with.contains(m)) { return Some("REASON lost: main's form gives one more"); } if with != main { return Some("REASON more than main's form gives"); } None }
             (Some((a, Err(_))), Some((b, Ok(_)))) if a == b => Some("REASON lost: main's form has one, the check none"),
             (Some((_, Err(_))), Some((_, Err(_)))) => Some("REASON none in either form"),
@@ -15103,22 +15111,22 @@ mod tests {
     }
     #[test]
     fn last4_random() {
-        for (name, late, time) in [("in time", false, RecordTime::Decided), ("late, decided", true, RecordTime::Decided), ("late, traced", true, RecordTime::Durable)] {
+        for (name, late, in_order, time) in [("late, decided", true, false, RecordTime::Decided), ("late, traced", true, false, RecordTime::Durable), ("in the node's order, decided", true, true, RecordTime::Decided), ("in the node's order, traced", true, true, RecordTime::Durable)] {
             let found = std::sync::Mutex::new(BTreeMap::<(&'static str, Vec<K>), (u64, Vec<Step>)>::new());
             let total = std::sync::Mutex::new(Vec::new());
             std::thread::scope(|scope| {
                 for lane in 0..4u64 {
                     let (found, total) = (&found, &total);
                     scope.spawn(move || {
-                        let mut x = 0x1234_5678_9ABC_DEF1u64 ^ (lane + 11).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(late) << 41 ^ (time as u64) << 52;
+                        let mut x = 0x0F1E_2D3C_4B5A_6978u64 ^ u64::from(in_order) << 33 ^ (lane + 11).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(late) << 41 ^ (time as u64) << 52;
                         let mut run = report(Vec::new(), Vec::new());
                         let mut seen = Seen::default();
                         for n in 0..1_000_000u64 {
                             let drift = [0, 0, 200_000, -200_000][draw(&mut x, 4) as usize];
                             run.schedule.drifts = vec![drift, -drift, 0];
-                            let mut steps = trace(&mut x, late);
+                            let mut steps = trace(&mut x, late, in_order);
                             for part in 0..2 {
-                                if part == 1 && !(late && time == RecordTime::Durable) { continue; }
+                                if part == 1 && !(in_order && time == RecordTime::Durable) { continue; }
                                 let ask = |run: &mut Report, steps: &[Step], seen: &mut Seen| if part == 0 { judge(run, steps, time, seen) } else { reasons(run, steps, seen) };
                                 let Some(what) = ask(&mut run, &steps, &mut seen) else { continue };
                                 seen.wrong += u64::from(part == 0);
