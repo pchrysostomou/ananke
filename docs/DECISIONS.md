@@ -42873,9 +42873,7 @@ No older entry changes. RAFT.md, SPEC.md and README.md say nothing that the nine
 
 ---
 
-_Next entry: D-223. Add one before implementing anything not covered above._
-
-## D-NNN — A configuration carries the addresses of its voters, so a range elects a leader without range 0 (SHARD.md §2, §5, §7, §8; RAFT.md §3; #320; amends D-159, D-180 and D-186; decided under the owner's delegation)
+## D-223 — A configuration carries the addresses of its voters, so a range elects a leader without range 0 (SHARD.md §2, §5, §7, §8; RAFT.md §3; #320; amends D-159, D-180 and D-186; decided under the owner's delegation)
 
 **What was wrong.** A cluster starts from three bootstrap nodes, 1 to 3, and the configuration file
 of every node names them. A node that joins later registers its address in range 0, the range that
@@ -43157,30 +43155,30 @@ verdict that it had.
 
 - SHARD.md §2, "A node that joins". After "… a split or a snapshot gives it state (§5)." follows: "A
   server that joins without a record in range 0, and that only configuration files name, has to be
-  in the file of every node (D-NNN)."
+  in the file of every node (D-223)."
 - SHARD.md §5, "Where the rejection goes". It was: "A placeholder's rejection goes to the leader the
   way every message does: to the address configuration names, or the one range 0 registered for the
   leader's node (§2, Q8; D-159)." It is now: "A placeholder's rejection goes to the leader the way
   every message does: to the address that the node's own file names, or the one that a configuration
-  of a range on this node carries (§7, D-NNN), or the one range 0 registered for the leader's node
+  of a range on this node carries (§7, D-223), or the one range 0 registered for the leader's node
   (§2, Q8; D-159)."
 - SHARD.md §7, step 3 of a move. After "… joint entry, and once it commits, `C_new` (`after_commit`,
   core.rs:2033-2058)." follows: "The joint entry waits until range 0 has said where `d` is, or that
   it has no record of it, unless `d` is a bootstrap node or X's leader has been told its address
   before. If it had to wait, `d` runs one round more. Both entries carry the address of every voter
   that is no bootstrap node and that range 0 had a record of when it joined. So whoever has the
-  configuration reaches those voters without range 0, after a restart too (D-NNN)."
+  configuration reaches those voters without range 0, after a restart too (D-223)."
 - SHARD.md §8, the table of events. New, before `RangeSplit`: `FrameUnrouted`, a node dropped a Raft
   message because it has no address of the server that it is for, with `range`, `to` and `answer`.
 - SHARD.md §8, after check 24. After "… Asked at the run's end. Cheap." follows: "25. **A request to
-  a voter has a route** (D-NNN). Fold `RaftConfig` and `FrameUnrouted`. A node that drops a request
+  a voter has a route** (D-223). Fold `RaftConfig` and `FrameUnrouted`. A node that drops a request
   because it has no address of the server that it is for, where its latest configuration of the
   range names that server a voter, in either set while it is joint, is a violation. A request to a
   server that is catching up, and an answer, are counted and not judged. Cheap."
 - SHARD.md §12, the operator's writes. It was: "a leader reaches a non-bootstrap node through its
   record, and a placeholder's rejection reaches a leader its node holds no record of through the
   frame it answers (§5, D-180)." It is now: "a leader reaches a non-bootstrap node through its
-  record, and the configurations of its ranges carry the address from there (§7, D-NNN). A
+  record, and the configurations of its ranges carry the address from there (§7, D-223). A
   placeholder's rejection reaches a leader its node has no address of through the frame it answers
   (§5, D-180)."
 - SHARD.md §12, Stage D's folds. It was: "The folds: checks 13, 14, 15, 21 and 23;" It is now: "The
@@ -43188,10 +43186,10 @@ verdict that it had.
 - RAFT.md §1, membership. After "… at which point the leader proposes the joint entry." follows: "In
   a range the joint entry also waits until the leader knows where each server is that the change
   adds, or that nobody has a record of it. If it had to wait, each server that had caught up runs
-  one round more (D-NNN)."
+  one round more (D-223)."
 - RAFT.md §3, the wire form of a payload. After "… and the learners, each list `count: u32 | ids`."
   follows: "A configuration that carries addresses has a payload tag of its own, and after the lists
-  `count: u32` and for each address `id: u64 | len: u32 | bytes` (D-NNN)."
+  `count: u32` and for each address `id: u64 | len: u32 | bytes` (D-223)."
 - SHARD.md, where the checks are listed: "checks 7 to 24" is "checks 7 to 25", "6 to 24" is "6 to
   25", and "13 to 21, 23 and 24" is "13 to 21 and 23 to 25". Check 25 is a rule fold, so "13, 14,
   15, 17 and 20 to 23 are rule folds" is "13, 14, 15, 17, 20 to 23 and 25 are rule folds".
@@ -43230,3 +43228,5 @@ verdict that it had.
   a new replica. The third run is red for that simulation alone, whose test then took a `Waiting`
   for an answer over a route and so failed on the correct node. Only weights of tests that passed
   are from there.
+
+_Next entry: D-224. Add one before implementing anything not covered above._

@@ -221,7 +221,7 @@ struct Slot {
     held: VecDeque<Held>,
     /// What this leader has asked range 0 about the servers that its change in flight adds.
     /// They go with the change, so the next one asks for itself.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     questions: BTreeMap<ServerId, Question>,
 }
 
@@ -295,7 +295,7 @@ pub struct Cores {
     /// The addresses this node has been told, which its tasks look their routes up in. A
     /// core's configuration adds to them the moment the core has it, and a leader's change
     /// takes from them the ones its entries carry ([`Cores::share_addresses`]).
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     addresses: Option<PeerLookup>,
 }
 
@@ -388,7 +388,7 @@ impl Cores {
     /// are on the node are read at once, so a node that starts has them before it asks for
     /// its first vote, whether range 0 can answer it or not. `read_those_held` is false for
     /// [`RangeVariant::StartIgnoresAddresses`](crate::RangeVariant::StartIgnoresAddresses).
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     pub(crate) fn share_addresses(&mut self, addresses: PeerLookup, read_those_held: bool) {
         self.addresses = Some(addresses);
         if read_those_held {
@@ -399,7 +399,7 @@ impl Cores {
     }
 
     /// Keeps the addresses that `config` carries, where there is something to keep them in.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     fn read_addresses(&self, config: &Configuration) {
         if let Some(addresses) = &self.addresses {
             addresses.read(config);
@@ -543,7 +543,7 @@ impl Cores {
         // PROPOSED(D-083): the applied watermark moves with the replica a switch
         // builds.
         self.applied.insert(range, core.applied());
-        // D-NNN: the snapshot's configuration carries its voters' addresses.
+        // D-223: the snapshot's configuration carries its voters' addresses.
         if let Some(addresses) = &self.addresses {
             addresses.read(core.membership());
         }
@@ -752,7 +752,7 @@ impl Cores {
             .variants
             .contains(ananke_raft::core::Variant::SendBeforePersist);
         let prefix_before = slot.core.snapshot().0;
-        // D-NNN: a configuration carries its voters' addresses. The joint entry waits until
+        // D-223: a configuration carries its voters' addresses. The joint entry waits until
         // the core has been told of each server that the change adds.
         if let Some(addresses) = &self.addresses {
             let wanted: Vec<ServerId> = slot.core.addresses_wanted().collect();
@@ -766,7 +766,7 @@ impl Cores {
             }
         }
         let outputs = slot.core.step(input);
-        // D-NNN: a configuration is in force from its append, and so are its addresses.
+        // D-223: a configuration is in force from its append, and so are its addresses.
         if let Some(addresses) = &self.addresses {
             for output in &outputs {
                 if let Output::Persist(Persist {
@@ -1549,12 +1549,12 @@ mod tests {
     }
 
     /// The server that joined, and where it is.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     const JOINED: ServerId = ServerId(4);
     const JOINED_AT: &[u8] = b"10.0.0.4:7000";
 
     /// A node's cores, R1's and R2's on it, and the addresses that the node has been told: none.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     fn cores_that_share() -> (Cores, PeerLookup) {
         let (told, _) = PeerLookup::new(Queue::new(), Duration::from_millis(100));
         let mut cores = cores(NodeVariants::correct());
@@ -1565,7 +1565,7 @@ mod tests {
 
     /// `range`'s core as a snapshot at 40 makes it, whose configuration says where
     /// [`JOINED`] is. Its log is empty past the snapshot, so nothing else says it.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     fn of_a_snapshot(range: RangeId) -> Raft {
         let voters = Configuration::of(&[ME, LEADER, JOINED]);
         let config = RaftConfig {
@@ -1589,7 +1589,7 @@ mod tests {
 
     /// A replica that is put on the running node brings the addresses of its voters: one that a
     /// placeholder's snapshot made, or a split. No step of the core has to bring them.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[test]
     fn a_replica_put_on_the_node_brings_its_voters_addresses() {
         let (mut cores, told) = cores_that_share();
@@ -1599,7 +1599,7 @@ mod tests {
 
     /// A live install brings the addresses that the snapshot's configuration carries: the core
     /// that it replaces had none of them. The node has them before it steps what it held.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[test]
     fn a_live_install_brings_its_voters_addresses() {
         let (mut cores, told) = cores_that_share();
@@ -1616,7 +1616,7 @@ mod tests {
     /// The node leads a range alone, and twice it is asked to take in a server that its own file
     /// names. The first change ends with the lead, as an answer of a later term deposes the node.
     /// It wins the next election.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[test]
     fn no_record_of_a_joining_server_stands_for_one_change() {
         let env = env();

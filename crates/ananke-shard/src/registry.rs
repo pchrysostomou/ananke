@@ -19,7 +19,7 @@ use crate::{meta, system};
 
 /// The address a frame to `to` goes to: the one configuration names, then the one that the
 /// configuration of a range on this node carries, and then the one range 0 registered, once
-/// this node has looked it up (SHARD.md §2, Q8; §7; D-159, D-NNN).
+/// this node has looked it up (SHARD.md §2, Q8; §7; D-159, D-223).
 /// `None` is a node with no route to `to`, and that miss asks for the lookup.
 ///
 /// The four senders that need a route ask here, so none can disagree with another about
@@ -55,17 +55,17 @@ pub(crate) struct PeerLookup {
     jobs: Queue<MetaJob>,
     retry: Duration,
     /// The servers that every node knows from the start: the bootstrap nodes.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     known_to_all: Arc<BTreeSet<ServerId>>,
     /// The servers that this node's own configuration file names.
-    // D-NNN
+    // D-223
     in_the_file: Arc<BTreeSet<ServerId>>,
 }
 
 /// What a leader asks range 0 before a server joins a range: whether there is a record of the
 /// server. Each change asks for itself, after it was accepted, so an answer that was given
 /// before a registration never stands for the time after it.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 #[derive(Debug, Default)]
 pub(crate) struct Question {
     /// When it was asked last.
@@ -77,7 +77,7 @@ pub(crate) struct Question {
 /// The questions about joining servers that the `meta` task has asked range 0, by the number
 /// that each went out under. A repeat goes out under the question's own number. So a question is
 /// one entry for as long as its change waits, and range 0 may have no leader for a day.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 #[derive(Debug, Default)]
 pub(crate) struct Joining {
     asked: BTreeMap<u64, (ServerId, Weak<AtomicBool>)>,
@@ -112,7 +112,7 @@ impl Joining {
 /// The half of [`PeerLookup`] that writes the cache: the `meta` task's, for range 0's
 /// answers to its lookups. There is one, and it is not `Clone`. What else teaches the node
 /// an address is a range's configuration, and a leader put it there from an answer of this
-/// kind (D-NNN). So every address in the cache is one that range 0 registered. The sender
+/// kind (D-223). So every address in the cache is one that range 0 registered. The sender
 /// of an append teaches it none, although a placeholder's rejection may go back to that
 /// sender's address (SHARD.md §5; D-180).
 // D-180
@@ -143,7 +143,7 @@ impl PeerLookup {
     }
 
     /// The same, told which servers every node knows and which ones this node's file names.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     pub(crate) fn naming(
         mut self,
         known_to_all: impl IntoIterator<Item = ServerId>,
@@ -162,7 +162,7 @@ impl PeerLookup {
     /// An address in this node's own file is no answer: the other voters' files may lack it,
     /// and a wrong one must not become every node's. A node that the file does not name is
     /// asked for by the first frame to it ([`route`]), so it is not asked for here.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     pub(crate) fn joining(
         &self,
         node: ServerId,
@@ -213,7 +213,7 @@ impl PeerLookup {
     /// Keeps the addresses that `config` carries. Its entry may still be taken back, but the
     /// address stays right: it is in a record that range 0 has committed, and range 0 never
     /// changes the address of an id or gives it to another ([`registration_effect`]).
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     pub(crate) fn read(&self, config: &Configuration) {
         if config.addresses.is_empty() {
             return;
@@ -229,7 +229,7 @@ impl PeerLookup {
     /// The address of `node` that this node has been told, in the form that a configuration
     /// carries it in. One that only this node's own configuration file names is not among
     /// them: nobody else has agreed to it.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     pub(crate) fn told(&self, node: ServerId) -> Option<Bytes> {
         let cache = crate::server::lock(&self.cache);
         let address = cache.known.get(&node)?;
@@ -433,7 +433,7 @@ mod tests {
     /// is asked of range 0 for them. What the node was told it can put into a configuration,
     /// by range 0 or by another configuration, and not what only its own file names. An
     /// address that does not parse is no route, and the node asks as before.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[test]
     fn a_configurations_addresses_are_routes_without_range_0() {
         let mut sim = Sim::new(SimConfig::new(3));
@@ -479,7 +479,7 @@ mod tests {
     /// the file has. The answer that there is no record is one, for the change that asked and
     /// for no later one. A bootstrap node needs no address, and a server that the file does not
     /// name is left to the first frame to it.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[test]
     fn a_leader_asks_range_0_about_a_joining_server_that_its_own_file_names() {
         let mut sim = Sim::new(SimConfig::new(3));
@@ -514,7 +514,7 @@ mod tests {
     /// A question that waits for range 0 is one entry under one number, however often it is
     /// repeated. The next change asks about the same server under a number of its own, and a
     /// question whose change has gone is dropped.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[test]
     fn a_question_that_waits_is_one_entry_however_often_it_is_repeated() {
         let mut joining = Joining::default();

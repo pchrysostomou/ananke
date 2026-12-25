@@ -203,7 +203,9 @@ new cluster (Q7).
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves
 replicas to it (§7). It creates a replica when a leader's message first names a range it
-does not host, uninitialised until a split or a snapshot gives it state (§5).
+does not host, uninitialised until a split or a snapshot gives it state (§5). A server
+that joins without a record in range 0, and that only configuration files name, has to
+be in the file of every node (D-223).
 
 **A client's first request.** A cache miss reads range 1's descriptor from range 0 and
 then the record for the key from range 1, each a read served by that range's leader by
@@ -856,19 +858,20 @@ still covers its span has its install refused by the overlap rule until P moves 
 such an answer can start streams that are refused; that cost is accepted with Q22.
 
 **Where the rejection goes (D-180).** A placeholder's rejection goes to the leader the
-way every message does: to the address configuration names, or the one range 0
-registered for the leader's node (§2, Q8; D-159). But a node can be reachable by a
-leader it holds no route to. It may have restarted or lost its store while range 0 had
-no leader to answer its lookup, or it may be cut off from every replica of range 0. Its
-placeholder would then be silent, which asks for nothing, and the leader would count it
-able to confirm reads it never can (D-129). So where the node has no route to the
-leader, the rejection goes to the transport sender of the frame that carried the
-AppendEntries: the address `recv` gave that frame (D-015) or, once Phase 6 authenticates
-peers, that peer. It leaves from the round that takes the append, in a frame of such
-rejections to that sender alone, and is never kept or sent again. Nothing is learned
-from it. No other Raft message goes that way except D-127's `Waiting`, because an
-acknowledgement or a chunk answer would let the leader count as able a replica it cannot
-hear from. A snapshot stream the node cannot answer takes no receive slot.
+way every message does: to the address that the node's own file names, or the one that a
+configuration of a range on this node carries (§7, D-223), or the one range 0 registered
+for the leader's node (§2, Q8; D-159). But a node can be reachable by a leader it holds
+no route to. It may have restarted or lost its store while range 0 had no leader to
+answer its lookup, or it may be cut off from every replica of range 0. Its placeholder
+would then be silent, which asks for nothing, and the leader would count it able to
+confirm reads it never can (D-129). So where the node has no route to the leader, the
+rejection goes to the transport sender of the frame that carried the AppendEntries: the
+address `recv` gave that frame (D-015) or, once Phase 6 authenticates peers, that peer.
+It leaves from the round that takes the append, in a frame of such rejections to that
+sender alone, and is never kept or sent again. Nothing is learned from it. No other Raft
+message goes that way except D-127's `Waiting`, because an acknowledgement or a chunk
+answer would let the leader count as able a replica it cannot hear from. A snapshot
+stream the node cannot answer takes no receive slot.
 
 R can still elect: R's voters are P's, P's leader keeps bringing P's replicas up to date,
 and each of them applies `s`. There are four exceptions. The first is a
@@ -1297,7 +1300,12 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    leader that the loss is settled (RAFT.md §1, D-212). That is D-029's round as built
    (RAFT.md:153-156), and a move adds no applied-index or install gate to it (Q28).
 3. The joint entry, and once it commits, `C_new` (`after_commit`, core.rs:2033-2058).
-   While joint, commits and elections need majorities of both voter sets
+   The joint entry waits until range 0 has said where `d` is, or that it has no record
+   of it, unless `d` is a bootstrap node or X's leader has been told its address before.
+   If it had to wait, `d` runs one round more. Both entries carry the address of every
+   voter that is no bootstrap node and that range 0 had a record of when it joined. So
+   whoever has the configuration reaches those voters without range 0, after a restart
+   too (D-223). While joint, commits and elections need majorities of both voter sets
    (`Configuration::has_majority`, types.rs:121-127). A leader outside `C_new` steps
    down once it commits (RAFT.md:152-153).
 4. At the apply of `C_new`, each replica of X raises its descriptor's generation and
@@ -1415,6 +1423,7 @@ New events:
 | `RangeDescriptor` | a replica's descriptor changes at an apply; an install onto an initialised replica changes it (with `applied` the snapshot's last index); or it is restated at its node's start | `range`, `index`, `applied`, `start`, `end`, `generation`, `voters`, `state` |
 | `RangesRestated` | a node has restated every replica it holds | `ranges`; `run`, the run nonce this start drew (§5; D-137); and `departed`, each range the node has a mark of, with the mark's generation (§5, D-211) |
 | `RangeReplicaCreated` | a node made a placeholder for a range it does not hold (§5) | `range` |
+| `FrameUnrouted` | a node dropped a Raft message because it has no address of the server that it is for: once for each range, server and kind of message while the range's configuration stays the same (D-223) | `range`, `to`, and `answer`: whether it answers a message of that server |
 | `RangeSplit` | a replica applied a split that took effect | `range`, `right`, `key`, `index` |
 | `RangeSubsumed` | a replica of R applied a `Subsume` that took effect | `range`, `into`, `begun`, `index`, `generation`, `voters` |
 | `RangeMerged` | a replica of L applied a `Merge` that took effect | `range`, `right`, `begun`, `index`, `right_index`, `right_generation`, `right_applied` |
@@ -1453,7 +1462,7 @@ The checks run where RAFT.md §2's do: the folds in one incremental checker, fed
 records since its last look every ten slices of fifty milliseconds and stopping the run
 at its first violation, and re-run over the whole trace at the end (D-046); the rest in
 `sim/` at the end. Checks 1 to 4 live in `ananke-raft`, over a generic group key, and
-checks 7 to 24 in `ananke-shard` (Q40). RAFT.md §2's checks carry over
+checks 7 to 25 in `ananke-shard` (Q40). RAFT.md §2's checks carry over
 with their state keyed by range first:
 
 1. **Election safety**, from a map of (range, term) to server. Today the key is the term
@@ -1483,9 +1492,9 @@ with their state keyed by range first:
    that a lease rests on have a check of their own, which the sweeps of the correct system
    ask on every seed (RAFT.md §2, `sim/lease.rs`; D-215).
 
-The new checks. Checks 7 to 12, 16, 18, 19 and 24 are properties; 13, 14, 15, 17 and 20 to
-23 are rule folds, which see a broken rule the first time it is exercised and not only
-when its consequence lands.
+The new checks. Checks 7 to 12, 16, 18, 19 and 24 are properties; 13, 14, 15, 17, 20 to
+23 and 25 are rule folds, which see a broken rule the first time it is exercised and not
+only when its consequence lands.
 
 7. **Descriptor agreement.** Fold `RangeCreated` of a bootstrap or a split, as the value
    at (range, `floor_index`), and `RangeDescriptor` at an apply, as the value at (range,
@@ -1705,6 +1714,11 @@ when its consequence lands.
     range named it later than that, or if no entry of another range on that node has named it
     since. Otherwise it is that range's: a replica that its log brought back after a lost
     store is held to no span. Asked at the run's end. Cheap.
+25. **A request to a voter has a route** (D-223). Fold `RaftConfig` and `FrameUnrouted`.
+    A node that drops a request because it has no address of the server that it is for,
+    where its latest configuration of the range names that server a voter, in either set
+    while it is joint, is a violation. A request to a server that is catching up, and an
+    answer, are counted and not judged. Cheap.
 
 **The re-add window: a named sweep assertion, the "wrong if" of Q26.** A replica is
 (range, node) and `ServerId` stays the node (Q26), so a range collected from a node and
@@ -1825,11 +1839,11 @@ of its `RangeCreated` as the term the isolation began with.
 Decision time and durability time (D-047) divide as in RAFT.md §2. Checks 7 to 16, 18,
 19, 21, 23 and 24 are about what was durable and read durability time or record order: every
 event they fold is traced once its apply batch is durable. Check 20 folds `RaftVote`,
-traced once the vote is durable, as today. Check 17, check 22's `RaftChangeAccepted`
-and the rebalancer's `RebalanceMove` are traced as they happen, so their two times are
-equal. `RaftMatchStarted` is traced by the leader's step that raised `matched`, as
-`RaftProgressReset` is, and the re-add window assertion reads record order. The timer
-check and pre-vote's property read decision time, as today.
+traced once the vote is durable, as today. Check 17, check 22's `RaftChangeAccepted`,
+check 25's `FrameUnrouted` and the rebalancer's `RebalanceMove` are traced as they
+happen, so their two times are equal. `RaftMatchStarted` is traced by the leader's step
+that raised `matched`, as `RaftProgressReset` is, and the re-add window assertion reads
+record order. The timer check and pre-vote's property read decision time, as today.
 
 The pair rule holds for each: a variant in §10 fails each check, the balance, move,
 subsume and hold bounds included, and the correct system passes every seed; the re-add
@@ -1921,7 +1935,7 @@ are the sweep's to choose within Q39's budget, with seed shares sized so premerg
 near fifteen minutes (Q39).
 
 **What is asserted.** Every key linearizable, for the correct system on every seed,
-across the splits, merges and moves each scenario makes under its faults. Checks 7 to 24
+across the splits, merges and moves each scenario makes under its faults. Checks 7 to 25
 are the earlier and cheaper catch of every variant in §10; linearizability is the
 property SPEC names, so each variant whose named scenario can make it serve or write a
 key wrongly — `TrustStaleDescriptor`, `ApplyIgnoresSpan`, `ServeAfterSubsume`,
@@ -2139,7 +2153,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   every crash restarted, at most four moves across the cluster and one per range at
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
-  checks 7 to 24, linearizability and the re-add window assertion (D-208), but not the
+  checks 7 to 25, linearizability and the re-add window assertion (D-208), but not the
   timer check (Q39).
 
 | Variant | The rule it breaks | What catches it | Needs |
@@ -2255,7 +2269,7 @@ tree stands. A node has one engine (Q2).
 
 **Raft (`ananke-raft`) and the range layer (`ananke-shard`).** Q40 divides them:
 `ananke-shard` holds §4's node (tasks, round, batch frames, inbox), descriptors, split
-and merge, the meta state machine, the rebalancer, the range client, checks 7 to 24 and
+and merge, the meta state machine, the rebalancer, the range client, checks 7 to 25 and
 the range variants; `ananke-raft` keeps the core, the codec, the store, parameterised by
 a key prefix, snapshots, refusal and adoption, checks 1 to 4 over a generic group key,
 and its Phase 2 variants, and never names a descriptor or a span.
@@ -2316,7 +2330,7 @@ and its Phase 2 variants, and never names a descriptor or a span.
 12. *The checker keyed by range.* `invariants::Checker` keys every map by server, term
     or index (invariants.rs:253-282) and takes `1..=servers` as the first configuration
     (invariants.rs:289-295); §8's checks 1 to 4 need a group key and `RangeCreated`, and
-    checks 7 to 24 and the re-add window assertion are new, each under the incremental
+    checks 7 to 25 and the re-add window assertion are new, each under the incremental
     checker's equivalence test with a variant that trips it (sim/tests/raft.rs:2105-2189).
     The assertion needs `RaftMatchStarted` from the core and `incarnation` on
     `RangeRemoved` and `RangeCreated` (§8); today the core traces a changed incarnation
@@ -2392,7 +2406,7 @@ and its Phase 2 variants, and never names a descriptor or a span.
    message, what the checks read — range, kind, term, and for an AppendEntries or a chunk
    whether it resets a timer — in place of the frame's bytes, and a cap other than
    400 000 (sim/raft.rs:136). `sim/balance.rs` records without payloads or polls and
-   raises its record cap, and runs the balance check, checks 7 to 24 and linearizability,
+   raises its record cap, and runs the balance check, checks 7 to 25 and linearizability,
    which fold events, but not the timer check (Q39). Dropping payloads outright elsewhere
    is not open: the timer replay and other sweep checks decode `MessageSent` payloads
    with `Frame::decode` (sim/raft.rs:1264-1299, 1846-1853, 2237-2246, 2470-2482,
@@ -3031,8 +3045,9 @@ shipped (Q38). Check 19's variant as question 2 settles it.
 
 - The operator's `AddNode` and `RemoveNode`, writes to range 0 carrying the node's id and
   address, traced `NodeAdded` and `NodeRemoved` (Q8); a leader reaches a non-bootstrap
-  node through its record, and a placeholder's rejection reaches a leader its node holds
-  no record of through the frame it answers (§5, D-180).
+  node through its record, and the configurations of its ranges carry the address from
+  there (§7, D-223). A placeholder's rejection reaches a leader its node has no address
+  of through the frame it answers (§5, D-180).
 - A move (§7, steps 1 to 6): one `Change { voters: old − {s} ∪ {d} }`, never a removal and
   then an addition; `d`'s placeholder fed a snapshot through its hint of 1 (Q22), under
   the overlap rule; catch-up by D-029's round as built, a snapshot-fed learner counting
@@ -3060,11 +3075,11 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   the guard (§11, raft 8).
 - The re-add window (§8; Q26): the named sweep assertion, over `RaftMatchStarted`
   (Stage B) and the incarnations `RangeRemoved` and `RangeCreated` carry.
-- The folds: checks 13, 14, 15, 21 and 23; check 22's clause on a leader's first entry; check
-  18's clause for a configuration change; check 8's clause that a node that is not a voter
-  of P at `s` traces no `RangeCreated { cause: split }` of R; the hold check and the move
-  bound; the timer check's skips for a replica that knows that it is out, for one that its
-  node holds to delete it (D-166) and for a removed one (§8).
+- The folds: checks 13, 14, 15, 21, 23 and 25; check 22's clause on a leader's first
+  entry; check 18's clause for a configuration change; check 8's clause that a node that
+  is not a voter of P at `s` traces no `RangeCreated { cause: split }` of R; the hold
+  check and the move bound; the timer check's skips for a replica that knows that it is
+  out, for one that its node holds to delete it (D-166) and for a removed one (§8).
 - `sim/shard.rs` draws moves, among them a move onto a range just after a split, before
   its log is compacted, so the incoming learner replays `s`, and a crash of a range's
   leader while a move's learner catches up (§10). This plan adds two draws to §10's
@@ -3084,8 +3099,8 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
 
 - `sim/shard.rs` with splits and moves: the correct system passes every seed at every
   tier; every key linearizable across the splits and moves it makes under faults, on
-  which SPEC's "rebalance" rests (§9); checks 1 to 4, 6 to 10, 13 to 21, 23 and 24, and check
-  22's first-entry clause, hold.
+  which SPEC's "rebalance" rests (§9); checks 1 to 4, 6 to 10, 13 to 21 and 23 to 25,
+  and check 22's first-entry clause, hold.
 - `sim/shard.rs`'s coverage, counted per run and printed at every tier, and each asserted
   non-zero over CI's hundred seeds and above: splits refused at proposal while a change
   catches up; splits applied as `refused` because the configuration at or below `s` was
@@ -3275,9 +3290,9 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
   under faults" (SPEC.md:307): every key linearizable on every seed of `sim/shard.rs` with
   splits, merges and moves, of `sim/balance.rs` at its tiers, and of `sim/split.rs`,
   `sim/merge.rs` and `sim/move.rs`; on each, every check it runs holds. `sim/shard.rs`,
-  `sim/split.rs`, `sim/merge.rs` and `sim/move.rs` run checks 1 to 4 and 6 to 24 and the
+  `sim/split.rs`, `sim/merge.rs` and `sim/move.rs` run checks 1 to 4 and 6 to 25 and the
   re-add window assertion. `sim/balance.rs` runs what Q39 listed — the balance check,
-  checks 7 to 24 and linearizability, not the timer check — and two things more:
+  checks 7 to 25 and linearizability, not the timer check — and two things more:
   - the state of checks 1 to 4 that checks 11, 13 and 18 fold — check 1's map, check 2's
     replayed logs, check 3's configurations and check 4's applied index
     (SHARD.md:1248-1250, 1271-1272, 1312-1313) — which is those checks' own folds, so

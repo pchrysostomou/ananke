@@ -3548,7 +3548,7 @@ pub struct Checker {
     // D-168
     factor: Option<factor::ReplicationFactor>,
     readd: ReaddWindow,
-    // D-NNN
+    // D-223
     routes: Routes,
 }
 
@@ -3610,8 +3610,8 @@ impl Checker {
         self.routes.push(record);
     }
 
-    /// Check 25's fold as it stands (D-NNN).
-    // D-NNN
+    /// Check 25's fold as it stands (D-223).
+    // D-223
     #[must_use]
     pub fn routes(&self) -> &Routes {
         &self.routes

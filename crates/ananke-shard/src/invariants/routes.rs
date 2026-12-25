@@ -1,4 +1,4 @@
-//! Check 25: a request to a voter has a route (SHARD.md §8, D-NNN).
+//! Check 25: a request to a voter has a route (SHARD.md §8, D-223).
 //!
 //! A configuration carries the addresses of the voters that the bootstrap does not name, so a
 //! server that has the configuration can send its voters what they need to elect a leader and
@@ -17,7 +17,7 @@ use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
 
 /// The fold of check 25.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 #[derive(Clone, Debug, Default)]
 pub struct Routes {
     /// By node and range, the voters of the configuration in force there, of both sets.
@@ -124,7 +124,7 @@ mod tests {
     /// latest configuration of that range fails, in the old set, in the new one and after the
     /// change; whatever another range, another node or an earlier configuration says does
     /// not count, and neither do a learner and an answer.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[test]
     fn a_request_without_a_route_fails_where_it_is_for_a_voter_of_the_senders_configuration() {
         let fails: [&[TraceRecord]; 3] = [

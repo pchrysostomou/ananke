@@ -1378,7 +1378,7 @@ pub enum TraceEvent {
     /// range 0 registered that the node has looked up (SHARD.md §2, Q8; §7). Traced at the
     /// first such drop for a range, a server and a kind, and again once the range's
     /// configuration has changed.
-    // D-NNN
+    // D-223
     FrameUnrouted {
         /// The node that dropped it.
         server: u64,

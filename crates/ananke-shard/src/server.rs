@@ -637,7 +637,7 @@ pub enum MetaJob {
     LookupNode(ServerId),
     /// Ask range 0 for its record of a server that joins a range which this node leads
     /// (SHARD.md §7), and say so where it has none.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     LookupJoining {
         /// The server.
         node: ServerId,
@@ -719,7 +719,7 @@ fn lookup_client(id: ServerId) -> u64 {
 
 /// The client id a leader asks under for the record of a server that joins. Its requests have
 /// the `meta` task's own numbers.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 fn joining_client(id: ServerId) -> u64 {
     lookup_client(id) ^ (1 << 61)
 }
@@ -4369,7 +4369,7 @@ async fn meta_sender<E: Environment>(
     // (SHARD.md §5, Q17; D-099).
     let mut refill: Option<(u64, u64)> = None;
     let mut refills = Target::new(variants);
-    // D-NNN: the questions about servers that join, each under one number.
+    // D-223: the questions about servers that join, each under one number.
     let mut joining = Joining::default();
     loop {
         let due = if before_d209 {
@@ -4427,7 +4427,7 @@ async fn meta_sender<E: Environment>(
                     let _ = sock.send(*addr, request.clone()).await;
                 }
             }
-            // D-NNN: the same question under a number of its own, because its answer may be
+            // D-223: the same question under a number of its own, because its answer may be
             // that there is no record, and then only the number says whom it is about.
             Either::Left(Either::Left(Some(MetaJob::LookupJoining { node, no_record }))) => {
                 let number = joining.number(node, &no_record, || {
@@ -4634,7 +4634,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-169: every core of this server is built from this configuration, at a start, at an
     // install and at a split.
     raft.joint_before_caught_up |= range_variants.contains(RangeVariant::JointBeforeCaughtUp);
-    // D-NNN: a configuration carries its voters' addresses, and the joint entry waits for them.
+    // D-223: a configuration carries its voters' addresses, and the joint entry waits for them.
     raft.host_tells_addresses = !range_variants.contains(RangeVariant::EntryLeavesOutAddresses);
     let server = id.0;
     let variants = raft.variants;
@@ -5223,7 +5223,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
     let (peer_lookup, root_answers) = PeerLookup::new(meta_jobs.clone(), resend);
-    // D-NNN: a configuration carries its voters' addresses, so a node that starts can reach
+    // D-223: a configuration carries its voters' addresses, so a node that starts can reach
     // the voters of its ranges before range 0 has a leader.
     if !range_variants.contains(RangeVariant::EntryLeavesOutAddresses) {
         let read_those_held = !range_variants.contains(RangeVariant::StartIgnoresAddresses);
@@ -8333,7 +8333,7 @@ mod tests {
     /// not committed as the leader knows it: `C_new` appended and uncommitted, whether or
     /// not a later entry follows it or the leader is in it, or an earlier term's `C_new` that
     /// a newly elected leader has not yet seen commit (`Raft::changing`). It is under way too
-    /// while the leader waits for range 0's word on a server that has caught up (D-NNN). The
+    /// while the leader waits for range 0's word on a server that has caught up (D-223). The
     /// test drives the host's own `local_input` with a core in each state, beside two leaders
     /// with no change under way, whose splits take an id and are proposed: one before any
     /// change, and the newly elected leader once its first commit covers `C_new`. No schedule
@@ -8788,7 +8788,7 @@ mod tests {
         );
         assert!(core.changing());
 
-        // D-NNN
+        // D-223
         // (h) A leader of one adds server 2, which has caught up, and waits for range 0's word
         // on where it is. The configuration in force is plain and committed, and the word is
         // all that the joint entry waits for: with it the next answer brings the entry.
@@ -9668,7 +9668,7 @@ mod tests {
     /// The right half has its voters' addresses from the split on (SHARD.md §7). Server 3 of
     /// {1, 2, 3} joined, and P's configuration says where it is. The split writes that into both
     /// of R's keys that hold a configuration, the configuration's own and the snapshot record's.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[test]
     fn a_split_writes_its_voters_addresses_into_the_right_half() {
         use ananke_raft::store::PURPOSE_SNAPSHOT;
@@ -10573,7 +10573,7 @@ mod tests {
     /// silent, so it stays one entry of the task's ([`Joining`]). The question of another change
     /// about the same server has a number of its own, and the word that there is no record,
     /// given to the one, is none for the other.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[test]
     fn a_question_about_a_joining_server_goes_out_again_under_its_number() {
         let [first, second]: [Arc<AtomicBool>; 2] = Default::default();

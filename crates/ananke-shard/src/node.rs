@@ -414,7 +414,7 @@ pub struct Node<E: Environment, H: Host> {
     resolved_inside: VecDeque<RangeId>,
     /// The drops for want of a route that this run has traced: by range, server and whether
     /// the message was an answer, the index of the configuration that was in force.
-    // D-NNN
+    // D-223
     unrouted: BTreeMap<(RangeId, ServerId, bool), Index>,
 }
 
@@ -1177,7 +1177,7 @@ impl<E: Environment, H: Host> Node<E, H> {
     /// A snapshot chunk leaves by the `snapshot` task's own socket call and is not seen here.
     /// It needs no event of its own: the same leader sends the same server heartbeats while a
     /// stream runs, and both look the route up in the same place.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     fn trace_unrouted(&mut self, to: ServerId, frame: &Bytes) {
         let Ok(decoded) = crate::frame::decode(frame) else {
             return;

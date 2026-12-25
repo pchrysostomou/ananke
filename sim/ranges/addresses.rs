@@ -1,4 +1,4 @@
-//! Voters that joined reach each other without range 0 (SHARD.md §7; D-NNN, issue #320).
+//! Voters that joined reach each other without range 0 (SHARD.md §7; D-223, issue #320).
 //!
 //! No configuration file names nodes 4 and 5. Range 0 does, and the configuration of a range
 //! that takes one of them on carries its address. These runs take range 0's leader away and
@@ -12,7 +12,7 @@
 //! install wrote to its disk.
 //!
 //! No message is lost at random, as in [`super::placeholder`].
-// D-NNN
+// D-223
 
 use std::collections::BTreeSet;
 use std::time::Duration;

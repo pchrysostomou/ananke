@@ -400,7 +400,7 @@ fn get_ids(rest: &mut Bytes) -> io::Result<Vec<ServerId>> {
 /// A configuration that carries addresses has a tag of its own, and its addresses come
 /// after the lists. One that carries none keeps the tag and the bytes that it had before
 /// there were any, so each configuration has one form only.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 pub(crate) fn put_payload(out: &mut BytesMut, payload: &Payload) {
     match payload {
         Payload::Noop => out.put_u8(0),
@@ -429,7 +429,7 @@ pub(crate) fn put_payload(out: &mut BytesMut, payload: &Payload) {
 
 /// Appends a count, and each server's id with the length and the bytes of its address,
 /// in the order of the ids.
-// D-NNN
+// D-223
 fn put_addresses(out: &mut BytesMut, addresses: &BTreeMap<ServerId, Bytes>) {
     out.put_u32_le(u32::try_from(addresses.len()).expect("member count fits u32"));
     for (server, address) in addresses {
@@ -441,7 +441,7 @@ fn put_addresses(out: &mut BytesMut, addresses: &BTreeMap<ServerId, Bytes>) {
 
 /// Parses the addresses that [`put_addresses`] wrote. It writes none for a configuration
 /// without any, and one for each server in order, so anything else is malformed.
-// D-NNN
+// D-223
 fn get_addresses(rest: &mut Bytes) -> io::Result<BTreeMap<ServerId, Bytes>> {
     if rest.len() < 4 {
         return Err(bad("address list torn"));
@@ -1181,7 +1181,7 @@ mod tests {
     /// carries two. The first are those of every build of the store format so far, so a store
     /// and a group without a joined voter read and write what they did. The second have the
     /// same lists under another tag, and the addresses after them.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[test]
     fn a_configuration_without_addresses_keeps_its_bytes() {
         let encoded = |payload: &Payload| -> Vec<u8> {

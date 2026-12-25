@@ -562,7 +562,7 @@ pub struct RaftConfig {
     /// Whether the host says where each server is that a change adds, or that nobody has a
     /// record of it ([`Raft::tell_address`]). The joint entry waits for the word as it waits
     /// for the server to catch up. Off where the servers know each other from the start.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     pub host_tells_addresses: bool,
 }
 
@@ -934,7 +934,7 @@ struct Change {
     learners: BTreeMap<ServerId, Learner>,
     /// The addresses for the joint entry: those of the configuration in force, and those
     /// that the host has said since ([`Raft::tell_address`]).
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     addresses: BTreeMap<ServerId, Bytes>,
 }
 
@@ -967,7 +967,7 @@ struct Learner {
     caught_up: bool,
     /// Whether the host has said where the server is, or that nobody has a record of it. True
     /// from the start for a host that says nothing ([`RaftConfig::host_tells_addresses`]).
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     located: bool,
 }
 
@@ -1548,7 +1548,7 @@ impl Raft {
 
     /// The servers that the change in flight adds and that the host has said nothing of yet
     /// ([`Raft::tell_address`]). The joint entry waits for each of them.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     pub fn addresses_wanted(&self) -> impl Iterator<Item = ServerId> + '_ {
         let learners = self.change.iter().flat_map(|change| &change.learners);
         learners.filter_map(|(server, learner)| (!learner.located).then_some(*server))
@@ -1563,7 +1563,7 @@ impl Raft {
     /// have taken an hour, and a server that fell behind in it must not come into force
     /// (thesis §4.2.1). One that kept up ends that round at its next answer, a heartbeat away,
     /// and the joint entry goes out.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     pub fn tell_address(&mut self, server: ServerId, address: Option<Bytes>) {
         let (ticks, last) = (self.ticks, self.last_index());
         let Some(change) = &mut self.change else {
@@ -2991,7 +2991,7 @@ impl Raft {
     ///
     /// The entry carries every address that this leader has of a voter of either set.
     fn append_joint(&mut self, new_voters: Vec<ServerId>) {
-        // D-NNN: a configuration carries its voters' addresses.
+        // D-223: a configuration carries its voters' addresses.
         let known = self.change.take().map_or_else(
             || self.membership.addresses.clone(),
             |change| change.addresses,
@@ -3102,7 +3102,7 @@ impl Raft {
                 }
             }
         }
-        // D-NNN: a configuration carries its voters' addresses, so the entry waits for them.
+        // D-223: a configuration carries its voters' addresses, so the entry waits for them.
         let done = change.learners.values().all(|l| l.caught_up && l.located);
         if let Some(round) = round {
             self.trace(round);
@@ -3129,7 +3129,7 @@ impl Raft {
             let entry = Entry {
                 term: self.term,
                 index: self.last_index() + 1,
-                // D-NNN: a configuration carries its voters' addresses.
+                // D-223: a configuration carries its voters' addresses.
                 payload: Payload::Config(
                     Configuration::of(&new).with_addresses(&self.membership.addresses),
                 ),

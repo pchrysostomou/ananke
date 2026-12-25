@@ -11223,7 +11223,7 @@ fn the_early_joint_move_is_caught(seed: u64, compare: bool) -> Result<(), String
         RangeVariants::of(&[RangeVariant::JointBeforeCaughtUp]),
     );
     asked_for(system, &run, &[&[1, 2, 4]])?;
-    // D-NNN: this joint entry comes before the leader has asked range 0 where node 4 is, so it
+    // D-223: this joint entry comes before the leader has asked range 0 where node 4 is, so it
     // carries no address, and the leader's first request to node 4 has no route. Check 25 names
     // that. The range layer's checks are read first, so check 13 is asked for its own verdict,
     // which is also the first of the Raft checks'. A correct leader makes the entry at an

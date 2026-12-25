@@ -1711,7 +1711,7 @@ fn a_change_asked_again_appends_a_no_op_only_when_taken_on_anew() {
 
 /// Servers 1 to 3, and 4 and 5 beside them, on cores that wait for the host to say where a
 /// server is that joins. Server 1 leads.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 fn group_that_is_told() -> Group {
     let told = RaftConfig {
         host_tells_addresses: true,
@@ -1737,7 +1737,7 @@ fn addresses(of: &[u64]) -> BTreeMap<ServerId, Bytes> {
 /// Has `leader` take on `voters`. The servers that join, `joins`, catch up, and the leader
 /// waits: it has no joint entry until it has been told of each. Then its heartbeats and what
 /// follows from them go between the servers that `reaches` names.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 fn change_told(
     group: &mut Group,
     leader: u64,
@@ -1773,7 +1773,7 @@ fn change_told(
 /// is one. The joint entry and `C_new` carry each address, on every server that has them, and
 /// `C_new` takes them from the joint entry. A voter that leaves takes its address along, and
 /// with no address left the configuration is the one of a group without any.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 #[test]
 fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
     type Servers = &'static [u64];
@@ -1817,7 +1817,7 @@ fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
 /// more to run, to the eighth write. Server 5 ends its round at its next answer, and that brings
 /// no joint entry. The first answer of 4 acknowledges one write of the eight and brings none
 /// either. The entry goes out once 4 has them all.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 #[test]
 fn a_learner_that_fell_behind_in_the_wait_for_its_address_catches_up_again() {
     let mut group = group_that_is_told();
@@ -1871,7 +1871,7 @@ fn a_learner_that_fell_behind_in_the_wait_for_its_address_catches_up_again() {
 /// refused under (`Raft::changing`). The same change is not refused, and a write commits. The
 /// wait ends with the lead: server 2 takes it over and brings another change to its end, though
 /// nobody has said a word about the server that was to join.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 #[test]
 fn a_change_that_waits_for_an_address_refuses_every_other_until_the_lead_moves() {
     let mut group = group_that_is_told();
@@ -1920,7 +1920,7 @@ fn a_change_that_waits_for_an_address_refuses_every_other_until_the_lead_moves()
 /// entry for {1, 4, 5}, which reaches server 5 alone. Servers 2 and 4 hear no more of server 1
 /// and elect server 2, whose log takes the entry back on server 1. Server 2 makes the change
 /// again. It asks for itself where server 5 is, and its entries carry both addresses.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 #[test]
 fn a_joint_entry_that_is_taken_back_leaves_the_addresses_in_force_before_it() {
     let mut group = group_that_is_told();

@@ -63,7 +63,7 @@ impl Payload {
                 for server in &config.learners {
                     feed(&server.0.to_le_bytes());
                 }
-                // D-NNN: a configuration without an address keeps the hash it had.
+                // D-223: a configuration without an address keeps the hash it had.
                 if !config.addresses.is_empty() {
                     feed(&[4]);
                     for (server, address) in &config.addresses {
@@ -103,7 +103,7 @@ pub struct Configuration {
     /// that the protocol does not read. They are in the entry, so they are wherever the
     /// configuration is: in the log, in the configuration record and in every snapshot.
     /// Empty in a group whose servers all know each other from the start.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     pub addresses: BTreeMap<ServerId, Bytes>,
 }
 
@@ -157,7 +157,7 @@ impl Configuration {
     /// This configuration with those of `known`'s addresses that are its voters'. An
     /// address that `known` does not have is left out, and so is one of a server that no
     /// longer votes.
-    // D-NNN: a configuration carries its voters' addresses.
+    // D-223: a configuration carries its voters' addresses.
     #[must_use]
     pub fn with_addresses(mut self, known: &BTreeMap<ServerId, Bytes>) -> Self {
         self.addresses = known

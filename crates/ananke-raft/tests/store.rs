@@ -822,7 +822,7 @@ fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
 }
 
 /// Voters 1, 4 and 5, with the addresses of 4 and 5.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 fn voters_with_addresses() -> ananke_raft::types::Configuration {
     let known = [(4, "10.0.0.4:7000"), (5, "10.0.0.5:7000")]
         .map(|(id, at)| (ServerId(id), Bytes::from_static(at.as_bytes())));
@@ -835,7 +835,7 @@ fn voters_with_addresses() -> ananke_raft::types::Configuration {
 /// Group `range` begins with `writes`, on a node that holds another group. Its store gives back
 /// [`voters_with_addresses`] in the run that writes them and after a restart. The open holds the
 /// configuration's key against the snapshot record, so both have the addresses.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 fn opens_with_the_addresses(range: u64, writes: ananke_storage::WriteBatch) {
     let mut sim = Sim::new(SimConfig::new(33));
     let node = sim.add_node();
@@ -860,7 +860,7 @@ fn opens_with_the_addresses(range: u64, writes: ananke_storage::WriteBatch) {
 }
 
 /// A right half's store gives back the addresses of its voters as the split wrote them.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 #[test]
 fn a_right_half_is_opened_with_its_voters_addresses() {
     let mut writes = ananke_storage::WriteBatch::new();
@@ -872,7 +872,7 @@ fn a_right_half_is_opened_with_its_voters_addresses() {
 /// And an installed replica's store as the install wrote them, whether a snapshot made the
 /// replica or replaced it. The core that an install hands the node reads the snapshot itself,
 /// so only a node that starts again reads these.
-// D-NNN: a configuration carries its voters' addresses.
+// D-223: a configuration carries its voters' addresses.
 #[test]
 fn an_installed_replica_is_opened_with_its_voters_addresses() {
     use ananke_raft::snapshot::{Repair, repair_writes};

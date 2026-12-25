@@ -382,23 +382,23 @@ pub enum RangeVariant {
     // D-209
     RefillTurnMovesTwice,
     /// A configuration entry carries no address of its voters, and a node keeps none of a
-    /// configuration, as before D-NNN: a voter that the bootstrap does not name is found
+    /// configuration, as before D-223: a voter that the bootstrap does not name is found
     /// through range 0 alone. Without a leader there, two of a range's three voters that hold
     /// its whole log elect nobody (issue #320). A test instrument outside §10's count: check 25
-    /// and D-NNN's directed tests catch it.
-    // D-NNN
+    /// and D-223's directed tests catch it.
+    // D-223
     EntryLeavesOutAddresses,
     /// A node does not read the addresses of its ranges' configurations when it starts. It
     /// reads those of a configuration that it takes afterwards, so it is as it should be until
-    /// its first restart. A test instrument outside §10's count: check 25 and D-NNN's directed
+    /// its first restart. A test instrument outside §10's count: check 25 and D-223's directed
     /// tests catch it.
-    // D-NNN
+    // D-223
     StartIgnoresAddresses,
     /// A leader takes the address of a joining server that its own configuration file has for
     /// one that every node has. It neither asks range 0 nor puts the address in, so a voter
     /// whose file lacks the server cannot reach it without range 0. An instrument outside
     /// §10's count.
-    // D-NNN
+    // D-223
     LeaderTrustsItsFile,
 }
 
@@ -729,7 +729,7 @@ mod tests {
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
-        // task and its commands as they were, and D-NNN's three for a voter's address,
+        // task and its commands as they were, and D-223's three for a voter's address,
         // none of them §10's.
         assert_eq!(RangeVariant::BUGS.len(), 32);
         for variant in RangeVariant::BUGS {
@@ -751,7 +751,7 @@ mod tests {
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
         // client as built and K3 as first ruled, D-214's split as built, D-210's and
-        // D-209's, which keep the `meta` task and its commands as they were, and D-NNN's
+        // D-209's, which keep the `meta` task and its commands as they were, and D-223's
         // three for a voter's address.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()

@@ -3,7 +3,7 @@
 //! Five nodes. Configuration names the three bootstrap nodes to every node and nobody
 //! else, so nodes 4 and 5, which range 0 registers, reach each other only by the address
 //! each looks up there (§2, Q8; D-159), or that a configuration on the node carries (§7;
-//! D-NNN). A restart forgets the first kind. Node 4 leads the ranges these runs are about.
+//! D-223). A restart forgets the first kind. Node 4 leads the ranges these runs are about.
 //! Node 5 comes back with no route to it while range 0 cannot answer:
 //!
 //! - [`cut`]: node 5 is cut off from every replica of range 0. One range makes it a learner
@@ -99,7 +99,7 @@ impl Run {
 
     /// Nodes 1 to `last` up under `ranges`, those that are no bootstrap nodes registered, and
     /// the snapshot threshold of these runs.
-    // D-NNN
+    // D-223
     pub(super) fn fed_by_snapshots(
         seed: u64,
         last: u64,
@@ -109,7 +109,7 @@ impl Run {
     }
 
     /// The same, where the bootstrap nodes' own files name `named` too, and nobody else's do.
-    // D-NNN
+    // D-223
     pub(super) fn fed_and_naming(
         seed: u64,
         last: u64,
@@ -298,7 +298,7 @@ impl Run {
     /// Writes [`WRITES`] more to `range`, and waits until its leader has compacted its log past
     /// the configuration in force. Whoever has to be fed then gets that configuration from a
     /// snapshot, and from no entry. Returns the configuration's index.
-    // D-NNN
+    // D-223
     pub(super) fn compact_past_the_change(&mut self, range: u64) -> Result<u64, String> {
         let leader = raft::leader_of_range(&self.cluster.sim, range);
         let Some(changed) = in_force(&self.sim().trace(), leader, range) else {
@@ -387,7 +387,7 @@ impl Run {
     }
 
     /// [`place`](Self::place) for any two nodes that joined.
-    // D-NNN
+    // D-223
     fn place_on(
         &mut self,
         range: u64,
@@ -534,7 +534,7 @@ fn installed(records: &[TraceRecord], range: u64) -> Option<usize> {
 }
 
 /// Where the configuration of `range` that `server` was on last is, which it was not joint on.
-// D-NNN
+// D-223
 fn in_force(records: &[TraceRecord], server: u64, range: u64) -> Option<u64> {
     records.iter().rev().find_map(|record| match record.event {
         TraceEvent::RaftConfig {
@@ -551,7 +551,7 @@ fn in_force(records: &[TraceRecord], server: u64, range: u64) -> Option<u64> {
 /// That a snapshot alone told server `to` the configuration of `range` that `leader` is on. From
 /// `from` on `to` installed one that covers the entry of that configuration, and no append of
 /// the range that reached it had a configuration in it.
-// D-NNN
+// D-223
 pub(super) fn told_by_a_snapshot_alone(
     records: &[TraceRecord],
     from: usize,
@@ -593,7 +593,7 @@ pub(super) fn told_by_a_snapshot_alone(
 }
 
 /// Whether an append of `range` in `payload` has an entry with a configuration.
-// D-NNN
+// D-223
 fn brings_a_configuration(payload: &Bytes, range: u64) -> bool {
     messages_of(payload).iter().any(|(of, message)| {
         *of == range
@@ -621,7 +621,7 @@ pub enum Arm {
     /// The correct node, which has no route to its leader.
     Correct,
     /// The correct node, and node 4 votes in [`HELD`] from before node 5's crash. So the
-    /// configuration that node 5 starts with carries the address of its leader (D-NNN).
+    /// configuration that node 5 starts with carries the address of its leader (D-223).
     Named,
     /// The correct node with its leader's address in its configuration: the control, a node
     /// that has a route.
@@ -632,7 +632,7 @@ pub enum Arm {
 
 impl Arm {
     /// Whether node 5 has its leader's address from its start on.
-    // D-NNN
+    // D-223
     fn has_a_route(self) -> bool {
         matches!(self, Arm::Named | Arm::Configured)
     }
@@ -1320,11 +1320,11 @@ pub const ROUTED: u64 = FIRST_RANGE + 2;
 /// The bootstrap node that leads [`ROUTED`] and stays up through the outage.
 const STAYS: u64 = 1;
 /// The node that votes in [`ROUTED`] in node 4's place. It joined as node 4 did.
-// D-NNN
+// D-223
 const BESIDE: u64 = 6;
 
 /// Whom [`ROUTED`]'s configuration names beside node 1 and node 5.
-// D-NNN
+// D-223
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Third {
     /// Node 6. So no configuration that node 5 is fed names the leader of the other two.
@@ -1422,7 +1422,7 @@ pub fn three_streams(seed: u64, node: NodeVariants, third: Third) -> Result<Thre
 /// snapshot chunk, and no `Waiting`. Two answers go back to where their message came from, so
 /// they are no sign of a route: a placeholder's rejection of an append (D-180), and the
 /// `Waiting` that a node gives every chunk while it makes an install, of whatever range (D-127).
-// D-NNN
+// D-223
 fn answers_by_a_route(record: &TraceRecord) -> bool {
     match &record.event {
         TraceEvent::MessageSent {
@@ -1514,7 +1514,7 @@ impl ThreeStreams {
     /// # Errors
     ///
     /// Every clause that does not hold, with the seed.
-    // D-NNN: a snapshot's configuration carries its voters' addresses.
+    // D-223: a snapshot's configuration carries its voters' addresses.
     pub fn told_by_a_snapshot(&self) -> Result<Slots, String> {
         let seed = self.seed;
         sound(seed, &self.records, 3 * PLACED)?;

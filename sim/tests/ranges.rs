@@ -1231,10 +1231,10 @@ fn a_placeholder_with_a_configured_route_is_fed_without_range_zero() {
 }
 
 /// The same cut, with the leader a voter of the other range from before node 5's crash. The
-/// configuration of that range is on node 5 and carries the address (D-NNN), so the correct
+/// configuration of that range is on node 5 and carries the address (D-223), so the correct
 /// node needs no configured one: it answers its leader over that route from its start on, sends
 /// nothing back to a sender, asks range 0 for nothing and is fed inside the cut. On every seed.
-// D-NNN
+// D-223
 #[test]
 fn a_placeholder_whose_leader_another_range_names_is_fed_without_range_zero() {
     cut_off(share(), Arm::Named);
@@ -1331,14 +1331,14 @@ fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
 }
 
 /// The same three streams, with the leader of the first two a voter of the third range. The
-/// snapshot of the third brings its address (D-NNN), and no entry past the snapshot does. So the
+/// snapshot of the third brings its address (D-223), and no entry past the snapshot does. So the
 /// node can answer the first two from there on and is fed them too, while range 0 has no
 /// leader. On every seed.
 ///
 /// The third's leader may compact its log again while it sends that snapshot, and send a second
 /// one. The node answers the first two before the second is there, so its route is from the
 /// snapshot that made the replica.
-// D-NNN
+// D-223
 #[test]
 fn a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges() {
     let fed = each(share(), |seed| {
@@ -1362,7 +1362,7 @@ fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
 
 /// Runs two voters that start again while range 0 has no leader, and prints how soon each range
 /// had one of them for its leader.
-// D-NNN
+// D-223
 fn elect_again(
     what: &str,
     seeds: u64,
@@ -1387,7 +1387,7 @@ fn elect_again(
 /// all of its log. Every node is up, and range 0 has no voter that may lead
 /// (`addresses::restarted`). The configuration on each carries the other's address (SHARD.md
 /// §7), so they elect a leader and ask range 0 for nothing. On every seed.
-// D-NNN
+// D-223
 #[test]
 fn voters_that_joined_elect_a_leader_while_range_zero_has_none() {
     elect_again(
@@ -1399,7 +1399,7 @@ fn voters_that_joined_elect_a_leader_while_range_zero_has_none() {
 
 /// The same with every bootstrap node down, in a range that has split: its right half has the
 /// addresses in the configuration that the split's apply wrote. On every seed.
-// D-NNN
+// D-223
 #[test]
 fn voters_that_joined_lead_both_halves_with_every_bootstrap_node_down() {
     elect_again("two halves, every bootstrap node down", share(), |seed| {
@@ -1409,7 +1409,7 @@ fn voters_that_joined_lead_both_halves_with_every_bootstrap_node_down() {
 
 /// The same once the left half has moved off node 5, so that on node 4 only the configuration
 /// that the split's apply wrote says where node 5 is. On every seed.
-// D-NNN
+// D-223
 #[test]
 fn voters_that_joined_lead_a_right_half_that_alone_names_both() {
     elect_again(
@@ -1421,7 +1421,7 @@ fn voters_that_joined_lead_a_right_half_that_alone_names_both() {
 
 /// Two voters that joined under `variant`, in each outage: nobody is elected in five seconds,
 /// each drops its requests to the other and asks range 0 in vain, and check 25 says so.
-// D-NNN
+// D-223
 fn no_route_between_them(variant: RangeVariant) {
     for outage in [
         Outage::NobodyMayLead,
@@ -1439,8 +1439,8 @@ fn no_route_between_them(variant: RangeVariant) {
     }
 }
 
-/// The pair, `EntryLeavesOutAddresses`, the server before D-NNN. On every seed.
-// D-NNN
+/// The pair, `EntryLeavesOutAddresses`, the server before D-223. On every seed.
+// D-223
 #[test]
 fn voters_that_joined_elect_nobody_where_the_entry_leaves_their_addresses_out() {
     no_route_between_them(RangeVariant::EntryLeavesOutAddresses);
@@ -1448,7 +1448,7 @@ fn voters_that_joined_elect_nobody_where_the_entry_leaves_their_addresses_out() 
 
 /// The pair, `StartIgnoresAddresses`: the entry carries them and the start does not read them.
 /// On every seed.
-// D-NNN
+// D-223
 #[test]
 fn voters_that_joined_elect_nobody_where_a_start_ignores_their_addresses() {
     no_route_between_them(RangeVariant::StartIgnoresAddresses);
@@ -1458,7 +1458,7 @@ fn voters_that_joined_elect_nobody_where_a_start_ignores_their_addresses() {
 /// that (`addresses::fed_a_live_install`). A snapshot replaces the replica that runs on it, and
 /// is all that tells it where node 4 is. The two elect a leader without the other bootstrap
 /// nodes. On every seed.
-// D-NNN
+// D-223
 #[test]
 fn a_voter_that_was_fed_while_it_ran_reaches_the_server_that_joined_meanwhile() {
     elect_again(
@@ -1471,7 +1471,7 @@ fn a_voter_that_was_fed_while_it_ran_reaches_the_server_that_joined_meanwhile() 
 /// The same, and the two start again when the others go down. The voter that was fed has node
 /// 4's address from what the install wrote to its disk, and from nothing else: its log begins
 /// after the change. On every seed.
-// D-NNN
+// D-223
 #[test]
 fn a_voter_that_was_fed_while_it_ran_starts_again_with_what_the_install_wrote() {
     elect_again(
@@ -1483,7 +1483,7 @@ fn a_voter_that_was_fed_while_it_ran_starts_again_with_what_the_install_wrote() 
 
 /// The pair, `EntryLeavesOutAddresses`: the snapshot's configuration has no address either, so
 /// the voter that was fed drops its requests to node 4. On every seed.
-// D-NNN
+// D-223
 #[test]
 fn a_voter_that_was_fed_while_it_ran_elects_nobody_where_the_entry_leaves_addresses_out() {
     let words = each(share(), |seed| {
@@ -1500,7 +1500,7 @@ fn a_voter_that_was_fed_while_it_ran_elects_nobody_where_the_entry_leaves_addres
 /// The pair while the operator changes the files. Those of the bootstrap nodes, one of which
 /// leads both changes, name nodes 4 and 5 already, and the two's own files do not name each
 /// other yet. The leader asks range 0 all the same, so its entries carry both addresses.
-// D-NNN
+// D-223
 #[test]
 fn a_leader_whose_own_file_names_a_joining_server_still_carries_its_address() {
     let after = each(share(), |seed| {
@@ -1517,7 +1517,7 @@ fn a_leader_whose_own_file_names_a_joining_server_still_carries_its_address() {
 
 /// The same with `LeaderTrustsItsFile`: the leader does not ask, and the entries carry no
 /// address. On every seed.
-// D-NNN
+// D-223
 #[test]
 fn voters_that_joined_elect_nobody_where_the_leader_trusts_its_own_file() {
     let words = each(share(), |seed| {
@@ -1742,7 +1742,7 @@ fn an_install_loses_the_keys_whose_deletes_run_inside_it() {
 
 /// Runs a change that waits for range 0's word on a joining server until `end`, on the correct
 /// nodes, and prints what the waits came to.
-// D-NNN
+// D-223
 fn wait_until(what: &str, end: End) {
     let asked = Asked::default();
     let found = each(seeds(), |seed| {
@@ -1767,7 +1767,7 @@ fn wait_until(what: &str, end: End) {
 /// takes a write, but no joint entry goes out, and the leader asks again and again. Once range 0
 /// has a leader it answers. The server then runs one round more, over that write, and the joint
 /// entry and `C_new` carry its address (SHARD.md §7). On every seed.
-// D-NNN
+// D-223
 #[test]
 fn a_change_waits_for_a_joining_servers_address_until_range_zero_has_a_leader() {
     wait_until("a change that range 0 ends the wait of", End::Answered);
@@ -1777,7 +1777,7 @@ fn a_change_waits_for_a_joining_servers_address_until_range_zero_has_a_leader() 
 /// and the change with it: nobody asks any more and no joint entry comes, also once range 0 has a
 /// leader. The change is then asked again, of the new leader, and ends with the address. On every
 /// seed.
-// D-NNN
+// D-223
 #[test]
 fn moving_the_lead_ends_a_change_that_waits_for_an_address() {
     wait_until("a change whose leader hands the lead over", End::LeadMoved);
@@ -1785,7 +1785,7 @@ fn moving_the_lead_ends_a_change_that_waits_for_an_address() {
 
 /// The pair, `LeaderTrustsItsFile`: the leader asks nobody. The joint entry and `C_new` go out
 /// while range 0 has no leader, and neither carries the server's address. On every seed.
-// D-NNN
+// D-223
 #[test]
 fn a_change_waits_for_nothing_where_the_leader_trusts_its_own_file() {
     let words = each(share(), |seed| {

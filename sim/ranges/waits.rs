@@ -1,4 +1,4 @@
-//! A change that waits for range 0's word on a joining server (SHARD.md §7; D-NNN, issue #320).
+//! A change that waits for range 0's word on a joining server (SHARD.md §7; D-223, issue #320).
 //!
 //! Node 4 leads a range and is asked to take on node 6 in node 5's place. Its own file names
 //! node 6, so node 6 is fed and catches up without range 0. The joint entry has to carry node
@@ -11,7 +11,7 @@
 //!
 //! The files of nodes 4 to 6 name all six nodes, and those of the bootstrap nodes name the
 //! bootstrap nodes alone. No message is lost at random, as in [`super::placeholder`].
-// D-NNN
+// D-223
 
 use std::collections::BTreeSet;
 use std::ops::Range;
