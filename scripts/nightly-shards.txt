@@ -111,8 +111,9 @@
 6	node	0.4	a_node_under_the_raft_sweeps_arms_runs_every_range	4
 6	shard	0.4	seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it	5
 6	shard	0.2	seed_9699_a_replica_restated_before_any_node_traced_its_split_may_grant	5
-# shard 7: 8941.4 cpu s
+# shard 7: 11131.3 cpu s
 7	shard	3975.6	every_seed_passes_on_the_correct_sharded_sweep	1
+7	node	2189.9	a_move_whose_leader_crashed_is_given_up_and_begun_again	3
 7	lease	1316.9	a_leader_that_counts_an_answer_to_an_earlier_office_is_caught_on_the_node	6
 7	node	1273.6	a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told	3
 7	split	897.4	a_client_sent_to_a_node_with_no_replica_completes_elsewhere_once_and_never_goes_back	3

@@ -11157,8 +11157,9 @@ fn a_node_changes_two_of_its_ranges_at_once() {
 }
 
 use ananke_sim::r#move::collecting::{self, Leaves, Window};
+use ananke_sim::r#move::retried::{self, Said, Stage};
 use ananke_sim::r#move::superseded::{self, Gone, Replaced};
-use ananke_sim::r#move::{self, HeldMove};
+use ananke_sim::r#move::{self, Departed, HeldMove, departures, percentiles};
 use ananke_sim::ranges::FIRST_RANGE;
 
 /// The voter sets of X that its leader accepted a change to, in the order it did.
@@ -11365,23 +11366,21 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
     println!("move, the receiver's restart: the correct node: {incoming}");
 }
 
+/// What [`the_correct_move_holds`] gives back.
+type Holds = (
+    Duration,
+    Duration,
+    Vec<Departed>,
+    collection::Returns,
+    (Judged, IncomingJudged),
+);
+
 /// The correct move of shape (a) on one seed: one change, every check to the run's end, check
 /// 13 with node 4's log to judge, the hold's write answered while the stayer was down, and node
 /// 3's replica of X collected after it. How long the write took, how long after node 3 left X it
 /// collected it, what the nodes left and came back to, and what the checks had to judge, check
 /// 13 last. With `compare` the folds are compared too, and none is in violation.
-fn the_correct_move_holds(
-    seed: u64,
-    compare: bool,
-) -> Result<
-    (
-        Duration,
-        Duration,
-        collection::Returns,
-        (Judged, IncomingJudged),
-    ),
-    String,
-> {
+fn the_correct_move_holds(seed: u64, compare: bool) -> Result<Holds, String> {
     let system = "the correct move";
     let run = r#move::crash_stayer(seed, RangeVariants::correct());
     asked_for(system, &run, &[&[1, 2, 4]])?;
@@ -11404,6 +11403,7 @@ fn the_correct_move_holds(
     Ok((
         latency,
         run.outgoing_collected()?,
+        r#move::departed(&run.records),
         returns,
         (judged, incoming),
     ))
@@ -11564,6 +11564,8 @@ fn the_acknowledging_placeholder_is_caught(
 struct HeldArms {
     latency: Duration,
     collected: Duration,
+    // D-234
+    departed: Vec<Departed>,
     returns: collection::Returns,
     judged: (Judged, IncomingJudged),
     removal_first: (usize, usize),
@@ -11591,12 +11593,14 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
     let compared = range_folds_compared();
     let outcomes: Vec<Result<HeldArms, String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
-        let (latency, collected, returns, judged) = the_correct_move_holds(seed, compare)?;
+        let (latency, collected, departed, returns, judged) =
+            the_correct_move_holds(seed, compare)?;
         let removal_first = the_removal_first_move_is_caught(seed, compare)?;
         the_early_joint_move_is_caught(seed, compare)?;
         Ok(HeldArms {
             latency,
             collected,
+            departed,
             returns,
             judged,
             removal_first,
@@ -11620,6 +11624,12 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         latencies[latencies.len() / 2],
         latencies[latencies.len() - 1]
     );
+    println!(
+        "move (a): how long the hold has to last for that write (Q39): {}",
+        percentiles(&latencies)
+    );
+    let departed = arms.iter().flat_map(|arm| &arm.departed);
+    println!("{}", departures("move (a)", departed));
     let mut collected: Vec<Duration> = arms.iter().map(|arm| arm.collected).collect();
     collected.sort_unstable();
     println!(
@@ -11659,7 +11669,7 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
 /// What one seed of shape (b) leaves to print: what became of node 3's last configuration, and how
 /// long after the heal node 3 deleted its replica. What the checks had to judge is with it, check
 /// 13 last.
-type OutlivedCut = (Replaced, Duration, (Judged, IncomingJudged));
+type OutlivedCut = (Replaced, Duration, (Judged, IncomingJudged), Vec<Departed>);
 
 /// Shape (b) of `sim/move.rs` on one seed, on the correct node. Node 3 asked in the cut whether it
 /// is out, and heard nothing. It kept its replica, whatever its log says. After the heal it
@@ -11690,7 +11700,8 @@ fn a_replaced_configuration_takes_no_replica(
         compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
     }
     let judged = invariants::judged(&run.records);
-    Ok((replaced, late, (judged, incoming)))
+    let departed = r#move::departed(&run.records);
+    Ok((replaced, late, (judged, incoming), departed))
 }
 
 /// The same under `GcBeforeRemovalCommitted`: node 3 deletes its replica in the cut, and never
@@ -11788,10 +11799,12 @@ fn a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_
         spread(shapes().map(|replaced| replaced.after)),
         shapes().filter(|replaced| replaced.by_the_first).count(),
         spread(shapes().filter_map(|replaced| replaced.asked)),
-        spread(runs.iter().map(|((_, late, _), _)| *late)),
+        spread(runs.iter().map(|((_, late, ..), _)| *late)),
     );
     let (mut judged, mut incoming) = (Judged::default(), IncomingJudged::default());
-    for ((.., judged_here), _) in &runs {
+    let departed = runs.iter().flat_map(|((.., departed), _)| departed);
+    println!("{}", departures("move (b)", departed));
+    for ((_, _, judged_here, _), _) in &runs {
         judged += judged_here.0;
         incoming += judged_here.1;
     }
@@ -11808,17 +11821,189 @@ fn a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_
     );
 }
 
+/// What one seed of a move that is begun again leaves to print.
+// D-234
+struct Again {
+    stage: Stage,
+    built: retried::Built,
+    /// How often node 4 was occupied, and for how long the operator waited for it.
+    occupied: Option<(usize, Duration)>,
+    /// Whether the first move left node 4 with a replica of X, in the end.
+    made: bool,
+    /// How often the operator reached nobody before it began again.
+    unavailable: usize,
+    /// The longest that it took of the bound.
+    took: Duration,
+    departed: Vec<Departed>,
+    judged: (Judged, IncomingJudged),
+}
+
+/// A move whose leader crashes while it feeds the incoming node, on one seed and the correct
+/// operator. It says that the move came to nothing, begins it again, and the second one is done.
+/// Every check passed to the run's end, and with `compare` the folds are compared too.
+// D-234
+fn a_lost_move_is_begun_again(seed: u64, compare: bool) -> Result<Again, String> {
+    use ananke_env::RebalancePhase::{Abandoned, Began, Done};
+    let system = "the correct operator";
+    let run = retried::crash_feeding(seed, RangeVariants::correct());
+    let built = run.built()?;
+    let phases = run.phases();
+    if phases != [Began, Abandoned, Began, Done] {
+        return Err(format!("seed {seed}: the operator said {phases:?}"));
+    }
+    let (occupied, made) = (run.occupied(), run.made_by_the_first());
+    if occupied.is_some() != made {
+        return Err(format!(
+            "seed {seed}: that the first move left node 4 a replica of X is {made}, and that it was \
+             occupied is {occupied:?}"
+        ));
+    }
+    let incoming = run.checked()?;
+    if compare {
+        compare_moves_folds(system, (seed, &run.records), None)?;
+        compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
+    }
+    let (took, ended) = invariants::folded_for_moves(&run.records).moves_ended();
+    if ended != 2 {
+        return Err(format!(
+            "seed {seed}: the bound judged {ended} moves, not two"
+        ));
+    }
+    let nobody = |said: &&(ananke_env::Instant, Said)| said.1 == Said::Unavailable;
+    Ok(Again {
+        stage: run.stage,
+        built,
+        occupied,
+        made,
+        unavailable: run.said.iter().filter(nobody).count(),
+        took,
+        departed: r#move::departed(&run.records),
+        judged: (invariants::judged(&run.records), incoming),
+    })
+}
+
+/// The same under `MoveNeverRetried`: the operator begins once and says no more, and the bound on a
+/// move is the verdict. No other fold says a word, and no Raft check.
+// D-234
+fn a_move_that_nobody_ends_is_caught(seed: u64, compare: bool) -> Result<(), String> {
+    let system = "MoveNeverRetried";
+    let variants = RangeVariants::of(&[RangeVariant::MoveNeverRetried]);
+    let run = retried::crash_feeding(seed, variants);
+    run.built()?;
+    let phases = run.phases();
+    let said: Vec<(Fold, String)> = invariants::folded_for_moves(&run.records)
+        .ends()
+        .into_iter()
+        .filter_map(|(fold, verdict)| verdict.err().map(|words| (fold, words)))
+        .collect();
+    let (raft, verdict) = (run.raft_checks().verdict(), run.check());
+    let [(Fold::MoveBound, words)] = &said[..] else {
+        return Err(format!(
+            "seed {seed}: under {system} the folds in violation are {said:?}, and the operator \
+             said {phases:?}"
+        ));
+    };
+    let begun = "to move range 2 from node 3 to node 4 at ";
+    if phases != [ananke_env::RebalancePhase::Began]
+        || !words.contains(begun)
+        || raft.is_err()
+        || verdict != Err(format!("seed {seed}: {words}"))
+    {
+        return Err(format!(
+            "seed {seed}: under {system} the operator said {phases:?}, the bound {words:?}, the \
+             Raft checks {raft:?} and the verdict is {verdict:?}"
+        ));
+    }
+    if compare {
+        compare_moves_folds(
+            system,
+            (seed, &run.records),
+            [(Fold::MoveBound, &words[..])],
+        )?;
+        compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
+    }
+    Ok(())
+}
+
+/// A move that comes to nothing (SHARD.md §7, step 6), on every seed. X's leader crashes at a drawn
+/// instant of the feeding of node 4. The operator traces the move `abandoned`, begins it again as
+/// soon as node 4 is free, and the second one is done. `MoveNeverRetried` says nothing: the bound of
+/// §8 on a move, on every seed. So the variant runs [`high_rate_share`] of the seeds.
+// D-234
+#[test]
+fn a_move_whose_leader_crashed_is_given_up_and_begun_again() {
+    let (seeds, share) = (seeds(), high_rate_share());
+    let compared = range_folds_compared();
+    let outcomes: Vec<Result<Again, String>> = sweep(seeds, |seed| {
+        let compare = seed < compared;
+        let again = a_lost_move_is_begun_again(seed, compare)?;
+        if seed < share {
+            a_move_that_nobody_ends_is_caught(seed, compare)?;
+        }
+        Ok(again)
+    });
+    let failed: Vec<Result<(), String>> = outcomes
+        .iter()
+        .map(|outcome| outcome.as_ref().map(|_| ()).map_err(Clone::clone))
+        .collect();
+    if let Err(violation) = verdict(&failed) {
+        panic!("{violation}");
+    }
+    let runs: Vec<Again> = outcomes.into_iter().flatten().collect();
+    for stage in [
+        Stage::BeforeTheFirstChunk,
+        Stage::InTheMiddle,
+        Stage::Installed,
+    ] {
+        let of: Vec<&Again> = runs.iter().filter(|run| run.stage == stage).collect();
+        let mut waits: Vec<Duration> = of.iter().filter_map(|run| Some(run.occupied?.1)).collect();
+        waits.sort_unstable();
+        println!(
+            "move (retried): {stage:?} on {} seeds, the crash {} after the change was accepted, \
+             with {:?} to {:?} chunks at node 4. The first move left it a replica on {}, and it \
+             was occupied on {}, for at most {:?} refusals: {}",
+            of.len(),
+            spread(of.iter().map(|run| run.built.after)),
+            of.iter().map(|run| run.built.chunks).min(),
+            of.iter().map(|run| run.built.chunks).max(),
+            of.iter().filter(|run| run.made).count(),
+            waits.len(),
+            of.iter().filter_map(|run| Some(run.occupied?.0)).max(),
+            percentiles(&waits)
+        );
+    }
+    let mut took: Vec<Duration> = runs.iter().map(|run| run.took).collect();
+    took.sort_unstable();
+    println!(
+        "move (retried): the operator took {} of the bound's {:?}, and reached nobody {} times \
+         before a second beginning",
+        percentiles(&took),
+        invariants::MOVE_BOUND,
+        runs.iter().map(|run| run.unavailable).sum::<usize>()
+    );
+    let departed = runs.iter().flat_map(|run| &run.departed);
+    println!("{}", departures("move (retried)", departed));
+    let (mut judged, mut incoming) = (Judged::default(), IncomingJudged::default());
+    for run in &runs {
+        judged += run.judged.0;
+        incoming += run.judged.1;
+    }
+    println!("move (retried): the correct operator: {judged}");
+    println!("move (retried): the correct operator: {incoming}");
+    println!("move (retried): MoveNeverRetried: the bound on a move on all of {share} seeds");
+}
+
+/// What [`a_durable_removal_stays`] gives back.
+type Stays = (Window, (Judged, IncomingJudged), Vec<Departed>);
+
 /// Shape (c) of `sim/move.rs` on one seed, on the correct node: what the crash's window held,
 /// once every check passed to the run's end, the removal was traced at its switch and the start
 /// after the crash stated no replica of X. What the checks had to judge is with it, check 13
 /// last. With `compare` the folds are compared too, and none is in violation.
 // D-167
 // D-216: what the checks had to judge.
-fn a_durable_removal_stays(
-    seed: u64,
-    leaves: Leaves,
-    compare: bool,
-) -> Result<(Window, (Judged, IncomingJudged)), String> {
+// D-234: and how long after the removal had committed node 3 deleted its replica.
+fn a_durable_removal_stays(seed: u64, leaves: Leaves, compare: bool) -> Result<Stays, String> {
     let system = "the correct collection";
     let run = collecting::crash_collecting(seed, leaves, RangeVariants::correct());
     let window = run.window()?;
@@ -11833,7 +12018,8 @@ fn a_durable_removal_stays(
         compare_moves_folds(system, (seed, &run.records), None)?;
         compare_moves_raft_checks(system, (seed, &run.records), [Ok(()), Ok(())])?;
     }
-    Ok((window, (invariants::judged(&run.records), incoming)))
+    let judged = invariants::judged(&run.records);
+    Ok((window, (judged, incoming), r#move::departed(&run.records)))
 }
 
 /// The same under `RemovalNotDurable`. Where the start after the crash states X again check 21
@@ -11902,14 +12088,17 @@ fn a_crash_at_a_collection_undoes_only_an_unsynced_removal(leaves: Leaves) {
     let compared = range_folds_compared();
     // D-216: how often the checks that can have nothing to judge had something.
     let asked = std::sync::Mutex::new((Judged::default(), IncomingJudged::default()));
+    let all_departed = std::sync::Mutex::new(Vec::new());
     let outcomes: Vec<Result<[Option<Window>; 2], String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
-        let (durable, (judged, incoming)) = a_durable_removal_stays(seed, leaves, compare)?;
+        let (durable, (judged, incoming), departed) =
+            a_durable_removal_stays(seed, leaves, compare)?;
         {
             let mut sums = tally(&asked);
             sums.0 += judged;
             sums.1 += incoming;
         }
+        tally(&all_departed).extend(departed);
         let unsynced =
             (seed < share).then(|| an_unsynced_removal_is_undone_or_not(seed, leaves, compare));
         Ok([Some(durable), unsynced.transpose()?])
@@ -11924,6 +12113,11 @@ fn a_crash_at_a_collection_undoes_only_an_unsynced_removal(leaves: Leaves) {
     let (judged, incoming) = asked.into_inner().unwrap();
     println!("move (c): {leaves:?}, the correct node: {judged}");
     println!("move (c): {leaves:?}, the correct node: {incoming}");
+    let departed = all_departed.into_inner().unwrap();
+    println!(
+        "{}",
+        departures(&format!("move (c), {leaves:?}"), departed.iter())
+    );
     let windows: Vec<[Option<Window>; 2]> = outcomes.into_iter().flatten().collect();
     let starts_with_x = |arm: usize, system: &str| {
         let of: Vec<Window> = windows.iter().filter_map(|seed| seed[arm]).collect();

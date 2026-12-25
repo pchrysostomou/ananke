@@ -18,7 +18,7 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-eight**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Eighteen are built:
+//!   rule with a reference, built by the stage §12 assigns it. Twenty are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
@@ -28,6 +28,7 @@
 //!   [`RangeVariant::PlaceholderAcknowledges`] (the same, D-170),
 //!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110),
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168),
+//!   [`RangeVariant::MoveNeverRetried`] (the same, D-234),
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
 //!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166),
 //!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
@@ -97,6 +98,7 @@
 // D-228: `SplitCreatesRightOnNonVoter`, §10's variant for a split on a learner.
 // D-229: `GcBeforeRemovalCommitted`, §10's variant for what a collection rests on.
 // D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
+// D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
 
 use std::fmt;
 
@@ -432,6 +434,13 @@ pub enum RangeVariant {
     /// replica that no configuration names. Its bit is the one that was kept for it.
     // D-228
     SplitCreatesRightOnNonVoter,
+    /// The operator of a move goes on waiting for a change that a leadership change took back
+    /// (SHARD.md §7, step 6; D-032). The correct one looks once its patience is over. Where the old
+    /// voters are still there it traces the move `abandoned`, and may begin it again. This one
+    /// traces nothing, so the move counts as in flight for ever, and nobody begins another. The
+    /// bound of §8 on a move sees it. The bug is the rebalancer's, so no node reads it.
+    // D-234
+    MoveNeverRetried,
     /// A node drops an answer that it has no route for, as before D-230, but for a placeholder's
     /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
     /// arrives, and with range 0 silent nobody is elected (issue #320). It drops the chunks of a
@@ -479,6 +488,7 @@ impl RangeVariant {
         RangeVariant::SplitNotAtomicWithDescriptor,
         RangeVariant::SplitCreatesRightOnNonVoter,
         RangeVariant::UnroutedAnswerDropped,
+        RangeVariant::MoveNeverRetried,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -555,6 +565,8 @@ impl RangeVariant {
             RangeVariant::SplitNotAtomicWithDescriptor => 1 << 35,
             // D-228
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 23,
+            // D-234
+            RangeVariant::MoveNeverRetried => 1 << 36,
         }
     }
 
@@ -582,7 +594,8 @@ impl RangeVariant {
             | RangeVariant::RemovalNotDurable
             | RangeVariant::GcBeforeRemovalCommitted
             | RangeVariant::SplitNotAtomicWithDescriptor
-            | RangeVariant::SplitCreatesRightOnNonVoter => true,
+            | RangeVariant::SplitCreatesRightOnNonVoter
+            | RangeVariant::MoveNeverRetried => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -642,6 +655,7 @@ impl RangeVariant {
             RangeVariant::LeaderTrustsItsFile => "LeaderTrustsItsFile",
             RangeVariant::SplitNotAtomicWithDescriptor => "SplitNotAtomicWithDescriptor",
             RangeVariant::SplitCreatesRightOnNonVoter => "SplitCreatesRightOnNonVoter",
+            RangeVariant::MoveNeverRetried => "MoveNeverRetried",
             RangeVariant::UnroutedAnswerDropped => "UnroutedAnswerDropped",
         }
     }
@@ -780,8 +794,9 @@ mod tests {
         // one for its learner, D-170's second one for placeholders, D-166's one for a
         // leader's answer to a collector, D-211's three, for what that answer rests on
         // and for how the node comes back, D-167's one for the deletion itself, D-181's one
-        // for a split's batch, D-228's one for a split on a learner, and D-229's one for a
-        // deletion on an entry that has not committed, all of them §10's; and the two instruments
+        // for a split's batch, D-228's one for a split on a learner, D-229's one for a
+        // deletion on an entry that has not committed, and D-234's one for a move that came to
+        // nothing, all of them §10's; and the two instruments
         // PROPOSED D-108 moved here from the node's set, D-113's one for D-092's refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
@@ -789,7 +804,7 @@ mod tests {
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address, and
         // D-230's one for an answer without a route, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 36);
+        assert_eq!(RangeVariant::BUGS.len(), 37);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -802,7 +817,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 19, "§10's nineteen built so far");
+        assert_eq!(counted, 20, "§10's twenty built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
