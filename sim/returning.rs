@@ -158,6 +158,8 @@ pub struct Counted {
     pub between: u64,
     /// Groups that were healed and came back.
     pub healed: u64,
+    /// As the branches count it.
+    pub left_out: u64,
     /// Leaders that stood still on a learner's answer, and still led when they heard it.
     // D-216
     pub stood_still: u64,
@@ -178,6 +180,7 @@ impl Counted {
             crashed,
             between,
             healed,
+            left_out,
             stood_still,
             judged,
         } = other;
@@ -189,6 +192,7 @@ impl Counted {
         self.crashed += crashed;
         self.between += between;
         self.healed += healed;
+        self.left_out += left_out;
         self.stood_still += stood_still;
         self.judged += judged;
     }
@@ -1031,6 +1035,25 @@ impl Group {
         Err(state.collect::<Vec<_>>().join("; "))
     }
 
+    /// #349: nobody that may campaign can win, and a server could that its own latest
+    /// configuration leaves out.
+    fn left_out(&self) -> bool {
+        let last = |core: &Raft| (core.last_term(), core.last_index());
+        let could = |id: ServerId, core: &Raft| {
+            let grant = |voter: &ServerId| {
+                *voter == id || self.core(*voter).is_some_and(|it| last(it) <= last(core))
+            };
+            let votes: Vec<ServerId> = self.everyone().into_iter().filter(grant).collect();
+            core.membership().has_majority(&votes)
+        };
+        let cores = self.servers.iter().filter_map(|(id, server)| {
+            let core = server.core.as_ref()?;
+            could(*id, core).then(|| core.membership().is_voter(*id))
+        });
+        let winners: Vec<bool> = cores.collect();
+        !winners.is_empty() && !winners.contains(&true)
+    }
+
     /// The first of Raft's checks that the trace breaks.
     fn broken(&self) -> Option<String> {
         invariants::all(crate::traced(&self.trace)).err()
@@ -1496,7 +1519,10 @@ fn walked(seed: u64, rules: Rules, stand_still: bool) -> Ended {
     }
     let mut stuck = None;
     if seed.is_multiple_of(5) && group.broken().is_none() {
-        stuck = group.heal().err();
+        match group.heal() {
+            Err(_) if ananke_raft::forced::off(4096) && group.left_out() => group.counted.left_out += 1,
+            healed => stuck = healed.err(),
+        }
     }
     group.ended(stuck)
 }
