@@ -43948,8 +43948,7 @@ range has a key of the span, the mark is durable first, and the deletion is one 
 
 What a deletion rests on is now a type, `Collection`: a leader's answer, or an appended configuration. The
 questions that the correct node asks before a deletion stand in one place, `Task::may_delete`, which is asked
-twice, before the mark and after it. They were written out twice before. Nothing else changes for a correct node,
-and no trace of it moves.
+twice, before the mark and after it. They were written out twice before. For a correct node they are the same.
 
 ### Shape (b)
 
@@ -43974,8 +43973,8 @@ though its log leaves it out. After the heal it asks again, and deletes the repl
 has applied a descriptor that leaves it out. An applied entry has committed, so a majority had it. Every check of a
 run with moves passes to the run's end (`invariants::all_for_moves`), and every Raft check of a group whose voters
 change. That the question was asked in the cut is asserted, since a node that never asks would keep its replica
-too and show nothing. The first draft of this shape stopped one second after the cut, and passed on a tree that
-never deletes anything.
+too and show nothing. The first draft of this shape stopped one second after the cut, and would have passed on a
+tree that never deletes anything.
 
 **`GcBeforeRemovalCommitted`** deletes the replica once, in the cut, and check 14 says so in the words that it had:
 "node 3 removed range 2 at generation 1 as collected without its preceding evidence". Check 14 asks for a stated
@@ -44003,9 +44002,10 @@ from the cut or from the heal:
 The entry in that place was the first later leader's on every seed. The last row is thin. It never fell below zero
 here, so check 14 named the missing descriptor on every seed of the thousand. The test does not rest on that.
 
-Node 3 has three other ranges and asks about those as well, some 0.2 s earlier, since it led none of them. The
-question about X is told from them by the key that it looks up. An early form of the test took the first question of
-any range for it.
+Node 3 has three other user ranges and asks about those as well. Where another node leads one, the silence there
+begins at the cut, so that question comes first: 1.99 s after the cut at the median
+([51832645680](https://github.com/pchrysostomou/ananke/actions/runs/51832645680)). The question about X is told
+from it by the key that it looks up. An early form of the test took the first question of any range for it.
 
 The variant is caught on every seed, so its arm runs a tenth of the tier, and at least twenty seeds (D-061). Each
 arm also compares every check that is fed the run in pieces with one folded over the whole, at eight prefixes, on
@@ -44021,7 +44021,7 @@ seed gives the same trace alone and inside the parallel driver (`sim/tests/paral
 
 ### What holds each rule
 
-Each plant is one break of the tree beside a control that passed, at 20 seeds, and what the test said of it. "The
+Each plant is one break of the tree beside a control, at 20 seeds, and what the test said of it. "The
 shape" is `a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told`, "the host" is
 `a_host_collects_on_a_durable_append_under_the_variant_alone`, and "the reading" the tests in `superseded.rs`.
 
@@ -44029,27 +44029,24 @@ shape" is `a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_u
 |---|---|---|
 | a correct node deletes on silence alone | the shape | 4 replicas were deleted, not one |
 | a replica's descriptor follows what it appends, so that a leader answers from one that is not applied | the shape | the one deletion was of generation 2 |
-| every node goes by its log, not the variant alone | the shape, the host | node 3 deleted its replica in the cut; the correct host |
+| every node goes by its log, not the variant alone | the host | the correct host |
 | nobody deletes anything | the shape | 0 replicas were deleted, not one |
-| nobody asks whether it is out | the shape | 0 replicas were deleted, not one |
-| a node asks a second later than the rule says, and so after the heal | the shape | node 3 asked nobody in the cut |
 | the broken node waits for proof | the shape | node 3 kept its replica through the cut |
 | check 14 takes any descriptor for one that leaves the node out | the shape | other words of check 14 |
 | check 23 takes a mark that no answer stands behind | the shape | one fold is not in violation |
 | the cut comes one entry early, at the joint one | the shape | node 3's last entry before the cut was no removal of its own |
 | the cut comes one entry late, when the last one has committed | the shape | node 3 did not lead X as it was cut off |
-| the cut comes 0.2 ms late | the shape | node 3 was not cut off as it appended the last configuration |
 | the variant's hook runs before the append is durable | the host | asked before it is durable |
 | the hook takes a joint entry, a learner or a system range | the host, three plants | each by its name |
 | only the first leader's entry counts | the reading | the second leader's is refused |
 
-The host's five are in [51832645680](https://github.com/pchrysostomou/ananke/actions/runs/51832645680).
-The two checks', the reading's and the one with the descriptor are in
-[51833482163](https://github.com/pchrysostomou/ananke/actions/runs/51833482163). The early cut and the tree that
-deletes nothing are in [51834063227](https://github.com/pchrysostomou/ananke/actions/runs/51834063227). The
-others are in [51835023864](https://github.com/pchrysostomou/ananke/actions/runs/51835023864). The second and
-the third run are red for plants that were caught in other words than their manifest asked for. The last run has
-those again.
+The host's five are in [51832645680](https://github.com/pchrysostomou/ananke/actions/runs/51832645680). The
+deletion on silence, the descriptor, the broken node that waits, the two checks' and the reading's are in
+[51833482163](https://github.com/pchrysostomou/ananke/actions/runs/51833482163). The two cuts and the tree that
+deletes nothing are in [51834063227](https://github.com/pchrysostomou/ananke/actions/runs/51834063227). The last
+two runs are red for plants that were caught in other words than their manifest asked for; the table has the words
+of the logs. The first of the two is red also for one of the tests on doctored records, which was wrong itself. It is
+green in the second.
 
 **The cost.** The test's weight is 1,273.6 CPU seconds at the nightly's 10,000 seeds: 305.75 CPU seconds at 1,000
 seeds beside 246.61 of the reference test, on two machines
