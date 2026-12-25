@@ -3037,7 +3037,7 @@ mod tests {
         let mut open: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
         let mut holds = Vec::new();
         for record in &report.records {
-            let node = record.node.map_or(0, |n| n.0);
+            let node = record.node.map_or(0, |n| u64::from(n.get()));
             match &record.event {
                 TraceEvent::RangeCollectionHeld { range, .. } => {
                     open.insert((node, *range), record.at);
@@ -3071,7 +3071,7 @@ mod tests {
         for record in &report.records {
             let near = record.at.as_nanos() + 6_000_000 >= from.as_nanos()
                 && record.at.as_nanos() <= to.as_nanos() + 6_000_000;
-            if near && record.node.map_or(0, |n| n.0) == node {
+            if near && record.node.map_or(0, |n| u64::from(n.get())) == node {
                 let text: String = format!("{:?}", record.event).chars().take(230).collect();
                 eprintln!(
                     "LOOK {:?} (decided {:?}) {text}",
