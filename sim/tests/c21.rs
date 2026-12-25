@@ -8,7 +8,7 @@ fn ms(nanos: u64) -> f64 {
 }
 
 fn count(name: &str, from: u64) {
-    let runs = sweep(seeds(), |step| {
+    let runs = sweep(seeds() * 5, |step| {
         trial::UNKNOWN.with(|all| all.borrow_mut().clear());
         let run = raft::run(from + step, Variants::correct());
         let verdict = run.check().err();
@@ -40,5 +40,5 @@ fn w_plain_0() {
 }
 #[test]
 fn w_plain_1() {
-    count("one group 1", seeds());
+    count("one group 1", seeds() * 5);
 }
