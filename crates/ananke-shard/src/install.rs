@@ -1011,6 +1011,39 @@ struct Inbound {
     pending: Option<Box<Install>>,
 }
 
+/// In which staging directories something may lie. Those an assembly empties before it begins,
+/// and for the others it makes no file operation.
+// D-NNN: an assembly begins with an empty directory.
+struct Stagings {
+    /// Whether something may lie there, for each directory that the engine's open found, that
+    /// the task staged a chunk into, or that it emptied.
+    known: BTreeMap<PathBuf, bool>,
+    /// The same for every other one: true where nobody listed the engine directory.
+    others: bool,
+}
+
+impl Stagings {
+    /// What the open of `engine` found under `engine_dir`. An engine of another directory says
+    /// nothing of this one.
+    fn found<E: Environment>(engine_dir: &Path, engine: &ananke_storage::Engine<E>) -> Self {
+        let listed = engine.dir() == engine_dir;
+        let names = if listed { engine.found() } else { &[] };
+        let known = names
+            .iter()
+            .filter(|name| name.to_string_lossy().starts_with("staging"))
+            .map(|name| (engine_dir.join(name), true))
+            .collect();
+        Self {
+            known,
+            others: !listed,
+        }
+    }
+
+    fn may_hold(&self, dir: &Path) -> bool {
+        self.known.get(dir).copied().unwrap_or(self.others)
+    }
+}
+
 /// The node's `snapshot` task.
 pub struct Task<E: Environment> {
     env: E,
@@ -1041,6 +1074,8 @@ pub struct Task<E: Environment> {
     snaps: Queue<SnapJob>,
     sending: BTreeMap<(RangeId, ServerId), Outbound>,
     receiving: BTreeMap<(RangeId, ServerId), Inbound>,
+    // D-NNN: an assembly begins with an empty directory.
+    stagings: Stagings,
     /// The streams refused under the overlap rule, waiting out a minimum election
     /// timeout before their range's core may ask for them again (SHARD.md §5, Q27).
     // D-110: the leader's wait.
@@ -1141,6 +1176,7 @@ impl<E: Environment> Task<E> {
         installing: Installing,
     ) -> Self {
         Self {
+            stagings: Stagings::found(&engine_dir, anchor.engine()),
             env,
             id,
             sock,
@@ -1392,7 +1428,7 @@ impl<E: Environment> Task<E> {
         self.receiving.retain(|&(r, _), _| r != range);
         self.overlapped.retain(|&(r, _), _| r != range);
         for dir in staged {
-            self.clear(&dir).await;
+            let _ = self.empty(&dir).await;
         }
         self.sweep_versions(range, &BTreeSet::new()).await;
         Ok(true)
@@ -1770,19 +1806,21 @@ impl<E: Environment> Task<E> {
         let begins = self.plan.begins(range, from);
         let landing = self.plan.on_chunk(range, from, at, bytes, done);
         // D-NNN: an assembly begins with the first byte of a file and in an empty directory.
-        // What lies there is of a stream that this task no longer holds: one from before the
+        // What may lie there is of a stream that this task no longer holds: one from before the
         // node's restart, which the task forgets and the disk does not, one whose assembly was
-        // displaced, or one that was told to start over. It can be another take's, and a file
-        // of it would stand in this stream's store. It goes here, in front of the first write,
-        // so a crash on the way leaves files that no assembly holds, and the next one begins
-        // here again. A chunk from the middle of a stream begins none: what came before it is
-        // gone, and the sender starts over at once.
+        // displaced or abandoned, or one whose files could not be cleared. It can be another
+        // take's, and a file of it would stand in this stream's store. It goes here, in front of
+        // the first write, so a crash on the way leaves files that the next open finds. Where
+        // nothing can lie, no file operation is made. A chunk from the middle of a stream begins
+        // no assembly: what came before it is gone, and the sender starts over at once.
         let into = if begins { landing.stages_into() } else { None };
         if let Some(dir) = into {
-            let refused = if offset == 0 {
-                self.empty(dir).await.err().map(|_| StartOver::Unusable)
-            } else {
+            let refused = if offset != 0 {
                 Some(StartOver::Identity)
+            } else if self.stagings.may_hold(dir) && self.empty(dir).await.is_err() {
+                Some(StartOver::Unusable)
+            } else {
+                None
             };
             if let Some(reason) = refused {
                 self.plan.not_begun(range, from);
@@ -1837,8 +1875,9 @@ impl<E: Environment> Task<E> {
                 let answer = snapshot::installed(held_term(), echoed);
                 self.answer(range, from, answer, incarnation()).await;
             }
-            Landing::Restarted { .. } => {
-                // The chunk that begins the assembly anew empties the directory (D-NNN).
+            Landing::Restarted { dir, .. } => {
+                // What stays after an error goes where the assembly begins anew (D-NNN).
+                let _ = self.empty(&dir).await;
                 self.receiving.insert((range, from), Inbound::default());
                 self.start_over(range, from, StartOver::Identity, held_term(), echoed)
                     .await;
@@ -2102,7 +2141,7 @@ impl<E: Environment> Task<E> {
                 .await;
         }
         if admitted == Admission::Overlaps {
-            self.clear(&install.source).await;
+            let _ = self.empty(&install.source).await;
             self.plan.finish(range, from);
             self.receiving.remove(&(range, from));
             self.refuse(
@@ -2462,7 +2501,7 @@ impl<E: Environment> Task<E> {
         store: &RaftStore<E>,
         decided: Decision,
     ) {
-        self.clear(&install.source).await;
+        let _ = self.empty(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
         let answer = snapshot::installed(term, install.at.echoed());
@@ -2797,7 +2836,7 @@ impl<E: Environment> Task<E> {
         install: &Install,
         reason: StartOver,
     ) {
-        self.clear(&install.source).await;
+        let _ = self.empty(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
         let status = match reason {
@@ -2826,7 +2865,7 @@ impl<E: Environment> Task<E> {
         store: &RaftStore<E>,
         decided: Decision,
     ) {
-        self.clear(&install.source).await;
+        let _ = self.empty(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
         self.start_over(
@@ -2973,7 +3012,7 @@ impl<E: Environment> Task<E> {
             }
         }
         for name in self.plan.sweep(&names, range, &keep) {
-            self.clear(&self.engine_dir.join(&name)).await;
+            let _ = self.clear(&self.engine_dir.join(&name)).await;
         }
     }
 
@@ -2986,7 +3025,7 @@ impl<E: Environment> Task<E> {
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
         for name in self.plan.sweep(&names, range, keep) {
-            self.clear(&self.engine_dir.join(&name)).await;
+            let _ = self.clear(&self.engine_dir.join(&name)).await;
         }
     }
 
@@ -3001,7 +3040,15 @@ impl<E: Environment> Task<E> {
     }
 
     /// Writes one chunk's bytes into the staging directory.
-    async fn stage(&self, dir: &Path, file: &Bytes, offset: u64, data: &Bytes) -> io::Result<()> {
+    async fn stage(
+        &mut self,
+        dir: &Path,
+        file: &Bytes,
+        offset: u64,
+        data: &Bytes,
+    ) -> io::Result<()> {
+        // D-NNN: before the write, since one that fails can leave a file.
+        self.stagings.known.insert(dir.to_path_buf(), true);
         let fs = self.env.fs();
         fs.create_dir_all(dir).await?;
         let name = str::from_utf8(file)
@@ -3016,48 +3063,42 @@ impl<E: Environment> Task<E> {
         Ok(())
     }
 
-    /// Empties one directory, leaving it there.
-    async fn clear(&self, dir: &Path) {
-        let fs = self.env.fs();
-        let Ok(names) = fs.read_dir(dir).await else {
-            return;
-        };
-        for name in names {
-            let _ = fs.remove_file(&dir.join(name)).await;
-        }
-        let _ = fs.sync_dir(dir).await;
-    }
-
-    /// Empties the directory in which an assembly is to begin, or says that it could not: a
-    /// file that stays would stand among the new stream's.
-    // D-NNN: an assembly begins with an empty directory.
-    async fn empty(&self, dir: &Path) -> io::Result<()> {
+    /// Empties one directory, leaving it there. After an error something may lie in it still.
+    async fn clear(&self, dir: &Path) -> io::Result<()> {
         let fs = self.env.fs();
         let names = match fs.read_dir(dir).await {
             Ok(names) => names,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        if names.is_empty() {
-            return Ok(());
-        }
+        let mut cleared = Ok(());
         for name in names {
-            fs.remove_file(&dir.join(name)).await?;
+            cleared = cleared.and(fs.remove_file(&dir.join(name)).await);
         }
-        fs.sync_dir(dir).await
+        cleared.and(fs.sync_dir(dir).await)
+    }
+
+    /// Empties one staging directory. Where that fails, the next assembly in it empties it
+    /// first, or begins not at all.
+    // D-NNN: an assembly begins with an empty directory.
+    async fn empty(&mut self, dir: &Path) -> io::Result<()> {
+        self.clear(dir).await?;
+        self.stagings.known.insert(dir.to_path_buf(), false);
+        Ok(())
     }
 
     /// Empties the staging directory an install has just read: this one alone.
-    async fn clear_staging(&self, source: &Path) {
+    async fn clear_staging(&mut self, source: &Path) {
         let Ok(names) = self.env.fs().read_dir(&self.engine_dir).await else {
-            return self.clear(source).await;
+            let _ = self.empty(source).await;
+            return;
         };
         let names: Vec<String> = names
             .iter()
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
         for name in swept_on_install(source, &names, self.variants) {
-            self.clear(&self.engine_dir.join(name)).await;
+            let _ = self.empty(&self.engine_dir.join(name)).await;
         }
     }
 

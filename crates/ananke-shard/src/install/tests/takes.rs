@@ -424,6 +424,126 @@ fn a_chunk_from_the_middle_of_a_file_begins_no_assembly() {
     assert_eq!(seen, [(restart, 0, 0), (more, 700, 1), (more, 1400, 1)]);
 }
 
+/// The first chunk of the file `file` in the stream of the take numbered `take`, from a leader at
+/// `term`.
+fn first_of(term: Term, take: u64, file: &'static str) -> Message {
+    Message::InstallSnapshot {
+        term,
+        last_index: AT.0,
+        last_term: AT.1,
+        take: take_mark(take),
+        file: Bytes::from_static(file.as_bytes()),
+        offset: 0,
+        total: 2000,
+        done: false,
+        data: Bytes::from(vec![b'x'; 700]),
+    }
+}
+
+/// A file of an older stream lies in the staging directory, in each of the ways in which the
+/// task does not hold that stream any more. The next assembly begins with its own file alone,
+/// and it does not begin at all while a file stays.
+// D-NNN: an assembly begins with an empty directory.
+#[test]
+fn no_assembly_begins_beside_a_file_of_an_older_stream() {
+    let ways = [
+        "displaced",
+        "abandoned",
+        "started anew",
+        "nobody listed the directory",
+        "cannot be emptied",
+    ];
+    for way in ways {
+        let ((more, names), _) = on_a_node(move |env| async move {
+            let held = [range()];
+            let (mut receiver, to, _local, mut answered) = task_on(&env, R2, &held).await;
+            // One slot, and a second sender beside the first.
+            receiver.plan = Snapshots::new("/n1", ServerId(1), 1, NodeVariants::correct());
+            let spans = vec![to.prefix().span(), range().start..range().end];
+            receiver.plan.host(R2, spans);
+            let at = receiver.addrs[&FOLLOWER];
+            receiver.addrs.insert(ServerId(2), at);
+            let dir = receiver.plan.staging(R2, FOLLOWER);
+            let older = first_of(2, TAKES[0], "000001.sst");
+            receiver.chunk(R2, FOLLOWER, older).await;
+            match way {
+                "displaced" => {
+                    let next = first_of(3, 1, "000001.sst");
+                    receiver.chunk(R2, ServerId(2), next).await;
+                    assert_eq!(receiver.plan.meters().displaced, 1);
+                }
+                "started anew" => {
+                    drop((receiver, to, answered));
+                    let disk = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
+                    (receiver, _, _, answered) = task_at(&env, disk, 7200, R2, &held).await;
+                }
+                "cannot be emptied" => {
+                    // A directory is not removed as a file is.
+                    let stays = dir.join("stays");
+                    env.fs().create_dir_all(&stays).await.expect("a directory");
+                    let newer = first_of(2, TAKES[1], "000002.sst");
+                    receiver.chunk(R2, FOLLOWER, newer).await;
+                }
+                _ => {
+                    let decided = receiver.env.decision();
+                    receiver.abandon(R2, FOLLOWER, decided).await;
+                    if way != "abandoned" {
+                        let elsewhere = Path::new("/elsewhere");
+                        receiver.stagings = Stagings::found(elsewhere, to.engine());
+                    }
+                }
+            }
+            arriving(&env, &answered).await;
+            let newer = first_of(4, TAKES[1], "000002.sst");
+            receiver.chunk(R2, FOLLOWER, newer).await;
+            let more = arriving(&env, &answered).await.iter().any(|answer| {
+                matches!(
+                    answer,
+                    Message::InstallSnapshotResponse {
+                        status: SnapshotStatus::More,
+                        ..
+                    }
+                )
+            });
+            (more, env.fs().read_dir(&dir).await.expect("a directory"))
+        });
+        let begins = way != "cannot be emptied";
+        let alone = if begins { "000002.sst" } else { "stays" };
+        assert_eq!((more, names), (begins, vec![PathBuf::from(alone)]), "{way}");
+    }
+}
+
+/// Where nothing can lie, an assembly makes no file operation to find that out: its first chunk
+/// takes as long as its second, on a disk whose every operation takes a millisecond.
+// D-NNN: an assembly begins with an empty directory.
+#[test]
+fn an_assembly_looks_only_where_something_can_lie() {
+    let mut config = ananke_env::sim::SimConfig::new(3);
+    config.fs.latency_min = Duration::from_millis(1);
+    config.fs.latency_max = Duration::from_millis(1);
+    let (took, _) = on_a_node_of(config, |env| async move {
+        let (mut receiver, _to, _local, _answered) = task_on(&env, R2, &[range()]).await;
+        let mut took = Vec::new();
+        // The third chunk is of another take. It starts the assembly over, which empties the
+        // directory, and the stream begins again with the fourth.
+        for (take, file) in [
+            (TAKES[0], "000001.sst"),
+            (TAKES[0], "000002.sst"),
+            (TAKES[1], "000001.sst"),
+            (TAKES[1], "000001.sst"),
+            (TAKES[1], "000002.sst"),
+        ] {
+            let before = env.clock().now();
+            let chunk = first_of(2, take, file);
+            receiver.chunk(R2, FOLLOWER, chunk).await;
+            took.push(env.clock().now().duration_since(before));
+        }
+        took
+    });
+    assert!(took[1] > Duration::ZERO, "a chunk is written: {took:?}");
+    assert_eq!((took[0], took[3]), (took[1], took[4]), "a look: {took:?}");
+}
+
 /// An answer to a chunk of another take is no sign of life: the leader gives its stream up
 /// after as many resends as with no answer at all.
 // D-NNN: a stream is known by its take as well.

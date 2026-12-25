@@ -323,8 +323,8 @@ pub enum Landing {
     // because nothing here carries the chunk's offset and so nothing can tell a chunk
     // that starts the new stream from one in the middle of it (snapshot.rs:1018-1027).
     Restarted {
-        /// The staging directory. The chunk that begins the assembly anew finds it empty
-        /// ([`Snapshots::begins`]).
+        /// The staging directory, which the node empties: here, or where the next assembly in
+        /// it begins, if that fails ([`Snapshots::begins`]).
         dir: PathBuf,
         /// What the assembly has staged now: none of it. The sender's next chunk is
         /// the new stream's first byte.
@@ -1002,7 +1002,7 @@ impl Snapshots {
     /// nothing of the stream. What lies in [`staging`](Self::staging) then is of a stream that
     /// the task no longer holds, and nobody can say of which: a restart of the node forgets the
     /// streams and leaves their files. So the node empties the directory before it stages the
-    /// chunk.
+    /// chunk, unless it knows that nothing lies there.
     // D-NNN: an assembly begins with an empty directory.
     #[must_use]
     pub fn begins(&self, range: RangeId, from: ServerId) -> bool {

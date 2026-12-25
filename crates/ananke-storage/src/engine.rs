@@ -610,6 +610,8 @@ struct Flusher {
 pub(crate) struct Shared<E: Environment> {
     pub(crate) env: E,
     pub(crate) config: EngineConfig,
+    /// What the open found in the directory ([`Engine::found`]).
+    found: Vec<PathBuf>,
     wal: Wal<E>,
     pub(crate) tables: Mutex<Tables<E>>,
     flusher: Mutex<Flusher>,
@@ -1140,6 +1142,7 @@ impl<E: Environment> Engine<E> {
         let shared = Arc::new(Shared {
             env: env.clone(),
             config,
+            found: names,
             wal,
             tables: Mutex::new(Tables {
                 active: Arc::new(Memtable::new(1)),
@@ -1948,6 +1951,16 @@ impl<E: Environment> Engine<E> {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.shared.config.dir
+    }
+
+    /// The names that the open found in the engine's directory, before it wrote or removed
+    /// anything: the engine's own files, and what its caller keeps beside them. The open lists
+    /// the directory in any case, so a caller that asks what a crash left there needs no
+    /// listing of its own.
+    // D-NNN: an assembly begins with an empty directory.
+    #[must_use]
+    pub fn found(&self) -> &[PathBuf] {
+        &self.shared.found
     }
 
     /// The log's segments on disk, oldest first.
