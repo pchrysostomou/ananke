@@ -2358,7 +2358,7 @@ impl IdsUnique {
 /// taken twice.
 ///
 /// **The configuration in force at `s`** is the latest at or below `s` that the range
-/// committed ([`Configurations`]).
+/// committed (`Configurations`).
 ///
 /// **A change on top of one that no replica has traced waits.** A leader whose node crashed
 /// between a durable apply and its trace splits or moves the range again from what it
@@ -3891,7 +3891,7 @@ pub enum Fold {
     /// by [`Checker::verdict`] after the overlap and install clauses.
     // D-116
     CreatedTwice,
-    /// Check 8's clause on a node that is no voter of the range that splits ([`NonVoters`]):
+    /// Check 8's clause on a node that is no voter of the range that splits (`NonVoters`):
     /// asked by [`Checker::verdict`] of every run, last of check 8's.
     // D-NNN
     NonVoterSplit,
