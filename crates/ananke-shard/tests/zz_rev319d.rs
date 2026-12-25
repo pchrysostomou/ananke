@@ -257,3 +257,68 @@ fn z_sixth_point() {
     without.remove(2);
     told("S6 node 9 installs it, and the first node that traces its split makes no right half; then node 2 traces it whole", &join(&[start(), on_9(5, &x), without, splits(2, 2, 5, 2, b'm', 11, &l, &x)]));
 }
+/// The same guard, and the right half is traced before the change below its split is.
+#[test]
+fn y_guard_again() {
+    let (l5, x5) = (val(b'a', b't', 2), val(b't', b'z', 2));
+    let (l8, x8, x10) = (val(b'a', b'm', 3), val(b'm', b't', 3), val(b'm', b'p', 4));
+    let mut t = begun();
+    t.extend(back(5, &l5, Some(&x5)));
+    t.extend([crashed(1), recovered(1, 2, 5), recovered(1, 11, 5), desc(1, 2, 5, 5, &l5), desc(1, 11, 5, 5, &x5), restated(1, vec![2, 11], 5)]);
+    t.extend([lease(3, 4, 21, 22, 2), leads(3, 2, 3, 5), w(3, 2, 6, b'b'), w(3, 2, 7, b'b')]);
+    let mut first = splits(3, 2, 8, 3, b'm', 21, &l8, &x8);
+    first.remove(2);
+    t.extend(first);
+    t.extend([restated(9, vec![], 9), made(9, 21, RangeCause::Snapshot, None, 11, 1, &x10), w(1, 2, 6, b'b'), w(1, 2, 7, b'b')]);
+    t.extend(splits(1, 2, 8, 3, b'm', 21, &l8, &x8));
+    t.extend(splits(2, 2, 5, 2, b't', 11, &l5, &x5));
+    told("G2 cut before the change of generation 4 is traced", &t);
+    t.push(leads(2, 21, 2, 8));
+    t.extend([w(2, 2, 6, b'b'), w(2, 2, 7, b'b')]);
+    t.extend(splits(2, 2, 8, 3, b'm', 21, &l8, &x8));
+    t.push(apply(2, 21, 9, 2, None, ApplyEffect::None));
+    t.extend(splits(2, 21, 10, 2, b'p', 22, &x10, &val(b'p', b't', 4)));
+    told("G2 and then it is traced", &t);
+}
+/// Is the deed that main names, where the new checks let a fault go, in the history without the fault too?
+#[test]
+fn y_deeds_in_the_twin() {
+    for kind in [0usize, 10] {
+        for from in [0u64, 20_000, 6_400_000, 6_420_000, 9_100_000, 9_120_000, 9_200_000, 9_220_000] {
+            let (mut n, mut same, mut odd) = (0, 0, vec![]);
+            for seed in from..from + 20_000 {
+                let (f, hit) = c::mine(seed, Some(kind), true);
+                if !hit || old::all(&f).is_ok() || new::all(&f).is_err() { continue; }
+                let t = c::mine(seed, None, true).0;
+                if old::all(&t).is_err() { continue; }
+                n += 1;
+                let mut x = old::Checker::new(true);
+                let at = f.iter().position(|r| { x.push(r); x.verdict().is_err() });
+                if at.is_some_and(|at| t.contains(&f[at])) { same += 1 } else { odd.push(seed) }
+            }
+            println!("Y kind {kind} from {from}: let go {n}, the record that main names is in the twin {same}, else {odd:?}");
+        }
+    }
+}
+/// Where the two forms of check 10 are apart: has the whole verdict failed by then?
+#[test]
+fn y_apart() {
+    let mut n = [0; 4];
+    let mut each = |t: Vec<TraceRecord>| {
+        let (mut a, mut b) = (new::Checker::new(true), Told::default());
+        for r in &t {
+            a.push(r);
+            b.push(r);
+            if b.bad != a.verdict_of(new::Fold::GenerationsRise).is_err() {
+                n[0] += 1;
+                n[1] += usize::from(a.verdict().is_err());
+                n[2] += usize::from(a.verdict_of(new::Fold::SplitLineage).is_err());
+                n[3] += usize::from(a.ended_of(new::Fold::GenerationsRise).is_err());
+                break;
+            }
+        }
+    };
+    for seed in 9_060_000..9_068_000 { each(c::mine(seed, Some(8), true).0); }
+    for seed in 41_140_000..41_143_000 { each(x::gen_run(seed, Some(2)).0); }
+    println!("Y apart {}: the whole verdict had failed in {}, check 18 in {}; check 10's own end fails in {}", n[0], n[1], n[2], n[3]);
+}
