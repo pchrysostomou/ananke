@@ -98,6 +98,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
+use ananke_storage::engine::Variant as EngineVariant;
 use bytes::Bytes;
 use moirae_sched::Policy;
 
@@ -138,6 +139,12 @@ pub const TIMER_TIMEOUTS: u32 = 2;
 /// D-166 says how the number was measured.
 // D-166
 pub const COLLECTION_HOLD_WINDOWS: u32 = 3;
+/// How long a node may hold a replica's core for a live install of its range, in maximum election
+/// timeouts by the node's own clock. A longer hold is a gap in the timer check, however it ends.
+/// D-NNN says what was measured: a hold lasts as long as the installs before it in the `snapshot`
+/// task's queue and the disk under them, so this bound stands well above the timer check's own.
+// D-NNN
+pub const INSTALL_HOLD_TIMEOUTS: u32 = 10;
 /// The bound on the rate at which two servers' clocks may drift apart, in parts per
 /// million, that the lease assumes (RAFT.md §1).
 pub const DRIFT_BOUND_PPM: u64 = 1_000;
@@ -432,21 +439,36 @@ impl Cluster {
         node: NodeVariants,
         range: RangeVariants,
     ) {
+        self.spawn_on(EngineVariant::Correct, sim, id, variants, node, range);
+    }
+
+    /// [`Cluster::spawn`], with the server's storage engine under `engine` ([`run_on_engine`]).
+    // D-233
+    fn spawn_on(
+        self,
+        engine: EngineVariant,
+        sim: &Sim,
+        id: u64,
+        variants: Variants,
+        node: NodeVariants,
+        range: RangeVariants,
+    ) {
         let env = sim.env(node_of_server(id));
         let inner = env.clone();
         match self {
             Self::OneGroup => {
                 env.spawn("raft", async move {
-                    let _ = run_server(inner, node_config(id, variants)).await;
+                    let mut config = node_config(id, variants);
+                    config.engine.variant = engine;
+                    let _ = run_server(inner, config).await;
                 });
             }
             Self::Node => {
                 env.spawn("node", async move {
-                    let _ = ananke_shard::server::run(
-                        inner,
-                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD),
-                    )
-                    .await;
+                    let mut config =
+                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD);
+                    config.engine.variant = engine;
+                    let _ = ananke_shard::server::run(inner, config).await;
                 });
             }
         }
@@ -4254,23 +4276,22 @@ impl Report {
     /// configuration, a majority of voters that are able and whose logs are no more up to date
     /// than its own. Whether that server is itself a voter makes no difference (D-213).
     ///
-    /// - It never calls a range live that could elect nobody, with two exceptions. Take the
+    /// - It never calls a range live that could elect nobody, with one exception. Take the
     ///   server it finds. If that server may stand, its timer fires, and each of those voters
     ///   grants, since a vote looks at the log and never at who is a member. The same voters
     ///   then acknowledge its entries. If it may not, its configuration leaves it out, and it
     ///   knows two entries to be committed: the one of that configuration, and one of the last
     ///   term in its log. Then one of those voters holds both. Of all of them the one with the
-    ///   best log has the same configuration, may stand and wins (D-213). The first exception is
+    ///   best log has the same configuration, may stand and wins (D-213). The exception is
     ///   a right half that needs the vote of a placeholder, which grants nothing (Q22). SHARD.md
     ///   §5 says where no apply ends it: an install put that voter's replica of the parent past
     ///   the split, or it has no replica of the parent (#220), or the parent left its node first.
     ///   Only a leader of the right half could then install it there, and nobody is elected. The
     ///   range is called live all the same, as it was before.
     ///   [`crate::shard::RightHalf::excused`] answers for #220's shape in the meta convergence
-    ///   bound alone (D-113, D-142). The second is a voter that has no address of another one
-    ///   while range 0 has no leader to give it (#320). The rule reads no routes, so it counts
-    ///   the two as able to elect each other. No sweep on main reaches that: every node there has
-    ///   every address in its configuration.
+    ///   bound alone (D-113, D-142). The rule reads no routes, and it needs none. The one that
+    ///   stands has the address of every voter of its configuration (D-223), and a voter without
+    ///   the address of the one that stands answers it where its request came from (D-230, #320).
     /// - It never excuses a range that a majority could serve. Nobody else can win, but with a
     ///   vote that was given before: a replica that is down or removed does not answer, a
     ///   quarantined one refuses, and so does one with a more up-to-date log. A sitting leader
@@ -6317,7 +6338,17 @@ impl Report {
             },
             None,
         );
-        first.map_or(Ok(replay.skips), |gap| Err(gap.violation()))
+        if let Some(gap) = first {
+            return Err(gap.violation());
+        }
+        // D-NNN: the replay leaves out a core that an install holds, whatever ends the hold. So
+        // the hold itself is asked for its length, and by nothing but its two ends.
+        let long = self.install_holds().into_iter().find(|hold| {
+            live.contains(&hold.range) && hold.lasted() > self.install_hold_bound(hold.server)
+        });
+        long.map_or(Ok(replay.skips), |hold| {
+            Err(hold.violation(self.install_hold_bound(hold.server)))
+        })
     }
 
     /// The timer check's bound for `server`: [`TIMER_TIMEOUTS`] maximum election
@@ -6332,6 +6363,74 @@ impl Report {
     // D-166
     fn collection_hold_bound(&self, server: u64) -> Duration {
         self.by_its_clock(server, ELECTION_MIN * COLLECTION_HOLD_WINDOWS)
+    }
+
+    /// The longest hold for a live install that `server` may take: [`INSTALL_HOLD_TIMEOUTS`]
+    /// maximum election timeouts by its own clock.
+    // D-NNN
+    fn install_hold_bound(&self, server: u64) -> Duration {
+        self.by_its_clock(server, election_max() * INSTALL_HOLD_TIMEOUTS)
+    }
+
+    /// Whether each hold of an install has its record where the node took it: a completion of a live
+    /// install and a release are both dated back to that step, so each ends a hold that begins at
+    /// its decision time ([`Report::install_holds`]).
+    ///
+    /// # Errors
+    ///
+    /// The first such record that no hold begins with.
+    // D-NNN
+    pub fn install_holds_have_their_start(&self) -> Result<(), String> {
+        let holds: BTreeSet<(u64, u64, Instant)> = single_install_holds(&self.records)
+            .iter()
+            .map(|hold| (hold.range, hold.server, hold.from))
+            .collect();
+        for (index, record) in self.records.iter().enumerate() {
+            let replica = match &record.event {
+                TraceEvent::RaftSnapshotReleased { server, range } => (*range, *server),
+                TraceEvent::RaftSnapshot {
+                    server,
+                    range,
+                    taken: false,
+                    ..
+                } if Self::reads_back(&self.records, index, *range, *server)
+                    && self.a_replica_was_held(index, *range, *server) =>
+                {
+                    (*range, *server)
+                }
+                _ => continue,
+            };
+            if !holds.contains(&(replica.0, replica.1, record.decided)) {
+                return Err(format!(
+                    "no hold of server {}'s replica of range {} begins at {:?}, where an install that ends at {:?} was decided",
+                    replica.1, replica.0, record.decided, record.at
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the install that completes at record `index` replaced a replica, whose core the
+    /// node held, and not a placeholder, which has none: a placeholder's switch traces the
+    /// replica's `RangeCreated` at the same instant.
+    // D-NNN
+    fn a_replica_was_held(&self, index: usize, range: u64, server: u64) -> bool {
+        let at = self.records[index].at;
+        let near = self.records[..index]
+            .iter()
+            .rev()
+            .take_while(|r| r.at == at);
+        !near.chain(self.records[index..].iter().take_while(|r| r.at == at)).any(|r| {
+            r.node.is_some_and(|node| u64::from(node.get()) == server)
+                && matches!(r.event, TraceEvent::RangeCreated { range: made, .. } if made == range)
+        })
+    }
+
+    /// [`install_holds`] of this run.
+    // D-NNN
+    #[must_use]
+    pub fn install_holds(&self) -> Vec<InstallHold> {
+        install_holds(&self.records)
     }
 
     /// The global time in which the clock of `server` measures `span`.
@@ -6478,7 +6577,8 @@ impl Report {
         // which is unchanged here.
         // PROPOSED(D-091): the node's live install holds one range, and the replay
         // does not measure a replica whose core is held.
-        let mut held: BTreeSet<(u64, u64)> = BTreeSet::new();
+        // By replica, when the hold began.
+        let mut held: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
         // The holds of cores for their deletion. No arm below reads them: for every arm the
         // replica runs on in such a hold, as it did before the node traced one. They are read
         // where a silence is measured, after the arms, and nowhere else. So whatever a hold hides
@@ -6544,7 +6644,7 @@ impl Report {
             if closing {
                 if let TraceEvent::RaftSnapshotReleased { server, range } = record.event
                     && resets.released_hold
-                    && held.remove(&(range, server))
+                    && held.remove(&(range, server)).is_some()
                 {
                     up.insert((range, server));
                     clocks.reset((range, server), at);
@@ -6765,9 +6865,11 @@ impl Report {
                 // other reason still does nothing, and its restart's `RaftTerm` is
                 // still what re-admits it.
                 TraceEvent::RaftRecovered { server, range, .. }
-                    if held.contains(&(*range, *server)) =>
+                    if held.contains_key(&(*range, *server)) =>
                 {
                     held.remove(&(*range, *server));
+                    // The restored replica leads nothing, whatever the one it replaces did.
+                    leaders.remove(&(*range, *server));
                     up.insert((*range, *server));
                     clocks.reset((*range, *server), at);
                 }
@@ -6837,7 +6939,7 @@ impl Report {
                         // replica out of the running set and never the node.
                         up.remove(&(*range, *server));
                         leaders.remove(&(*range, *server));
-                        held.insert((*range, *server));
+                        held.insert((*range, *server), at);
                     } else {
                         *clocks.live_installs.entry((*range, *server)).or_default() += 1;
                     }
@@ -6876,7 +6978,25 @@ impl Report {
                     if resets.released_hold && up.contains(&(*range, *server)) =>
                 {
                     up.remove(&(*range, *server));
-                    held.insert((*range, *server));
+                    held.insert((*range, *server), at);
+                }
+                // D-NNN: **the hold's own record**, where the node takes it. The two arms above
+                // open on the record at the hold's end, which is dated back to its start, so a
+                // hold that a crash cuts opened on neither, and the replay read its core as one
+                // that runs (seed 7877 of the sharded sweep with servers that stand still, #376).
+                // The replica is held and not removed: whether it leads is left as it stood until
+                // the switch says otherwise. How long the hold may last is asked apart, of every
+                // hold ([`Report::install_holds`]).
+                //
+                // A second hold in one silence is left out as the first is. Two leaders can each have
+                // sent a whole state, and the node takes a hold for the second once it has given up
+                // the first. A node that takes the hold again and again is asked for the length of
+                // all these holds together ([`install_holds`]).
+                TraceEvent::RaftSnapshotHeld { server, range }
+                    if resets.install_hold && up.contains(&(*range, *server)) =>
+                {
+                    up.remove(&(*range, *server));
+                    held.insert((*range, *server), at);
                 }
                 TraceEvent::RaftTerm {
                     server,
@@ -6886,7 +7006,11 @@ impl Report {
                     ..
                 } => {
                     terms.insert((*range, *server), *term);
-                    if !up.contains(&(*range, *server)) {
+                    // D-NNN: a term that the step before the hold decided, at the instant at which
+                    // the hold began, was traced after its sync and so inside the hold. It says
+                    // nothing of the core since. A later one does: a held core decides no term.
+                    let before_the_hold = held.get(&(*range, *server)) == Some(&at);
+                    if !up.contains(&(*range, *server)) && !before_the_hold {
                         // PROPOSED(D-091): a replica whose node crashed mid-install
                         // is re-admitted by its restart's `RaftTerm`, as every start
                         // is, and the hold closes with it. It is the second of the
@@ -6932,7 +7056,7 @@ impl Report {
                     // PROPOSED(D-091): the hold dies with the node that took it. The
                     // replica is down for the ordinary reason now, and its restart's
                     // `RaftTerm` is what re-admits it.
-                    held.retain(|&(_, s)| s != server);
+                    held.retain(|&(_, s), _| s != server);
                     // D-109: and so do its placeholders, which held nothing.
                     placeholders.retain(|&(_, s)| s != server);
                 }
@@ -7137,6 +7261,11 @@ pub struct TimerResets {
     /// the bound of the check.
     // D-166
     pub collection_hold: bool,
+    /// The hold of an install is left out from the record of its start
+    /// ([`TraceEvent::RaftSnapshotHeld`]), and not only from the records at its end that are dated
+    /// back to it.
+    // D-NNN
+    pub install_hold: bool,
 }
 
 impl TimerResets {
@@ -7148,6 +7277,7 @@ impl TimerResets {
         live_install: true,
         released_hold: true,
         collection_hold: true,
+        install_hold: true,
     };
     /// Every arm but the last: the check as it stood before D-166 gave a collection's hold
     /// its records, which measured a core held for a deletion as one that runs. What this one
@@ -7155,6 +7285,14 @@ impl TimerResets {
     // D-166
     pub const WITHOUT_COLLECTION_HOLD: Self = Self {
         collection_hold: false,
+        ..Self::ALL
+    };
+
+    /// Every reset, but a hold of an install is known from its end alone, as it was until it had a
+    /// record where it begins. The hold's length is not asked here either way.
+    // D-NNN
+    pub const WITHOUT_INSTALL_HOLD: Self = Self {
+        install_hold: false,
         ..Self::ALL
     };
     /// Neither arm: the check as it stood on 1373601, which read only
@@ -7166,6 +7304,7 @@ impl TimerResets {
         live_install: false,
         released_hold: false,
         collection_hold: false,
+        install_hold: false,
     };
     /// Every arm but D-039's: the check as it stood on f54b468.
     pub const WITHOUT_RESTATEMENT: Self = Self {
@@ -7175,6 +7314,7 @@ impl TimerResets {
         live_install: false,
         released_hold: false,
         collection_hold: false,
+        install_hold: false,
     };
     /// Every arm but D-063's: the check as it stood on 1a1cad2, which read the
     /// install's restatement as the leader's contact but measured the adoption
@@ -7187,6 +7327,7 @@ impl TimerResets {
         live_install: false,
         released_hold: false,
         collection_hold: false,
+        install_hold: false,
     };
     /// Every arm but PROPOSED D-091's, and so but D-134's, its sequel: the check
     /// exactly as it stood on 1d17dcc, which measured a replica against its bound
@@ -7200,6 +7341,7 @@ impl TimerResets {
         live_install: false,
         released_hold: false,
         collection_hold: false,
+        install_hold: false,
     };
     /// Every arm but PROPOSED D-134's: the check exactly as it stood on 0d67f99,
     /// which exempted a live install's hold only where it ended in a switch, and
@@ -7212,6 +7354,7 @@ impl TimerResets {
         live_install: true,
         released_hold: false,
         collection_hold: false,
+        install_hold: false,
     };
 }
 
@@ -7254,6 +7397,156 @@ pub struct TimerGap {
     /// Whether it is the hold of a collection that nothing ends, and no core that ran.
     // D-166
     pub held: bool,
+}
+
+/// One hold of a replica's core for a live install of its range ([`Report::install_holds`]).
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallHold {
+    /// The server whose node held the core.
+    pub server: u64,
+    /// The range of the install.
+    pub range: u64,
+    /// Where the node took the hold.
+    pub from: Instant,
+    /// Where the hold ended.
+    pub until: Instant,
+    /// What ended it.
+    pub end: HoldEnd,
+}
+
+/// What ended a hold for a live install.
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HoldEnd {
+    /// The switch: the replica it built stated its recovery.
+    Switched,
+    /// The node let the core go with no switch.
+    Released,
+    /// The node took a hold of the same core again, and so had let it go and not said so.
+    HeldAgain,
+    /// The node deleted the replica.
+    Removed,
+    /// The node crashed.
+    Crashed,
+    /// Nothing did before the run ended.
+    RunEnded,
+}
+
+/// Every hold of a core for a live install of its range, in the order in which the nodes took
+/// them. Holds of one replica that follow each other, each let go with no switch and the next one
+/// taken less than a minimum election timeout later, are one hold: in between the core cannot have
+/// stood for election.
+// D-NNN
+#[must_use]
+pub fn install_holds(records: &[TraceRecord]) -> Vec<InstallHold> {
+    let mut holds: Vec<InstallHold> = Vec::new();
+    for hold in single_install_holds(records) {
+        let before = holds
+            .iter_mut()
+            .rev()
+            .find(|before| (before.range, before.server) == (hold.range, hold.server));
+        match before {
+            Some(before)
+                if before.end == HoldEnd::Released
+                    && hold.from.duration_since(before.until) < ELECTION_MIN =>
+            {
+                (before.until, before.end) = (hold.until, hold.end);
+            }
+            _ => holds.push(hold),
+        }
+    }
+    holds
+}
+
+/// Each hold by itself: from its `RaftSnapshotHeld` to the first record that ends it
+/// ([`HoldEnd`]).
+// D-NNN
+fn single_install_holds(records: &[TraceRecord]) -> Vec<InstallHold> {
+    let mut holds: Vec<InstallHold> = Vec::new();
+    // The place in `holds` of each replica's hold that is still open.
+    let mut open: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+    for record in records {
+        let on = record.node.map(|node| u64::from(node.get()));
+        let (replica, end) = match (&record.event, on) {
+            (TraceEvent::RaftSnapshotHeld { server, range }, _) => {
+                ((*range, *server), HoldEnd::HeldAgain)
+            }
+            (TraceEvent::RaftRecovered { server, range, .. }, _) => {
+                ((*range, *server), HoldEnd::Switched)
+            }
+            (TraceEvent::RaftSnapshotReleased { server, range }, _) => {
+                ((*range, *server), HoldEnd::Released)
+            }
+            (TraceEvent::RangeRemoved { range, .. }, Some(server)) => {
+                ((*range, server), HoldEnd::Removed)
+            }
+            (TraceEvent::NodeCrashed { node }, _) => {
+                let crashed = u64::from(node.get());
+                open.retain(|replica, hold| {
+                    if replica.1 == crashed {
+                        (holds[*hold].until, holds[*hold].end) = (record.at, HoldEnd::Crashed);
+                    }
+                    replica.1 != crashed
+                });
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(hold) = open.remove(&replica) {
+            (holds[hold].until, holds[hold].end) = (record.at, end);
+        }
+        if end == HoldEnd::HeldAgain {
+            open.insert(replica, holds.len());
+            holds.push(InstallHold {
+                server: replica.1,
+                range: replica.0,
+                from: record.at,
+                // Where nothing ends it, it lasts to the run's end.
+                until: records.last().map_or(record.at, |last| last.at),
+                end: HoldEnd::RunEnded,
+            });
+        }
+    }
+    holds
+}
+
+/// What a sweep prints of the holds that its nodes took for an install, each with its seed: how many
+/// there were, and the longest against its bound, so that the room under the bound stays in sight.
+// D-NNN
+#[must_use]
+pub fn holds_of_a_sweep(sweep: &str, holds: &[(InstallHold, u64)]) -> String {
+    let longest = holds.iter().max_by_key(|(hold, _)| hold.lasted());
+    format!(
+        "{sweep}: {} holds of a core for an install, against the bound of {:?}: the longest {:?}, on \
+         seed {:?}, ended by {:?}",
+        holds.len(),
+        election_max() * INSTALL_HOLD_TIMEOUTS,
+        longest.map(|(hold, _)| hold.lasted()),
+        longest.map(|(_, seed)| seed),
+        longest.map(|(hold, _)| hold.end),
+    )
+}
+
+impl InstallHold {
+    /// How long the hold lasted.
+    #[must_use]
+    pub fn lasted(&self) -> Duration {
+        self.until.duration_since(self.from)
+    }
+
+    /// The hold as a violation of the timer check, over `bound`.
+    fn violation(&self, bound: Duration) -> String {
+        format!(
+            "timers: server {} held the core of its replica of range {} for an install from {:?} to {:?}, for {:?} and over {bound:?} ({:?})",
+            self.server,
+            self.range,
+            self.from,
+            self.until,
+            self.lasted(),
+            self.end
+        )
+    }
 }
 
 impl TimerGap {
@@ -7736,8 +8029,18 @@ impl Report {
                         taken: false,
                         ..
                     } => {
-                        (*g, *s) == (range, server) && !Self::restates(&self.records, index, *g, *s)
+                        (*g, *s) == (range, server)
+                            && (!Self::restates(&self.records, index, *g, *s)
+                                // D-NNN: and the completion of a live install, which takes the
+                                // replica out from the install's decision on.
+                                || Self::reads_back(&self.records, index, *g, *s))
                     }
+                    // D-NNN: the restatement of a switch, which ends the hold.
+                    TraceEvent::RaftRecovered {
+                        server: s,
+                        range: g,
+                        ..
+                    } => (*g, *s) == (range, server),
                     // PROPOSED(D-134): a hold let go with no switch takes the replica
                     // out at its decision time and puts it back at its durability
                     // time, so it says its status the way a completed install does.
@@ -7747,7 +8050,11 @@ impl Report {
                     } => (*g, *s) == (range, server),
                     _ => false,
                 };
-                status && (index < flag) != before_by_decision(index, r)
+                // D-NNN: a release is replayed at both ends of its hold, so its second place, where
+                // the hold ended, can be the one that lies on the other side of the flag.
+                let its_end = matches!(r.event, TraceEvent::RaftSnapshotReleased { .. })
+                    && (index < flag) != ((r.at, index) < (x.decided, flag));
+                status && ((index < flag) != before_by_decision(index, r) || its_end)
             });
             match moved {
                 Some((record, _)) => reasons.push(TimerRemoval::StatusMoved { record }),
@@ -10942,6 +11249,36 @@ pub fn run_on(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
+    run_on_engine(
+        |_| EngineVariant::Correct,
+        cluster,
+        seed,
+        schedule,
+        variants,
+        node_variants,
+        range_variants,
+    )
+}
+
+/// [`run_on`], with the storage engine of server `id` under `engines(id)`. It is for a pin of a
+/// broken server whose fault reached a store before the engine compared each table with its
+/// entry in the manifest: with [`EngineVariant::OpenIgnoresEntry`] beside the server's own
+/// variant the wrong table is installed as it was. No sweep draws it from a seed, and
+/// [`run_on`] runs the correct engine.
+///
+/// On one group this is the engine alone. The end of a snapshot's stream compares there
+/// whatever the engine does (`Assembler::verify`).
+// D-233
+#[must_use]
+pub fn run_on_engine(
+    engines: impl Fn(u64) -> EngineVariant,
+    cluster: Cluster,
+    seed: u64,
+    schedule: Schedule,
+    variants: impl Into<Variants>,
+    node_variants: NodeVariants,
+    range_variants: RangeVariants,
+) -> Report {
     let variants = variants.into();
     let mut sim = Sim::with_panic_decoder(config_on(cluster, seed, &schedule), cluster.decoder());
     let servers: Vec<NodeId> = (0..SERVERS as usize)
@@ -10951,7 +11288,14 @@ pub fn run_on(
     let admin = sim.add_node();
     let stats: Vec<SharedStats> = (0..CLIENTS).map(|_| SharedStats::default()).collect();
     for id in 1..=SERVERS {
-        cluster.spawn(&sim, id, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(id),
+            &sim,
+            id,
+            variants,
+            node_variants,
+            range_variants,
+        );
     }
     for (i, &node) in clients.iter().enumerate() {
         let env = sim.env(node);
@@ -10988,7 +11332,14 @@ pub fn run_on(
     advance(&mut sim, schedule.warmup, &mut watch);
     let restart = |sim: &mut Sim, server: u64| {
         sim.restart(node_of_server(server));
-        cluster.spawn(sim, server, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(server),
+            sim,
+            server,
+            variants,
+            node_variants,
+            range_variants,
+        );
     };
     // The lease trials: the operator hands leadership to the slowest clock, which
     // leads for a while and is then cut off with client 1; twice, so the variant's
@@ -12328,6 +12679,200 @@ mod tests {
             Err(gap.violation())
         );
         gap
+    }
+
+    /// Where the node takes a core for a live install of the one range, at `at`.
+    fn install_hold(at: Instant) -> TraceRecord {
+        let event = TraceEvent::RaftSnapshotHeld {
+            server: 1,
+            range: SINGLE_GROUP,
+        };
+        record(at, at, Some(1), event)
+    }
+
+    /// Where it lets that core go with no switch, a hold taken at `from`.
+    fn install_released(from: Instant, at: Instant) -> TraceRecord {
+        let event = TraceEvent::RaftSnapshotReleased {
+            server: 1,
+            range: SINGLE_GROUP,
+        };
+        record(at, from, Some(1), event)
+    }
+
+    /// A hold of an install may last [`INSTALL_HOLD_TIMEOUTS`] and no longer, however it ends: at
+    /// the switch, let go with no switch, in a second hold, in a crash, or with the run. Until its
+    /// start had a record, a hold that a crash or the run's end cut was read as a core that runs,
+    /// and the check named a correct node (#376).
+    // D-NNN
+    #[test]
+    fn a_hold_of_an_install_is_asked_for_its_length_however_it_ends() {
+        let (from, bound) = (ms(100), election_max() * INSTALL_HOLD_TIMEOUTS);
+        let crash = |at| {
+            let node = NodeId::new(1);
+            record(at, at, Some(1), TraceEvent::NodeCrashed { node })
+        };
+        /// The records with which a hold ends at an instant.
+        type EndsAt<'a> = &'a dyn Fn(Instant) -> Vec<TraceRecord>;
+        let ends: [(HoldEnd, EndsAt<'_>); 5] = [
+            (HoldEnd::Switched, &|at| {
+                live_install(from, at, 1, SINGLE_GROUP)
+            }),
+            (HoldEnd::Released, &|at| vec![install_released(from, at)]),
+            (HoldEnd::HeldAgain, &|at| {
+                vec![
+                    install_hold(at),
+                    install_released(at, at + Duration::from_millis(1)),
+                ]
+            }),
+            (HoldEnd::Crashed, &|at| vec![crash(at)]),
+            (HoldEnd::RunEnded, &|at| vec![silence(at)]),
+        ];
+        for (end, ends_at) in ends {
+            for over in [Duration::ZERO, Duration::from_millis(1)] {
+                let mut records = vec![
+                    record(ms(0), ms(0), Some(1), term(1, 1, "follower", None)),
+                    install_hold(from),
+                    silence(ms(450)),
+                    silence(ms(900)),
+                ];
+                records.extend(ends_at(from + bound + over));
+                let run = report(records, Vec::new());
+                let hold = run.install_holds()[0];
+                assert_eq!((hold.lasted(), hold.end), (bound + over, end));
+                let verdict = run.timers_fire();
+                if over.is_zero() {
+                    assert_eq!(verdict, Ok(()), "{end:?}, within the bound");
+                } else {
+                    let why = verdict.expect_err("a hold past its bound");
+                    assert!(
+                        why.contains("held the core of its replica")
+                            && why.contains(&format!("{end:?}")),
+                        "{why}"
+                    );
+                }
+                // The check before names the cut holds, at any length, and none that ended.
+                let before = run.timer_gaps(TimerResets::WITHOUT_INSTALL_HOLD);
+                let cut = !matches!(end, HoldEnd::Switched | HoldEnd::Released);
+                assert_eq!(!before.is_empty(), cut, "{end:?}: {before:?}");
+            }
+        }
+    }
+
+    /// A term that the core decided in the instant at which it was held is traced after its sync,
+    /// inside the hold, and says nothing of the core since. One that it decides later says that the
+    /// core runs, whatever the node says of the hold, so its silence counts from there.
+    // D-NNN
+    #[test]
+    fn a_term_decided_as_a_hold_began_does_not_end_it_and_a_later_one_does() {
+        let run = |decided| {
+            let records = vec![
+                record(ms(0), ms(0), Some(1), term(1, 1, "follower", None)),
+                install_hold(ms(100)),
+                record(ms(153), decided, Some(1), term(1, 2, "follower", None)),
+                silence(ms(700)),
+            ];
+            report(records, Vec::new())
+        };
+        assert_eq!(run(ms(100)).timers_fire(), Ok(()));
+        let gaps = run(ms(150)).timer_gaps(TimerResets::ALL);
+        assert_eq!((gaps.len(), gaps[0].since), (1, ms(150)), "{gaps:?}");
+    }
+
+    /// Holds that follow each other at once are one hold. The first case is a correct node: two
+    /// leaders have each sent it a whole state, it gives the first up at 140 ms and takes the hold
+    /// for the second one, and a crash cuts that. The others are a node that lets the core go after
+    /// 250 ms and takes it again, over and over: eight such holds last as long as one may, and nine
+    /// last longer. With the minimum election timeout between them the core could have stood for
+    /// election, so each is a hold of its own.
+    // D-NNN
+    #[test]
+    fn holds_of_an_install_that_follow_each_other_at_once_are_one() {
+        let crash = |at| {
+            let node = NodeId::new(1);
+            record(at, at, Some(1), TraceEvent::NodeCrashed { node })
+        };
+        let follower = record(ms(0), ms(0), Some(1), term(1, 1, "follower", None));
+        let two_streams = vec![
+            follower.clone(),
+            install_hold(ms(100)),
+            install_released(ms(100), ms(140)),
+            install_hold(ms(140)),
+            crash(ms(600)),
+        ];
+        assert_eq!(report(two_streams, Vec::new()).timers_fire(), Ok(()));
+
+        let again_and_again = |times: u32, between: Duration| {
+            let mut records = vec![follower.clone()];
+            let mut at = ms(100);
+            for _ in 0..times {
+                let until = at + Duration::from_millis(250);
+                records.extend([install_hold(at), install_released(at, until)]);
+                at = until + between;
+            }
+            report(records, Vec::new())
+        };
+        let bound = election_max() * INSTALL_HOLD_TIMEOUTS;
+        assert_eq!(bound, Duration::from_millis(8 * 250));
+        assert_eq!(again_and_again(8, Duration::ZERO).timers_fire(), Ok(()));
+        let long = again_and_again(9, Duration::ZERO);
+        let why = long.timers_fire().unwrap_err();
+        assert!(why.contains("for 2.25s and over 2s"), "{why}");
+        assert_eq!(
+            (long.install_holds().len(), long.install_holds()[0].end),
+            (1, HoldEnd::Released)
+        );
+        assert_eq!(again_and_again(9, ELECTION_MIN).timers_fire(), Ok(()));
+        assert_eq!(again_and_again(9, ELECTION_MIN).install_holds().len(), 9);
+        // Each of them had its start all the same.
+        assert_eq!(long.install_holds_have_their_start(), Ok(()));
+    }
+
+    /// The replica that a switch restores leads nothing, whatever the core that it replaces did
+    /// when the node held it, so it owes an election from the switch on.
+    // D-NNN
+    #[test]
+    fn a_replica_that_a_switch_restored_leads_nothing() {
+        let mut records = vec![
+            record(ms(0), ms(0), Some(1), term(1, 1, "leader", None)),
+            install_hold(ms(100)),
+        ];
+        records.extend(live_install(ms(100), ms(300), 1, SINGLE_GROUP));
+        records.push(silence(ms(701)));
+        let gaps = report(records, Vec::new()).timer_gaps(TimerResets::ALL);
+        assert_eq!((gaps.len(), gaps[0].since), (1, ms(300)), "{gaps:?}");
+    }
+
+    /// Two shapes for which `timer_removal` had no reason (#376), and the second one's twin at a
+    /// switch. In the first the gap shows at the record that a switch traces before its
+    /// completion, and the completion was decided long before. In the others it shows at a record
+    /// that was decided inside a hold and traced after its end.
+    // D-NNN
+    #[test]
+    fn a_gap_at_a_switch_or_at_a_record_decided_inside_a_hold_is_given_its_reason() {
+        let commit = TraceEvent::RaftCommit {
+            server: 1,
+            range: SINGLE_GROUP,
+            term: 1,
+            index: 1,
+        };
+        let late = record(ms(542), ms(121), Some(1), commit);
+        let released = vec![install_released(ms(111), ms(141)), late.clone()];
+        let mut switched = live_install(ms(111), ms(141), 1, SINGLE_GROUP);
+        switched.push(late);
+        for (records, flag, moved) in [
+            (live_install(ms(150), ms(570), 1, SINGLE_GROUP), 1, 2),
+            (released, 2, 1),
+            (switched, 4, 3),
+        ] {
+            let start = record(ms(0), ms(0), Some(1), term(1, 1, "follower", None));
+            let run = report([vec![start], records].concat(), Vec::new());
+            let gap = removed_gap(&run);
+            assert_eq!(gap.record, flag, "{gap:?}");
+            assert_eq!(
+                run.timer_removal(&gap),
+                Ok(vec![TimerRemoval::StatusMoved { record: moved }])
+            );
+        }
     }
 
     /// A reset decided before the flag record and traced after it: server 1's

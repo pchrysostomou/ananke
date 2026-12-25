@@ -376,21 +376,22 @@ pub enum TraceEvent {
         /// The one used instead; 0 is the empty state.
         to: u64,
     },
-    /// Recovery could not read an SSTable the manifest lists and dropped it; the
-    /// writes in its sequence range are lost.
+    /// Recovery could not read an SSTable the manifest lists, or found another table in
+    /// its place, and dropped it; the writes in its sequence range are lost.
     SstDropped {
         /// The table's number.
         number: u64,
-        /// The lowest sequence number it held.
+        /// The lowest sequence number the manifest says it held.
         first_seq: u64,
-        /// The highest sequence number it held.
+        /// The highest.
         max_seq: u64,
         /// The smallest key the manifest says it held: what attributes the loss to the
         /// ranges whose keys it covers (#45; D-113).
         first_key: Bytes,
         /// The largest.
         last_key: Bytes,
-        /// What was wrong with it.
+        /// What was wrong with it: `missing`, `unreadable`, `corrupt`, or the first field
+        /// in which an intact table differs from the manifest's entry (D-233).
         reason: &'static str,
     },
     /// Recovery removed a file no manifest refers to: an SSTable or manifest whose
@@ -1034,6 +1035,22 @@ pub enum TraceEvent {
         /// Those whose write is numbered after that.
         newer: Vec<Bytes>,
     },
+    /// A node holds the core of its own replica for a live install of the range (D-066): the
+    /// stream is whole, and the core takes no tick, no message and no request until the hold ends.
+    /// It ends at the switch, with the restored replica's `RaftRecovered`, or with no switch, at a
+    /// [`TraceEvent::RaftSnapshotReleased`]. A crash ends it with neither record, and so does the
+    /// run's end.
+    ///
+    /// Traced by the node's `raft` task in the step that takes the hold. The records at the two
+    /// ends are dated back to that step, so they say as much of a hold that ends in one of them.
+    /// Of one that a crash cuts, or that the node never ends, this is the only record.
+    // D-NNN
+    RaftSnapshotHeld {
+        /// The server.
+        server: u64,
+        /// The range whose replica it holds.
+        range: u64,
+    },
     /// A range's live install let the range's hold go with no replica restored
     /// (D-066): the install was abandoned (the staged bytes unusable, the snapshot
     /// overlapping, the store caught up, the stream gone) or its switch rebuilt no
@@ -1047,7 +1064,8 @@ pub enum TraceEvent {
     /// in a switch says the same with two records, the switch's completion
     /// (`RaftSnapshot`, decided at the hold) and the restored replica's
     /// `RaftRecovered`. Without this record a hold that ended with no switch could not
-    /// be told from a core that was running.
+    /// be told from a core that was running. Where the hold begins has a record of its own
+    /// since D-NNN, [`TraceEvent::RaftSnapshotHeld`].
     // PROPOSED(D-134): a hold let go with no switch is traced.
     RaftSnapshotReleased {
         /// The server.
@@ -1372,6 +1390,24 @@ pub enum TraceEvent {
         term: u64,
         /// The append's previous index, which the rejection repeats.
         prev_index: u64,
+    },
+    /// An answer to a peer's Raft request went back to the transport sender of the frame that
+    /// carried the request, because the node has no route to the server that asked (SHARD.md §5;
+    /// D-230). Traced once per answer, as it is put in the frame that leaves, and never where a
+    /// route exists. A placeholder's rejection of an append is [`PlaceholderRefusalReturned`]
+    /// instead.
+    ///
+    /// [`PlaceholderRefusalReturned`]: TraceEvent::PlaceholderRefusalReturned
+    // D-230
+    AnswerReturned {
+        /// The node that answered.
+        server: u64,
+        /// The range the answer is about.
+        range: u64,
+        /// The server that asked, as the Raft frame named it. `MessageSent` carries the address.
+        to: u64,
+        /// What the answer is, as `RaftInboxDropped` names a message.
+        kind: &'static str,
     },
     /// A node dropped a Raft message because it has no route to the server it is for: no
     /// address in configuration, none in the configuration of a range on the node, and none
