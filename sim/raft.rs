@@ -12452,6 +12452,12 @@ mod tests {
             removal(vec![let_go(200), silence(ms(501)), votes(510, 50)]),
             (3, Ok(vec![TimerRemoval::ResetMovedBack { reset: 4 }]))
         );
+        // The flag was decided 420 ms after the last sign of life that the trace had then, less the
+        // hold, so it alone is no reason. The vote was decided in the hold.
+        assert_eq!(
+            removal(vec![let_go(200), flag(601, 520), votes(610, 130)]),
+            (3, Ok(vec![TimerRemoval::ResetMovedBack { reset: 4 }]))
+        );
     }
 
     /// Leadership decided before the flag record and traced after it, which is no
@@ -14430,6 +14436,7 @@ mod tests {
         let alive = vec![
             hold(100),
             let_go(200),
+            quiet(450),
             campaigns,
             hold(850),
             quiet(1100),
@@ -14717,6 +14724,27 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // And none of them but the removal ends the hold. This one lasts 350 ms, which is too long to
+        // excuse, so the silence that it began in is a gap whatever comes next.
+        for (what, records) in one(440) {
+            if what == "its removal" {
+                continue;
+            }
+            let mut all = vec![
+                on(0, term(1, 1, "follower", None)),
+                on(350, TraceEvent::RangeCollectionHeld { server, range }),
+                silence(ms(405)),
+            ];
+            all.extend(records);
+            all.push(on(
+                700,
+                TraceEvent::RangeCollectionReleased { server, range },
+            ));
+            let found = report(all, Vec::new()).timer_gaps(TimerResets::ALL);
+            let first = found.first().map(|gap| (gap.since, gap.at));
+            assert_eq!(first, Some((ms(0), ms(405))), "{what} in a long hold");
         }
     }
 
