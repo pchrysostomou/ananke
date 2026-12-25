@@ -2378,7 +2378,7 @@ fn pinned_to_the_end(
 /// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed is off
 /// as well: [`node_as_found`] for the node, [`raft_as_found`] for the cores that such a run
 /// takes, and [`ranges_as_found`] for its range set.
-// D-195, D-212, D-213, D-215, D-217, D-219, D-220
+// D-195, D-212, D-213, D-215, D-217, D-219, D-220, D-NNN
 fn as_found(node: NodeVariants) -> NodeVariants {
     node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }

@@ -182,7 +182,7 @@ enum Late {
     Drawn(u64),
 }
 
-/// What [`Late::Drawn`] draws from, in front of every third round or so.
+/// What [`Late::Drawn`] draws from: up to four of them in front of every fourth round or so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     /// A chunk of the older stream arrives, its last one included.
@@ -203,12 +203,15 @@ enum Event {
     ChunksLost,
 }
 
-/// Every [`Event`], each as likely as the next.
-const EVENTS: [Event; 8] = [
+/// Every [`Event`]. Chunks of the older stream and restarts are twice as likely as the others:
+/// an older table comes to lie beside the newer stream's by several of them at one place.
+const EVENTS: [Event; 10] = [
+    Event::OlderChunk,
     Event::OlderChunk,
     Event::OlderAnswer,
     Event::OwnChunk,
     Event::OwnAnswer,
+    Event::Restart,
     Event::Restart,
     Event::RestartUnheard,
     Event::AnswersLost,
@@ -318,26 +321,28 @@ fn case(
                 Some((Late::Own { lost, .. }, place)) if place == round => {
                     anew = vec![(if lost { 'R' } else { 'r' }, 0)];
                 }
-                Some((Late::Drawn(_), _)) if draws.below(3) == 0 => {
-                    match EVENTS[draws.below(EVENTS.len())] {
-                        Event::OlderChunk => anew = vec![('c', draws.below(chunks.len()))],
-                        Event::OlderAnswer => {
-                            let answer = answers[draws.below(answers.len())].clone();
-                            leader.response(R2, FOLLOWER, answer).await;
+                Some((Late::Drawn(_), _)) if draws.below(4) == 0 => {
+                    for _ in 0..=draws.below(4) {
+                        match EVENTS[draws.below(EVENTS.len())] {
+                            Event::OlderChunk => anew.push(('c', draws.below(chunks.len()))),
+                            Event::OlderAnswer => {
+                                let answer = answers[draws.below(answers.len())].clone();
+                                leader.response(R2, FOLLOWER, answer).await;
+                            }
+                            Event::OwnChunk if !own_chunks.is_empty() => {
+                                let chunk = own_chunks[draws.below(own_chunks.len())].clone();
+                                receiver.chunk(R2, FOLLOWER, chunk).await;
+                            }
+                            Event::OwnAnswer if !own.is_empty() => {
+                                let answer = own[draws.below(own.len())].clone();
+                                leader.response(R2, FOLLOWER, answer).await;
+                            }
+                            Event::OwnChunk | Event::OwnAnswer => {}
+                            Event::Restart => anew.push(('r', 0)),
+                            Event::RestartUnheard => anew.push(('R', 0)),
+                            Event::AnswersLost => lost = true,
+                            Event::ChunksLost => chunks_lost = true,
                         }
-                        Event::OwnChunk if !own_chunks.is_empty() => {
-                            let chunk = own_chunks[draws.below(own_chunks.len())].clone();
-                            receiver.chunk(R2, FOLLOWER, chunk).await;
-                        }
-                        Event::OwnAnswer if !own.is_empty() => {
-                            let answer = own[draws.below(own.len())].clone();
-                            leader.response(R2, FOLLOWER, answer).await;
-                        }
-                        Event::OwnChunk | Event::OwnAnswer => {}
-                        Event::Restart => anew = vec![('r', 0)],
-                        Event::RestartUnheard => anew = vec![('R', 0)],
-                        Event::AnswersLost => lost = true,
-                        Event::ChunksLost => chunks_lost = true,
                     }
                 }
                 _ => {}
@@ -797,7 +802,7 @@ fn no_drawn_order_of_late_messages_and_restarts_installs_a_store_without_a_key()
     let moved = layouts.iter().find(|layout| layout.moved).expect("one");
     let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
     let mut lost_by_the_variant = 0;
-    for (bytes, seeds) in [(4096, 3000), (300, 1500)] {
+    for (bytes, seeds) in [(4096, 6000), (300, 1000)] {
         for variants in [NodeVariants::correct(), before] {
             let mut ends = Vec::new();
             for seed in 0..seeds {

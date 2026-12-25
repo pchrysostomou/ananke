@@ -624,6 +624,10 @@ pub enum NodeVariant {
     /// A snapshot stream does not say which take it is of, in its chunks or in the answers
     /// to them: the node before D-NNN. A chunk or an answer of an older take at the same
     /// index and term, late from the network, counts as one of the stream that runs.
+    ///
+    /// An assembly begins as it did then, too: with whatever chunk comes first, also one from
+    /// the middle of a file, and beside the files that a stream before it left in the staging
+    /// directory. With this variant on, a run is the run of the node before D-NNN.
     // D-NNN: a stream is known by its take as well.
     StreamOfNoTake,
 }

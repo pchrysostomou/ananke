@@ -1813,7 +1813,12 @@ impl<E: Environment> Task<E> {
         // the first write, so a crash on the way leaves files that the next open finds. Where
         // nothing can lie, no file operation is made. A chunk from the middle of a stream begins
         // no assembly: what came before it is gone, and the sender starts over at once.
-        let into = if begins { landing.stages_into() } else { None };
+        let as_before = self.variants.contains(NodeVariant::StreamOfNoTake);
+        let into = if begins && !as_before {
+            landing.stages_into()
+        } else {
+            None
+        };
         if let Some(dir) = into {
             let refused = if offset != 0 {
                 Some(StartOver::Identity)

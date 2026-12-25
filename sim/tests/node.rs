@@ -113,7 +113,7 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions
 /// changed is off as well: [`node_as_found`] for the node, [`raft_as_found`] for the cores that
 /// such a run takes, and [`ranges_as_found`] for its range set.
-// D-195, D-212, D-213, D-215, D-217, D-219, D-220
+// D-195, D-212, D-213, D-215, D-217, D-219, D-220, D-NNN
 fn as_found(node: NodeVariants) -> NodeVariants {
     node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
@@ -8278,16 +8278,27 @@ fn older_table(report: &raft::Report) -> Option<OlderTable> {
 /// that has ended and the one that the record names. Under the variant both count on, 127 and 128
 /// here, and the directory's own number stays 0. So the clean-up takes it for an old version.
 ///
+/// **D-NNN closed this way.** A node that starts anew empties the staging directory in front of the
+/// first chunk that it stages there, so the table of step 1 no longer waits for the stream of
+/// step 3. The pin runs its seed as it was found, on the node before D-NNN (`StreamOfNoTake`), and
+/// on the node as it stands no install of the run holds an older table, which is asserted.
+///
 /// **The pin was seed 3478** until D-221. There no other check failed the run. That run cannot be
 /// made any more: a node that holds a silent replica asks the range's leader about it since D-166,
 /// which moved the seed, and no variant takes the question out. On the node as it stands check 24
 /// compares installs on that seed and names none, which is asserted.
 // D-216
-// D-221: from seed 3478, on the node as it stands.
+// D-221: from seed 3478, on the node as it stood.
+// D-NNN: run as found; the situation asserted absent from the node as it stands.
 #[test]
 fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it() {
     const SEED: u64 = 1684;
-    let mut report = buggy(SEED, Variant::SharedSnapshotDir);
+    let mut report = raft::run_on_the_node(
+        SEED,
+        Variant::SharedSnapshotDir,
+        NodeVariants::of(&[NodeVariant::StreamOfNoTake]),
+        RangeVariants::correct(),
+    );
     let shape = older_table(&report)
         .unwrap_or_else(|| panic!("seed {SEED}: no install holds an older snapshot's table"));
     assert_eq!(
@@ -8334,12 +8345,16 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
         .check()
         .unwrap_or_else(|violation| panic!("the correct node fails seed {SEED}: {violation}"));
 
-    // The seed that was the pin: installs to compare, and none that check 24 names.
-    let moved = buggy(3478, Variant::SharedSnapshotDir);
-    assert!(!invariants::installs_compared(&moved.records).is_empty());
-    invariants::folded(&moved.records)
-        .verdict_of(Fold::InstalledState)
-        .unwrap_or_else(|violation| panic!("seed 3478 has such an install again: {violation}"));
+    // On the node as it stands, this seed, and the one that was the pin before it: installs to
+    // compare, and none that check 24 names.
+    for seed in [SEED, 3478] {
+        let moved = buggy(seed, Variant::SharedSnapshotDir);
+        assert!(!invariants::installs_compared(&moved.records).is_empty());
+        assert!(older_table(&moved).is_none(), "seed {seed} has the shape");
+        invariants::folded(&moved.records)
+            .verdict_of(Fold::InstalledState)
+            .unwrap_or_else(|violation| panic!("seed {seed} has such an install: {violation}"));
+    }
 }
 
 /// Seed 32 of the correct node (seed 105 until the Stage C integration): **a half is read
