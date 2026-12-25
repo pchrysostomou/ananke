@@ -312,3 +312,68 @@ fn the_time_stands_still_while_no_leader_can_answer() {
     let events = [begun, (1000, 0, down(1)), (1000, 0, blocked(1, 2))];
     assert_eq!(found_out(&events), IN_TIME);
 }
+
+/// The time stands still, too, while too few can vote. A node whose store was refused has no replica
+/// that votes, and one in quarantine votes for nobody until its node removes it. A record of that
+/// starts no time anew: a move begun at 10 ms, with the record at 1000 ms, is found 3011 ms later.
+#[test]
+fn the_time_stands_still_while_too_few_can_vote() {
+    const RUNS_ON: Option<u64> = Some(3011);
+    let refused = |server| TraceEvent::RaftRefused {
+        server,
+        reason: "its log has a hole".to_owned(),
+    };
+    let in_quarantine = |server, range| TraceEvent::RaftReseeded { server, range };
+    let silent = |server| in_quarantine(server, 6);
+    let down = |id| TraceEvent::NodeCrashed { node: node(id) };
+    let cases: [(&[TraceEvent], Option<u64>); 12] = [
+        (&[refused(1)], RUNS_ON),
+        (&[silent(1)], RUNS_ON),
+        (&[silent(1), silent(2)], None),
+        (&[refused(1), refused(2)], None),
+        (&[refused(1), silent(2)], None),
+        (&[silent(1), down(2)], None),
+        (&[in_quarantine(1, 7), in_quarantine(2, 7)], RUNS_ON),
+        // The voters that the move ends with are 1, 2 and 4.
+        (&[silent(2), refused(4)], None),
+        (&[silent(2), silent(4)], None),
+        (&[silent(3), refused(4)], RUNS_ON),
+        // A voter that cannot vote does not lead, so its links are no fault.
+        (&[blocked(1, 3)], None),
+        (&[silent(3), blocked(1, 3)], IN_TIME),
+    ];
+    for (records, found) in cases {
+        let mut events = vec![(10, OPERATOR, moved(Began))];
+        events.extend(records.iter().map(|event| (1000, 0, event.clone())));
+        assert_eq!(found_out(&events), found, "{records:?}");
+    }
+
+    // The operator's own node has a voter in quarantine, which is one of those that stay.
+    let events = [
+        (10, 1, moved(Began)),
+        (1000, 0, silent(1)),
+        (1000, 0, down(4)),
+    ];
+    assert_eq!(found_out(&events), None);
+
+    // The time runs again from when enough can vote: a node has removed the replica, or has made
+    // it on its new store.
+    let gone = TraceEvent::RangeRemoved {
+        range: 6,
+        generation: 5,
+        incarnation: 1,
+        cause: ananke_env::RangeRemovedCause::Collected,
+        kept: None,
+    };
+    let made = created(2, 6, b"a", b"z", 5, &[1, 2, 3]).event;
+    for (first, then) in [(silent(2), gone), (refused(2), made)] {
+        let events = [
+            (10, OPERATOR, moved(Began)),
+            (1000, 1, silent(1)),
+            (1000, 2, first),
+            (9000, 2, then.clone()),
+        ];
+        assert_eq!(found_out(&events[..3]), None, "before {then:?}");
+        assert_eq!(found_out(&events), IN_TIME, "after {then:?}");
+    }
+}

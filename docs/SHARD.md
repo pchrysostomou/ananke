@@ -1847,12 +1847,13 @@ within a bound, which asks nothing of a right half §5's second exception has le
 no possible majority (PROPOSED D-113 §6, #220; a voter quarantined under D-130's rule counted
 as unable to vote there beside a placeholder, D-142, and so a voter of the third or the fourth
 exception on a quarantined P, D-214 and D-211); a move the rebalancer began is traced
-done or abandoned within a bound: the operator's patience and ten maximum election timeouts.
-It runs from the last fault that came or went at a voter, at `d` or at the operator, and only
-while a majority of the voters and the operator are up and in contact. An operator that
-begins a move of a range has said how its last one there ended (D-NNN); a subsumed range is
-merged or unfrozen within a bound (each bound measured on the correct system before it is
-asserted, Q39).
+done or abandoned within a bound: the operator's patience and ten maximum election
+timeouts. It runs from the last fault that came or went at a voter, at `d` or at the
+operator, and only while the operator is in contact with a majority of the voters, each
+of them up and able to vote. One on a refused store or in quarantine is not. An operator
+that begins a move of a range has said how its last one there ended (D-NNN); a subsumed
+range is merged or unfrozen within a bound (each bound measured on the correct system
+before it is asserted, Q39).
 
 In the balance scenario, after the last `NodeAdded` or `NodeRemoved` plus a bound set
 from the worst gap measured on the correct system plus margin (Q30), every node's
