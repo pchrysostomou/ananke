@@ -8,11 +8,16 @@
 //! bound is the scenario's too, measured on the correct system before it is asserted (Q39).
 //!
 //! In a window each node's replicas and each node's leaders are within 10 % of their means, both
-//! edges included, after every record. The means are over the nodes that are registered, are not
-//! removed and have not lost their store: every replica on an engine that a re-seed built is
-//! quarantined, and all of them are to leave it. A removed node has neither replica nor leader.
+//! edges included, as it opens and after every record. The means are over the nodes that are
+//! registered, are not removed and have not lost their store: every replica on an engine that a
+//! re-seed built is quarantined, and all of them are to leave it. A removed node has neither
+//! replica nor leader. A cluster that has no replica at all, or no leader, has no mean to be near
+//! and is not balanced.
 //!
-//! A trace without a window passes, and the verdict does not say so. [`Balance::windows`] does.
+//! **What it does not see.** A trace without a window passes, and the verdict does not say so:
+//! [`Balance::windows`] does. A disk that was made slow is no fault here, since no record says
+//! that it is fast again. And a node that is registered once more after its removal is still a
+//! removed node: the check takes the later `NodeAdded` for a copy of the first, and fails.
 // D-MMM
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,7 +44,8 @@ pub struct Window {
     pub after: After,
     /// When it opened.
     pub opened: Instant,
-    /// How many states of the cluster were judged in it.
+    /// How often the cluster was judged in it: once as it opened, unless a record came at that
+    /// very instant, and after each record since.
     pub judged: usize,
 }
 
@@ -96,7 +102,10 @@ pub struct Balance {
     open: bool,
     windows: Vec<Window>,
     /// The time of the last record.
-    last: Instant,
+    last: Option<Instant>,
+    /// Whether a node, a replica or an office has changed since the cluster was last judged. The
+    /// verdict on it is the same as long as none has.
+    stale: bool,
     violation: Option<String>,
 }
 
@@ -126,7 +135,8 @@ impl Balance {
             calm: Instant::from_nanos(0),
             open: false,
             windows: Vec::new(),
-            last: Instant::from_nanos(0),
+            last: None,
+            stale: true,
             violation: None,
         }
     }
@@ -136,21 +146,13 @@ impl Balance {
         if self.violation.is_some() {
             return;
         }
-        self.pass_instants(record.at);
-        // What stood when the window opened is judged too, though no record says so then.
-        if let Some(opens) = self.opens()
-            && !self.open
-            && opens < record.at
-        {
-            self.judge(opens);
-        }
+        self.go_on_to(record.at);
         self.fold(record);
         if self.opens().is_some_and(|opens| opens <= record.at) {
             self.judge(record.at);
         } else {
             self.open = false;
         }
-        self.last = record.at;
     }
 
     /// Folds records in order.
@@ -184,18 +186,34 @@ impl Balance {
         changed.max(self.calm).checked_add(self.bound)
     }
 
-    /// Takes the instants that a window follows and that have come by `now` as changes.
-    fn pass_instants(&mut self, now: Instant) {
-        let last = self.last;
-        let passed = self.after.iter().filter_map(|after| match after {
-            After::Instant(at) if *at <= now && (*at > last || self.change.is_none()) => Some(*at),
+    /// Goes on from the last record to `now`. The instants on the way that a window follows are
+    /// changes as they come.
+    fn go_on_to(&mut self, now: Instant) {
+        let last = self.last.replace(now);
+        let came = self.after.iter().filter_map(|after| match after {
+            After::Instant(at) if *at <= now && last.is_none_or(|last| *at > last) => Some(*at),
             _ => None,
         });
-        if let Some(at) = passed.max() {
+        let mut came: Vec<Instant> = came.collect();
+        came.sort_unstable();
+        for at in came {
+            self.open_before(at);
             self.changed(After::Instant(at), at);
+        }
+        self.open_before(now);
+    }
+
+    /// Judges what stands as a window opens, if one opens before `now`. No record says so then.
+    fn open_before(&mut self, now: Instant) {
+        if let Some(opens) = self.opens()
+            && !self.open
+            && opens < now
+        {
+            self.judge(opens);
         }
     }
 
+    /// A window follows `what` if the scenario named it. Otherwise none does until the next change.
     fn changed(&mut self, what: After, at: Instant) {
         self.open = false;
         self.change = self.after.contains(&what).then_some((what, at));
@@ -212,15 +230,26 @@ impl Balance {
     }
 
     fn node(&mut self, id: u64) -> &mut Node {
+        self.stale = true;
         self.nodes.entry(id).or_default()
     }
 
-    /// Ends the offices of `server`: all of them, or the one of `range`.
-    fn leaves_office(&mut self, server: u64, range: Option<u64>) {
-        for (of, office) in &mut self.offices {
-            if office.server == server && range.is_none_or(|range| range == *of) {
-                office.ended = true;
-            }
+    /// Ends the office of `range`, if `server` has it.
+    fn stands_down(&mut self, server: u64, range: u64) {
+        if let Some(office) = self.offices.get_mut(&range)
+            && office.server == server
+        {
+            office.ended = true;
+            self.stale = true;
+        }
+    }
+
+    /// Ends every office of `server`.
+    fn leaves_office(&mut self, server: u64) {
+        self.stale = true;
+        let offices = self.offices.values_mut();
+        for office in offices.filter(|office| office.server == server) {
+            office.ended = true;
         }
     }
 
@@ -249,7 +278,7 @@ impl Balance {
             TraceEvent::RangeRemoved { range, .. } => {
                 if let Some(on) = on {
                     self.node(on).replicas.remove(range);
-                    self.leaves_office(on, Some(*range));
+                    self.stands_down(on, *range);
                 }
             }
             // A start names every replica that the node has. A crash can cut the record of a
@@ -263,7 +292,7 @@ impl Balance {
                 let node = self.node(*server);
                 node.reseeded = true;
                 node.replicas.clear();
-                self.leaves_office(*server, None);
+                self.leaves_office(*server);
             }
             TraceEvent::RaftReseeded { server, .. } => self.node(*server).reseeded = true,
             TraceEvent::RaftLeader {
@@ -280,6 +309,7 @@ impl Balance {
                         ended: false,
                     };
                     self.offices.insert(*range, office);
+                    self.stale = true;
                 }
             }
             TraceEvent::RaftTerm {
@@ -287,14 +317,13 @@ impl Balance {
                 range,
                 role,
                 ..
-            } if *role != "leader" => self.leaves_office(*server, Some(*range)),
-            TraceEvent::RaftRecovered { server, range, .. } => {
-                self.leaves_office(*server, Some(*range));
-            }
+            } if *role != "leader" => self.stands_down(*server, *range),
+            TraceEvent::RaftRecovered { server, range, .. } => self.stands_down(*server, *range),
             TraceEvent::NodeCrashed { node } => {
                 let id = u64::from(node.get());
-                self.leaves_office(id, None);
-                self.faults.remove(&Fault::Paused(*node));
+                self.leaves_office(id);
+                // A pause ends with the process that stood still.
+                self.ends(Fault::Paused(*node), at);
                 // A removed node that has nothing left stops for good, and nobody misses it.
                 let held = self.node(id);
                 if !held.removed || !held.replicas.is_empty() {
@@ -318,7 +347,7 @@ impl Balance {
 
     /// Judges the cluster as it stands at `at`, in the window after the latest change.
     fn judge(&mut self, at: Instant) {
-        let Some((after, _)) = self.change else {
+        let Some((after, _)) = self.change.filter(|_| self.violation.is_none()) else {
             return;
         };
         if !std::mem::replace(&mut self.open, true) {
@@ -331,12 +360,11 @@ impl Balance {
         if let Some(window) = self.windows.last_mut() {
             window.judged += 1;
         }
-        self.violation = self.unbalanced().map(|what| {
-            format!(
-                "balance: {what}, at {at:?}, more than {:?} after {after:?}",
-                self.bound
-            )
-        });
+        if std::mem::take(&mut self.stale) {
+            let found = self.unbalanced();
+            self.violation = found
+                .map(|what| format!("balance: {what}, at {at:?}, in the window after {after:?}"));
+        }
     }
 
     /// What is outside the band, if anything is.
@@ -354,6 +382,11 @@ impl Balance {
         let nodes = loads.len() as u64;
         for (which, what) in ["replicas", "leaders"].into_iter().enumerate() {
             let total = loads.iter().map(|(_, load)| load[which]).sum();
+            if total == 0 {
+                return Some(format!(
+                    "there are no {what} on the {nodes} nodes that count"
+                ));
+            }
             for (id, load) in &loads {
                 if !within_a_tenth(load[which], total, nodes) {
                     return Some(format!(
@@ -379,3 +412,6 @@ const fn within_a_tenth(count: u64, total: u64, nodes: u64) -> bool {
     let scaled = 10 * count * nodes;
     9 * total <= scaled && scaled <= 11 * total
 }
+
+#[cfg(test)]
+mod tests;
