@@ -203,10 +203,10 @@ pub(crate) enum MoveResult {
     Finished(RebalancePhase),
     Ineligible,
     /// The destination still holds a replica.
-    // D-NNN
+    // D-234
     Occupied,
     /// The range's leader has another descriptor.
-    // D-NNN
+    // D-234
     Changed,
 }
 

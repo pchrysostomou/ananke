@@ -22,7 +22,7 @@ const LEADER_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long an operator may take to say how its move ended, once nothing keeps the range's leader
 /// from it: its own patience, and the time that the range may take to have a leader.
-// D-NNN
+// D-234
 pub const MOVE_BOUND: Duration = PATIENCE.saturating_add(LEADER_AGAIN);
 
 /// A move that was begun, and that its operator has not said the end of.

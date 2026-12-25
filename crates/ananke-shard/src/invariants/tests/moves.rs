@@ -1,4 +1,4 @@
-//! §8's bound on a move, on traces written by hand (D-NNN).
+//! §8's bound on a move, on traces written by hand (D-234).
 //!
 //! Range 6 has the voters 1, 2 and 3. Node 9 is an operator, and moves it from node 3 to node 4.
 
@@ -373,6 +373,7 @@ fn the_time_stands_still_while_too_few_can_vote() {
         applied: 1,
         last_index: 1,
         incarnation: 1,
+        state: ananke_env::RecoveredAs::Neither,
     };
     let cases: [(&[TraceEvent], TraceEvent); 4] = [
         (&[refused(2)], made.clone()),
@@ -433,4 +434,38 @@ fn the_time_stands_still_while_a_destination_that_may_lead_is_not_heard() {
         (9000, 0, healed(4, OPERATOR)),
     ];
     assert_eq!(found_out(&events), IN_TIME, "from when it is heard again");
+}
+
+/// The simulator's crash of a node that stands still says no word of the pause's end, so the time
+/// runs again once the node has started anew.
+#[test]
+fn a_crash_ends_a_pause() {
+    let on = node(OPERATOR);
+    let events = [
+        (10, OPERATOR, moved(Began)),
+        (500, 0, TraceEvent::NodePaused { node: on }),
+        (1000, 0, TraceEvent::NodeCrashed { node: on }),
+        (9000, 0, TraceEvent::NodeRestarted { node: on }),
+    ];
+    assert_eq!(found_out(&events), IN_TIME);
+}
+
+/// A node that lags traces an old descriptor late. The voters are those of the highest generation:
+/// here 1, 2 and 4, and with two of them down no leader is there to ask.
+#[test]
+fn a_descriptor_that_is_traced_late_names_no_voter() {
+    let begun = TraceEvent::RebalanceMove {
+        range: 6,
+        from: 4,
+        to: 5,
+        phase: Began,
+    };
+    let events = [
+        (1, 4, created(4, 6, b"a", b"z", 6, &[1, 2, 4]).event),
+        (2, 3, created(3, 6, b"a", b"z", 5, &[1, 2, 3]).event),
+        (10, OPERATOR, begun),
+        (1000, 4, TraceEvent::NodeCrashed { node: node(4) }),
+        (1000, 1, TraceEvent::NodeCrashed { node: node(1) }),
+    ];
+    assert_eq!(found_out(&events), None);
 }

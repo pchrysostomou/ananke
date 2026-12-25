@@ -67,7 +67,7 @@ fn correct<T: Send>(
 /// checks had that can have nothing to judge: check 13, and the range layer's. So is how long the
 /// nodes that a change left out kept their replicas.
 // D-216
-// D-NNN: how long.
+// D-234: how long.
 fn correct_by<T: Send>(
     shape: Shape,
     holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,

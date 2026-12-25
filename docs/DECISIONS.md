@@ -646,6 +646,9 @@ is not a stop either, and needs no head to justify it: the order segments are cr
 is what proves the earlier copies stale. Monotone segment numbers, decided here so the
 oracle could tell two files apart, are what make that argument available to the reader.
 
+**Amended by D-233.** A start compares each table with its entry in the manifest as well, and drops
+one that differs as it drops a corrupt one.
+
 ---
 
 ## D-023 — Versions in the memtable and the tables, snapshots, one merge for reads and compaction, and leveled compaction
@@ -30702,6 +30705,11 @@ The forty membership traces for seeds 0 through 19 on both cluster types
 remain identical to D-160's. The collection path and retry after a learner
 has already installed a snapshot remain to be exercised.
 
+**Amended by D-234.** A refusal at the beginning says what helps. `Occupied` says that the
+destination still holds a replica, so ask later. `Changed` says that the descriptor is an old one,
+so read it again. `Ineligible` is left for a move that the range cannot make and for a destination
+that is draining.
+
 ---
 
 ## D-164 — Check learner catch-up against the replayed log (SHARD.md §8, check 13)
@@ -36338,6 +36346,10 @@ exempt to the end of the run, one that ended however long it lasted, and a relea
 **Amended by D-227.** The longest correct hold that was seen is 246 ms and not 206. A hold that its
 node writes down only at its end can pass. The second reading takes from the check whether a replica
 runs, leads or may stand.
+
+**Amended by D-234.** The ten maximum election timeouts are measured: more than half of 7,176
+replicas were deleted 2.04 s to 2.17 s after their range had left them. The timeouts stay as they
+are.
 
 ---
 
@@ -44345,6 +44357,9 @@ answer sends back in one place, where it did so in several.
 - Two builds in one cluster, and a file of 2^40 bytes, are by reading. The crash while a directory is emptied is
   a test that deletes the first files itself.
 
+**Amended by D-233.** An install refuses a staged table that is not the one its manifest names. So
+where a stream does not say its take, the older table is refused, and no key is lost by it.
+
 ---
 
 ## D-227 — What D-166 says of its longest hold, of a hold written down late and of its second reading is put right, and four parts of its excuse have tests (`sim/raft.rs`; #390; amends D-166; decided under the owner's delegation)
@@ -45037,6 +45052,12 @@ passes without it, whatever the other two are
 - `collection-held-success` stays as it is on all 1,000 seeds, which is what decided the form of rule 3.
 - No run moved in which the rule had not acted.
 
+The review added that a leader keeps the number of every store that has answered in a round, not of the last
+one alone. The families that this can touch ran again: the nine that re-seed a server or refuse a read, at
+250 seeds, and at 1,000 the nine that step the cores and `collection-held-success`
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51852005933)). All 12,250 runs with the three
+variants on are the ones from before. The counts above of the harnesses that step the cores are the same.
+
 *Rule 1, five runs followed* (the sharded sweep, seeds 0, 1, 2, 250 and 251). In each the first record
 that differs is a read that the leader serves in the step in which a follower rejected its append. As
 found, the leader goes on in that step and serves the read later. *Rule 3, five seeds of the walks
@@ -45224,11 +45245,9 @@ entries from the same six values, so a store of theirs opens as before.
 
 **2. What it costs.** No read. `SstReader::verify` already read every block of every table at a start
 (D-022). It now returns what it read. That is a look at the last eight bytes of each key, and for each
-table two keys decoded and six comparisons. The storage sweeps' runs are the same, byte for byte, with the comparison and without it: 9,000 runs of 1,000 seeds,
-of the correct engine on five schedules and of four broken ones
-([before](https://github.com/pchrysostomou/ananke/actions/runs/51838433182),
-[now](https://github.com/pchrysostomou/ananke/actions/runs/51838445816)). In none of them was a table dropped for
-its entry.
+table two keys decoded and six comparisons. The storage sweeps' runs are the same, byte for byte, with the
+comparison and without it: 9,000 runs of 1,000 seeds, of the correct engine on five schedules and of four
+broken ones ([before](https://github.com/pchrysostomou/ananke/actions/runs/51838433182), [now](https://github.com/pchrysostomou/ananke/actions/runs/51838445816)). In none of them was a table dropped for its entry.
 
 **3. Each place that takes a table for an entry.**
 
@@ -45268,6 +45287,11 @@ In the first two the test itself compares the staged files with the leader's two
 that an older table is there. `raft::run_on_engine` gives the servers of a simulated cluster their engine's
 variant. No seed draws it, and every other run has the correct engine.
 
+D-226's test of a node that has only a placeholder runs the correct node over the engine of before as well. Over
+the engine as it stands a staged older table would be refused, the stream would start again, and the test would
+pass without the rule that it holds. With that rule broken, in either of its two places, it fails
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51853034389)).
+
 **The sweeps of the two broken servers**, 1,000 seeds each,
 [before](https://github.com/pchrysostomou/ananke/actions/runs/51843367516) and
 [now](https://github.com/pchrysostomou/ananke/actions/runs/51843384719). With one group nothing moves: under
@@ -45299,12 +45323,13 @@ broken by hand. Each one fails the tests that the table names for it.
 manifest's format, and the six fields are there already. An open that refuses the store at once would be a second
 way to treat the same loss: whether a store with lost writes may run is the caller's choice (D-044).
 
-**Not covered.** Two intact tables that agree in all six fields and differ in a value between are not told apart.
-The level is not compared, since the file does not say it. A file that is exchanged while the engine runs is found
-at the next open. A wrong table is found and not repaired. No storage sweep shows the broken engine, because no
-run of theirs was seen to put one table in another's place. A refused install says only that the stream was
-unusable, as for a torn one, and a server with one group traces nothing. So a sweep in which a node stages a wrong
-table passes. Only the tests of `install/tests/takes.rs` ask that the correct node stages none.
+**Not covered.** Two intact tables that agree in all six fields and differ in a value between are not told
+apart. The level is not compared, since the file does not say it. A file that is exchanged while the engine runs
+is found at the next open. A wrong table is found and not repaired. No storage sweep shows the broken engine,
+because no run of theirs was seen to put one table in another's place. A refused install says only that the
+stream was unusable, as for a torn one, and a server with one group traces nothing. So a sweep in which a node
+stages a wrong table passes (#398). Only the tests of `install/tests/takes.rs` ask that the correct node stages
+none.
 
 **Sentences that changed.** docs/SPEC.md §2.4 said nothing of a start; its last point is new. docs/RAFT.md §1 said
 that the receiver "verifies every staged table with the engine's own checks and the staged snapshot record against the
@@ -45313,7 +45338,7 @@ staged snapshot record against the stream's identity".
 
 ---
 
-## D-NNN — A move that comes to nothing is said so within a bound and is begun again: `MoveNeverRetried`, the bound on a move, and two times that Q39 wants measured (SHARD.md §7, §8, §10, §12; Stage D; follows D-163, D-166, D-168 and D-211; decided under the owner's delegation)
+## D-234 — A move that comes to nothing is said so within a bound and is begun again: `MoveNeverRetried`, the bound on a move, and two times that Q39 wants measured (SHARD.md §7, §8, §10, §12; Stage D; follows D-163, D-166, D-168 and D-211; decided under the owner's delegation)
 
 Decided under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
@@ -45356,11 +45381,13 @@ fault that came or went at a voter of the range, at the destination or at the op
 while the operator is down, while no majority of the voters is up, or none of the voters that the move
 ends with, and while a link among those that are up is blocked, limited or held. The destination may lead
 once the change is made. So the time stands still, too, while its link to the operator has such a fault
-and a voter that stays is in contact with it. A destination that is cut off from all of those leads
-nobody, and the operator has to say that the move came to nothing. All of this is read off the simulator's
-records of crashes, pauses, partitions and links. A node's word that it leads is not asked, since a node
-that says so wrongly would excuse the operator. The range's voters are read from its descriptors, for the
-trace has them nowhere else.
+and a voter that stays is in contact with it. The fold does not ask whether the change is made. A
+destination that never held a replica counts too. So while that link stays cut, an operator that says
+nothing is not named, though the leader among the old voters answers it. A destination that is cut off from
+all of the voters that stay leads nobody, and the operator has to say that the move came to nothing. All of
+this is read off the simulator's records of crashes, pauses, partitions and links. A node's word that it
+leads is not asked, since a node that says so wrongly would excuse the operator. The range's voters are read
+from its descriptors, for the trace has them nowhere else.
 
 **Who counts as up.** A voter that can vote. A node whose store was refused has lost what its replicas
 promised, so they vote for nobody again: each is in quarantine until its node removes it (D-042, D-109,
@@ -45419,17 +45446,25 @@ At 1,000 seeds, the collection sweep at 100 for each of its shapes (run 51847662
 
 | what | figure |
 |---|---|
-| what the operator took of its bound of 4 s, the first move and the second | 1.42 s at the median, 1.54 s at most |
+| what the operator took of its bound of 4 s, in this scenario | 1.42 s at the median, 1.54 s at most |
+| the same in every other scenario with a move | 1.83 s at most, a move given up in `sim/collection.rs` |
 | how far the first move had come at the crash | before the first chunk on 334 seeds, in the middle on 333, installed on 333 |
 | the seeds on which it had left node 4 a replica | 0, 191 and 333 of these |
 | `Occupied` on those 524 seeds | up to 6 times, for 250 ms at the median and 396 ms at most |
 | the hold of 200 ms in shape (a) (Q39) | the write that needs the stayer is answered 38 ms after its crash at the median, 76 ms at most |
-| from the commit of a configuration without a node to its deletion of the replica (Q39) | 5,176 replicas; 2.04 s to 2.17 s for 3,902 of them |
+| from the commit of a configuration without a node to its deletion of the replica (Q39) | 7,176 replicas; 2.04 s to 2.17 s for 3,902 of them |
 
-The ten maximum election timeouts, 2 s, are nearly all of that last time. Five of the 38 rows are longer.
-Two are of a node that was fed or had not applied for a while: 2.24 s and 2.44 s at the median, 2.49 s at
-most. In shape (b) and in the two collection shapes that let go in the switch, the node asks a second time
-after ten timeouts more: 4.11 s to 4.31 s at the median, 4.37 s at most.
+The ten maximum election timeouts, 2 s, are nearly all of that last time. The other rows:
+
+- A node that was fed or had not applied for a while: 2.24 s and 2.44 s at the median, 2.49 s at most.
+- Shape (b), and the two collection shapes that let go in the switch: the node asks a second time after ten
+  timeouts more. 4.11 s to 4.31 s at the median, 4.37 s at most.
+- Shape (c), where the node that goes was cut off before the commit: 1.83 s at the median, 1.87 s at most.
+  Its silence began before the commit did.
+- Shape (c), where it was not: 2.50 s at the median, 2.76 s at most. Why it takes half a second more was not
+  looked into.
+
+No leader refused a node's question before a deletion in any of these runs.
 
 The new row of the shard table costs 2,190 cpu s by its own weighing (run 51848985720; D-206).
 
@@ -45468,13 +45503,17 @@ The new row of the shard table costs 2,190 cpu s by its own weighing (run 518489
 | an operator says how its last move ended before it begins another of the range | `an_operator_says_how_its_move_ended_before_it_begins_another_of_the_range` | no such rule; any operator's move counts; a move of any range counts |
 | each move needs a word of its own | `each_move_that_was_begun_needs_a_word_of_its_own` | (the end goes by the range alone) |
 | the time runs from the last fault that touched the move | `the_time_runs_from_the_last_fault_that_touched_the_move` | a fault does not start it anew; any fault does |
+| a crash ends a pause: the time runs again when the node is back | `a_crash_ends_a_pause` | a crash leaves the pause standing |
+| the voters are those of the highest generation, whatever is traced last | `a_descriptor_that_is_traced_late_names_no_voter` | the last descriptor counts |
 | it stands still while no leader can answer | `the_time_stands_still_while_no_leader_can_answer` | it never does; the voters that the move ends with are not asked |
 | it stands still while too few can vote, and a record of that starts no time anew | `the_time_stands_still_while_too_few_can_vote` | a node with a refused store votes; a replica in quarantine votes; a replica that was removed votes; the operator's own voter counts whatever it is; such a record starts the time anew |
 | it stands still while a destination that may lead is not heard | `the_time_stands_still_while_a_destination_that_may_lead_is_not_heard` | the destination's link is not asked; one that no voter can follow counts too |
 | the checker asks the bound, the verdict of the scenario has both layers | `a_retried_moves_check_asks_both_layers_and_the_bound` | the checker does not feed the bound |
 | the scenario is what it says | `a_run_that_lacks_a_part_says_which` | the leader crashes after the joint entry |
+| a file of the snapshot comes in parts, so that the stage in the middle is one | the scenario's sweep | each file goes in one chunk |
+| the operator is told `Occupied` on each seed on which the first move left a replica, and on no other | the scenario's sweep | a held replica is answered `Changed`; it is no refusal |
 | the move is given up, begun again and done on every seed; `MoveNeverRetried` is caught by the bound alone on every seed of a tenth | `a_move_whose_leader_crashed_is_given_up_and_begun_again` | the variant is without effect |
-| `Occupied`, `Changed` and `Ineligible` | `the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal` | a held replica is no refusal; it is said before the leader's word |
+| `Occupied`, `Changed` and `Ineligible` | `the_operator_abandons_a_lost_change_and_retries_one_replica_after_the_heal` | a held replica is no refusal; it is said before the leader's word; the descriptor is compared by its voters alone |
 
 ### What changed in SHARD.md
 

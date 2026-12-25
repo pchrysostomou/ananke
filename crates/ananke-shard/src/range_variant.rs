@@ -28,7 +28,7 @@
 //!   [`RangeVariant::PlaceholderAcknowledges`] (the same, D-170),
 //!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110),
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168),
-//!   [`RangeVariant::MoveNeverRetried`] (the same, D-NNN),
+//!   [`RangeVariant::MoveNeverRetried`] (the same, D-234),
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
 //!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166),
 //!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
@@ -98,7 +98,7 @@
 // D-228: `SplitCreatesRightOnNonVoter`, §10's variant for a split on a learner.
 // D-229: `GcBeforeRemovalCommitted`, §10's variant for what a collection rests on.
 // D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
-// D-NNN: `MoveNeverRetried`, §10's variant for a move that came to nothing.
+// D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
 
 use std::fmt;
 
@@ -439,7 +439,7 @@ pub enum RangeVariant {
     /// voters are still there it traces the move `abandoned`, and may begin it again. This one
     /// traces nothing, so the move counts as in flight for ever, and nobody begins another. The
     /// bound of §8 on a move sees it. The bug is the rebalancer's, so no node reads it.
-    // D-NNN
+    // D-234
     MoveNeverRetried,
     /// A node drops an answer that it has no route for, as before D-230, but for a placeholder's
     /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
@@ -565,7 +565,7 @@ impl RangeVariant {
             RangeVariant::SplitNotAtomicWithDescriptor => 1 << 35,
             // D-228
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 23,
-            // D-NNN
+            // D-234
             RangeVariant::MoveNeverRetried => 1 << 36,
         }
     }
@@ -795,7 +795,7 @@ mod tests {
         // leader's answer to a collector, D-211's three, for what that answer rests on
         // and for how the node comes back, D-167's one for the deletion itself, D-181's one
         // for a split's batch, D-228's one for a split on a learner, D-229's one for a
-        // deletion on an entry that has not committed, and D-NNN's one for a move that came to
+        // deletion on an entry that has not committed, and D-234's one for a move that came to
         // nothing, all of them §10's; and the two instruments
         // PROPOSED D-108 moved here from the node's set, D-113's one for D-092's refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED

@@ -468,10 +468,10 @@ pub enum Moved {
     /// The driver found the source, the destination or the descriptor ineligible.
     Ineligible,
     /// The destination still held a replica.
-    // D-NNN
+    // D-234
     Occupied,
     /// The range's leader had another descriptor.
-    // D-NNN
+    // D-234
     Changed,
     /// The driver could not reach what it had to read.
     Unavailable,
