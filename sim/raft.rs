@@ -3889,6 +3889,9 @@ struct Electorate {
     live: bool,
     /// The voters that could neither be elected nor help elect.
     impaired: BTreeSet<u64>,
+    /// Why each of them could not.
+    // D-NNN
+    why: BTreeMap<u64, &'static str>,
     /// Whether its able servers state different voters, so that their logs were compared.
     // D-166: a report says what the rule had to judge.
     disputed: bool,
@@ -4320,6 +4323,19 @@ impl Report {
             .collect()
     }
 
+    /// The ranges that the checks about time ask nothing of, since
+    /// [`Report::ranges_with_a_majority_up`] does not name them, each with the voters that could
+    /// not help elect and the reason of each. A figure, which no check reads.
+    // D-NNN
+    #[must_use]
+    pub fn ranges_excused(&self) -> BTreeMap<u64, BTreeMap<u64, &'static str>> {
+        self.electorates()
+            .into_iter()
+            .filter(|(_, electorate)| !electorate.live)
+            .map(|(range, electorate)| (range, electorate.why))
+            .collect()
+    }
+
     /// Per range of the run, the majority rule's answer ([`Report::ranges_with_a_majority_up`],
     /// which argues it) and the voters it found unable ([`Report::impaired_voters`]).
     fn electorates(&self) -> BTreeMap<u64, Electorate> {
@@ -4442,6 +4458,20 @@ impl Report {
                 || quarantined.contains(&replica)
                 || removed.contains(&replica))
         };
+        // The first reason that holds, for a figure and for no verdict.
+        // D-NNN
+        let unable = |range: u64, server: u64| {
+            let replica = (range, server);
+            if down.contains(&replica) {
+                "refused"
+            } else if quarantined.contains(&replica) {
+                "quarantined"
+            } else if removed.contains(&replica) {
+                "removed"
+            } else {
+                "nothing of it on a re-seeded engine"
+            }
+        };
         // The voters a server that has stated none is read under: the latest descriptor's,
         // and the cluster's where the trace holds no descriptor, as one group's does not.
         let unstated = |range: u64| {
@@ -4500,9 +4530,14 @@ impl Report {
                 let mut impaired =
                     first.map_or_else(|| unstated(range).all(), |(_, voters)| voters.all());
                 impaired.retain(|&voter| !able(range, voter));
+                let why = impaired
+                    .iter()
+                    .map(|&voter| (voter, unable(range, voter)))
+                    .collect();
                 let electorate = Electorate {
                     live,
                     impaired,
+                    why,
                     disputed: disputed.contains(&range),
                 };
                 (range, electorate)
@@ -19406,7 +19441,13 @@ pub(crate) mod run_end {
             NodeVariants::correct(),
             RangeVariants::correct(),
         );
-        let mut sharded = crate::shard::run(0);
+        // Without moves: seed 0 is a single seed here, and its run is the one it was written on.
+        let mut sharded = crate::shard::run_without_moves(
+            0,
+            Variants::default(),
+            NodeVariants::correct(),
+            RangeVariants::correct(),
+        );
         assert_eq!(node.check(), Ok(()));
         assert_eq!(sharded.check(), Ok(()));
         let records = sharded.checked.records.clone();

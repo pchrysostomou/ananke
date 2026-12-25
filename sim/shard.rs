@@ -5,10 +5,10 @@
 //! **The cluster.** Nodes 1 to 3 are the bootstrap nodes (SHARD.md §2; Q7, Q9, Q32):
 //! each writes the initial state from configuration in one synced batch — ranges 0, 1
 //! and 2, range 2 over the whole user keyspace the clients write, `[k, l)` — and every
-//! range is on those three. Nodes 4 and 5 join and hold nothing: no leader of this stage
-//! sends them anything, so they never hold even a placeholder (Q22), and the sweep
-//! asserts that on every seed. They are there for Stage D's moves, and until then they
-//! answer every request with a `RangeMismatch` that names nothing (§3), and a client that
+//! range starts on those three. Nodes 4 and 5 join and hold nothing but what a move brings:
+//! the range that it moved, and what a split cuts from that one while they are its voters. The
+//! sweep asserts it on every seed ([`moves::placements`]). A node with no replica of a range
+//! answers a request for it with a `RangeMismatch` that names nothing (§3), and a client that
 //! tries one passes it over for the cached voters, then every other server (D-195).
 //!
 //! **The driver** (SHARD.md §10; Q18), on stream `shard`, draws its actions before the
@@ -23,6 +23,10 @@
 //!   draw (D-104);
 //! - a **leadership transfer** (`Command::Transfer`, thesis §3.10) of any range, the two
 //!   system ranges included, to one of its other voters.
+//!
+//! **The moves** (SHARD.md §7; §12, Stage D), on stream `shard-moves`: one on every seed that
+//! draws a shape, of one replica of a user range onto node 4 or 5 ([`moves`]). A pinned seed runs
+//! the schedule on which it was found, without them ([`Schedule::without_moves`]).
 //!
 //! **The workload's shapes** (SHARD.md §10, §12's Stage C; D-131), each aimed at the
 //! window one of §10's variants breaks and each drawn from the seed, so a shape is a schedule
@@ -64,9 +68,7 @@
 //!
 //! **The checks** ([`Report::check`]): the raft sweep's, over this run's trace
 //! (`raft::Report::over_a_run`) — checks 1 to 4 keyed by range; the range layer's folds,
-//! checks 7 to 10 and 14 to 25 — 14, 15 and 21 to 23 judge moves and removals, and this sweep
-//! draws none yet (D-168); 25 judges nothing where every node's file names every node, as
-//! here — in one incremental checker that stops the run at its first
+//! checks 7 to 10 and 14 to 25, and the bound on a move — in one incremental checker that stops the run at its first
 //! violation and again over the whole trace (D-046); linearizability of
 //! every key across every split (§9), which with the drifting clocks is check 6, lease
 //! safety under drift, as Phase 2 built it; pre-vote's property per (range, server);
@@ -76,11 +78,14 @@
 //! sweep's own: the meta convergence bound (§8), less the right halves the owner's ruling of
 //! 2026-11-09 excuses from it and from nothing else (#220), a replica quarantined under D-130
 //! counting there as a voter that cannot vote by the owner's ruling of 2026-11-15 (D-142), the
-//! shape (nodes 4 and 5 hold nothing; every bootstrap node created ranges 0, 1 and 2), and
+//! shape (nodes 4 and 5 hold what moves brought; every bootstrap node created ranges 0, 1 and 2), and
 //! D-092's per-seed assertion wherever a split was refused for want of a range id. Check 19,
 //! the ranges tile the keyspace, is S7's and among the folds since the owner's ruling on
 //! D-093, its instrument `SplitLeavesGap` (PROPOSED D-140).
 // D-113: `sim/shard.rs`, Stage C's sharded sweep.
+// D-NNN: and the moves of Stage D.
+
+pub mod moves;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -115,10 +120,10 @@ use crate::raft::{
 };
 use crate::ranges::{DIR, FIRST_RANGE, ID_BLOCK, INBOX_BYTES, META_RANGE, REFILL_AT, ROOT_RANGE};
 
-/// The nodes: three bootstrap nodes and two that join and hold nothing (SHARD.md §2,
-/// §10; Q39).
+/// The nodes: three bootstrap nodes and two that join and hold what moves bring them
+/// (SHARD.md §2, §10; Q39).
 pub const NODES: u64 = 5;
-/// The bootstrap nodes, `1..=BOOTSTRAP`: every range's voters in this stage.
+/// The bootstrap nodes, `1..=BOOTSTRAP`: the voters of ranges 0 and 1, and range 2's first ones.
 pub const BOOTSTRAP: u64 = 3;
 /// The clients.
 pub const CLIENTS: u64 = 4;
@@ -375,6 +380,9 @@ pub struct Schedule {
     pub picks: Vec<u64>,
     /// The driver's actions, in time order, from stream `shard`.
     pub actions: Vec<Action>,
+    /// The moves, each drawn on a stream of its own.
+    // D-NNN
+    pub moves: Vec<moves::Move>,
     /// The quiet after the last fault and the driver's last admin: the liveness window.
     pub settle: Duration,
     /// Each node's clock rate error in parts per million, by node index.
@@ -390,15 +398,29 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// The schedule the sweep runs for `seed`: [`Schedule::shaped`] and, on every seed that
+    /// The schedule the sweep runs for `seed`: [`Schedule::without_moves`] and, on every seed that
+    /// draws its shapes, one move of a replica from stream `shard-moves` at an instant in the
+    /// faults' span. The one seed in [`PLAIN_ONE_IN`] that draws no shape moves nothing either.
+    // D-NNN: §12, Stage D's moves.
+    #[must_use]
+    pub fn draw(seed: u64) -> Self {
+        let mut schedule = Self::without_moves(seed);
+        if !Self::draws_no_shape(seed) {
+            moves::draw(seed, &mut schedule);
+        }
+        schedule
+    }
+
+    /// The schedule the sweep ran before it moved replicas: [`Schedule::shaped`] and, on every seed that
     /// draws its shapes, one [`Fault::MetaReorder`] from stream `meta-reorder` (D-031) in the
     /// first half of the faults, where a range can still split twice. On the one seed in
     /// [`PLAIN_ONE_IN`] that draws no shape it adds nothing, so that seed runs
     /// [`Schedule::plain`] as before. The driver's actions keep the times the plain schedule
-    /// gave them, against faults the arms may have moved later.
+    /// gave them, against faults the arms may have moved later. The pins found on it run it.
     // PROPOSED(D-135): §12, Stage C's `Fault::MetaReorder`.
+    // D-NNN: the name.
     #[must_use]
-    pub fn draw(seed: u64) -> Self {
+    pub fn without_moves(seed: u64) -> Self {
         let ms = |rng: &mut moirae_sched::Pcg32, lo: u64, hi: u64| {
             Duration::from_millis(lo + rng.below(hi - lo + 1))
         };
@@ -568,6 +590,7 @@ impl Schedule {
             gaps,
             picks,
             actions,
+            moves: Vec::new(),
             settle: election_max() * LIVENESS_TIMEOUTS + Duration::from_millis(200),
             drifts,
             skews,
@@ -892,6 +915,9 @@ pub struct DriverStats {
     pub transfers_asked: u64,
     /// Transfers answered done.
     pub transfers_done: u64,
+    /// What became of each drawn move, as its operator saw it, in the order in which they ended.
+    // D-NNN
+    pub moves: Vec<moves::Fate>,
     /// Admins still asking.
     pub outstanding: u64,
 }
@@ -1576,11 +1602,12 @@ fn node_id(id: u64) -> NodeId {
     NodeId::new(u32::try_from(id).expect("small"))
 }
 
-fn spawn(sim: &Sim, id: u64, variants: Variants, node: NodeVariants, range: RangeVariants) {
-    let env = sim.env(node_id(id));
+/// Starts node `config.id`.
+fn spawn(sim: &Sim, config: ServerConfig) {
+    let env = sim.env(node_id(config.id.0));
     let inner = env.clone();
     env.spawn("node", async move {
-        let _ = ananke_shard::server::run(inner, server_config(id, variants, node, range)).await;
+        let _ = ananke_shard::server::run(inner, config).await;
     });
 }
 
@@ -1606,6 +1633,8 @@ enum Step {
     MetaTransfer(usize),
     /// Fault `i`'s [`Fault::MetaReorder`] asks the third node to split the left half again.
     MetaSplit(usize),
+    /// The drawn move `i` fires.
+    Move(usize),
 }
 
 /// What a shape resolved to when it fired, as a split's [`Load`] and a restart arm do not
@@ -1694,6 +1723,25 @@ pub fn run(seed: u64) -> Report {
         Variants::default(),
         NodeVariants::correct(),
         RangeVariants::correct(),
+    )
+}
+
+/// [`run_of`] on the schedule that moves nothing ([`Schedule::without_moves`]): what a seed that
+/// was pinned before the sweep moved replicas runs.
+// D-NNN
+#[must_use]
+pub fn run_without_moves(
+    seed: u64,
+    variants: impl Into<Variants>,
+    node_variants: NodeVariants,
+    range_variants: RangeVariants,
+) -> Report {
+    run_with(
+        seed,
+        Schedule::without_moves(seed),
+        variants.into(),
+        node_variants,
+        range_variants,
     )
 }
 
@@ -1786,8 +1834,16 @@ fn run_watched(
         .collect();
     let clients: Vec<NodeId> = (0..CLIENTS).map(|_| sim.add_node()).collect();
     let admin = sim.add_node();
+    let config_of = |id| {
+        let config = server_config(id, variants, node_variants, range_variants);
+        if schedule.moves.is_empty() {
+            config
+        } else {
+            moves::without_joiners(config)
+        }
+    };
     for id in 1..=NODES {
-        spawn(&sim, id, variants, node_variants, range_variants);
+        spawn(&sim, config_of(id));
     }
     let stats: Vec<SharedStats> = (0..CLIENTS).map(|_| SharedStats::default()).collect();
     for (i, &at) in clients.iter().enumerate() {
@@ -1861,6 +1917,9 @@ fn run_watched(
             steps.push((fires + transfer_after + ask_after, 2, Step::StaleAsk(j)));
         }
     }
+    for (i, drawn) in schedule.moves.iter().enumerate() {
+        steps.push((begin + drawn.at, 2, Step::Move(i)));
+    }
     steps.sort_by_key(|(at, order, _)| (*at, *order));
     // D-143: where a split's asker's window opens, the last fault's heal, known from the schedule
     // before the run and read on the admins' clock, where the asker reads its own times.
@@ -1873,6 +1932,12 @@ fn run_watched(
     let heal = sim
         .run_header()
         .node_time(admin, heals)
+        .expect("the admins' node is one of the run's");
+    // The end of the driver's time on the same clock, where a move's operator stops.
+    let last_step = steps.last().map_or(begin, |(at, _, _)| *at);
+    let until = sim
+        .run_header()
+        .node_time(admin, last_step + DRIVER_DRAIN)
         .expect("the admins' node is one of the run's");
 
     let all: Vec<NodeId> = nodes
@@ -1986,7 +2051,7 @@ fn run_watched(
                     | Fault::SplitFromRestarted { .. } => {
                         if let Some((node, _)) = open.take() {
                             sim.restart(nodes[node as usize - 1]);
-                            spawn(&sim, node, variants, node_variants, range_variants);
+                            spawn(&sim, config_of(node));
                         }
                     }
                 }
@@ -2007,6 +2072,22 @@ fn run_watched(
                     &watch.spans,
                     &driver,
                     heal,
+                );
+            }
+            Step::Move(i) => {
+                lock(&driver).outstanding += 1;
+                let env = sim.env(admin);
+                let inner = env.clone();
+                env.spawn(
+                    "move-operator",
+                    moves::operate(
+                        inner,
+                        i as u64,
+                        schedule.moves[i],
+                        range_variants,
+                        until,
+                        driver.clone(),
+                    ),
                 );
             }
             // D-131: the shapes' later steps, each resolved against the trace as
@@ -4044,38 +4125,28 @@ impl Report {
     }
 
     /// The shape, per seed: every bootstrap node created ranges 0, 1 and 2 at its first
-    /// start, and nodes 4 and 5 created nothing, not even a placeholder (SHARD.md §2,
-    /// §12's Stage C; Q22).
+    /// start (SHARD.md §2), and nodes 4 and 5 hold what a move brought and nothing else
+    /// ([`moves::placements`]).
     ///
     /// # Errors
     ///
     /// What the run did otherwise.
+    // D-NNN: what the two nodes that join may hold.
     pub fn shape(&self) -> Result<(), String> {
         let seed = self.seed;
-        let mut bootstrapped: BTreeSet<(u64, u64)> = BTreeSet::new();
-        for record in self.records() {
-            let node = record.node.map_or(0, |node| u64::from(node.get()));
-            match &record.event {
-                TraceEvent::RangeCreated { range, cause, .. } => {
-                    if node > BOOTSTRAP {
-                        return Err(format!(
-                            "seed {seed}: node {node}, which joins and holds nothing in Stage \
-                             C, created a replica of range {range} by {cause:?}"
-                        ));
-                    }
-                    if *cause == RangeCause::Bootstrap {
-                        bootstrapped.insert((node, *range));
-                    }
-                }
-                TraceEvent::RangeReplicaCreated { range } if node > BOOTSTRAP => {
-                    return Err(format!(
-                        "seed {seed}: node {node}, which joins and holds nothing in Stage C, \
-                         made a placeholder of range {range}: no leader sends it anything"
-                    ));
-                }
-                _ => {}
-            }
-        }
+        moves::placements(self.records()).map_err(|why| format!("seed {seed}: {why}"))?;
+        let bootstrapped: BTreeSet<(u64, u64)> = self
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                TraceEvent::RangeCreated {
+                    range,
+                    cause: RangeCause::Bootstrap,
+                    ..
+                } => Some((record.node.map_or(0, |node| u64::from(node.get())), *range)),
+                _ => None,
+            })
+            .collect();
         for node in 1..=BOOTSTRAP {
             for range in [ROOT_RANGE, META_RANGE, FIRST_RANGE] {
                 if !bootstrapped.contains(&(node, range)) {
@@ -4084,6 +4155,26 @@ impl Report {
                          range {range}"
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every operator of a move could do its work: its socket held, and what it read
+    /// decoded. What became of the move is no matter of this ([`DriverStats::moves`]).
+    ///
+    /// # Errors
+    ///
+    /// The first that failed, and how.
+    // D-NNN
+    pub fn operators_worked(&self) -> Result<(), String> {
+        let seed = self.seed;
+        for fate in &self.driver.moves {
+            if let moves::Last::Failed(why) = &fate.last {
+                return Err(format!(
+                    "seed {seed}: the operator of the move {:?} failed: {why}",
+                    fate.drawn
+                ));
             }
         }
         Ok(())
@@ -4100,6 +4191,7 @@ impl Report {
     pub fn check(&self) -> Result<(), String> {
         self.checked.check_by_final_range()?;
         self.shape()?;
+        self.operators_worked()?;
         if self.checked.stopped.is_none() {
             self.meta_converges()?;
             self.retries_take_effect()?;
@@ -6211,11 +6303,18 @@ mod tests {
                     .iter()
                     .any(|f| matches!(f, Fault::SplitFromRestarted { .. }))
             );
-            let drawn = Schedule::draw(seed);
+            let mut drawn = Schedule::draw(seed);
             if drawn == plain {
                 none += 1;
                 continue;
             }
+            // D-NNN: one move over the schedule that has none, every other draw where it fell.
+            let moved = drawn.moves.pop().expect("a shaped seed draws a move");
+            assert!(
+                moved.at < drawn.faults_span() && moved.key < KEYS,
+                "{moved:?}"
+            );
+            assert_eq!(drawn, Schedule::without_moves(seed));
             assert_eq!(drawn.drifts, plain.drifts);
             assert_eq!(drawn.skews, plain.skews);
             assert_eq!(drawn.actions.len(), plain.actions.len());
