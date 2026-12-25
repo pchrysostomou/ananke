@@ -16,7 +16,7 @@
 //! is up, and it stops then.
 //!
 //! **How a node that comes is reached.** On a schedule with a move no node's configuration names
-//! node 4 or 5 ([`without_joiners`]). A range's configuration brings the address of each of its
+//! node 4 or 5. A range's configuration brings the address of each of its
 //! voters (D-223), and range 0 has the record that the operator wrote. So the sweep reaches a
 //! joiner as a service would.
 // D-NNN
@@ -489,7 +489,7 @@ mod tests {
     use super::*;
 
     fn record(ms: u64, node: u64, event: TraceEvent) -> TraceRecord {
-        let at = Instant::ORIGIN + Duration::from_millis(ms);
+        let at = Instant::from_nanos(ms * 1_000_000);
         TraceRecord {
             at,
             decided: at,

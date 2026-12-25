@@ -473,7 +473,7 @@ fn print_moves(seen: &[Seen]) {
         for fate in &s.fates {
             *ends.entry(format!("{:?}", fate.last)).or_default() += 1;
             for (refusal, n) in &fate.refused {
-                *refusals.entry(refusal).or_default() += n;
+                *refusals.entry(*refusal).or_default() += n;
             }
         }
         for why in s.excused.values() {
@@ -493,7 +493,9 @@ fn print_moves(seen: &[Seen]) {
     }
     to_done.sort_unstable();
     let at = |part: usize| to_done.get((to_done.len() * part / 100).min(to_done.len().max(1) - 1));
-    let sum = |of: fn(&shard::moves::Figures) -> usize| seen.iter().map(|s| of(&s.moves)).sum();
+    let sum = |of: fn(&shard::moves::Figures) -> usize| -> usize {
+        seen.iter().map(|s| of(&s.moves)).sum()
+    };
     let (begun, done, abandoned, again): (usize, usize, usize, usize) = (
         sum(|m| m.begun),
         sum(|m| m.done),
