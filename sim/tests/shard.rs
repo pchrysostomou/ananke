@@ -227,15 +227,26 @@ fn print_released<'a>(name: &str, runs: impl Iterator<Item = &'a Released>) {
 /// constant. It is about which keys are asked and not about when a reading's clock starts; the
 /// reading from the heal, kept beside the one from each range's first call, is what answers for
 /// that (D-113 §5).
+///
+/// It rests on every range having the first one's voters, as every range had until the sweep moved
+/// replicas. A range that moved, or was cut from one that did, can lack a majority where the first
+/// range has one. So a key is compared where the range that serves it has the first range's voters
+/// by both latest descriptors, and nothing else is let go.
+// D-NNN: the last paragraph.
 fn every_key_still_asked(report: &shard::Report) -> Result<(), String> {
     let checked = &report.checked;
     let live = checked.ranges_with_a_majority_up();
     if !live.contains(&ananke_sim::ranges::FIRST_RANGE) {
         return Ok(());
     }
+    let spans = report.spans();
+    let voters = |range: u64| -> Option<BTreeSet<u64>> {
+        let span = spans.latest().get(&range)?;
+        Some(span.voters.iter().copied().collect())
+    };
     for key in checked.writes_after_heal_by_key().into_keys() {
         let serving = checked.final_range_of(&key);
-        if !live.contains(&serving) {
+        if !live.contains(&serving) && voters(serving) == voters(ananke_sim::ranges::FIRST_RANGE) {
             return Err(format!(
                 "seed {}: the first range has a majority up and range {serving}, serving {:?} \
                  where the run stopped, does not: the final range's reading asks less than the \
