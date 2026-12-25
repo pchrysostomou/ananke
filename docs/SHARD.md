@@ -1613,10 +1613,12 @@ only when its consequence lands.
     names a store of `d` that it has heard, and what the stores before that one took counts no
     more. With the incarnation 0 it says that `d` has no store, and while that is the last the
     leader has heard, no store that has ended counts. A cut at the leader's own term takes it
-    back too (D-216). A second question, the strict one, believes no leader: as the
-    `RaftConfig` is traced, `d`'s replayed log, entries or floor, still reaches that
-    `to_index`. A scenario in which a correct `d` can have lost its log by then leaves this out
-    by name (D-216).
+    back too (D-216). The leader's word is not enough: an answer of a store of `d` that was
+    delivered to the leader's node in its term, one maximum election timeout before it decided
+    on that `RaftConfig`, counts as heard whether or not the leader says so (D-NNN). Where
+    nobody knows what was delivered, as in a trace written by hand, a strict question stands in
+    for that: as the `RaftConfig` is traced, `d`'s replayed log, entries or floor, still
+    reaches that `to_index` (D-216).
     A violation otherwise. Stage E adds one question for a range that has merged another
     one: before that `RaftConfig`, `d` has applied the last merge that the leader had
     applied, or has installed a snapshot from at or above it (§7, D-208). Cheap.

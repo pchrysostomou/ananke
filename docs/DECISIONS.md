@@ -44487,7 +44487,95 @@ that takes the hold again and again, and lets go in time each time, is not named
 could be named still where two whole states for one replica wait at once, the first is given up, and a crash
 cuts the hold of the second. The other scenarios do not print their longest hold.
 
-Replay with `cargo test -p ananke-sim --all-features --lib shard::` and `--lib raft::`.
+### 3. A new voter is asked for by the answers that its leader had (#386)
+
+A server joins a range as a learner: it gets the log and has no vote. The leader sends it the log in rounds.
+Once an answer of the learner ends a short round, the leader appends the joint entry, which gives the
+learner its vote (RAFT.md §1). Check 13 asks what stands behind that answer: some store of the learner had
+taken the leader's log through the round's end, its target. (A store is what one node holds of one range.
+It has a number, its incarnation, and an answer carries the number of the store that gave it.)
+
+A learner can lose its store after it has answered. The next store is empty, so the answer of the lost one
+is worth nothing from the moment at which the leader hears the next. But the check took the leader's word
+for what it had heard. A leader that ignores the answer of a new store says nothing about it, and passed.
+So D-216 kept a second question beside the first, the strict one: as the joint entry is traced, the
+learner's own log holds the target. That one fails correct leaders too. A learner can lose its log while its
+true answer is on the way, and then the leader is right to name it. So a test could leave the strict
+question out, and then nothing named the leader that ignores answers.
+
+**The rule.** The check no longer goes by the leader's word alone. It is given each answer that was delivered
+to the leader. A store that is gone counts until an answer of a later store has been delivered to the
+leader, and the leader has had the time to take it in. An answer that says that the learner has no store
+counts in the same way, until a store of the learner answers behind it. Only an answer of the leader's own
+term counts, since a leader takes nothing from another. What was delivered before the leader accepted the
+change says nothing of it.
+
+**Who tells the check.** `Checker::delivered` is an input of its own, and `Checker::with_deliveries` says that
+the caller has the answers. There are two callers:
+
+- *The simulator's reader* (`sim/answers.rs`). The simulator records every delivery itself
+  (`MessageDelivered`), whatever the server says. The reader takes the message's bytes and looks for answers
+  to appends in them. The scenarios of whole nodes that ask check 13 go through this reader. One test of a
+  split (`sim/tests/split.rs`) does not, and still asks the strict question.
+- *The harnesses on bare cores* (`sim/returning.rs` and the tests of the Raft crate). They have no simulator.
+  A core steps there as the message is delivered, so they give each answer at that moment.
+
+**The margin.** On a node a delivered message waits before the leader's core steps on it. So a correct leader
+can append its joint entry while the answer that would have stopped it is already in the queue. An answer
+counts only once it was delivered one maximum election timeout (`election_max`, 200 ms) before the leader
+*decided* on the joint entry. The decision is the time that the record carries, so the entry's own sync takes
+nothing from the margin. Measured on correct runs, from the delivery of an answer to the step that takes it
+in: MARGIN-FIGURES. The time in which the leader's process stood still is not counted, since a node that
+stands still takes nothing in.
+
+**What is no answer.**
+
+- One that the leader's inbox refused because it was full. The node records the refusal, with the range and
+  not the sender, so every answer about that range that still waits then is forgotten.
+- A frame that the reader does not know. The answers that a node sends back for another one, which #320
+  adds, come in a frame of version 2. Until the reader is taught that version, it holds no answer. That lets
+  a broken leader pass and fails no correct one.
+- The last answer of a snapshot stream. It names the learner's store too, but it goes to the node's
+  `snapshot` task, which can be busy with another stream for as long as the disk takes. The next answer to an
+  append says the same.
+
+**The strict question stays where the check is not given the deliveries:** traces written by hand, two harnesses
+on bare cores (`sim/cores/tests.rs`, `sim/left_out.rs`) and the test of a split named above. They ask what they
+asked before. The name by which a scenario left it out, `Checker::learners_can_lose_their_logs`, is gone.
+
+**What holds it.**
+
+- *The leader that ignores a new store* (`IgnoreIncarnation`), in the random worlds of the issue: servers 4 and
+  5 join in one change, and 4 loses its store at a random step. HARNESS-FIGURES. In every world that the strict
+  question names and the check passes, no answer of the new store had come by the joint entry. The test shows
+  it: the correct leader's run of that world is the same, record for record, through the same joint entry. So
+  nothing in the trace could tell the two leaders apart, and the strict question named the correct one there
+  too (`every_world_whose_leader_ignored_an_answer_it_had_fails_check_13`).
+- *Two correct walks* of `sim/returning.rs` that the strict question fails, 44,239 and 2,581,982, pass. Both have
+  a test.
+- *Walk 885,718* with the rule taken out that a node takes no checkpoint from before its removal. The strict
+  question named it, and blamed the leader. The leader had no answer of the replica that came after, so it was
+  right. The fault is the node's, and check 23 names it there (the test asks that).
+- The rule's lines have a case each (`check_13_goes_by_the_answers_that_were_delivered_to_the_leader`), and so
+  do the reader's (`sim/answers.rs`). PLANTS-RUN.
+
+**docs/SHARD.md §8, check 13.** Before: "A second question, the strict one, believes no leader: as the
+`RaftConfig` is traced, `d`'s replayed log, entries or floor, still reaches that `to_index`. A scenario in which
+a correct `d` can have lost its log by then leaves this out by name (D-216)." Now it gives the rule above, and
+the strict question for a trace without deliveries.
+
+**Not chosen.** To ask the strict question everywhere and to leave out the runs that fail it: 7 correct walks of
+3,300,000 are known to fail it, and moves will make more. To take an answer as heard at once: a correct
+leader fails whenever the answer is still in its queue. To count answers by the leader's own record of them:
+that is the word that the check must not depend on.
+
+**Not covered.** A leader that ignores an answer which came less than the margin before its joint entry
+passes. So does one whose inbox refused another answer about the range in between. No sweep draws a change of
+voters together with the loss of a store yet, so on whole nodes the rule has judged correct leaders and the
+runs that are built for it only.
+
+Replay with `cargo test -p ananke-sim --all-features --lib shard::`, `--lib raft::`, `--lib answers::` and
+`--lib returning::`, and with `cargo test -p ananke-raft --test invariants --test membership`.
 
 ---
 

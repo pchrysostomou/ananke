@@ -30,6 +30,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use bytes::Bytes;
 
+pub mod answers;
 pub mod collection;
 pub mod cores;
 pub mod echo;

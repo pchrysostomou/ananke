@@ -77,6 +77,7 @@ use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_sim::answers::Judge;
 use ananke_sim::collection;
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
@@ -10992,13 +10993,16 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
          virtual second against a TRACE_CAP of {}",
         membership::TRACE_CAP
     );
-    eprintln!("node membership: {}", incoming.into_inner().unwrap());
+    let incoming = incoming.into_inner().unwrap();
+    eprintln!("node membership: {incoming}");
     eprintln!("node membership: {}", judged.into_inner().unwrap());
     eprintln!("node membership: {}", coverage.judged);
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
     }
     coverage.assert_complete();
+    // D-NNN: check 13 had the answers that the run delivered, and not the leaders' word alone.
+    assert!(incoming.answers > 0, "{incoming}");
 }
 
 /// The negative control on the node: a server that counts one merged majority while
@@ -11129,18 +11133,18 @@ fn compare_moves_raft_checks(
 ) -> Result<(), String> {
     let said =
         |checker: &ananke_raft::invariants::Checker| [checker.verdict(), checker.incoming_voters()];
-    let mut incremental = r#move::raft_checker();
+    let mut incremental = Judge::new(r#move::raft_checker());
     let mut fed = 0;
     for step in 1..=FOLD_PREFIXES {
         let stop = records.len() * step / FOLD_PREFIXES;
         while fed < stop {
             let next = (fed + FOLD_CHUNK).min(stop);
-            incremental.extend(ananke_sim::traced(&records[fed..next]));
+            incremental.extend(&records[fed..next]);
             fed = next;
         }
-        let mut whole = r#move::raft_checker();
-        whole.extend(ananke_sim::traced(&records[..stop]));
-        let (in_chunks, over_the_prefix) = (said(&incremental), said(&whole));
+        let mut whole = Judge::new(r#move::raft_checker());
+        whole.extend(&records[..stop]);
+        let (in_chunks, over_the_prefix) = (said(incremental.checker()), said(whole.checker()));
         if in_chunks != over_the_prefix {
             return Err(format!(
                 "seed {seed}: under {system}, over the first {stop} of {} records, the Raft \
@@ -11150,7 +11154,7 @@ fn compare_moves_raft_checks(
             ));
         }
     }
-    let found = said(&incremental);
+    let found = said(incremental.checker());
     if found == expected {
         return Ok(());
     }
@@ -11167,7 +11171,7 @@ fn named_without_the_strict_question(
     run: &HeldMove,
     words: &str,
 ) -> Result<(), String> {
-    let mut checker = r#move::raft_checker().learners_can_lose_their_logs();
+    let mut checker = r#move::raft_checker().with_deliveries();
     checker.extend(ananke_sim::traced(&run.records));
     match checker.incoming_voters() {
         Err(same) if same == words => Ok(()),
