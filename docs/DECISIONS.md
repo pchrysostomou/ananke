@@ -35437,7 +35437,11 @@ split and checks the span against the other local descriptors. Stage A's
 synced multi-span delete removes its Raft prefix and its user interval in
 one manifest switch. A switch that quiesces the shared engine stops the
 node for recovery. The node traces collection after the switch. Any old
-checkpoints left by a crash are swept at restart.
+checkpoints left by a crash are swept at restart
+(`a_start_empties_the_checkpoint_that_a_cut_collection_left`, [51764076744](https://github.com/pchrysostomou/ananke/actions/runs/51764076744)). They
+are copies of all that the range held, on a node that has left it, and no take of the range comes
+there to empty them. The sweep goes by the names of checkpoints. A stream's staging directory that such a crash
+leaves stays on the disk (open).
 
 After a restart the volatile commit index starts at the snapshot floor. The engine can already have applied
 entries beyond that floor. Only committed work above the durable applied index needs to drain before a proved
