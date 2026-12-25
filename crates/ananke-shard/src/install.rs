@@ -702,20 +702,16 @@ pub(crate) fn admission(
 /// since no replica on the node owns them (the overlap rule keeps it so, SHARD.md §5,
 /// Q27). [`NodeVariant::InstallReplacesCopiedSpan`] replaces the copy (D-132).
 ///
-/// **A replica with none** holds no key the node can call its own: a re-seeded user
-/// range, or a joining node's replica, hosted at configuration's span only because
-/// nothing else names one (`run`). Its span is the snapshot's, and the keys configuration
-/// names beyond it may be another replica's: a right half the node got back through its
-/// placeholder before this stream completed, which the overlap rule lets in because a
-/// replica with no descriptor is not initialised. So its switch replaces the Raft
-/// interval and the snapshot's span and nothing else, as a placeholder's does (D-109 §2;
-/// SHARD.md §11, storage 5: an install removes "the span's keys").
-/// [`NodeVariant::InstallReplacesHostedSpan`] replaces what the plan hosts it at.
+/// **A replica with none** is not the correct node's: a bootstrap, a split's batch and an
+/// install each write a descriptor, and a re-seed makes no user range (D-NNN). Only
+/// [`NodeVariant::ReseedMakesUserRanges`] makes one, hosted at configuration's span, and the
+/// branch for it is there for that variant alone. It replaces the snapshot's span, as D-128 had
+/// it, so that the variant is the node as it was before D-NNN.
 ///
 /// A free function for the reason [`admission`] is: inside `finish` this was one field
 /// of the install read at one call, and no run of the tree told the two apart until the
 /// sharded sweep linearized a key that span had removed.
-// D-128: a span-less replica's install replaces the snapshot's span alone.
+// D-128: a span-less replica's install replaces the snapshot's span alone. The variant's, D-NNN.
 // D-132: an initialised replica's, the host's descriptor's span at the switch.
 fn switched_spans(
     prefix: &KeyPrefix,
@@ -724,9 +720,7 @@ fn switched_spans(
     streamed: &RangeDescriptor,
     variants: NodeVariants,
 ) -> Vec<KeyRange<Bytes>> {
-    if variants.contains(NodeVariant::InstallReplacesHostedSpan)
-        || (in_force.is_some() && variants.contains(NodeVariant::InstallReplacesCopiedSpan))
-    {
+    if in_force.is_some() && variants.contains(NodeVariant::InstallReplacesCopiedSpan) {
         return hosted.to_vec();
     }
     let span = in_force.unwrap_or(streamed);
@@ -6281,17 +6275,14 @@ pub(crate) mod tests {
         let snapshot = described(R2, "k0", "k1", 2);
         let host = described(R2, "k0", "k2", 2);
         let correct = NodeVariants::correct();
-        let hosted = NodeVariants::of(&[NodeVariant::InstallReplacesHostedSpan]);
         let copied = NodeVariants::of(&[NodeVariant::InstallReplacesCopiedSpan]);
         let of_host = vec![prefix.span(), key("k0")..key("k2")];
         let of_snapshot = vec![prefix.span(), key("k0")..key("k1")];
         for (held, variants, expected) in [
             (Some(&host), correct, &of_host),
             (None, correct, &of_snapshot),
-            (Some(&host), hosted, &copy),
-            (None, hosted, &copy),
             (Some(&host), copied, &copy),
-            // A replica with no descriptor is D-128's, under this one too.
+            // A replica with no descriptor has no such copy, under this one too.
             (None, copied, &of_snapshot),
         ] {
             assert_eq!(
@@ -8351,10 +8342,8 @@ pub(crate) mod tests {
     ///
     /// On the correct node the switch replaces `[k0, k1)`: R9's key is there after it, the
     /// plan hosts R2 at the snapshot's span and the host's table has its descriptor from the
-    /// switch, and the state read back is traced, over the snapshot's span. Under
-    /// `InstallReplacesHostedSpan` the switch replaces what the plan hosts and R9's key is
-    /// gone, with every descriptor as it was; check 8's install clause reads the switch's spans
-    /// off the same trace. Under `JobsRunInsideTheSwitch` the table has no descriptor of R2
+    /// switch, and the state read back is traced, over the snapshot's span. Only
+    /// `ReseedMakesUserRanges` makes such a replica (D-NNN). Under `JobsRunInsideTheSwitch` the table has no descriptor of R2
     /// until `Switched`, and the read-back is over the snapshot's span all the same.
     // D-128
     // D-220: the table.
@@ -8373,13 +8362,6 @@ pub(crate) mod tests {
                 switched_end: "k1",
                 right_key_kept: true,
                 clause_green: true,
-                in_the_table: true,
-            },
-            Case {
-                variants: NodeVariants::of(&[NodeVariant::InstallReplacesHostedSpan]),
-                switched_end: "k9",
-                right_key_kept: false,
-                clause_green: false,
                 in_the_table: true,
             },
             Case {
