@@ -71,8 +71,8 @@ use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use crate::collection::{
-    Candidate as RemovalCandidate, Mark, Marks, Observed, Queries, QuietRanges, RemovalProof,
-    refusal,
+    Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries, QuietRanges,
+    RemovalProof, refusal,
 };
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
@@ -751,6 +751,13 @@ fn asked_until_answered(command: &Command) -> bool {
 pub enum Local {
     /// A range leader confirmed an exclusion after the local replica went quiet.
     RemovalVerified(RemovalProof),
+    /// The local replica has made a configuration durable that leaves this node out. The entry
+    /// need not have committed. Only [`RangeVariant::GcBeforeRemovalCommitted`] says so.
+    // D-NNN
+    RemovalAppended {
+        /// The range.
+        range: RangeId,
+    },
     /// The snapshot task finished the collection attempt.
     CollectionFinished {
         /// The range whose core was held.
@@ -815,6 +822,10 @@ pub struct ServerHost<E: Environment> {
     addrs: BTreeMap<ServerId, SocketAddr>,
     peer_lookup: Option<PeerLookup>,
     quiet: Option<Arc<Mutex<QuietRanges>>>,
+    /// The `raft` task's own queue. The host puts something in it for
+    /// [`RangeVariant::GcBeforeRemovalCommitted`] alone ([`Local::RemovalAppended`]).
+    // D-NNN
+    local: Queue<Local>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     replicas: Arc<Mutex<BTreeMap<RangeId, Arc<Mutex<Replica>>>>>,
     jobs: Queue<ApplyJob>,
@@ -944,6 +955,23 @@ pub(crate) fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl<E: Environment> ServerHost<E> {
+    /// Asks for the deletion of a replica, behind what the `apply` task owes it already, and has
+    /// its core held from here on.
+    // D-166
+    fn hold_to_collect(&self, order: Collection) -> CoreWork {
+        let range = order.descriptor().range;
+        self.jobs.push(ApplyJob {
+            range,
+            work: ApplyWork::Collect(order),
+        });
+        // The core takes no tick from here, and nothing else in the trace says so.
+        self.env.trace(TraceEvent::RangeCollectionHeld {
+            server: self.id.0,
+            range: range.get(),
+        });
+        CoreWork::Hold
+    }
+
     /// What this node was asked for and does not do.
     #[must_use]
     pub fn gaps(&self) -> Gaps {
@@ -1636,7 +1664,7 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::CollectionRead { read, .. } => read.range,
             Local::Snapshot(answer) => answer.range(),
             Local::RemovalVerified(proof) => proof.candidate.descriptor.range,
-            Local::CollectionFinished { range, .. } => *range,
+            Local::CollectionFinished { range, .. } | Local::RemovalAppended { range } => *range,
         }
     }
 
@@ -1890,7 +1918,9 @@ impl<E: Environment> Host for ServerHost<E> {
                 return Some(Input::Applied(index));
             }
             Local::RangeAdded { .. } => return None,
-            Local::RemovalVerified(_) | Local::CollectionFinished { .. } => return None,
+            Local::RemovalVerified(_)
+            | Local::RemovalAppended { .. }
+            | Local::CollectionFinished { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
             // taken by `local_core` before this was reached.
@@ -2256,6 +2286,18 @@ impl<E: Environment> Host for ServerHost<E> {
             });
             return CoreWork::Release;
         }
+        if let Local::RemovalAppended { range } = local {
+            let descriptor = lock(&self.descriptors).get(range).cloned();
+            let store = lock(&self.stores).get(range).cloned();
+            let (Some(descriptor), Some(store)) = (descriptor, store) else {
+                return CoreWork::Step;
+            };
+            let incarnation = store.incarnation();
+            return self.hold_to_collect(Collection::Appended {
+                descriptor,
+                incarnation,
+            });
+        }
         if let Local::RemovalVerified(proof) = local {
             let candidate = &proof.candidate;
             let range = candidate.descriptor.range;
@@ -2279,17 +2321,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     .get(&range)
                     .is_some_and(|s| s.incarnation() == candidate.incarnation)
             {
-                self.jobs.push(ApplyJob {
-                    range,
-                    work: ApplyWork::Collect(proof.clone()),
-                });
-                // The core takes no tick from here, and nothing else in the trace says so.
-                // D-166
-                self.env.trace(TraceEvent::RangeCollectionHeld {
-                    server: self.id.0,
-                    range: range.get(),
-                });
-                return CoreWork::Hold;
+                return self.hold_to_collect(Collection::Proven(proof.clone()));
             }
             return CoreWork::Step;
         }
@@ -2448,8 +2480,26 @@ impl<E: Environment> Host for ServerHost<E> {
         let replica = self.replica(range);
         let jobs = self.jobs.clone();
         let apply_before_commit = self.variants.contains(Variant::ApplyBeforeCommit);
+        // Whether this step puts a configuration in force that leaves out a node which the
+        // replica's descriptor still names. A learner's names it nowhere, and it is to stay.
+        // D-NNN
+        let left_out = self
+            .range_variants
+            .contains(RangeVariant::GcBeforeRemovalCommitted)
+            && !range.is_system()
+            && persist
+                .config
+                .as_ref()
+                .is_some_and(|(_, config)| !config.is_voter(self.id))
+            && lock(&self.descriptors)
+                .get(&range)
+                .is_some_and(|own| own.voters.contains(&self.id));
+        let local = self.local.clone();
         Box::pin(async move {
             store.persist(&persist).await?;
+            if left_out {
+                local.push(Local::RemovalAppended { range });
+            }
             if let Some(from) = persist.truncate_from
                 && let Some(replica) = replica
             {
@@ -3601,8 +3651,8 @@ impl<E: Environment> Applier for ServerApplier<E> {
             let ApplyJob { range, work } = job;
             let store = lock(&self.stores).get(&range).cloned();
             let (store, entries) = match (store, work) {
-                (_, ApplyWork::Collect(proof)) => {
-                    self.snaps.push(SnapJob::Collect(proof));
+                (_, ApplyWork::Collect(order)) => {
+                    self.snaps.push(SnapJob::Collect(order));
                     return;
                 }
                 (None, _) => return,
@@ -5265,6 +5315,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         addrs: addrs.clone(),
         peer_lookup: Some(peer_lookup.clone()),
         quiet: Some(quiet.clone()),
+        local: local.clone(),
         stores: stores.clone(),
         replicas: replicas.clone(),
         jobs: Queue::new(),
@@ -7012,6 +7063,7 @@ mod tests {
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
+            local: Queue::new(),
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             replicas: Arc::default(),
             jobs: Queue::new(),
@@ -8220,6 +8272,7 @@ mod tests {
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
+            local: Queue::new(),
             stores: Arc::default(),
             replicas: Arc::default(),
             jobs: Queue::new(),
@@ -8439,6 +8492,7 @@ mod tests {
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
+            local: Queue::new(),
             stores: Arc::default(),
             replicas: Arc::new(Mutex::new(
                 [(R2, Arc::new(Mutex::new(Replica::new())))].into(),

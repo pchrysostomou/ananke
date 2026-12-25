@@ -29,8 +29,9 @@
 //!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110),
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168),
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
-//!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166) and
+//!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166),
 //!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
+//!   [`RangeVariant::GcBeforeRemovalCommitted`] (the same, D-NNN),
 //!   [`RangeVariant::SplitNotAtomicWithDescriptor`] (a split's apply, D-181),
 //!   [`RangeVariant::SplitCreatesRightOnNonVoter`] (the same on a learner, D-228), and three that
 //!   break D-211's rules for collection, [`RangeVariant::LeaseAnswersACollector`],
@@ -94,6 +95,7 @@
 // D-209, D-210: the `meta` task and its two commands as they were.
 // D-167: `RemovalNotDurable`, §10's variant for a collection's deletion.
 // D-228: `SplitCreatesRightOnNonVoter`, §10's variant for a split on a learner.
+// D-NNN: `GcBeforeRemovalCommitted`, §10's variant for what a collection rests on.
 // D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
 
 use std::fmt;
@@ -345,6 +347,16 @@ pub enum RangeVariant {
     /// (SHARD.md §8, §10).
     // D-167
     RemovalNotDurable,
+    /// A node deletes its replica as soon as the replica has made a configuration durable that
+    /// leaves the node out. SHARD.md §7 has it wait for a descriptor that leaves it out and that
+    /// a replica has applied, and so for an entry that has committed. Until then a new leader can
+    /// put another entry in that place, and the node is a voter as before. What its replica
+    /// acknowledged is gone by then, though the others may count on it. The mark of the removal is
+    /// written first, as on the correct node (D-211). No leader has answered this node, so the
+    /// mark has the generation of the replica's own descriptor. Check 14 sees the deletion
+    /// (SHARD.md §8, §10).
+    // D-NNN
+    GcBeforeRemovalCommitted,
     /// A split's apply does not ask whether its node holds the right half already, or a range
     /// that the right half has split into since. This is the apply as it was built. On a voter
     /// it makes the right half whatever is there. Over the same range it writes a new one's
@@ -450,6 +462,7 @@ impl RangeVariant {
         RangeVariant::ReturnsBelowRemoval,
         RangeVariant::ReturnsInTheStreamsTerm,
         RangeVariant::RemovalNotDurable,
+        RangeVariant::GcBeforeRemovalCommitted,
         RangeVariant::SplitIgnoresHeldRightHalf,
         RangeVariant::AppliedCopyDropped,
         RangeVariant::MetaHintOutlivesItsLeader,
@@ -512,7 +525,9 @@ impl RangeVariant {
             RangeVariant::CollectionAnswersNamedAsker => 1 << 20,
             // D-167: a collection that does not sync its deletion.
             RangeVariant::RemovalNotDurable => 1 << 21,
-            // Bits 22 and 23 are left to branches that this tree does not carry.
+            // D-NNN: a collection on a configuration that has not committed.
+            RangeVariant::GcBeforeRemovalCommitted => 1 << 22,
+            // Bit 23 is left to a branch that this tree does not carry.
             // D-210: a copy of an applied refill or meta update dropped.
             RangeVariant::AppliedCopyDropped => 1 << 24,
             // D-209: a hint kept when nothing answers, and a turn moved twice.
@@ -558,6 +573,7 @@ impl RangeVariant {
             | RangeVariant::ReturnsBelowRemoval
             | RangeVariant::ReturnsInTheStreamsTerm
             | RangeVariant::RemovalNotDurable
+            | RangeVariant::GcBeforeRemovalCommitted
             | RangeVariant::SplitNotAtomicWithDescriptor
             | RangeVariant::SplitCreatesRightOnNonVoter => true,
             RangeVariant::AnyFreshNodeBootstraps
@@ -608,6 +624,7 @@ impl RangeVariant {
             RangeVariant::ReturnsBelowRemoval => "ReturnsBelowRemoval",
             RangeVariant::ReturnsInTheStreamsTerm => "ReturnsInTheStreamsTerm",
             RangeVariant::RemovalNotDurable => "RemovalNotDurable",
+            RangeVariant::GcBeforeRemovalCommitted => "GcBeforeRemovalCommitted",
             RangeVariant::SplitIgnoresHeldRightHalf => "SplitIgnoresHeldRightHalf",
             RangeVariant::AppliedCopyDropped => "AppliedCopyDropped",
             RangeVariant::MetaHintOutlivesItsLeader => "MetaHintOutlivesItsLeader",
@@ -753,8 +770,9 @@ mod tests {
         // overlap rule, D-131's one for the read check, D-168's one for a move, D-169's
         // one for its learner, D-170's second one for placeholders, D-166's one for a
         // leader's answer to a collector, D-211's three, for what that answer rests on
-        // and for how the node comes back, D-167's one for the deletion itself, and D-181's
-        // one for a split's batch, all of them §10's; and the two instruments
+        // and for how the node comes back, D-167's one for the deletion itself, D-181's one
+        // for a split's batch, and D-NNN's one for a deletion on an entry that has not
+        // committed, all of them §10's; and the two instruments
         // PROPOSED D-108 moved here from the node's set, D-113's one for D-092's refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,

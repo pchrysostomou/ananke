@@ -2168,9 +2168,14 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   force on X's leader, a stayer crashes and a frame-length limit toward node 4 holds
   snapshot chunks, over a hold; the scenario asserts per seed that the limit and the crash
   were in place, and in `JointBeforeCaughtUp`'s run that node 4's chunks were dropped while
-  X's appends to node 4 were delivered; (b) X's leader cut off with `C_new` appended on
-  node 3 and not committed, and a new leader elected without it, as the membership
-  scenario's partition phase is built (sim/membership.rs:565-614); (c) the move
+  X's appends to node 4 were delivered; (b) node 3 leads X and is cut off when it has
+  `C_new` on its disk and nobody else does, so that an entry of a later leader's commits in
+  that place. The cut lasts half a second longer than the ten timeouts after which node 3
+  asks whether it is out (§7, step 5), and the run goes on for as long after it. The
+  scenario asserts per seed that the cut was whole, that the entry was replaced and never
+  committed, that node 3 asked in the cut, and that the correct node 3 deleted its replica
+  once, after the heal and after some replica had applied a descriptor that leaves it out;
+  (c) the move
   completed, once with node 3 cut off through it, so that only a descriptor of a higher
   generation proves that it is out, and once with node 3 connected, so that the one it
   applied itself does (§7, step 5). No range on node 3 takes writes around its collection,
@@ -2221,7 +2226,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `ChangeWhileFrozen` | §6: a node refuses `Change` for a range that is merging or subsumed, and a leader accepts none before it has applied its term's first entry; the variant accepts one whenever its core has none in flight, as today | check 22 at the acceptance | the sharded sweep's `Change` to a range it is merging |
 | `RemoveBeforeCaughtUp` | §7 and D-029: a move is one change whose joint entry waits for the incoming replica's catch-up; the variant's rebalancer removes the outgoing replica and then adds the incoming one | check 15 at the removal's configuration; the hold check of §8: the correct move commits through the other stayer and the caught-up node 4, and the variant, on nodes 1 and 2 with one crashed, commits nothing until the crashed one restarts | `sim/move.rs` (a) |
 | `JointBeforeCaughtUp` | D-029, RAFT.md §1: learners first, the joint entry once a round to each is shorter than a minimum election timeout; the variant proposes the joint entry at once | check 13; the hold check of §8: node 4 holds nothing when the stayer crashes and its snapshot is held, so the range commits nothing where the correct move's node 4 already holds the log | `sim/move.rs` (a) |
-| `GcBeforeRemovalCommitted` | §7 and D-033: a removed replica is collected only once a descriptor that excludes it is applied, one at a higher generation than its own or its own (D-166), since until then it can be the server that has to finish the change (D-213), and a truncation reverting `C_new` makes it a voter again; the variant collects when the replica appends `C_new` | check 14 | `sim/move.rs` (b) |
+| `GcBeforeRemovalCommitted` | §7 and D-033: a removed replica is collected only once a descriptor that excludes it is applied, one at a higher generation than its own or its own (D-166), since until then it can be the server that has to finish the change (D-213), and a truncation reverting `C_new` makes it a voter again; the variant collects when the replica has made `C_new` durable | check 14 at the removal, and check 23's second clause, since what the node keeps is no answer's | `sim/move.rs` (b) |
 | `RemovalNotDurable` | §7, step 5: a collection's deletion is durable before it is traced; the variant writes a tombstone for each key of the same two spans in one batch, does not sync it, and traces the removal | check 21 at the restart: the node restates the collected replica | `sim/move.rs` (c), `Fault::CrashCollecting` |
 | `CollectionAnswersNamedAsker` | §7, step 5 (D-166): a leader refuses the question of a node that its configuration in force or its change in flight names; the variant answers it from its descriptor, which can still leave out a node that is being added | check 14 at the answer | `sim/collection.rs` |
 | `LeaseAnswersACollector` | §7, step 5 (D-211): a leader answers a collector only once a round sent at or after the question has a majority; the variant answers by its lease | check 23 at the first removal that rests on such an answer; leader completeness where the leader's clock stood still | `sim/collection.rs`, and the core's directed schedules in `sim/returning.rs` |
@@ -3165,7 +3170,8 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   D-042 names the step — a total order on incarnations or a per-follower set of retired
   ones (DECISIONS.md:2059-2064) — not a bound to widen.
 - `sim/move.rs`: the correct system passes every seed; per seed, in (a) the frame-length
-  limit and the stayer's crash were in place, and in (c) `Fault::CrashCollecting` fired, in
+  limit and the stayer's crash were in place, in (b) node 3's `C_new` was replaced and
+  node 3 asked in the cut whether it is out, and in (c) `Fault::CrashCollecting` fired, in
   both ways to the proof (§10).
 - `sim/split.rs` (iii): on every seed the arm fired at the victim's first `WalSynced`
   after its `RaftCommit` reaching `s`; how often the restart shows the variant's state is
@@ -3223,8 +3229,8 @@ hashes in Stage B and move none here.
 - `GcBeforeRemovalCommitted` — breaks §7's rule, D-033's, that a removed replica is
   collected only on an applied descriptor that excludes it, one at a higher generation than
   its own or its own (D-166); caught
-  by check 14; `sim/move.rs` (b); *every seed*. Not by linearizability: the shape that
-  carries it to a client is issue #47 (§9).
+  by check 14, and by check 23's clause on what a node keeps; `sim/move.rs` (b); *every
+  seed*. Not by linearizability: the shape that carries it to a client is issue #47 (§9).
 - `RemovalNotDurable` — breaks §7's synced deletion; caught by check 21 at the restart;
   `sim/move.rs` (c) with `Fault::CrashCollecting`; *rate*, about half of the runs, since what
   the crash keeps of an unsynced write is the disk's draw (§10).
