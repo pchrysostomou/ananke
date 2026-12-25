@@ -65,10 +65,11 @@
 3	node	6.5	a_server_that_sends_before_it_persists_is_caught_on_the_node	4
 3	raft	0.3	seed_385_which_a_local_ten_thousand_seed_run_found_stays_green	3
 3	shard	0.2	seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge	5
-# shard 4: 7693.5 cpu s
+# shard 4: 8013.6 cpu s
 4	node	5683.6	a_server_that_installs_without_current_last_is_caught_on_the_node	3
 4	node	681.0	a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario	3
 4	left_out	427.6	a_server_that_has_applied_its_removal_asks_for_no_vote_after_a_restart	2
+4	ranges	320.1	a_range_stays_out_of_a_node_that_keeps_every_slot_for_ranges_that_left_it	1
 4	shard	303.0	a_client_that_keeps_its_number_past_a_pending_send_is_caught_by_the_k3_check_on_the_sharded_sweep	4
 4	ranges	147.3	a_split_that_ignores_a_right_half_makes_one_over_it	2
 4	collection	89.6	a_learner_restarted_behind_its_log_keeps_its_replica	5
@@ -277,9 +278,10 @@
 15	ranges	0.1	each_range_draws_its_election_timer_from_its_own_stream	6
 15	node	145.4	a_server_that_applies_before_commit_is_caught_on_the_node	3
 15	collection	63.5	a_leader_refuses_the_collector_of_a_node_it_is_adding_back	4
-# shard 16: 7433.0 cpu s
+# shard 16: 8770.1 cpu s
 16	raft	2662.1	a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes	4
 16	raft	1843.6	a_server_that_resets_its_timer_on_any_message_is_caught	4
+16	ranges	1337.1	a_range_comes_back_to_a_node_whose_slots_are_held_for_ranges_that_left_it	6
 16	ranges	1027.2	every_seed_passes_on_the_correct_node	5
 16	lease	768.8	a_server_that_keeps_the_mark_of_a_lost_hand_over_is_caught_on_the_node	6
 16	split	432.9	a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect_once	4
