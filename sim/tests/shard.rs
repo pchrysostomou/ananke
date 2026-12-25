@@ -1344,8 +1344,8 @@ fn a_server_that_ignores_the_span_at_apply_trips_check_10_on_the_sharded_sweep()
         );
         let folded = invariants::folded(report.records());
         (
-            folded.verdict_of(Fold::ServingWithinSpan).is_err(),
-            folded.verdict_of(Fold::GenerationsRise).is_err(),
+            folded.ended_of(Fold::ServingWithinSpan).is_err(),
+            folded.ended_of(Fold::GenerationsRise).is_err(),
             history_violation(seed, &report.checked.history),
         )
     });

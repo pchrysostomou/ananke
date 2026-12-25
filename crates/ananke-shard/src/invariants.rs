@@ -1797,15 +1797,16 @@ const UNTRACED: &str = "judged where the run ends, for no apply had traced the c
 /// A replica whose node crashed between a durable apply and its trace goes by a descriptor
 /// that the map does not have yet. What it serves by its own statement of that descriptor has
 /// to agree with the statement, and waits. It is judged against the map once the map has a
-/// value of the statement's generation there, and at the run's end if none lands
-/// ([`ServingWithinSpan::ended`]). So a statement defers a verdict and never gives one, as in
-/// check 16 (D-192).
+/// value of the statement's generation there. If none lands, it is a violation at the run's end
+/// where it was one at once ([`ServingWithinSpan::ended`]). So a statement defers a verdict and
+/// never gives one, as in check 16 (D-192).
 // D-NNN: what a replica serves by a descriptor that only it has stated.
 #[derive(Clone, Debug, Default)]
 pub struct ServingWithinSpan {
-    /// What waits, in trace order, each with the generation its replica had stated.
+    /// What waits, in trace order, each with the generation its replica had stated, and with
+    /// the violation that it was by the map when it began to wait.
     // D-NNN
-    waiting: Vec<(u64, Served)>,
+    waiting: Vec<(u64, Served, Option<String>)>,
     /// How many have waited.
     // D-NNN
     waited: usize,
@@ -1932,7 +1933,8 @@ impl ServingWithinSpan {
         // D-NNN: by its own statement first, and then by the map once that has caught up.
         if let Some(stated) = descriptors.stated_ahead(node, served.range, served.after()) {
             self.violation = served.fault(Some(stated));
-            self.waiting.push((stated.generation, served));
+            let at_once = served.fault(served.held(descriptors));
+            self.waiting.push((stated.generation, served, at_once));
             self.waited += 1;
         } else {
             self.violation = served.fault(served.held(descriptors));
@@ -1942,20 +1944,21 @@ impl ServingWithinSpan {
     /// Judges what waited for `range`, wherever the map has caught up with the statement.
     // D-NNN
     fn landed(&mut self, range: u64, descriptors: &Descriptors) {
-        let caught_up = |(generation, served): &(u64, Served)| {
+        let caught_up = |(generation, served, _): &(u64, Served, Option<String>)| {
             served.range == range && descriptors.reaches(range, served.after(), *generation)
         };
         if !self.waiting.iter().any(caught_up) {
             return;
         }
         self.violation = (self.waiting.iter().filter(|waiting| caught_up(waiting)))
-            .find_map(|(_, served)| served.fault(served.held(descriptors)));
+            .find_map(|(_, served, _)| served.fault(served.held(descriptors)));
         self.waiting.retain(|waiting| !caught_up(waiting));
     }
 
     /// Check 9's verdict on a whole run: [`ServingWithinSpan::verdict`], and then what still
-    /// waits, judged by the map as it stands. That is how the check judged it at once before
-    /// it waited, so a run that passed then passes here. Never asked of a prefix (D-192).
+    /// waits. It is a violation where the map made it one when it began to wait, and where the
+    /// map as it stands does. A statement that nothing confirmed excuses nothing, whatever else
+    /// landed since. Never asked of a prefix (D-192).
     ///
     /// # Errors
     ///
@@ -1964,7 +1967,9 @@ impl ServingWithinSpan {
     pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
         self.verdict()?;
         (self.waiting.iter())
-            .find_map(|(_, served)| served.fault(served.held(descriptors)))
+            .find_map(|(_, served, at_once)| {
+                (at_once.clone()).or_else(|| served.fault(served.held(descriptors)))
+            })
             .map_or(Ok(()), |fault| Err(format!("{fault}; {UNTRACED}")))
     }
 
@@ -2275,8 +2280,8 @@ struct Candidate {
 /// between a durable apply and its trace splits or moves the range again from what it
 /// restated. The map then lacks the descriptor that the second change starts from, or the
 /// history lacks the apply of a configuration below it. The second change is judged once a
-/// replica has traced the first, and at the run's end as the map stands
-/// ([`SplitLineage::ended`]).
+/// replica has traced the first. If none does, it is a violation at the run's end where it was
+/// one at once ([`SplitLineage::ended`]).
 // D-100
 // D-106: check 18's configuration history keyed on the configuration in force.
 // D-NNN: a change that waits for the one before it.
@@ -2331,6 +2336,8 @@ struct Change {
     /// late.
     stated: Option<u64>,
     what: ChangeOf,
+    /// The violation that it was by the trace when it began to wait.
+    at_once: Option<String>,
 }
 
 /// What a [`Change`] is.
@@ -2400,10 +2407,13 @@ impl SplitLineage {
 
     /// Judges `change`, or has it wait where the trace does not say yet what it starts from.
     // D-NNN
-    fn judge_or_wait(&mut self, change: Change, descriptors: &Descriptors) {
+    fn judge_or_wait(&mut self, mut change: Change, descriptors: &Descriptors) {
         if self.known_below(&change, descriptors) {
             self.judge(&change, descriptors);
         } else {
+            let mut now = self.clone();
+            now.judge(&change, descriptors);
+            change.at_once = now.violation;
             self.waiting.push(change);
             self.waited += 1;
         }
@@ -2656,9 +2666,11 @@ impl SplitLineage {
                 if descriptors.before(*range, *index).is_some() {
                     self.named.insert(*range);
                 } else {
-                    // D-NNN: the split that makes this range is still to be traced. Its
-                    // generation is the change's own to wait for.
-                    self.had_early(*range, index.saturating_sub(1), 0);
+                    // D-NNN: the split that makes this range is still to be traced. A replica
+                    // that had stated nothing below the index is of no range the map can have.
+                    let below = index.saturating_sub(1);
+                    let stated = descriptors.stated_ahead(node, *range, below);
+                    self.had_early(*range, below, stated.map_or(u64::MAX, |it| it.generation));
                 }
                 self.named.insert(*right);
                 self.splits.insert((*range, *index), (*right, key.clone()));
@@ -2700,6 +2712,7 @@ impl SplitLineage {
                                 index,
                                 stated,
                                 what,
+                                at_once: None,
                             },
                             descriptors,
                         );
@@ -2730,6 +2743,7 @@ impl SplitLineage {
                         index,
                         stated,
                         what,
+                        at_once: None,
                     },
                     descriptors,
                 );
@@ -2874,7 +2888,10 @@ impl SplitLineage {
     }
 
     /// Check 18's split and configuration clauses on a whole run: [`SplitLineage::verdict`],
-    /// and then what still waits, judged as the map stands. Never asked of a prefix (D-192).
+    /// and then what still waits. A change is a violation where it was one when it began to
+    /// wait, and where the map as it stands makes it one. A range's id was taken twice where a
+    /// split made the range and the map never came to what a node had of it before. Never asked
+    /// of a prefix (D-192).
     ///
     /// # Errors
     ///
@@ -2887,6 +2904,7 @@ impl SplitLineage {
         }
         let mut ended = self.clone();
         for change in &self.waiting {
+            ended.violation = ended.violation.or_else(|| change.at_once.clone());
             ended.judge(change, descriptors);
         }
         for ((parent, index), (right, _)) in &self.splits {

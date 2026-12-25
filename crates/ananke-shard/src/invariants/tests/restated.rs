@@ -575,3 +575,176 @@ fn a_server_that_applies_out_of_order_is_check_4s() {
         "{order}"
     );
 }
+
+/// Generation 9 is nobody's, and node 3 goes by the true split. Each thing that it did is what the
+/// true split asks for, and is still the violation that it was before that split was traced.
+#[test]
+fn a_statement_that_never_lands_excuses_nothing() {
+    let begun = || started(b"m", 9);
+    let refused = vec![applied(3, 2, 6, b"x", ApplyEffect::OutOfSpan)];
+    let second = split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10);
+    for (did, words) in [
+        (
+            refused,
+            "serving within span: server 3 refused index 6 of range 2",
+        ),
+        (
+            second,
+            "descriptor lineage: range 2's value at its split's index 8",
+        ),
+    ] {
+        let records = [begun(), did, split_traced()].concat();
+        passes_at_every_prefix(&records);
+        ends_with(&records, words);
+    }
+    let without_6 = |mut records: Vec<TraceRecord>| {
+        let states_6 =
+            |event: &TraceEvent| matches!(event, TraceEvent::RangeDescriptor { range: 6, .. });
+        records.retain(|record| !states_6(&record.event));
+        records
+    };
+    // These two were right by the map before the true split, and are not by the map after it.
+    let served = vec![applied(3, 2, 6, b"x", ApplyEffect::Applied)];
+    let second = split_records(3, 2, 8, 3, b"f", b"a", b"z", 1, 10);
+    for (fold, did, words) in [
+        (
+            Fold::ServingWithinSpan,
+            served,
+            "serving within span: server 3 applied index 6 of range 2",
+        ),
+        (
+            Fold::SplitLineage,
+            second,
+            "descriptor lineage: range 2's value at its split's index 8",
+        ),
+    ] {
+        let whole = without_6(started(b"z", 9));
+        let checker = folded(&[whole, did, split_traced()].concat());
+        assert_eq!(checker.verdict_of(fold), Ok(()));
+        let ended = checker.ended_of(fold).expect_err(words);
+        assert!(ended.starts_with(words), "{ended}");
+    }
+    // Node 3 splits range 6, which it had stated at generation 9 or not at all, and a crash cuts
+    // the apply from the trace. Then range 6's own split is traced.
+    let mut splits_it = split_records(3, 6, 8, 2, b"t", b"m", b"z", 9, 11);
+    splits_it.retain(|record| !matches!(record.event, TraceEvent::RaftApply { .. }));
+    for begun in [begun(), without_6(begun())] {
+        let records = [begun, splits_it.clone(), split_traced()].concat();
+        passes_at_every_prefix(&records);
+        ends_with(
+            &records,
+            "descriptor lineage: range 2's split at index 5 names right half 6, which",
+        );
+    }
+}
+
+/// A start of `node` that states range 6 at `index` and `generation`, with `voters`.
+fn starts_with_6(
+    node: u64,
+    index: u64,
+    generation: u64,
+    voters: &[u64],
+    departed: &[(u64, u64)],
+) -> Vec<TraceRecord> {
+    vec![
+        crashed(node),
+        configured(node, 6, voters, None),
+        recovered(node, 6, index),
+        stated_with(node, 6, index, (b"a", b"z"), generation, voters),
+        restated_leaving(node, &[6], departed),
+    ]
+}
+
+/// Node 1 applied the change that drops node 4 from range 6 and crashed before it traced it. It
+/// states the change, leads, and answers node 4, which deletes its replica.
+fn collected_on_a_statement() -> Vec<TraceRecord> {
+    let mut records: Vec<_> = [1, 2, 4]
+        .map(|node| created(node, 6, b"a", b"z", 4, &[1, 2, 4]))
+        .to_vec();
+    records.extend([1, 2, 4].map(|node| restated(node, &[6])));
+    records.push(configured(1, 6, &[1, 2, 4], Some(&[1, 2, 3])));
+    records.extend(starts_with_6(1, 9, 5, &[1, 2, 3], &[]));
+    records.push(leader(1, 6, 3, 9));
+    let seq = run_of(4) + 1;
+    records.push(record(
+        1,
+        TraceEvent::RangeCollectionAnswered {
+            server: 1,
+            range: 6,
+            asker: 4,
+            seq,
+            index: 9,
+            lease: false,
+            applied: 9,
+            generation: Some(5),
+            voters: vec![1, 2, 3],
+        },
+    ));
+    let mut gone = removed_at(4, 6, 5);
+    if let TraceEvent::RangeRemoved {
+        kept: Some(kept), ..
+    } = &mut gone.event
+    {
+        kept.seq = seq;
+    }
+    records.push(gone);
+    records
+}
+
+/// Check 14 reads what a start states: its configuration and its descriptor. It takes no value of
+/// check 7's map, so it needs no wait. Without either statement it fails as it should.
+#[test]
+fn check_14_takes_a_restated_change_for_evidence() {
+    let change_traced = stated_with(2, 6, 9, (b"a", b"z"), 5, &[1, 2, 3]);
+    let mut records = collected_on_a_statement();
+    records.push(change_traced);
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+
+    let lacks = |what: fn(&TraceEvent) -> bool, words: &str| {
+        let mut records = collected_on_a_statement();
+        records.retain(|record| !what(&record.event));
+        let proof = folded(&records).verdict_of(Fold::RemovalProof);
+        assert!(proof.expect_err(words).ends_with(words));
+    };
+    lacks(
+        |event| matches!(event, TraceEvent::RaftConfig { joint: false, .. }),
+        "while its configuration in force names node 4",
+    );
+    lacks(
+        |event| matches!(event, TraceEvent::RangeDescriptor { .. }),
+        "without its preceding evidence",
+    );
+}
+
+/// Check 21 reads the incarnation that a start states. Range 6 comes back to node 4 by a change
+/// that only node 1 has stated, and a crash cuts the new replica's creation from the trace.
+#[test]
+fn check_21_takes_a_new_replica_at_a_generation_that_nobody_has_traced() {
+    let returned = |incarnation: u64| {
+        let mut records = collected_on_a_statement();
+        records.extend(starts_with_6(1, 20, 6, &[1, 2, 4], &[]));
+        records.extend(starts_with_6(4, 20, 6, &[1, 2, 4], &[(6, 5)]));
+        for record in &mut records {
+            if let TraceEvent::RaftRecovered {
+                server: 4,
+                incarnation: states,
+                ..
+            } = &mut record.event
+            {
+                *states = incarnation;
+            }
+        }
+        records.push(stated_with(2, 6, 9, (b"a", b"z"), 5, &[1, 2, 3]));
+        records.push(stated_with(2, 6, 20, (b"a", b"z"), 6, &[1, 2, 4]));
+        records
+    };
+    let records = returned(10);
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+    // The one that it removed.
+    ends_with(
+        &returned(9),
+        "removal durability: node 4 recovered range 6 at incarnation 9, which it had removed",
+    );
+}
