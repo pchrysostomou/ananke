@@ -44395,14 +44395,15 @@ its entry.
 | The open of a store | Yes. |
 | A fallback, which looks for an older manifest whose every table is there (D-022) | Yes. It passes over a manifest with a table that differs (`TableDamaged`). |
 | `open_span_source`, from which a running engine installs a snapshot (D-054) | Yes. It refuses the source, and the stream starts again. |
-| `Assembler::verify`, the end of a snapshot's stream to a server with one group | Yes. The next open would find the table too, but only when the old store is gone. |
+| `Assembler::verify`, the end of a snapshot's stream to a server with one group | Yes. The next open would find the table too, but only when the install has put it in the place of the old store. That store is gone then, and the server is refused for lost state. Here the old store is whole, and the server asks for the stream again. |
 | `Assembler::finish` and `adopt_staged`, which come after it | No. They read and copy the files that `verify` compared. The engine opens the copies and compares again. |
 | `staged_value`, `staged_record` and `staged_record_and_next`, which read one or two keys of a snapshot | No. Before an install they read a directory that `open_span_source` then compares, before anything changes. The leader's own reading of its checkpoint decides only whether it takes a new one. |
 | A table that the engine has just written: by a flush, a compaction, an install or a checkpoint | No. One writer makes the bytes and the entry, and the file is new. The next open compares. |
 | `checkpoint`, which copies the tables in service | No. They were compared at the open or written since. Whoever opens the copy compares. |
 
-**4. What this changes for D-226.** Two of its tests run a broken server whose streams do not say their take
-(`StreamOfNoTake`). It ended with an older take's table under a newer one's name, installed it, and lacked
+**4. What this changes for the tests of broken servers.** A stream carries one take of a range's snapshot. D-226
+made each stream say which take it carries. Two of its tests run a broken server with one group whose streams do not
+say it (`StreamOfNoTake`). It ended with an older take's table under a newer one's name, installed it, and lacked
 keys. The comparison refuses that table now, and the server asks for the stream again. So the tests assert the
 refusal where they asserted the lost keys: the broken server ends with a wrong table and is refused for it,
 and the correct server never has one. No store without keys is installed by either.
@@ -44410,8 +44411,35 @@ On the code of before, 18 of the test's 266 places ended in a store that lacks k
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51839935396)). Now none does, and the comparison refuses
 a wrong table in 28 of them ([run](https://github.com/pchrysostomou/ananke/actions/runs/51839447928)).
 
+Three tests of a broken node with many ranges needed the wrong table in the store, since what they show comes after
+it. There the engine alone compares (`open_span_source`). So each runs its broken node with
+`Variant::OpenIgnoresEntry` beside the node's own variant: the wrong table is installed as before, and the test
+shows what it showed. Each also runs the same node over the engine as it stands, and asserts what happens now.
+
+| Test | As found | Over the engine as it stands |
+|---|---|---|
+| `a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key` | In 35 of 2,286 cases a store with an older table is installed, and 3 of them lack a key. The code of before loses a key in the same 3 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51843905880)). | All 88 installs with an older table are refused, no key is lost, and each of those receivers has the range whole in the end ([run](https://github.com/pchrysostomou/ananke/actions/runs/51843886130)). |
+| `no_drawn_order_of_late_messages_and_restarts_installs_a_store_without_a_key` | 1,047 such installs in 7,000 drawn orders, and 172 stores that lack a key. Before: the same 172. | All 2,086 are refused, and no key is lost. |
+| `seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it`, the one seed of check 24 (D-216) | Node 3 installs the older table, and check 24 names it. | With the comparison on node 3 alone the run is the same, record for record, until node 3 has read the store that it would install. It refuses it, and the older table never goes in. This run does not show that node 3 gets the range again: it fails on node 2's read bound first, which is the load of `SharedSnapshotDir`. The first two tests show it. With the comparison on every node check 24 names no install either. There node 2 refuses another older table ten seconds earlier; its user keys were the right ones, so check 24 had not named it. |
+
+In the first two the test itself compares the staged files with the leader's two snapshots, byte for byte, to know
+that an older table is there. `raft::run_on_engine` gives the servers of a simulated cluster their engine's
+variant. No seed draws it, and every other run has the correct engine.
+
+**The sweeps of the two broken servers**, 1,000 seeds each,
+[before](https://github.com/pchrysostomou/ananke/actions/runs/51843367516) and
+[now](https://github.com/pchrysostomou/ananke/actions/runs/51843384719). With one group nothing moves: under
+`SharedSnapshotDir`, under it with `IgnoreIncarnation`, and under `StreamOfNoTake` the 3,000 runs are the same, byte
+for byte. On the node, where the engine compares at each install, some runs move, and the catches do not fall. Under
+`SharedSnapshotDir` 155 of 1,000 runs differ. Its wedge, which is its catch, is read on 235 seeds before and on 239
+now; the re-take on all; a stream scrambled under the follower on 416 and 461; the aimed arm on 18 and 21; and a half
+alone that fails the per-range answer on 30 and 25. With `IgnoreIncarnation` beside it 147 runs differ, and the wedge
+is read on 238 and 240. Under `StreamOfNoTake` alone no run differs. Under both 150 do, and the wedge is read on 229
+and 232. No sweep catches by a table with wrong contents: check 24 names no run of the 8,000. So no sweep runs
+`OpenIgnoresEntry`, and no floor changes.
+
 **5. What holds each rule.** `Variant::OpenIgnoresEntry` is the broken engine, which leaves the comparison out.
-Each test runs it beside the correct one, but for the two of the last lines. A plant is one line of the code
+Each test runs it beside the correct one, but for those of the lines five and six. A plant is one line of the code
 broken by hand. Each one fails the tests that the table names for it.
 
 | Rule | Test |
@@ -44422,6 +44450,8 @@ broken by hand. Each one fails the tests that the table names for it.
 | A source with such a table is refused | `a_source_with_an_earlier_checkpoints_table_is_refused` |
 | A stream that ends with such a table is refused, before the install | `a_streamed_table_that_is_not_the_one_listed_is_refused_before_the_install` |
 | `verify` returns what the writer put in | `verify_returns_what_the_table_holds` |
+| A node refuses an install with such a table and loses no key by it | the three tests of point 4 |
+| After it the node has the range whole, by the same take's stream or a fresh one's | the first two of them |
 
 **Not chosen.** A checksum of the whole table in the entry would tell any two tables apart. It changes the
 manifest's format, and the six fields are there already. An open that refuses the store at once would be a second
@@ -44429,8 +44459,8 @@ way to treat the same loss: whether a store with lost writes may run is the call
 
 **Not covered.** Two intact tables that agree in all six fields and differ in a value between are not told apart.
 The level is not compared, since the file does not say it. A file that is exchanged while the engine runs is found
-at the next open. A wrong table is found and not repaired. No sweep shows the broken engine, because no run was
-seen to put one table in another's place.
+at the next open. A wrong table is found and not repaired. No storage sweep shows the broken engine, because no
+run of theirs was seen to put one table in another's place.
 
 **Sentences that changed.** docs/SPEC.md §2.4 said nothing of a start; its last point is new. docs/RAFT.md §1 said
 that the receiver "verifies every staged table with the engine's own checks and the staged snapshot record against the

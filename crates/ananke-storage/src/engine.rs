@@ -77,7 +77,8 @@
 //! [`Variant::CheckpointVersionPerSpan`], whose checkpoint of several spans copies
 //! each at its own version; and [`Variant::OpenIgnoresEntry`], which takes any intact
 //! table for the one the manifest lists. The last one is caught by the crate's own tests
-//! and by no sweep: no run of the sweeps was seen to put one table in another's place.
+//! and by no storage sweep: no run of those was seen to put one table in another's place.
+//! A broken server's snapshot stream does, and the tests of such servers run it beside them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
