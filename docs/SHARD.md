@@ -776,8 +776,8 @@ The quarantine is not copied (Q26), except where P's replica is quarantined (D-1
 replica is quarantined because its store may have lost a vote in some term of its group
 (D-035). R is a new group whose terms start at 1 at the split's apply, and no store held a
 vote of R's before that apply, so a re-seed of P's replica before the split lost nothing
-of R's. A re-seed after it can have: P's replica goes back to a checkpoint below `s`,
-replays `s` and makes R a second time, and the replica of R the node lost may have voted.
+of R's. A re-seed after it can have: P's replica comes back by a snapshot from below `s`,
+applies `s` and makes R a second time, and the replica of R the node lost may have voted.
 The apply cannot tell that replay from a first apply, since what would tell them apart was
 in the engine the node lost, so a replica of R made by the apply of `s` on a quarantined
 replica of P takes the quarantine, in the same batch, and is stated quarantined at its
@@ -882,7 +882,9 @@ bound's exception and nothing else counts a voter holding a replica of R quarant
 D-130, one a split's apply made on a quarantined replica of P, as one that cannot vote, as it
 counts such a placeholder, where the voters able to vote and the placeholders are a majority.
 The third is a replica of P that applies `s` on a node which holds a range that R has split
-into, and no R (D-214). That apply makes no R, so there too only R's leader can bring one. Where
+into, and no R (D-214). That apply makes no R, so there too only R's leader can bring one. Since
+D-NNN no node comes to that: its P has a descriptor from the start, which keeps such a range out,
+and only a merge could bring the case back. Where
 that replica of P is quarantined, the exception counts the voter as it counts one that holds an
 R quarantined under D-130. The fourth is a replica of P that applies `s` on a node which has left
 R since (D-211, below). It makes no R either, and the exception counts its voter in the same way.
@@ -914,28 +916,22 @@ between the engine's numbering of the switch and the switch: what it wrote there
 over the snapshot (D-133, D-220). After a wait the task asks the applied index again. So an
 entry that the snapshot covers is not applied, and one past it is applied once. The removal of
 a collected replica (§7) is such a switch too. From the switch on the host's descriptor is the
-one installed (D-220). A replica with no descriptor, a re-seeded user range for instance, is not
-initialised, so the rule lets a right half in beside it: its install replaces its Raft
-interval and the snapshot's span, as a placeholder's does, and no key configuration
-names for it beyond that (D-128). A node's replica of P that already applied past a
-snapshot answers it installed without switching ([RAFT.md:288–290][raft-installed-without-switching]), asked at the switch as well
+one installed (D-220). Every replica of a user range has a descriptor from the moment it is
+made: a bootstrap, a split's batch or an install writes one, and a node that lost its store
+makes no user range from configuration (D-NNN). So the table names every span that a range of
+the node claims, and the rule keeps R out until P has applied `s`. A node's replica of P that
+already applied past a snapshot answers it installed without switching
+([RAFT.md:288–290][raft-installed-without-switching]), asked at the switch as well
 as when the stream completes (D-132), so a replica of P that applied `s` is never set
-back below it. The same rule makes the apply's "R already initialised here" unreachable for
-a replica of P whose descriptor was in the host's table when R's install asked the rule for
-the last time, right before its switch: R could have been installed on the node only if that
-descriptor did not cover its span. P can still get a descriptor over that span after the
-question, from an earlier split or from a change of its voters. Then both hold the span until
-the apply of `s`, which finds R there and leaves it (D-214, the fourth window). An install of
-P's own gives it none so late. Its descriptor is in the table from its switch on, so the rule
-refuses R there (D-220). A replica with no
-descriptor that replays to `s` is a re-seeded replica of a range configuration names, whose
-log brought it back from the first entry; it applies `s` from the descriptor configuration
-names, which is the one its replay implies, as every other replica of P applies it (D-138,
-#199). R's install can land beside that one before it reaches `s`, or the install of a range
-that R has split into since. The apply of `s` then leaves what is there as it is (D-214). It
-looks in R's span for a range of a later generation than P's (§1), and holds that span
-meanwhile against an install into a placeholder and against the collection of a range in it
-(§7, D-167). Such an install asks the overlap rule once more under the same hold, right
+back below it. The same rule makes the apply's "R already initialised here" unreachable: R could
+have been installed on the node only if P's descriptor did not cover its span, and P's log
+narrows that span and never widens it, until a merge does (§6). An install of P gives it no
+wider one either, since the rule refuses P a span that R has. The apply asks all the same
+(D-214), and a merge will have to be read against this again. Before it makes R, it looks in
+R's span for a range of a later generation than P's (§1), and leaves what it finds there as it
+is. It holds that span meanwhile against an install into a placeholder and against the
+collection of a range in it (§7, D-167). Such an install asks the overlap rule once more under
+the same hold, right
 before its switch. So a node makes R once, and over no range that R has split into. Check 8
 asserts it, of the
 trace and whatever made either creation: a `RangeCreated` of a range on a node that holds it
@@ -1323,7 +1319,7 @@ replica's floors in checks 2 to 4. A re-seeded system replica is the exception: 
 writes its descriptor and index-0 state and its start restates it, so it is initialised,
 and its install, as any install onto an initialised replica, creates nothing and restarts
 the floors by the installed snapshot (D-116). A refused node re-seeds into a fresh engine in a new
-directory, opened at once, each range installed live as its stream completes (Q15; §11,
+directory, opened at once, each user range installed live as its stream completes (Q15; §11,
 storage 8).
 
 New events:
@@ -2140,13 +2136,15 @@ tree stands. A node has one engine (Q2).
    can install into that engine. The node re-seeds into a fresh engine in a new
    directory beside the refused one, which stays marked lost and quiesced, so D-041's
    rule that a directory that held a store never opens fresh holds; the fresh engine is
-   opened at once, each range installed live (item 5) as its stream completes, and a
-   durable per-replica refused mark is written into the new engine before it serves
-   (Q15). None of these exists today: not the new directory beside a refused one, not
-   the live install, not the mark. Since D-212 the new directory is marked whole once the
-   last of those marks is durable. A start looks at the newest directory alone, and opens
-   one that a re-seed built only if it is marked so. Otherwise the node is refused again
-   and re-seeds into the next one, whatever is left beside it.
+   opened at once. Ranges 0 and 1 are made in it, each with a durable refused mark before
+   it serves (Q15). Every other range comes back through a placeholder (§5), by a snapshot
+   that brings its descriptor, installed live (item 5) with the same mark in its batch, and
+   never by its log alone. A later start on that directory makes no user range from
+   configuration either (D-NNN). None of these exists today: not the new directory beside a
+   refused one, not the live install, not the mark. Since D-212 the new directory is marked
+   whole once the marks of ranges 0 and 1 are durable. A start looks at the newest directory
+   alone, and opens one that a re-seed built only if it is marked so. Otherwise the node is
+   refused again and re-seeds into the next one, whatever is left beside it.
    Issue #45 records when whole-node refusal is to be
    revisited: if losses in a shared engine turn out to be mostly attributable table
    drops. §6's stalled replica is not a refusal and needs none of this.
@@ -2573,9 +2571,10 @@ the membership scenario's extension, with what it found (Q34).
   routes: a client takes its key's range from the scenario's fixed map.
 - A loss in the shared engine (Q15; §11, storage 8): the whole node refused; its re-seed
   into a fresh engine in a new directory beside the refused one, which stays marked lost
-  and quiesced, opened at once, each range installed live as its stream completes, and a
-  durable per-replica refused mark written into the new engine before it serves; and, since
-  D-212, the new directory marked whole after the last of those marks, without which no
+  and quiesced, opened at once, ranges 0 and 1 made in it and each user range installed live
+  as its stream completes (D-NNN), and a durable per-replica refused mark written into the new
+  engine before it serves; and, since D-212, the new directory marked whole after the marks of
+  ranges 0 and 1, without which no
   start opens it.
   Incarnation and quarantine are per replica (Q26), the incarnation drawn at each creation
   of a replica from the node's generator (SHARD.md:1372-1379), and `RaftRecovered`,
@@ -2588,7 +2587,8 @@ the membership scenario's extension, with what it found (Q34).
   one another; and a crash arm on a stream of its own, `reseed-crash` (D-031), that
   crashes the refused node after one replica's refused mark is written into the new
   engine and before that replica answers anything other than its re-seed stream, then
-  restarts it.
+  restarts it. Since D-NNN that replica is range 1's, and a second crash falls on the first
+  mark that an install writes.
 - Leader-relative fault arms choose their range from their own stream (§11, env 8).
 
 **Entry criterion.** Stage A's exit, which puts Q16's queue under the batch frames and
@@ -2614,7 +2614,8 @@ Q13's method under the cores' seeds; and questions 1 to 3 approved.
   stream, none abandoned for a chunk of another identity, which today restart each other
   (SHARD.md:573-576); (c) traces each replica's refused mark durable before that replica's
   first answer other than its re-seed stream, the event that records the mark named in the
-  node's entry; (d) after the arm's crash, restarts the replica whose mark was written as
+  node's entry, and has a user range's placeholder answer nothing before that mark but
+  rejections that carry the refused and the re-seeded mark (D-NNN); (d) after the arm's crash, restarts the replica whose mark was written as
   refused, and re-seeds it; and (e) ends the run with the refused directory still marked
   lost and no file in it changed after the refusal, so it never opened fresh (D-041). The
   arm's firing is asserted on every seed. The variant approved under question 3 is caught
@@ -3425,10 +3426,11 @@ item 11), and D-043 streams to every designated follower at once.
 
 **Q15. A loss in a shared engine.** _Load-bearing._ Refuse the whole node on a loss in
 its shared engine. Re-seed into a fresh engine in a new directory beside the refused one
-(which stays marked lost and quiesced), opened at once, each range installed live as its
-stream completes, with a durable per-replica refused mark written into the new engine
-before it serves, and the new directory marked whole after the last of them, without which
-no start opens it (#99, D-212).
+(which stays marked lost and quiesced), opened at once. Ranges 0 and 1 are made in it, and
+every user range comes back by a snapshot that brings its descriptor, installed live as its
+stream completes (D-NNN). Each replica has a durable refused mark in the new engine before it
+serves, and the new directory is marked whole after those of ranges 0 and 1, without which no
+start opens it (#99, D-212).
 Issue #45 records the "wrong if": revisit whole-node refusal if losses
 in a shared engine turn out to be mostly attributable table drops. Reason: lost log
 records cannot be attributed to ranges, so refusal per range is not safe in general
