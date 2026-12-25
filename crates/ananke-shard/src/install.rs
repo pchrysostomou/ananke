@@ -5541,6 +5541,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// The answers to chunks that the task sent back, all for `to`: where each went, and what it
+    /// says.
+    // D-NNN: an answer without a route goes back to its request's sender.
+    fn sent_back(
+        trace: &[ananke_env::sim::TraceRecord],
+        to: ServerId,
+    ) -> Vec<(SocketAddr, SnapshotStatus)> {
+        trace
+            .iter()
+            .filter_map(|record| match &record.event {
+                TraceEvent::MessageSent { to, payload, .. } => Some((*to, payload)),
+                _ => None,
+            })
+            .filter_map(|(at, payload)| {
+                let decoded = crate::frame::decode(payload).ok()?;
+                assert_eq!(decoded.to, Some(to), "no route names that server");
+                match &decoded.messages[..] {
+                    [answer] => match answer.frame.message {
+                        Message::InstallSnapshotResponse { status, .. } => Some((at, status)),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// The answer that an install waits with is the completing chunk's, and it goes back to
     /// that chunk's sender, whatever chunk comes meanwhile and from where (D-NNN). The sender's
     /// server started again at another address while the install was pending, and its resend is
@@ -5572,26 +5599,8 @@ pub(crate) mod tests {
             let decided = env.decision();
             task.finish(R2, FROM, r2_repair(), decided).await;
         });
-        let back: Vec<(SocketAddr, SnapshotStatus)> = trace
-            .iter()
-            .filter_map(|record| match &record.event {
-                TraceEvent::MessageSent { to, payload, .. } => Some((*to, payload)),
-                _ => None,
-            })
-            .filter_map(|(at, payload)| {
-                let decoded = crate::frame::decode(payload).ok()?;
-                assert_eq!(decoded.to, Some(FROM), "no route names server 4");
-                match &decoded.messages[..] {
-                    [answer] => match answer.frame.message {
-                        Message::InstallSnapshotResponse { status, .. } => Some((at, status)),
-                        _ => None,
-                    },
-                    _ => None,
-                }
-            })
-            .collect();
         assert_eq!(
-            back,
+            sent_back(&trace, FROM),
             [
                 (
                     SocketAddr::from(([10, 0, 9, 44], 7000)),
@@ -5599,6 +5608,49 @@ pub(crate) mod tests {
                 ),
                 (asker(FROM).sender, SnapshotStatus::Restart),
             ]
+        );
+    }
+
+    /// However a stream starts over, the answer goes back to the chunk that drew it (D-NNN).
+    /// The stream's server has another address at each chunk. A chunk from the middle of a file
+    /// begins no assembly, and a chunk of another take has the assembly start over (D-226).
+    // D-NNN: an answer without a route goes back to its request's sender.
+    #[test]
+    fn every_start_over_goes_back_to_the_chunk_that_drew_it() {
+        const FROM: ServerId = ServerId(4);
+        /// The host each chunk came from, the take it is of, its offset, and what it is answered.
+        const CHUNKS: [(u8, u32, u64, SnapshotStatus); 5] = [
+            (41, TAKE, 5, SnapshotStatus::Restart),
+            (42, TAKE, 0, SnapshotStatus::More),
+            (43, TAKE + 1, 0, SnapshotStatus::Restart),
+            (44, TAKE + 1, 5, SnapshotStatus::Restart),
+            (45, TAKE + 1, 0, SnapshotStatus::More),
+        ];
+        let at = |host| SocketAddr::from(([10, 0, 9, host], 7000));
+        let ((), trace) = on_a_node(move |env| async move {
+            let (mut task, _store, _local, _follower) = task_on(&env, R2, &[]).await;
+            for (host, take, offset, _) in CHUNKS {
+                let chunk = Message::InstallSnapshot {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                    take,
+                    file: Bytes::from_static(b"CURRENT"),
+                    offset,
+                    total: 16,
+                    done: false,
+                    data: Bytes::from_static(b"first"),
+                };
+                let asker = Asker {
+                    id: FROM,
+                    sender: at(host),
+                };
+                task.chunk(R2, asker, chunk).await;
+            }
+        });
+        assert_eq!(
+            sent_back(&trace, FROM),
+            CHUNKS.map(|(host, _, _, status)| (at(host), status))
         );
     }
 

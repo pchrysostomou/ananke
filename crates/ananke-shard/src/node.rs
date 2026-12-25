@@ -4486,6 +4486,19 @@ mod tests {
             })
             .collect();
         assert_eq!(matched, [(address(LEADER), vec![1]), (moved, vec![2])]);
+        // And neither leaves before what it says is on the disk (D-026).
+        let order = run
+            .log
+            .iter()
+            .filter(|note| matches!(note, Note::Persisted(_) | Note::Returned(..)));
+        let order: Vec<&Note> = order.collect();
+        let expected = [
+            Note::Persisted(R1),
+            Note::Returned(address(LEADER), vec![R1]),
+            Note::Persisted(R1),
+            Note::Returned(moved, vec![R1]),
+        ];
+        assert_eq!(order, expected.iter().collect::<Vec<_>>());
     }
 
     /// The round arms its persists: they are polled in one pass **before the task
