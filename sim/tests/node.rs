@@ -519,6 +519,11 @@ struct Coverage {
     /// asserted beside the checker's verdict (PROPOSED D-141): the seeds on which it
     /// tripped, with the violation, which the sweep's verdict fails.
     right_half_not_restated: Vec<(u64, String)>,
+    /// The live ranges that no client asked for a write in time after the last heal, judged
+    /// from their first write and not from the heal (`raft::Report::first_writes_asked_late`):
+    /// the seed, the range and the time from the heal.
+    // D-NNN
+    first_writes_asked_late: Vec<(u64, u64, Duration)>,
     /// The restatements past a split the clause excused, by a voter that had not applied
     /// it and whose P an install had put there since its last refusal, or that had applied it
     /// beside a part of the right half (D-214) (`Excused`), and the seeds on which one was;
@@ -667,6 +672,7 @@ impl std::fmt::Debug for Coverage {
             .field("descriptors_stated", &self.descriptors_stated)
             .field("takes_restated", &self.takes_restated)
             .field("takes_restated_seeds", &self.takes_restated_seeds)
+            .field("first_writes_asked_late", &self.first_writes_asked_late)
             .field("right_half_not_restated", &self.right_half_not_restated)
             .field("right_half_excused", &self.right_half_excused)
             .field("right_half_excused_seeds", &self.right_half_excused_seeds)
@@ -738,6 +744,13 @@ impl Coverage {
         let takes_restated = report.takes_restated();
         self.takes_restated += takes_restated;
         self.takes_restated_seeds += u64::from(takes_restated > 0);
+        // D-NNN
+        let late = report.first_writes_asked_late();
+        self.first_writes_asked_late.extend(
+            late.into_iter()
+                .map(|(range, took)| (report.seed, range, took)),
+        );
+        self.first_writes_asked_late.sort_unstable();
         // D-107: check 8's right-half clause, folded over the correct node.
         // PROPOSED(D-141): under reading R, asserted by the sweep's verdict
         // (`raft::Report::right_half_held`); printed here with what it excused, and the
@@ -1081,6 +1094,7 @@ impl Coverage {
             descriptors_stated,
             takes_restated,
             takes_restated_seeds,
+            first_writes_asked_late,
             right_half_not_restated,
             right_half_excused,
             right_half_excused_seeds,
@@ -1225,6 +1239,8 @@ impl Coverage {
         self.descriptors_stated += descriptors_stated;
         self.takes_restated += takes_restated;
         self.takes_restated_seeds += takes_restated_seeds;
+        self.first_writes_asked_late.extend(first_writes_asked_late);
+        self.first_writes_asked_late.sort_unstable();
         self.right_half_not_restated.extend(right_half_not_restated);
         self.right_half_not_restated.sort();
         self.right_half_excused += right_half_excused;
@@ -1841,6 +1857,25 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         "no restart restated a replica's own take over {seeds} seeds: the restatement has gone \
          back to tracing every record as an install, or no node restarts onto a take of its \
          own, and `SnapshotWithoutCurrentLast` has nothing to be told apart from"
+    );
+    // D-NNN. After the last heal a range has 2 s to complete a client's write. The clients draw
+    // their keys, so once in some ten thousand runs a range is asked for no write in that time.
+    // It is then judged from its first write, and from its answers until then. A range that
+    // the checks see so has to stay the exception.
+    println!(
+        "node: live ranges judged from their first write after the last heal and not from the \
+         heal, since no client asked them for one in time (D-NNN): {} over {seeds} seeds, as \
+         (seed, range, time from the heal): {:?}",
+        coverage.first_writes_asked_late.len(),
+        coverage.first_writes_asked_late,
+    );
+    assert!(
+        coverage.first_writes_asked_late.len()
+            <= usize::try_from(2 + seeds / 2_000).expect("a few"),
+        "the clients left {} live ranges without a write for too long after the last heal over \
+         {seeds} seeds, more than two and one in 2,000 seeds: {:?}",
+        coverage.first_writes_asked_late.len(),
+        coverage.first_writes_asked_late,
     );
     // Check 8's right-half clause under the owner's reading R of D-107 (2026-11-14) is
     // asserted by the sweep's verdict above (`raft::Report::right_half_held`; PROPOSED
@@ -7781,6 +7816,65 @@ fn seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tai
     report
         .check()
         .expect("the correct node passes seed 8885 on this tree");
+}
+
+/// Seed 4377 of the correct node's sweep, whose range 4 no client asks for a write until
+/// 2.03 s after the last heal, and which the check of the recovery time failed for it.
+///
+/// The range elects its leader 0.18 s after the heal. The clients ask it for 15 reads, and it
+/// answers them all. Its first write comes then and takes 33 ms. Counted from the heal that is
+/// 2.06 s, over the bound of 2 s, and until D-NNN the run failed with "range 4 took
+/// 2.061575238s after the last heal to complete a client write". Those were the clients' two
+/// seconds and not the range's, so the range is judged from that write, and from its answers.
+// D-NNN
+#[test]
+fn seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal() {
+    const RANGE: u64 = 4;
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let report = correct(4377);
+    report
+        .check()
+        .expect("the correct node passes seed 4377, whose range 4 is asked for no write in time");
+    let took = report.writes_after_heal_by_starting_range()[&RANGE]
+        .expect("range 4 completes a write after the last heal");
+    assert!(took > bound, "{took:?} after the heal, within {bound:?}");
+    assert_eq!(report.first_writes_asked_late(), [(RANGE, took)]);
+    // What the clients asked range 4 for from the heal until then, and when it answered.
+    let mut calls: BTreeMap<(u64, u64), (ananke_env::Instant, bool)> = BTreeMap::new();
+    let mut answers: BTreeMap<(u64, u64), ananke_env::Instant> = BTreeMap::new();
+    for record in &report.records {
+        if record.at < report.last_heal || record.at > report.last_heal + took {
+            continue;
+        }
+        match &record.event {
+            TraceEvent::ClientInvoke { client, seq, op }
+                if (report.key_range)(op.key()) == RANGE =>
+            {
+                calls.insert((*client, *seq), (record.at, op.is_write()));
+            }
+            TraceEvent::ClientReturn { client, seq, .. } => {
+                answers.insert((*client, *seq), record.at);
+            }
+            _ => {}
+        }
+    }
+    let unanswered: Vec<_> = calls
+        .keys()
+        .filter(|it| !answers.contains_key(it))
+        .collect();
+    assert!(
+        unanswered.is_empty(),
+        "range 4 answers all it is asked for: {unanswered:?}"
+    );
+    let writes: Vec<_> = calls.iter().filter(|(_, (_, write))| *write).collect();
+    assert_eq!((writes.len(), calls.len()), (1, 16), "one write, 15 reads");
+    let (operation, (call, _)) = writes[0];
+    assert!(
+        *call > report.last_heal + bound,
+        "the write is asked for {:?} after the heal, within {bound:?}",
+        call.duration_since(report.last_heal)
+    );
+    assert!(answers[operation].duration_since(*call) < Duration::from_millis(50));
 }
 
 /// Seed 2809 of the correct node's sweep on fdc5fc0, which the exemption's range
