@@ -10,22 +10,25 @@
 
 mod support;
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ananke_env::real::RealEnv;
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
-use ananke_env::{Clock, Environment, FileSystem};
+use ananke_env::{Clock, Either, Environment, FileSystem, Network, Socket, race};
 use ananke_raft::apply::{Command, apply_command, user_key};
 use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::format::{Verdict, check_format, record_format};
-use ananke_raft::message::Message;
+use ananke_raft::message::{Frame, Message, SIZE_LIMIT, SnapshotStatus};
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::snapshot::{
     Assembler, Feed, Repair, Sender, adopt_staged, parse_version, take_version,
 };
 use ananke_raft::store::{KeyPrefix, RaftStore};
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
+use ananke_raft::{NodeConfig, RaftConfig, run};
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
 use support::on_node;
@@ -319,6 +322,11 @@ async fn chunks(env: &SimEnv, dir: &Path, variants: Variants) -> Vec<Message> {
 /// start, and compares its keys with the state at [`AT`].
 async fn opened(env: &SimEnv, dir: &Path) -> End {
     assert!(adopt_staged(env, dir).await.unwrap(), "an install to adopt");
+    held_in(env, dir).await
+}
+
+/// Opens the store in `dir` and compares its keys with the state at [`AT`].
+async fn held_in(env: &SimEnv, dir: &Path) -> End {
     let (store, _) = RaftStore::open_dir(env.clone(), engine_config(dir), prefix())
         .await
         .expect("no check refuses the store");
@@ -499,4 +507,192 @@ fn a_table_of_an_older_take_is_never_installed_for_the_newer_takes_table_of_its_
     let lost = |case: &&(End, String)| matches!(case.0, End::KeysLost(_));
     assert!(buggy.iter().any(|case| lost(&case)), "no key is lost");
     assert!(failed(&correct).is_empty(), "{:?}", failed(&correct)[0]);
+}
+
+/// Where server `n` listens.
+fn addr(n: u8) -> SocketAddr {
+    SocketAddr::from(([10, 0, 0, n], 7000))
+}
+
+/// The file that a chunk is of.
+fn file_of(chunk: &Message) -> &Bytes {
+    let Message::InstallSnapshot { file, .. } = chunk else {
+        unreachable!("a sender's message is a chunk")
+    };
+    file
+}
+
+/// Streams the take at `dir` to server 1 as a leader does, until server 1 says that it is
+/// installed or has given `most` answers. A chunk without an answer is sent again.
+/// Whether it was installed.
+async fn lead<S: Socket>(
+    env: &SimEnv,
+    sock: &S,
+    dir: &Path,
+    variants: Variants,
+    most: usize,
+) -> bool {
+    let mut sender = stream(env, dir, variants).await;
+    let mut answers = 0;
+    while answers < most {
+        let message = sender.chunk(env, CHUNK).await.unwrap();
+        let from = ServerId(2);
+        let frame = Frame { from, message };
+        sock.send(addr(1), frame.encode()).await.unwrap();
+        let until = env.clock().now() + Duration::from_secs(1);
+        loop {
+            let recv = std::pin::pin!(sock.recv());
+            let timer = std::pin::pin!(env.clock().sleep_until(until));
+            let Either::Left(got) = race(env, recv, timer).await else {
+                break;
+            };
+            let Ok(frame) = Frame::decode(got.unwrap().1) else {
+                continue;
+            };
+            let Message::InstallSnapshotResponse {
+                take,
+                file,
+                offset,
+                status,
+                ..
+            } = frame.message
+            else {
+                continue;
+            };
+            // Nothing is lost or late on this wire, so this answers the last chunk.
+            assert_eq!(take, sender.take, "{status:?} names the take of its chunk");
+            match status {
+                SnapshotStatus::Installed => return true,
+                SnapshotStatus::Restart => sender.restart(),
+                SnapshotStatus::More => {
+                    sender.on_more(&file, offset);
+                }
+                other => panic!("{other:?} from a server with one stream"),
+            }
+            answers += 1;
+            break;
+        }
+    }
+    false
+}
+
+/// A real server is fed by a leader that is written by hand: first as many chunks of an
+/// older take as `held` says, and then the whole stream of a newer one at the same index and
+/// term. The two hold one name for two tables, and the older table is not the shorter one.
+/// How the second stream ended, read from the store that the server left on its disk.
+fn a_real_server_is_fed(variants: Variants, held: fn(&[Message]) -> usize) -> End {
+    let mut config = SimConfig::new(381);
+    config.net.p_drop = 0.0;
+    config.net.p_duplicate = 0.0;
+    let mut sim = Sim::new(config);
+    let (server, leader) = (sim.add_node(), sim.add_node());
+    let dir = Path::new("/server");
+    let raft = RaftConfig {
+        variants,
+        ..RaftConfig::default()
+    };
+    let config = NodeConfig {
+        id: ServerId(1),
+        listen: addr(1),
+        servers: (1..=3).map(|n| (ServerId(u64::from(n)), addr(n))).collect(),
+        initial_voters: (1..=3).map(ServerId).collect(),
+        raft,
+        engine: engine_config(dir),
+        inbox_capacity: 64,
+    };
+    let env = sim.env(server);
+    let inner = env.clone();
+    env.spawn("raft", async move {
+        let _ = run(inner, config).await;
+    });
+    let installed = on_node(&mut sim, leader, move |env| async move {
+        let sock = env.net().bind(addr(2)).await.unwrap();
+        for more in 1..=10 {
+            let dir = PathBuf::from(format!("/leader-{more}"));
+            let [first, second] = takes_around_a_compaction(&env, &dir, more).await;
+            let (old, new) = (files(&env, &first).await, files(&env, &second).await);
+            let (two, size) = old
+                .iter()
+                .rfind(|(name, _)| name.ends_with(".sst"))
+                .expect("the table of the memtables");
+            if new.iter().any(|(name, other)| name == two && size >= other) {
+                let held = held(&chunks(&env, &first, variants).await);
+                let older = lead(&env, &sock, &first, variants, held).await;
+                assert!(!older, "{held} chunks are not the whole of it");
+                return lead(&env, &sock, &second, variants, ROUNDS).await;
+            }
+        }
+        unreachable!("in no pair the older table is as long as the newer one")
+    });
+    if !installed {
+        return End::Never;
+    }
+    sim.crash(server);
+    sim.restart(server);
+    on_node(&mut sim, server, |env| async move {
+        held_in(&env, Path::new("/server")).await
+    })
+}
+
+/// A real server that holds every table of an older take, one of them under the name of
+/// another table of the newer take, installs the newer take whole. Without the take in the
+/// stream it keeps its own table and says that it installed a store without the keys.
+// D-NNN: a stream is known by its take as well.
+#[test]
+fn a_real_server_that_holds_an_older_takes_tables_installs_the_newer_take_whole() {
+    // The stream's first file is the format's record, and its tables are next.
+    let tables = |chunks: &[Message]| {
+        let table = |chunk: &Message| file_of(chunk).ends_with(b".sst");
+        chunks.iter().rposition(table).expect("a table") + 1
+    };
+    assert_eq!(
+        a_real_server_is_fed(Variants::correct(), tables),
+        End::Installed
+    );
+    let before = a_real_server_is_fed(Variant::StreamOfNoTake.into(), tables);
+    let End::KeysLost(lost) = &before else {
+        panic!("the server of before installs a store that lacks keys, not {before:?}");
+    };
+    assert_eq!(lost.len(), 8, "every user key is lost: {lost:?}");
+}
+
+/// A real server that holds a part of a table of an older take, whose name the newer take
+/// does not have, is streamed the newer take from its first byte. Without the take in the stream it
+/// asks for the rest of its table for ever.
+// D-NNN: a stream is known by its take as well.
+#[test]
+fn a_real_server_that_holds_a_part_of_a_table_that_left_installs_the_newer_take() {
+    let a_part = |chunks: &[Message]| {
+        let same_file = |two: &[Message]| file_of(&two[0]) == file_of(&two[1]);
+        let whole = chunks.windows(2).position(same_file);
+        whole.expect("a table of more than one chunk") + 1
+    };
+    assert_eq!(
+        a_real_server_is_fed(Variants::correct(), a_part),
+        End::Installed
+    );
+    assert_eq!(
+        a_real_server_is_fed(Variant::StreamOfNoTake.into(), a_part),
+        End::Never
+    );
+}
+
+/// A checkpoint with a table of 2^40 bytes, on a real disk, where nearly none of them has a
+/// block, is not streamed at all: no chunk names a size that was cut. One byte less is.
+// D-NNN: the bits above a size carry the take's mark.
+#[test]
+fn a_checkpoint_with_a_table_that_no_frame_can_name_is_not_streamed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let table = std::fs::File::create(tmp.path().join("000001.sst")).unwrap();
+    for (size, streams) in [(SIZE_LIMIT - 1, true), (SIZE_LIMIT, false)] {
+        table.set_len(size).unwrap();
+        let dir = tmp.path().to_path_buf();
+        let opened = RealEnv::run(|env| async move {
+            let to = ServerId(2);
+            Sender::open(&env, &dir, to, AT.0, AT.1, TERM).await.err()
+        });
+        let refused = opened.map(|error| error.kind());
+        let expected = (!streams).then_some(std::io::ErrorKind::InvalidData);
+        assert_eq!(refused, expected, "a table of {size} bytes");
+    }
 }

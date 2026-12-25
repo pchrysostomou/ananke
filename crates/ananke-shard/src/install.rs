@@ -3530,6 +3530,10 @@ pub(crate) mod tests {
     // D-NNN
     mod takes;
 
+    /// The mark of the take that every stream of these tests is of, so that an answer that
+    /// names no take is seen.
+    // D-NNN
+    const TAKE: u32 = 7;
     const R2: RangeId = RangeId(2);
     const R5: RangeId = RangeId(5);
     const HOSTED: [RangeId; 3] = [RangeId(1), R2, R5];
@@ -3721,7 +3725,7 @@ pub(crate) mod tests {
             term: 4,
             last_index: 40,
             last_term: 4,
-            take: 0,
+            take: TAKE,
         };
         let mut streams: Vec<Stream> = ranges
             .iter()
@@ -4065,9 +4069,10 @@ pub(crate) mod tests {
         }
         assert_eq!(counted.restarts, 0);
         assert!(matches!(
-            refusal(SnapshotStatus::Overlaps, 4, (40, 3, 0)),
+            refusal(SnapshotStatus::Overlaps, 4, (40, 3, TAKE)),
             Message::InstallSnapshotResponse {
                 status: SnapshotStatus::Overlaps,
+                take: TAKE,
                 ..
             }
         ));
@@ -4086,16 +4091,17 @@ pub(crate) mod tests {
     #[test]
     fn a_cap_wait_is_refused_with_a_waiting_answer_and_every_other_refusal_with_a_start_over() {
         const TERM: Term = 4;
-        const AT: snapshot::Echoed = (40, 3, 0);
+        const AT: snapshot::Echoed = (40, 3, TAKE);
         let read = |message: Message| match message {
             Message::InstallSnapshotResponse {
                 term,
                 last_index,
                 last_term,
+                take: TAKE,
                 status,
                 ..
             } => (term, last_index, last_term, status),
-            other => panic!("a refusal is an InstallSnapshotResponse, not {other:?}"),
+            other => panic!("a refusal is an InstallSnapshotResponse of its take, not {other:?}"),
         };
 
         // The cap-wait, taken through the function that chooses the status: the two
@@ -4492,7 +4498,12 @@ pub(crate) mod tests {
             .messages
             .into_iter()
             .find_map(|tagged| match tagged.frame.message {
-                Message::InstallSnapshotResponse { status, .. } => Some(status),
+                Message::InstallSnapshotResponse { status, take, .. } => {
+                    // D-NNN: the sender drops an answer that names another take than its
+                    // stream's, so a stream whose answers do not echo it never ends.
+                    assert_eq!(take, TAKE, "{status:?} names the take of its chunk");
+                    Some(status)
+                }
                 _ => None,
             })
     }
@@ -4668,7 +4679,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: 40,
                         last_term: 2,
-                        take: 0,
+                        take: TAKE,
                     },
                     source: source.clone(),
                     spans: vec![KeyPrefix::group(R2.get()).span()],
@@ -5198,7 +5209,7 @@ pub(crate) mod tests {
             term: 2,
             last_index: 30,
             last_term: 2,
-            take: 0,
+            take: TAKE,
             file: Bytes::from_static(b"CURRENT"),
             offset: 0,
             total: 16,
@@ -5224,7 +5235,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                 };
                 let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
                 else {
@@ -5266,7 +5277,7 @@ pub(crate) mod tests {
                 term: 2,
                 last_index: 30,
                 last_term: 2,
-                take: 0,
+                take: TAKE,
             };
             let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
                 panic!("the stream completes");
@@ -5303,6 +5314,7 @@ pub(crate) mod tests {
                     status: SnapshotStatus::Waiting,
                     last_index: 30,
                     last_term: 2,
+                    take: TAKE,
                     ..
                 }
             ),
@@ -5310,7 +5322,7 @@ pub(crate) mod tests {
             tagged.frame.message
         );
         assert!(
-            queued(ServerId(1), R2, &snapshot::waiting(2, (30, 2, 0))).is_none(),
+            queued(ServerId(1), R2, &snapshot::waiting(2, (30, 2, TAKE))).is_none(),
             "an answer is not a chunk, and is not answered"
         );
     }
@@ -5351,7 +5363,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                     file: Bytes::from_static(b"CURRENT"),
                     offset: 0,
                     total: 16,
@@ -5931,7 +5943,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 45,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                 },
                 source,
                 spans: vec![KeyPrefix::group(R2.get()).span()],
@@ -6006,7 +6018,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 45,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                 },
                 source,
                 spans: vec![
@@ -6246,7 +6258,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: 30,
                         last_term: 2,
-                        take: 0,
+                        take: TAKE,
                     },
                     source,
                     spans: vec![KeyPrefix::group(R2.get()).span(), span],
@@ -6431,7 +6443,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: index,
                         last_term: 2,
-                        take: 0,
+                        take: TAKE,
                     };
                     let Landing::Complete(install) = task.plan.on_chunk(R2, from, at, 16, true)
                     else {
@@ -6605,7 +6617,7 @@ pub(crate) mod tests {
                             term: 2,
                             last_index: case.snapshot,
                             last_term: 2,
-                            take: 0,
+                            take: TAKE,
                         };
                         let Landing::Complete(install) =
                             task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
@@ -6841,7 +6853,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: case.snapshot,
                         last_term: 2,
-                        take: 0,
+                        take: TAKE,
                     };
                     let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
                     else {
@@ -7076,7 +7088,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                 };
                 let staged = completed(&mut task, R2, at);
                 let left = described(R2, "k0", "k5", 2);
@@ -7311,7 +7323,7 @@ pub(crate) mod tests {
                             term: 2,
                             last_index: 40,
                             last_term: 2,
-                            take: 0,
+                            take: TAKE,
                         },
                         source,
                         spans: vec![KeyPrefix::group(of.get()).span()],
@@ -7755,7 +7767,7 @@ pub(crate) mod tests {
                 term: 2,
                 last_index: 30,
                 last_term: 2,
-                take: 0,
+                take: TAKE,
             };
             let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
                 panic!("the stream completes");
@@ -7988,7 +8000,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: index,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                 };
                 let r9 = |index: Index| Install {
                     range: R9,
@@ -8143,7 +8155,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: index,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                 };
                 let left = described(R2, "k0", "k5", 2);
                 let staged = completed(&mut task, R2, at(30));
@@ -8235,7 +8247,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                 };
                 let staged = completed(&mut task, R2, at);
                 let left = described(R2, "k0", "k5", 2);
@@ -8292,7 +8304,7 @@ pub(crate) mod tests {
                 term: 2,
                 last_index: 30,
                 last_term: 2,
-                take: 0,
+                take: TAKE,
             };
             let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
                 panic!("the stream completes");
@@ -8347,7 +8359,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: index,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                 };
                 let staged = completed(&mut task, R2, at);
                 checkpoint_with(&env, R2, index, Some(&left), &["k0x"], &staged).await;
@@ -8445,7 +8457,7 @@ pub(crate) mod tests {
                             term: 2,
                             last_index: 30,
                             last_term: 2,
-                            take: 0,
+                            take: TAKE,
                         },
                         source,
                         spans: vec![KeyPrefix::group(R2.get()).span(), key("k0")..key("k9")],
@@ -8590,7 +8602,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: 40,
                         last_term: 2,
-                        take: 0,
+                        take: TAKE,
                     },
                     source,
                     spans: vec![KeyPrefix::group(R9.get()).span()],
@@ -8643,7 +8655,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: 40,
                         last_term: 2,
-                        take: 0,
+                        take: TAKE,
                     },
                     source,
                     spans: vec![KeyPrefix::group(R9.get()).span()],
@@ -8713,7 +8725,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                 };
                 let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
                 else {
@@ -8818,7 +8830,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 6,
                     last_term: 2,
-                    take: 0,
+                    take: TAKE,
                 };
                 let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
                 else {
