@@ -1325,7 +1325,9 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    If it had to wait, `d` runs one round more. Both entries carry the address of every
    voter that is no bootstrap node and that range 0 had a record of when it joined. So
    whoever has the configuration reaches those voters without range 0, after a restart
-   too (D-223). While joint, commits and elections need majorities of both voter sets
+   too (D-223). The joint entry also waits until every fence of its leader is committed,
+   and so does that of a change that only removes (RAFT.md §1, D-231). While joint,
+   commits and elections need majorities of both voter sets
    (`Configuration::has_majority`, types.rs:121-127). A leader outside `C_new` steps
    down once it commits (RAFT.md:152-153).
 4. At the apply of `C_new`, each replica of X raises its descriptor's generation and
