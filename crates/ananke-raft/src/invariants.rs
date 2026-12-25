@@ -6,7 +6,10 @@
 //! Three more folds make the rules behind the properties visible in the trace. A
 //! server traces `RaftAppend` only once the entry is durable, so [`commit_majority`]
 //! can ask whether every entry a leader committed was durable on a majority when it
-//! did, which is what a server that sends before it persists breaks. A server's
+//! did, which is what a server that sends before it persists breaks. It asks for
+//! stores and not for servers: a store that a re-seed built stands in for the one
+//! its server lost only once a leader has committed an entry made after the loss
+//! (D-212), which is what a leader that counts such a follower at once breaks. A server's
 //! commit index only ever covers entries every later leader holds, so
 //! [`committed_never_truncated`] asks that no server truncates below its own commit
 //! index, which is what a follower that truncates on every append breaks. And a
@@ -15,6 +18,10 @@
 //! what a leader that commits by count alone breaks: the Figure 8 window, between a
 //! follower matching older entries and matching the leader's own, is a few
 //! milliseconds wide and needs no crash to be seen.
+//!
+//! Two more ask what a leader rests on when it counts a server that lost its store (D-212):
+//! [`no_vote_after_a_loss`], that such a server votes in no group again and leads none
+//! (D-035), and [`settled_once`], that no store is told twice that its loss is settled.
 //!
 //! # Every check is keyed by its group
 //!
@@ -47,9 +54,11 @@
 //! across calls — the reconstructed logs, the leaders per term, the committed set,
 //! the applied map, the snapshot floors, the configuration in force — so a slice
 //! costs only its own new events. It is the one implementation: every function in
-//! this module drives a [`Checker`] and reads one of its verdicts, so what the
+//! this module but two drives a [`Checker`] and reads one of its verdicts, so what the
 //! sweep sees at a slice boundary and what [`all`] says over the whole trace are
-//! the same fold reporting the same violation in the same words.
+//! the same fold reporting the same violation in the same words. The two are
+//! [`no_vote_after_a_loss`] and [`settled_once`], which are asked of a whole run and never
+//! at a slice.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -166,6 +175,15 @@ impl Logs {
                 ..
             } => {
                 if let Some(server) = traced.node {
+                    // A creation is a new store: whatever the view held of the replica was
+                    // the store a refusal lost (D-077), and a re-seed's floor can lie below
+                    // an entry of it. The sharded sweep's seed 707 re-seeds node 1 at 112
+                    // over a log that stopped at 120, whose prefix the restart had already
+                    // compacted to 119: the view kept 120 and lost what is below it, so the
+                    // next leader's 120 read as agreeing with a neighbour that differs at
+                    // 119. Nothing is compared against a store that no longer exists.
+                    // PROPOSED(D-131)
+                    self.logs.remove(&(*range, server));
                     self.snapshot(*range, server, *floor_index, *floor_term, true)?;
                 }
             }
@@ -291,6 +309,18 @@ impl Cell {
     }
 }
 
+/// Whether a store with this log and this snapshot floor holds `entry` at `index`. Where the
+/// view still shows an entry inside a prefix that the replica compacted itself, that entry is
+/// compared like any other. Such a prefix was committed, but the commit check may ask about
+/// another entry at the same index: a deposed leader's, that it commits beside the one the
+/// group has (#348). A prefix that came as a snapshot shows no entries, and is taken to hold
+/// what is asked for.
+// D-212
+fn held(log: Option<&Log>, floor: Index, index: Index, entry: (Term, u64)) -> bool {
+    log.and_then(|log| log.get(&index))
+        .map_or(floor >= index, |&shown| shown == entry)
+}
+
 /// What one index of one group applied as (SHARD.md §8, check 4): the entry, and
 /// what applying it did. `effect` is `None` for an apply the trace shows no effect
 /// for — the entries a restart's recovered applied index accounts for are read from
@@ -356,6 +386,47 @@ impl Applied {
     }
 }
 
+/// One store of a replica, as the trace showed it when a refusal took it: its entries, and
+/// the index that its snapshot reached.
+// D-212
+struct Held {
+    log: Log,
+    floor: Index,
+}
+
+/// A replica that lost its store, for the commit check.
+///
+/// The first store is the one that voted. What it held when it was lost stays counted: the
+/// replica may have acknowledged an entry before the loss, its answer may still be on the
+/// way, and every vote it gave after it had the entry went to a log that has the entry too.
+///
+/// What a later store of the same replica holds is another matter. The first one may have
+/// voted for a candidate of a higher term, which the committing leader has not heard of and
+/// whose log lacks the entry (#348). So a later store counts only from the commit, without
+/// it, of an entry that a leader made after the loss. No candidate that the lost store voted
+/// for holds that entry, so none of them can win any more.
+///
+/// The check asks for that reason and not for the way a leader sees to it: it does not read
+/// [`TraceEvent::RaftFenced`].
+// D-212
+#[derive(Default)]
+struct Loss {
+    /// Whether the first of `stores` could vote. A replica that came to a server after that
+    /// server's first refusal stands on an engine that a re-seed built and is quarantined
+    /// from its start (D-109, D-130), so the loss of such a store takes no vote with it.
+    could_vote: bool,
+    /// What each store held when it was lost, the first one first. No store after the first
+    /// ever voted (D-035), so what one of those had acknowledged is counted as if it were
+    /// still there, once the later ones count at all.
+    stores: Vec<Held>,
+    /// Per leader, its term and the first entry that it appended after the loss.
+    since: BTreeMap<u64, (Term, Index)>,
+    /// The lowest term in which a leader has committed such an entry. The later stores count
+    /// for the leaders of that term and of every later one. For the leader of an older term
+    /// a vote of the lost store in between is as dangerous as before.
+    cleared: Option<Term>,
+}
+
 /// One check's verdict: `None` while it holds, and its first violation once it
 /// fails. A fold returns at its first violation, so no later event can change a
 /// check's answer: once it has one, the check consumes no more events, and the
@@ -373,6 +444,436 @@ struct Verdicts {
     committed_never_truncated: Verdict,
     state_machine_safety: Verdict,
     commit_majority: Verdict,
+    incoming_voters: Verdict,
+}
+
+/// Per term, how far a log reached with entries of that term.
+type Reach = BTreeMap<Term, Index>;
+
+/// What one node's replicas of one group took into their logs, by the term of the entries. The
+/// node can have several, one after the other: each is a store of its own, with its own
+/// incarnation.
+///
+/// Two things are left out, since neither can be what a leader heard. What a store took at a
+/// later term than the entry's came from another leader. And what any store took before a leader
+/// accepted a change answers nothing of that change, so an acceptance empties the leader's own
+/// term ([`IncomingVoters::accepted`]).
+// D-216
+#[derive(Default)]
+struct Took {
+    /// The term the replica is at. `None` until the trace names one, for each store anew.
+    now: Option<Term>,
+    /// The incarnation that a creation or a recovery named last. Each store has one of its own
+    /// (Q26), so a recovery at another one speaks of another store.
+    incarnation: Option<u64>,
+    /// The store that is there.
+    here: Reach,
+    /// What was in `here` when the node crashed, until the next start has stated the replica.
+    /// A crash can cut a later term, and the cut of the log under it, from the trace once both
+    /// are durable. The start then states the shorter log first and the later term after it. A
+    /// crash can cut a removal too, and then the start states another store.
+    crashed: Option<Reach>,
+    /// The stores that have ended, in their order, each with the incarnation that the trace
+    /// named last. The longest reach counts, since a leader may have heard any of them, until
+    /// it has heard a later one ([`Self::heard`]).
+    gone: Vec<(Option<u64>, Reach)>,
+    /// The terms whose leader has heard last from this node that it has no store.
+    no_store: BTreeSet<Term>,
+}
+
+impl Took {
+    /// The store holds its leader's log through `index`, whose entry is of `term`. What a start
+    /// states comes before the term it states, so it is all taken, and [`Self::recovered`] sorts
+    /// it out.
+    fn took(&mut self, term: Term, index: Index) {
+        if self.crashed.is_some() || self.now.is_none_or(|now| now <= term) {
+            let reach = self.here.entry(term).or_default();
+            *reach = index.max(*reach);
+        }
+    }
+
+    /// The store cuts its log from `from` on. A cut at a later term takes nothing back from the
+    /// leader of an earlier one, which has heard its answer. A cut at the leader's own term
+    /// counts against it, since no leader cuts what it has matched.
+    fn cut(&mut self, from: Index) {
+        for (_, reach) in self.here.range_mut(self.now.unwrap_or(0)..) {
+            *reach = from.saturating_sub(1).min(*reach);
+        }
+    }
+
+    /// The node crashes. A crash in the middle of a restatement leaves the first crash's.
+    fn crash(&mut self) {
+        let here = std::mem::take(&mut self.here);
+        self.crashed.get_or_insert(here);
+    }
+
+    /// The store is gone: the node refuses it, or removes the replica, or speaks of another one.
+    fn ended(&mut self) {
+        let here = std::mem::take(&mut self.here);
+        let took = self.crashed.take().unwrap_or(here);
+        self.gone.push((self.incarnation, took));
+        self.now = None;
+    }
+
+    /// The node has stated the whole log of the store at `incarnation`, and says that it is at
+    /// `term`. Entries of a term that the store has left say nothing: the later leader may have
+    /// sent them. For such a term the reach at the crash stands, if it is the same store.
+    fn recovered(&mut self, term: Term, incarnation: u64) {
+        if self.crashed.is_some() || self.now.is_none() {
+            self.here.retain(|of, _| *of >= term);
+        }
+        if let Some(crashed) = self.crashed.take() {
+            if self.incarnation.is_some_and(|last| last != incarnation) {
+                self.gone.push((self.incarnation, crashed));
+            } else {
+                let left = crashed.into_iter().filter(|(of, _)| *of < term);
+                self.here.extend(left);
+            }
+        }
+        self.now = Some(term);
+        self.incarnation = Some(incarnation);
+    }
+
+    /// A leader of `term` accepts a change. No store has answered it yet. The leader's own
+    /// record of a learner begins anew here, so its first answer, whatever it says of a store,
+    /// is not traced as another one's. What the leader heard before is its last word no more.
+    fn forget(&mut self, term: Term) {
+        self.here.remove(&term);
+        for (_, reach) in &mut self.gone {
+            reach.remove(&term);
+        }
+        if let Some(crashed) = &mut self.crashed {
+            crashed.remove(&term);
+        }
+        self.no_store.remove(&term);
+    }
+
+    /// The leader of `term` hears the store at `incarnation`. So it knows that the server's
+    /// earlier stores are gone, and what they had taken counts no more.
+    ///
+    /// The incarnation 0 is that of a server with no store (RAFT.md §1). Such an answer does not
+    /// say when that was, and it can come late: a placeholder's can arrive behind the first
+    /// answers of the store that took its place. So it takes nothing from a store that the
+    /// leader hears after it. While it is the leader's last word, no store that has ended counts.
+    fn heard(&mut self, term: Term, incarnation: u64) {
+        if incarnation == 0 {
+            self.no_store.insert(term);
+            return;
+        }
+        self.no_store.remove(&term);
+        let ended = self
+            .gone
+            .iter()
+            .position(|(store, _)| *store == Some(incarnation));
+        let earlier = ended.unwrap_or(self.gone.len());
+        for (_, reach) in &mut self.gone[..earlier] {
+            reach.remove(&term);
+        }
+    }
+
+    /// How far a store of this node took the log of the leader of `term`.
+    fn reach(&self, term: Term) -> Index {
+        let there = [Some(&self.here), self.crashed.as_ref()];
+        let gone = self.gone.iter().map(|(_, reach)| reach);
+        let gone = gone.filter(|_| !self.no_store.contains(&term));
+        there
+            .into_iter()
+            .flatten()
+            .chain(gone)
+            .filter_map(|reach| reach.get(&term))
+            .fold(0, |longest, &index| index.max(longest))
+    }
+}
+
+/// How often check 13 had something to judge ([`Checker::incoming_judged`]).
+// D-216
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IncomingJudged {
+    /// The incoming voters whose log was compared with their round's target.
+    pub voters: usize,
+    /// Those that were at a later term than the leader's by then, so the log compared was
+    /// the one they had when they left the leader's.
+    pub gone_on: usize,
+}
+
+impl std::ops::AddAssign for IncomingJudged {
+    fn add_assign(&mut self, other: Self) {
+        self.voters += other.voters;
+        self.gone_on += other.gone_on;
+    }
+}
+
+impl std::fmt::Display for IncomingJudged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "check 13 compared the logs of {} incoming voters with their round's target, {} of \
+             them as they were before a later term",
+            self.voters, self.gone_on
+        )
+    }
+}
+
+/// The change that a leader has under way, from its first acceptance to the next plain
+/// configuration.
+// D-216
+struct Accepted {
+    term: Term,
+    voters: Vec<u64>,
+    /// Per learner, the target of the last short round that the leader ended since.
+    rounds: BTreeMap<u64, Index>,
+}
+
+/// Check 13's fold (SHARD.md §8). A leader names a new voter in a joint entry once an answer of
+/// that voter has ended a short round of catch-up (D-029). The check asks for what such an
+/// answer rests on:
+///
+/// - The round belongs to the change that the leader has under way, in its own term.
+/// - The answer says that a store of the voter holds the leader's log through the round's
+///   target. The target is an entry of the leader's own term, and the leader appends it as it
+///   accepts the change or later (D-196). So a store of the voter took the leader's entry there
+///   into its log, and it did so after the acceptance and while it was at no later term.
+///
+/// So a store that was gone before the leader accepted the change counts for nothing, whatever it
+/// had answered. Neither does a log that reaches the target with another leader's entries.
+///
+/// What happens to the voter after its answer takes nothing back, as long as the leader has not
+/// heard of it. The voter can go on to a later term, whose leader cuts the log (#354). Its node
+/// can refuse the store, or remove the replica and make another one. Only a cut at the leader's
+/// own term counts, since no leader cuts what it has matched.
+///
+/// The leader hears of another store by its first answer, and traces that it forgets what it
+/// knew of the voter (`RaftProgressReset`, D-042). From then on the earlier stores count for
+/// nothing. If the voter answers that it has no store, no store that has ended counts until the
+/// leader hears one again.
+///
+/// **The strict question.** For all of that the check believes the leader about what it has
+/// heard. A leader that ignores the answer of another store never says that it heard one, and
+/// the lost store goes on counting. So the check asks a second question, and there it believes
+/// nobody: as the joint entry is traced, the new voter's own log holds the round's target. The
+/// two share the round. A correct learner can have lost its log by then, so a scenario in which
+/// one can leaves the second question out ([`Checker::learners_can_lose_their_logs`]).
+// D-164
+// D-216: the log is the learner's under that leader, since the change began. The question of
+// D-164, which is the strict one, is asked beside it.
+#[derive(Default)]
+struct IncomingVoters {
+    minimum_ticks: u64,
+    /// Whether the strict question is asked.
+    // D-216
+    asks_own_log: bool,
+    /// Per leader.
+    // D-216
+    changes: BTreeMap<(Group, u64), Accepted>,
+    /// Per replica.
+    // D-216
+    took: BTreeMap<(Group, u64), Took>,
+    // D-216
+    judged: IncomingJudged,
+}
+
+impl IncomingVoters {
+    /// Follows what every replica takes into its log.
+    // D-216
+    fn follow(&mut self, traced: Traced<'_>) {
+        match traced.event {
+            TraceEvent::RaftAppend {
+                server,
+                range,
+                index,
+                entry_term,
+                ..
+            } => self.replica(*range, *server).took(*entry_term, *index),
+            TraceEvent::RaftSnapshot {
+                server,
+                range,
+                last_index,
+                last_term,
+                ..
+            } => self.replica(*range, *server).took(*last_term, *last_index),
+            TraceEvent::RaftTruncate {
+                server,
+                range,
+                from_index,
+            } => self.replica(*range, *server).cut(*from_index),
+            TraceEvent::RaftTerm {
+                server,
+                range,
+                term,
+                ..
+            } => self.replica(*range, *server).now = Some(*term),
+            TraceEvent::RaftRecovered {
+                server,
+                range,
+                term,
+                incarnation,
+                ..
+            } => self.replica(*range, *server).recovered(*term, *incarnation),
+            TraceEvent::NodeCrashed { node } => {
+                self.each_of(u64::from(node.get())).for_each(Took::crash);
+            }
+            // The whole node's store (D-077), with every replica of it.
+            TraceEvent::RaftRefused { server, .. } => self.each_of(*server).for_each(Took::ended),
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let Some(server) = traced.node {
+                    self.replica(*range, server).ended();
+                }
+            }
+            // Another store, whether or not the trace said that the last one ended.
+            TraceEvent::RangeCreated {
+                range,
+                incarnation,
+                floor_index,
+                floor_term,
+                ..
+            } => {
+                if let Some(server) = traced.node {
+                    let replica = self.replica(*range, server);
+                    replica.ended();
+                    replica.incarnation = Some(*incarnation);
+                    replica.took(*floor_term, *floor_index);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn replica(&mut self, group: Group, server: u64) -> &mut Took {
+        self.took.entry((group, server)).or_default()
+    }
+
+    /// The replicas of every group on one node.
+    fn each_of(&mut self, node: u64) -> impl Iterator<Item = &mut Took> {
+        self.took
+            .iter_mut()
+            .filter(move |((_, server), _)| *server == node)
+            .map(|(_, took)| took)
+    }
+
+    /// `leader` accepts a change to `voters` in `term`. The same request again leaves a change
+    /// under way as it is (D-029). With a new one no round has ended yet, and no replica has
+    /// taken anything that an answer to it can speak of.
+    // D-216
+    fn accepted(&mut self, group: Group, leader: u64, term: Term, voters: &[u64]) {
+        let change = self.changes.get(&(group, leader));
+        if change.is_some_and(|change| change.term == term && change.voters == voters) {
+            return;
+        }
+        let change = Accepted {
+            term,
+            voters: voters.to_vec(),
+            rounds: BTreeMap::new(),
+        };
+        self.changes.insert((group, leader), change);
+        for (_, took) in self.took.range_mut((group, 0)..=(group, u64::MAX)) {
+            took.forget(term);
+        }
+    }
+
+    /// Whether a store of `learner` took the log of the leader of `term` through `target` since
+    /// that leader accepted its change.
+    // D-216
+    fn reached(&mut self, group: Group, learner: u64, term: Term, target: Index) -> bool {
+        let took = self.took.get(&(group, learner));
+        self.judged.voters += 1;
+        self.judged.gone_on +=
+            usize::from(took.and_then(|took| took.now).is_some_and(|now| now > term));
+        took.is_some_and(|took| took.reach(term) >= target)
+    }
+
+    /// `logs` is every replica's log as it is now.
+    fn push(
+        &mut self,
+        traced: Traced<'_>,
+        leaders: &BTreeMap<(Group, u64), Term>,
+        logs: &Logs,
+    ) -> Result<(), String> {
+        self.follow(traced);
+        match traced.event {
+            TraceEvent::RaftChangeAccepted {
+                range,
+                voters,
+                term,
+                ..
+            } => {
+                if let Some(leader) = traced.node {
+                    self.accepted(*range, leader, *term, voters);
+                }
+            }
+            TraceEvent::RaftLearnerRound {
+                range,
+                learner,
+                to_index,
+                ticks,
+                caught_up: true,
+                ..
+            } if *ticks < self.minimum_ticks => {
+                if let Some(leader) = traced.node
+                    && let Some(change) = self.changes.get_mut(&(*range, leader))
+                    && leaders.get(&(*range, leader)) == Some(&change.term)
+                {
+                    change.rounds.insert(*learner, *to_index);
+                }
+            }
+            TraceEvent::RaftProgressReset {
+                server,
+                range,
+                follower,
+                incarnation,
+            } => {
+                if let Some(change) = self.changes.get(&(*range, *server)) {
+                    let term = change.term;
+                    self.replica(*range, *follower).heard(term, *incarnation);
+                }
+            }
+            TraceEvent::RaftConfig {
+                range,
+                server,
+                old,
+                new,
+                joint: true,
+                ..
+            } => {
+                let key = (*range, *server);
+                let Some(&term) = leaders.get(&key) else {
+                    return Ok(());
+                };
+                for learner in new.iter().filter(|v| !old.contains(v)) {
+                    let Some(&target) = self
+                        .changes
+                        .get(&key)
+                        .filter(|change| change.term == term)
+                        .and_then(|change| change.rounds.get(learner))
+                    else {
+                        return Err(format!(
+                            "incoming voters: leader {server} added {learner} to group {range} in term {term} without a completed catch-up round"
+                        ));
+                    };
+                    if !self.reached(*range, *learner, term, target) {
+                        return Err(format!(
+                            "incoming voters: leader {server} added {learner} to group {range} in term {term} before the learner's log reached its round target {target}"
+                        ));
+                    }
+                    // D-164
+                    if self.asks_own_log && logs.at(*range, *learner, target) == Cell::Absent {
+                        return Err(format!(
+                            "incoming voters: leader {server} added {learner} to group {range} in term {term} when the learner's own log no longer held its round target {target}"
+                        ));
+                    }
+                }
+            }
+            TraceEvent::RaftConfig {
+                range,
+                server,
+                joint: false,
+                ..
+            } => {
+                self.changes.remove(&(*range, *server));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// Every check of this module, folded over the events it is given, with the state
@@ -409,17 +910,18 @@ struct Verdicts {
 /// );
 /// ```
 pub struct Checker {
-    /// The voters of the initial configuration of a group whose `RangeCreated` the
-    /// trace does not hold: servers 1 through `servers`.
+    /// The voters of the initial configuration of a group whose creation the trace
+    /// does not hold, or holds naming no voters: servers 1 through `servers`.
     initial: Vec<u64>,
-    /// Each group's first configuration, from its `RangeCreated` (SHARD.md §8,
-    /// check 3).
+    /// Each group's first configuration, from the first `RangeCreated` of it that
+    /// names voters (SHARD.md §8, check 3; PROPOSED D-125).
     born_with: BTreeMap<Group, Vec<u64>>,
     /// Whether the commit-majority check runs; [`all`] does not ask for it.
     checks_majority: bool,
     /// The logs as the trace shows them, replayed once for every check that reads
     /// them rather than once per check.
     logs: Logs,
+    incoming: Option<IncomingVoters>,
     /// Whether the replay has reported a violation, after which no check that
     /// survives it reads the logs again.
     logs_stopped: bool,
@@ -439,6 +941,19 @@ pub struct Checker {
     /// the configuration in force on each replica.
     checked: BTreeMap<(Group, u64), Index>,
     configs: BTreeMap<(Group, u64), Config>,
+    /// Commit on a majority: whether a re-seeded store stands in for the lost one at once,
+    /// as the check took it before D-212 ([`Self::counting_servers`]).
+    counts_servers: bool,
+    /// Commit on a majority: the replicas that lost a store.
+    // D-212
+    lost: BTreeMap<(Group, u64), Loss>,
+    /// Commit on a majority: the servers that a refusal has taken a store from.
+    // D-212
+    refused: BTreeSet<u64>,
+    /// Commit on a majority: the replicas that gave a vote. One whose log is empty may have
+    /// given one too.
+    // D-212
+    voted: BTreeSet<(Group, u64)>,
     /// Where each check stands.
     verdicts: Verdicts,
 }
@@ -457,6 +972,58 @@ impl Checker {
         }
     }
 
+    /// Also check SHARD.md §8 rule 13, using the minimum election timeout in
+    /// ticks from the servers' configuration. Supply the recording node on
+    /// learner rounds so the checker can identify their leader.
+    ///
+    /// The rule asks two questions of a new voter: how far one of its stores had taken the
+    /// leader's log, and whether its own log holds the round's target as the joint entry is
+    /// traced. A scenario leaves out the second one by name
+    /// ([`Self::learners_can_lose_their_logs`]).
+    #[must_use]
+    pub fn for_membership(servers: usize, minimum_ticks: u64) -> Self {
+        Self {
+            incoming: Some(IncomingVoters {
+                minimum_ticks,
+                asks_own_log: true,
+                ..IncomingVoters::default()
+            }),
+            ..Self::new(servers)
+        }
+    }
+
+    /// The same checker for a scenario in which a correct learner can lose the log that it had
+    /// answered with, before its leader's joint entry is traced: its node refuses the store or
+    /// removes the replica, or a later leader cuts the log. Rule 13 then does not ask what the
+    /// learner's own log holds at that moment.
+    ///
+    /// What is left believes the leader about the stores that it has heard, so it passes a
+    /// leader that ignores the answer of a new one
+    /// ([`crate::core::Variant::IgnoreIncarnation`]). A scenario calls this only where a correct
+    /// run of it fails without it, and says there how such a learner loses its log.
+    // D-216
+    #[must_use]
+    pub fn learners_can_lose_their_logs(self) -> Self {
+        let incoming = self.incoming.map(|incoming| IncomingVoters {
+            asks_own_log: false,
+            ..incoming
+        });
+        Self { incoming, ..self }
+    }
+
+    /// The same checker with the commit check as it was before D-212: a server holds an entry
+    /// if any store it ever had holds it. It is for the runs of a leader that counts a
+    /// re-seeded follower at once ([`crate::core::Variant::ReseededCountsAtOnce`]). Those
+    /// runs show the server as it was then, and they are asked what was asked of it then.
+    // D-212
+    #[must_use]
+    pub fn counting_servers(self) -> Self {
+        Self {
+            counts_servers: true,
+            ..self
+        }
+    }
+
     /// The checker [`all`] drives: every check but the commit-majority one, which
     /// needs a cluster size [`all`] is not given.
     fn without_majority() -> Self {
@@ -465,6 +1032,7 @@ impl Checker {
             born_with: BTreeMap::new(),
             checks_majority: false,
             logs: Logs::default(),
+            incoming: None,
             logs_stopped: false,
             is_leader: BTreeMap::new(),
             leaders: BTreeMap::new(),
@@ -473,6 +1041,10 @@ impl Checker {
             applied: Applied::default(),
             checked: BTreeMap::new(),
             configs: BTreeMap::new(),
+            counts_servers: false,
+            lost: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            voted: BTreeSet::new(),
             verdicts: Verdicts::default(),
         }
     }
@@ -490,6 +1062,12 @@ impl Checker {
         let traced = traced.into();
         self.replay(traced);
         self.track_leader(traced.event);
+        if self.verdicts.incoming_voters.is_none()
+            && let Some(incoming) = &mut self.incoming
+            && let Err(why) = incoming.push(traced, &self.is_leader, &self.logs)
+        {
+            self.verdicts.incoming_voters = Some(why);
+        }
         self.note_group(traced.event);
         if self.verdicts.election_safety.is_none()
             && let Err(why) = self.election_safety(traced.event)
@@ -557,11 +1135,38 @@ impl Checker {
             &self.verdicts.committed_never_truncated,
             &self.verdicts.state_machine_safety,
             &self.verdicts.commit_majority,
+            &self.verdicts.incoming_voters,
         ]
         .into_iter()
         .flatten()
         .next();
         first.map_or(Ok(()), |why| Err(why.clone()))
+    }
+
+    /// Check 13's own verdict (SHARD.md §8), which [`Self::verdict`] gives last, behind any
+    /// other check's. Only a checker made [`Self::for_membership`] asks the check.
+    ///
+    /// # Errors
+    ///
+    /// The first voter that a leader's joint entry took on without a completed catch-up
+    /// round, or before one of its stores had taken that leader's log through the round's target
+    /// since the change began, or when its own log did not hold that target. A checker made for
+    /// [`Self::learners_can_lose_their_logs`] leaves out the last.
+    // D-169
+    // D-216: under that leader, since the change began. And the voter's own log beside it.
+    pub fn incoming_voters(&self) -> Result<(), String> {
+        verdict(&self.verdicts.incoming_voters)
+    }
+
+    /// How often check 13 compared a log with a round's target so far, and nothing where the
+    /// check is not asked. A run that adds no voter gives it nothing to judge.
+    // D-216
+    #[must_use]
+    pub fn incoming_judged(&self) -> IncomingJudged {
+        self.incoming
+            .as_ref()
+            .map(|incoming| incoming.judged)
+            .unwrap_or_default()
     }
 
     /// Replays one event into the shared view of the logs, which is the first
@@ -594,6 +1199,12 @@ impl Checker {
     /// Follows who leads each group, which three of the checks ask of every commit.
     fn track_leader(&mut self, event: &TraceEvent) {
         match event {
+            // A restart restates its configuration before its recovery record.
+            // A joint entry there was already in force when the old leader crashed.
+            TraceEvent::NodeCrashed { node } => {
+                self.is_leader
+                    .retain(|&(_, server), _| server != u64::from(node.get()));
+            }
             TraceEvent::RaftTerm {
                 server,
                 range,
@@ -621,19 +1232,34 @@ impl Checker {
 
     /// A group's first configuration, which the commit-majority check takes from
     /// its `RangeCreated` where today it takes servers 1 through `servers`
-    /// (SHARD.md §8, check 3). The first creation traced of a group is its birth:
-    /// every replica of it is created with the same voters, and a later creation on
-    /// another node — an install's — restates them.
+    /// (SHARD.md §8, check 3): the voters of the first creation traced of the group
+    /// that names any. A creation with no voters states that its node holds an empty
+    /// replica of the group, and nothing about the group's voters; read as the birth,
+    /// it would report every commit the fallback reads short of a majority of nobody,
+    /// since `0 * 2 > 0` is false (issue #105). Which node's creation the trace holds
+    /// first is the scheduler's, not the configuration's, so the first that names
+    /// voters is taken whichever order the two were traced in. No creation of this
+    /// tree names none — a bootstrap's names the bootstrap nodes (D-097), a
+    /// split's the voters its parent has in force, an install's the descriptor its
+    /// snapshot carried, and a node that joins holds nothing at its start
+    /// (D-109) — so this is what the check says of a trace the sweeps do not reach, not
+    /// a path they run. Only the first that names voters counts: a later creation is
+    /// another node's of the same birth, or an install's, which names the descriptor
+    /// its snapshot carried.
+    // PROPOSED(D-125): a creation with no voters is no birth.
     fn note_group(&mut self, event: &TraceEvent) {
-        if let TraceEvent::RangeCreated { range, voters, .. } = event {
+        if let TraceEvent::RangeCreated { range, voters, .. } = event
+            && !voters.is_empty()
+        {
             self.born_with
                 .entry(*range)
                 .or_insert_with(|| voters.clone());
         }
     }
 
-    /// The voters a group started with: its `RangeCreated`'s, or the initial
-    /// configuration for a group whose creation the trace does not hold.
+    /// The voters a group started with: its first `RangeCreated`'s that names any, or
+    /// the initial configuration for a group whose creation the trace does not hold
+    /// or holds naming none.
     fn initial_voters(&self, group: Group) -> Vec<u64> {
         self.born_with
             .get(&group)
@@ -903,9 +1529,96 @@ impl Checker {
         Ok(())
     }
 
+    /// Whether `other`'s replica counts for an entry that `leader` commits in `term`: it holds
+    /// the entry, and it does so in its first store, or in a later one that no vote of the
+    /// first can turn against this leader any more ([`Loss`]).
+    // D-212
+    fn counts(
+        &self,
+        group: Group,
+        other: u64,
+        (leader, term): (u64, Term),
+        index: Index,
+        entry: (Term, u64),
+    ) -> bool {
+        if self.counts_servers {
+            return self.logs.holds(group, other, index, entry);
+        }
+        let holds = held(
+            self.logs.log(group, other),
+            self.logs.floor_of(group, other),
+            index,
+            entry,
+        );
+        let Some(loss) = self.lost.get(&(group, other)).filter(|_| other != leader) else {
+            return holds;
+        };
+        let had = |store: &Held| held(Some(&store.log), store.floor, index, entry);
+        let mut stores = loss.stores.iter();
+        if !loss.could_vote {
+            return holds || stores.any(had);
+        }
+        stores.next().is_some_and(had)
+            || (loss.cleared.is_some_and(|since| since <= term) && (holds || stores.any(had)))
+    }
+
     /// Commit on a majority, one event at a time: see [`commit_majority`].
     fn commit_majority(&mut self, event: &TraceEvent) -> Result<(), String> {
         match event {
+            // A refusal takes every replica of its server, and each may have voted: one that
+            // shows a log, a floor or a vote is there to lose. One that shows none of them
+            // gave no vote and held nothing, so its loss asks for nothing.
+            // D-212
+            TraceEvent::RaftRefused { server, .. } => {
+                let there: BTreeSet<Group> = self
+                    .logs
+                    .logs
+                    .keys()
+                    .chain(self.logs.floor.keys())
+                    .chain(&self.voted)
+                    .filter(|(_, on)| on == server)
+                    .map(|&(group, _)| group)
+                    .collect();
+                let first = self.refused.insert(*server);
+                for group in there {
+                    let could_vote = first || self.voted.contains(&(group, *server));
+                    let store = Held {
+                        log: self.logs.log(group, *server).cloned().unwrap_or_default(),
+                        floor: self.logs.floor_of(group, *server),
+                    };
+                    self.lost
+                        .entry((group, *server))
+                        .or_insert_with(|| Loss {
+                            could_vote,
+                            ..Loss::default()
+                        })
+                        .stores
+                        .push(store);
+                }
+            }
+            TraceEvent::RaftVote {
+                server,
+                range,
+                granted: true,
+                pre: false,
+                ..
+            } => {
+                self.voted.insert((*range, *server));
+            }
+            TraceEvent::RaftAppend {
+                server,
+                range,
+                index,
+                entry_term,
+                ..
+            } if self.is_leader.get(&(*range, *server)) == Some(entry_term) => {
+                for (_, loss) in self.lost.range_mut((*range, 0)..=(*range, u64::MAX)) {
+                    let since = loss.since.entry(*server).or_insert((*entry_term, *index));
+                    if since.0 != *entry_term {
+                        *since = (*entry_term, *index);
+                    }
+                }
+            }
             TraceEvent::RaftConfig {
                 server,
                 range,
@@ -949,18 +1662,46 @@ impl Checker {
                         .logs
                         .servers(*range)
                         .iter()
-                        .filter(|&&other| self.logs.holds(*range, other, i, entry))
+                        .filter(|&&other| self.counts(*range, other, (*server, *term), i, entry))
                         .copied()
                         .collect();
                     let majority_of =
                         |set: &[u64]| set.iter().filter(|s| on.contains(s)).count() * 2 > set.len();
                     if !(majority_of(&old) && new.as_deref().is_none_or(majority_of)) {
+                        // Who holds the entry and does not count, so that the message says why.
+                        let rebuilt: Vec<u64> = self
+                            .logs
+                            .servers(*range)
+                            .into_iter()
+                            .filter(|&other| self.logs.holds(*range, other, i, entry))
+                            .filter(|other| self.lost.contains_key(&(*range, *other)))
+                            .filter(|other| !on.contains(other))
+                            .collect();
                         return Err(format!(
-                            "commit majority: leader {server} committed index {i} of group {range} (term {}) in term {term} with it durable on {on:?} of voters {old:?}{}",
+                            "commit majority: leader {server} committed index {i} of group {range} (term {}) in term {term} with it durable on {on:?} of voters {old:?}{}{}",
                             entry.0,
                             new.as_ref()
-                                .map_or(String::new(), |n| format!(" joint with {n:?}"))
+                                .map_or(String::new(), |n| format!(" joint with {n:?}")),
+                            if rebuilt.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    ", and on {rebuilt:?} only in a store built after its first was lost"
+                                )
+                            }
                         ));
+                    }
+                    // A majority without the replicas whose loss is older than the entry:
+                    // their first stores cannot have held it, and their later ones did not
+                    // count. From here on they do.
+                    for (_, loss) in self.lost.range_mut((*range, 0)..=(*range, u64::MAX)) {
+                        let made_after = loss
+                            .since
+                            .get(server)
+                            .is_some_and(|&(in_term, first)| in_term == *term && first <= i);
+                        if made_after && loss.cleared.is_none_or(|since| since > *term) {
+                            loss.cleared = Some(*term);
+                        }
                     }
                 }
                 self.checked.insert((*range, *server), *index);
@@ -1089,13 +1830,20 @@ where
 /// the leader's term and payload at that index — a majority of both voter sets
 /// while the configuration is joint (thesis §4.3). The configuration in force is
 /// followed through `RaftConfig` events, per (group, server); a replica that has
-/// emitted none yet is on its group's first configuration, the voters of its
-/// `RangeCreated`, or servers 1 through `servers` for a group whose creation the
-/// trace does not hold (SHARD.md §8, check 3). A replica whose compacted prefix
-/// reaches the index holds the entry (RAFT.md §2): a snapshot is the durable
-/// committed prefix through its last index. A leader's own compacted prefix likewise
-/// stands in for entries below its first index, which arises when a restarted leader
-/// re-commits from its snapshot's floor.
+/// emitted none yet is on its group's first configuration, the voters of the
+/// group's first `RangeCreated` that names any, or servers 1 through `servers` for a
+/// group whose creation the trace does not hold or holds naming none (SHARD.md §8,
+/// check 3; PROPOSED D-125). A replica whose compacted prefix reaches the index
+/// holds the entry (RAFT.md §2): a snapshot is the durable committed prefix through
+/// its last index. A leader's own compacted prefix likewise stands in for entries
+/// below its first index, which arises when a restarted leader re-commits from its
+/// snapshot's floor.
+///
+/// A replica that lost its store ([`TraceEvent::RaftRefused`]) counts for what the lost store
+/// held, whenever the leader commits it: its answer may have been on the way when the store
+/// went. For what a store built after that one holds it counts only once a leader has
+/// committed, without it, an entry made after the loss. Until then the lost store may have
+/// voted for a leader of a higher term whose log lacks the entry (#348, D-212).
 ///
 /// # Errors
 ///
@@ -1145,8 +1893,115 @@ where
     verdict(&folded(events).verdicts.committed_never_truncated)
 }
 
+/// A server that lost its store votes no more (D-035): once a server has traced
+/// [`TraceEvent::RaftRefused`], no replica on it grants a vote or a pre-vote, in any
+/// group, and none of them leads, to the end of the run. The store it runs on now cannot
+/// know which votes the lost one gave, so a second vote in one term can elect a second
+/// leader of that term (RAFT.md §3).
+///
+/// The fence of D-212 rests on it. Its proof takes every vote of a lost store for one that
+/// was given before the loss. The checks above see such a vote only by what follows from
+/// it, a second leader or a committed entry that is gone, and most runs that hold one never
+/// get that far. This asks for the vote itself.
+///
+/// It is asked of a whole run, and [`Checker`] does not ask it: a scenario asks it after
+/// its other checks, so a run that breaks one of those still names that one.
+///
+/// # Errors
+///
+/// The first vote, pre-vote or leader of a server after it lost its store.
+// D-212
+pub fn no_vote_after_a_loss<'a, I, T>(events: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<Traced<'a>>,
+{
+    let mut lost: BTreeSet<u64> = BTreeSet::new();
+    for traced in events {
+        let traced = traced.into();
+        match traced.event {
+            TraceEvent::RaftRefused { server, .. } => {
+                lost.insert(*server);
+            }
+            TraceEvent::RaftVote {
+                server,
+                range,
+                term,
+                candidate,
+                granted: true,
+                pre,
+            } if lost.contains(server) => {
+                let what = if *pre { "pre-vote" } else { "vote" };
+                return Err(format!(
+                    "a lost store: server {server} lost its store and then gave server {candidate} its {what} in term {term} of group {range}"
+                ));
+            }
+            TraceEvent::RaftLeader {
+                server,
+                range,
+                term,
+                ..
+            } if lost.contains(server) => {
+                return Err(format!(
+                    "a lost store: server {server} lost its store and then led term {term} of group {range}"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A re-seeded store is told once that its loss is settled (D-212). The word is durable
+/// before [`TraceEvent::RaftReseedSettled`] says that it was taken, and it belongs to the
+/// store: a restart keeps it, and so does an install into that store. A second one for the
+/// same store says that something lost the first. The replica's answers carried the mark
+/// again in between, and a new leader would have waited for one more fence.
+///
+/// The memory of a replica ends with the store: at the server's next
+/// [`TraceEvent::RaftRefused`], and at a [`TraceEvent::RangeRemoved`] of the range on it.
+///
+/// # Errors
+///
+/// The first store that is told a second time.
+// D-212
+pub fn settled_once<'a, I, T>(events: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<Traced<'a>>,
+{
+    let mut told: BTreeMap<(u64, u64), Term> = BTreeMap::new();
+    for traced in events {
+        let traced = traced.into();
+        match traced.event {
+            TraceEvent::RaftRefused { server, .. } => {
+                told.retain(|&(replica, _), _| replica != *server);
+            }
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let Some(node) = traced.node {
+                    told.remove(&(node, *range));
+                }
+            }
+            TraceEvent::RaftReseedSettled {
+                server,
+                range,
+                term,
+            } => {
+                if let Some(first) = told.insert((*server, *range), *term) {
+                    return Err(format!(
+                        "a lost store: server {server} was told in term {first} that the loss of group {range} is settled, and again in term {term} on the same store"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Every log invariant at once, the first violation in the order above; the
-/// majority check needs the cluster size and is [`commit_majority`].
+/// majority check needs the cluster size and is [`commit_majority`], and
+/// [`no_vote_after_a_loss`] and [`settled_once`] are asked on their own.
 ///
 /// # Errors
 ///

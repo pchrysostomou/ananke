@@ -24,7 +24,7 @@
 //! |---|---|
 //! | `0 / g / 0 / hard` | `term: u64 \| vote: u64 (u64::MAX for none)` |
 //! | `0 / g / 0 / applied` | `applied: u64` |
-//! | `0 / g / 0 / reseeded` | present on a store a re-seed rebuilt (RAFT.md §3) |
+//! | `0 / g / 0 / reseeded` | present on a store a re-seed rebuilt (RAFT.md §3): `1`, or `2` once a leader has told the store that its loss is settled (D-212) |
 //! | `0 / g / 0 / incarnation` | `incarnation: u64`: 1 for a store started fresh, a fresh value on every store a re-seed rebuilt |
 //! | `0 / g / 1 / <index: u64 BE>` | `term: u64 \| payload` |
 //! | `0 / g / 2 / config` | `index: u64 \| configuration` |
@@ -105,7 +105,7 @@ pub const PURPOSE_SNAPSHOT: u64 = 3;
 /// changes it. Its content is the range layer's (`ananke_shard::descriptor`); this
 /// crate names a group, never a range, and only keeps the key beside the group's
 /// other state so the whole of a replica is one key interval.
-// PROPOSED(D-096): the descriptor beside the replica's Raft state.
+// D-096: the descriptor beside the replica's Raft state.
 pub const PURPOSE_DESCRIPTOR: u64 = 4;
 const NO_VOTE: u64 = u64::MAX;
 
@@ -215,7 +215,7 @@ impl KeyPrefix {
         self.key(PURPOSE_SNAPSHOT, b"snapshot")
     }
 
-    /// The key the range's descriptor lives under (SHARD.md §1; PROPOSED D-096).
+    /// The key the range's descriptor lives under (SHARD.md §1; D-096).
     #[must_use]
     pub fn descriptor_key(&self) -> Bytes {
         self.key(PURPOSE_DESCRIPTOR, b"descriptor")
@@ -534,11 +534,13 @@ const MARKER_WHOLE: &[u8] = b"ananke raft store\n";
 // D-044: a durable refusal, and a refused engine that does no work.
 const MARKER_LOST: &[u8] = b"ananke raft store lost\n";
 
-/// What `engine_dir`'s marker says.
+/// What an engine directory's marker ([`STORE_MARKER`]) says of the store there.
 // D-044: a durable refusal, and a refused engine that does no work.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Marker {
-    /// No marker: the directory has never opened as a store.
+pub enum Marker {
+    /// No marker: the directory has never opened as a store, it holds the store of a node
+    /// of many ranges, which marks its configured directory only when it loses state, or
+    /// a re-seed was building it when the process ended (D-212).
     Absent,
     /// A store, whole as far as the marker knows.
     Whole,
@@ -546,23 +548,41 @@ enum Marker {
     Lost(String),
 }
 
-/// What `engine_dir`'s marker says. Any content that is not exactly a whole
-/// store's is a lost one: the marker is written in place, so a write that a
-/// crash cut short leaves a file that is neither, and the store it stands for is
-/// the one the refusal was writing about (RAFT.md §3, D-022).
-// D-044: a durable refusal, and a refused engine that does no work.
-async fn marker<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Marker> {
-    let Some(bytes) = read_whole(env, &marker_path(engine_dir)).await? else {
-        return Ok(Marker::Absent);
-    };
-    if bytes.as_ref() == MARKER_WHOLE {
-        return Ok(Marker::Whole);
+impl Marker {
+    /// What a marker file that holds `bytes` says, or its absence for `None`. Any content
+    /// that is not exactly a whole store's is a lost one: the marker is written in place,
+    /// so a write that a crash cut short leaves a file that is neither. The store it stands
+    /// for is then the one that a refusal was writing about (RAFT.md §3, D-022), or one
+    /// that a re-seed had not finished (D-212).
+    #[must_use]
+    pub fn of(bytes: Option<&[u8]>) -> Self {
+        let Some(bytes) = bytes else {
+            return Marker::Absent;
+        };
+        if bytes == MARKER_WHOLE {
+            return Marker::Whole;
+        }
+        Marker::Lost(match bytes.strip_prefix(MARKER_LOST) {
+            Some(rest) => String::from_utf8_lossy(rest).trim().to_owned(),
+            None => "the marker itself cannot be read".to_owned(),
+        })
     }
-    let reason = match bytes.as_ref().strip_prefix(MARKER_LOST) {
-        Some(rest) => String::from_utf8_lossy(rest).trim().to_owned(),
-        None => "the marker itself cannot be read".to_owned(),
-    };
-    Ok(Marker::Lost(reason))
+}
+
+/// What `engine_dir`'s marker says ([`Marker::of`]).
+///
+/// [`refuse_lost_store`] asks this of the directory a server is about to open. A node of
+/// many ranges asks it of every engine directory it has kept, before it chooses the one
+/// its start looks at, because a directory that a re-seed built opens only if that
+/// re-seed marked it whole at its end (SHARD.md §11, storage 8; D-066, D-212).
+///
+/// # Errors
+///
+/// The filesystem's.
+// D-044: a durable refusal, and a refused engine that does no work.
+pub async fn marker<E: Environment>(env: &E, engine_dir: &Path) -> io::Result<Marker> {
+    let bytes = read_whole(env, &marker_path(engine_dir)).await?;
+    Ok(Marker::of(bytes.as_deref()))
 }
 
 /// The check before the engine opens: a directory whose store marker
@@ -609,6 +629,10 @@ pub async fn refuse_lost_store<E: Environment>(env: &E, engine_dir: &Path) -> io
 /// snapshot, which replaces the store and with it whatever the marker said
 /// about the one before (D-044).
 ///
+/// A node of many ranges writes it at one moment alone: at the end of a re-seed, into the
+/// directory the re-seed built, once the refused mark of the last replica in it is
+/// durable. There it says that the directory may be opened at all (D-212).
+///
 /// # Errors
 ///
 /// The filesystem's.
@@ -645,12 +669,10 @@ pub async fn mark_store_lost<E: Environment>(
 /// Whether `engine_dir`'s marker says the store there lost state.
 ///
 /// [`refuse_lost_store`] asks the same question of the directory a server is
-/// about to open and turns a yes into a refusal. A node that keeps several
-/// engine directories needs to ask it of a directory it is *choosing between*,
-/// where a yes is not an error but the reason to look at an older one
-/// (SHARD.md §11, storage 8; D-066's rule that a node opens the newest directory
-/// not marked lost). A directory with no marker at all has never opened as a
-/// store and is not lost.
+/// about to open and turns a yes into a refusal. This is what an audit of a node's
+/// directories asks: a refused one stays marked lost for good, however many re-seeds
+/// have been built beside it (D-041, D-066). A directory with no marker at all is not
+/// lost ([`Marker::Absent`]).
 ///
 /// # Errors
 ///
@@ -718,6 +740,29 @@ pub struct Recovered {
     /// no pre-vote and no lease promise on it, ever (RAFT.md §3).
     // D-035: re-seeded servers are quarantined from voting for good.
     pub quarantined: bool,
+    /// Whether a leader has told this rebuilt store that its loss is settled: the server
+    /// answers without the re-seeded mark, and restores its core with
+    /// [`Raft::settle`](crate::core::Raft::settle). False on a store that is not
+    /// quarantined.
+    // D-212: a re-seeded follower counts behind a fence.
+    pub settled: bool,
+}
+
+/// What the quarantine flag's key holds (D-035): the store was rebuilt by a re-seed, and
+/// with `settled` a leader has told it that its loss is settled (D-212). Only the presence
+/// of the key says that the store is quarantined, so a build that knows no word reads the
+/// same quarantine from either value, and the store's format has no new version.
+// D-212: a re-seeded follower counts behind a fence.
+pub(crate) fn quarantine_value(settled: bool) -> Bytes {
+    Bytes::from_static(if settled { &[2] } else { &[1] })
+}
+
+/// What the quarantine flag's key says of a store that holds it: whether its loss is
+/// settled. Any value but that one says that it is not. The store then goes on with the
+/// mark, which costs its next leader one entry; the other mistake would cost a commit.
+// D-212: a re-seeded follower counts behind a fence.
+fn decode_settled(value: &Bytes) -> bool {
+    *value == quarantine_value(true)
 }
 
 pub(crate) fn encode_snapshot_record(record: &SnapshotRecord) -> Bytes {
@@ -785,6 +830,15 @@ pub struct RaftStore<E: Environment> {
     /// only an install's repair writes it, and that builds a new store.
     // D-042: store incarnations.
     incarnation: u64,
+    /// Whether the store holds the re-seed quarantine flag (D-035), as it opened or as
+    /// [`mark_reseeded`](Self::mark_reseeded) set it. An install's repair writes the
+    /// flag too, and a live install onto an existing replica builds no new store, so
+    /// this field is not reread. It cannot go stale because what that repair writes is
+    /// the core's own flag (`core.quarantined()`), and the core and this store agree. A
+    /// split's apply reads it here and not from the engine, so that a seed with no
+    /// quarantine has the schedule it had before the rule that reads it (D-130).
+    // D-130: a right half made on a quarantined parent takes the quarantine.
+    quarantined: bool,
 }
 
 impl<E: Environment> RaftStore<E> {
@@ -865,7 +919,10 @@ impl<E: Environment> RaftStore<E> {
             None => None,
             Some(bytes) => Some(decode_snapshot_record(bytes)?),
         };
-        let quarantined = engine.get(&prefix.quarantine_key()).await?.is_some();
+        let quarantine = engine.get(&prefix.quarantine_key()).await?;
+        let quarantined = quarantine.is_some();
+        // D-212: a re-seeded follower counts behind a fence.
+        let settled = quarantine.as_ref().is_some_and(decode_settled);
         // The incarnation number: a fresh store starts at the first and writes
         // it here, synced, so every store carries the key explicitly; an
         // installed store carries the one its repair wrote.
@@ -936,11 +993,13 @@ impl<E: Environment> RaftStore<E> {
                 last_index: AtomicU64::new(last_index),
                 applied: AtomicU64::new(applied),
                 incarnation,
+                quarantined,
             },
             Recovered {
                 log,
                 snapshot: record,
                 quarantined,
+                settled,
             },
         ))
     }
@@ -1059,7 +1118,7 @@ impl<E: Environment> RaftStore<E> {
     /// is not a voter of the parent, whose switch replaces this key's one-key span, so
     /// that a read at a version below it finds the applied index absent, which reads
     /// as zero. Nothing reads a non-voter's applied index at such a version: the path
-    /// is reached by no scenario until Stage D's move after a split (PROPOSED D-107).
+    /// is reached by no scenario until Stage D's move after a split (D-107).
     ///
     /// Zero where the key is absent at that version, which is to say where nothing
     /// had applied when it was taken. A served read cannot see it: the core holds a
@@ -1176,6 +1235,9 @@ impl<E: Environment> RaftStore<E> {
     /// replica quarantined at incarnation 1 — indistinguishable, to its leader,
     /// from the replica that never lost anything.
     ///
+    /// The replica starts with no word that its loss is settled (D-212), whatever an
+    /// earlier store of it was told: the word belongs to the store that a leader told.
+    ///
     /// `sync` is the batch's durability, and `false` is the caller's known-buggy
     /// path, never a mode the correct node takes: `NodeVariant::ReseedMarkNotSynced`
     /// writes these same two keys in a batch that is not synced, so what the mark
@@ -1191,7 +1253,7 @@ impl<E: Environment> RaftStore<E> {
     // PROPOSED(D-081): the mark's durability is the variant's one difference (D-067).
     pub async fn mark_reseeded(&mut self, incarnation: u64, sync: bool) -> io::Result<()> {
         let mut batch = WriteBatch::new();
-        batch.put(self.prefix.quarantine_key(), Bytes::from_static(&[1]));
+        batch.put(self.prefix.quarantine_key(), quarantine_value(false));
         batch.put(
             self.prefix.incarnation_key(),
             encode_incarnation(incarnation),
@@ -1201,7 +1263,16 @@ impl<E: Environment> RaftStore<E> {
         // that life is the re-seeded replica's: every message this store stamps must
         // carry the number now on the disk, not the 1 a fresh store opened at.
         self.incarnation = incarnation;
+        self.quarantined = true;
         Ok(())
+    }
+
+    /// Whether this replica is quarantined on this store (D-035): the flag as it opened
+    /// or as [`mark_reseeded`](Self::mark_reseeded) wrote it, with no read of the engine.
+    // D-130
+    #[must_use]
+    pub fn quarantined(&self) -> bool {
+        self.quarantined
     }
 
     /// Reads the snapshot record back, if the store holds one.
@@ -1224,8 +1295,9 @@ impl<E: Environment> RaftStore<E> {
 
     /// Makes a step's persistent changes durable as one synced batch: the hard
     /// state when it changed, the truncation's deletes, the appends, the
-    /// compaction's deletes (RAFT.md §3). Resolves once the batch is durable. One
-    /// task calls this.
+    /// compaction's deletes (RAFT.md §3), and the word that this store's loss is
+    /// settled, with the term it came in (D-212). Resolves once the batch is durable.
+    /// One task calls this.
     ///
     /// # Errors
     ///
@@ -1263,6 +1335,10 @@ impl<E: Environment> RaftStore<E> {
         }
         if let Some((index, config)) = &persist.config {
             batch.put(self.prefix.config_key(), encode_config(*index, config));
+        }
+        // D-212: a re-seeded follower counts behind a fence.
+        if persist.settled {
+            batch.put(self.prefix.quarantine_key(), quarantine_value(true));
         }
         if batch.is_empty() {
             return Ok(());
@@ -1326,7 +1402,7 @@ impl<E: Environment> RaftStore<E> {
     /// ([`ananke_storage::InstallRefused::InProgress`]) while another install runs on
     /// the engine, with nothing written, which the caller retries; refused for spans
     /// that overlap when `removed` holds a written key.
-    // PROPOSED(D-107): a split's non-voter writes its batch and the right span's
+    // D-107: a split's non-voter writes its batch and the right span's
     // removal in one switch (SHARD.md §5; issue #139).
     pub async fn apply_removing(
         &self,
@@ -1426,7 +1502,7 @@ pub(crate) fn encode_entry(entry: &Entry) -> Bytes {
 /// is written for them. What the batch is synced with, and what else it carries, is
 /// the caller's; `open` reads a configuration at index 0 as the store's own with
 /// nothing in the log (D-029).
-// PROPOSED(D-096): a bootstrap node writes every range's initial state in one batch.
+// D-096: a bootstrap node writes every range's initial state in one batch.
 pub fn initial_state_into(prefix: &KeyPrefix, config: &Configuration, batch: &mut WriteBatch) {
     batch.put(prefix.config_key(), encode_config(0, config));
     batch.put(
@@ -1439,17 +1515,27 @@ pub fn initial_state_into(prefix: &KeyPrefix, config: &Configuration, batch: &mu
 /// Q20, Q26): a hard state of current term 1 and no vote, an applied index of
 /// `index`, the split's, a snapshot record of last index `index`, last term 1 and
 /// `config`, the parent's plain configuration at the split, naming no checkpoint, the
-/// configuration key at `index`, and `incarnation`, drawn fresh for the replica, with
-/// no quarantine. Every replica of the parent writes the same state from the same
-/// entry, so the new group starts from one floor on each of them.
-// PROPOSED(D-100)
+/// configuration key at `index`, and `incarnation`, drawn fresh for the replica.
+/// Every replica of the parent writes the same state from the same entry, so the new
+/// group starts from one floor on each of them. `quarantined` is the parent's replica's
+/// on this store: where it is set the right half takes the quarantine flag in the same
+/// batch, since the split may be a replay of one the node applied before its loss, and
+/// the vote the right half's lost replica cast went with that loss (D-035, D-130). The
+/// parent's word that its own loss is settled is not taken with it: the fence that the word
+/// speaks of is in the parent's log, and the lost vote was given in the right half (D-212).
+// D-100
+// D-130: a right half made on a quarantined parent takes the quarantine.
 pub fn split_state_into(
     prefix: &KeyPrefix,
     config: &Configuration,
     index: Index,
     incarnation: u64,
+    quarantined: bool,
     batch: &mut WriteBatch,
 ) {
+    if quarantined {
+        batch.put(prefix.quarantine_key(), quarantine_value(false));
+    }
     batch.put(prefix.hard_key(), encode_hard(1, None));
     batch.put(prefix.applied_key(), encode_applied(index));
     batch.put(
