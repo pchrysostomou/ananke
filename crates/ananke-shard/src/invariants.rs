@@ -181,7 +181,7 @@ impl Held {
     /// (SHARD.md §3).
     #[must_use]
     pub fn serves(&self, key: &[u8]) -> bool {
-        self.contains(key) && self.state != RangeState::Subsumed
+        self.contains(key) && !self.state.is_subsumed()
     }
 }
 
@@ -435,7 +435,7 @@ impl Descriptors {
                     end: end.clone(),
                     generation: *generation,
                     voters: voters.clone(),
-                    state: *state,
+                    state: state.clone(),
                 };
                 self.stated_voters
                     .entry((*range, *generation))
@@ -2379,7 +2379,7 @@ impl SplitLineage {
             end: key.clone(),
             generation: before.generation + 1,
             voters: before.voters.clone(),
-            state: before.state,
+            state: before.state.clone(),
         };
         if left != expected_left {
             self.fail(format!(
