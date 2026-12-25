@@ -123,7 +123,7 @@ pub const MOST_INSTALLS: usize = 3;
 /// installed one snapshot until then, two, or three. [`OPEN_HOLD`] is as long as three take, and
 /// a run that needed fewer gets no more time for that. The slowest commits in ten thousand seeds
 /// came 0.932 s, 1.510 s and 1.923 s after the cut. One snapshot takes about half a second, and
-/// the first two bounds leave half of that and more.
+/// the first two bounds leave about half of that.
 // D-222
 pub const COMMIT_AFTER_CUT: [Duration; MOST_INSTALLS] = [
     Duration::from_millis(1250),
@@ -2139,6 +2139,131 @@ impl Report {
                 }
                 Ok(())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! D-222's clauses for the open half, each broken by hand in one seed's own run. The correct
+    //! leader breaks none of them in ten thousand seeds, so no sweep would miss one that is lost.
+
+    use super::*;
+
+    /// `records`, with the chosen ones `by` later.
+    fn later(
+        records: &[TraceRecord],
+        chosen: impl Fn(&TraceRecord) -> bool,
+        by: Duration,
+    ) -> Vec<TraceRecord> {
+        let mut records = records.to_vec();
+        for record in records.iter_mut().filter(|r| chosen(r)) {
+            record.at += by;
+            record.decided += by;
+        }
+        records
+    }
+
+    /// What the open half says of `report` if it had these records.
+    fn judged(report: &mut Report, records: Vec<TraceRecord>) -> Result<(), String> {
+        let own = std::mem::replace(&mut report.records, records);
+        let verdict = report.half_holds(report.cast.expect("the setup reaches the cut"));
+        report.records = own;
+        verdict
+    }
+
+    // D-222
+    #[test]
+    fn each_clause_of_the_open_half_fails_a_run_that_breaks_no_other() {
+        let mut report = run_on(0, Variant::Correct, Half::Open, Disk::Instant);
+        report.check().expect("the correct leader passes");
+        let own = report.records.clone();
+        let (cut, heal) = report.cut.expect("a cast has a cut");
+        let cast = report.cast.expect("the setup reaches the cut");
+        let hold = report.hold().expect("a cast has a hold");
+        let [install] = hold.installs[..] else {
+            panic!("seed 0 installs one snapshot, not {:?}", hold.installs);
+        };
+        let commit = hold.commit_after_install.expect("the leader commits");
+        let entry = hold.to_commit.expect("it has an entry to commit");
+        assert!(entry < install.at, "the entry waits for the follower");
+        let past = |server: u64, index: u64| server == cast.leader && index > hold.commit_at_cut;
+        let commits = |r: &TraceRecord| match r.event {
+            TraceEvent::RaftCommit { server, index, .. } => past(server, index),
+            _ => false,
+        };
+        let entries = |r: &TraceRecord| match r.event {
+            TraceEvent::RaftAppend { server, index, .. } => past(server, index),
+            _ => false,
+        };
+        let nano = Duration::from_nanos(1);
+        let fails = |verdict: Result<(), String>, says: &str| {
+            let why = verdict.expect_err(says);
+            assert!(why.contains(says), "{says}: {why}");
+        };
+
+        // The leader counts the follower late, in time and one nanosecond too late.
+        let wait = install.at + Duration::from_millis(100) - commit;
+        assert_eq!(judged(&mut report, later(&own, commits, wait)), Ok(()));
+        let late = later(&own, commits, wait + nano);
+        fails(judged(&mut report, late.clone()), "had its last snapshot");
+        // If its first entry comes after the install, the time starts there.
+        let idle = later(&late, entries, install.at + nano - entry);
+        assert_eq!(judged(&mut report, idle), Ok(()));
+
+        // More snapshots than one, all installed before the commit.
+        let before = own
+            .iter()
+            .position(|r| commits(r) && r.decided == commit)
+            .expect("the commit's record");
+        let with = |indexes: &[u64]| {
+            let (server, range) = (cast.refused, SINGLE_GROUP);
+            let events = indexes.iter().flat_map(|&last_index| {
+                let snapshot = TraceEvent::RaftSnapshot {
+                    server,
+                    range,
+                    last_index,
+                    last_term: hold.term,
+                    taken: false,
+                };
+                [snapshot, TraceEvent::RaftReseeded { server, range }]
+            });
+            let mut records = own.clone();
+            records.splice(
+                before..before,
+                events.map(|event| TraceRecord {
+                    at: install.at,
+                    decided: install.at,
+                    node: None,
+                    event,
+                }),
+            );
+            records
+        };
+        for again in [install.last_index, install.last_index - 1] {
+            fails(
+                judged(&mut report, with(&[again])),
+                "when it had the one at",
+            );
+        }
+        let rising =
+            |more: u64| -> Vec<u64> { (1..=more).map(|n| install.last_index + n).collect() };
+        fails(judged(&mut report, with(&rising(3))), "more than 3");
+
+        // Everything after the cut comes later: the bounds for one snapshot, two and three.
+        let after_cut = |r: &TraceRecord| r.decided > cut;
+        for (more, bound) in [(0, 1250), (1, 1750), (2, 2500)] {
+            let slow = cut + Duration::from_millis(bound) - commit;
+            report.cut = Some((cut, heal + slow + nano));
+            let records = with(&rising(more));
+            assert_eq!(
+                judged(&mut report, later(&records, after_cut, slow)),
+                Ok(())
+            );
+            fails(
+                judged(&mut report, later(&records, after_cut, slow + nano)),
+                "after the cut, over",
+            );
         }
     }
 }
