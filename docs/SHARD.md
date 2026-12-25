@@ -2615,10 +2615,11 @@ Q13's method under the cores' seeds; and questions 1 to 3 approved.
   (SHARD.md:573-576); (c) traces each replica's refused mark durable before that replica's
   first answer other than its re-seed stream, the event that records the mark named in the
   node's entry, and has a user range's placeholder answer nothing before that mark but
-  rejections that carry the refused and the re-seeded mark (D-NNN); (d) after the arm's crash, restarts the replica whose mark was written as
-  refused, and re-seeds it; and (e) ends the run with the refused directory still marked
-  lost and no file in it changed after the refusal, so it never opened fresh (D-041). The
-  arm's firing is asserted on every seed. The variant approved under question 3 is caught
+  rejections that carry the refused and the re-seeded mark (D-NNN); (d) after the arm's
+  crash, restarts the replica whose mark was written as refused, and re-seeds it; and (e)
+  ends the run with the refused directory still marked lost and no file in it changed after
+  the refusal, so it never opened fresh (D-041). The arm's firing is asserted on every seed.
+  The variant approved under question 3 is caught
   at the tier its measured rate supports, *rate*, since what a crash keeps of an unsynced
   write is the disk's draw, as for `RemovalNotDurable` (§10).
 - Follower compaction: the largest in-memory log of any follower replica, in entries,

@@ -4144,8 +4144,17 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 /// refused, its range 2 stated quarantined, and every range node 3 makes by a split's apply from
 /// there on stated quarantined, a range 51 among them, of range 36 at 131; but nodes 1 and 2 make
 /// that range 51 by the same split, and no right half is excused by the quarantine.
+///
+/// **No other seed takes its place yet** (D-NNN). The correct node was searched on the first 17,000
+/// seeds, each on the plain schedule and on the sweep's, for a right half that only a voter's
+/// quarantine under D-130 excuses (run 51814950202). 27 of these 34,000 runs have one, 31 ranges in
+/// all. But meta had named each of them within the bound, so the bound holds there without the
+/// exception, and the wedge that this pin is for, a range that meta never names, is on none. So the
+/// seed stays as it was found, on a node that makes the user ranges again (`ReseedMakesUserRanges`,
+/// in [`node_as_found`]).
 // D-142
 // D-195: run as found; the situation asserted absent from the correct node's run.
+// D-NNN: how far another seed was looked for.
 #[test]
 fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound() {
     use shard::Stuck::ParentPastTheSplit as Past;
