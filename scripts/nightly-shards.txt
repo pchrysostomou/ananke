@@ -84,9 +84,9 @@
 4	returning	0.2	a_server_that_holds_the_entry_revives_nothing	4
 4	ranges	0.1	a_node_holds_four_ranges_from_its_configuration_and_every_one_of_them_runs	2
 4	returning	0.2	a_lease_that_outlived_its_leader_takes_a_voters_entries	4
-# shard 5: 7032.3 cpu s
+# shard 5: 7141.1 cpu s
 5	engine	4128.2	an_install_in_two_switches_is_caught	1
-5	split	778.8	a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves	5
+5	split	887.6	a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves	5
 5	node	681.0	a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario	3
 5	node	565.1	a_server_whose_adoption_is_as_built_is_not_re_asserted_on_the_node_yet	6
 5	shard	244.8	a_node_that_resumes_another_runs_block_of_ids_is_caught_by_check_18_on_the_sharded_sweep	5
@@ -137,10 +137,10 @@
 7	install	9.5	the_correct_node_installs_on_every_seed	6
 7	raft	0.3	seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	4
 7	shard	0.2	seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split	5
-# shard 8: 7029.2 cpu s
+# shard 8: 7073.1 cpu s
 8	engine	3659.7	the_live_install_crash_test_passes_every_seed	2
 8	engine	1156.6	an_engine_that_releases_a_memtable_before_the_manifest_is_caught	6
-8	split	769.6	a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write	4
+8	split	813.5	a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write	4
 8	node	561.4	a_server_whose_refusal_is_not_durable_is_not_re_asserted_on_the_node_yet	4
 8	node	235.5	a_placeholder_that_grants_votes_is_caught_by_check_20	5
 8	ranges	206.4	streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots	2
@@ -280,7 +280,7 @@
 16	shard	0.4	seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken	5
 16	echo	0.1	a_busy_looping_task_fails_the_scenario_instead_of_hanging	6
 16	ranges	0.1	the_ranges_of_one_node_draw_their_own_election_timeouts	2
-# shard 17: 6282.9 cpu s
+# shard 17: 6283.1 cpu s
 17	node	2333.3	the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset	4
 17	split	1755.2	a_placeholder_that_grants_votes_grants_one_on_every_seed_of_the_vote_shape	4
 17	raft	709.4	on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count	1
@@ -292,7 +292,7 @@
 17	collection	101.7	a_split_that_comes_again_makes_no_right_half_that_its_node_left	2
 17	collection	39.9	a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica	2
 17	echo	31.7	every_seed_satisfies_the_invariants_and_the_sweep_exercises_the_disk_faults	5
-17	node	19.3	the_range_layers_folds_agree_one_by_one_and_checks_7_8_and_9_trip_under_split_not_atomic	5
+17	node	19.5	the_range_layers_folds_agree_one_by_one_and_checks_7_8_and_9_trip_under_split_not_atomic	5
 17	raft	6.6	the_nightlies_removed_catches_meet_the_sweeps_assertions	6
 17	reseed	0.4	an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer	6
 17	engine	0.2	seed_420_which_the_first_nightly_found_stays_green	1

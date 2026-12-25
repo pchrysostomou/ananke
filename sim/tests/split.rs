@@ -54,7 +54,9 @@ use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
-use ananke_sim::{lin, raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace};
+use ananke_sim::{
+    lin, r#move, raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace,
+};
 
 /// The right half's votes and pre-votes `x` granted before `x` created the right half:
 /// none on the correct system, which keeps a placeholder there and grants nothing.
@@ -2614,11 +2616,12 @@ fn a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looke
 }
 
 /// What is asked of a run of shape (iii) whose node 4 came back with both halves: every check, the
-/// write by the old route proposed by the right half alone and read by the new one, and both
-/// halves' values from before the crash and after it.
+/// write by the old route proposed by the right half alone and read by the new one, both halves'
+/// values from before the crash and after it, and that node 4 itself serves the two.
 fn split_in_one(run: &SplitCrash, right: u64) -> Result<(), String> {
     run.check()?;
     run.both_halves_serve()?;
+    run.node_4_serves()?;
     let took = run.took_the_stale_write();
     if run.lost()? || took.is_empty() || took.iter().any(|(range, _)| *range != right) {
         return Err(format!(
@@ -2633,8 +2636,9 @@ fn split_in_one(run: &SplitCrash, right: u64) -> Result<(), String> {
 /// Shape (iii) on the correct node, at every tier (SHARD.md §10, §12): on every seed node 4
 /// crashes within [`split::crash::LOOK`] of the sync of its apply of the split, and comes back
 /// with both halves, each with its own span. A client with the route from before the split, sent
-/// to node 4, is told of both and writes through the right half. A client with the new routes
-/// reads that write and what was written before the split, and both halves take its writes.
+/// to node 4, is told of both and writes through the right half. Node 4 is given the lead of both
+/// halves, and a client with the new routes reads that write and what was written before the
+/// split, and writes to both.
 // D-179
 #[test]
 fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
@@ -2665,12 +2669,13 @@ fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
 /// with its old span, and with no right half. At that start check 7 says that P's descriptor is
 /// not the one of the other replicas, and check 8 that the right half is missing. Node 4 leads P
 /// then, and takes the write by the old route, which the right half's reader does not find: the
-/// clients' history has no order on that key. If the second batch is there, the run is the
-/// correct one's.
+/// clients' history has no order on that key. Raft's state machine safety, check 4, trips on the
+/// same write, which node 4 applies and the other replicas of P refuse. If the second batch is
+/// there, the run is the correct one's.
 ///
 /// Whether it is there is the disk's draw. Over seeds 0 to 999 it was missing on 990, all of the
-/// first twenty and 98 of the first hundred among them. So one seed is asked for at every tier,
-/// and nine seeds in ten from a thousand on (D-061).
+/// first twenty and 98 of the first hundred among them. So nine seeds in ten are asked for, at
+/// every tier (D-061).
 // D-181
 #[test]
 fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
@@ -2701,6 +2706,20 @@ fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
                 ));
             }
         }
+        let mut raft = r#move::raft_checker();
+        raft.extend(ananke_sim::traced(&run.records));
+        let said = raft.verdict().err().unwrap_or_default();
+        // In the order in which the two replicas applied it.
+        let differ = [
+            "was applied to effect applied on one server and out_of_span on server",
+            "was applied to effect out_of_span on one server and applied on server 4",
+        ];
+        let told = differ.iter().any(|words| said.contains(words));
+        if !said.starts_with("state machine safety: ") || !told {
+            return Err(format!(
+                "seed {seed}: of the stale write Raft's checks say {said:?}"
+            ));
+        }
         let took = run.took_the_stale_write();
         let order = lin::check(&run.history());
         let on_the_key = order.as_ref().is_err_and(|why| {
@@ -2721,7 +2740,7 @@ fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
         "split (iii): under SplitNotAtomicWithDescriptor node 4 came back with P as it was before \
          the split, and a write was lost, on {caught}/{count} seeds"
     );
-    let at_least = if count >= 1_000 { count * 9 / 10 } else { 1 };
+    let at_least = count * 9 / 10;
     assert!(
         caught as u64 >= at_least,
         "{caught} of {count} crashes fell between the two batches, and {at_least} should (D-181)"

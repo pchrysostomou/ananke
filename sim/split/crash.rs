@@ -7,9 +7,11 @@
 //!
 //! **Three clients.** The first writes a key of each half before the split. Once node 4 is back it
 //! is given P's lead. The second client still has the route from before the split, P at node 4,
-//! and writes [`STALE_KEY`], a key of the right half. When it has its answer the third starts,
-//! with the routes that the meta range gives now. It reads that key and the first client's two,
-//! and then writes and reads both halves.
+//! and sends node 4 a write of [`STALE_KEY`], a key of the right half. When it has its answer,
+//! node 4 is given the lead of the right half too, if it came back with one: so the node that
+//! crashed serves both halves itself ([`SplitCrash::node_4_serves`]). Then the third client
+//! starts, with the routes that the meta range gives now. It reads that key and the first
+//! client's two, and then writes and reads both halves.
 //!
 //! **What is asserted per seed** ([`SplitCrash::window`]): node 4 held P with voters 2 to 4 and
 //! nothing else, and had applied every entry before the split a heartbeat before it was asked for;
@@ -21,6 +23,7 @@
 // D-179
 // D-181: the clients, and the state that `SplitNotAtomicWithDescriptor` leaves.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::slice::from_ref;
 use std::sync::{Arc, Mutex};
@@ -56,7 +59,7 @@ const VOTERS: [u64; 3] = [2, 3, 4];
 pub const LOOK: Duration = Duration::from_micros(250);
 /// How long the driver waits for a step.
 const STEP: Duration = Duration::from_secs(3);
-/// How long the cluster runs once node 4 is back, and again once it was given P's lead.
+/// How long the cluster runs once node 4 is back, and again after each change of a lead.
 const SETTLE: Duration = Duration::from_secs(1);
 /// The number under which the fixture's operator asks ([`Cluster::send_at`]).
 const OPERATOR: u64 = 80;
@@ -350,16 +353,48 @@ impl SplitCrash {
     /// node.
     #[must_use]
     pub fn took_the_stale_write(&self) -> Vec<(u64, u64)> {
-        let took = self.records.iter().filter_map(|record| match record.event {
+        self.proposed(STALE)
+    }
+
+    /// The ranges in which a node proposed a write of the client `of`, with the node, each time.
+    fn proposed(&self, of: u64) -> Vec<(u64, u64)> {
+        let proposed = self.records.iter().filter_map(|record| match record.event {
             TraceEvent::RaftProposed {
                 server,
                 range,
-                client: STALE,
+                client,
                 ..
-            } => Some((range, server)),
+            } if client == of => Some((range, server)),
             _ => None,
         });
-        took.collect()
+        proposed.collect()
+    }
+
+    /// That node 4 has both halves at work and not only on its disk. It names the two to the
+    /// client with the old route, whose first refusal carries them, and it alone proposes what
+    /// the client with the new routes writes, in each half.
+    ///
+    /// # Errors
+    ///
+    /// What it was instead.
+    pub fn node_4_serves(&self) -> Result<(), String> {
+        let halves = BTreeSet::from([PARENT, self.window()?.right]);
+        let told = self.records.iter().find_map(|record| match &record.event {
+            TraceEvent::ClientMismatch {
+                client: STALE,
+                descriptors,
+                ..
+            } => Some(descriptors.iter().map(|(range, ..)| *range).collect()),
+            _ => None,
+        });
+        if told.as_ref() != Some(&halves) {
+            return Err(self.lost_its_shape(&format!("the old route was told of {told:?}")));
+        }
+        let served: BTreeSet<_> = self.proposed(FRESH).into_iter().collect();
+        if served != halves.iter().map(|half| (*half, VICTIM)).collect() {
+            return Err(self.lost_its_shape(&format!("the new routes' writes went to {served:?}")));
+        }
+        Ok(())
     }
 
     /// That the client with the new routes read what was written before the split in both halves,
@@ -438,16 +473,16 @@ fn lookup(cluster: &mut Cluster, key: &'static str) -> RangeDescriptor {
     }
 }
 
-/// Asks for P's lead to go to `to`, and waits for it.
-fn give_the_lead(cluster: &mut Cluster, to: u64) {
+/// Asks for `range`'s lead to go to `to`, and waits for it.
+fn give_the_lead(cluster: &mut Cluster, range: u64, to: u64) {
     let seed = cluster.sim.seed();
-    let answer = cluster.call(PARENT, Command::Transfer { to });
+    let answer = cluster.call(range, Command::Transfer { to });
     cluster.sim.run_for(SETTLE);
-    let leads = leader_of_range(&cluster.sim, PARENT);
+    let leads = leader_of_range(&cluster.sim, range);
     assert_eq!(
         (answer, leads),
         (Reply::Outcome(Outcome::Done), to),
-        "seed {seed}: P's lead did not go to node {to}"
+        "seed {seed}: range {range}'s lead did not go to node {to}"
     );
 }
 
@@ -466,7 +501,7 @@ fn moved_cluster(seed: u64, variants: RangeVariants) -> (Cluster, RangeDescripto
         "seed {seed}: node 4 was not registered"
     );
     if leader_of_range(&cluster.sim, PARENT) == LEAVES {
-        give_the_lead(&mut cluster, 2);
+        give_the_lead(&mut cluster, PARENT, 2);
     }
     let initial = lookup(&mut cluster, LEFT_KEY);
     let attempt = start_move(&mut cluster, initial, LEAVES, VICTIM);
@@ -598,11 +633,23 @@ pub fn crash_splitting(seed: u64, variants: RangeVariants) -> SplitCrash {
     let seq = crash_at_the_sync(&mut cluster, seed);
     cluster.sim.run_for(SETTLE);
     if leader_of_range(&cluster.sim, PARENT) != VICTIM {
-        give_the_lead(&mut cluster, VICTIM);
+        give_the_lead(&mut cluster, PARENT, VICTIM);
     }
     let stale = vec![(put(STALE_KEY, 1), Some(VICTIM))];
     run_client(&mut cluster, STALE, &[parent], stale);
     let routes = [LEFT_KEY, RIGHT_KEY].map(|key| lookup(&mut cluster, key));
+    // Node 4 serves the right half itself, where it came back with one.
+    let right = routes[1].range.get();
+    let back = cluster.sim.trace().into_iter().rev().find_map(|record| {
+        let of_4 = on_victim(&record);
+        match record.event {
+            TraceEvent::RangesRestated { ranges, .. } if of_4 => Some(ranges),
+            _ => None,
+        }
+    });
+    if back.is_some_and(|ranges| ranges.contains(&right)) {
+        give_the_lead(&mut cluster, right, VICTIM);
+    }
     let mut fresh = vec![get(STALE_KEY), get(LEFT_KEY), get(RIGHT_KEY)];
     for half in [LEFT_KEY, RIGHT_KEY] {
         fresh.extend([(put(half, 2), None), get(half)]);
@@ -1048,5 +1095,62 @@ mod tests {
             doctored.both_halves_serve().is_ok()
         });
         assert_eq!(unasked.collect::<Vec<usize>>(), [0; 0]);
+    }
+
+    /// Node 4 serves both halves only where it named the two to the client with the old route, and
+    /// proposed the new routes' writes itself, in each half.
+    #[test]
+    fn a_half_that_another_node_serves_is_not_node_4s() {
+        fn refusal(run: &mut SplitCrash) -> &mut TraceEvent {
+            let mut events = run.records.iter_mut().map(|record| &mut record.event);
+            events
+                .find(|event| matches!(event, TraceEvent::ClientMismatch { client: STALE, .. }))
+                .expect("node 4 refused the old route")
+        }
+        fn right_write(run: &mut SplitCrash) -> &mut TraceEvent {
+            let right = run.window().expect("the run is of its shape").right;
+            let mut events = run.records.iter_mut().map(|record| &mut record.event);
+            events
+                .find(|event| {
+                    matches!(event, TraceEvent::RaftProposed { client: FRESH, range, .. }
+                        if *range == right)
+                })
+                .expect("the right half took a write")
+        }
+        let elsewhere: [(Doctor, &str); 4] = [
+            (
+                |run| {
+                    if let TraceEvent::ClientMismatch { descriptors, .. } = refusal(run) {
+                        descriptors.truncate(1);
+                    }
+                },
+                "the old route was told of",
+            ),
+            (
+                |run| {
+                    if let TraceEvent::ClientMismatch { client, .. } = refusal(run) {
+                        *client = FRESH;
+                    }
+                },
+                "the old route was told of",
+            ),
+            (
+                |run| {
+                    if let TraceEvent::RaftProposed { server, .. } = right_write(run) {
+                        *server = 2;
+                    }
+                },
+                "the new routes' writes went to",
+            ),
+            (
+                |run| {
+                    if let TraceEvent::RaftProposed { client, .. } = right_write(run) {
+                        *client = STALE;
+                    }
+                },
+                "the new routes' writes went to",
+            ),
+        ];
+        each_is_told(&correct(), SplitCrash::node_4_serves, &elsewhere);
     }
 }
