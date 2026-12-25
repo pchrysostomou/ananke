@@ -296,7 +296,7 @@
 16	collection	63.5	a_leader_refuses_the_collector_of_a_node_it_is_adding_back	4
 16	reseed	30.3	a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs	5
 16	node	25.6	the_range_layers_folds_agree_one_by_one_and_check_20_trips_under_uninitialised_replica_votes	4
-# shard 17: 7601.6 cpu s
+# shard 17: 7614.5 cpu s
 17	split	2580.9	a_node_that_installs_every_snapshot_is_caught_by_check_8_on_every_seed_of_the_overlap_shape	4
 17	engine	1843.7	an_engine_that_acknowledges_before_the_log_is_caught	6
 17	ranges	1058.4	moving_the_lead_ends_a_change_that_waits_for_an_address	5
@@ -309,12 +309,13 @@
 17	node	66.4	the_range_layers_folds_agree_one_by_one_and_check_7_trips_under_any_fresh_node_bootstraps	6
 17	echo	31.7	every_seed_satisfies_the_invariants_and_the_sweep_exercises_the_disk_faults	5
 17	reseed	18.7	a_node_that_serves_before_its_refused_mark_is_caught_by_the_order	4
+17	cores	12.9	a_leader_whose_joint_entry_goes_in_beside_an_open_fence_is_caught	2
 17	shard	1.0	seed_16725_a_hold_let_go_with_no_switch_is_held_to_its_release_by_the_timer_check	5
 17	node	0.6	seed_493_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it	5
 17	node	0.4	a_node_under_the_raft_sweeps_arms_runs_every_range	4
 17	raft	0.3	seed_102_no_longer_reaches_a_lost_state_refusal	6
 17	returning	0.2	a_server_that_holds_the_entry_revives_nothing	4
-# shard 18: 7601.6 cpu s
+# shard 18: 7614.4 cpu s
 18	node	2450.9	a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node	6
 18	ranges	1871.4	a_node_that_leaves_a_refused_reads_registration_behind_is_caught	5
 18	split	1083.9	a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_write_takes_effect_once	2
@@ -327,6 +328,7 @@
 18	ranges	60.2	a_voter_that_was_fed_while_it_ran_reaches_the_server_that_joined_meanwhile	4
 18	collection	32.4	a_next_leader_that_answers_the_node_its_change_added_is_caught_on_every_seed	3
 18	raft	18.1	the_reseed_episode_record_is_identical_with_one_worker_and_four	3
+18	cores	12.8	a_leader_that_lets_a_confirmed_read_wait_is_caught	2
 18	shard	1.2	seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read	5
 18	node	0.6	a_membership_seed_replays_to_the_same_trace_on_the_node	4
 18	reseed	0.5	the_shape_reaches_its_situation_and_says_what_it_saw	6

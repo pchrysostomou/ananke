@@ -955,8 +955,8 @@ impl Guard {
 
 /// A membership change under way on the leader, before its joint entry exists
 /// (RAFT.md §1): the servers being added catch up as non-voting learners first
-/// (thesis §4.2.1), and every fence that is open has to commit (D-NNN). The state is leader-local and volatile: a leadership change or
-/// a step-down abandons the change, the operator sees no joint entry in the trace
+/// (thesis §4.2.1), and every fence that is open has to commit (D-NNN). The state is
+/// leader-local and volatile: a leadership change or a step-down abandons the change, the operator sees no joint entry in the trace
 /// and asks again. D-032: the catch-up phase is not replicated. All it leaves on the
 /// log is no-ops: the one the leader appends when it accepts the change, the learners'
 /// first round's target (D-196), and one for each catch-up that starts over (D-212);
