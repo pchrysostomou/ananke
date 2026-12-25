@@ -127,6 +127,11 @@ request, by its own clock, as `sent + election_timeout_min × (1 − drift_bound
 heartbeat_margin`, over the earliest such time among a majority. A read arriving
 before `lease_end` is served at the commit index without the round.
 
+A read can ask for the round although the lease holds, and one does: the question of a
+replica that deletes itself on the answer (SHARD.md §7, step 5; D-211). The lease runs by
+the leader's own clock, and the guard below is not shown to be sufficient. A stale read is
+one wrong answer. A deletion cannot be undone.
+
 The lease assumes bounded clock rate drift between the leader and each follower over
 one lease period, and the simulator will run with drift beyond `drift_bound` on some
 seeds (SPEC §3). The leader guards against what it assumed: every response also
@@ -331,7 +336,7 @@ adopts no staged store at its start, so a staging `CURRENT` is never found damag
 there and `RaftAdopted` on the node records only a node taking a fresh directory after a
 whole-node refusal.
 
-Two things a server gets for free from ending its incarnation, the node has to do for
+Three things a server gets for free from ending its incarnation, the node has to do for
 the one range. It **holds** that range from the install's decision to its switch — its
 messages and its node-local inputs queue exactly where a persisting core's already
 queue, and every other range on the node goes on stepping — because the replica being
@@ -340,7 +345,11 @@ append at indices the switch is about to compact past. And it **replaces** that 
 replica with one restored on the state the repair wrote, which takes the held work in
 the order it arrived, and carries with it the highest index handed to the `apply` task,
 since an `Apply` naming an index below the installed snapshot is one the new replica
-cannot serve (D-083, proposed).
+cannot serve (D-083, proposed). And it keeps what the replaced replica left to the `apply`
+task **out of the switch**: an apply, a take and a record of the range end before the install
+reads the store, or wait until the new replica is in place. The engine numbers the switch when
+it is asked for it, and what such a job wrote after that would lie over the snapshot
+(SHARD.md §5, D-220).
 
 A leader compacts the Raft log to its last checkpoint once every follower has matched
 it, is being streamed the snapshot, or is designated snapshot-fed (D-037). A follower is
@@ -794,7 +803,9 @@ It serves nothing: a client's request gets no answer, not even `NotLeader`, and 
 entries of an AppendEntries go into no log. The one thing it takes is its own re-seed:
 it assembles an `InstallSnapshot` stream and acknowledges it chunk by chunk as any
 receiver does (§1). The install it completes carries the stream's term, no vote, no
-log tail, the quarantine flag and a freshly drawn store incarnation; its answer that
+log tail, the quarantine flag and a freshly drawn store incarnation (on a node that had
+left the range, the term and the vote that it kept of its last replica there, where that
+term is not below the stream's: SHARD.md §5, D-211); its answer that
 the snapshot is installed carries that incarnation, and the server starts again on the
 adopted store: the adoption, the marker, the open and a new incarnation. A crash before
 the staged `CURRENT` is written leaves the lost mark, and the next start refuses again.
