@@ -31201,6 +31201,9 @@ change, and both pins pass, with the workspace's tests at 20 seeds.
 **Amended by D-212.** A learner that loses its store starts its catch-up over, but for one case that is
 open (D-212, "A round that is still open").
 
+**Amended by D-231.** An answer from another store than the last one takes back a round that is
+still open too, so a late answer of a lost store ends none that the leader can know of.
+
 ---
 
 ## D-190 — Count live snapshot installs on split halves separately from restart records (#296)
@@ -43512,6 +43515,9 @@ verdict that it had.
 
 **Amended by D-230.** That is the second change. An answer without a route goes back to where its
 request came from, a voter that lags lets a new one be elected, and check 25 judges the answers too.
+
+**Amended by D-231.** The joint entry waits for every open fence as well. One place asks for the
+address, the fences and the rounds, and the entry comes with the last of them.
 
 ---
 
