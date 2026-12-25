@@ -2395,6 +2395,7 @@ mod tests {
 
     use ananke_raft::core::Variant;
     use ananke_raft::node::SINGLE_GROUP;
+    use ananke_shard::range_variant::RangeVariant;
 
     use super::*;
     use crate::raft::client_addr;
@@ -3034,11 +3035,26 @@ mod tests {
     /// called that a wedge (nightly 51762051463, the only failure of its ten thousand). In
     /// thirty thousand uniform runs, half on the tree of D-209 to D-221 and half on `main`
     /// before it, this was the only range that completed no write after the heal.
-    // D-222: a write that no server heard is no evidence.
+    ///
+    /// The nodes run as they did when the seed was found, which is what
+    /// `EntryLeavesOutAddresses` and `UnroutedAnswerDropped` keep. Since D-223 a leader asks
+    /// range 0 about servers 4 and 5 before they join, so every run of this scenario is another
+    /// one, and none of a hundred thousand uniform ones has such a range. Since D-NNN servers 4
+    /// and 5 answer a leader that they have no address of.
+    // D-222: a write that no server heard is no evidence. D-223, D-NNN: the run as it was found.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
         const RANGE: u64 = 2;
-        let report = run_on(Cluster::Node, 4088, Variant::Correct);
+        let report = run_on_node(
+            Cluster::Node,
+            4088,
+            Variant::Correct,
+            NodeVariants::correct(),
+            RangeVariants::of(&[
+                RangeVariant::EntryLeavesOutAddresses,
+                RangeVariant::UnroutedAnswerDropped,
+            ]),
+        );
         assert!(report.uniform(), "seed 4088 is uniformly scheduled");
         let key_range = Cluster::Node.key_range();
         // Each write of the range asked for after the heal, with what became of each message
