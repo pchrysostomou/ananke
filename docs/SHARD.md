@@ -1073,6 +1073,8 @@ does below. The last check is this node's own: its replica of R is initialised, 
 at `f`, and has applied at least `f`. Otherwise one synced batch holds:
 
 - L's applied index, `m`;
+- `m` once more, as the index of L's last merge, for a server that joins L later (§7,
+  step 2);
 - L's descriptor, `[a, b)` at generation max(g_L', g_R) + 1, where g_L' is L's
   generation at `m`, `Live`;
 - the deletion of R's descriptor and Raft state on this node: its hard state, applied
@@ -1090,11 +1092,13 @@ The node stops R's core and traces, in this order, `RangeMerged`, `RangeRemoved 
 merged }` for R and `RangeDescriptor` for L at `m`, then the entry's `RaftApply` (§8).
 
 **A replica that fails only its own node's check.** The coordinator's wait excludes it,
-with one exception: a node whose replicas are re-seeded between the wait and its apply of
-`m`, as Q15 re-seeds every replica of a node that lost a table, can replay `m`
-from L's log with its R uninitialised or below `f`. Such a replica of L does not apply
-`m`: it stops applying L at `m − 1`, traces `RangeMergeStalled`, and waits for a snapshot
-of L at or above `m` (Q24). This is not RAFT.md §3's refusal and borrows none of it:
+with two exceptions. A node whose replicas are re-seeded between the wait and its apply
+of `m`, as Q15 re-seeds every replica of a node that lost a table, can replay `m` from
+L's log with its R uninitialised or below `f`. And a node that is no voter is not asked.
+One that has kept a replica of L from an earlier change can get the log with `m` in it,
+when a later change adds the node (§7, step 2). Such a replica of L does not apply `m`:
+it stops applying L at `m − 1`, traces `RangeMergeStalled`, and waits for a snapshot of
+L at or above `m` (Q24). This is not RAFT.md §3's refusal and borrows none of it:
 nothing was lost, so no marker is written (D-044), no engine is quiesced and the node's
 other replicas run on, and no quarantine follows, since D-035's reason, a vote the store
 may have lost, does not arise. Its log and hard state stay, and it keeps nothing
@@ -1296,7 +1300,12 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    counts once an append after its install succeeds within a round (core.rs:1766-1796,
    2600-2620), and on an engine that a re-seed built not before `d` has the word of X's
    leader that the loss is settled (RAFT.md §1, D-212). That is D-029's round as built
-   (RAFT.md:153-156), and a move adds no applied-index or install gate to it (Q28).
+   (RAFT.md:153-156), and a move adds no applied-index or install gate to it (Q28), but
+   for a range that has merged another one. There `d` counts only once it has applied the
+   last merge that X's leader has applied. An earlier change that came to nothing can
+   have left a replica of X from before that merge on `d`. It gets the rest of the log,
+   and it stops at the merge if `d` has no replica of the range that was merged (§6). It
+   would become a voter that grants no vote (D-208).
 3. The joint entry, and once it commits, `C_new` (`after_commit`, core.rs:2033-2058).
    The joint entry waits until range 0 has said where `d` is, or that it has no record
    of it, unless `d` is a bootstrap node or X's leader has been told its address before.
@@ -1607,7 +1616,9 @@ only when its consequence lands.
     `RaftConfig` is traced, `d`'s replayed log, entries or floor, still reaches that
     `to_index`. A scenario in which a correct `d` can have lost its log by then leaves this out
     by name (D-216).
-    A violation otherwise. Cheap.
+    A violation otherwise. Stage E adds one question for a range that has merged another
+    one: before that `RaftConfig`, `d` has applied the last merge that the leader had
+    applied, or has installed a snapshot from at or above it (§7, D-208). Cheap.
 14. **A replica is collected only after its removal committed** (a rule fold, D-033, D-213).
     Fold `RangeRemoved` and `RangeCollectionAnswered` with check 7's map and each leader's
     configuration. A leader's answer to a node that its configuration in force or its open
@@ -3732,9 +3743,10 @@ writes right-half keys over the newer state R's snapshot put there (§5).
 
 **Q28. "Caught up" for a move.** _Answered by precedent._ "Caught up" for a move is
 D-029's round as built (RAFT.md:153-156): a snapshot-fed learner counts once an append
-after its install succeeds within a round; no applied-index or install gate. On an engine
-that a re-seed built it does not count before it has its leader's word that the loss is
-settled (RAFT.md §1, D-212).
+after its install succeeds within a round; no applied-index or install gate. In a range
+that has merged another one the learner has applied the last merge first (§7, D-208). On
+an engine that a re-seed built it does not count before it has its leader's word that
+the loss is settled (RAFT.md §1, D-212).
 
 **Q29. Where the rebalancer runs.** _Tunable._ The rebalancer runs on the node whose
 replica of range 0 leads, for as long as it leads; a new leader's rebalancer reads

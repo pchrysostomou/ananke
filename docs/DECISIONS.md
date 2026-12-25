@@ -42851,7 +42851,9 @@ to be settled before the first line of code, because later pull requests fix byt
 > re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
 
 Two reviews of this entry, on 2026-12-25, led to a little more, decided the same way. It stands in points 2, 3
-and 5 to 7, and in the part on what Stage D has decided since.
+and 5 to 7, and in the part on what Stage D has decided since. After the reviews M2's model found two more orders
+of events, and point 6 has a rule for each: the last part of the second proof, and the server that joins after a
+merge.
 
 L, R, `h`, `f`, `m` and *the coordinator* are as in D-191. *The gate* is both halves of point 2's rule. These are
 the pull requests that this entry names, by their names in the plan:
@@ -42929,7 +42931,7 @@ learns of such a range, since meta never gets that state and a node answers with
   read of meta, and every split would have to move the abort records.
 - `RangeState` then holds a key and is no longer `Copy`. Four places copy it today.
 
-M2 proposes the rest of section 6's additions, with its model. Six things must be in them:
+M2 proposes the rest of section 6's additions, with its model. Seven things must be in them:
 
 - *How the coordinator reads R.* R's leader looks at the freeze first and at a change in flight after it. Last
   it reads R's descriptor, by a linearizable read. The coordinator goes on only if that is still the frozen
@@ -42955,7 +42957,19 @@ M2 proposes the rest of section 6's additions, with its model. Six things must b
   `Merging` in that attempt. M2's model found this fourth part. L is split at `k` after the merge, and the new
   right half moves off a node whose L has not come to `m` yet. Its leader's answer has the first three parts.
   If the node then deleted R, its L would come to `m`, find no R and stand still, though no disk was lost.
-  With two such nodes L could be left without a leader for good.
+  If one more of L's voters then failed for good, L would have no leader any more.
+- *A server that joins after a merge.* It counts as caught up only once it has applied the last merge that L's
+  leader has applied. The merge's batch keeps that merge's index in L's table, since a leader can restart. The
+  leader learns what the server has applied as the coordinator learns it of R's replicas. M2's model found the
+  order that needs this. A change of L begins to feed node 4 and comes to nothing, because the leader loses
+  office. Node 4 keeps its replica of L, and it has none of R. L merges R, and nobody asks node 4, which is no
+  voter. Then the same change is asked for again. Node 4 gets the rest of the log, and D-029's round counts the
+  log that a server has and not what it has applied. So node 4 becomes a voter. But without R it stops at the
+  merge, and it grants no vote until it gets a snapshot. If one of the other two voters then fails for good,
+  nobody can lead L any more, and so nobody can send that snapshot, though no disk was lost. *Not chosen:* to take
+  a change only once the new server has said that it holds no replica of L. That would put a question in front of
+  every change of every range. This rule changes nothing for a range that has never merged. *What holds it:* the
+  model with the rule and without it. Check 13 asks it on every run (M3b), and M8b brings the rule.
 - *An R that the merge left behind.* L can be split again after the merge, at `k` or below it. A node that was
   cut off meanwhile keeps its frozen R, which overlaps the new right half, and would refuse that range's
   snapshots for good. So a snapshot of any other range that holds R's start key at a higher generation
@@ -42964,7 +42978,7 @@ M2 proposes the rest of section 6's additions, with its model. Six things must b
   new range out for good. Without the second an L that ended as well would keep out the range that took it in,
   as long as that range's leader lives. M8a brings a run of each order.
 
-M2's model runs without each of the six as well, and has to show the harm that is named here.
+M2's model runs without each of the seven as well, and has to show the harm that is named here.
 
 **7. Numbers.** The merge's commands take the tags 16 to 22, in this order: `MergeBegin`, `Subsume`, `Merge`,
 `MergeAbort`, `Unfreeze`, the operator's request `RequestMerge`, and `MergeStatus`. The last is a read. By it
@@ -43021,8 +43035,9 @@ majority has answered.
   R), in check 8 (the spans of that install), in check 23 (a mark of *never*, which is no leader's answer) and
   in check 7 (a crash between a freeze and its trace). M3b puts them right.
 - **A re-seeded node's answers** (D-212). A placeholder on such a node says so in its answers. The replica that
-  cannot apply a merge answers as a placeholder does, and it is on a re-seeded node. It says so too, until it has
-  been told that the loss is settled, by D-212's own rule (M8b).
+  cannot apply a merge answers as a placeholder does. If it is on a re-seeded node, it says so too, until it has
+  been told that the loss is settled, by D-212's own rule (M8b). If its node lost nothing, it does not: that is a
+  server which joins after a merge (point 6).
 - **A replica with no descriptor on disk** (D-138). A re-seeded replica of a range that the configuration
   names has none until an entry writes one. It replays its log from the first entry, and a split starts from
   the configured descriptor there. Each of the merge's entries must do the same (M4).
@@ -43058,6 +43073,8 @@ holds no wait, and D-191 says what a node does then.
   now it says when. It was "R's leader answers the coordinator with R's descriptor at `f` and whether its core
   has a change in flight". It answers with the descriptor as it stands, and the text says in which order it
   looks. That the coordinator goes on only with the R that was frozen is new, and check 11 (§8) asks it too.
+- **§6, a replica that cannot apply the merge.** It was "with one exception: a node whose replicas are re-seeded".
+  They are two, since a node that is no voter is not asked. The batch of step 3 keeps `m` for the rule in §7.
 - **§6, the overlap rule.** It was "the one exception to the overlap rule is made here". They are two, and the
   paragraph on the second, "A replica of R that the merge left behind", is new. §5, which states the rule,
   names them.
@@ -43078,7 +43095,9 @@ holds no wait, and D-191 says what a node does then.
   what it does if an answer shows that R was merged.
 - **§6, identical sets.** It was "Here the rebalancer does that, not the coordinator (Q24)." The operator or the
   scenario does it now, and the reason stands there.
-- **§7.** A paragraph on ranges that are merging or frozen is new, before "At most four moves".
+- **§7.** A paragraph on ranges that are merging or frozen is new, before "At most four moves". Of the catch-up
+  stood that "a move adds no applied-index or install gate to it". A range that has merged another one has such a
+  gate now, for that merge alone. Q28 says so too, and check 13 (§8) asks it from Stage E on.
 - **§11 and §12.** `sim/scale.rs` stands with the new scenarios, in what the stage builds and in the table of the
   stages. The assertion on the gate stands with the folds. The operator's request and the read have their
   names in §11.
