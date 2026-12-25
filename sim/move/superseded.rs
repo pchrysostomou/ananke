@@ -21,12 +21,13 @@ use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{RangeRemovedCause, TraceEvent};
-use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::Reply;
 use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_shard::client::CollectionRead;
 use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::range_variant::RangeVariants;
+use bytes::Bytes;
 
 use super::{INCOMING, OUTGOING, checked, compact_first_range, id, raft_checks, ready_cluster};
 use crate::collection::silence;
@@ -67,7 +68,7 @@ pub struct Replaced {
     pub by_the_first: bool,
     /// How long after the cut node 3 gave up its office, if its core was not held by then.
     pub led_on: Option<Duration>,
-    /// How long after the cut node 3 first asked whether it is out, if it did in the cut.
+    /// How long after the cut node 3 first asked whether it is out of X, if it did in the cut.
     pub asked: Option<Duration>,
 }
 
@@ -226,12 +227,25 @@ impl CutOffLeader {
             .filter(|record| office(record).is_some_and(|(_, role)| role != "leader"))
             .map(|record| record.at.duration_since(cut_at))
             .next();
+        // Node 3 has a second range, whose leader it no longer hears either. A node asks first
+        // where a range is, by the start of its span.
+        let start = self.records.iter().find_map(|record| match &record.event {
+            TraceEvent::RangeCreated {
+                range: FIRST_RANGE,
+                start,
+                ..
+            } => user_key_of(start).map(Bytes::copy_from_slice),
+            _ => None,
+        });
         let asked = self.records[self.cut..self.healed]
             .iter()
             .find(|record| {
                 matches!(&record.event, TraceEvent::MessageSent { from, payload, .. }
-                    if *from == server_addr(OUTGOING)
-                        && CollectionRead::decode(payload.clone()).is_ok())
+                if *from == server_addr(OUTGOING)
+                    && CollectionRead::decode(payload.clone()).is_ok_and(|read| {
+                        matches!(read.request.command, Command::Lookup { key }
+                            if Some(&key) == start.as_ref())
+                    }))
             })
             .map(|record| record.at.duration_since(cut_at));
         Ok(Replaced {
@@ -395,7 +409,10 @@ mod tests {
     fn a_cut_off_leaders_check_asks_both_layers_to_the_runs_end() {
         let mut run = cut_off_leader(0, RangeVariants::correct());
         assert_eq!(run.check(), Ok(()));
-        assert!(run.replaced().is_ok_and(|replaced| replaced.by_the_first));
+        let replaced = run.replaced().expect("the run is of its shape");
+        assert!(replaced.by_the_first);
+        // It leads X at the cut, so that its silence begins after that.
+        assert!(replaced.asked.is_some_and(|asked| asked > silence()));
         assert!(matches!(run.removed(), Ok(Gone::AfterTheHeal(_))));
 
         let records = run.records.clone();
@@ -544,16 +561,16 @@ mod tests {
             ),
             (
                 |run| {
-                    run.records.retain(|record| {
-                        !matches!(
-                            record.event,
-                            TraceEvent::RaftCommit {
-                                range: FIRST_RANGE,
-                                ..
-                            }
-                        )
-                    });
-                    run.healed = run.healed.min(run.records.len());
+                    for record in &mut run.records {
+                        if let TraceEvent::RaftCommit {
+                            range: FIRST_RANGE,
+                            index,
+                            ..
+                        } = &mut record.event
+                        {
+                            *index = 0;
+                        }
+                    }
                 },
                 "no entry committed in its place",
             ),
