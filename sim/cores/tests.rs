@@ -256,6 +256,53 @@ fn the_issues_schedule_commits_two_entries_at_one_index_without_the_fence() {
     group.verdict().unwrap();
 }
 
+/// The same under a leader that its own configuration leaves out. Leader 1 takes the group to
+/// {2, 3, 4}, and nobody gets the entry that ends the change. Server 2 is elected in the next
+/// term with server 3's vote, and commits its no-op at the same index with server 3's copy.
+/// Server 3 loses its store, and leader 1 reaches it and server 4 first. Those two are a majority
+/// of the voters that it has by now. It is none of them itself and leads until that entry is
+/// committed, so it owes a fence as any other leader does.
+#[test]
+fn a_leader_that_its_configuration_leaves_out_puts_a_fence_behind_a_loss_too() {
+    let last = |message: &Message| {
+        matches!(message, Message::AppendEntries { entries, .. } if entries.iter().any(|entry| {
+            matches!(&entry.payload, Payload::Config(voters) if voters.new_voters.is_none())
+        }))
+    };
+    let run = |variants| {
+        let mut group = Group::begin(&[1, 2, 3], &[4], variants);
+        group.step(1, Input::Change(ids(&[2, 3, 4])));
+        group.settle_where(|_, _, message| !last(message));
+        group.drop_all_of(1);
+        let voters = Configuration::of(&ids(&[2, 3, 4]));
+        assert_eq!(group.core(1).membership(), &voters, "{}", group.show());
+        let ends_at = group.core(1).last_index();
+        assert_eq!(group.core(1).commit(), ends_at - 1, "{}", group.show());
+
+        group.elect(2, &[2, 3]);
+        group.beat(2, &[2, 3]);
+        assert!(group.leads(1) && group.leads(2), "two leaders");
+        assert!(group.core(2).commit() >= ends_at, "with server 3's store");
+        group.lose(3);
+        for _ in 0..3 {
+            group.beat(1, &[1, 3, 4]);
+        }
+        (group, ends_at)
+    };
+
+    let (broken, ends_at) = run(before());
+    let twice = broken.verdict().unwrap_err();
+    let why = format!("index {ends_at} is committed twice: {ends_at}:noop@2 by server 2 and ");
+    assert!(twice.starts_with(&why), "{twice}");
+
+    let (mut group, ends_at) = run(Variants::default());
+    assert_eq!(group.core(1).commit(), ends_at - 1, "{}", group.show());
+    assert_eq!(group.fences(), 1);
+    group.verdict().unwrap();
+    assert!(group.comes_back(&[1, 2, 3, 4]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
 /// Whoever leads after the loss is settled counts the re-seeded follower at once. Server 2
 /// takes over with server 1's vote, or server 1 restarts and is elected again with server 2's,
 /// and the voter goes away for good before it hears the new leader. A leader that needed a

@@ -36783,8 +36783,9 @@ thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalite
   own where it applied its removal itself (D-166)." It was: "the install carries the stream's term and no vote
   (RAFT.md:525-526), so the replica could grant a second vote in a term it had voted in." It is: "and what it
   had promised would be gone: the entries it had acknowledged, which may have committed on its word, and its
-  vote in a term." And before "The ten timeouts are unmeasured" now stands: "The leader answers once a majority
-  has acknowledged a round that it sent at or after the question. Its lease does not answer: a leader whose
+  vote in a term." And before "The ten timeouts are unmeasured" now stands, behind the questions that D-166
+  has it refuse: "Otherwise the leader answers once a majority has acknowledged a round that it sent at or
+  after the question. Its lease does not answer: a leader whose
   machine was suspended can wake with a lease that is good by its own clock, long after another leader took `s`
   back, and a deletion cannot be undone (D-211). Before it deletes anything `s` makes its mark of X durable:
   the generation of that descriptor, and its replica's last term and vote. X comes back to `s` only at or above
@@ -37632,8 +37633,8 @@ Then the answer arrives. A has heard nothing of B, and it appends its joint entr
 The learner's log is another one by then, at B's term. The first form of this change failed that
 run, and this one passes it. A node removes a replica (D-166) only after ten maximum election
 timeouts with no word from a leader (Q27), and a leader that hears no majority steps down within
-one. So such a run needs a leader that stands still for as long, and the simulator suspends no
-node. The walks of D-211 run real cores whose servers leave and come back,
+one. So such a run needs a leader that stands still for as long, and no scenario that moves voters
+suspends a node. The walks of D-211 run real cores whose servers leave and come back,
 and the reviews of this change had leaders stand still there while an answer was on its way. Of
 40,000 such walks the first form failed 17, and the check before this entry one
 ([51451933221](https://github.com/pchrysostomou/ananke/actions/runs/51451933221)). This form fails
@@ -37648,6 +37649,11 @@ another round behind a no-op that it appends then. That target too is an entry o
 from after the acceptance, so the check reads the same. Where the round is still open and the next
 store gives no mark, a late answer of the lost store still ends it. The check fails that run, and it is
 right to: D-212 says what is open ("A round that is still open").
+
+**The check does not ask for a learner's fence.** A server that gave the mark may be named only once its
+fence is committed and it has been told so (D-212). The random schedules of the cores ask that of every
+joint entry. A run of the simulator is asked at each commit that no store counts before its fence
+(`commit majority`), and not at the joint entry.
 
 ### 2. Check 21 reads the incarnation (#359)
 
@@ -39502,8 +39508,8 @@ Five places named the old rule. They are edited under the same delegation.
 - §10, `GcBeforeRemovalCommitted`. It was: "since a truncation reverting `C_new` restores its rights".
   It is now: "since until then it can be the server that has to finish the change (D-213)".
 - §12, the folds of Stage D. It was: "the timer check's skips for a non-voter and a removed replica
-  (§8)". It is now: "the timer check's skips for a replica that knows that it is out and for a removed
-  one (§8)".
+  (§8)". It is now: "the timer check's skips for a replica that knows that it is out, for one that its
+  node holds to delete it (D-166) and for a removed one (§8)".
 
 ### Checked
 
@@ -40259,13 +40265,14 @@ The text is the owner's, edited under the delegation. The rest of SHARD.md is as
 Every scenario whose servers can be refused asks all three, to the end of the run.
 
 **The cores.** `sim/cores.rs` runs the real cores with stores and a network and no node around them.
-Its 24 directed schedules hold the schedule of #348, each stop under "Cost", a learner that is
-quicker than its fence or than the word, a late answer of a learner's lost store, two rounds that
-such an answer ends all the same ("A round that is still open"), the word said too early, a crash
-that takes the word, and what a leader may not remember. `sim/tests/cores.rs` adds
-random schedules: 300 for each seed in each of six worlds, of three and five voters, with changes to
-as many voters and with reads. Losses, restarts, crashes before a batch, and messages held, lost,
-doubled and overtaken fall anywhere. The variants run on 20 seeds and the correct cores on up to 300
+Its 25 directed schedules hold the schedule of #348, also under a leader that its own configuration
+leaves out (D-213), each stop under "Cost", a learner that is quicker than its fence or than the
+word, a late answer of a learner's lost store, two rounds that such an answer ends all the same ("A
+round that is still open"), the word said too early, a crash that takes the word, and what a leader
+may not remember. `sim/tests/cores.rs` adds random schedules: 300 for each seed in each of six
+worlds, of three and five voters, with changes to as many voters and with reads. Losses, restarts,
+crashes before a batch, and messages held, lost, doubled and overtaken fall anywhere. The variants run
+on 20 seeds and the correct cores on up to 300
 ([51464248351](https://github.com/pchrysostomou/ananke/actions/runs/51464248351)):
 
 | | schedules | a leader counted a store too early | two entries at one index |
@@ -40929,7 +40936,8 @@ now, 15,500 runs break none. The loop as it was ran 7,500 of these too, and brea
 
 **The simulator**, in `sim/lease.rs`, on one group and on the node. Each shape builds its situation on
 every seed, and runs the correct system and the variant beside each other. At 1,000 seeds
-([51461823119](https://github.com/pchrysostomou/ananke/actions/runs/51461823119)):
+([51461823119](https://github.com/pchrysostomou/ananke/actions/runs/51461823119)), on the branch of this
+entry:
 
 | Shape | Variant | Caught on, one group | on the node |
 |---|---|---|---|
@@ -40940,6 +40948,9 @@ every seed, and runs the correct system and the variant beside each other. At 1,
 | `late_voter`: the same with a write that took as long | `LateTicksAfterMessages` | 187, a stale read; 404, a broken promise | the loop does not wait |
 | `earlier_office`: the same after an answer to a heartbeat of the leader's last process | `AnswerToAnEarlierTermCounts` | 866, a stale read | 876 |
 | `late_first_append`: a new group with one server down, whose first append comes in its leader's second office | `AnswerToAnEarlierTermCounts` | 1,000, nothing is committed | 1,000 |
+
+With the rest of the pull request `late_voter` counts 334 and 502 on the node, and the same on one group
+([51759737360](https://github.com/pchrysostomou/ananke/actions/runs/51759737360)).
 
 On the seeds that `lost_hand_over` misses, that server never stands again. `PromiseForgottenAtAnswer` has
 no shape here, but a test of the cores.
@@ -41617,16 +41628,17 @@ Replay with `cargo test --profile sweep -p ananke-shard --all-features switch_te
 
 ---
 
-## D-221 — One audit settles the pins that ten decisions moved, once all ten stand together (CLAUDE.md's rule on pinned seeds; D-055, D-061; after D-209 to D-220; decided under the owner's delegation)
+## D-221 — One audit settles the pins that eleven decisions moved, once they all stand together (CLAUDE.md's rule on pinned seeds; D-055, D-061; after D-209 to D-220; decided under the owner's delegation)
 
 A pinned seed is a run that a test holds to a mechanism. The test names the seed, asserts what happens
 in its run, and says which check has to speak. A rule that changes what a server sends, or when, gives
 the run of a seed another schedule. The seed then no longer shows what the test asks for, and the pin
 has to be settled again.
 
-Ten decisions change what a run does: D-209 to D-215, D-217, D-219 and D-220. D-216 and D-218 change
-what the checks ask, and move no run. With all of them on one branch, 32 tests that hold a pinned seed
-or a rare rate failed. This entry settles them.
+Eleven decisions change what a run does. Ten have variants that give the run of before: D-209 to D-215,
+D-217, D-219 and D-220. The eleventh is D-166, whose question to a range's leader has none. D-167 moves
+the record of a removal and no run, and D-216 and D-218 change what the checks ask. With all of them on
+one branch, 32 tests that hold a pinned seed or a rare rate failed. This entry settles them.
 
 **Decided 2026-12-24** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
@@ -41643,7 +41655,7 @@ audit ran once, after the last of them had joined.
 
 1. Each seed ran under each decision alone, under all but each, with all of them out and with all of
    them in. That says which decision moves the pin. A decision is taken out by its variant, which gives
-   the behaviour of before.
+   the behaviour of before. D-166's question was taken out in a copy of the tree, where a pin needed it.
 2. A run **as found** has all of these variants on. `ranges_as_found`, `raft_as_found` and
    `node_as_found` (`sim/lib.rs`) turn them on for the range layer, the cores and the node. They give
    the run that the seed was pinned for, and the test asserts the old shape there.
@@ -41707,7 +41719,7 @@ No test was taken out and no bound was widened.
 | `a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep` | the first thousand; new 868, 257 | Both ways to trip the write bound: no write after the heal, and a late one. | D-195, long before this batch | 1 run of 500 has no write and 5 have a late one. | One seed for each way at every tier, and the two together over the thousand. |
 
 - **The five rows on seeds 2272, 128, 643 and 986 and on checks 16 and 7** were measured before D-215's rules 5 and 6 joined ([run](https://github.com/pchrysostomou/ananke/actions/runs/51636328372), records in [another](https://github.com/pchrysostomou/ananke/actions/runs/51638042640)). Those two rules move none of these pins: each test answers the same with only them out as with everything in.
-- **The write bound is tripped less often since D-195.** Of the 500 uniform runs of the first thousand seeds, 1 has no write and 5 have a late one. With the ten decisions out it is 3 and 1, and with D-195's answers out as well 17 and 6. Over seeds 0 to 2999 it is 5 and 10 of 1,500. How D-195's answers do it was not traced.
+- **The write bound is tripped less often since D-195.** Of the 500 uniform runs of the first thousand seeds, 1 has no write and 5 have a late one. With the ten variants on it is 3 and 1, and with D-195's answers out as well 17 and 6. Over seeds 0 to 2999 it is 5 and 10 of 1,500. How D-195's answers do it was not traced.
 - **Seed 3478 cannot run as it was found.** A node that holds a silent replica asks the range's leader about it (D-166), and no variant takes the question out. With the question out in a copy of the tree the seed holds.
 - **D-217 does not prevent that install.** The clean-up goes by the takes' numbers, 127 and 128 on seed 1684, and under the variant the directory's own number stays 0. A copy of the tree that prints the files shows the clean-up empty the directory while the next take writes there ([run](https://github.com/pchrysostomou/ananke/actions/runs/51643391573)). It is rare: none of seeds 0 to 999 has it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51641221581)).
 - **The correct half of check 7's test cannot run as found.** With D-211's rule for a leader's lease out, check 23 names seed 0.
