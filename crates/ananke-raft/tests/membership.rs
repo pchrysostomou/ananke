@@ -1206,13 +1206,16 @@ fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
 /// Server 4 joins alone. Its first store takes the change's no-op, and the answer is held on
 /// the wire. The store is lost, and the leader hears the next one, which is empty. Then the held
 /// answer comes. It ends the round, and the joint entry names 4. The check names the entry.
-/// The correct leader does the same as the one before D-212: it takes back a catch-up that has
-/// ended, and a round that is still open only at an answer with the re-seeded mark. That is open
-/// (D-212).
-// D-212, D-216
+/// So does the leader before D-NNN, which takes back a round that is still open only at an answer
+/// with the re-seeded mark. The correct one takes it back at the change of the store.
+// D-212, D-216, D-NNN
 #[test]
 fn a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13() {
-    for leader in [Variant::ReseededCountsAtOnce, Variant::Correct] {
+    for leader in [
+        Variant::ReseededCountsAtOnce,
+        Variant::LostStoreEndsTheOpenRound,
+        Variant::Correct,
+    ] {
         a_lost_stores_answer_comes_behind_the_next_ones(leader);
     }
 }
@@ -1236,11 +1239,271 @@ fn a_lost_stores_answer_comes_behind_the_next_ones(leader: Variant) {
     assert_eq!(group.rounds(4), [], "and no answer has ended the round");
     group.settle_where(|_, to, message| !fills_4(to, message));
 
+    if leader == Variant::Correct {
+        assert_eq!(group.rounds(4), [], "the late answer ends no round");
+        return names_4_once_it_is_filled(group);
+    }
     assert_eq!(group.rounds(4), [(0, target, true)]);
     assert!(group.takes_on(4));
     assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
     let why = format!("before the learner's log reached its round target {target}");
     assert!(group.check_13().unwrap_err().ends_with(&why));
+}
+
+/// What leader 1 hears next of a server, with the number of the store that says it.
+#[derive(Clone, Copy, Debug)]
+enum Says {
+    /// It has no store, and its answer has no re-seeded mark: a placeholder's on a node that
+    /// lost nothing.
+    HasNone,
+    /// It refuses an append.
+    Refuses(u64),
+    /// The same with the re-seeded mark (D-212).
+    Marked(u64),
+    /// It holds the log up to this index.
+    Holds(u64, Index),
+    /// A snapshot was installed on it up to this index.
+    Installed(u64, Index),
+}
+
+/// Leader 1 hears this of server `from`. What it sends is of no interest here.
+fn hears(group: &mut Group, from: u64, says: Says) {
+    let answer = |success, match_index, incarnation, reseeded| Input::Message {
+        from: s(from),
+        message: Message::AppendEntriesResponse {
+            term: group.cores[&s(1)].term(),
+            success,
+            prev_index: match_index,
+            match_index,
+            hint: 1,
+            echo: 0,
+            local: 0,
+            incarnation,
+            refused: incarnation == 0,
+            reseeded,
+        },
+        now: 0,
+    };
+    let input = match says {
+        Says::HasNone => answer(false, 0, 0, false),
+        Says::Refuses(store) => answer(false, 0, store, false),
+        Says::Marked(store) => answer(false, 0, store, true),
+        Says::Holds(store, index) => answer(true, index, store, false),
+        Says::Installed(incarnation, index) => Input::SnapshotInstalled {
+            to: s(from),
+            index,
+            incarnation,
+        },
+    };
+    group.step(s(1), input);
+}
+
+/// Which answer ends the open round of a server that joins. Store 7 holds the round's target,
+/// and its answer that says so comes last. Where the leader heard another store since it last
+/// heard store 7, or that there is none, the answer may be a late one of a store that is lost.
+/// It ends no round, and the leader starts the catch-up over. That holds too where an older
+/// answer of store 7, or that of its install, comes late first and puts the store's number back.
+/// Where the server has said that it has none and store 7 is new after that, nothing was lost,
+/// and the round ends: a late answer of a replica that was removed before the change is in front
+/// of it in D-211's re-adds.
+// D-NNN
+#[test]
+fn a_late_answer_of_a_lost_store_ends_no_round() {
+    use Says::{HasNone, Holds, Installed, Refuses};
+    let ends: [&[Says]; 6] = [
+        &[],
+        &[HasNone],
+        &[Refuses(7)],
+        &[HasNone, Installed(7, 1)],
+        &[Holds(8, 1), HasNone, Installed(7, 1)],
+        &[Holds(8, 1), HasNone],
+    ];
+    let ends_none: [&[Says]; 11] = [
+        &[Refuses(8)],
+        &[Refuses(7), Refuses(8)],
+        &[Refuses(7), Installed(8, 1)],
+        &[Refuses(7), Holds(8, 1)],
+        &[Refuses(7), Refuses(8), Refuses(7)],
+        &[Refuses(7), Refuses(8), Installed(7, 1)],
+        &[Refuses(7), HasNone],
+        &[Refuses(7), HasNone, Refuses(8), HasNone],
+        &[Refuses(7), HasNone, Installed(8, 1), HasNone],
+        &[HasNone, Refuses(7), HasNone, Holds(8, 1), HasNone],
+        &[Refuses(7), HasNone, Refuses(8), HasNone, HasNone],
+    ];
+    let run = |variant: Variant, before: &[Says]| {
+        let (mut group, target) = adding(&[4], &config(variant));
+        for &says in before {
+            hears(&mut group, 4, says);
+            assert!(!group.takes_on(4), "{before:?}");
+        }
+        hears(&mut group, 4, Holds(7, target));
+        group
+    };
+    // Every row is asked before the test fails, so that its output shows each one that is wrong.
+    let stays_open = |before: &&&[Says]| !run(Variant::Correct, before).takes_on(4);
+    let kept: Vec<_> = ends.iter().filter(stays_open).collect();
+    let ended: Vec<_> = ends_none.iter().filter(|row| !stays_open(row)).collect();
+    assert!(
+        kept.is_empty() && ended.is_empty(),
+        "the round stays open after {kept:?}, and a late answer ends it after {ended:?}"
+    );
+    for before in ends_none {
+        let mut group = run(Variant::Correct, before);
+        // The store that is there takes the no-op behind which the catch-up starts over.
+        let last = group.cores[&s(1)].last_index();
+        hears(&mut group, 4, Refuses(8));
+        hears(&mut group, 4, Holds(8, last));
+        assert!(
+            !group.takes_on(4),
+            "{before:?}: another store than the last"
+        );
+        let last = group.cores[&s(1)].last_index();
+        hears(&mut group, 4, Holds(8, last));
+        assert!(group.takes_on(4), "{before:?}");
+        let as_built = run(Variant::LostStoreEndsTheOpenRound, before);
+        assert!(as_built.takes_on(4), "{before:?}: the leader before");
+    }
+}
+
+/// Two late answers of no store hide no lost store. Server 4's placeholder answers twice before
+/// its first store is there, and both answers come late. That store takes the target, and it is
+/// lost while its answer is on the way. The leader hears the first store, none, the next store,
+/// none, and then the late answer. It knows the first store again, so no round ends, and no joint
+/// entry names a server whose log is empty.
+// D-NNN
+#[test]
+fn a_lost_store_is_known_again_behind_two_late_answers_of_none() {
+    let (mut group, target) = adding(&[4], &config(Variant::Correct));
+    let holds_it = |from: ServerId, message: &Message| {
+        from == s(4)
+            && matches!(message, Message::AppendEntriesResponse { success: true, match_index, .. }
+                if *match_index >= target)
+    };
+    group.settle_where(|from, _, message| !holds_it(from, message));
+    assert_eq!(group.cores[&s(4)].last_index(), target, "4 took the target");
+    group.lose_store(s(4));
+    hears(&mut group, 4, Says::HasNone);
+    group.tick(s(1), 2);
+    group.settle_where(|from, to, message| !holds_it(from, message) && !fills_4(to, message));
+    assert_eq!(group.rounds(4), [], "no answer has ended the round");
+    assert_eq!(group.resets(4), 2, "none, and then the next store");
+    hears(&mut group, 4, Says::HasNone);
+    group.settle_where(|_, to, message| !fills_4(to, message));
+    names_4_once_it_is_filled(group);
+}
+
+/// A server that has caught up waits for the fence of a voter that stays, and meanwhile a
+/// snapshot is installed on another store of it. What it came to is taken back, so the commit of
+/// the fence brings no joint entry in.
+// D-NNN
+#[test]
+fn an_install_on_another_store_takes_back_a_server_that_waits_for_a_fence() {
+    let (mut group, target) = adding(&[4], &config(Variant::Correct));
+    hears(&mut group, 3, Says::Marked(9));
+    let fence = group.cores[&s(1)].last_index();
+    hears(&mut group, 4, Says::Holds(7, target));
+    assert_eq!(group.rounds(4), [(0, target, true)], "4 has caught up");
+    hears(&mut group, 4, Says::Installed(8, 1));
+    assert!(!joint(&group), "the fence is open");
+    hears(&mut group, 2, Says::Holds(1, fence));
+    assert_eq!(group.commit(s(1)), fence, "the fence is committed");
+    assert!(
+        !joint(&group),
+        "4 is on another store than the one that caught up"
+    );
+}
+
+/// Whether leader 1's configuration is joint.
+fn joint(group: &Group) -> bool {
+    group.cores[&s(1)].membership().new_voters.is_some()
+}
+
+/// The joint entry of a change that brings server 4 in waits for three things: server 4 has
+/// caught up, the host has said where it is (D-223), and the fence behind voter 3, which stays,
+/// is committed. They come in each of the six orders. The entry goes in with the last one and not
+/// before. Where that is the host's word, the learner ends one round more first.
+// D-NNN, D-223
+#[test]
+fn the_joint_entry_waits_for_a_voters_fence_and_for_the_address_at_once() {
+    let orders = [
+        ["fence", "word", "learner"],
+        ["fence", "learner", "word"],
+        ["word", "fence", "learner"],
+        ["word", "learner", "fence"],
+        ["learner", "fence", "word"],
+        ["learner", "word", "fence"],
+    ];
+    let run = |variant: Variant, order: [&str; 3]| {
+        let config = RaftConfig {
+            host_tells_addresses: true,
+            ..config(variant)
+        };
+        let (mut group, target) = adding(&[4], &config);
+        hears(&mut group, 3, Says::Marked(9));
+        let fence = group.cores[&s(1)].last_index();
+        assert_eq!(fence, target + 1, "a fence behind voter 3");
+        let mut goes_in_with = None;
+        for (at, what) in order.into_iter().enumerate() {
+            match what {
+                "fence" => hears(&mut group, 2, Says::Holds(1, fence)),
+                "learner" => hears(&mut group, 4, Says::Holds(7, target)),
+                _ => {
+                    let core = group.cores.get_mut(&s(1)).expect("a leader");
+                    core.tell_address(s(4), Some(Bytes::from_static(b"10.0.0.4:7000")));
+                    if order[..at].contains(&"learner") {
+                        hears(&mut group, 4, Says::Holds(7, fence));
+                    }
+                }
+            }
+            if joint(&group) && goes_in_with.is_none() {
+                goes_in_with = Some(at);
+            }
+        }
+        goes_in_with
+    };
+    for order in orders {
+        assert_eq!(run(Variant::Correct, order), Some(2), "{order:?}");
+        let last = order.iter().rposition(|what| *what != "fence");
+        let as_built = run(Variant::JointEntryBesideAnOpenFence, order);
+        assert_eq!(as_built, last, "{order:?}: the leader before");
+    }
+}
+
+/// A change that brings nobody in waits for the fence of a voter that stays as well, and the
+/// commit of that fence brings its joint entry in. Meanwhile it is a change under way: another
+/// one is refused. With no fence open the entry goes in as the change is accepted.
+// D-NNN
+#[test]
+fn a_change_that_only_removes_waits_for_an_open_fence() {
+    let run = |variant: Variant, fenced: bool| {
+        let voters: &[u64] = &[1, 2, 3];
+        let members = [(1, voters), (2, voters), (3, voters)];
+        let mut group = Group::with_config(&members, &config(variant));
+        group.elect(s(1));
+        group.settle();
+        group.apply_committed(s(1));
+        if fenced {
+            hears(&mut group, 3, Says::Marked(9));
+        }
+        let outputs = group.step(s(1), Input::Change(ids(&[1, 3])));
+        assert!(!rejected(&outputs), "the change was accepted");
+        group
+    };
+    assert!(joint(&run(Variant::Correct, false)));
+    assert!(joint(&run(Variant::JointEntryBesideAnOpenFence, true)));
+    let mut group = run(Variant::Correct, true);
+    assert!(!joint(&group));
+    let core = &group.cores[&s(1)];
+    let change = core.change_in_flight().expect("it is under way");
+    assert_eq!(change.new_voters, ids(&[1, 3]));
+    assert!(core.changing() && change.learners.is_empty());
+    let fence = core.last_index();
+    assert!(rejected(&group.step(s(1), Input::Change(ids(&[1, 2])))));
+    assert!(!rejected(&group.step(s(1), Input::Change(ids(&[1, 3])))));
+    assert_eq!(group.cores[&s(1)].last_index(), fence, "nothing was added");
+    hears(&mut group, 2, Says::Holds(1, fence));
+    assert!(joint(&group), "the fence is committed");
 }
 
 /// The same leader after server 4 has lost two stores. It heard the first one, which was empty.
@@ -1433,13 +1696,14 @@ fn a_success_held_from_a_removed_store_ends_no_round_of_the_re_added_one() {
     );
 
     // The new store catches up from nothing. Its first answer carries its own
-    // incarnation, which resets the progress; the round ends on its acknowledgement
-    // of the no-op, and the change completes.
+    // incarnation, which resets the progress. The leader cannot tell which of the two
+    // stores is the later one, so the round starts over behind one more no-op (D-NNN). It
+    // ends on the new store's acknowledgement of that one, and the change completes.
     group.settle();
     assert_eq!(
         group.rounds(3),
-        vec![(0, noop, true)],
-        "one round, from nothing to the no-op"
+        vec![(0, noop + 1, true)],
+        "one round, from nothing to the second no-op"
     );
     let reset = group
         .events
@@ -1586,13 +1850,15 @@ fn a_success_held_past_the_new_stores_first_answer_ends_no_round() {
          raised the match to C_new's index on it"
     );
 
-    // The new store's next answer resets the progress again; the round ends on its
-    // acknowledgement of the no-op, and the change completes.
+    // The new store's next answer resets the progress again. The held success and this answer
+    // each came from another store than the one before, so each has the round start over behind
+    // one more no-op (D-NNN). It ends on the new store's acknowledgement of the last one, and
+    // the change completes.
     group.settle();
     assert_eq!(
         group.rounds(3),
-        vec![(0, noop, true)],
-        "one round, from nothing to the no-op"
+        vec![(0, noop + 2, true)],
+        "one round, from nothing to the third no-op"
     );
     let reset = delivered
         + group.events[delivered..]

@@ -114,7 +114,7 @@ pub fn raft_checks(
 /// was found on, record for record. A decision that moves schedules, and whose old behaviour is
 /// a variant of the cores, adds that variant here. This is the one place: `sim/tests/node.rs`
 /// and `sim/tests/shard.rs` read it.
-// D-212, D-213, D-215, D-219, D-226
+// D-212, D-213, D-215, D-219, D-226, D-NNN
 pub const RAFT_AS_FOUND: &[Variant] = &[
     // D-212
     Variant::ReseededCountsAtOnce,
@@ -132,11 +132,15 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     Variant::DeposedLeaderStandsAtOnce,
     // D-226
     Variant::StreamOfNoTake,
+    // D-NNN
+    Variant::ConfirmedReadWaitsForSuccess,
+    Variant::JointEntryBesideAnOpenFence,
+    Variant::LostStoreEndsTheOpenRound,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as
 /// well. The node set of such a run is the test files' own `as_found` (D-195).
-// D-212, D-213, D-215, D-226
+// D-212, D-213, D-215, D-226, D-NNN
 #[must_use]
 pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
     RAFT_AS_FOUND
@@ -177,7 +181,7 @@ pub fn node_as_found(node: NodeVariants) -> NodeVariants {
 /// sweeps' schedules, for the tests whose seeds or rates were found before them
 /// ([`ranges_as_found`]). A decision that moves schedules, and whose old behaviour is a variant
 /// of the range layer, adds that variant here. This is the one place.
-// D-209, D-210, D-211, D-214, D-223
+// D-209, D-210, D-211, D-214
 pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     // D-210
     RangeVariant::AppliedCopyDropped,
@@ -190,14 +194,12 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     RangeVariant::ReturnsInTheStreamsTerm,
     // D-214
     RangeVariant::SplitIgnoresHeldRightHalf,
-    // D-223
-    RangeVariant::EntryLeavesOutAddresses,
 ];
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on
 /// as well. The node set of such a run is [`node_as_found`], and the test files' own `as_found`
 /// (D-195).
-// D-209, D-210, D-211, D-214, D-223
+// D-209, D-210, D-211, D-214
 #[must_use]
 pub fn ranges_as_found(range: RangeVariants) -> RangeVariants {
     RANGES_AS_FOUND
