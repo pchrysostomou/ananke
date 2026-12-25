@@ -1,0 +1,167 @@
+//! Never committed: which runs fail under which plant, and by what.
+use std::collections::BTreeMap;
+
+use ananke_raft::core::{Variant, Variants};
+use ananke_raft::invariants::Checker;
+use ananke_raft::trial;
+use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::variant::NodeVariants;
+use ananke_sim::raft::Cluster;
+use ananke_sim::raft::{self, TimerResets};
+use ananke_sim::{membership, shard, sweep};
+
+fn var(name: &str, or: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| or.to_owned())
+}
+
+/// The plants asked for: kind:argument, with a comma between two.
+fn plants() -> Vec<(u64, u64)> {
+    let text = var("LOOSER_PLANTS", "0:0");
+    let one = |p: &str| {
+        let (kind, arg) = p.split_once(':').expect("kind:argument");
+        (kind.parse().unwrap(), arg.parse().unwrap())
+    };
+    text.split(',').map(one).collect()
+}
+
+fn seeds() -> u64 {
+    var("LOOSER_SEEDS", "20").parse().unwrap()
+}
+
+fn variants() -> Variants {
+    match var("LOOSER_CORE", "correct").as_str() {
+        "ignores" => Variants::of(&[Variant::IgnoreIncarnation]),
+        "shared-dir" => Variants::of(&[Variant::SharedSnapshotDir]),
+        "shared-dir-ignores" => {
+            Variants::of(&[Variant::SharedSnapshotDir, Variant::IgnoreIncarnation])
+        }
+        "correct" => Variants::correct(),
+        other => panic!("no such core: {other}"),
+    }
+}
+
+/// A verdict without its numbers.
+fn kind(verdict: &str) -> String {
+    let text = verdict.split_once(": ").map_or(verdict, |(_, rest)| rest);
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            if !out.ends_with('#') {
+                out.push('#');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.chars().take(90).collect()
+}
+
+/// One property of the runs: how many have it, which first, and by what.
+fn show(plant: (u64, u64), what: &str, runs: usize, rows: &[(u64, String)]) {
+    let mut by: BTreeMap<String, u64> = BTreeMap::new();
+    for (_, why) in rows {
+        *by.entry(kind(why)).or_default() += 1;
+    }
+    let first: Vec<u64> = rows.iter().map(|r| r.0).take(12).collect();
+    println!(
+        "L|{}:{}|{what}|{} of {runs}|first {first:?}",
+        plant.0,
+        plant.1,
+        rows.len()
+    );
+    for (why, count) in by {
+        println!("L|{}:{}|{what}|{count} x {why}", plant.0, plant.1);
+    }
+}
+
+type Rows = Vec<(u64, String)>;
+
+fn split(found: Vec<(u64, Vec<(&'static str, String)>)>) -> (usize, BTreeMap<&'static str, Rows>) {
+    let runs = found.len();
+    let mut by: BTreeMap<&'static str, Rows> = BTreeMap::new();
+    for (seed, facts) in found {
+        for (what, why) in facts {
+            by.entry(what).or_default().push((seed, why));
+        }
+    }
+    (runs, by)
+}
+
+fn tell(plant: (u64, u64), found: Vec<(u64, Vec<(&'static str, String)>)>) {
+    let (runs, by) = split(found);
+    println!("L|{}:{}|acts|{}", plant.0, plant.1, trial::acts());
+    if by.is_empty() {
+        println!("L|{}:{}|nothing in {runs} runs", plant.0, plant.1);
+    }
+    for (what, rows) in by {
+        show(plant, what, runs, &rows);
+    }
+}
+
+#[test]
+fn a_sharded() {
+    for plant in plants() {
+        trial::set(plant.0, plant.1);
+        let found = sweep(seeds(), |seed| {
+            let report = shard::run_of(
+                seed,
+                variants(),
+                NodeVariants::correct(),
+                RangeVariants::correct(),
+            );
+            let mut facts = Vec::new();
+            if let Err(why) = report.check() {
+                facts.push(("check", why));
+            }
+            for (what, lags) in [
+                ("lags asked", report.meta_lags_asked()),
+                ("lags excused", report.meta_lags_excused()),
+            ] {
+                if !lags.is_empty() {
+                    facts.push((what, format!("x: {what}")));
+                }
+            }
+            let halves = report.right_halves();
+            let ids: Vec<_> = halves.keys().copied().collect();
+            if seed < 3 {
+                println!("L|right halves of seed {seed}: {ids:?}");
+            }
+            let mut checker = Checker::for_membership(5, 10);
+            checker.extend(report.checked.records.iter());
+            if let Err(why) = checker.incoming_voters() {
+                facts.push(("check 13", why));
+            }
+            (seed, facts)
+        });
+        tell(plant, found);
+    }
+}
+
+#[test]
+fn b_members() {
+    for plant in plants() {
+        trial::set(plant.0, plant.1);
+        let found = sweep(seeds(), |seed| {
+            let report = membership::run_on(Cluster::Node, seed, variants());
+            let mut facts = Vec::new();
+            if let Err(why) = report.check() {
+                facts.push(("check", why));
+            }
+            let raft =
+                raft::Report::over_the_trace(seed, report.run.clone(), report.records.clone());
+            holds(&raft, &mut facts);
+            (seed, facts)
+        });
+        tell(plant, found);
+    }
+}
+
+fn holds(raft: &raft::Report, facts: &mut Vec<(&'static str, String)>) {
+    if !raft.uniform() {
+        return;
+    }
+    facts.push(("uniform", "x: run".to_owned()));
+    if !raft.timer_gaps(TimerResets::ALL).is_empty() {
+        facts.push(("timer check", "x: a gap".to_owned()));
+    }
+}
