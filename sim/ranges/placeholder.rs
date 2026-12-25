@@ -370,11 +370,7 @@ impl Run {
                     ));
                 }
                 None if now >= ask => {
-                    // No client writes to a system range.
-                    // D-NNN
-                    if range >= FIRST_RANGE {
-                        self.write(range, 1)?;
-                    }
+                    self.write(range, 1)?;
                     self.done(range, Command::Transfer { to: server })?;
                     ask = self.sim().now() + TRANSFER;
                 }

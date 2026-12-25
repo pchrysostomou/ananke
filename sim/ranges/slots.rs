@@ -23,7 +23,7 @@ use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
 
 use super::placeholder::{Run, sound};
-use super::{FIRST_RANGE, META_RANGE, NODES, ROOT_RANGE};
+use super::{FIRST_RANGE, NODES, RANGES};
 use crate::raft::{messages_of, server_addr};
 
 /// The node whose slots are taken.
@@ -32,6 +32,8 @@ const FED: u64 = 3;
 const CAP: usize = 2;
 /// The ranges that it is to get back.
 const USERS: [u64; 3] = [FIRST_RANGE, FIRST_RANGE + 1, FIRST_RANGE + 2];
+/// Every node has one user range more. Node 2 leads it, and it comes back beside the others.
+const FOURTH: u64 = FIRST_RANGE + RANGES - 1;
 /// The cut goes on for so long once the two ranges have left. A leader gives a stream up after a
 /// quarter of a second in which nobody answers, and a slot may stand still for half a second.
 const LONGER: Duration = Duration::from_secs(2);
@@ -95,15 +97,13 @@ pub fn third(seed: u64, node: NodeVariants, fate: Fate) -> Result<Third, String>
     let mut run = Run::of(seed, NODES + 1, |config| {
         config.range_variants = RangeVariants::correct();
     })?;
-    // Node 1 streams its one user range and nothing else. A system range that it led would come
-    // to node 3 beside that one, and could hold the other slot as the cut falls.
-    for range in [ROOT_RANGE, META_RANGE] {
-        run.lead(range, 2, [1, 2, 3])?;
-    }
     for (range, leader) in USERS.into_iter().zip([1, 2, 2]) {
         run.write(range, 8)?;
         run.lead(range, leader, [1, 2, 3])?;
     }
+    // If node 1 led the fourth range, that one's stream would come beside the first range's and
+    // hold the other slot as the cut falls.
+    run.lead(FOURTH, 2, [1, 2, 3])?;
     run.crash(FED);
     let (one, two, fed) = (run.node(1), run.node(2), run.node(FED));
     run.sim().partition(&[fed], &[two]);
