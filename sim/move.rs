@@ -32,7 +32,7 @@
 // D-216: the receiver's restart.
 // D-167: shape (c).
 // D-228: the replayed split.
-// D-NNN: shape (b).
+// D-229: shape (b).
 
 pub mod collecting;
 pub mod replaying;

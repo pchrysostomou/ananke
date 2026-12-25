@@ -315,7 +315,7 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
     same_inside_the_driver("the move's hold", |seed| {
         format!("{:?}", r#move::crash_stayer(seed, range).records)
     });
-    // D-NNN: a move whose outgoing node leads, and is cut off with an entry that is replaced.
+    // D-229: a move whose outgoing node leads, and is cut off with an entry that is replaced.
     same_inside_the_driver("the move's leader cut off", |seed| {
         format!("{:?}", superseded::cut_off_leader(seed, range).records)
     });

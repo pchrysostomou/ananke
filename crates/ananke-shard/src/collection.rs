@@ -125,7 +125,7 @@ pub struct RemovalProof {
 }
 
 /// On what the `snapshot` task deletes a replica, whose core is held.
-// D-NNN
+// D-229
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Collection {
     /// The answer of the range's leader, which proves that the range dropped the replica.

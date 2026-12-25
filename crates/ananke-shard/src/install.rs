@@ -1442,7 +1442,7 @@ impl<E: Environment> Task<E> {
     /// this node. No leader may have been heard since. A configuration that was only appended is
     /// asked nothing ([`RangeVariant::GcBeforeRemovalCommitted`]).
     // D-166
-    // D-NNN: one place for both times, and the variant.
+    // D-229: one place for both times, and the variant.
     fn may_delete(&self, order: &Collection) -> bool {
         let descriptor = order.descriptor();
         let out = match order {

@@ -1371,7 +1371,7 @@ fn a_proof_that_its_replica_has_moved_on_from_holds_no_core() {
 /// host asks for nothing. Neither does the broken one where the configuration still names the node
 /// on one side, where the replica is a learner's, whose descriptor never named the node, or where
 /// the range is a system range, which nobody collects.
-// D-NNN
+// D-229
 #[test]
 fn a_host_collects_on_a_durable_append_under_the_variant_alone() {
     let broken = RangeVariants::of(&[RangeVariant::GcBeforeRemovalCommitted]);

@@ -753,7 +753,7 @@ pub enum Local {
     RemovalVerified(RemovalProof),
     /// The local replica has made a configuration durable that leaves this node out. The entry
     /// need not have committed. Only [`RangeVariant::GcBeforeRemovalCommitted`] says so.
-    // D-NNN
+    // D-229
     RemovalAppended {
         /// The range.
         range: RangeId,
@@ -824,7 +824,7 @@ pub struct ServerHost<E: Environment> {
     quiet: Option<Arc<Mutex<QuietRanges>>>,
     /// The `raft` task's own queue. The host puts something in it for
     /// [`RangeVariant::GcBeforeRemovalCommitted`] alone ([`Local::RemovalAppended`]).
-    // D-NNN
+    // D-229
     local: Queue<Local>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     replicas: Arc<Mutex<BTreeMap<RangeId, Arc<Mutex<Replica>>>>>,
@@ -2482,7 +2482,7 @@ impl<E: Environment> Host for ServerHost<E> {
         let apply_before_commit = self.variants.contains(Variant::ApplyBeforeCommit);
         // Whether this step puts a configuration in force that leaves out a node which the
         // replica's descriptor still names. A learner's names it nowhere, and it is to stay.
-        // D-NNN
+        // D-229
         let left_out = self
             .range_variants
             .contains(RangeVariant::GcBeforeRemovalCommitted)

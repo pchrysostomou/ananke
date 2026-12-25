@@ -14,7 +14,7 @@
 //! to the heal; the leader of the entry that committed in its place; and when node 3 first asked.
 //! [`CutOffLeader::removed`] says when node 3's one deletion came. [`CutOffLeader::check`] is the
 //! verdict, every check of the whole run as for shape (a).
-// D-NNN
+// D-229
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

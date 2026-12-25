@@ -11575,7 +11575,7 @@ type OutlivedCut = (Replaced, Duration, (Judged, IncomingJudged));
 /// is out, and heard nothing. It kept its replica, whatever its log says. After the heal it
 /// deleted the replica once, after a majority had committed the change. Every check passed to the
 /// run's end. With `compare` the folds are compared too, and none is in violation.
-// D-NNN
+// D-229
 fn a_replaced_configuration_takes_no_replica(
     seed: u64,
     compare: bool,
@@ -11610,7 +11610,7 @@ fn a_replaced_configuration_takes_no_replica(
 /// and then for a leader's answer. The others can have applied such a descriptor by then. So its
 /// words are the ones that the order of the two calls for, and the answer is missing on every
 /// seed. How long before the first such descriptor the deletion came, if it did.
-// D-NNN
+// D-229
 fn a_collection_on_an_append_is_caught(
     seed: u64,
     compare: bool,
@@ -11668,7 +11668,7 @@ fn a_collection_on_an_append_is_caught(
 /// at once: check 14, on every seed. So the variant runs [`high_rate_share`] of the seeds and the
 /// correct node all of them. On the seeds the tier compares, each arm compares every fold of the
 /// range layer at eight prefixes, and the Raft checks too.
-// D-NNN
+// D-229
 #[test]
 fn a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told() {
     let (seeds, share) = (seeds(), high_rate_share());

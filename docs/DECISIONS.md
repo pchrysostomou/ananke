@@ -36304,7 +36304,7 @@ rule, 20 plants, and the same tests catch them
 - **The right range of a merge.** Once a merge has ended R, no leader of R is left to tell a node that still has a
   replica of it. Stage E needs a second proof (SHARD.md §12).
 - **A removal that a crash cuts from the trace** (above), and an install of R that puts it back and is cut.
-- **`GcBeforeRemovalCommitted`** and shape (b) of the moves are not built (#47). D-NNN built both since. #47,
+- **`GcBeforeRemovalCommitted`** and shape (b) of the moves are not built (#47). D-229 built both since. #47,
   which is to carry the variant to a client, stays open.
 - **No sweep has a collection beside a crash.** The sharded sweep draws no move, and the membership scenario crashes
   no node.
@@ -44523,7 +44523,7 @@ Replay: `cargo test --profile sweep -p ananke-sim --test node a_learner_that -- 
 
 ---
 
-## D-NNN — A leader that is cut off with its own removal uncommitted keeps its replica until it is told: `GcBeforeRemovalCommitted`, and shape (b) of `sim/move.rs` (SHARD.md §7, §10, §12; Stage D; follows D-166, D-167 and D-211; decided under the owner's delegation)
+## D-229 — A leader that is cut off with its own removal uncommitted keeps its replica until it is told: `GcBeforeRemovalCommitted`, and shape (b) of `sim/move.rs` (SHARD.md §7, §10, §12; Stage D; follows D-166, D-167 and D-211; decided under the owner's delegation)
 
 **Question.** A move replaces one voter of a range X. X's leader first writes a joint configuration into the
 log, which has the old voters and the new ones. When that has committed, the leader appends the last one, which

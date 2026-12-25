@@ -31,7 +31,7 @@
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
 //!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166),
 //!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
-//!   [`RangeVariant::GcBeforeRemovalCommitted`] (the same, D-NNN),
+//!   [`RangeVariant::GcBeforeRemovalCommitted`] (the same, D-229),
 //!   [`RangeVariant::SplitNotAtomicWithDescriptor`] (a split's apply, D-181),
 //!   [`RangeVariant::SplitCreatesRightOnNonVoter`] (the same on a learner, D-228), and three that
 //!   break D-211's rules for collection, [`RangeVariant::LeaseAnswersACollector`],
@@ -95,7 +95,7 @@
 // D-209, D-210: the `meta` task and its two commands as they were.
 // D-167: `RemovalNotDurable`, §10's variant for a collection's deletion.
 // D-228: `SplitCreatesRightOnNonVoter`, §10's variant for a split on a learner.
-// D-NNN: `GcBeforeRemovalCommitted`, §10's variant for what a collection rests on.
+// D-229: `GcBeforeRemovalCommitted`, §10's variant for what a collection rests on.
 // D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
 
 use std::fmt;
@@ -355,7 +355,7 @@ pub enum RangeVariant {
     /// written first, as on the correct node (D-211). No leader has answered this node, so the
     /// mark has the generation of the replica's own descriptor. Check 14 sees the deletion
     /// (SHARD.md §8, §10).
-    // D-NNN
+    // D-229
     GcBeforeRemovalCommitted,
     /// A split's apply does not ask whether its node holds the right half already, or a range
     /// that the right half has split into since. This is the apply as it was built. On a voter
@@ -525,7 +525,7 @@ impl RangeVariant {
             RangeVariant::CollectionAnswersNamedAsker => 1 << 20,
             // D-167: a collection that does not sync its deletion.
             RangeVariant::RemovalNotDurable => 1 << 21,
-            // D-NNN: a collection on a configuration that has not committed.
+            // D-229: a collection on a configuration that has not committed.
             RangeVariant::GcBeforeRemovalCommitted => 1 << 22,
             // Bit 23 is left to a branch that this tree does not carry.
             // D-210: a copy of an applied refill or meta update dropped.
@@ -771,7 +771,7 @@ mod tests {
         // one for its learner, D-170's second one for placeholders, D-166's one for a
         // leader's answer to a collector, D-211's three, for what that answer rests on
         // and for how the node comes back, D-167's one for the deletion itself, D-181's one
-        // for a split's batch, and D-NNN's one for a deletion on an entry that has not
+        // for a split's batch, and D-229's one for a deletion on an entry that has not
         // committed, all of them §10's; and the two instruments
         // PROPOSED D-108 moved here from the node's set, D-113's one for D-092's refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
