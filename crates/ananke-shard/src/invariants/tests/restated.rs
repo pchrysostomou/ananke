@@ -638,6 +638,45 @@ fn a_statement_that_never_lands_excuses_nothing() {
     }
 }
 
+/// Spans that come right by another change than the one that node 3 had stated. The gap and the
+/// overlap are still the violations that they were. Where the statement lands, both are over.
+#[test]
+fn spans_that_come_right_excuse_no_statement() {
+    let second = split_records(3, 2, 8, 3, b"f", b"a", b"m", 2, 10);
+    let mut splits_6 = vec![leader(3, 6, 2, 5)];
+    splits_6.extend(split_records(3, 6, 8, 2, b"t", b"m", b"z", 2, 11));
+    // Node 3 says that range 6 took `[m, z)`, and the true split gives it to range 7.
+    let gives_it_to_7 = split_records(1, 2, 5, 2, b"m", b"a", b"z", 1, 7);
+    let gap = [started(b"m", 2), second.clone(), gives_it_to_7].concat();
+    // Node 3 says that range 2 gave up `[m, z)` at generation 9, which is nobody's.
+    let mut at_9 = started(b"m", 2);
+    for record in &mut at_9 {
+        if let TraceEvent::RangeDescriptor {
+            range: 2,
+            generation,
+            ..
+        } = &mut record.event
+        {
+            *generation = 9;
+        }
+    }
+    let overlap = [at_9, splits_6.clone(), split_traced()].concat();
+    for (records, words) in [
+        (
+            gap,
+            "ranges tile the keyspace: after node Some(3)'s apply of range 2's index 8",
+        ),
+        (overlap, "ranges tile the keyspace: range 6's latest span"),
+    ] {
+        passes_at_every_prefix(&records);
+        ends_with(&records, words);
+    }
+    // Range 6's own split holds the gap before the value that node 3 had stated lands below it.
+    let right = [started(b"m", 2), second, splits_6, split_traced()].concat();
+    passes_at_every_prefix(&right);
+    assert_eq!(all(&right), Ok(()));
+}
+
 /// A start of `node` that states range 6 at `index` and `generation`, with `voters`.
 fn starts_with_6(
     node: u64,

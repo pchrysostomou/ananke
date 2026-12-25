@@ -314,10 +314,17 @@ impl Descriptors {
             .is_some_and(|value| value.generation >= generation)
     }
 
-    /// Every descriptor that a replica stated of a range at a later generation than the
-    /// range's latest value, or of a range with no value, with its range.
+    /// Whether an apply has traced what `statement` says of `range`: the map has come to its
+    /// generation at its index.
     // D-NNN
-    fn stated_past_the_latest(&self) -> impl Iterator<Item = (u64, &Held)> {
+    fn landed(&self, range: u64, statement: &Statement) -> bool {
+        self.reaches(range, statement.index, statement.held.generation)
+    }
+
+    /// Every statement of a range at a later generation than the range's latest value, or of a
+    /// range with no value, with its range.
+    // D-NNN
+    fn stated_past_the_latest(&self) -> impl Iterator<Item = (u64, &Statement)> {
         self.statements.iter().flat_map(|(range, statements)| {
             let latest = self
                 .by_range
@@ -327,7 +334,7 @@ impl Descriptors {
             statements
                 .iter()
                 .filter(move |stated| latest.is_none_or(|latest| stated.held.generation > latest))
-                .map(|stated| (*range, &stated.held))
+                .map(|stated| (*range, stated))
         })
     }
 
@@ -3466,9 +3473,11 @@ impl PlaceholderGrantsNothing {
 /// **A span that only replicas have stated.** A leader whose node crashed between a split's
 /// durable apply and its trace can split the range again before any replica traces the first
 /// split. The map then has the second split's halves and not the first one's right half. A
-/// gap waits where the descriptors stated past each range's latest value hold all of it, until
-/// the latest spans do. So does an overlap with the old span of a range that a replica has
-/// stated clear of it. What still waits at the run's end is a violation ([`Tiling::ended`]).
+/// gap waits where the descriptors stated past each range's latest value hold all of it. So
+/// does an overlap with the old span of a range that a replica has stated clear of it. Each
+/// waits until the latest spans are right and an apply has traced what was stated. A span that
+/// comes right by another change excuses no statement. What still waits at the run's end is a
+/// violation ([`Tiling::ended`]).
 // PROPOSED(D-140): check 19 (the owner's ruling on D-093).
 // D-NNN: what waits for a value that is only stated.
 #[derive(Clone, Debug, Default)]
@@ -3489,12 +3498,12 @@ pub struct Tiling {
     dropped: BTreeMap<u64, u64>,
     /// The first part of the keyspace no latest span holds, as the spans stand.
     gap: Option<(Bytes, Bytes)>,
-    /// The gaps that wait, each with its violation's words, in trace order.
+    /// The gaps that wait, in trace order.
     // D-NNN
-    waiting: Vec<(Bytes, Bytes, String)>,
-    /// The overlaps that wait: the two ranges, and the words.
+    waiting: Vec<Gap>,
+    /// The overlaps that wait, in trace order.
     // D-NNN
-    overlaps: Vec<(u64, u64, String)>,
+    overlaps: Vec<Overlapped>,
     /// How many gaps and overlaps have waited.
     // D-NNN
     waited: usize,
@@ -3508,6 +3517,28 @@ struct Tile {
     index: u64,
     start: Bytes,
     end: Bytes,
+}
+
+/// A gap that waits, with what the replicas had stated past the latest values, and with the
+/// violation's words.
+// D-NNN
+#[derive(Clone, Debug)]
+struct Gap {
+    start: Bytes,
+    end: Bytes,
+    stated: Vec<(u64, Statement)>,
+    words: String,
+}
+
+/// An overlap that waits: `range`'s span and `other`'s, the statements that have `other` clear
+/// of `range`, and the violation's words.
+// D-NNN
+#[derive(Clone, Debug)]
+struct Overlapped {
+    range: u64,
+    other: u64,
+    clear: Vec<Statement>,
+    words: String,
 }
 
 impl Tiling {
@@ -3534,9 +3565,11 @@ impl Tiling {
                     widened = true;
                 }
                 self.refresh(*range, descriptors, node, "creation", widened);
+                self.settle(descriptors);
             }
             TraceEvent::RangeDescriptor { range, .. } => {
                 self.refresh(*range, descriptors, node, "descriptor", false);
+                self.settle(descriptors);
             }
             TraceEvent::RangeMerged {
                 right, right_index, ..
@@ -3549,6 +3582,7 @@ impl Tiling {
                         .map_or(0, |(index, _)| *index);
                     self.dropped.insert(*right, highest.max(*right_index));
                     self.gap = self.first_gap();
+                    self.settle(descriptors);
                 }
             }
             TraceEvent::RaftApply {
@@ -3560,11 +3594,8 @@ impl Tiling {
                 if self.gap.is_none() {
                     return;
                 }
-                let mut stated: Vec<(&Bytes, &Bytes)> = descriptors
-                    .stated_past_the_latest()
-                    .map(|(_, held)| (&held.start, &held.end))
-                    .collect();
-                stated.sort();
+                let stated: Vec<_> = descriptors.stated_past_the_latest().collect();
+                let spans = in_order(stated.iter().map(|(_, statement)| &statement.held));
                 for (start, end) in self.gaps() {
                     let words = format!(
                         "ranges tile the keyspace: after node {node:?}'s apply of range \
@@ -3574,12 +3605,18 @@ impl Tiling {
                         effect.as_str()
                     );
                     // D-NNN: a gap that stated descriptors hold waits for their values.
-                    if !uncovered(&start, &end, &stated).is_empty() {
+                    if !uncovered(&start, &end, &spans).is_empty() {
                         self.violation = Some(words);
                         return;
                     }
-                    if !(self.waiting.iter()).any(|(from, to, _)| (from, to) == (&start, &end)) {
-                        self.waiting.push((start, end, words));
+                    if !(self.waiting.iter()).any(|gap| (&gap.start, &gap.end) == (&start, &end)) {
+                        let stated = stated.iter().map(|&(of, it)| (of, it.clone())).collect();
+                        self.waiting.push(Gap {
+                            start,
+                            end,
+                            stated,
+                            words,
+                        });
                         self.waited += 1;
                     }
                 }
@@ -3662,25 +3699,57 @@ impl Tiling {
                     tile.start, tile.end, tile.index, held.start, held.end, held.index
                 );
                 // D-NNN: a range stated clear of this one waits for that value.
-                let clear = (descriptors.stated_past_the_latest()).any(|(of, stated)| {
-                    of == *other && (stated.start >= tile.end || tile.start >= stated.end)
-                });
-                if !clear {
+                let clear: Vec<Statement> = (descriptors.stated_past_the_latest())
+                    .filter(|(of, stated)| {
+                        let held = &stated.held;
+                        of == other && (held.start >= tile.end || tile.start >= held.end)
+                    })
+                    .map(|(_, stated)| stated.clone())
+                    .collect();
+                if clear.is_empty() {
                     self.violation = Some(words);
                     return;
                 }
-                waits.push((range, *other, words));
+                waits.push(Overlapped {
+                    range,
+                    other: *other,
+                    clear,
+                    words,
+                });
             }
             self.waited += waits.len();
             self.overlaps.extend(waits);
         }
         self.gap = self.first_gap();
-        if !self.waiting.is_empty() {
-            let mut waiting = std::mem::take(&mut self.waiting);
-            let spans = self.spans();
-            waiting.retain(|(start, end, _)| !uncovered(start, end, &spans).is_empty());
-            self.waiting = waiting;
+    }
+
+    /// Lets go of what waits no longer. A gap is closed where the latest spans hold it, and so do
+    /// the stated descriptors that have landed. An overlap is over where the two spans are apart,
+    /// and a statement that had them apart has landed.
+    // D-NNN
+    fn settle(&mut self, descriptors: &Descriptors) {
+        if self.waiting.is_empty() && self.overlaps.is_empty() {
+            return;
         }
+        let mut waiting = std::mem::take(&mut self.waiting);
+        let mut overlaps = std::mem::take(&mut self.overlaps);
+        let spans = self.spans();
+        waiting.retain(|gap| {
+            let landed = (gap.stated.iter())
+                .filter(|(range, statement)| descriptors.landed(*range, statement));
+            let landed = in_order(landed.map(|(_, statement)| &statement.held));
+            !uncovered(&gap.start, &gap.end, &spans).is_empty()
+                || !uncovered(&gap.start, &gap.end, &landed).is_empty()
+        });
+        overlaps.retain(|overlap| {
+            let live =
+                |range| (self.latest.get(&range)).filter(|_| !self.dropped.contains_key(&range));
+            let meet = matches!((live(overlap.range), live(overlap.other)), (Some(one), Some(two))
+                if one.start < two.end && two.start < one.end);
+            let landed = |statement: &Statement| descriptors.landed(overlap.other, statement);
+            meet || !overlap.clear.iter().any(landed)
+        });
+        (self.waiting, self.overlaps) = (waiting, overlaps);
     }
 
     /// The first part of the keyspace that no latest span of a range not dropped holds.
@@ -3717,18 +3786,9 @@ impl Tiling {
     // D-NNN
     pub fn ended(&self) -> Result<(), String> {
         self.verdict()?;
-        let gap = self.waiting.first().map(|(.., words)| words);
-        let overlap = (self.overlaps.iter()).find(|(range, other, _)| {
-            let live = |range| {
-                self.latest
-                    .get(range)
-                    .filter(|_| !self.dropped.contains_key(range))
-            };
-            matches!((live(range), live(other)), (Some(one), Some(two))
-                if one.start < two.end && two.start < one.end)
-        });
-        (gap.or(overlap.map(|(.., words)| words)))
-            .map_or(Ok(()), |words| Err(format!("{words}; {UNTRACED}")))
+        let gap = self.waiting.first().map(|gap| &gap.words);
+        let overlap = self.overlaps.first().map(|overlap| &overlap.words);
+        (gap.or(overlap)).map_or(Ok(()), |words| Err(format!("{words}; {UNTRACED}")))
     }
 
     /// The first violation, if one was folded.
@@ -3739,6 +3799,14 @@ impl Tiling {
     pub fn verdict(&self) -> Result<(), String> {
         self.violation.clone().map_or(Ok(()), Err)
     }
+}
+
+/// The spans of `held`, in order.
+// D-NNN
+fn in_order<'a>(held: impl Iterator<Item = &'a Held>) -> Vec<(&'a Bytes, &'a Bytes)> {
+    let mut spans: Vec<_> = held.map(|held| (&held.start, &held.end)).collect();
+    spans.sort();
+    spans
 }
 
 /// The parts of `from..until` that none of `spans`, in order, holds.
