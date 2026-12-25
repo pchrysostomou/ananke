@@ -949,7 +949,7 @@ fn seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shap
 const CUT_SHORT_CAP: u64 = 1_000;
 
 /// The milliseconds after the refusal at which seed 3's re-seed is cut short: from before its
-/// first write to after its last, which comes about 53 ms after the refusal.
+/// first write to after its last, which comes about 43 ms after the refusal.
 // D-212
 const EVERY_MILLISECOND: u64 = 61;
 
@@ -987,6 +987,40 @@ fn no_millisecond_of_a_reseed_is_a_bad_moment_to_crash() {
         unfinished > 0 && unfinished < runs.len(),
         "the crashes must fall on both sides of the re-seed's end, not on one: {unfinished}"
     );
+}
+
+/// A crash inside the re-seed's last write, the one that marks its directory whole, with the
+/// refused directory cleared away. The marker is written in place, so the crash leaves one that
+/// is there and says nothing ([`ananke_raft::store::Marker::of`]). The directory is not a
+/// finished one, so the start that finds it alone refuses the node, by what that marker says and
+/// not as an unfinished re-seed: a different sentence from the one of a crash before that write.
+///
+/// Seed 0 at 39 ms is the lowest seed and moment with it. Over the first hundred seeds and the
+/// milliseconds 20 to 64 it is 78 of 4,500 runs, 76 of them in the four milliseconds before the
+/// first at which the directory is whole. The sweep's moments fell on it, on seed 99, when the
+/// re-seed of two replicas had become shorter than that of six (D-NNN).
+// D-NNN
+#[test]
+fn seed_0_a_crash_inside_the_write_that_ends_a_reseed_refuses_the_node_by_its_marker() {
+    let crash = Crash {
+        after: Duration::from_millis(39),
+        cleared: true,
+    };
+    let run = reseed_cut_short::run(0, crash, NodeVariants::correct());
+    let marker = run.torn.as_deref().expect(
+        "seed 0 no longer crashes the node inside the write of the marker: look for the \
+         millisecond again",
+    );
+    assert!(
+        run.cleared && !run.whole,
+        "the directory stands alone, unfinished"
+    );
+    let reason = run.refused_again.as_deref().expect("the start is refused");
+    assert!(
+        reason.ends_with(marker) && reason != ananke_shard::UNFINISHED_RESEED,
+        "the refusal names the marker {marker:?}: {reason}"
+    );
+    run.check().unwrap();
 }
 
 /// A crash inside the re-seed, one moment of each seed, on the correct node. The next start
