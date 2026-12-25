@@ -12,6 +12,7 @@ version = "0.3.0"
 dependencies = [
  "bytes",
  "getrandom",
+ "libc",
  "moirae-sched",
  "moirae-trace",
  "siphasher",
@@ -38,6 +39,7 @@ dependencies = [
  "ananke-env",
  "bytes",
  "clap",
+ "tempfile",
 ]
 
 [[package]]
@@ -64,6 +66,7 @@ dependencies = [
  "moirae-sched",
  "moirae-trace",
  "rayon",
+ "tempfile",
 ]
 
 [[package]]

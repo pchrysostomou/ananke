@@ -101,22 +101,770 @@ ananke/
 
 _Update this section at the end of every session._
 
-- Branch `phase-3-stage-c-shard-sim` (2026-11-01), off `main` at b1da6ec, PROPOSED D-113
-  (footer D-114), **#162's S10, `sim/shard.rs`, in progress and stopped for the owner**,
-  PR #188, merged with `main` at 7b02530 (#185).
-  Built: five nodes, three bootstrap nodes writing ranges 0, 1 and 2 (range 2 over `[k, l)`),
-  nodes 4 and 5 holding nothing (asserted per seed); the driver on stream `shard` (splits of
-  current spans, halves included, and leadership transfers); four clients over `k00`–`k15`
-  through `raft::client_over` (no schedule of `sim/raft.rs` moves); Phase 2's network, clock
-  and disk faults with bit rot at 0.02; the raft sweep's checks over the trace. At 1 000 seeds
-  21 seeds fail the correct system: **7 linearizability failures from a server bug** — an
-  install onto a re-seeded replica replaces configuration's span `[k, l)` and deletes the
-  right halves the node had installed beside it (151 of 1 000 seeds lose data that way; #172's
-  case, S8 (c)'s to fix); **2 seeds trip `READS_OUTSTANDING`** on a leader whose two followers
-  are quarantined (reads never confirm, retries accumulate, #125); 12 seeds trip a check defect
-  of the slice's own (the write bound with #178's refusal reading). Next: the owner's word on
-  the two, then the per-range write bound, the meta convergence bound, #45's losses, D-092's
-  pair, the parallel test, the variants and the pins (D-113 §3).
+**2026-12-24, Stage D, the promise behind a lease (D-215).** A leader that hands over
+has no lease for the rest of its term, unless it is the only voter, and the mark on a
+vote request is for the one election that the leader asked for (#361). A server that
+starts keeps the longest promise it can have made for one minimum election timeout
+(#362), and no answer in a later term lifts a promise. An append of its core's own term or
+of a later one waits for the ticks of a late loop, so they do not count against its
+promise (#367). A leader takes nothing from an answer to an append of an earlier term
+(#374). `sim/lease.rs` builds the six
+shapes that show what a system without these rules does, and the sweeps of the correct
+system ask on every seed whether promises are kept. The decision moves the sweeps'
+schedules, from a read at a leader that has handed over or from a start, and on a few
+seeds from a loop that was late. A pin that runs its seed as it was found has its
+servers as they were, with `raft_as_found`. The pins that run the system as it stands
+are repaired by the batch's one audit.
+
+**2026-12-23, Stage D, a fence behind a lost store (D-212).** A server that lost its
+store lost the votes it gave, and one of them could elect a leader that lacks a
+committed entry (#348). So a rebuilt store marks its answers. Its leader appends a
+no-op, the fence, and counts it for nothing until the others have committed that.
+Then the leader tells it so, and no later leader needs a fence for that store. It
+still never votes. A change of the voters that brings such a server in waits until it
+has been told. A re-seed marks its directory whole at its end, and a start opens a
+re-seed's directory only with that mark (#99). The commit check asks which stores hold an
+entry, and two new checks ask that a refused server votes no more and that a store is
+told once. `sim/cores.rs` runs the real cores on random schedules. Every run that
+loses a store moves. A pin found before this turns the variants on with
+`raft_as_found` and `node_as_found`. The pins that moved are repaired by the batch's
+one audit.
+
+**2026-12-23, Stage D, the server that a change leaves out, and the leader that an
+answer deposes (D-213, D-219).** A server that its latest configuration leaves out
+stands for election until it knows that the range can do without it (#349). It has to
+know two entries of its log to be committed: the one of that configuration, and one of
+the last term in its log. A server that may not stand forgets a leader that it no longer
+hears, so it no longer keeps back a vote that an election needs (#368).
+`sim/left_out.rs` asks it on random worlds of bare cores: a world has a leader exactly
+where the majority rule calls it live. It also builds the dead end of #349 on both
+clusters. The timer check and the majority rule follow the core, and the count of dead
+ends is gone, since there are none. A leader that an answer in a newer term deposes
+waits an election timeout before it stands (#353), so a lead that was handed over stays
+there. D-213 moves the runs that change a range's voters, and D-219 three in ten of the
+raft, node and sharded sweeps. `raft_as_found` gives a pin that runs its seed as it was
+found the cores of that time. The other pins that moved are repaired by the batch's one
+audit.
+
+**2026-12-23, Stage D, the node's `meta` task (D-209, D-210).** A node leaves a
+server that says nothing for one resend period, for its updates of the meta range
+and for its refill of range ids apart (#355). A late answer that names that
+server, or an outcome, keeps it for one period more. One failed attempt moves the
+target once (#260), and no voter is passed over but the one that the last resend
+asked. A refill or a meta update that has applied is proposed again when a copy of
+it comes, because the network can lose its one answer. A node's second refill no
+longer ends on the grant of its first. Both decisions move the sweeps' schedules.
+A pin found before them turns the three variants on with `ranges_as_found`, the
+one place where the batch's other parts add theirs. The pins that moved are
+repaired by the batch's one audit.
+
+**2026-12-23, Stage D, checks for runs with moves and removals (D-216, D-217).**
+Check 13 asks two questions. The strict one is the one that it had: the new voter's
+own log holds the round's target as the joint entry is traced. A scenario leaves it
+out by name if a correct run fails it. One does so far, the walks of
+`sim/returning.rs` in which a leader was made to stand still: 6 of 91,964 fail it. What a
+scenario no longer sees without it is what #386 is about. The new one asks what the
+voter's log took from its leader since the leader accepted the change. A cut under a
+later term, or the replica's removal, does not fail it, and an answer from before the
+change does not pass it. What a store took that is gone since counts until the leader
+has heard a later one, or last that there is none.
+Check 21 goes by the incarnation: a start with the one its node removed is a deletion
+that did not last, and a start with another one is a new replica. A start must state
+every replica its node has, which is check 23's to ask (D-211), and an install must
+hold what its take held, which is check 24. Every test that runs the correct node over
+seeds, and has it pass these checks, prints how often they had something to judge,
+but for those that D-216 names.
+The node's clean-up of old snapshot versions now lists the directories before it
+reads the record, and it empties only what is older than the take it runs behind, or
+than an install after that take.
+That moves some of the sweeps' schedules. A pin found before it runs as it was
+found with `node_as_found`, and the pins that moved are repaired by the batch's
+one audit. An entry of an old core could still apply under an install's switch
+(#225), and check 24 fails a run where that changes what the install leaves. D-220
+keeps every job of the range out of the switch.
+**2026-12-23, Stage D, a node crashes at its collection (D-167, #313).** The
+engine traces a collection's `RangeRemoved` itself, at the switch that makes the
+deletion durable, and no longer the node after the engine has cleaned up. So a
+crash leaves a removal with no record only inside that switch. The mark that the
+next start states says so then, and checks 8 and 23 read it there. Shape (c) of
+the directed moves is `sim/move/collecting.rs`: node 3 crashes within 5 ms of its
+removal, once cut off through the move and once connected. `RemovalNotDurable`,
+bit 21, does not sync the deletion, and check 21 catches it on about half of the
+runs. Two shapes of `sim/collection.rs` crash a node inside the switch. A node
+holds the span of a replica while it collects it, so that a split's apply never
+finds one that the trace says is gone. The record alone moved: 35,300 whole traces
+are the base's without it. No sweep draws a crash at a collection yet.
+**2026-12-23, Stage D, an install and the jobs of its range (D-220, #225).** The
+engine numbers an install when it is asked for it and switches tens of
+milliseconds later. What the node's `apply` task wrote between lay over the
+snapshot: a delete that the replaced replica had left there took a key that the
+snapshot has again (seed 2047 of the node sweep). Only a split, a change of voters
+and a registration were kept out of the switch. The task now holds an entry's range
+from before it asks whether the entry is applied already until the apply has ended,
+and so for a take and a record. After a wait it asks again. The host's table has the
+installed descriptor from the switch on, and check 8 names a right half whose split
+comes in the trace after the switch that removed its keys. That closes the four
+routes of #225, but for what a crash cuts out of the trace. The node, the membership
+and the sharded sweep print how often either side waited. In 1,000 seeds of each none
+did, and in 10,000 of the sharded sweep five jobs did, 117 ms on average. The table
+alone moves runs: 96 of 1,000 of the sharded sweep and 20 of 1,000 of the split
+scenario, each at the answer to a request for a range that the node does not hold. A
+pin found before the decision turns `JobsRunInsideTheSwitch` on with `node_as_found`.
+
+**2026-12-23, Stage D, a range that comes back to a node (D-211).** Before a
+node deletes its replica of a range it keeps three numbers outside the engine:
+the generation of the answer that told it that it is out, and its replica's last
+term and vote. It makes no replica of the range from an older state, and the new
+one goes on in that term. The numbers stay when the range comes back. A leader
+gives such an answer only after a round, and never by its lease. Without this a
+node that was fed an old checkpoint after its removal was a voter of the old
+configuration again, and helped to elect a leader without a committed entry
+(#346). Check 23 holds each node to what it kept, and three variants leave the
+parts out. Where a split that the log brings again makes no right half for that
+reason, the exception of #220 takes the voter for one that cannot vote. Beside the
+directed runs, the node's membership sweep gives a range back where a change of its
+voters was lost and is asked again. The sharded sweep draws no move yet.
+
+**2026-12-23, Stage D, a split that finds its right half there (D-214, #248).** A
+node that lost its store gets a configured range back by its log, and that range's
+right half can reach it first. The split's apply then made the right half a second
+time, or removed its keys. It now looks there first for the right half, or for a
+range that it has split into since, and leaves what it finds. An install into a
+placeholder asks the overlap rule once more right before its switch, and the two
+wait for each other. Check 8 takes a voter that applied a split beside a part of
+its right half for an installed voter, and the exception of #220 takes it for one
+that cannot vote. The node and the sharded sweep print how often a split finds
+something there. In 1,000 seeds of each it never did, and none of 4,100 whole
+traces moved. The 20 pins that run as D-195 found them turn
+`SplitIgnoresHeldRightHalf` on with `ranges_as_found`. The other 26 pins of
+`sim/tests/node.rs` and `sim/tests/shard.rs` run with the rule. Two holes on such
+a node stay open. The parent's replay writes its old values over the right half's
+newer ones (#248, window 2). And an earlier split of the parent, or a change of its
+voters below the split, gives the parent a descriptor over the right half's keys. A
+later snapshot of the parent then removes them.
+
+**2026-12-23, Stage D, a node deletes the replica of a range that dropped it (D-166,
+#312).** A node that hears no leader of a range for ten election timeouts asks the voters
+that meta names whether the range dropped it. Only the leader answers, once a round has a
+majority. It refuses a node that its configuration in force or its change in flight names,
+and a change takes back the questions that wait. A descriptor that leaves the node out is
+proof at a later generation than the replica's own, or where it is the very same one.
+Check 14 holds each answer to what the leader held, and `CollectionAnswersNamedAsker` is
+its variant. SHARD.md §10 has twenty-eight variants with it and D-211's three. A node
+traces where it holds a core to delete it and where it lets it go, and the election timer
+check exempts that hold, if something ends it. The timer check and the majority rule read every server of a run
+now. Both are asked of runs in which nodes delete replicas: the membership sweep on the
+node, with 8,694 removals in 1,000 seeds, and the directed runs of `sim/collection.rs`.
+
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187, D-218).**
+The election timer check asks only a replica that may campaign under its own
+configuration in force, and none whose node removed it. The sharded and node
+sweeps print how many it skipped for either reason. The majority rule reads each
+server under its own configuration and asks what an election asks. It reads what
+configuration placed by range and node. Check 8 no longer asks a node for a
+right half it removed, and asks again for one that a move put back. It asks each
+start as it stood, of every split, also of one that is traced later, and it
+keeps what a start had stated when a crash cut it. The membership sweep on the
+node asks the first two of replicas that their nodes removed (D-166). The sharded
+sweep changes no range's voters and removes no replica until it draws moves, so
+there they answer as they did, and check 8's waits are the same. Check 21 failed a
+start that states a replica whose creation a crash cut, and D-216 has settled that.
+#320 has to be settled before that sweep draws moves: the majority rule counts two
+voters that have no address of each other as a majority.
+
+**2026-12-23, Stage D, the acknowledging placeholder (D-170).**
+`PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
+On every seed of shape (a) the hold's write is then answered with one voter's
+log behind it, check 3 fails at the first commit that counts node 4, and
+check 13 at the joint entry before it. The arm shares the correct run of
+D-168's test. SHARD.md §12 no longer asks for a dropped chunk beside a
+delivered append in this variant's run. `JointBeforeCaughtUp`'s run is the one
+that reaches it, and §10 says so.
+
+**2026-12-23, Stage D, the early joint entry (D-169).** `JointBeforeCaughtUp`
+appends the joint entry in the step that accepts a change, before the new
+server has caught up. It is a field of the core's configuration, set in one
+place, and only the vote is early: the leader feeds the new voter as any
+other. On every seed of shape (a) check 13 fails on it, the hold keeps X's
+snapshot from node 4, and the hold's write stays unanswered. The Raft checks
+are compared over the move's runs as the range layer's are, in pieces against
+whole. Check 13 can fail a correct run in which a leader that was replaced ends
+its round late. No run here reaches that. It has to be settled before moves join
+the sharded sweep. D-216 has a scenario leave out the question that such a run fails.
+
+**2026-12-23, Stage D, the replication factor through a move (D-168).**
+`sim/move.rs` holds its first directed move, shape (a). A stayer crashes the
+moment node 3 is out, and on every seed the range still takes a write through
+node 4. `RemoveBeforeCaughtUp` fails check 15 on every seed, and leaves that
+write unanswered on every seed. The sharded sweep folds check 15 too, but it
+draws no move yet. The directed runs that place replicas ask it as well, D-180's
+and the install scenario's among them. D-168, D-169 and D-170 land before #312
+is rebuilt.
+
+**2026-12-23, Stage D, placeholders without a route (D-180).** A node with no replica of
+a range and no address for its leader sends its rejection back to the sender of the
+append. The leader then stops registering reads that the node could never confirm, and
+opens a snapshot stream to it. Nothing is learned from the rejection, and the stream takes
+no receive slot until range 0 has named the leader. Where a route exists nothing moves:
+21 scenarios gave the same traces on 1,000 seeds each. Seed 833 of the ordinary sharded
+sweep passes with this on the Stage D stack, and its pin lands with that sweep.
+
+**2026-12-23, undecided histories (D-204, #92).** A run whose history search ran out of
+its budget is neither a catch nor a pass. A test that claims that a variant is not caught
+now fails if one of its runs was undecided, and names it. What a sweep's inputs say is
+printed after the last of them, in input order, from the thread that ran the sweep.
+
+**2026-12-23, panics in a sweep (D-198, #234).** A panic that escapes a sweep names its
+input, its simulation's seed and what it said, in input order. The first five leave
+their traces, and the lowest input's panic reaches the test. Inputs take the locks they
+share through `tally`. A malformed `ANANKE_SEEDS`, `ANANKE_RELEASED_SEEDS` or
+`ANANKE_DEEP_SEEDS` stops the run instead of selecting another count.
+
+**2026-12-23, Stage D, a node without the range answers a client (D-195, #276).** A node
+that holds no replica of a range now answers a client's request for it at receipt, and
+the client moves past that node by the rules K1 to K6. Whether a write goes on is asked
+only at such a refusal. A late copy that the network brings can still have a write applied
+twice, on some schedules where the client before this change applied it at most once. The
+entry gives the schedules. They wait for client sessions (#21), and the directed test of one
+goes red the day sessions close it.
+
+**2026-12-23, how a change is checked (D-154, D-197, D-199, D-202, D-205, D-206).** One agent,
+Claude, works on the repository (D-202). CI on a pull request's exact head is the gate. The
+premerge's 1000 seeds and the nightly's 10 000 run on GitHub on that head before it merges
+(`nightly.yml`, `tier=both`, D-154). The tests are divided over its jobs by their measured time,
+and all the jobs run at once. The first such run took 46 minutes, and the last one before it took
+60 (D-206). CI and these tiers run the sweeps in the `sweep` profile, release with debug
+assertions and overflow checks on (D-197, D-205). Once a day the gate's 20 seeds also run on main
+without optimization (D-206). CI's test groups run at once, and one CI run is 6 to 10 minutes of
+work instead of 33 to 45 (D-205). The linearizability checker verifies each order that its search
+finds (D-199).
+
+**2026-12-20, Stage D, split coverage (D-190).** The node sweep counts live
+snapshot installs on split halves separately from checkpoint records emitted at
+restart. At the premerge tier, 850 of 1,000 seeds reached a live install.
+
+**2026-12-20, Stage D, snapshot membership (#235).** A node records the effective
+configuration of the core restored by a snapshot install before reporting recovery.
+The membership workload distinguishes that statement from a completed change.
+On seeds 0–15, 48, 292, 374 and 519 the trace changed by 161 installed
+configuration records: eight joiner installs on every seed, and one retained voter
+on seed 374, whose voters had not changed. So the four historical #235 seeds no
+longer reach a retained voter's stale membership on main. All other timed records
+and driver draws matched main.
+
+**2026-12-20, system range IDs (#212).** The server and simulator use
+`RangeId::is_system` to distinguish system ranges from user ranges. The re-seed
+fixture names the root and meta ranges explicitly because it expects those two to
+recover from the log.
+
+**2026-12-20, real environment task panics (D-200, #112).** Both constructors
+abort the process if a spawned task panics. The child-process tests check SIGABRT,
+the original panic and the task identity for an initial poll, a later poll and
+a panic during cancellation. The simulator still propagates the panic to its caller.
+
+**2026-12-19, Stage D, re-add window (D-165).** The sharded checker
+tracks retired incarnations and each leader's readmissions. Its test
+distinguishes all three creation policies across restart at twenty seeds.
+The delayed-answer pin awaits a re-add in the move sweep.
+
+**2026-12-19, Stage D, incoming voters (D-164).** The membership sweep
+checks each incoming voter's completed catch-up round and replayed log at
+the joint entry. The four-node move scenario checks its snapshot-fed voter
+the same way.
+
+**2026-12-19, Stage D, one-replica moves (D-163).** The operator sends a
+generation-checked replacement and reads the outcome from the range leader.
+A four-node test loses the first change in a leader crash and completes a
+second after the heal. Returning to the former voter waits for collection.
+
+**2026-12-19, Stage D, collection checks (D-162).** Check 14 requires a
+descriptor excluding a collected node, of a higher generation or its own, and
+its leader's answer (D-166), or the preceding
+merge for a merged replica. Check 21 checks for a deleted replica returning
+after restart. Both are included in the incremental and whole-trace verdicts.
+
+**2026-12-19, Stage D, Q31 (D-161).** The operator can read a moved range's
+applied descriptor from its leader after the bootstrap nodes go down. The
+five-node registration scenario checks the final voters, generation and
+follower’s leader hint. This read supplies evidence for the move and collection.
+
+**2026-12-19, Stage D, Q6 (D-160).** A user range's final configuration
+advances its stored descriptor and sends its new voters and generation to
+meta. The five-node test checks the record after two moves. Check 18
+checks the transition against the committed configuration.
+
+**2026-12-19, Stage D, Q8 (D-159).** Range 0 accepts node registrations and
+drain requests. The Raft and snapshot senders resolve a newly added peer
+through its root record. The registration tests cover a full bootstrap
+restart and a learner reached from a leader that joined after bootstrap.
+Move completion, collection and the policy that drains replicas follow.
+
+- **Phase 3, Stage D, Q23 (D-158).** The leader waits for its first apply before
+  accepting a membership change. Check 22 verifies the leader's own-term
+  apply at acceptance. The 20-seed comparison covered all 322 acceptances in
+  the two membership scenarios. The committed no-op awaiting apply has a
+  directed test. The next Stage D work includes range 0's node records and
+  moves by joint consensus (SHARD.md §12).
+
+- **Phase 3, Raft snapshot boundary (#230, D-157).** AppendEntries checks the
+  sender's term at the last included index before acknowledging the request or
+  using its suffix. Sharded seed 13 reaches a live install with a snapshot term
+  above the receiver's current term. D-157 records what the sweeps exercised.
+
+- **Phase 3, Stage C, S13 PR-H (#301, 2026-12-19).** The exit review is PROPOSED D-149.
+  Its last code-bearing main is `cb35ff5` (#293). #294 brought in J (#286, D-155)
+  and I (#288, D-150). #290 covers replay of the held network inbox after K.
+  On that main, CI, premerge and nightly #235 passed the same 910 cases. The
+  premerge took 1 894 s (#302). Group 4 of nightly #234 lost its runner on
+  December 17 and passed on December 19 when retried alone. D-149 §3
+  distinguishes CI on the PR heads from the subsequent checks of the merges.
+  The installed-voter deadline remains a measurement (#220). The outstanding
+  Stage D coverage question is #297. See #162, #219 and D-149 §§9–10 before
+  tagging. The tag waits for PR-H to merge and the nightly to pass on that tree.
+- S13 PR-K (#269, PROPOSED D-151) covers the host's install hold on restoration, a
+  switch that finds no span, and abandonment. Two directed sharded traces cover a
+  superseded retry and an id grant still in flight at refusal. A simulated server
+  receives two datagrams during startup and retains a distinct receipt stamp for each.
+  D-151 records the isolated mutations that each test caught.
+- D-143 (2026-11-16), one scratch commit on `integ-final` off #259's pushed tip b635f4e: the owner's ruling
+  after #259's 10k nightly failed seed 781 under `ReadCheckAtReceiptOnly` by D-092's check, a defect of
+  the harness's asker and not of the system. `sim/shard.rs`'s `split_admin` reads no answer queued before
+  an ask as that ask's answer, asks from its first `NoRangeId` until D-092's bound past the later of the
+  last fault's heal (on the admins' clock) and that refusal and one wait, and once refused waits
+  `SPLIT_RETRY` for an answer before it asks anew; amends D-131, whose entry carries the note. Seven
+  choices the ruling leaves open are PROPOSED in D-143 §3. Six directed tests of the asker, and the correct
+  sweep and `RefillNotResent`'s test assert that no unanswered asker stopped before its window closed. Seed
+  1314's pin is re-pinned on seed 448, on the sweep's own schedule; 18925's is re-read, its mechanism held
+  by a directed test its review found missing. Measured: the
+  correct sharded sweep 0 of 10 000 on both schedules; `ReadCheckAtReceiptOnly` 599 of 1 000, every one
+  at serving, and seed 781 passes; `RefillNotResent` 451 of 1 000 (173 before); `RefusedAfterRefill` 7
+  (8). `RefillNotResent`'s row re-weighed into shard 5, 2461.0. #260 (`meta_sender`) is not part of it.
+  Pushed as d3d6bab, #259's head, and merged with #259 at 7d18b03 (2026-11-16).
+- Stage C integration, the rulings commit (2026-11-15): **D-139** records the owner's rulings of 2026-11-14 (D-093 and D-092 answered A, D-107 read as R, D-092 to D-132 approved as built but for the open questions), and approved headings and 1 241 comment lines in 49 files drop PROPOSED, the entries then in flight and the open questions keeping it; D-108, which the ruling names bare among the open questions, keeps PROPOSED whole until the owner says whether only Stage D's question 1 is meant; **D-142** (the ruling of 2026-11-15, seed 1137) follows D-141, its row in shard 3. Pushed as b635f4e on #259's branch, and merged with #259 at 7d18b03 (2026-11-16).
+- Stage C integration (2026-11-15), branch `integ-stage-c-2026-11-15` off `main` at 3030e34: one tree
+  holding #242, #253, #246, #247, #237, #238, #240, #254, #244, #239, #249, #251, #243 and #252,
+  and in a second round the updated tips of #240, #249 and #243 and #255 (D-118, D-121, D-124 to
+  D-127, D-133, D-135 to D-138, D-140 and D-141, with #247's corrections to D-134, which merged in
+  #236; D-139 and D-142 stay reserved for later commits, the owner's rulings of 2026-11-14 and
+  2026-11-15, and the footer reads D-143). Variant bits made unique, each renumbered entry saying
+  so: node bit 52 stays D-133's `SplitAppliesInsideTheSwitch`, D-126's `SwitchForgetsLateApplies`
+  moves to 53, D-138's `ReplayedRangeRefusesItsSplit` to 54 and D-127's `SilentWhileInstalling` to
+  55 (`NodeVariant::BUGS` 56); range bit 11 stays D-137's `RefusedAfterRefill`, D-140's
+  `SplitLeavesGap` moves to 12 and D-141's `RestartDropsRightHalves` to 13 (`RangeVariant::BUGS`
+  14). D-127's answers moved every node schedule under the other PRs' new pins, so each was
+  re-audited by search on the integrated tree:
+  D-118's seed 91 is seed 12 and seed 358 an absence; D-121's 76, 69 and 105 are 137, 189 and 32,
+  and 300 an absence; D-133's 13283 (not searched), D-134's 16725 (its own pin now) and D-137's
+  1032 are absences on both of the sharded sweep's schedules (for 13283, which draws no shape,
+  the two are one). D-127's 1314 and 73 and D-137's 992 under its instrument and 1248 hold on
+  the shaped schedule, and each asserts its situation absent from the sweep's schedule (D-135's
+  `absent_from_the_sweep`, restored at the finish after the verifiers found it removed on a false
+  premise). D-133's directed test reads D-126's restatement rule. D-118's, D-136's and D-140's
+  rates are re-measured on the integrated tree and noted in each entry. The nightly table is the union, rebalanced off shard 1 (#233). Round 2: #240's tip
+  tightens seed 18925's predicate (an absence on both schedules here); #249's keeps past the
+  snapshot only over a store below it at the numbering, and its docs' seed 13283 reaches the late
+  job on neither schedule of the integrated tree (probed); #243's bounds D-127 Q1's recommendation
+  and seed 6773's pin asks the checks `check` hides, D-141's clause among them here; #255's pin and
+  planting run on seed 2388 with D-127's move, its row went into shard 4 (2418.6 -> 2452.1), and
+  on the integrated tree its instrument is caught on 7 of 20 and 44 of 100, the sharded sweep at
+  1 000 passes with both coverage assertions (182 and 24 seeds), and the node sweep at 1 000 passes.
+  **Issues the merge closes:** a820ee1 (#239) says "Closes #225", so #225 closes when the merge
+  reaches `main`, though D-133 §5's routes stay open. Reopen it then, or move its open routes to an
+  issue of their own (D-133 §7, question 6). (It was reopened on 2026-11-16, and D-220 has closed
+  those routes since.) 1d10694 (#238) says "Closes #167", deliberately: #167
+  closes once the correct node is green at ten thousand, and the merge waits for that nightly.
+  **Found and not fixed, blocking the ten thousand:** seed 1137 of the sharded sweep's own schedule
+  fails the correct system on the meta convergence bound. Range 51, a right half, has one able
+  voter (node 2), one placeholder stuck `ParentPastTheSplit(216)` (node 1) and one quarantined
+  replica (node 3, re-seeded, its quarantine taken from range 2 by D-130), and #220's exception does
+  not excuse that. D-127's own sweep runs the shaped schedule, where 1137 passes, and D-135's ten
+  thousand ran without D-127's answers, so it takes both. Widening the exception is the owner's
+  ruling (D-135 §5's note). **Ruled 2026-11-15 (D-142, the owner's):** in #220's
+  exception alone, and until #220 is fixed, a replica quarantined under D-130 counts as a voter that
+  cannot vote. Read narrowly: only a replica D-130's rule quarantined (made by a split's apply on a
+  quarantined replica of its parent), and only where the voters able to vote and the placeholders
+  are a majority. A replica quarantined by its own re-seed or by D-109's install keeps the range
+  asked; counting it is put to the owner in D-142. Seed 1137 passes and is pinned on the sweep's
+  schedule; on D-142's own tree the correct sharded sweep passes all 10 000, the reading newly
+  excusing 20 descriptors on 16 seeds, of which only 1137's range 51 was never named. D-141's
+  question (S8 (c)) stays open. Built off c3723c9 (branch `r220-scratch`) and carried here after
+  round 2: D-142 after D-141, its nightly row into the integrated table's lightest shard, shard 3
+  (2428.6 -> 2428.8). Pushed on #259's branch, the integration as 8f9b146 and D-142 in the rulings
+  commit b635f4e, and merged with #259 at 7d18b03 (2026-11-16), which marked the fifteen PRs merged.
+- Branch `phase-3-stage-c-right-half-clause` (2026-11-15), off 8760c49 (#236), **PROPOSED D-141,
+  #162's S8 (c), the clause half.** Check 8's right half's clause under the owner's reading R of
+  D-107 (2026-11-14): R owed from a voter's apply of the split and kept across its restarts, from a
+  restatement past the split only where no install had put the voter's P there when it was restated,
+  and from an installed voter's holding R. Asserted beside the node sweep's and the sharded sweep's
+  verdicts, not in `Checker::verdict`; the correct system trips it on none of the sharded sweep's
+  10 000 seeds or the node sweep's first 1 000. Instrument `RestartDropsRightHalves` (range bit 13
+  since the Stage C integration, 11 on the branch; outside §10's count), caught on 10 of 20 and 52
+  of 100 compared node seeds; the correct node's fold-by-fold test is its pair. The sharded sweep
+  asserts that reading R was reached where it differs from §8's reading. The installed voter's
+  bound is built, measured and printed and **not asserted**: the correct system fails a 5.632 s
+  bound on 117 of 10 000 sharded seeds, all #220's wedge, so it is the owner's question (D-141,
+  option (a) recommended). `PlaceholderAnswersNothing` was built and removed. Review F1 to F8
+  fixed in place. Second review (round 3): an installed voter that holds R at a restatement owes
+  it from there (S1), and T1 to T3 fixed; S2 and S3 filed as #256.
+- Branch `phase-3-stage-c-liveness-split-halves` (2026-11-14), off `main` at c5cd18d, PROPOSED
+  **D-121** (footer stays D-133), **#148's remainder after #216**: `Report::liveness`, which
+  `check()` asks of the node sweep and every run but `sim/shard.rs`'s, now follows the splits as
+  D-113 §5's reading does there. A key is asked on the majority of the range serving it at the
+  run's end; each range a split cut is read from its first post-heal write in the history, a half
+  whose writes all stayed pending the wedge; and D-076's reading from the heal over the starting
+  map stays, asked first and unchanged (renamed `writes_after_heal_by_starting_range`), so no run
+  it failed passes. Both readings now key a write by the range serving its key when it completed,
+  as D-102 keyed the exemption: read at the end, a right half born after the heal was passed on
+  its parent's completion. Measured in release, each run once under both readings: no verdict
+  moved on the correct node (seeds 0 to 499, 777 live halves, worst 721 ms from its first write),
+  `SharedSnapshotDir` (0 to 299, 73 of 150 uniform failing either way) or `sim/shard.rs` (0 to 499),
+  nor on the 32 other variants the node sweep runs (seeds 0 to 39 each, a spot check); no `check()`,
+  no off-schedule attribution and no key's asking moved; `SharedSnapshotDir` leaves a half the
+  starting map read live on 12 of 300, each also a per-key catch, and on 5 of them (69, 80, 257,
+  277, 293) a half alone fails `liveness`'s per-range answer (`liveness_of_the_ranges`, the code
+  `liveness` asks), which its sweep counts and asserts from the ten thousand; the other 7 the
+  reading from the heal already fails on another range (seed 76's range 5). Read from the heal the
+  correct node would fail seeds 105, 225 and 300, and from the invocations seed 300.
+  Pinned: seed 76 under `SharedSnapshotDir` (the keying: the wedged half beside a live sibling),
+  seed 69 under it (the per-range answer failed by a half alone, which fails with the halves not
+  asked) and seeds 105 and 300 of the correct node (the clock); eight hand-built cases; ten plants
+  each caught. Three nightly rows, shard 4. **From the review**: the keying by completion also
+  passes a left half D-113's arm failed (a parent's completion before the split of a key its right
+  half serves later), named in D-121 with a hand-built pair and asked of the owner, recommended
+  taken (D-102's rule); no sharded run reaches it (17 variants, seeds 0 to 59, and the correct
+  sweep's 0 to 499). Refs #148, not closed: a half that proposes nothing is in no reading (#197).
+- Branch `phase-3-stage-c-resend-bound` (2026-11-14), off c5cd18d, **PROPOSED D-127** (footer D-133
+  unchanged), Closes #120: **the node's resend bound was tripped by receivers that held the chunk.**
+  Measured on c5cd18d, `sim/install.rs` gave up 21 streams on 14 of 32 seeds with every receiver up,
+  each while the receiver's `snapshot` task was making an install (its own or another range's) and
+  answering nothing; since D-109 that, not #120's pending window, is what tripped there, and the
+  pending window is what trips on the raft sweep's live installs. The node now answers every chunk
+  it holds: `Waiting` while a stream's install is pending, and from the `net` task while the
+  `snapshot` task makes an install; and an answer counts from when it reaches the sender's node,
+  not when it is read (one of the 21 was given up with its answer queued). After: no stream given
+  up on those 32 seeds, longest resend run 3; `CHUNK_RESENDS` stays 4. New trace event
+  `RaftSnapshotGaveUp`, asserted absent by `sim/install.rs`; new variant `SilentWhileInstalling`
+  (node bit 55 since the Stage C integration, 52 on the branch), caught there on 16 of 32 seeds; one nightly row. **The answers moved every node
+  schedule, and 26 pins with them** (none a correct-system failure): each was re-audited, twelve
+  moved to a seed that carries the shape (463 -> 1068, 3291 -> 9699, 3870/5303 -> 9535,
+  2097 -> 329, 9 -> 68, 992 -> 1314, 16725 -> 73, 45 -> 2388 with `RIGHT_HALF_PINNED`,
+  219 -> 522, 12/76 -> 204/8, 613 -> 145, check 16's 48/66 -> 12/20; 633's hold -> 89, beside
+  633's absence; the membership shape -> seed 1972), the rest the absence with its reason; the
+  table is in D-127, the rows in `scripts/nightly-shards.txt`. **The shard scenario's plain
+  schedule failed the correct system on seeds 2147 and 6773** (both passing on c5cd18d and on the
+  shaped schedule the sweep runs for them; review F1). 2147 was the pre-vote check's: it read a
+  refused replica's lost term against an install decided inside the isolation and traced after it.
+  Fixed (`Report::created_term_by`, a unit test that the reading before fails, seed 2147's pin). 6773
+  is the per-key liveness reading counting a write truncated by an election, which one try leaves
+  open for ever, on a live range: **D-127 Q1 asks the owner** whether such a write is evidence
+  (recommended: not where the range serving its key completed a write called after it, so a range
+  in churn that completes nothing still fails; not built, its plants named; second review F1);
+  seed 6773's pin holds the shape and today's verdict until the ruling, and asserts the checks
+  after the write bound directly (#250).
+- Branch `phase-3-stage-c-replayed-range-split` (2026-11-14), off c5cd18d (`main`), PROPOSED **D-138**
+  (footer D-139; D-133 to D-137 are other open branches'), Closes #199: **a correct-server state
+  machine safety failure**, a re-seeded node refusing the split of a user range its log brought back,
+  which holds no descriptor, while every other replica takes it. The split's apply on a replica with
+  no descriptor now applies from the descriptor configuration names, the index-0 one its replay
+  implies (SHARD.md §2, D-098's precedent), and makes the right half as a first apply does. Where that
+  descriptor comes from is put to the owner (D-138 §3: at the split, built; not at the re-seed, which
+  would undo D-128's order and its tests). The pair is `ReplayedRangeRefusesItsSplit` (node bit 54 since the Stage C integration, 52 on the branch) on
+  `reseed::run_split_of_a_replayed_range`, caught by state machine safety on 20 of 20, beside a
+  directed test of the correct node on the binary's 200 and a unit test of `ServerApplier::split`. On
+  this tree the `reseed` binary at `ANANKE_SEEDS=1000` passes, 18 of 18, and the sharded sweep at
+  10 000 seeds passes with 0 failures. Not closed, named in D-138 §5 and reached on no seed: a right half
+  installed beside such a replica before it replays to the split. The premerge has not run.
+- Branch `phase-3-stage-c-restart-over-installed` (2026-11-14), off c5cd18d (`main`), **PROPOSED
+  D-126** (footer D-133), Closes #113. The issue's failure, the re-seed shape with a second restart
+  failing "an apply through 389 names index 384", is not reproduced by search: on this tree no gap
+  and no server failure over seeds 0 to 999 of the recipe (`reseed::run_restarted_again`), and on the
+  issue's own tree, 64ace84, none over 0 to 299, seed 26 included. Its numbers point at a path still
+  open: a job the replaced core queued before a live install's hold, landing after the switch. Its
+  record compacts the new replica past the applied watermark, and D-086's restatement at `Switched`
+  takes the `apply` task and the store back below what it applied. Fixed: a compaction carries the
+  watermark with it (`Cores::step`), and the restatement takes nothing back (`kept_past_the_switch`).
+  New node variant `SwitchForgetsLateApplies` (bit 53 since the Stage C integration, 52 on the
+  branch; the shape's fourth), paired as units in `round` and `server`, since no sweep reaches the
+  late job at its tiers (0 of 8 892 snapshots, each read from its install's hold,
+  `reseed::late_applies`; seed 13283 of the sharded sweep, past the nightly's range, does). The
+  recipe is pinned on seed 26, not swept: over the
+  tier its longest trace is 397 564 of the runaway cap's 400 000, and seed 344 passes it. Its review
+  (2026-11-15) found the `snapshot` task's own restatement in `finish` still took back a late job
+  that applies while `install_spans` is in flight (F1): it moves only up now, paired through a test
+  seam after the switch, and the restatement at `Switched` is held at its two call sites (F2). Left
+  open and asked of the owner (D-126 §7, §8): a late job's entries at or below the snapshot,
+  landing in that window, are applied again over the installed state, and one in flight across the
+  restatement is refused and fails the range; the recommendation is #225's exclusion widened to
+  every apply of the range (built since: D-220). A second review (2026-11-15) found the keep in `finish` rested on
+  D-132's second re-check, which `InstallReplacesCopiedSpan` skips, so under that variant it kept
+  an index the switch had overwritten (N1): `finish` now keeps only where the store stood below
+  the snapshot at the numbering, every store on the correct node, held by a directed test; and the
+  docs now say the window fails the range too (N2) and that seed 13283 reaches the late job (N3).
+- Branch `phase-3-stage-c-install-split-exclusion` (2026-11-14), off 0d67f99 (S11's tip, #228, with
+  #226), **PROPOSED D-133**, Refs #225 (not closed): **route 1 of #225, a correct-server data loss and a double
+  apply**, a split's apply landing between an install's numbering and its switch (seed 13283 of the
+  sharded sweep, past the nightly's range). A range's install and its split's apply now exclude each
+  other through `install::SwitchOrSplit`: the switch holds the range from D-132's re-check to the host's
+  `Switched`, where the applied index is restated, and the split holds the parent from its descriptor's
+  read to both halves in the table. Held only to the switch, seed 13283 still failed, 168 applied
+  between the switch and `Switched` and again after it, so the hold runs to `Switched`. The pair is
+  `SplitAppliesInsideTheSwitch` (node bit 52), caught by check 8's install clause on a directed test of
+  four cases and on seed 13283's pin. Route 2 (#215's related window, a placeholder admitted before the
+  host steps `Switched`) is not closed: no split's apply is on it; a directed test asserts it open and
+  it needs an issue of its own. Non-split entries applied inside the switch are named in D-133 §5.
+  PR #239's review: "Closes #225" would have closed the only record of route 2, of #225's audit routes
+  1 to 3 for every apply but a split's and of its route 4 (check 8's install clause), so the branch now
+  says "Refs #225"; a820ee1's own message still says "Closes #225" (D-133 §7, question 6). D-133 §5 names
+  each audit route as this tree leaves it, §6 gives the 10 000-seed sweep and seeds 10 000 to 19 999,
+  and §7 asks whether the hold is widened to every job of the range, as the audit proposes. It is
+  since D-220, which closes route 2 and the audit's routes too.
+- Branch `phase-3-stage-c-check19-tiling` (2026-11-15), off 8760c49 (#236), **PROPOSED D-140**, #162's
+  S7, on the owner's ruling of 2026-11-14 on D-093 (option A): check 19, the ranges tile the keyspace, as a
+  fold of the range layer's checker (`invariants::Tiling`), asked last by its verdict; the keyspace is the
+  union of the bootstrap's spans and a range's latest value the one at the highest index of check 7's map.
+  Its instrument `SplitLeavesGap` (outside §10's count) writes a split's right half one key short; check 19
+  trips on exactly the seeds a split took effect on, under the per-fold equivalence test on the node sweep
+  and on the sharded sweep, at every tier; check 18's split clause sees the same apply, which D-093 missed.
+  The correct node sweep passes seeds 0 to 999; the sharded sweep's ten thousand ran beside the gate and
+  the commit says what they reported. Two nightly rows, into shards 4 and 3. After its review: the sharded
+  half asserts the gap's words and that checks 18 and 19 alone are in violation; a merged range comes back
+  only at a value above its `Subsume` index; a non-voter's apply of a split ahead of every voter would trip
+  the gap clause on the correct system, which Stage C cannot reach and D-140's question 6 puts to the owner.
+- Branch `phase-3-stage-c-d092-run-and-effect` (2026-11-14), off 0d67f99 (S11's tip, #228, which
+  carries #226), **PROPOSED D-137**, Closes #222: the two halves of D-092's per-seed assertion #216's
+  review found unasked. Check 18 compares the run: each start states the run nonce it drew on
+  `RangesRestated`, `SplitLineage` holds the run each term's leader took office in, and a split's
+  right half has to lie in a block granted to that run, not only that node; a leader with no run
+  stated is the clause's own violation. `IdBlockResumed` on the sharded sweep is caught by check 18
+  on 61 of 100 and 8 of the gate's 20 (42 and 4 before), 28 and 6 of them by the run's words; on the
+  node sweep fold by fold on 85 of 100, 40 by the run's. D-092's retry has to take effect: an asked
+  asker's answer must come with its split applied, or be a `KeyOutsideSpan` the trace shows true
+  because another split of the range left the key outside (`Report::split_fate`), read on the
+  asker's own clock (`RunHeader::node_time`, new). Both readings came from the correct sweep's first
+  ten thousand under this check, 19 seeds failed by the check's defects: 17 by comparing the asker's
+  skewed clock with the records' global time (seed 1248 pinned), 2 by a split another split
+  superseded (seed 1032 pinned). The pair is `RefusedAfterRefill` (range bit 11, an instrument), a
+  node that refuses every split `NotLive` once its refill lands: 7 of 1 000 seeds caught, each passed
+  by the old reading, asserted at the thousand (D-061), seed 992's pin under it at every tier.
+  `RefillNotResent` is unchanged, 32 of 100 and 8 of 20, all with no answer. The correct sharded
+  sweep passes 10 000 seeds, 0 fail, its shapes' figures D-131's to the seed, so no schedule moved;
+  the correct node sweep passes its 1 000. #254, merged through the integration's 8f9b146, reached `main`
+  with #259 at 7d18b03 (2026-11-16).
+- Branch `phase-3-stage-c-meta-reorder` (2026-11-14), off 0d67f99 (S11's tip, #228, carrying #226),
+  **PROPOSED D-135, #162's S12.** `Fault::MetaReorder` on `sim/shard.rs`, stream `meta-reorder`, one
+  on every seed that draws a shape, in the first half of the faults: a range that can split twice, led
+  off the meta range's leader's node, is split with its leader's link to that node blocked one way for
+  `META_REORDER_HOLD` (700 ms, measured: the second split's update applies at median 366 ms, 298 of
+  383 within it at a thousand seeds); its left half's lead goes to the third node, which splits it
+  again over an open link, so the first split's update reaches meta after the second's. Fired on 482
+  and reordered meta on 293 of 1 000 seeds, both asserted at every tier; the correct system passes
+  10 000 seeds under it. `MetaOverwritesByArrival`
+  under it: check 16 on 351 of 1 000 (68 before), on every reordered seed, now asserted at every tier;
+  the meta convergence bound on 29 of 1 000 (12 before), asserted over the thousand. A fold-by-fold row
+  for check 16 on the sharded sweep's trace, 30 of 100. Pins: the plain schedule's fifteen did not
+  move; seed 16725 still reaches its situation; 707, 5620, 992 and 18925 run `Schedule::shaped`, the
+  schedule they were found on, with their situations asserted absent from the sweep's. After #240's
+  review: seed 18925's absence names its own situation (it named 992's, false on either schedule),
+  and each of the four asserts its predicate true on its shaped run first; the hold's effect is
+  asserted over the thousand, a first's update after the second's on more than half the seeds meta
+  applied the second's on (293 of 383; with the block taken out 3 of 38 at the hundred and 19 of 396
+  at the thousand, where it fails); the reordered seeds are printed as well as counted. D-135 §9 asks
+  the owner about both. After the second review: 18925's predicate also asks for the arm's asker's
+  retry after its first `NoRangeId`, and D-135 §2's estimates are this tree's measures.
+
+- Branch `phase-3-stage-c-snapshot-current-last-check` (2026-11-14), off 0d67f99 (S11's tip, #228,
+  carrying #226), **PROPOSED D-118, #126 and #167**: the inbox carries the `net` task's receipt
+  stamp, the node's restatement restates each record's `taken`, and `SnapshotWithoutCurrentLast` is
+  caught on the node by state machine safety on 19 of 1 000 seeds (1.9 %, asserted from the
+  thousand), with the correct node green at 1 000 and seeds 91 and 358 pinned. Four readers that
+  counted `taken: true` as a take read `snapshot_takes_of` now, so a restated take is not counted.
+  The review (2026-11-15): the correct node at 10 000 is the nightly's and has not run on the tip,
+  so #167 closes only once it is green; `halves_installed` was a fifth reader of `taken: false` the
+  entry left out, now named there and its documentation corrected.
+- Branch `phase-3-stage-c-routing-print-utf8` (2026-11-14), off 0d67f99 (S11's tip, #228 with #226),
+  **PROPOSED D-124**, Closes #168. A routing variant's first-violation print cut its verdict at byte
+  200 and could panic inside a `§` or a `—`, failing the variant's test on a print, not on a check; it
+  now cuts at 200 characters with `head`, through `first_violation`. Its unit test builds the three
+  verdicts that put byte 200 inside either character and panics on the old cut (plant M1); a byte cut
+  moved back to a boundary fails it too (M2). One `node` row in the nightly's shard 4. Nothing else
+  moves.
+- Branch `phase-3-stage-c-commit-majority-birth` (2026-11-14), off 0d67f99 (S11's tip, #228),
+  **PROPOSED D-125** (footer stays D-133), Closes #105: `Checker::note_group` takes a group's
+  first configuration from its first `RangeCreated` that names voters, falling back on `initial`,
+  so a creation by a node outside the configuration is no birth. Latent on this tree, since no
+  creation names no voters; three unit tests over hand-built records in both orders, each seen to
+  fail under the old reading, and a fourth, after review, that a later creation naming other
+  voters does not replace the birth, seen to fail under a plant that takes the last. The sharded
+  sweep at 10 000 seeds fails none. Found beside it and
+  filed as #235: an install on the node traces no `RaftConfig` for the configuration it puts in
+  force.
+- Branch `phase-3-stage-c-timers-abandoned-hold` (2026-11-14), off 0d67f99 (S11's tip, #228),
+  **PROPOSED D-134**, Closes #227: the timer check exempted a live install's hold only where it
+  ended in a switch, so a hold the node let go with no switch was measured as a running core (seed
+  16725 of the sharded sweep). The node now traces that release, `RaftSnapshotReleased`, decided at
+  the install's decision, and the replay holds the replica from the one to the other and resets its
+  clock at the release, so a released replica must still campaign within its bound. Hand-built
+  pair in `sim/raft.rs`; seed 16725's pin asserts `check()` beside its mechanism. No bound moved.
+- Branch `phase-3-stage-c-workload-shapes` (2026-11-09), off aa5e46c (#224's tip), **PROPOSED D-131,
+  #162's S11.** The workload's shapes on `sim/shard.rs`, each drawn from the seed: a split under a
+  pending right-half write burst or pending right-half gets (`Load::WriteBurst`, `Load::ReadBurst`),
+  a split while a client's cache names the parent (`Load::StaleCache`), a restart then a split from
+  that node (`Fault::SplitFromRestarted`), and any split with load (`Load::Clients`). Each is shown
+  reached on the correct system's trace and printed (ten thousand seeds: 4 873, 3 785, 4 242,
+  3 673 and 9 947), and asserted at every tier; `Schedule::plain` is the schedule from before it, one
+  seed in eight, and what every pin found on it runs, byte-identical. New variant
+  `ReadCheckAtReceiptOnly` (bit 10), caught by check 9 at serving on 57 of 100 seeds. The re-homed
+  variants fail for their named reasons at measured rates: `TrustStaleDescriptor` by check 9 on 100 of
+  100 and linearizability on 28 of 1 000, `ApplyIgnoresSpan` by check 9 on 81 of 100 and check 10 on
+  72 of 100, `IdBlockResumed` by check 18 on 42 of 100, `ClientIgnoresMismatch` by check 17 on 99 of
+  100. Seed 707 was a defect of the log view (a replica's creation forgets the store it replaced),
+  which moved seed 3870's variant catch to leader completeness; seed 992 a defect of the asker (asks
+  anew after a silence behind `NoRangeId`). Seed 5620 was a correct-system data loss, an install's
+  switch replacing the span the plan hosted before a split applied: D-132 fixes it, merged here, and
+  the seed is pinned on the shaped schedule. The review found two more past the nightly's range, both
+  of the harness: seed 16725, the stale-cache writer re-asking a write after a silence so that it
+  applied twice and linearizability failed (a write now gets one try, as the sweep's own client does;
+  pinned on the write asked once and its entry applied once), and seed 18925, an asker whose tries
+  went on `NotLeader` bounces before its first `NoRangeId`, which D-092's check read as no answer (its
+  first `NoRangeId` now starts the count again, the bound unchanged; pinned). With the writer fixed,
+  seed 16725 fails `timers` instead: a core held for an install that ended with no switch, which the
+  replay's exemption does not cover, left named in D-131 and not changed here. Owner questions in
+  D-131. Merged as #228 at c5cd18d (2026-11-14).
+- Branch `phase-3-stage-c-install-span-at-switch` (2026-11-09), off aa5e46c, PROPOSED **D-132**
+  (footer D-133), merged locally into S11's branch above, Closes #215: **a correct-server data loss, an install
+  replacing a span overlapping a right half the node already holds**, by two routes D-128 left
+  open, a second stream's copy of configuration's span and a split applied through the log while
+  a stream completes (seed 5620 of S11's sweep). An initialised replica's switch now replaces the
+  host's descriptor's span, read after `open_span_source`, where seed 5620's split had landed and
+  a read at the old place would have missed it, and the store is asked again there, so a snapshot
+  at or below an entry applied meanwhile answers installed and is not switched. `Install::spans` is
+  a copy the correct switch no longer reads, and `InstallWrongRangesSpans`'s doc says so. The pair
+  is `InstallReplacesCopiedSpan` (node bit 51), caught by check 8's install clause on two directed
+  tests through the task and on seed 5620's pin, which fails under the variant with the original
+  words. On a scratch copy of S11's branch the fix passes its 10 000 seeds. Not closed, named in
+  D-132 §5 and tracked by #225: a split's apply landing after the install is numbered, which seed
+  13283 of S11's sweep reaches, past the nightly's range, with and without this fix; the switch
+  removes the right half's keys and the store goes back from 168 to the snapshot's 167. #215's
+  related window is unchanged and also #225's: a directed run removes the right half's key, and no
+  sweep has reached this order. (D-133 has closed the first since, and D-220 the second.)
+- Branch `phase-3-stage-c-right-half-quarantine` (2026-11-09), off 91a1946, the merge of the eight
+  open Stage C PRs, **D-130**, the owner's ruling on #175 and Closes #223: a replica of a right half
+  that a split's apply makes on a quarantined replica of its parent takes the quarantine, durable
+  in the split's batch and stated `RaftReseeded` and `RaftRecovered { quarantined }` at its creation,
+  and a restart restates it. Seeds 3870 and 5303, which lost committed entries, pass, and are pinned
+  on the mechanism against `SplitLeavesQuarantineBehind` (bit 50) at every tier. At 10 000 seeds on
+  the correct server: 0 fail, 4 883 replicas quarantined at a split's apply, 207 of them needed
+  and 4 676 (95.8 %) not; right halves with no possible majority 909 against the base's 425, 464
+  of them attributable. Seed 41 has two stores refused; seed 463 carries D-113's (b) where 986 did;
+  D-117's directed run now reaches a take only under the variant, and the correct node's absence
+  is asserted beside it. The meta convergence bound's exception is unchanged, and no correct seed
+  fails it. Not built: a leader-carried bound as the possible narrowing, and the crash inside
+  `reseed()`'s marking loop, unforced. Its adversarial review found nothing blocking and four notes,
+  folded in: why the store's flag cannot go stale, seeds 4148 and 7113 stated at the restart, why
+  seeds 128 and 643 are absent, and seed 9's pin on a chain of right halves. The PRs it was built on
+  have merged to `main` with an identical tree to its base, and the branch is pushed.
+- Branch `phase-3-stage-c-shard-sim-rest` (2026-11-09), on #198 and #200, PROPOSED D-113 §5 to
+  §11, **the rest of #162's S10**, after #188 merged at 08f0c62 unfinished: the write bound per
+  range the run ended with (the same constant and every key still asked, asserted per seed; each
+  final range is read from its first call in the history, so D-076's reading from the heal is kept
+  beside it, worst 994 ms at 10 000 seeds against 2 s; it reads the history, so #197 and #158 stand),
+  the meta convergence bound (worst 1.099 s against 2 s at 10 000 seeds), refusals by loss (#45), D-092's measurement (eight and two kept), the node
+  scenarios in `sim/tests/parallel.rs`, the pairs on this sweep and the first Phase 3 pins. At
+  1 000 seeds, 0 fail. **At 10 000 the correct system still failed two seeds, 3870 and 5303 (D-113 §11),**
+  #175 (one refused node, a committed entry lost), whose fix the owner ruled lands in its own PR after
+  the PRs now open, and D-130 is that PR. 2272 and 7949, a right half with no possible majority (one refused node and one
+  placeholder, which grants no vote), pass: the owner's ruling of 2026-11-09 (#220, D-113 §6) excuses
+  exactly that shape from the meta convergence bound and from nothing else, 18 of 23 283
+  descriptors, and the sweep prints which. The bound's constant and the majority rule are unchanged. Check 8's
+  right-half clause trips on 9 of the 1 000, each D-107's mechanism. R's keys agree on the eight
+  where R arrives; on seed 281 R never arrives and `k12`'s latest acknowledged write was applied only
+  on a refused node.
+- Branch `phase-3-stage-c-refuse-unconfirmable-reads` (2026-11-06), off `main` at de9f4d7, PR #198,
+  PROPOSED **D-129**, the owner's ruling on S10's finding (b): a leader refuses reads it can never
+  confirm and drops the pending ones, and `READS_OUTSTANDING` stays 38. Per follower, the latest
+  answer echoed 0; a silent follower counts as able and a refused one as unable (D-129 says why). The
+  pair is `Variant::UnconfirmableReadKept` on `reseed::run_unconfirmable_reads`, caught by the bound on
+  every seed. No pinned hash moved; the one-group sweep's schedules moved on 13 % of seeds. Seeds 128
+  and 643 of S10's scenario clear the bound; 128 lands in S10's own finding (c). The relaxed read rule
+  and leader-side read expiry are left as questions. **#198's review** (D-129's "#198's review"): B1,
+  a completed install now looks at the side too, so the able window is traced in both directions,
+  pinned on `sides()` in `a_new_incarnation_forgets_what_the_old_store_said`; `adopt` needs no such
+  call and the entry says why; N2's counterfactual revert and figure written into the stalled run's
+  own doc rather than built as a core variant; N6's three `ananke-shard` doc comments amended, since a
+  *leading* core now refuses reads at the step as well. No behaviour and no figure moved. N1, N3, N4
+  and N5 are the owner's issues.
+- **S10, `sim/shard.rs` (D-113, PR #188), merged 2026-11-07** as `1d3f0a0`, with #191 at
+  `8a4cdad`. Five nodes, three bootstrap nodes writing ranges 0, 1 and 2 (range 2 over
+  `[k, l)`), nodes 4 and 5 holding nothing (asserted per seed); the driver on stream `shard`
+  (splits of current spans, halves included, and leadership transfers); four clients over
+  `k00`–`k15` through `raft::client_over` (no schedule of `sim/raft.rs` moves); Phase 2's
+  network, clock and disk faults with bit rot at 0.02; the raft sweep's checks over the trace.
+  At 1 000 seeds 21 seeds failed the correct system, and the three causes were each real:
+  **7 linearizability failures from a server bug**, the data loss D-128 fixes on this branch
+  (151 of 1 000 seeds lost data that way); **2 seeds tripping `READS_OUTSTANDING`** on a leader
+  whose two followers are quarantined, the owner's 2026-11-06 ruling, built as D-129 (#198,
+  open); and 12 seeds tripping a check defect of the slice's own (the write bound with #178's
+  refusal reading, D-113 §3, open).
+  It was merged before either fix landed, so `main` is red from 2026-11-07: its CI and the
+  nightlies of 11-07 and 11-08 fail `every_seed_passes_on_the_correct_sharded_sweep` on seed 41,
+  ~187 of each 10 000-seed shard. This branch is what returns it to green.
+- Branch `phase-3-stage-c-reseed-install-span` (2026-11-06), off `main` at de9f4d7, PROPOSED
+  D-128, **a correct-server data loss S10 found** (D-113, #188). A re-seeded user range has no
+  descriptor, so its plan held configuration's span, and its install replaced that, removing
+  the keys of any right half that came back first through its placeholder. The switch now
+  replaces its Raft interval and the snapshot's span, and the task re-hosts it there (amends
+  D-107 §4). The creation's read-back traces its state, over the streamed span. Check 8 has an
+  install clause, reading the engine's `SpanInstalled`, and `InstallReplacesHostedSpan` (node
+  bit 49) keeps the bug beside the fix. `reseed::run_after_split` writes right-half keys and
+  reads them back off the disk: 66 of 200 seeds lost them before, none now. S10's seven seeds
+  are green on a scratch copy of its scenario, which is not committed here. #199, a re-seeded
+  range that came back by log replay and refuses its next split, is the same family and not
+  covered: it holds no descriptor whichever way this switch goes, 40 of 40 on its probe.
+- Branch `phase-3-stage-c-reseed-engine-dir` (2026-11-06), off `main` at de9f4d7, PROPOSED
+  D-117, **#176: the start that re-seeded runs its tasks on the directory the re-seed
+  built**. `reseed` returns the fresh engine's configuration and `run()` rebinds `engine`,
+  so the `apply` task's takes, the `snapshot` task's staging and its two sweeps no longer
+  write into the refused directory until the next start (D-041). `run_after_split` audits
+  the refused directory recursively before `x`'s restart and at the end, both with `x`
+  down: before the fix it changed on 200 of 200 seeds, two staging directories staged,
+  synced and cleared there; after, on none, and both streams staged in `/node-g1`. The pair is
+  `TasksOnTheRefusedDir` (bit 25, Q15's sixth), caught on 200 of 200. #192's review added a
+  clause for each consumer that had none: the fresh staging directories are empty at the end
+  (the `snapshot` task), and `run_split_after_reseed`, a split of P's left half that `x` leads,
+  takes and sweeps in the fresh directory (the `apply` task). The re-seed shape's own
+  top-level-only audit is #190; a split of a range the log rebuilt fails on `main`, #199.
+- Branch `phase-3-stage-c-reseed-after-split-review` (2026-11-06), off `main` at de9f4d7,
+  **#187's review fixes** (PROPOSED D-115). #187 merged at 2d9e8ad before them and closed
+  #172: a re-seed after a split creates P by an install at the split's generation over its
+  left half, check 7 holds it at its floor, and the creation's generation put back fails the
+  run on 200 of 200 at the cap. These fixes ask that clause inside D-109's test on the same
+  runs, drop the duplicate sweep and its row, re-weigh D-109's row, and rest the run's cap on
+  its own figures (0.17 to 0.21 cpu s a seed; a whole nightly shard at ten thousand), which
+  is PROPOSED and the owner's. D-115 is corrected in place, each correction marked.
+- Branch `phase-3-stage-c-created-twice-fold` (2026-11-01, merged with `main` at de9f4d7 on
+  2026-11-06), off `main` at b1da6ec, PROPOSED D-116 (footer D-117), **#181: check 8's
+  created-twice clause**. A `RangeCreated` of a range on a node whose check-8 spans already
+  hold it is a violation, whatever made either creation: §5's "the apply asserts" that R is
+  not "already initialised here", asked of the trace instead of failing the node, so it no
+  longer hides check 18's reused id. `Fold::CreatedTwice`, in the checker's verdict after
+  the overlap clause. The correct system trips it on none of 1 000 seeds of the node
+  sweep, `sim/split.rs` (i) and (ii), the membership scenario on the node, the re-seed
+  shapes and `sim/install.rs`. Its tripping variant under the equivalence test is
+  `IdBlockResumed` on the node sweep: 14 of 20, 71 of 100 and 630 of 1 000, the same seeds
+  as check 18's range-id clause, asserted at every tier. Seed 219 under
+  `SnapshotOverlapsReplica` is pinned: the clause trips at node 3's install's creation of
+  62 after its split's, 16 ms before Raft's state machine safety. The clause found a false
+  creation, fixed here: an install onto an empty replica that holds a descriptor (a re-seed's
+  system range, or a bootstrap's replica that has applied nothing) was traced as created, on
+  about 7 % of S10's correct seeds; 0 of 1 000 there with the fix, with the 21 seeds D-113
+  lists failing as before. `split::run_cut_from_the_start` is its directed run. Every figure
+  reproduces on the merged tree (D-116 §10).
+- Branch `phase-3-stage-c-quorum-root-hold` (2026-11-06), off `main` at de9f4d7, PROPOSED D-119
+  (footer D-120), **#143**: the sharded quorum scenario asks its hold of ranges 0 and 1 too, and
+  the keeper's commit there where the run gave it an entry. `Variant::ReseededRootReplicaVotes`
+  and `ReseededMetaReplicaVotes` are caught on 4 578 and 4 651 of 10 000, the correct node 0 of
+  10 000. The wait moves the cut on about a third of the seeds and seed 2994's pin to the vote
+  without its harm, with D-101's split now 3 338 / 6 662 / 0.
 - Branch `phase-3-stage-c-overlap-rule-review` (2026-11-01), off `main` at 5e05942, **#180's
   review fixes** (PROPOSED D-110 §11): #180 merged at 820b9c5 before them. Three commits,
   each gated: B1 and N2, the fresh take read by generation as a free function, with a unit

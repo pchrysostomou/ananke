@@ -1,6 +1,8 @@
 //! The protocol's vocabulary (RAFT.md §3): terms, indices, servers, entries and
 //! configurations.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 
 /// A term, counting from 1; 0 is "no term yet".
@@ -21,7 +23,9 @@ impl std::fmt::Display for ServerId {
 /// What an entry carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
-    /// A leader's first entry of its term: nothing to apply, something to commit.
+    /// A leader's first entry of its term, or the entry a leader appends as it
+    /// accepts a membership change with learners, their first catch-up round's
+    /// target (D-196): nothing to apply, something to commit.
     Noop,
     /// A state machine command, opaque to the protocol.
     Command(Bytes),
@@ -59,6 +63,15 @@ impl Payload {
                 for server in &config.learners {
                     feed(&server.0.to_le_bytes());
                 }
+                // D-223: a configuration without an address keeps the hash it had.
+                if !config.addresses.is_empty() {
+                    feed(&[4]);
+                    for (server, address) in &config.addresses {
+                        feed(&server.0.to_le_bytes());
+                        feed(&(address.len() as u64).to_le_bytes());
+                        feed(address);
+                    }
+                }
             }
         }
         hash
@@ -86,6 +99,12 @@ pub struct Configuration {
     pub new_voters: Option<Vec<ServerId>>,
     /// Non-voting members catching up.
     pub learners: Vec<ServerId>,
+    /// Where the voters are that the leader of the change had to be told of, in a form
+    /// that the protocol does not read. They are in the entry, so they are wherever the
+    /// configuration is: in the log, in the configuration record and in every snapshot.
+    /// Empty in a group whose servers all know each other from the start.
+    // D-223: a configuration carries its voters' addresses.
+    pub addresses: BTreeMap<ServerId, Bytes>,
 }
 
 impl Configuration {
@@ -94,8 +113,7 @@ impl Configuration {
     pub fn of(voters: &[ServerId]) -> Self {
         Self {
             voters: voters.to_vec(),
-            new_voters: None,
-            learners: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -134,5 +152,19 @@ impl Configuration {
                 .new_voters
                 .as_ref()
                 .is_some_and(|new| new.contains(&server))
+    }
+
+    /// This configuration with those of `known`'s addresses that are its voters'. An
+    /// address that `known` does not have is left out, and so is one of a server that no
+    /// longer votes.
+    // D-223: a configuration carries its voters' addresses.
+    #[must_use]
+    pub fn with_addresses(mut self, known: &BTreeMap<ServerId, Bytes>) -> Self {
+        self.addresses = known
+            .iter()
+            .filter(|(server, _)| self.is_voter(**server))
+            .map(|(server, address)| (*server, address.clone()))
+            .collect();
+        self
     }
 }

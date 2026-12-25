@@ -247,6 +247,19 @@ pub struct Identity {
     pub last_index: Index,
     /// That entry's term.
     pub last_term: Term,
+    /// The mark of the take that the stream is of
+    /// ([`take_mark`](ananke_raft::message::take_mark)), or 0 where nothing says it.
+    // D-226: a stream is known by its take as well.
+    pub take: u32,
+}
+
+impl Identity {
+    /// What an answer to this stream echoes of it.
+    // D-226: a stream is known by its take as well.
+    #[must_use]
+    pub const fn echoed(&self) -> (Index, Term, u32) {
+        (self.last_index, self.last_term, self.take)
+    }
 }
 
 impl fmt::Display for Identity {
@@ -310,7 +323,8 @@ pub enum Landing {
     // because nothing here carries the chunk's offset and so nothing can tell a chunk
     // that starts the new stream from one in the middle of it (snapshot.rs:1018-1027).
     Restarted {
-        /// The staging directory, started over and holding nothing.
+        /// The staging directory, which the node empties: here, or where the next assembly in
+        /// it begins, if that fails ([`Snapshots::begins`]).
         dir: PathBuf,
         /// What the assembly has staged now: none of it. The sender's next chunk is
         /// the new stream's first byte.
@@ -377,8 +391,12 @@ pub struct Install {
     pub at: Identity,
     /// The staging directory the tables are taken from.
     pub source: PathBuf,
-    /// The range's key intervals, sorted and disjoint: its Raft state under tenant 0
-    /// and its user keys under tenant 2 (D-066, D-068).
+    /// The range's key intervals as the plan hosts them at the stream's last chunk, sorted
+    /// and disjoint: its Raft state under tenant 0 and its user keys under tenant 2 (D-066,
+    /// D-068). A copy, and the correct node's switch reads it nowhere: a replica the node
+    /// holds a descriptor of replaces that descriptor's span as the host holds it at the
+    /// switch, and one with none the snapshot's (`install::switched_spans`, D-128,
+    /// D-132). `InstallReplacesCopiedSpan` reads it.
     pub spans: Vec<KeyRange<Bytes>>,
     /// Whether the range's repair — term, vote, applied index, snapshot record, log
     /// tail, configuration, quarantine and incarnation, with tombstones for the log
@@ -437,6 +455,11 @@ pub struct Streams {
     /// Chunks refused because the node does not host the range they name. Nothing was
     /// written and no slot was taken for any of them.
     pub unhosted: usize,
+    /// Frames the task dropped because the node holds no route to the peer at their other
+    /// end (D-159): a chunk it could not have answered, for which nothing was written and
+    /// no slot was taken (SHARD.md §5; D-180), or a chunk of a stream of its own.
+    // D-180
+    pub unrouted: usize,
     /// Assemblies displaced by a chunk of the same range from a sender at a higher
     /// term: the slot of a leader that range's own Raft has superseded.
     pub displaced: usize,
@@ -445,6 +468,22 @@ pub struct Streams {
     pub duplicates: usize,
     /// `RaftAdopted` events. One per fresh directory, none per install.
     pub adoptions: usize,
+}
+
+impl Landing {
+    /// The directory that the chunk is to be staged into, where it is to be staged at all.
+    // D-226: an assembly begins with an empty directory.
+    #[must_use]
+    pub fn stages_into(&self) -> Option<&Path> {
+        match self {
+            Self::Staged { dir, .. } => Some(dir),
+            Self::Complete(install) => Some(&install.source),
+            Self::Restarted { .. }
+            | Self::Waiting { .. }
+            | Self::NotHosted
+            | Self::Installed { .. } => None,
+        }
+    }
 }
 
 /// One assembly: one (range, sender)'s staging directory and what it holds.
@@ -459,11 +498,25 @@ pub struct Streams {
 struct Assembly {
     from: Option<ServerId>,
     at: Option<Identity>,
+    /// The term of the last chunk that came for this slot: the term of the leader that holds
+    /// it. It outlives a start-over, since the leader keeps the slot then with nothing staged.
+    // D-226: a slot remembers the term of its leader.
+    term: Option<Term>,
     staged: usize,
     /// The identity this assembly has already completed an install for, until the
     /// node [`finish`](Snapshots::finish)es it. A last chunk whose answer was lost is
     /// resent (RAFT.md:200-202), and the resend must not install a second time.
     complete: Option<Identity>,
+}
+
+impl Assembly {
+    /// Back to where no chunk has landed, in the slot of the same leader.
+    fn start_over(&mut self) {
+        *self = Self {
+            term: self.term,
+            ..Self::default()
+        };
+    }
 }
 
 /// One stream being sent to one follower of one range.
@@ -606,6 +659,27 @@ impl Snapshots {
         self.hosted.insert(range, spans);
     }
 
+    /// The spans the plan hosts `range` at, which an install of it copies at its stream's
+    /// last chunk.
+    // D-128: what a test of the install's re-host reads.
+    #[must_use]
+    pub fn hosted_at(&self, range: RangeId) -> Option<&[KeyRange<Bytes>]> {
+        self.hosted.get(&range).map(Vec::as_slice)
+    }
+
+    pub(crate) fn forget(&mut self, range: RangeId) {
+        self.hosted.remove(&range);
+        self.sending.retain(|&(r, _), _| r != range);
+        self.receiving.retain(|&(r, _), _| r != range);
+        self.waiting.retain(|&(r, _)| r != range);
+    }
+
+    /// Counts a frame the task dropped for want of a route ([`Streams::unrouted`]).
+    // D-180
+    pub fn count_unrouted(&mut self) {
+        self.meters.unrouted += 1;
+    }
+
     /// What the task is carrying.
     #[must_use]
     pub fn meters(&self) -> Streams {
@@ -648,7 +722,10 @@ impl Snapshots {
     }
 
     /// What a sweep of `range` deletes, given every name in the engine directory and
-    /// the (index, take) pairs `range`'s own snapshot record pins.
+    /// the (index, take) pairs to keep. Those are the version that `range`'s own snapshot
+    /// record names and, while that record is a take's, the ones from the take that the sweep
+    /// runs behind, or from an install after that take (D-217). They are also the versions that
+    /// the range's streams read and that a wait of its will read (D-043, D-110).
     ///
     /// A range sweeps its own versions and nothing else. Today's sweep deletes every
     /// unpinned version directory (snapshot.rs:193-228), which on a node is every
@@ -732,10 +809,15 @@ impl Snapshots {
         staging_name(range, self.me)
     }
 
-    /// Whether a stream to this (range, follower) is running, at this identity.
+    /// Whether a stream to this (range, follower) is running at this identity, of this
+    /// take or of another: a stream stays with the take it opened (D-043), and a newer take
+    /// at its index is no reason for a second stream beside it (PROPOSED D-086, D-226).
     #[must_use]
     pub fn is_streaming(&self, range: RangeId, to: ServerId, at: Identity) -> bool {
-        self.sending.get(&(range, to)).is_some_and(|s| s.at == at)
+        self.sending.get(&(range, to)).is_some_and(|running| {
+            let take = at.take;
+            Identity { take, ..running.at } == at
+        })
     }
 
     /// Ends the stream to this (range, follower).
@@ -848,6 +930,7 @@ impl Snapshots {
             .variants
             .contains(NodeVariant::InstallsADuplicateLastChunk);
         let assembly = self.receiving.get_mut(&key).expect("admitted");
+        assembly.term = Some(at.term);
         let fresh = assembly.at.is_none();
         let restarted = !fresh && (assembly.from != Some(from) || assembly.at != Some(at));
         if !restarted && assembly.complete == Some(at) && !installs_duplicates {
@@ -872,7 +955,7 @@ impl Snapshots {
             // included: the sender is asked for the stream from its first byte, and
             // the assembly is as it was before any chunk landed. Keeping the chunk
             // would need its offset, which nothing here carries.
-            *assembly = Assembly::default();
+            assembly.start_over();
         } else {
             assembly.staged = if restarted {
                 bytes
@@ -905,8 +988,9 @@ impl Snapshots {
                 // The variant: the install carries the node's first hosted range's
                 // spans instead of the completed range's, which on a node whose ranges
                 // are a `BTreeMap` is its lowest range id. `Engine::install_spans`
-                // removes every key of the spans it is given (D-068), so a re-seed of
-                // r4 would delete r1's Raft state and user keys while r1 is running.
+                // removes every key of the spans it is given (D-068), so a switch that
+                // replaced this copy would delete r1's Raft state and user keys while r1
+                // is running. The correct switch does not read it (`Install::spans`).
                 spans = self.hosted.values().next().cloned().expect("hosted");
             }
             self.meters.installs += 1;
@@ -927,6 +1011,29 @@ impl Snapshots {
             }));
         }
         Landing::Staged { dir, staged }
+    }
+
+    /// Whether the next chunk of (range, `from`) begins an assembly: this task has staged
+    /// nothing of the stream. What lies in [`staging`](Self::staging) then is of a stream that
+    /// the task no longer holds, and nobody can say of which: a restart of the node forgets the
+    /// streams and leaves their files. So the node empties the directory before it stages the
+    /// chunk, unless it knows that nothing lies there.
+    // D-226: an assembly begins with an empty directory.
+    #[must_use]
+    pub fn begins(&self, range: RangeId, from: ServerId) -> bool {
+        self.receiving
+            .get(&self.key(range, from))
+            .is_none_or(|assembly| assembly.at.is_none())
+    }
+
+    /// Puts the assembly of (range, `from`) back to where no chunk has landed, in the slot
+    /// that it has: the chunk that was to begin it was not staged.
+    // D-226: an assembly begins with an empty directory.
+    pub(crate) fn not_begun(&mut self, range: RangeId, from: ServerId) {
+        let key = self.key(range, from);
+        if let Some(assembly) = self.receiving.get_mut(&key) {
+            assembly.start_over();
+        }
     }
 
     /// Ends the assembly for this (range, sender) — its install switched, or its
@@ -1061,13 +1168,22 @@ impl Snapshots {
     /// The assembly of `key`'s range whose identity a chunk at `at` supersedes: one
     /// held by another sender at a strictly lower term. `None` when there is no such
     /// assembly, which is every case where the cap is doing its job.
+    ///
+    /// An assembly that started over has nothing staged and holds its slot all the same, so
+    /// the term is the slot's. The node of before asked what was staged: such a slot gave way
+    /// to nobody, and a leader that was gone held it for good.
+    // D-226: a slot remembers the term of its leader.
     fn superseded(&self, key: (RangeId, ServerId), at: Identity) -> Option<(RangeId, ServerId)> {
+        let as_before = self.variants.contains(NodeVariant::StreamOfNoTake);
         self.receiving
             .iter()
             .find(|((range, from), assembly)| {
-                *range == key.0
-                    && *from != key.1
-                    && assembly.at.is_some_and(|held| held.term < at.term)
+                let term = if as_before {
+                    assembly.at.map(|staged| staged.term)
+                } else {
+                    assembly.term
+                };
+                *range == key.0 && *from != key.1 && term.is_some_and(|held| held < at.term)
             })
             .map(|(held, _)| *held)
     }
@@ -1102,11 +1218,13 @@ mod tests {
         term: 4,
         last_index: 9,
         last_term: 3,
+        take: 0,
     };
     const LATER: Identity = Identity {
         term: 5,
         last_index: 12,
         last_term: 5,
+        take: 0,
     };
 
     /// The node these checks run on: not one of the peers it streams to or from, so a
@@ -1500,6 +1618,13 @@ mod tests {
         // And it is only running where one is: not at another identity, not to a
         // follower nothing was started to, and not after the stream ends.
         assert!(!correct.is_streaming(R1, S3, LATER), "another identity");
+        // D-226: a stream stays with the take it opened, and a newer take of its snapshot is
+        // no reason for a second stream beside it.
+        let anew = Identity { take: 1, ..AT };
+        assert!(
+            correct.is_streaming(R1, S3, anew),
+            "the snapshot taken anew"
+        );
         assert!(!correct.is_streaming(R2, S3, AT), "no stream to R2's S3");
         correct.sent(R1, S3);
         assert!(!correct.is_streaming(R1, S3, AT), "the stream ended");

@@ -20,8 +20,16 @@
 //! not resend a write: the entry may yet commit, and a second copy would be a second
 //! write. It abandons the operation as pending (RAFT.md §4) and continues as a new
 //! process. Exactly-once retries need client sessions (thesis §6.3), which are
-//! deferred (issue #21). A write answered `RangeMismatch` did not take effect, and is
-//! sent again under a fresh sequence number (SHARD.md §3, Q10).
+//! deferred (issue #21). A delivery of a write that a replica answered `RangeMismatch`
+//! did not take effect, and the write is sent again under a fresh sequence number
+//! (SHARD.md §3), unless a node with no replica of the range had refused it before, when
+//! it waits as below; another delivery of it may have taken effect (Q10, issue #327). One
+//! a node with no replica of the range answered so did not take effect either. The write
+//! is then sent again, under the same number and to the same range only, if every send of
+//! that number so far was refused by such a node. Otherwise it sends nothing more, waits
+//! out its deadline for its outcome, and is abandoned as pending if none comes. With
+//! nothing to wait for, it is abandoned at once when the key has moved to another range or
+//! every server has refused it (D-195).
 
 use std::io;
 
@@ -63,11 +71,13 @@ pub enum Reply {
     },
     /// The key is not the named range's to serve here (SHARD.md §3): refused at
     /// receipt, at a read's serving or at apply, and never taken effect.
-    // PROPOSED(D-097): `RangeMismatch` beside `NotLeader` (SHARD.md §11, raft 5).
+    // D-097: `RangeMismatch` beside `NotLeader` (SHARD.md §11, raft 5).
     RangeMismatch {
         /// The descriptors the node holds whose span contains the key, each encoded
-        /// by the range layer (`ananke_shard::descriptor::RangeDescriptor`); empty
-        /// when it holds none, which tells the client to look the key up again.
+        /// by the range layer (`ananke_shard::descriptor::RangeDescriptor`): a
+        /// replica's own first. A node with no replica of the range carries none of
+        /// the range's own, and often nothing; what the client does then is the module
+        /// doc's rule (D-195).
         descriptors: Vec<Bytes>,
     },
 }
@@ -291,6 +301,12 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             Command::Lookup { .. } => "lookup",
             Command::Refill { .. } => "refill",
             Command::Split { .. } => "split",
+            Command::AddNode { .. } => "add-node",
+            Command::RemoveNode { .. } => "remove-node",
+            Command::LookupNode { .. } => "lookup-node",
+            Command::DescribeRange => "describe-range",
+            Command::ProbeReplica => "probe-replica",
+            Command::MoveReplica { .. } => "move-replica",
         };
         let mut fields = vec![
             ("type", Json::str("client.request")),
@@ -299,6 +315,22 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             ("op", Json::str(op)),
         ];
         match &request.command {
+            Command::AddNode { node, address } | Command::RemoveNode { node, address } => {
+                fields.push(("node", int(*node)));
+                fields.push(("address", text(address)));
+            }
+            Command::MoveReplica {
+                generation,
+                from,
+                to,
+            } => {
+                fields.extend([
+                    ("generation", int(*generation)),
+                    ("from", int(*from)),
+                    ("to", int(*to)),
+                ]);
+            }
+            Command::LookupNode { node } => fields.push(("node", int(*node))),
             Command::Transfer { to } => fields.push(("to", int(*to))),
             Command::MetaUpdate { descriptors } => {
                 fields.push(("descriptors", int(descriptors.len() as u64)));

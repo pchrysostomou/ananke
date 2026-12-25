@@ -20,7 +20,7 @@ use crate::range::RangeId;
 
 /// The generation a bootstrap writes every range at (SHARD.md §2): the first, which
 /// every split, merge and configuration change of the range then raises (§1, Q6).
-// PROPOSED(D-097)
+// D-097
 pub const FIRST_GENERATION: u64 = 1;
 
 /// The key past every key: one tenant past the last, which no encoded key reaches.
@@ -53,6 +53,19 @@ const TAG_MERGING: u8 = 1;
 const TAG_SUBSUMED: u8 = 2;
 
 impl RangeDescriptor {
+    /// The voters after one move from a live user range. System ranges have fixed voters.
+    #[must_use]
+    pub fn moved_voters(&self, from: ServerId, to: ServerId) -> Option<Vec<ServerId>> {
+        if self.range.is_system() || self.state != RangeState::Live || self.voters.contains(&to) {
+            return None;
+        }
+        let mut voters = self.voters.clone();
+        let slot = voters.iter_mut().find(|voter| **voter == from)?;
+        *slot = to;
+        voters.sort_unstable();
+        Some(voters)
+    }
+
     /// Whether `key`, encoded, lies in the span.
     #[must_use]
     pub fn contains(&self, key: &[u8]) -> bool {

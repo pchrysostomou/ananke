@@ -4,12 +4,15 @@
 //! with every fault on. A disk that lied about a sync shows as a refusal, never as
 //! a state with a hole.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use support::on_node;
 
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
-use ananke_env::{Clock, Environment, FileSystem, NodeId};
+use ananke_env::{Clock, Environment, FileSystem};
 use ananke_raft::apply::{Command, Outcome, apply_command, user_key};
 use ananke_raft::core::Persist;
 use ananke_raft::node::SINGLE_GROUP;
@@ -43,25 +46,6 @@ fn entry(term: u64, index: u64, command: &str) -> Entry {
 
 type Out<T> = Arc<Mutex<Option<T>>>;
 
-/// Runs `f` on `node` until it finishes and returns what it produced.
-fn on_node<T: Send + 'static>(
-    sim: &mut Sim,
-    node: NodeId,
-    f: impl FnOnce(SimEnv) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
-) -> T {
-    let out: Out<T> = Arc::default();
-    let o = out.clone();
-    let env = sim.env(node);
-    let fut = f(env.clone());
-    env.spawn("test", async move {
-        *o.lock().unwrap() = Some(fut.await);
-    });
-    while out.lock().unwrap().is_none() {
-        sim.run_for(Duration::from_millis(1));
-    }
-    out.lock().unwrap().take().expect("the task finished")
-}
-
 #[test]
 fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
     let mut sim = Sim::new(SimConfig::new(21));
@@ -79,6 +63,7 @@ fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
                     append: vec![entry(1, 1, "a"), entry(3, 2, "b"), entry(3, 3, "c")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -90,6 +75,7 @@ fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
                     append: vec![entry(4, 3, "c'"), entry(4, 4, "d")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -319,7 +305,7 @@ fn the_config_key_comes_back_consistent_and_a_mismatch_is_refused() {
     let joint = Configuration {
         voters: vec![ServerId(1), ServerId(2), ServerId(3)],
         new_voters: Some(vec![ServerId(1), ServerId(2), ServerId(3), ServerId(4)]),
-        learners: Vec::new(),
+        ..Configuration::default()
     };
     let config_entry = Entry {
         term: 1,
@@ -339,6 +325,7 @@ fn the_config_key_comes_back_consistent_and_a_mismatch_is_refused() {
                     append: vec![entry(1, 1, "a"), config_entry],
                     config: Some((2, joint)),
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -424,6 +411,7 @@ fn two_group_prefixes_share_one_engine_and_nothing_else() {
                 append: vec![entry(5, 1, "two"), entry(5, 2, "two")],
                 config: None,
                 compact_to: None,
+                settled: false,
             })
             .await
             .unwrap();
@@ -448,6 +436,7 @@ fn two_group_prefixes_share_one_engine_and_nothing_else() {
                     append: vec![entry(9, 1, "three"), entry(9, 2, "three")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -552,6 +541,7 @@ fn user_keys_are_tenant_2_and_tenant_1_stays_empty() {
                     append: vec![entry(1, 1, "a")],
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -598,9 +588,9 @@ fn user_keys_are_tenant_2_and_tenant_1_stays_empty() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Removal {
     /// One step: the batch rides as the repair of the range delete
-    /// (`RaftStore::apply_removing`, PROPOSED D-107).
+    /// (`RaftStore::apply_removing`, D-107).
     OneStep,
-    /// The known-buggy shape the node ran until PROPOSED D-107: the synced batch, then
+    /// The known-buggy shape the node ran until D-107: the synced batch, then
     /// the range delete as a second engine call.
     BatchThenDelete,
 }
@@ -681,6 +671,7 @@ fn non_voter_split_crashed(seed: u64, removal: Removal) -> Result<Left, String> 
                     append: (1..=9).map(|index| entry(3, index, "e")).collect(),
                     config: None,
                     compact_to: None,
+                    settled: false,
                 })
                 .await
                 .unwrap();
@@ -759,6 +750,266 @@ fn non_voter_split_crashed(seed: u64, removal: Removal) -> Result<Left, String> 
     })
 }
 
+/// A right half made on a quarantined replica of its parent takes the quarantine in the
+/// split's own batch, where one made on a replica with no quarantine takes none
+/// (D-130). `RaftStore::quarantined` reads the flag with no I/O, as the store opened or as
+/// the re-seed's mark set it, and both halves' flags are the disk's at the next open, which
+/// is what a restart restates.
+///
+/// The parent has been told that its loss is settled, and the right half does not take that
+/// with the quarantine: the fence that the word speaks of is in the parent's log (D-212).
+// D-130
+#[test]
+fn a_right_half_takes_its_parents_quarantine_in_the_splits_batch() {
+    use ananke_raft::store::split_state_into;
+    use ananke_raft::types::Configuration;
+    use ananke_storage::WriteBatch;
+
+    const PARENT: u64 = 2;
+    const RIGHT: u64 = 19;
+    let voters = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+    for (seed, reseeded) in [(31, false), (32, true)] {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let node = sim.add_node();
+        let voters = voters.clone();
+        on_node(&mut sim, node, move |env| {
+            Box::pin(async move {
+                let (mut parent, recovered) =
+                    RaftStore::open_dir(env, config(), KeyPrefix::group(PARENT))
+                        .await
+                        .unwrap();
+                assert!(!parent.quarantined() && !recovered.quarantined);
+                if reseeded {
+                    parent.mark_reseeded(7, true).await.unwrap();
+                    parent.persist(&told(4)).await.unwrap();
+                }
+                assert_eq!(parent.quarantined(), reseeded, "the mark sets the flag");
+                let mut batch = WriteBatch::new();
+                split_state_into(
+                    &KeyPrefix::group(RIGHT),
+                    &voters,
+                    40,
+                    9,
+                    parent.quarantined(),
+                    &mut batch,
+                );
+                parent.engine().write(batch, true).await.unwrap();
+                let (right, recovered) =
+                    parent.open_sibling(KeyPrefix::group(RIGHT)).await.unwrap();
+                assert_eq!(recovered.quarantined, reseeded, "the batch's key");
+                assert!(!recovered.settled, "the word is the parent's alone");
+                assert_eq!(right.quarantined(), reseeded, "and the store's own read");
+                assert_eq!(right.incarnation(), 9);
+            })
+        });
+        on_node(&mut sim, node, move |env| {
+            Box::pin(async move {
+                let (parent, recovered) =
+                    RaftStore::open_dir(env, config(), KeyPrefix::group(PARENT))
+                        .await
+                        .unwrap();
+                assert_eq!(recovered.quarantined, reseeded, "the parent, reopened");
+                assert_eq!(recovered.settled, reseeded, "and its word");
+                assert_eq!(parent.quarantined(), reseeded);
+                let (right, recovered) =
+                    parent.open_sibling(KeyPrefix::group(RIGHT)).await.unwrap();
+                assert_eq!(recovered.quarantined, reseeded, "the right half, reopened");
+                assert!(!recovered.settled, "still without a word of its own");
+                assert_eq!(right.quarantined(), reseeded);
+            })
+        });
+    }
+}
+
+/// Voters 1, 4 and 5, with the addresses of 4 and 5.
+// D-223: a configuration carries its voters' addresses.
+fn voters_with_addresses() -> ananke_raft::types::Configuration {
+    let known = [(4, "10.0.0.4:7000"), (5, "10.0.0.5:7000")]
+        .map(|(id, at)| (ServerId(id), Bytes::from_static(at.as_bytes())));
+    let voters = ananke_raft::types::Configuration::of(&[ServerId(1), ServerId(4), ServerId(5)])
+        .with_addresses(&known.into_iter().collect());
+    assert_eq!(voters.addresses.len(), 2);
+    voters
+}
+
+/// Group `range` begins with `writes`, on a node that holds another group. Its store gives back
+/// [`voters_with_addresses`] in the run that writes them and after a restart. The open holds the
+/// configuration's key against the snapshot record, so both have the addresses.
+// D-223: a configuration carries its voters' addresses.
+fn opens_with_the_addresses(range: u64, writes: ananke_storage::WriteBatch) {
+    let mut sim = Sim::new(SimConfig::new(33));
+    let node = sim.add_node();
+    for writes in [Some(writes), None] {
+        on_node(&mut sim, node, move |env| {
+            Box::pin(async move {
+                let (beside, _) = RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+                let first = writes.is_some();
+                if let Some(writes) = writes {
+                    beside.engine().write(writes, true).await.unwrap();
+                }
+                let (_, opened) = beside.open_sibling(KeyPrefix::group(range)).await.unwrap();
+                let floor = opened.snapshot.expect("the group's floor");
+                let voters = voters_with_addresses();
+                assert_eq!(
+                    floor.config, voters,
+                    "opened in the run that writes: {first}"
+                );
+            })
+        });
+    }
+}
+
+/// A right half's store gives back the addresses of its voters as the split wrote them.
+// D-223: a configuration carries its voters' addresses.
+#[test]
+fn a_right_half_is_opened_with_its_voters_addresses() {
+    let mut writes = ananke_storage::WriteBatch::new();
+    let (right, voters) = (KeyPrefix::group(19), voters_with_addresses());
+    ananke_raft::store::split_state_into(&right, &voters, 40, 9, false, &mut writes);
+    opens_with_the_addresses(19, writes);
+}
+
+/// And an installed replica's store as the install wrote them, whether a snapshot made the
+/// replica or replaced it. The core that an install hands the node reads the snapshot itself,
+/// so only a node that starts again reads these.
+// D-223: a configuration carries its voters' addresses.
+#[test]
+fn an_installed_replica_is_opened_with_its_voters_addresses() {
+    use ananke_raft::snapshot::{Repair, repair_writes};
+    use std::collections::BTreeSet;
+
+    let repair = Repair {
+        term: 9,
+        vote: None,
+        tail: Vec::new(),
+        quarantined: false,
+        incarnation: 5,
+        settled: false,
+    };
+    let (installed, voters) = (KeyPrefix::group(20), voters_with_addresses());
+    let writes = repair_writes(&installed, &repair, 40, 9, &voters, &BTreeSet::new());
+    opens_with_the_addresses(20, writes);
+}
+
+/// The persist of a step that took a leader's word in `term` (D-212).
+fn told(term: u64) -> Persist {
+    Persist {
+        term,
+        vote: None,
+        truncate_from: None,
+        append: Vec::new(),
+        config: None,
+        compact_to: None,
+        settled: true,
+    }
+}
+
+/// The word that a re-seeded store's loss is settled is one batch with the term it came in
+/// (D-212): a crash at any point of that write leaves both or neither. A store that kept the
+/// word and an older term would answer a leader of that older term without the mark, and
+/// that leader has no fence for it. The next loss ends the word, whatever the store before
+/// it was told.
+// D-212: a re-seeded follower counts behind a fence.
+#[test]
+fn the_word_and_its_term_are_durable_together_and_the_next_mark_ends_the_word() {
+    let (mut neither, mut both) = (0, 0);
+    for seed in 0..60u64 {
+        // An honest disk on which every operation takes time, so a crash can land inside
+        // the write.
+        let mut sim = Sim::new({
+            let mut c = SimConfig::new(seed);
+            c.fs.latency_min = Duration::from_micros(100);
+            c.fs.latency_max = Duration::from_millis(2);
+            c
+        });
+        let node = sim.add_node();
+        on_node(&mut sim, node, |env| {
+            Box::pin(async move {
+                let (mut store, _) = RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+                store.mark_reseeded(7, true).await.unwrap();
+                let mut before = told(3);
+                before.settled = false;
+                store.persist(&before).await.unwrap();
+            })
+        });
+        let began: Out<()> = Arc::default();
+        let env = sim.env(node);
+        env.clone().spawn("told", {
+            let began = began.clone();
+            async move {
+                let (store, recovered) =
+                    RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+                assert!(recovered.quarantined && !recovered.settled);
+                *began.lock().unwrap() = Some(());
+                store.persist(&told(6)).await.unwrap();
+            }
+        });
+        while began.lock().unwrap().is_none() {
+            sim.run_for(Duration::from_micros(10));
+        }
+        sim.run_for(Duration::from_micros((seed * 7919) % 6_000));
+        sim.crash(node);
+        sim.restart(node);
+        let (term, settled, next) = on_node(&mut sim, node, |env| {
+            Box::pin(async move {
+                let (mut store, recovered) =
+                    RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+                assert!(recovered.quarantined);
+                let term = store.term();
+                // The next loss: the store a re-seed builds then is marked anew.
+                store.persist(&told(6)).await.unwrap();
+                store.mark_reseeded(8, true).await.unwrap();
+                let (_, next) = store.open_sibling(prefix()).await.unwrap();
+                (term, recovered.settled, next.settled)
+            })
+        });
+        match (term, settled) {
+            (3, false) => neither += 1,
+            (6, true) => both += 1,
+            split => panic!("seed {seed}: one without the other: {split:?}"),
+        }
+        assert!(
+            !next,
+            "seed {seed}: the word outlived the store it was given to"
+        );
+    }
+    assert!(
+        neither > 0 && both > 0,
+        "{neither} crashes before the batch was durable and {both} after"
+    );
+}
+
+/// The quarantine is the presence of its key, and one value of the key alone says that the loss
+/// is settled (D-212). A store that holds a value no build writes opens quarantined and with
+/// the mark on. That costs its next leader one entry. The other reading could cost a commit.
+// D-212: a re-seeded follower counts behind a fence.
+#[test]
+fn a_quarantine_value_that_no_build_writes_is_not_the_word() {
+    use ananke_raft::store::PURPOSE_META;
+    use ananke_storage::WriteBatch;
+
+    let mut sim = Sim::new(SimConfig::new(33));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (mut store, _) = RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+            store.mark_reseeded(7, true).await.unwrap();
+            store.persist(&told(4)).await.unwrap();
+            let key = prefix().key(PURPOSE_META, b"reseeded");
+            let (_, recovered) = store.open_sibling(prefix()).await.unwrap();
+            assert!(recovered.quarantined && recovered.settled);
+            let word = store.engine().get(&key).await.unwrap();
+            assert_eq!(word.as_deref(), Some(&[2][..]), "the word's value");
+
+            let mut batch = WriteBatch::new();
+            batch.put(key, Bytes::from_static(&[3]));
+            store.engine().write(batch, true).await.unwrap();
+            let (_, recovered) = store.open_sibling(prefix()).await.unwrap();
+            assert!(recovered.quarantined && !recovered.settled);
+        })
+    });
+}
+
 /// **Issue #139**: a split's apply on a node that is not a voter of the parent at the
 /// split writes the parent's shrunk descriptor and removes the right span's keys in
 /// **one** atomic step (SHARD.md §5): after a crash at any point the store holds the
@@ -770,7 +1021,7 @@ fn non_voter_split_crashed(seed: u64, removal: Removal) -> Result<Left, String> 
 ///
 /// The node sweep never runs this path (every replica votes every range there), so
 /// this directed test is its evidence until Stage D's move after a split reaches it.
-// PROPOSED(D-107): issue #139.
+// D-107: issue #139.
 #[test]
 fn a_non_voters_split_writes_its_batch_and_removes_the_right_span_in_one_step() {
     let seeds = 60u64;

@@ -1,0 +1,259 @@
+//! Random schedules of one group's real Raft cores (RAFT.md §1; #348, D-212).
+//!
+//! `ananke_sim::cores` steps the cores by hand. Its directed schedules are tests of the
+//! library, one for each step of the rule. This binary draws schedules: which messages arrive
+//! and when, who loses its store, who restarts, crashes, hands over or changes the voters.
+//! The rule for a re-seeded follower is about two leaders, a lost vote and an entry that
+//! arrives late. No sweep of whole servers has met that order. Of these schedules about one in
+//! seven hundred commits two entries at one index under the leader before D-212.
+//!
+//! - no schedule commits two entries at one index, serves a read that misses a commit, fails a
+//!   check that every trace is asked, leaves a confirmed read waiting, or has a joint entry go in
+//!   beside an open fence, or bring in a server that has not been told that its loss is settled or
+//!   that its leader knows not to have caught up;
+//! - a leader that counts a re-seeded follower at once ([`Variant::ReseededCountsAtOnce`], the
+//!   leader before D-212) is caught, and so is one that tells the follower before its fence is
+//!   committed ([`Variant::ReseededToldAtOnce`]);
+//! - a leader that lets a read wait which a rejection has confirmed is caught
+//!   ([`Variant::ConfirmedReadWaitsForSuccess`]), and so is one whose joint entry goes in beside
+//!   the open fence of a voter that stays ([`Variant::JointEntryBesideAnOpenFence`]);
+//! - a group that lost a minority of its stores commits again once its servers hear each
+//!   other: the fence leaves no group stuck. The changes of voters here keep their number. One
+//!   to fewer voters has a directed schedule.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use ananke_raft::core::{Variant, Variants};
+use ananke_sim::cores::schedules::{Ends, Runs, TWICE, WORLDS, World, ends, replay, run};
+use ananke_sim::{seeds, sweep, verdict};
+
+/// The schedules that one seed draws in each world.
+const SCHEDULES: u64 = 300;
+
+/// The most seeds of a sweep of the correct core, at any tier: 540,000 schedules in the six
+/// worlds together. The leader before D-212 fails on every seed, and a defect that shows on one
+/// schedule in a hundred thousand is missed by so many about once in two hundred times. More
+/// numbers each night would be the same numbers each night.
+const CORES_CAP: u64 = 300;
+
+/// The seeds that each variant runs on, at every tier.
+const HIGH_RATE_SHARE: u64 = 20;
+
+fn numbers(seed: u64) -> Range<u64> {
+    seed * SCHEDULES..(seed + 1) * SCHEDULES
+}
+
+/// The schedules of these seeds, for each world.
+fn swept(seeds: u64, variants: Variants) -> Vec<(World, Runs)> {
+    let mut worlds: Vec<_> = WORLDS.map(|world| (world, Runs::default())).into();
+    let results = sweep(seeds, |seed| {
+        WORLDS.map(|world| run(world, variants, numbers(seed)))
+    });
+    for result in results {
+        for ((_, runs), more) in worlds.iter_mut().zip(result) {
+            runs.add(more);
+        }
+    }
+    for (world, runs) in &worlds {
+        println!(
+            "{}: {} broken {:?}, first {:?}; {:?}",
+            world.name,
+            runs.broken.len(),
+            runs.kinds(),
+            runs.broken.first(),
+            runs.tally
+        );
+    }
+    worlds
+}
+
+/// The correct core breaks on no schedule. What the schedules did is asserted beside it, for a
+/// sweep in which nothing happens passes as well: stores were lost, leaders raised fences,
+/// stores were told, entries were committed after a loss, voters changed, and reads were
+/// served.
+#[test]
+fn no_schedule_of_the_cores_commits_twice_or_reads_stale() {
+    let run = seeds().min(CORES_CAP);
+    println!(
+        "cores: ANANKE_SEEDS={} ran {run} (CORES_CAP={CORES_CAP}, D-212), {SCHEDULES} schedules \
+         each in every world",
+        seeds()
+    );
+    let worlds = swept(run, Variants::default());
+    let verdicts: Vec<Result<(), String>> = worlds
+        .iter()
+        .map(|(world, runs)| match runs.broken.first() {
+            None => Ok(()),
+            Some((number, why)) => {
+                println!("{}", replay(*world, Variants::default(), *number));
+                Err(format!("{}, schedule {number}: {why}", world.name))
+            }
+        })
+        .collect();
+    verdict(&verdicts).expect("no schedule breaks the correct core");
+    for (world, runs) in &worlds {
+        let sum = &runs.tally;
+        let changes = world.name.ends_with("change");
+        let reads = world.name.ends_with("reads");
+        assert!(
+            sum.losses > sum.schedules / 2
+                && sum.fences > sum.schedules / 4
+                && sum.words > sum.schedules / 4
+                && sum.committed_after_a_loss > sum.schedules
+                && (!changes || sum.changes > sum.schedules / 20)
+                && (!reads || sum.reads > sum.schedules / 20),
+            "{}: the schedules no longer do what they are for: {sum:?}",
+            world.name
+        );
+    }
+}
+
+/// Whether the leader that `variant` makes is caught in every world. Gives the number of
+/// schedules that committed two entries at one index, over the worlds together.
+fn is_caught(variant: Variant) -> u64 {
+    let worlds = swept(HIGH_RATE_SHARE, Variants::of(&[variant]));
+    let broken: usize = worlds.iter().map(|(_, runs)| runs.broken.len()).sum();
+    let twice: u64 = worlds
+        .iter()
+        .filter_map(|(_, runs)| runs.kinds().get(TWICE).copied())
+        .sum();
+    println!(
+        "{variant:?}: caught on {broken} schedules of {}, two entries at one index on {twice}",
+        HIGH_RATE_SHARE * SCHEDULES * WORLDS.len() as u64
+    );
+    for (world, runs) in &worlds {
+        assert!(
+            !runs.broken.is_empty(),
+            "{variant:?} is not caught with {}: {:?}",
+            world.name,
+            runs.tally
+        );
+    }
+    twice
+}
+
+/// The leader before D-212 (#348). The commit check names it on about one schedule in seven,
+/// and on some of them it did commit two entries at one index.
+#[test]
+fn a_leader_that_counts_a_reseeded_follower_at_once_is_caught() {
+    assert!(is_caught(Variant::ReseededCountsAtOnce) > 0);
+}
+
+/// The mark goes off a follower while a candidate that holds the vote of its lost store can
+/// still win. The commit check names it on about one schedule in thirty. It takes a third
+/// candidate and a later leader to commit two entries at one index then, and these few seeds
+/// hold no such schedule: the directed one is
+/// `a_follower_told_before_its_fence_is_committed_is_counted_too_early` in `sim/cores/tests.rs`.
+#[test]
+fn a_leader_that_tells_a_follower_before_its_fence_is_committed_is_caught() {
+    is_caught(Variant::ReseededToldAtOnce);
+}
+
+/// Whether the leader that `variant` makes is caught for the thing that it does wrong, `what`, on
+/// every one of these seeds, in each world whose name ends with `with`. In the other worlds
+/// nobody reads, or no voter changes, so the leader has no occasion.
+fn is_caught_for(variant: Variant, with: &str, what: &str) {
+    let worlds = swept(HIGH_RATE_SHARE, Variants::of(&[variant]));
+    let mut asked = 0;
+    for (world, runs) in worlds
+        .iter()
+        .filter(|(world, _)| world.name.ends_with(with))
+    {
+        let numbers: Vec<u64> = runs
+            .broken
+            .iter()
+            .filter(|(_, why)| why.contains(what))
+            .map(|(number, _)| *number)
+            .collect();
+        let on: BTreeSet<u64> = numbers.iter().map(|number| number / SCHEDULES).collect();
+        println!(
+            "{variant:?}, {}: caught for \"{what}\" on {} schedules of {}, on {} seeds of \
+             {HIGH_RATE_SHARE}",
+            world.name,
+            numbers.len(),
+            HIGH_RATE_SHARE * SCHEDULES,
+            on.len()
+        );
+        assert!(
+            on.len() as u64 == HIGH_RATE_SHARE,
+            "{variant:?} is not caught for \"{what}\" on each seed with {}, only on {on:?}: {:?}",
+            world.name,
+            runs.tally
+        );
+        asked += 1;
+    }
+    assert_eq!(asked, 2, "two worlds end with {with:?}");
+}
+
+/// A leader that counts a rejection for a read and does not serve the read that it has just
+/// confirmed (#375). No read is wrong by it, and only the harness's question about a read that
+/// waits can see it.
+// D-NNN: a leader serves the reads that a rejection has confirmed.
+#[test]
+fn a_leader_that_lets_a_confirmed_read_wait_is_caught() {
+    is_caught_for(
+        Variant::ConfirmedReadWaitsForSuccess,
+        "reads",
+        "a confirmed read waits",
+    );
+}
+
+/// A leader whose joint entry waits for the fence of a server that arrives and for no other
+/// (#377). The groups here go on all the same, since a change keeps the number of voters. The two
+/// schedules in which the group stops are directed ones, in `sim/cores/tests.rs`.
+// D-NNN: the joint entry waits for every open fence.
+#[test]
+fn a_leader_whose_joint_entry_goes_in_beside_an_open_fence_is_caught() {
+    is_caught_for(
+        Variant::JointEntryBesideAnOpenFence,
+        "change",
+        "and its fence behind server",
+    );
+}
+
+/// The fence leaves no group stuck where a change of voters keeps their number, as each does
+/// here. After each schedule everybody hears everybody again, and a group in which a minority of
+/// the voters lost a store commits a new write. That holds too where a change that is not
+/// committed leaves out the server with the longest log: that server stands (D-213).
+#[test]
+fn a_group_that_lost_a_minority_of_its_stores_goes_on() {
+    let run = seeds().min(CORES_CAP);
+    println!(
+        "cores: ANANKE_SEEDS={} ran {run} (CORES_CAP={CORES_CAP}, D-212), {SCHEDULES} schedules \
+         each in every world",
+        seeds()
+    );
+    let results = sweep(run, |seed| {
+        WORLDS.map(|world| ends(world, Variants::default(), numbers(seed)))
+    });
+    let mut verdicts = Vec::new();
+    for (at, world) in WORLDS.iter().enumerate() {
+        let mut sum = Ends::default();
+        for result in &results {
+            let ends = &result[at];
+            sum.went_on += ends.went_on;
+            sum.beyond += ends.beyond;
+            sum.wrong.extend(ends.wrong.iter().cloned());
+        }
+        println!(
+            "{}: {} groups that lost a minority of their stores went on; {} lost more; wrong {}, \
+             first {:?}",
+            world.name,
+            sum.went_on,
+            sum.beyond,
+            sum.wrong.len(),
+            sum.wrong.first()
+        );
+        assert!(
+            sum.went_on > sum.beyond && sum.beyond > 0,
+            "{}: the schedules no longer lose stores: {sum:?}",
+            world.name
+        );
+        verdicts.push(match sum.wrong.first() {
+            None => Ok(()),
+            Some((number, why)) => Err(format!("{}, schedule {number}: {why}", world.name)),
+        });
+    }
+    verdict(&verdicts).expect("a group that lost a minority of its stores goes on");
+}

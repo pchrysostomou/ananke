@@ -11,11 +11,14 @@ use std::time::Duration;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ClientOp, DropReason, Instant, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
-use ananke_raft::invariants::{self, Checker};
+use ananke_raft::invariants::{self, Checker, IncomingJudged};
 use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_sim::raft::DRIFT_BOUND_PPM;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
-use ananke_sim::{released_seeds, sweep, traced, verdict, write_trace};
+use ananke_sim::{
+    VariantOutcome, assert_decided, lease, raft_as_found, released_seeds, seeds, sweep, tally,
+    traced, variant_violation, verdict, violations, write_trace,
+};
 use moirae_trace::trace_hash;
 
 /// Two runs with the same seed produce byte-identical traces.
@@ -29,19 +32,27 @@ fn same_seed_gives_byte_identical_trace() {
 /// The pinned hash of the seed-42 trace (`out/raft-42.jsonl`) of the correct server on
 /// one group, under the pin rule `sim/tests/echo.rs` states: FNV-1a 64
 /// (`moirae_trace::trace_hash`) over the **body**, every line after the header, whose
-/// crate version must not move the pin. The whole file is 13 241 905 bytes and hashes
-/// to SHA-256 `c5b8d814dc0956af28bef72f8f9e0bbc959053a2173d7d1d96e3423a6c6540e8`, the
-/// figure PROPOSED D-097 and D-098 recorded by hand while nothing asserted it (issue
-/// #97). The value moves only in a commit that moves the one-group schedule or its
-/// trace, which updates it and says why (CLAUDE.md).
-// PROPOSED(D-105): seed 42's one-group trace asserted, not only written (#97).
-const SEED_42_BODY_HASH: &str = "63099038ab531265";
+/// crate version must not move the pin. When D-097 and D-098 recorded the trace by hand,
+/// while nothing asserted it (issue #97), the whole file was 13 241 905 bytes and hashed to
+/// SHA-256 `c5b8d814dc0956af28bef72f8f9e0bbc959053a2173d7d1d96e3423a6c6540e8`. The value
+/// moves only in a commit that moves the one-group schedule or its trace, which updates it
+/// and says why (CLAUDE.md).
+///
+/// It was `63099038ab531265` until the batch of D-209 to D-220. The first record that differs
+/// is at 2.869 s: server 1, a leader that had just stepped down, campaigned at its next tick,
+/// and waits for an election timeout now (D-219). D-212 and D-215 move the run further.
+/// It was `27d69a7de32d2221` until D-226: the chunks of a snapshot's stream and the answers
+/// to them name their take, and the studio's decoding shows it. No record moved.
+// D-226: the value with the take in the decoding.
+// D-221: the value after D-212, D-215 and D-219.
+// D-105: seed 42's one-group trace asserted, not only written (#97).
+const SEED_42_BODY_HASH: &str = "2498307871ef924b";
 
 /// The seed-42 trace is written for the studio, and its body hashes to the pinned
 /// value. The run is the studio's example and not a seed a sweep found, so what is
 /// pinned is the trace itself rather than a mechanism. It is written first, so a
 /// mismatch leaves the new bytes on disk to diff.
-// PROPOSED(D-105): seed 42's one-group trace asserted, not only written (#97).
+// D-105: seed 42's one-group trace asserted, not only written (#97).
 #[test]
 fn the_seed_42_trace_is_written_for_the_studio() {
     let report = raft::run(42, Variant::Correct);
@@ -481,7 +492,17 @@ fn seed_5909_which_the_nightly_found_stays_green() {
 /// asserted empty everywhere, and the day one comes back the test says so and the pin
 /// can be upgraded. The stale set is what still carries D-042's half here, and it is
 /// asserted per variant, so a move either way is seen (CLAUDE.md:58-67).
+///
+/// Re-audited under D-221: D-212 moved the run under `IgnoreIncarnation`, and D-219, D-212
+/// and D-215 moved the other two. D-042's half is with the pair again and with nothing else:
+/// the leader's progress for server 1 goes stale, and server 1 alone is uncounted after the
+/// last heal, which is one follower and not the wedge's two. Under `IgnoreIncarnation` alone
+/// servers 2 and 3 are refused and nothing goes stale. That is this seed's schedule and not
+/// the variant: over seeds 0..1000 it leaves a stale progress on 409. Under
+/// `SharedSnapshotDir` alone the refused servers, 1 and 3, are reset and re-seeded. The runs
+/// take 22, 26 and 37 snapshots, and no index twice.
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
+// D-221: D-042's half under the pair, on server 1.
 #[test]
 fn seed_5909_passes_under_both_bugs_together_which_is_the_finding() {
     let both = Variants::of(&[Variant::IgnoreIncarnation, Variant::SharedSnapshotDir]);
@@ -514,12 +535,11 @@ fn seed_5909_passes_under_both_bugs_together_which_is_the_finding() {
         let uncounted = report.uncounted_after_heal();
         // D-042's half, where each run reaches it: one refused follower's progress
         // left stale, and at most that one follower uncounted after the last heal.
-        let (expected_stale, expected_uncounted): (&[u64], &[u64]) =
-            if variants == Variants::from(Variant::IgnoreIncarnation) {
-                (&[3], &[])
-            } else {
-                (&[], &[])
-            };
+        let (expected_stale, expected_uncounted): (&[u64], &[u64]) = if variants == both {
+            (&[1], &[1])
+        } else {
+            (&[], &[])
+        };
         assert_eq!(
             stale, expected_stale,
             "seed 5909 under {variants:?} no longer leaves exactly {expected_stale:?} stale: \
@@ -578,13 +598,19 @@ fn most_open_at_once(ops: &[&ananke_sim::lin::Op]) -> usize {
 /// window of concurrent reads that the reduction is what carries. The day a
 /// schedule moves that window away the assertion says so, and the pin should be
 /// re-audited against a seed that still reaches it rather than quietly kept.
+///
+/// D-215 moved both runs off the window: a leader that cannot count on its lease takes a
+/// round for the read, and a server that has just started refuses its first pre-votes. No key
+/// of either run has even eight operations open at once now. So both seeds run as they were
+/// found ([`raft_as_found`]), where each window is asserted, and the window is asserted absent
+/// from the server as it stands. Beside them stands seed 954, whose run on the server as it
+/// stands has a window: 564 operations on `"k0"`, 289 of them gets, 12 open at once. It and
+/// seed 747 are the two of seeds 0..1000 that do.
+// D-221: the two seeds as they were found, and seed 954 beside them.
 #[test]
 fn seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget() {
-    for (seed, key, least_ops, least_gets, least_open) in [
-        (3085u64, "k1", 300usize, 150usize, 12usize),
-        (4065, "k0", 300, 150, 12),
-    ] {
-        let report = raft::run(seed, Variant::Correct);
+    let (least_ops, least_gets, least_open) = (300, 150, 12);
+    let window = |report: &raft::Report, key: &str| {
         let ops: Vec<&ananke_sim::lin::Op> = report
             .history
             .ops
@@ -595,16 +621,34 @@ fn seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget() {
             .iter()
             .filter(|op| matches!(op.op, ClientOp::Get { .. }))
             .count();
-        let open = most_open_at_once(&ops);
-        assert!(
-            ops.len() >= least_ops && gets >= least_gets && open >= least_open,
-            "seed {seed} no longer reaches the shape D-080's reduction decides: key {key:?} \
-             holds {} operations, {gets} of them gets, {open} open at once, against the \
-             {least_ops}/{least_gets}/{least_open} the pin was taken at; re-audit it against \
-             a seed that does",
-            ops.len()
-        );
+        (ops.len(), gets, most_open_at_once(&ops))
+    };
+    let reaches = |(ops, gets, open)| ops >= least_ops && gets >= least_gets && open >= least_open;
+    for (seed, key, moved) in [
+        (3085u64, "k1", true),
+        (4065, "k0", true),
+        (954, "k0", false),
+    ] {
+        let mut report = raft::run(seed, Variant::Correct);
         report.check().unwrap();
+        if moved {
+            let now = window(&report, key);
+            assert!(
+                !reaches(now),
+                "seed {seed} reaches the window again on the server as it stands ({now:?}): run \
+                 the pin there"
+            );
+            report = raft::run(seed, raft_as_found(Variant::Correct));
+            report.check().unwrap();
+        }
+        let (ops, gets, open) = window(&report, key);
+        assert!(
+            reaches((ops, gets, open)),
+            "seed {seed} no longer reaches the shape D-080's reduction decides: key {key:?} \
+             holds {ops} operations, {gets} of them gets, {open} open at once, against the \
+             {least_ops}/{least_gets}/{least_open} the pin was taken at; re-audit it against \
+             a seed that does"
+        );
     }
 }
 
@@ -710,6 +754,16 @@ fn assert_no_stream_wedge(report: &raft::Report) {
 /// them under live streams, and the duplicate-file loop D-043 names. Seed 680 held the
 /// pin before the queue. Nor was a wedge that needs both ever seen: seed 5909's was
 /// D-043's alone, above.)
+///
+/// Re-audited under D-221: D-215 moved every run of the seed, from the first pre-vote that a
+/// server refuses just after its start, at 6.710 s under the pair. The refusals have changed
+/// sides. The two runs that share one snapshot directory refuse server 3 now, from
+/// 8.887160 s on, and the other two refuse nothing. So D-042's half is under the pair, on
+/// server 3, which is stale and the one follower uncounted after the last heal; and the fix is
+/// asserted under `SharedSnapshotDir` alone, whose leader keeps D-042's rule: server 3 is
+/// refused, reset at 12.996268 s and re-seeded at 13.688096 s. The stream half is out of
+/// reach as before. Over seeds 0..1000 the pair is caught on none.
+// D-221: the refusals and D-042's half where D-215 has moved them.
 #[test]
 fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge() {
     let paired = raft::run(
@@ -758,21 +812,16 @@ fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge
         );
         assert_no_stream_wedge(report);
     }
-    // PROPOSED(D-078): the refusals have moved with the schedules. The correct server
-    // and `IgnoreIncarnation` still refuse a store here; the two runs that share one
-    // snapshot directory no longer refuse any, so `IgnoreIncarnation` has nothing to
-    // ignore under the pair and D-042's half is reached under `IgnoreIncarnation`
-    // alone, on server 2, where it was reached under the pair before. Nothing is left
-    // uncounted after the last heal on any run now: the refusal here outlives no
-    // check-quorum window. Each run's stale set, uncounted set and refusal count is
-    // asserted, so a move either way is seen (CLAUDE.md:58-67), and the stale sets of
-    // the runs that refuse nothing are asserted empty *for that reason*, not silently.
+    // The runs that refuse a store are the two that share one snapshot directory (D-221;
+    // under D-078 they were the other two). Each run's stale set, uncounted set and refusal
+    // count is asserted, so a move either way is seen (CLAUDE.md:58-67), and the stale sets
+    // of the runs that refuse nothing are asserted empty *for that reason*, not silently.
     for report in [&paired, &stream, &incarnation, &correct] {
         let refuses = !refusals(report).is_empty();
         assert_eq!(
             refuses,
-            !report.variants.contains(Variant::SharedSnapshotDir),
-            "seed 132 under {:?} no longer refuses a store exactly when it does not share one \
+            report.variants.contains(Variant::SharedSnapshotDir),
+            "seed 132 under {:?} no longer refuses a store exactly when it shares one \
              snapshot directory ({:?}): re-audit the pin and the refusal matcher",
             report.variants,
             refusals(report)
@@ -780,8 +829,8 @@ fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge
         let stale: Vec<u64> = (1..=raft::SERVERS)
             .filter(|&s| report.stale_progress(s).is_some())
             .collect();
-        let expected: &[u64] = if report.variants == Variants::from(Variant::IgnoreIncarnation) {
-            &[2]
+        let expected: &[u64] = if report.variants == paired.variants {
+            &[3]
         } else {
             &[]
         };
@@ -798,12 +847,11 @@ fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge
             report.variants
         );
     }
-    // And the fix, where the leader is the correct one: the refusal, the leader's reset
-    // and the re-seed, on the run whose leader keeps D-042's rule and whose refusal it
-    // outlives. `SharedSnapshotDir` refuses nothing here any more, so it is not asked.
+    // And the fix, where the leader keeps D-042's rule: the refusal, the leader's reset and
+    // the re-seed. The correct server refuses nothing here any more, so it is not asked.
     assert!(
-        correct.refusal_reset_reseed(2).is_some(),
-        "seed 132 under the correct server no longer refuses server 2, resets the leader's \
+        stream.refusal_reset_reseed(3).is_some(),
+        "seed 132 under SharedSnapshotDir alone no longer refuses server 3, resets the leader's \
          progress for it and re-seeds it: re-audit the pin"
     );
 }
@@ -868,6 +916,16 @@ fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge
 /// in the first thousand either before or after D-078: the absence is not this change's
 /// doing, and it is reported rather than papered over, since the pair is Phase 2's
 /// control for a wedge that needs both bugs (D-045).
+///
+/// Re-audited under D-221: D-212 and D-219 moved the four runs, and D-042's half is back,
+/// under `IgnoreIncarnation` alone, so it is pinned there. Server 1 is refused for lost state
+/// at 7.999761 s, the leader never forgets what it had acknowledged, and server 1 is the one
+/// follower uncounted after the last heal. The correct server has the same refusal at the same
+/// instant, and its leader resets server 1 at 9.845493 s and re-seeds it at 10.024984 s. The
+/// other two runs refuse server 3 at 13.323368 s as before: the stream half resets and
+/// re-seeds it, and the pair leaves nothing stale. No run takes an index twice. The pair is
+/// caught on none of seeds 0..1000 now, so it still has no wedge seed there.
+// D-221: D-042's half under IgnoreIncarnation alone, on server 1.
 #[test]
 fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
     for variants in [
@@ -902,41 +960,41 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
              live stream ({under:?}) again: the shape this pin asserts the absence of is back, \
              so pin it rather than the absence"
         );
-        // PROPOSED(D-078): and so has D-042's half, under the pair as under either
-        // half alone. The day a follower is left uncounted here again, pin it.
-        let uncounted = report.uncounted_after_heal();
-        assert!(
-            uncounted.is_empty(),
-            "seed 680 under {variants:?} leaves a follower uncounted after the last heal again \
-             ({uncounted:?}): pin it rather than this absence"
+        // D-042's half: one refused follower's progress left stale, and that follower alone
+        // uncounted after the last heal, under `IgnoreIncarnation` alone (D-221).
+        let ignores = variants.contains(Variant::IgnoreIncarnation);
+        let shares = variants.contains(Variant::SharedSnapshotDir);
+        let expected: &[u64] = if ignores && !shares { &[1] } else { &[] };
+        let uncounted: Vec<u64> = report.uncounted_after_heal().into_iter().collect();
+        assert_eq!(
+            uncounted, expected,
+            "seed 680 under {variants:?} no longer leaves exactly {expected:?} uncounted after \
+             the last heal: re-audit the pin"
         );
         let stale: Vec<u64> = (1..=raft::SERVERS)
             .filter(|&s| report.stale_progress(s).is_some())
             .collect();
-        assert!(
-            stale.is_empty(),
-            "seed 680 under {variants:?} leaves a leader's progress stale again ({stale:?}): \
-             pin it rather than this absence"
+        assert_eq!(
+            stale, expected,
+            "seed 680 under {variants:?} no longer leaves exactly {expected:?} stale: re-audit \
+             the pin"
         );
+        // The server each run refuses: 3 where one snapshot directory is shared, 1 elsewhere.
+        let server = if shares { 3 } else { 1 };
         if variants.contains(Variant::IgnoreIncarnation) {
-            // The absence means nothing unless server 3 is refused at all, and
-            // `refusal_reset_reseed` answers `None` to both: under the pair server 3
-            // is refused once at 17.852606007 s and under `IgnoreIncarnation` alone
-            // twenty times from 12.162591955 s, for a staging `CURRENT` that cannot
-            // be read.
-            let refused: Vec<&TraceEvent> = report
-                .records
-                .iter()
-                .map(|record| &record.event)
-                .filter(|event| matches!(event, TraceEvent::RaftRefused { server: 3, .. }))
+            // That the leader never resets means nothing unless the server is refused at all,
+            // and `refusal_reset_reseed` answers `None` to both.
+            let refused: Vec<&TraceEvent> = refusals(&report)
+                .into_iter()
+                .filter(|e| matches!(e, TraceEvent::RaftRefused { server: s, .. } if *s == server))
                 .collect();
             assert!(
                 !refused.is_empty(),
-                "seed 680 under {variants:?} no longer refuses server 3 at all, so the absence \
+                "seed 680 under {variants:?} no longer refuses server {server} at all, so the absence \
                  below says nothing about the leader's progress: re-audit the pin"
             );
             assert!(
-                report.refusal_reset_reseed(3).is_none(),
+                report.refusal_reset_reseed(server).is_none(),
                 "seed 680 under {variants:?}: the leader as built forgot a refused follower's \
                  progress, which is the fix the variant turns off: re-audit the pin"
             );
@@ -944,8 +1002,8 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
             // D-042's fix, under the correct server and under the stream half alone:
             // the refusal, the leader's reset and the re-seed.
             assert!(
-                report.refusal_reset_reseed(3).is_some(),
-                "seed 680 under {variants:?} no longer refuses server 3, resets the leader's \
+                report.refusal_reset_reseed(server).is_some(),
+                "seed 680 under {variants:?} no longer refuses server {server}, resets the leader's \
                  progress for it and re-seeds it: re-audit the pin"
             );
         }
@@ -991,8 +1049,7 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
 /// **The bug's half is not here**, and the test asserts the absence with its reason: no
 /// engine on the run as built reports lost state at all, so there is no refusal for a
 /// flush to launder, and `Fault::CrashRefused` lands on no refused server. The variant's
-/// catch is pinned with its mechanism on seed 102, the first seed of the first thousand
-/// on which it is caught on this tree.
+/// catch was pinned on seed 102, the first of the thousand seeds to reach it under D-069.
 ///
 /// (Before D-069 the halves were the other way about on this seed: as built, server 1
 /// was refused for lost state over table 44 at 18.109367393 s and crashed twice while
@@ -1021,6 +1078,14 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
 ///
 /// The bug's half is still not here, asserted as before. Its own pin, seed 102, has lost
 /// the mechanism too — see D-078, which reports that to the owner.
+///
+/// **D-219 moved the seed off both halves.** From 3.614 s on, where server 1 has just stepped
+/// down and no longer campaigns at its next tick, it is another run, and nothing refuses a
+/// store on it, correct or as built. So the pin runs the seed as it was found
+/// ([`raft_as_found`]) and asserts all of the above there, and asserts on the server as it
+/// stands that no store is refused for lost state. What the fix does on the server as it
+/// stands is seed 5's pin, below.
+// D-221: the seed as it was found.
 #[test]
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
 fn seed_687_which_the_premerge_found_stays_green() {
@@ -1039,10 +1104,20 @@ fn seed_687_which_the_premerge_found_stays_green() {
             .collect()
     };
 
+    // D-221: on the server as it stands the seed reaches neither half.
+    for variant in [Variant::RefusalNotDurable, Variant::Correct] {
+        let now = raft::run(687, variant);
+        assert_eq!(
+            (now.check().err(), lost_state(&now)),
+            (None, Vec::new()),
+            "seed 687 under {variant:?} fails, or refuses a store for lost state again, on the \
+             server as it stands: run the pin there"
+        );
+    }
+
     // The bug's half, absent with its reason: nothing is dropped, so no engine reports
-    // lost state and there is no refusal for a flush to launder. Seed 102 pins the
-    // catch.
-    let built = raft::run(687, Variant::RefusalNotDurable);
+    // lost state and there is no refusal for a flush to launder.
+    let built = raft::run(687, raft_as_found(Variant::RefusalNotDurable));
     assert_eq!(
         built.check().err(),
         None,
@@ -1067,10 +1142,10 @@ fn seed_687_which_the_premerge_found_stays_green() {
          the pin"
     );
 
-    // The fix's half, which this seed does reach: the loss, the quiesce, the durable
-    // mark honoured by the open after the crash, and no work by the quiesced engine
-    // until the leader's install replaces the store.
-    let correct = raft::run(687, Variant::Correct);
+    // Server 1 quiesces the damaged engine. After the restart its next open finds the
+    // loss again and refuses the store. The engine does no work between the quiesce
+    // and that refusal.
+    let correct = raft::run(687, raft_as_found(Variant::Correct));
     assert_eq!(
         correct.check().err(),
         None,
@@ -1101,7 +1176,7 @@ fn seed_687_which_the_premerge_found_stays_green() {
         .find(|r| r.node == node && matches!(r.event, TraceEvent::EngineQuiesced { .. }))
         .map(|r| r.at)
         .expect(
-            "seed 687 under the correct server no longer quiesces server 3's engine over a \
+            "seed 687 under the correct server no longer quiesces server 1's engine over a \
              recovery that lost writes: re-audit the pin",
         );
     // PROPOSED(D-078): the second open finds the loss itself, so it refuses for lost
@@ -1171,6 +1246,60 @@ fn seed_687_which_the_premerge_found_stays_green() {
          segment or opens server 1's store clean between the quiesce at {quiesced:?} and the \
          refusal at {refused_again:?}: the quiesced engine is doing work (D-044); re-audit \
          the pin"
+    );
+}
+
+/// D-044's fix on the server as it stands, where seed 687 no longer reaches it: server 2's
+/// recovery loses state, the engine is quiesced and the store refused, the schedule restarts the
+/// server, and the next open is refused on the mark that the first refusal wrote. Between the
+/// two refusals the quiesced engine does no work. This is the stronger half that seed 687 lost
+/// under D-078, where the second open found the loss itself. Of seeds 0..1000 the correct
+/// server reaches it on 62, the first being this one.
+// D-221: the durable mark, pinned on a seed that reaches it.
+#[test]
+fn seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark() {
+    let report = raft::run(5, Variant::Correct);
+    report.check().unwrap();
+    let records = &report.records;
+    let on = |r: &TraceRecord| r.node.map(|at| u64::from(at.get())) == Some(2);
+    let refused = |r: &TraceRecord, why: &str| matches!(&r.event, TraceEvent::RaftRefused { server: 2, reason } if reason.contains(why));
+    let next = |from: usize, what: &str, is: &dyn Fn(&TraceRecord) -> bool| {
+        from + records[from..].iter().position(is).unwrap_or_else(|| {
+            panic!("seed 5 no longer has {what}: pin another seed that reaches the mark")
+        })
+    };
+    let lost = next(0, "a refusal of server 2 for lost state", &|r| {
+        refused(r, LOST_STATE)
+    });
+    assert!(
+        records[..lost]
+            .iter()
+            .any(|r| on(r) && matches!(r.event, TraceEvent::EngineQuiesced { .. })),
+        "seed 5 refuses server 2 for lost state without a quiesced engine"
+    );
+    let restarted = next(
+        lost,
+        "a restart of server 2 after it",
+        &|r| matches!(r.event, TraceEvent::NodeRestarted { node } if node.get() == 2),
+    );
+    let again = next(restarted, "a second refusal on the mark", &|r| {
+        refused(r, "the RAFT-STORE marker says this store lost state")
+    });
+    let worked = records[lost..again].iter().find(|r| {
+        on(r)
+            && matches!(
+                r.event,
+                TraceEvent::ManifestWritten { .. }
+                    | TraceEvent::CurrentSwitched { .. }
+                    | TraceEvent::WalSegmentDeleted { .. }
+                    | TraceEvent::RaftRecovered { .. }
+                    | TraceEvent::RaftReseeded { .. }
+            )
+    });
+    assert_eq!(
+        worked, None,
+        "seed 5's quiesced engine does work between the two refusals (D-044), or an install \
+         replaced the store"
     );
 }
 
@@ -1273,7 +1402,8 @@ fn seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_a
 /// four, is the one that does now. The test asserts which runs have such a step-down
 /// rather than that none has, so that a move either way is seen. The
 /// run still passes: a step-down leaving a follower uncounted is the leader as built
-/// doing what D-042 describes, not a violation of a check.
+/// doing what D-042 describes, not a violation of a check. (Seed 2509 is the one that has it
+/// since D-212, D-221.)
 #[test]
 fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches() {
     type Pair = (u64, Variant, (u64, u64, u64, &'static str), &'static str);
@@ -1355,8 +1485,10 @@ fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catche
     // PROPOSED(D-078) moved them once more and **none of the eleven has it now**: the
     // list is empty and asserted empty, so the day a run of these eleven steps a leader
     // down leaving a follower uncounted this test says which.
-    const UNCOUNTED_STEP_DOWN: [u64; 0] = [];
-    let verdicts = sweep(pairs.len() as u64, |i| {
+    // D-221: seed 2509's run has it again since D-212 moved it. Leader 2 steps down in
+    // term 7 at 9.040 s and in term 8 at 16.052 s, server 3 uncounted both times.
+    const UNCOUNTED_STEP_DOWN: [u64; 1] = [2509];
+    let outcomes = sweep(pairs.len() as u64, |i| {
         let (seed, variant, _, original) = pairs[usize::try_from(i).expect("small")];
         let report = raft::run(seed, variant);
         assert_straddle_gone(&report, original, KEPT.contains(&seed));
@@ -1369,12 +1501,14 @@ fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catche
             "seed {seed} under {variant:?}: whether a leader steps down leaving a follower \
              uncounted has moved (found {uncounted}); re-audit the pin"
         );
-        (seed, variant, report.check().err())
+        (seed, variant, VariantOutcome::reported(report.check()))
     });
-    for (seed, variant, verdict) in &verdicts {
-        eprintln!("seed {seed} under {variant:?}: {verdict:?}");
+    assert_decided(outcomes.iter().map(|(_, _, outcome)| outcome));
+    for (seed, variant, outcome) in &outcomes {
+        eprintln!("seed {seed} under {variant:?}: {:?}", outcome.violation());
         assert_eq!(
-            verdict, &None,
+            outcome,
+            &VariantOutcome::Passed,
             "seed {seed} under {variant:?}: the run no longer passes the check outright"
         );
     }
@@ -1572,7 +1706,8 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
     // PROPOSED(D-078) moved the schedules again: seed 5918's isolation of server 3 from
     // 9.532 s is gone and seed 4814's of server 3 from 12.111 s has come back, so six of
     // the 28 still hold the isolation their catch named, a different six.
-    const KEPT: [u64; 6] = [5203, 6691, 5051, 5879, 4814, 2578];
+    // D-221: D-215 took seed 4814's isolation of server 3 away again, so five hold it.
+    const KEPT: [u64; 5] = [5203, 6691, 5051, 5879, 2578];
     let runs = sweep(REMOVED.len() as u64, |i| {
         let (seed, variant, was) = REMOVED[usize::try_from(i).expect("small")];
         let report = raft::run(seed, variant);
@@ -1580,7 +1715,7 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
             assert_straddle_gone(&report, was, KEPT.contains(&seed));
         }
         let moved = Mutex::new(MovedSeeds::default());
-        let verdict = checked(&report, &moved);
+        let outcome = VariantOutcome::reported(checked(&report, &moved));
         let moved = moved.into_inner().unwrap();
         // D-056, then D-060: seed 5153's own timer gap, asserted gone from the replay
         // by durability time, with what that replay does find beside it.
@@ -1591,13 +1726,14 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
             seed,
             variant,
             was,
-            verdict,
+            outcome,
             moved.removed,
             moved.added,
             (gaps.len(), names_the_nightlys, asked),
         )
     });
-    for (seed, variant, was, verdict, removed, added, gaps) in &runs {
+    assert_decided(runs.iter().map(|(_, _, _, outcome, ..)| outcome));
+    for (seed, variant, was, outcome, removed, added, gaps) in &runs {
         let (durable_gaps, names_the_nightlys, asked) = *gaps;
         for (_, line) in removed {
             eprintln!("seed {seed} under {variant:?}: removed: {line}");
@@ -1613,7 +1749,7 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
             "seed {seed} under {variant:?} removes the nightly's catch again: upgrade the test to \
              assert it removed, and the run passing"
         );
-        eprintln!("seed {seed} under {variant:?}: {verdict:?}");
+        eprintln!("seed {seed} under {variant:?}: {:?}", outcome.violation());
         if *seed == 5153 {
             // The key layout and the format record (D-060) moved this schedule, and the
             // read's move to the server that serves it (D-069) moved it again: the count
@@ -1646,11 +1782,12 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
         // their own variants' bugs where they were not, and seeds 2305 and 6717 keep
         // their catch with the numbers the moved schedules give.
         let own_bug: Option<&str> = match (*seed, *variant) {
+            // D-221: D-215 moved this run, and the server is 2 where it was 3.
             // The streamed `CURRENT` written the moment it arrives, and a restart that
             // adopts the store it leaves (RAFT.md §5).
             (2305, Variant::SnapshotWithoutCurrentLast) => Some(
-                "seed 2305: state machine safety: server 3 recovered an applied index of 327 \
-                 in group 2 but its log does not hold index 322",
+                "seed 2305: state machine safety: server 2 recovered an applied index of 327 \
+                 in group 2 but its log does not hold index 317",
             ),
             // PROPOSED(D-078): seed 6366's run under `ApplyBeforeCommit` is caught by
             // state machine safety now, over the variant's own bug: entries handed to
@@ -1665,8 +1802,8 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
             // over a gap of its own rather than the nightly's, which is gone.
             (5153, Variant::ResetTimerOnAnyRpc) => Some(
                 "seed 5153: timers: server 3's replica of range 2 heard from no leader of its \
-                 term and granted no vote since Instant(2.184906554s) and had not campaigned \
-                 by Instant(2.585015833s)",
+                 term and granted no vote since Instant(2.177875474s) and had not campaigned \
+                 by Instant(2.580943341s)",
             ),
             // The timer variant's own catch, the rule it is written for.
             (6717, Variant::ResetTimerOnAnyRpc) => Some(
@@ -1683,13 +1820,14 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
         };
         if let Some(expected) = own_bug {
             assert!(
-                verdict.as_ref().is_some_and(|v| v.starts_with(expected)),
+                outcome.violation().is_some_and(|v| v.starts_with(expected)),
                 "seed {seed} under {variant:?} is no longer caught over its own bug with \
-                 `{expected}`: {verdict:?}; re-audit the pin"
+                 `{expected}`: {outcome:?}; re-audit the pin"
             );
         } else {
             assert_eq!(
-                verdict, &None,
+                outcome,
+                &VariantOutcome::Passed,
                 "seed {seed} under {variant:?}: the run no longer passes the check"
             );
         }
@@ -1888,7 +2026,7 @@ fn a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_i
         for s in &received {
             assert_received_straddle(&report, s);
         }
-        let verdict = checked(&report, &moved).map_or(Ok(()), Err);
+        let verdict = checked(&report, &moved);
         if verdict.is_err() {
             write_trace(&format!("raft-term-raise-{seed}"), &report.jsonl());
         }
@@ -1981,6 +2119,12 @@ fn a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_i
 /// 2, decided 9.447 µs before its isolation at **1.24716 s** and traced 1.297 ms into
 /// it, at the delivery of server 1's **AppendEntries** of term 2 rather than its
 /// RequestVote. The count and the first are both asserted, as before.
+///
+/// D-215 moved the run at 1.231 s, where a leader that can no longer count on its lease takes
+/// a round for a read. The mechanism is as before: still seven isolations straddle, and the
+/// first is still server 2's from term 1 to 2 at server 1's AppendEntries, decided 5.938 µs
+/// before its isolation at **1.24263 s** and traced 3.158 ms into it.
+// D-221: the first isolation's times after D-215.
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
 #[test]
 fn seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time() {
@@ -1999,7 +2143,7 @@ fn seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_ti
         &report,
         7,
         (2, 1, 2, "follower"),
-        "pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.24716s) to Instant(1.54716s)",
+        "pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.24263s) to Instant(1.54263s)",
     );
     assert_eq!(
         straddle.causes,
@@ -2038,6 +2182,12 @@ fn seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_ti
 /// because it is the seed the shape has been pinned on, and seed 2's own run is not
 /// pinned anywhere. The numbers below are the new ones and are asserted to the
 /// nanosecond, so the next move says so.
+///
+/// D-215 moved the run at 1.210 s, as it did seed 1's. Seed 4 still holds exactly one such
+/// change, a later one: server 2's from term 9 to 10, caused by server 1's RequestVote of
+/// term 10, received at 5.562628546 s, with the isolation 1.454 µs later at 5.56263 s and the
+/// step 459.194 µs into it. The shape is reached on 295 of the first thousand seeds.
+// D-221: the change that D-215 leaves on the seed.
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
 #[test]
 fn seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation() {
@@ -2055,16 +2205,16 @@ fn seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolati
     };
     assert_eq!(
         (s.server, s.before, s.term, s.role, s.causes.as_slice()),
-        (2, 1, 2, "follower", &[(1, "request-vote", 2)][..]),
+        (2, 9, 10, "follower", &[(1, "request-vote", 10)][..]),
         "seed 4 steps another change: {s:?}"
     );
     assert_eq!(
         (s.received, s.from, s.decided, s.until),
         (
-            ananke_env::Instant::from_nanos(1_224_602_510),
-            ananke_env::Instant::from_nanos(1_224_610_000),
-            ananke_env::Instant::from_nanos(1_225_627_305),
-            ananke_env::Instant::from_nanos(1_524_610_000),
+            ananke_env::Instant::from_nanos(5_562_628_546),
+            ananke_env::Instant::from_nanos(5_562_630_000),
+            ananke_env::Instant::from_nanos(5_563_089_194),
+            ananke_env::Instant::from_nanos(5_862_630_000),
         ),
         "seed 4's receipt, isolation or step moved: {s:?}"
     );
@@ -2072,8 +2222,8 @@ fn seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolati
     assert_eq!(
         report.isolation_keeps_its_term_by(RecordTime::Decided, s.server, s.from, s.until),
         Err(
-            "pre-vote: server 2 raised its term from 1 to 2 while isolated from \
-             Instant(1.22461s) to Instant(1.52461s)"
+            "pre-vote: server 2 raised its term from 9 to 10 while isolated from \
+             Instant(5.56263s) to Instant(5.86263s)"
                 .to_owned()
         )
     );
@@ -2102,7 +2252,8 @@ fn a_server_without_pre_vote_is_caught_on_the_term_raise_schedule() {
             raft::Schedule::term_raise_behind_a_step(TERM_RAISE_TRIES),
             Variant::NoPreVote,
         );
-        let _ = checked(&report, &moved);
+        // Nothing below reads the verdict, but an undecided run is still printed (D-204).
+        let _ = VariantOutcome::reported(checked(&report, &moved));
         // PROPOSED(D-050): the excuse needs every change received by the start.
         let mut mixed = 0;
         for &(server, from, until) in &report.isolations {
@@ -2195,24 +2346,29 @@ fn assert_received_straddle(report: &raft::Report, s: &raft::ReceivedStraddle) {
 #[test]
 fn the_correct_server_passes_every_seed() {
     let coverage = Mutex::new(Coverage::default());
-    let episodes = Mutex::new((ReseedEpisodes::default(), EpisodeLengths::default()));
     let moved = Mutex::new(MovedSeeds::default());
-    let verdicts = sweep(released_seeds(), |seed| {
+    let per_seed = sweep(released_seeds(), |seed| {
         let report = raft::run(seed, Variant::Correct);
-        coverage.lock().unwrap().add(&report);
-        {
-            let mut episodes = episodes.lock().unwrap();
-            let (counts, lengths) = &mut *episodes;
-            counts.add(&report, lengths);
-        }
-        checked(&report, &moved).map_or(Ok(()), |violation| {
-            write_trace(&format!("raft-{seed}"), &report.jsonl());
-            Err(violation)
-        })
+        tally(&coverage).add(&report);
+        let result = checked(&report, &moved)
+            // D-215: no server votes while a lease can count on its promise.
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
+            .inspect_err(|_| write_trace(&format!("raft-{seed}"), &report.jsonl()));
+        (result, report.reseed_episodes())
     });
     let coverage = coverage.into_inner().unwrap();
     eprintln!("Correct: {coverage:?}");
-    let (mut episodes, lengths) = episodes.into_inner().unwrap();
+    // Each expected count is a sum of fractions. Preserve both the seed order
+    // and the order of the episodes within it, including on parallel runners.
+    let mut episodes = ReseedEpisodes::default();
+    let mut lengths = EpisodeLengths::default();
+    let verdicts: Vec<_> = per_seed
+        .into_iter()
+        .map(|(result, measurements)| {
+            episodes.add(measurements, &mut lengths);
+            result
+        })
+        .collect();
     episodes.finish(lengths);
     eprintln!("Correct: re-seed episodes (D-049): {episodes:?}");
     print_moved("Correct", moved);
@@ -2222,6 +2378,45 @@ fn the_correct_server_passes_every_seed() {
     coverage.assert_complete();
 }
 
+#[path = "support/worker_counts.rs"]
+mod worker_counts;
+
+/// Compare every printed Correct record on seeds 0–19. The D-049 record includes
+/// non-integral expected counts whose last bits used to depend on worker order.
+#[test]
+fn the_reseed_episode_record_is_identical_with_one_worker_and_four() {
+    let records = |workers| {
+        worker_counts::records("the_correct_server_passes_every_seed", workers, "Correct:")
+    };
+    let serial = records("1");
+    assert_eq!(serial.len(), 3);
+    for _ in 0..3 {
+        assert_eq!(serial, records("4"));
+    }
+
+    // The nightly found a tied maximum outside the replay's 20 seeds. Exercise
+    // both arrival orders through the same accumulator that prints its witness.
+    // D-221: the seeds are here for their tie alone, which D-212 and D-215 undid. They run as
+    // the nightly found them, so no later move of the schedules can undo it again.
+    let first = raft::run(514, raft_as_found(Variant::Correct));
+    let second = raft::run(7124, raft_as_found(Variant::Correct));
+    assert_eq!(first.largest_follower_log().0, 342);
+    assert_eq!(second.largest_follower_log().0, 342);
+    for reports in [[&first, &second], [&second, &first]] {
+        let mut coverage = Coverage::default();
+        for report in reports {
+            coverage.add(report);
+        }
+        assert_eq!(
+            (
+                coverage.largest_follower_log,
+                coverage.largest_follower_log_seed
+            ),
+            (342, 514)
+        );
+    }
+}
+
 /// The negative controls: each known bug is caught on some seed, and the rate is
 /// reported. Takes a set, so a pair of bugs is asked the same question as one
 /// (D-045); the sweep's own list is all single variants.
@@ -2229,7 +2424,7 @@ fn is_caught(variants: impl Into<Variants>) {
     let variants = variants.into();
     let moved = Mutex::new(MovedSeeds::default());
     let caught: Vec<String> = sweep(released_seeds(), |seed| {
-        checked(&raft::run(seed, variants), &moved)
+        variant_violation(checked(&raft::run(seed, variants), &moved))
     })
     .into_iter()
     .flatten()
@@ -2268,7 +2463,7 @@ struct MovedSeeds {
 /// the reasoning and fails the sweep.
 // PROPOSED(D-051): a removed catch is asserted against the isolation or the flag it
 // names.
-fn checked(report: &raft::Report, moved: &Mutex<MovedSeeds>) -> Option<String> {
+fn checked(report: &raft::Report, moved: &Mutex<MovedSeeds>) -> Result<(), String> {
     let (seed, variants) = (report.seed, report.variants);
     let verdict = report.check();
     match report.moved_by_decision_time(&verdict) {
@@ -2328,9 +2523,7 @@ fn checked(report: &raft::Report, moved: &Mutex<MovedSeeds>) -> Option<String> {
                  term change of server {server} straddles the start of that isolation, from \
                  {from:?} to {until:?}"
             );
-            moved
-                .lock()
-                .unwrap()
+            tally(moved)
                 .removed
                 .push((seed, format!("{was} [{}]", straddles.join("; "))));
         }
@@ -2371,16 +2564,14 @@ fn checked(report: &raft::Report, moved: &Mutex<MovedSeeds>) -> Option<String> {
                     )
                 })
                 .collect();
-            moved
-                .lock()
-                .unwrap()
+            tally(moved)
                 .removed
                 .push((seed, format!("{was} [{}]", reasons.join("; "))));
         }
-        Some(Moved::Gained(now)) => moved.lock().unwrap().added.push((seed, now)),
+        Some(Moved::Gained(now)) => tally(moved).added.push((seed, now)),
         None => {}
     }
-    verdict.err()
+    verdict
 }
 
 /// Prints what D-047 moved over a sweep, fifty lines of each at most.
@@ -2409,7 +2600,7 @@ fn print_moved(name: &str, moved: Mutex<MovedSeeds>) {
 fn a_server_without_pre_vote_is_caught() {
     let moved = Mutex::new(MovedSeeds::default());
     let caught: Vec<String> = sweep(released_seeds(), |seed| {
-        checked(&raft::run(seed, Variant::NoPreVote), &moved)
+        variant_violation(checked(&raft::run(seed, Variant::NoPreVote), &moved))
     })
     .into_iter()
     .flatten()
@@ -2481,13 +2672,19 @@ fn a_server_that_applies_before_commit_compacts_past_its_commit_index() {
 
 /// The seed the follower-log bound's pair is pinned at. Five seeds of the first
 /// thousand carry a replica's log past [`raft::FOLLOWER_LOG_BOUND`] under
-/// [`Variant::FollowerNeverCompacts`] — 116, 429, 512, 577 and 757 — and this is
-/// the one with the most room: 878 entries against the bound's 768, where seed
-/// 116, the lowest, holds 788. A pin two per cent over a bound would go quiet at
-/// the next schedule move and say nothing about it.
+/// [`Variant::FollowerNeverCompacts`] — 42, 116, 203, 324 and 748 — and this is
+/// the one with the most room: 1,025 entries against the bound's 768, where seed
+/// 748 holds 777. A pin one per cent over a bound would go quiet at the next
+/// schedule move and say nothing about it.
 // PROPOSED(D-078): Stage B's exit measures the largest in-memory log of any
 // follower replica.
-const FOLLOWER_LOG_SEED: u64 = 512;
+// D-221: seed 324 on the server as it stands.
+const FOLLOWER_LOG_SEED: u64 = 324;
+
+/// The seed that held the pin before D-212 and D-219 moved its run: 878 entries as it was
+/// found ([`raft_as_found`]), and 614 on the server as it stands, inside the bound.
+// D-221
+const FOLLOWER_LOG_SEED_AS_FOUND: u64 = 512;
 
 /// Stage B's exit bound on a follower's log, with the known-buggy variant beside
 /// it that the same check catches (CLAUDE.md's pair rule).
@@ -2501,9 +2698,10 @@ const FOLLOWER_LOG_SEED: u64 = 512;
 /// test at any tier, which is how the review of this slice found it.
 ///
 /// **The rate, measured before it is asserted (D-061).** Over the first thousand
-/// seeds in release, the variant is caught on **5** — 116, 429, 512, 577 and 757 —
+/// seeds in release, the variant is caught on **5** — 42, 116, 203, 324 and 748 —
 /// and on every one of the five it is this bound that catches it; its largest
-/// follower log is 878 entries, 73 × the threshold, on seed 512. Half a per cent
+/// follower log is 1,025 entries on seed 324. (It was five before D-212, D-215 and
+/// D-219 too, but for seed 116 five others.) Half a per cent
 /// is far too thin for a sweep at the gate's twenty seeds, so this is pinned at a
 /// seed instead of swept: [`FOLLOWER_LOG_SEED`] asserts the mechanism by name, at
 /// every tier, and the sweep's own `follower_log_multiples` keeps the distribution
@@ -2517,43 +2715,63 @@ const FOLLOWER_LOG_SEED: u64 = 512;
 fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
     let bound = raft::FOLLOWER_LOG_BOUND;
 
-    let broken = raft::run(FOLLOWER_LOG_SEED, Variant::FollowerNeverCompacts);
-    let (longest, server) = broken.largest_follower_log();
-    let violation = broken.check().expect_err(&format!(
-        "seed {FOLLOWER_LOG_SEED} under FollowerNeverCompacts passed every check; its \
-         largest follower log was {longest} entries against the {bound} of the bound"
-    ));
-    assert!(
-        violation.contains("follower log:"),
-        "seed {FOLLOWER_LOG_SEED} under FollowerNeverCompacts is caught, but by something \
-         else first — the pin asserts this bound's own mechanism: {violation}"
+    let now = raft::run(FOLLOWER_LOG_SEED_AS_FOUND, Variant::FollowerNeverCompacts);
+    assert_eq!(
+        now.check().err(),
+        None,
+        "seed {FOLLOWER_LOG_SEED_AS_FOUND} outgrows the bound again on the server as it stands: \
+         run the pin there"
     );
-    assert!(
-        longest > bound,
-        "the violation names the bound, so the log must be past it: {longest} of {bound} \
-         on server {server}"
-    );
-    eprintln!(
-        "FollowerNeverCompacts: seed {FOLLOWER_LOG_SEED} held {longest} entries on server \
-         {server}, past the bound's {bound}"
-    );
+    for (seed, broken, correct) in [
+        (
+            FOLLOWER_LOG_SEED,
+            Variants::from(Variant::FollowerNeverCompacts),
+            Variants::default(),
+        ),
+        (
+            FOLLOWER_LOG_SEED_AS_FOUND,
+            raft_as_found(Variant::FollowerNeverCompacts),
+            raft_as_found(Variant::Correct),
+        ),
+    ] {
+        let broken = raft::run(seed, broken);
+        let (longest, server) = broken.largest_follower_log();
+        let violation = broken.check().expect_err(&format!(
+            "seed {seed} under FollowerNeverCompacts passed every check; its \
+             largest follower log was {longest} entries against the {bound} of the bound"
+        ));
+        assert!(
+            violation.contains("follower log:"),
+            "seed {seed} under FollowerNeverCompacts is caught, but by something \
+             else first — the pin asserts this bound's own mechanism: {violation}"
+        );
+        assert!(
+            longest > bound,
+            "the violation names the bound, so the log must be past it: {longest} of {bound} \
+             on server {server}"
+        );
+        eprintln!(
+            "FollowerNeverCompacts: seed {seed} held {longest} entries on server \
+             {server}, past the bound's {bound}"
+        );
 
-    let correct = raft::run(FOLLOWER_LOG_SEED, Variants::default());
-    let (longest, server) = correct.largest_follower_log();
-    assert!(
-        correct.check().is_ok(),
-        "the correct half of the pair must pass: {:?}",
-        correct.check().err()
-    );
-    assert!(
-        longest <= bound,
-        "the correct server's own log is what the bound is about: {longest} of {bound} \
-         on server {server}"
-    );
-    eprintln!(
-        "Correct: seed {FOLLOWER_LOG_SEED} held {longest} entries on server {server}, \
-         inside the {bound} of the bound"
-    );
+        let correct = raft::run(seed, correct);
+        let (longest, server) = correct.largest_follower_log();
+        assert!(
+            correct.check().is_ok(),
+            "the correct half of the pair must pass: {:?}",
+            correct.check().err()
+        );
+        assert!(
+            longest <= bound,
+            "the correct server's own log is what the bound is about: {longest} of {bound} \
+             on server {server}"
+        );
+        eprintln!(
+            "Correct: seed {seed} held {longest} entries on server {server}, \
+             inside the {bound} of the bound"
+        );
+    }
 }
 
 #[test]
@@ -2614,7 +2832,11 @@ fn a_server_whose_adoption_is_as_built_is_caught() {
             .iter()
             .any(|f| matches!(f, Fault::CrashAdopting { .. }));
         let adoptions = report.count(|e| matches!(e, TraceEvent::RaftAdopted { .. }));
-        (checked(&report, &moved), stormed, adoptions)
+        (
+            variant_violation(checked(&report, &moved)),
+            stormed,
+            adoptions,
+        )
     });
     let caught: Vec<&String> = outcomes.iter().filter_map(|(v, _, _)| v.as_ref()).collect();
     let stormed = outcomes.iter().filter(|(_, s, _)| *s).count();
@@ -2661,7 +2883,10 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
     let moved = Mutex::new(MovedSeeds::default());
     let outcomes: Vec<(Option<String>, usize)> = sweep(released_seeds(), |seed| {
         let report = raft::run(seed, Variant::RefusalNotDurable);
-        (checked(&report, &moved), crashes_while_refused(&report))
+        (
+            variant_violation(checked(&report, &moved)),
+            crashes_while_refused(&report),
+        )
     });
     let caught: Vec<&String> = outcomes.iter().filter_map(|(v, _)| v.as_ref()).collect();
     let fired = outcomes.iter().filter(|(_, hits)| *hits > 0).count();
@@ -2690,26 +2915,122 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
     // queue alone the catch was 16 of the first thousand seeds, none of them below seed
     // 100 (the first at 119); with the key layout and the store's format record
     // (D-059, D-060) it was 9, the first at seed 158. Since D-078 moved every
-    // schedule again it is **58 of the first thousand, 5.8 %**, the first at seed 20,
-    // and every one of the 58 is the `match starts` oracle's rather than state
-    // machine safety's — D-078's own entry says so and D-079 re-measured it, on that
-    // branch and on `main` alike. The 0.7 % this comment argued from, and the seven
-    // seeds it named, are the figures of the tree before D-078.
+    // schedule again it was 58 of the first thousand, 5.8 %, every one of the 58 the
+    // `match starts` oracle's rather than state machine safety's — D-078's own entry
+    // says so and D-079 re-measured it, on that branch and on `main` alike. On the tree
+    // of D-113 it is **54 of the first thousand, 5.4 %**, still the first at
+    // seed 20 and still every one the oracle's. The 0.7 % this comment argued from, and
+    // the seven seeds it named, are the figures of the tree before D-078.
     //
-    // At 5.8 % a hundred seeds catch none about once in four hundred
-    // (0.942^100 = 2.5e-3) and the gate's twenty about three times in ten
-    // (0.942^20 = 0.30). So the hundred-seed tier is now comfortably above D-061's
+    // At 5.4 % a hundred seeds catch none about once in two hundred and sixty
+    // (0.946^100 = 3.9e-3) and the gate's twenty about one time in three
+    // (0.946^20 = 0.33). So the hundred-seed tier is now comfortably above D-061's
     // 5 % rule rather than the coin-flip it was, and only the gate's twenty still
     // needs the pin. **Where the assertion sits is the owner's** (D-056): it stays at
     // the thousand-seed tier until the owner moves it, and this note records that the
-    // reason for putting it there has gone rather than moving it. Seed 102 is pinned
-    // with its mechanism at every tier:
-    // `seed_102_pins_the_refusal_that_is_not_durable_which_a_hundred_seeds_can_miss`.
-    // Seeds 119 and 158, which held that pin before and which the moved schedules took
-    // the situation off, are kept beside it as asserted absences.
+    // reason for putting it there has gone rather than moving it. Seed 21 pins the
+    // second first rise of a refused follower's match at every tier. Seeds 102, 119
+    // and 158 still assert the absence of the situations they once reached.
     if released_seeds() >= 1000 {
         assert!(!caught.is_empty(), "RefusalNotDurable was never caught");
     }
+}
+
+/// `RefusalNotDurable` tripping the match-starts fold for its own reason, at every tier: the
+/// sweep above asserts the catch only from the thousand (D-056), and D-113 §5 made the
+/// fold read a reset to 0 as a window where the follower holds a store. Here it does not: node 2
+/// has refused its store, its answer stamped 0 is its own, and the number comes back only because
+/// its refusal did not survive the crash after it, so the second rise is a store that lost its
+/// state and opened again as if whole. With the trace's `RaftRefused` records taken out, the 0
+/// reads as a delayed answer and the fold says nothing: the refusal is what the catch rests on.
+///
+/// D-215 moved the run at 1.217 s, where a read takes a round that its lease served before, and
+/// D-212 and D-219 move it too: no store is refused on it now. So the seed runs as it was found
+/// ([`raft_as_found`]), and on the server as it stands the fold is asserted quiet, for that
+/// reason. There seed 59 has the same shape with server 3. The variant is caught on 62 of seeds
+/// 0..1000, on 59 of them by this fold.
+// D-221: seed 21 as it was found, and seed 59 on the server as it stands.
+#[test]
+fn seed_21_a_refused_followers_zero_opens_no_window() {
+    let now = raft::run(21, Variant::RefusalNotDurable);
+    assert!(
+        refusals(&now).is_empty() && raft::match_starts_are_first_rises(&now.records).is_ok(),
+        "seed 21 refuses a store again on the server as it stands: run the pin there"
+    );
+    a_refused_followers_zero_opens_no_window(
+        &raft::run(21, raft_as_found(Variant::RefusalNotDurable)),
+        2,
+        293,
+    );
+    a_refused_followers_zero_opens_no_window(&raft::run(59, Variant::RefusalNotDurable), 3, 303);
+}
+
+/// The shape of seed 21's pin on `report`: leader 1 of term 11 traces a second first rise of
+/// `follower`'s match under incarnation 1, at `matched`.
+fn a_refused_followers_zero_opens_no_window(report: &raft::Report, follower: u64, matched: u64) {
+    let (seed, leader, incarnation) = (report.seed, 1, 1);
+    let records = &report.records;
+    let why = raft::match_starts_are_first_rises(records)
+        .err()
+        .unwrap_or_else(|| panic!("seed {seed} is no longer caught by the fold: read its trace"));
+    assert!(
+        why.contains(&format!(
+            "leader 1 of term 11 of group 2 traced a second first rise of {follower}'s match \
+             under incarnation 1"
+        )),
+        "the violation seed {seed} is pinned for: {why}"
+    );
+    let on =
+        |record: &TraceRecord, node: u64| record.node.map(|at| u64::from(at.get())) == Some(node);
+    let rise = |record: &TraceRecord| {
+        on(record, leader)
+            && matches!(record.event, TraceEvent::RaftMatchStarted { follower: f, incarnation: of, .. }
+                if f == follower && of == incarnation)
+    };
+    let second = records
+        .iter()
+        .position(|record| {
+            rise(record)
+                && matches!(
+                    record.event,
+                    TraceEvent::RaftMatchStarted { matched: m, .. } if m == matched
+                )
+        })
+        .expect("the second rise the violation names");
+    let first = records[..second]
+        .iter()
+        .rposition(rise)
+        .expect("the first rise of that key");
+    let between = &records[first..second];
+    let refused = between
+        .iter()
+        .position(|record| matches!(&record.event, TraceEvent::RaftRefused { server, .. } if *server == follower))
+        .expect("the follower refused its store between the two rises");
+    let zero = between[refused..]
+        .iter()
+        .position(|record| {
+            on(record, leader)
+                && matches!(record.event, TraceEvent::RaftProgressReset { follower: f, incarnation: 0, .. } if f == follower)
+        })
+        .expect("the leader read the follower's 0 after the refusal");
+    assert!(
+        between[refused + zero..].iter().any(|record| matches!(
+            record.event,
+            TraceEvent::RaftRecovered { server, incarnation: of, .. }
+                if server == follower && of == incarnation
+        )),
+        "the follower did not open the same number again after the 0"
+    );
+    let without: Vec<TraceRecord> = records
+        .iter()
+        .filter(|record| !matches!(record.event, TraceEvent::RaftRefused { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        raft::match_starts_are_first_rises(&without),
+        Ok(()),
+        "with the refusal unread, the 0 reads as a delayed answer: the refusal is the catch"
+    );
 }
 
 /// Seed 102, which pinned `RefusalNotDurable`'s own mechanism at every tier from
@@ -2750,7 +3071,7 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
 /// runs: what is absent is the lost-state refusal, not every refusal.
 #[test]
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
-fn seed_102_pins_the_refusal_that_is_not_durable_which_a_hundred_seeds_can_miss() {
+fn seed_102_no_longer_reaches_a_lost_state_refusal() {
     let lost_state = |report: &raft::Report| -> Vec<(u64, ananke_env::Instant)> {
         report
             .records
@@ -2818,8 +3139,9 @@ fn seed_102_pins_the_refusal_that_is_not_durable_which_a_hundred_seeds_can_miss(
 /// simply has no laundered store to expose.
 ///
 /// The test asserts that absence with its reason, so the day an open drops a table again
-/// it says so and the pin can assert what each server does with it. The mechanism itself
-/// is pinned on seed 102 above, the bug's half, and on seed 687, the fix's.
+/// it says so and the pin can assert what each server does with it. Seed 102 also checks
+/// for the absence of a lost-state refusal. On seed 687 the correct server quiesces the
+/// damaged engine.
 ///
 /// Its companion for non-vacuity is the refusal matcher, which is asserted non-empty on
 /// both runs here: what is absent is the lost-state refusal, not every refusal, so a
@@ -3002,7 +3324,11 @@ fn a_leader_that_ignores_incarnations_never_forgets() {
         let report = raft::run(seed, Variant::IgnoreIncarnation);
         let resets = report.count(|e| matches!(e, TraceEvent::RaftProgressReset { .. }));
         let reseeded = reseed_completed(&report);
-        (checked(&report, &moved), resets, reseeded)
+        (
+            variant_violation(checked(&report, &moved)),
+            resets,
+            reseeded,
+        )
     });
     let caught: Vec<&String> = outcomes.iter().filter_map(|(v, _, _)| v.as_ref()).collect();
     let resets: usize = outcomes.iter().map(|(_, r, _)| *r).sum();
@@ -3129,7 +3455,7 @@ fn a_leader_that_shares_one_snapshot_directory_and_streams_one_follower_at_a_tim
                 })
                 .sum();
             (
-                checked(&report, &moved),
+                variant_violation(checked(&report, &moved)),
                 retook_at_one_index(&report),
                 report.aimed_streams,
                 !scrambled.is_empty(),
@@ -3262,9 +3588,8 @@ fn a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes() {
     /// exceeded the bound, and its stale read's violation is kept for the report.
     struct Seed {
         led: usize,
-        exceeded: bool,
         revoked: bool,
-        stale: Option<String>,
+        guardless: Option<VariantOutcome>,
         lease_reads_within: usize,
     }
     let per_seed = sweep(released_seeds(), |seed| {
@@ -3273,22 +3598,19 @@ fn a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes() {
         if !correct.drift_exceeded() {
             return Seed {
                 led,
-                exceeded: false,
                 revoked: false,
-                stale: None,
+                guardless: None,
                 lease_reads_within: correct.lease_reads(),
             };
         }
         let revoked = correct.lease_revokes() > 0;
-        let stale = match raft::run(seed, Variant::LeaseTrustsTheClock).check() {
-            Err(violation) if violation.contains("linearizability") => Some(violation),
-            _ => None,
-        };
+        let guardless = Some(VariantOutcome::reported(
+            raft::run(seed, Variant::LeaseTrustsTheClock).check(),
+        ));
         Seed {
             led,
-            exceeded: true,
             revoked,
-            stale,
+            guardless,
             lease_reads_within: 0,
         }
     });
@@ -3296,28 +3618,37 @@ fn a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes() {
     let mut revoked = 0;
     let mut stale = 0;
     let mut neither = 0;
+    let mut undecided = 0;
     let mut lease_reads_within = 0;
     let mut slowest_led = 0;
     let mut first_stale = String::new();
     for seed in per_seed {
         slowest_led += seed.led;
         lease_reads_within += seed.lease_reads_within;
-        if !seed.exceeded {
+        let Some(guardless) = seed.guardless else {
             continue;
-        }
+        };
         exceeded += 1;
         revoked += usize::from(seed.revoked);
-        let read_stale = seed.stale.is_some();
-        if let Some(violation) = seed.stale
-            && first_stale.is_empty()
-        {
-            first_stale = violation;
+        match guardless {
+            VariantOutcome::Undecided(_) => undecided += 1,
+            VariantOutcome::Violation(why)
+                if why
+                    .split_once(": ")
+                    .is_some_and(|(_, check)| check.starts_with("linearizability: ")) =>
+            {
+                if first_stale.is_empty() {
+                    first_stale = why;
+                }
+                stale += 1;
+            }
+            VariantOutcome::Passed | VariantOutcome::Violation(_) => {
+                neither += usize::from(!seed.revoked);
+            }
         }
-        stale += usize::from(read_stale);
-        neither += usize::from(!seed.revoked && !read_stale);
     }
     eprintln!(
-        "lease safety: drift beyond {DRIFT_BOUND_PPM} ppm on {exceeded} of {} seeds; of those, the guard revoked on {revoked}, a stale read was caught without the guard on {stale}, neither on {neither}; the slowest clock led {slowest_led} of the trials; {lease_reads_within} lease reads on the seeds within the bound; first stale: {first_stale}",
+        "lease safety: drift beyond {DRIFT_BOUND_PPM} ppm on {exceeded} of {} seeds; of those, the guard revoked on {revoked}, a stale read was caught without the guard on {stale}, neither on {neither}, guardless history undecided on {undecided}; the slowest clock led {slowest_led} of the trials; {lease_reads_within} lease reads on the seeds within the bound; first stale: {first_stale}",
         released_seeds()
     );
     assert!(exceeded > 0, "no seed exceeded the drift bound");
@@ -3334,9 +3665,8 @@ fn a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes() {
     //
     // The count on this tree is one lower than the same thousand seeds give with the
     // search D-080 replaced, which reported 42. The one it drops is seed 18, where the
-    // old search ran out of its budget rather than proving anything: an undecided search
-    // returns an error that says "linearizability", which this counter and `is_caught`
-    // both read as a catch. D-080 decides that history, and it is linearizable, so the
+    // old search ran out of its budget rather than proving anything: the old counter
+    // read that diagnostic as a catch. D-080 decides that history, and it is linearizable, so the
     // catch was never the variant's. The rate is the honest one, and the margin below is
     // computed at 4 %, which both figures round to.
     // PROPOSED(D-080): the read-only candidates go first, together.
@@ -3514,9 +3844,9 @@ struct EpisodeLengths {
 }
 
 impl ReseedEpisodes {
-    /// Adds `report`'s episodes, and each completed one's lengths to `lengths`.
-    fn add(&mut self, report: &raft::Report, lengths: &mut EpisodeLengths) {
-        for episode in report.reseed_episodes() {
+    /// Adds one seed's episodes, and each completed one's lengths to `lengths`.
+    fn add(&mut self, episodes: Vec<raft::ReseedEpisode>, lengths: &mut EpisodeLengths) {
+        for episode in episodes {
             self.episodes += 1;
             if !episode.completed {
                 continue;
@@ -3668,7 +3998,10 @@ impl Coverage {
         self.follower_compactions_swallowing_the_config += swallowed;
         self.seeds_with_a_follower_compaction += u64::from(follower_compactions > 0);
         let (longest, _) = report.largest_follower_log();
-        if longest > self.largest_follower_log {
+        if longest > self.largest_follower_log
+            || (longest == self.largest_follower_log
+                && report.seed < self.largest_follower_log_seed)
+        {
             self.largest_follower_log = longest;
             self.largest_follower_log_seed = report.seed;
         }
@@ -3932,11 +4265,20 @@ fn the_membership_scenario_has_byte_identical_traces_for_one_seed() {
 #[test]
 fn the_correct_server_passes_the_membership_scenario_on_every_seed() {
     let coverage = Mutex::new(MembershipCoverage::default());
+    let judged = Mutex::new(IncomingJudged::default());
     let verdicts = sweep(released_seeds(), |seed| {
         let report = membership::run(seed, Variant::Correct);
-        coverage.lock().unwrap().add(&report);
+        tally(&coverage).add(&report);
         report
-            .check()
+            .checked()
+            // D-216: a grow takes on servers 4 and 5, so check 13 had their logs to judge.
+            .and_then(|incoming| {
+                *tally(&judged) += incoming;
+                if report.grow_completed && incoming.voters < 2 {
+                    return Err(format!("seed {seed}: the grow completed, and {incoming}"));
+                }
+                Ok(())
+            })
             // PROPOSED(D-058): a joining server fed by snapshot, on every seed.
             .and_then(|()| {
                 let fed = report.snapshot_fed_joiners();
@@ -3967,10 +4309,13 @@ fn the_correct_server_passes_the_membership_scenario_on_every_seed() {
                     ))
                 }
             })
+            // D-215
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
             .inspect_err(|_| write_trace(&format!("membership-{seed}"), &report.jsonl()))
     });
     let coverage = coverage.into_inner().unwrap();
     eprintln!("Membership: {coverage:?}");
+    eprintln!("Membership: {}", judged.into_inner().unwrap());
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
     }
@@ -3985,7 +4330,7 @@ fn a_server_that_counts_one_majority_in_joint_consensus_is_caught() {
     let outcomes: Vec<(Option<String>, bool)> = sweep(released_seeds(), |seed| {
         let report = membership::run(seed, Variant::SingleMajorityInJointConsensus);
         (
-            report.check().err(),
+            variant_violation(report.check()),
             !report.snapshot_fed_joiners().is_empty(),
         )
     });
@@ -4472,22 +4817,19 @@ fn the_incremental_checker_agrees_with_the_fold_over_the_whole_trace() {
 use ananke_sim::quorum::{self, Disk, Half};
 
 /// One half of the re-seed scenario over the sweep's seeds under `variant`: every
-/// seed's violation, if it has one, and the figures the tests print.
-fn quorum_sweep(variant: Variant, half: Half) -> (Vec<String>, QuorumFigures) {
+/// seed's outcome and the figures the tests print.
+fn quorum_sweep(variant: Variant, half: Half) -> (Vec<VariantOutcome>, QuorumFigures) {
     let figures = Mutex::new(QuorumFigures::default());
-    let violations: Vec<String> = sweep(released_seeds(), |seed| {
+    let outcomes = sweep(released_seeds(), |seed| {
         let report = quorum::run(seed, variant, half);
-        figures.lock().unwrap().add(&report);
-        report.check().err().inspect(|_| {
-            if variant == Variant::Correct {
-                write_trace(&format!("quorum-{half:?}-{seed}"), &report.jsonl());
-            }
-        })
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    (violations, figures.into_inner().unwrap())
+        tally(&figures).add(&report);
+        let result = report.check();
+        if variant == Variant::Correct && result.is_err() {
+            write_trace(&format!("quorum-{half:?}-{seed}"), &report.jsonl());
+        }
+        VariantOutcome::reported(result)
+    });
+    (outcomes, figures.into_inner().unwrap())
 }
 
 /// What one half of the re-seed scenario saw over a sweep, in check-quorum windows
@@ -4502,6 +4844,11 @@ struct QuorumFigures {
     slowest_reseed_windows: f64,
     commits_after_install: u64,
     slowest_commit_windows: f64,
+    /// The runs by how many snapshots the refused follower installed in the hold until that
+    /// commit.
+    // D-222
+    by_installs: BTreeMap<usize, u64>,
+    late_commits: quorum::LateCommits,
     chunk_acks: usize,
     refused_rejections: usize,
     oversized: usize,
@@ -4529,6 +4876,8 @@ impl QuorumFigures {
             self.commits_after_install += 1;
             self.slowest_commit_windows = self.slowest_commit_windows.max(windows(at));
         }
+        self.late_commits.add(cut, &hold);
+        *self.by_installs.entry(hold.installs.len()).or_default() += 1;
         self.chunk_acks += hold.chunk_acks;
         self.refused_rejections += hold.refused_rejections;
         self.oversized += hold.oversized;
@@ -4540,11 +4889,15 @@ impl QuorumFigures {
 /// the correct leader steps down within two check-quorum windows of its re-seed
 /// stream being blocked, naming the refused follower as the answer it did not
 /// count; and with the stream open it keeps its office through the install and
-/// commits through the re-seeded follower after it.
+/// commits through the re-seeded follower after it. The follower needs at most
+/// [`quorum::MOST_INSTALLS`] snapshots. The commit comes within
+/// [`quorum::COMMIT_AFTER_INSTALL`] of the last, and in the time that so many take
+/// ([`quorum::COMMIT_AFTER_CUT`], D-222).
 #[test]
 fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one() {
     for half in [Half::Blocked, Half::Open] {
-        let (violations, figures) = quorum_sweep(Variant::Correct, half);
+        let (outcomes, figures) = quorum_sweep(Variant::Correct, half);
+        let violations = violations(&outcomes);
         eprintln!(
             "Correct {half:?}: {} of {} seeds failed, {figures:?}, first: {}",
             violations.len(),
@@ -4552,9 +4905,16 @@ fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open
             violations.first().map_or("", String::as_str)
         );
         assert!(violations.is_empty(), "{}", violations[0]);
+        assert_decided(&outcomes);
         match half {
             Half::Blocked => assert_eq!(figures.step_downs_naming_the_refused, figures.seeds),
-            Half::Open => assert_eq!(figures.commits_after_install, figures.seeds),
+            Half::Open => {
+                assert_eq!(figures.commits_after_install, figures.seeds);
+                // D-222: 124 of the first 140,000 seeds, and at most 15 in each ten thousand of them.
+                // A fault that makes more runs late is seen here, whatever each looks like.
+                assert_eq!(figures.late_commits.check(), Ok(()));
+            }
+            Half::Early => unreachable!("the early cut has its own tests below"),
         }
     }
 }
@@ -4567,7 +4927,8 @@ fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open
 /// leader's does not already show, so only the blocked half runs.
 #[test]
 fn a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_is_caught() {
-    let (caught, figures) = quorum_sweep(Variant::RefusedCountsForQuorum, Half::Blocked);
+    let (outcomes, figures) = quorum_sweep(Variant::RefusedCountsForQuorum, Half::Blocked);
+    let caught = violations(&outcomes);
     eprintln!(
         "{:?} Blocked: caught on {} of {} seeds, {figures:?}, first: {}",
         Variants::from(Variant::RefusedCountsForQuorum),
@@ -4600,7 +4961,8 @@ fn a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_
 /// steps down as the correct one does.
 #[test]
 fn a_leader_that_counts_nothing_from_a_refused_follower_is_caught() {
-    let (caught, figures) = quorum_sweep(Variant::RefusedNeverCounts, Half::Open);
+    let (outcomes, figures) = quorum_sweep(Variant::RefusedNeverCounts, Half::Open);
+    let caught = violations(&outcomes);
     eprintln!(
         "{:?} Open: caught on {} of {} seeds, {figures:?}, first: {}",
         Variants::from(Variant::RefusedNeverCounts),
@@ -4615,6 +4977,64 @@ fn a_leader_that_counts_nothing_from_a_refused_follower_is_caught() {
     );
 }
 
+/// The most seeds of the early cut, at any tier: every seed is decided the same way.
+// D-212
+const EARLY_CUT_CAP: u64 = 200;
+
+/// The re-seed scenario with the third server cut off before the leader has committed the
+/// refused follower's fence ([`Half::Early`]), under `variant`: each seed's outcome.
+// D-212
+fn early_cut(variant: Variant) -> Vec<VariantOutcome> {
+    let run = seeds().min(EARLY_CUT_CAP);
+    let outcomes = sweep(run, |seed| {
+        let report = quorum::run(seed, variant, Half::Early);
+        VariantOutcome::reported(report.check())
+    });
+    let caught = violations(&outcomes);
+    eprintln!(
+        "{:?} Early: ANANKE_SEEDS={} ran {run} (EARLY_CUT_CAP={EARLY_CUT_CAP}), {} failed, \
+         first: {}",
+        Variants::from(variant),
+        seeds(),
+        caught.len(),
+        caught.first().map_or("", String::as_str)
+    );
+    outcomes
+}
+
+/// What the fence costs (D-212). Three servers stand one loss. Here two come together: a
+/// follower has lost its store, and the third server goes before the leader has committed the
+/// entry that settles the loss. On every seed the leader steps down within two check-quorum
+/// windows and names the refused follower as the one it did not count, no server commits
+/// anything while the third is away, and the group commits again once it is back.
+// D-212
+#[test]
+fn a_cut_before_the_fence_is_committed_stops_the_group_until_it_heals() {
+    let violations = violations(&early_cut(Variant::Correct));
+    assert!(violations.is_empty(), "{}", violations[0]);
+}
+
+/// The pair: the leader before D-212 keeps its office through the same hold, on every seed,
+/// and commits through the follower that lost its store. The third server it cannot hear may
+/// lead a later term by then with that follower's vote; `sim/cores.rs` has the schedule.
+// D-212
+#[test]
+fn a_leader_that_counts_a_reseeded_follower_at_once_stays_through_the_early_cut() {
+    let outcomes = early_cut(Variant::ReseededCountsAtOnce);
+    let caught = violations(&outcomes);
+    assert_eq!(
+        caught.len(),
+        outcomes.len(),
+        "not caught on every seed: {caught:?}"
+    );
+    assert!(
+        caught
+            .iter()
+            .all(|v| v.contains(": check quorum: ") && v.contains("kept its office")),
+        "caught by something other than the kept office: {caught:?}"
+    );
+}
+
 /// What the scenario's instant disk leaves out (D-049), measured rather than
 /// assumed: on the sweep's disk a refused server's verification, repair and
 /// adoption take over a check-quorum window, it answers nothing at all meanwhile,
@@ -4626,21 +5046,23 @@ fn a_leader_that_counts_nothing_from_a_refused_follower_is_caught() {
 /// says so. The correct leader's figures are printed beside it: it loses
 /// office on the same kind of seed, and a step-down naming the refused follower is
 /// one where the stream itself stalled for a window on the disk. A failure with no
-/// step-down is a seed whose re-seed did not finish within the hold on that disk,
-/// printed with its seed.
+/// step-down is a seed whose re-seed did not finish within the hold on that disk, or whose
+/// commit came too late after it (D-222), printed with its seed.
 #[test]
 fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count() {
     for variant in [Variant::RefusedCountsForQuorum, Variant::Correct] {
-        let outcomes: Vec<(u64, bool, Option<Vec<u64>>)> = sweep(released_seeds(), |seed| {
+        let outcomes = sweep(released_seeds(), |seed| {
             let report = quorum::run_on(seed, variant, Half::Open, Disk::Sweep);
             let lost = report
                 .hold()
                 .and_then(|hold| hold.quorum_lost)
                 .map(|(_, uncounted)| uncounted);
-            (seed, report.check().is_err(), lost)
+            (seed, VariantOutcome::reported(report.check()), lost)
         });
-        let failed: Vec<&(u64, bool, Option<Vec<u64>>)> =
-            outcomes.iter().filter(|(_, f, _)| *f).collect();
+        let failed: Vec<_> = outcomes
+            .iter()
+            .filter(|(_, outcome, _)| outcome.violation().is_some())
+            .collect();
         let silent = failed
             .iter()
             .filter(|(_, _, l)| l.as_ref().is_some_and(Vec::is_empty))
@@ -4649,8 +5071,8 @@ fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count(
             .iter()
             .filter(|(_, _, l)| l.as_ref().is_some_and(|u| !u.is_empty()))
             .count();
-        // A failure with no step-down: the leader kept its office and the re-seed
-        // did not finish within the hold.
+        // A failure with no step-down: the leader kept its office, and the re-seed did not
+        // finish within the hold or the commit after it came too late.
         let unfinished: Vec<u64> = failed
             .iter()
             .filter(|(_, _, l)| l.is_none())
@@ -4664,6 +5086,7 @@ fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count(
             unfinished.len()
         );
         if variant == Variant::RefusedCountsForQuorum {
+            assert_decided(outcomes.iter().map(|(_, outcome, _)| outcome));
             assert_eq!(
                 named, 0,
                 "the leader as built named an uncounted follower: the variant was not injected"

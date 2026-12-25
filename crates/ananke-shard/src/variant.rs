@@ -3,8 +3,8 @@
 //! A node is configured with three sets of known bugs, one per layer.
 //! [`ananke_raft::Variant`] is the Raft core's: a protocol bug beside the correct
 //! protocol, caught by the sweeps. [`RangeVariant`](crate::range_variant::RangeVariant)
-//! is the range layer's: SHARD.md §10's twenty-four as the stages build them, and the
-//! test instruments its checks need beside them (Q37, PROPOSED D-105). These are the
+//! is the range layer's: SHARD.md §10's twenty-eight as the stages build them, and the
+//! test instruments its checks need beside them (Q37, D-105). These are the
 //! *node's* (SHARD.md §4): each is a plausible way to get Q41's round, the node's wire,
 //! its `snapshot` or `apply` task, Q15's whole-node refusal or the node's start wrong,
 //! built beside the correct node and caught by a check that asserts what the correct
@@ -24,14 +24,20 @@
 //! every tier. A variant no sweep can see keeps its deterministic check and says so:
 //! [`NodeVariant::HeldLocalDropped`] is one, because a client retries a request it
 //! loses and an `Applied` is superseded by the next one, so the sweep passes it at a
-//! thousand seeds. The `snapshot` task's own are [`NodeVariant::SNAPSHOT`], each a way
+//! thousand seeds. [`NodeVariant::SweepReadsTheRecordFirst`] is another (D-217).
+//! [`NodeVariant::UnheldLocalDropped`] has a deterministic check too,
+//! and `sim/split.rs`'s late copy and directed clients catch it on every seed (D-195).
+//! D-180's two, [`NodeVariant::PlaceholderRefusalDropped`] and
+//! [`NodeVariant::UnanswerableStreamTakesASlot`], have one each as well, and
+//! `sim/ranges/placeholder.rs`'s directed runs catch both on every seed.
+//! The `snapshot` task's own are [`NodeVariant::SNAPSHOT`], each a way
 //! to get a snapshot keyed by range and follower wrong; they are caught the same way,
 //! by deterministic checks in [`mod@crate::snapshot`].
 //!
 //! [`NodeVariant::PersistsNotArmed`] is caught over a small fixed set of scheduling
 //! seeds rather than on one, because what it breaks depends on which side of the
 //! task's race is polled first: the directed scenario is the set, not a seed.
-// PROPOSED(D-105): the node's set is §4's, and §10's variants are the range layer's.
+// D-105: the node's set is §4's, and §10's variants are the range layer's.
 // PROPOSED(D-108): the two range-layer instruments moved out of the node's set.
 
 use std::fmt;
@@ -163,10 +169,21 @@ pub enum NodeVariant {
     CompleteOnRestart,
     /// An install that carries the node's *first hosted* range's spans instead of the
     /// completed range's. `Engine::install_spans` removes every key of the spans it is
-    /// given and adds the staged tables in one switch (D-068), so a re-seed of one
-    /// range then deletes another range's Raft state and user keys while that range is
+    /// given and adds the staged tables in one switch (D-068), so a switch that replaced
+    /// them would delete another range's Raft state and user keys while that range is
     /// running — silently, on a node whose ranges are otherwise correct (D-066,
     /// D-075).
+    ///
+    /// **It is the planner's alone now.** The install path this was written for no longer
+    /// reads what it corrupts: `Install::spans` is a copy the switch ignores, a replica
+    /// with no descriptor replacing the snapshot's span (D-128) and one with a descriptor
+    /// its descriptor's (D-132). So it changes [`Snapshots::on_chunk`]'s output, which is
+    /// what its test asserts (`snapshot.rs`), and no switch; `sim/` does not run it.
+    /// [`InstallReplacesCopiedSpan`](Self::InstallReplacesCopiedSpan) is what keeps a
+    /// switch's wrong span beside the fix, and check 8's install clause what catches it.
+    ///
+    /// [`Snapshots::on_chunk`]: crate::snapshot::Snapshots::on_chunk
+    // D-132: what it no longer reaches, corrected.
     InstallWrongRangesSpans,
     /// A chunk naming a range the node does not host taken in and given an assembly,
     /// instead of refused on arrival. `range` is a peer's word: a leader that has not
@@ -195,14 +212,14 @@ pub enum NodeVariant {
     /// to any implementation: the refused directory's marker says lost, so nothing can
     /// open it at all. They are re-created in the *new* engine instead, and because
     /// nothing refused them they are created there as a first start would create them:
-    /// quarantine clear, incarnation 1, empty. Since the bootstrap (PROPOSED D-096) the
+    /// quarantine clear, incarnation 1, empty. Since the bootstrap (D-096) the
     /// store that opens first is range 0's, so the variant refuses the root alone and
     /// leaves every other replica the node hosts unrefused: on a bootstrap node of the
     /// sharded quorum scenario, five, the meta range's and the four user ranges'. That
     /// is the same harm one range along — those replicas voting again on state their
     /// node lost (D-035) and their ranges' leaders keeping a `matched` the rebuilt log
     /// cannot honour (D-042) — reached by the mistake a reader of §11 would actually
-    /// make (PROPOSED D-101; D-104).
+    /// make (D-101; D-104).
     RefuseOneRangeOnly,
     /// The re-seed built in the refused directory instead of a new one beside it,
     /// which opens fresh a directory that held a store (D-041).
@@ -211,9 +228,13 @@ pub enum NodeVariant {
     /// the one past the highest present: a node refused twice hands back its first
     /// refusal's directory (D-041).
     ReuseLostGeneration,
-    /// A start opening the newest directory whatever its marker says, instead of the
-    /// newest not marked lost (D-066). A node refused into a new directory that
-    /// crashed before that directory held anything then reopens the refused one.
+    /// A start opening the newest directory whatever its marker says, instead of a later
+    /// one only where its re-seed finished (D-066, D-212). A node that crashed inside its
+    /// re-seed then opens the half-built directory as a store. The replicas whose refused
+    /// mark the crash forestalled come back as first starts, and vote and lead on state the
+    /// node lost. The re-seed itself still marks its directory whole at its end, so this is
+    /// the question alone left out. Caught by `reseed::tests` here and by
+    /// `sim/reseed_cut_short.rs`'s crashes inside a re-seed.
     OpenNewestEvenIfLost,
     /// A replica of a re-seeded node answering before its durable refused mark is
     /// written into the new engine. Every replica in a fresh engine would otherwise
@@ -221,6 +242,13 @@ pub enum NodeVariant {
     /// answers first is a replica that may vote again on state its node lost (D-035)
     /// and whose leader keeps a `matched` the rebuilt log cannot honour (D-042).
     ServeBeforeRefusedMark,
+    /// The start that re-seeded hands its tasks the refused directory rather than the
+    /// one the re-seed built: the `apply` task's takes, the `snapshot` task's staging,
+    /// and both of its sweeps then run in a directory D-041 marks lost and never writes
+    /// again, until the node's next start opens the new directory (D-066). The node as it
+    /// stood before #176: every re-seed's streams stage, sync and are cleared there.
+    // D-117: the start's tasks run on the directory the re-seed built.
+    TasksOnTheRefusedDir,
     /// A range whose live install is between its decision and its manifest switch is
     /// stepped anyway, rather than held. The replica being replaced is behind its
     /// leader by definition, so a step of it in that window appends entries at indices
@@ -328,9 +356,8 @@ pub enum NodeVariant {
     /// there on some seeds and gone on others; where it is gone the replica opens
     /// fresh — term 0, no vote, incarnation 1 — and votes from then on, which is
     /// D-035's hole reopened. Its standard is therefore *rate* and not every seed,
-    /// as `RemovalNotDurable`'s is (§10, a variant of a later stage), and the re-seed
-    /// shape's arm crashes on the mark's own trace event so that nothing else has
-    /// synced the new engine's log by then.
+    /// as `RemovalNotDurable`'s is (§10, D-167), and the re-seed shape's arm crashes on the
+    /// mark's own trace event so that nothing else has synced the new engine's log by then.
     // PROPOSED(D-081): the re-seed shape's variant, approved as D-067.
     ReseedMarkNotSynced,
     /// The highest index handed to the `apply` task left at zero when a core is put
@@ -398,7 +425,7 @@ pub enum NodeVariant {
     /// measured apply lag asks for it, and never by waiting: this is the shape that
     /// measurement exists to rule out, and what `sim/folds.rs`'s apply-lag and
     /// cross-range hold folds trip on.
-    // PROPOSED(D-095): the variant the apply-lag and cross-range hold folds trip on.
+    // D-095: the variant the apply-lag and cross-range hold folds trip on.
     ApplyWaitsForEveryRange,
     /// A stream refused under the overlap rule is never retaken: at every wait's end the
     /// leader streams the same checkpoint again, where SHARD.md §5 (Q27) streams "from a
@@ -407,9 +434,198 @@ pub enum NodeVariant {
     /// from before R's own split names `[k1, k2)`; once R's right half is installed on
     /// the refusing node it overlaps it there, and on an idle range, which takes nothing
     /// by its threshold, it is refused for ever. The resplit run (`sim/split.rs`) catches
-    /// it by its liveness: the node never makes R (PROPOSED D-110, #185's review, NB2).
-    // PROPOSED(D-110): the fresh take's variant.
+    /// it by its liveness: the node never makes R (D-110, #185's review, NB2).
+    // D-110: the fresh take's variant.
     RetakeNeverAfterOverlap,
+    /// A split's apply on a quarantined replica of its parent makes the right half with
+    /// no quarantine, the node as it stood before D-130. The node re-seeded from a
+    /// checkpoint below a split it had already applied replays that split, makes the
+    /// right half again and votes in it, with the votes of the replica it lost gone
+    /// with the engine that held them (D-035; #175). Seeds 3870 and 5303 of the sharded
+    /// sweep lose committed entries that way.
+    // D-130
+    SplitLeavesQuarantineBehind,
+    /// The tree before D-132: an install onto a replica the node holds a descriptor of
+    /// replaces the plan's copy of its spans, taken at the stream's last chunk, and asks
+    /// neither the store nor the host's table again after the awaits of its switch. A split
+    /// applied through the log after that chunk, or a second stream's copy of configuration's
+    /// span stepped after the first's `Switched` (#215), then has it remove the keys of a
+    /// right half the node holds, with every descriptor right. Check 8's install clause sees
+    /// the switch's spans (D-132). D-128's variant did the same to a replica with no
+    /// descriptor. The correct node has no such replica any more, so it went (D-225).
+    ///
+    /// Its store can then stand at or past the snapshot when the switch is numbered, with
+    /// what it applied there overwritten by the switch. The `snapshot` task's restatement
+    /// keeps an index past the snapshot only where the store stood below it at the
+    /// numbering, which on the correct node the skipped re-check guarantees; under this
+    /// variant it takes the store and the `apply` task back to the snapshot, as the tree
+    /// before D-132 did, so those entries are handed out again rather than lost (PROPOSED
+    /// D-126, #113's second review, N1).
+    // D-132
+    // PROPOSED(D-126)
+    InstallReplacesCopiedSpan,
+    /// The tree before D-133: an install's switch and a split's apply of the same range do
+    /// not exclude each other. `Engine::install_spans` numbers the switch at the call and
+    /// makes it tens of milliseconds later, and the node's hold stops the range's core and
+    /// not the `apply` task, so a split's apply queued before the hold lands between: its
+    /// batch, written over the switch, makes the right half, and the switch, whose spans
+    /// were read before the split narrowed the host's table, removes the right half's
+    /// keys; where the apply carried the store past the snapshot's index, the switch takes
+    /// it back there. A split in flight when the switch reads the table does the same from
+    /// the other side. Check 8's install clause sees the switch's spans (seed 13283 of the
+    /// sharded sweep, #225; PROPOSED D-133). It takes out the hold of the range that is
+    /// installed and no other: the hold of the right half is D-214's and goes with
+    /// [`RangeVariant::SplitIgnoresHeldRightHalf`](crate::range_variant::RangeVariant::SplitIgnoresHeldRightHalf).
+    /// The range is held for every job of it since D-220, so under this variant no job of a
+    /// range waits for its install, and it waits for none.
+    // PROPOSED(D-133)
+    // D-214
+    // D-220
+    SplitAppliesInsideTheSwitch,
+    /// The tree before D-126: what a job the replaced core queued before a live
+    /// install's hold applies after the switch is forgotten twice over. The restatements,
+    /// the `snapshot` task's right after the switch and the host's at `Switched`, take the
+    /// `apply` task's applied state and the store's applied index back to the snapshot
+    /// below the entries that job applied, so the next `Apply` hands them out again, and
+    /// the applied watermark stays at the snapshot below a compaction
+    /// that job's record makes, so the next `Apply` names an index the replica the switch
+    /// built has compacted away and the node stops (issue #113). The node holds a range's
+    /// core across its install, not its `apply` task, so such a job can land. No sweep
+    /// reaches it at its tiers; seed 13283 of the sharded sweep, past the nightly's range,
+    /// did on D-126's own tree, failing on #225's window on the correct node too, and on the
+    /// Stage C integration's tree reaches it on neither schedule, so it is not pinned and
+    /// the pair is a unit pair (PROPOSED D-126 sections 6 and 7). Since D-220 such a job waits
+    /// for the host's `Switched`, so the restatements have nothing to forget on the correct
+    /// node, and the unit pair puts the job's entries into the store past the hold. The
+    /// watermark still has: a record behind an entry past the snapshot runs after `Switched`,
+    /// and the replica the switch built compacts past the watermark by it.
+    // PROPOSED(D-126)
+    // D-220
+    SwitchForgetsLateApplies,
+    /// The node before D-225: a re-seed makes every range that configuration names, the user
+    /// ranges with a refused mark and no descriptor, and a user range comes back by its log
+    /// where its leader still has the first entry. The overlap rule reads descriptors, so it
+    /// lets the range's right half in beside it. The replay then writes old values over that
+    /// right half's keys, leaves keys outside its next snapshot, or gives the range a
+    /// descriptor over the right half, and an install can then remove the right half's keys
+    /// (#248, #372). The four cases of `sim/ranges/ways.rs` catch it.
+    // D-225
+    ReseedMakesUserRanges,
+    /// A later start on a directory that a re-seed built makes the user ranges that
+    /// configuration names. Nothing marked them there, so each opens as a first start and votes
+    /// on the store that the node lost. `no_vote_after_a_loss` names it.
+    // D-225
+    LaterStartMakesUserRanges,
+    /// The node as it stood before D-127: a stream it holds and has not finished with
+    /// is answered nothing. Its last chunk goes unanswered until the install it
+    /// completes is made, a chunk of it that arrives while that install is pending is
+    /// dropped without a word, and a chunk that reaches the node while the `snapshot`
+    /// task makes any install waits behind it unanswered. The sender cannot tell that
+    /// silence from a lost chunk, so it counts it against `CHUNK_RESENDS` and gives up
+    /// streams whose installs are being made: on `sim/install.rs`'s 32 seeds, where no
+    /// receiver is ever down, the node before D-127 gave up 21 streams on 14 seeds, and
+    /// this variant on D-127's tree, which keeps the sender's new reading, 21 on 16
+    /// (#120). Nothing else goes red, because the install lands without the stream; what
+    /// the trace shows is the give-up (`RaftSnapshotGaveUp`), which `sim/install.rs`
+    /// asserts never happens.
+    // PROPOSED(D-127)
+    SilentWhileInstalling,
+    /// The node as it stood before D-195: a client's request for a range it holds no
+    /// core of is counted as an input for a range not held (D-076) and dropped, never
+    /// handed to the host, so it is never answered. SHARD.md §3 has such a node answer
+    /// at receipt; the sender cannot tell this silence from a loss, and a write meeting it
+    /// is abandoned as pending. Caught by a deterministic check in this crate
+    /// (`a_request_for_a_range_with_no_core_is_counted_and_handed_to_the_host_once`) and,
+    /// on every seed, by `sim/split.rs`'s late copy, whose copy (iv) node 4 then leaves
+    /// unanswered, and its directed clients, whose first try node 4 leaves unanswered.
+    // D-195
+    UnheldLocalDropped,
+    /// The node as it stood before D-180: a placeholder's rejection to a leader this node
+    /// holds no route to is dropped, as every message without a route is, and never goes
+    /// back to the sender of the append it answers. The placeholder is then silent. Its
+    /// leader starts no snapshot stream for it, and counts it able to confirm reads that
+    /// it never can (D-129), so it registers them until its node passes
+    /// `READS_OUTSTANDING`. Caught by a deterministic check in this crate
+    /// (`a_placeholders_rejection_goes_back_to_its_sender_only_without_a_route`) and, on
+    /// every seed, by `sim/ranges/placeholder.rs`'s five-node cut and its lost voter.
+    // D-180
+    PlaceholderRefusalDropped,
+    /// A stream whose sender this node holds no route to takes a slot under the receive
+    /// cap, as it did before D-180. No answer to it ever leaves, so its sender starts it
+    /// again and again and it never ends here, and the slot is held for as long as that
+    /// sender leads. Under D-180 every placeholder without a route draws such a stream, so
+    /// two of them starve the routable streams to a node with a cap of two. Caught by a
+    /// deterministic check in this crate
+    /// (`streams_without_a_route_leave_both_receive_slots_to_one_with`) and, on every seed,
+    /// by `sim/ranges/placeholder.rs`'s three streams.
+    // D-180
+    UnanswerableStreamTakesASlot,
+    /// The clean-up of a range's old snapshot versions as it was before D-217. It reads the
+    /// range's snapshot record first and lists the directories after, and it empties every
+    /// version that the record, a stream and an overlap refusal's wait do not name.
+    ///
+    /// The `apply` task can start the range's next take between the two reads. The listing then
+    /// holds a directory that the record as it was read does not name, and the clean-up empties
+    /// it under the take. The take writes the rest and its format record, so the version reads
+    /// complete with a table missing, and a leader streams it (#363). A clean-up met a take in
+    /// progress 3 times in 86,522 over 1000 seeds of the node sweep and of the sharded one,
+    /// each time before the take had written a file, so no sweep catches this one.
+    ///
+    /// Where the next take has begun before the clean-up reads the record, the version of the
+    /// take that just ended goes, and that was the range's only whole one. A stream of it has to
+    /// wait for another take. A crash that cuts the clean-up there can leave that version
+    /// without its table, and the next search takes it for a whole one.
+    ///
+    /// Caught by deterministic checks in this crate
+    /// (`a_take_that_starts_inside_a_clean_up_keeps_its_version_whole`,
+    /// `a_clean_up_that_a_crash_cuts_leaves_a_whole_version_to_find`).
+    // D-217
+    SweepReadsTheRecordFirst,
+    /// The re-seed and the start as they were before D-212: a re-seed ends without marking
+    /// its directory whole, and a start opens the newest directory not marked lost without
+    /// asking whether its re-seed finished (#99). A crash inside the re-seed is then opened
+    /// as a store, as under [`OpenNewestEvenIfLost`](Self::OpenNewestEvenIfLost); and this
+    /// one writes and reads no more than the node before D-212 did, so a run under it is
+    /// that node's run. Caught by `reseed::tests` here and by `sim/reseed_cut_short.rs`'s
+    /// crashes inside a re-seed.
+    // D-212: a re-seed is whole or it is not opened.
+    UnfinishedReseedOpened,
+    /// The node as it stood before D-220. Of the jobs that its `apply` task runs for a range, a
+    /// split, a change of voters and a registration alone hold the range against its install
+    /// (PROPOSED D-133, D-160, D-159), and each only after the task has asked the applied index.
+    /// Every other entry, a take and a record run inside the switch.
+    ///
+    /// The engine numbers an install when it is asked and switches tens of milliseconds later, so
+    /// what such a job writes between lies on top of the snapshot (#225). A delete takes a key
+    /// that the snapshot has again, and a write puts an older value over the snapshot's. Range
+    /// 0's id counter goes back, and ids are given out twice. A record below the snapshot, whose
+    /// log starts past it, leaves a store that does not open after a crash. An entry that asked
+    /// the applied index before the switch and reaches the store after it is refused, and the
+    /// range applies nothing more.
+    ///
+    /// The host's table of descriptors is as it was too. An install onto a range that the node
+    /// has puts its descriptor there when the host steps `Switched`, and not at the switch. A
+    /// placeholder that is admitted in between sees no overlap with a range that the table had no
+    /// descriptor of, and the next install of that range takes the new replica's keys.
+    ///
+    /// No sweep catches it: 7 of 306,264 installs in 27,000 runs had an entry inside their
+    /// switch, and none did harm. `server/switch_tests.rs` does, for each kind of job at every
+    /// point of a switch, `sim/ranges/queued.rs` does for deletes on whole nodes, and
+    /// `install.rs`'s test of a placeholder admitted before `Switched` for the table. With this
+    /// variant on, a run is the run of the node before D-220.
+    // D-220
+    JobsRunInsideTheSwitch,
+    /// A snapshot stream does not say which take it is of, in its chunks or in the answers
+    /// to them: the node before D-226. A chunk or an answer of an older take at the same
+    /// index and term, late from the network, counts as one of the stream that runs.
+    ///
+    /// An assembly begins as it did then, too: with whatever chunk comes first, also one from
+    /// the middle of a file, and beside the files that a stream before it left in the staging
+    /// directory. And an assembly that starts over forgets which term its leader has, so a
+    /// leader of a later term does not get its slot of the receive cap. With this variant on, a
+    /// run is the run of the node before D-226.
+    // D-226: a stream is known by its take as well.
+    StreamOfNoTake,
 }
 
 impl NodeVariant {
@@ -444,6 +660,7 @@ impl NodeVariant {
         NodeVariant::ReuseLostGeneration,
         NodeVariant::OpenNewestEvenIfLost,
         NodeVariant::ServeBeforeRefusedMark,
+        NodeVariant::TasksOnTheRefusedDir,
         NodeVariant::StepWhileInstalling,
         NodeVariant::InstallKeepsTheOldCore,
         NodeVariant::ChunksToTheInbox,
@@ -463,24 +680,47 @@ impl NodeVariant {
         NodeVariant::OneSeedForEveryCore,
         NodeVariant::ApplyWaitsForEveryRange,
         NodeVariant::RetakeNeverAfterOverlap,
+        NodeVariant::SplitLeavesQuarantineBehind,
+        NodeVariant::InstallReplacesCopiedSpan,
+        NodeVariant::SplitAppliesInsideTheSwitch,
+        NodeVariant::SwitchForgetsLateApplies,
+        NodeVariant::ReseedMakesUserRanges,
+        NodeVariant::LaterStartMakesUserRanges,
+        NodeVariant::SilentWhileInstalling,
+        NodeVariant::UnheldLocalDropped,
+        NodeVariant::PlaceholderRefusalDropped,
+        NodeVariant::UnanswerableStreamTakesASlot,
+        NodeVariant::SweepReadsTheRecordFirst,
+        NodeVariant::UnfinishedReseedOpened,
+        NodeVariant::JobsRunInsideTheSwitch,
+        NodeVariant::StreamOfNoTake,
     ];
 
-    /// Q15's whole-node refusal and re-seed, in order: the five ways to get a node's
-    /// refusal wrong (SHARD.md §11, storage 8; D-077). Three of the five are mutations
-    /// a single-range world could not catch at all — with one range on a node, refusing
-    /// only that range *is* refusing the node — and the two about directories need a
-    /// node refused twice in a run, which one range reaches no sooner but which no
+    /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
+    /// refusal wrong (SHARD.md §11, storage 8; D-077). Three of D-077's five are
+    /// mutations a single-range world could not catch at all — with one range on a node,
+    /// refusing only that range *is* refusing the node — and the two about directories
+    /// need a node refused twice in a run, which one range reaches no sooner but which no
     /// check before D-077 asked of any node. D-077 built six: the sixth, a re-seeded
     /// replica's incarnation drawn from its range's stream, is a rule of the range
     /// layer's, a replica's incarnation at its creation, and is
-    /// `RangeVariant::IncarnationPerRangeStream` since PROPOSED D-108.
+    /// `RangeVariant::IncarnationPerRangeStream` since PROPOSED D-108. The sixth here is
+    /// D-117's, [`TasksOnTheRefusedDir`](Self::TasksOnTheRefusedDir): a third about
+    /// directories, which needs a node that is re-seeded and runs on, streams arriving,
+    /// with no start between. The seventh is D-212's,
+    /// [`UnfinishedReseedOpened`](Self::UnfinishedReseedOpened): a fourth about
+    /// directories, which needs a crash inside the re-seed itself.
     // PROPOSED(D-108): D-077's sixth moved to the range layer's set.
+    // D-117: the start's tasks on the refused directory.
+    // D-212: a re-seed is whole or it is not opened.
     pub const RESEED: &'static [NodeVariant] = &[
         NodeVariant::RefuseOneRangeOnly,
         NodeVariant::ReseedIntoRefusedDir,
         NodeVariant::ReuseLostGeneration,
         NodeVariant::OpenNewestEvenIfLost,
         NodeVariant::ServeBeforeRefusedMark,
+        NodeVariant::TasksOnTheRefusedDir,
+        NodeVariant::UnfinishedReseedOpened,
     ];
 
     /// The `snapshot` task's own, in order: the fifteen ways to get a snapshot keyed by
@@ -542,7 +782,7 @@ impl NodeVariant {
 
     /// The directed re-seed shape's own, outside §10's count of range-layer variants:
     /// D-067's [`ReseedMarkNotSynced`](Self::ReseedMarkNotSynced), the one way to get
-    /// Q15's *durability* wrong as against the five ways to get the refusal itself wrong
+    /// Q15's *durability* wrong as against the seven ways to get the refusal itself wrong
     /// ([`RESEED`](Self::RESEED)), and the four holes the shape found in the node when
     /// a refusal and the wiring first met on one tree — the applied index an install
     /// makes durable — no, that one is D-083's — the watermark a start begins at, a
@@ -553,15 +793,22 @@ impl NodeVariant {
     /// mark, and what the *other three* replicas restate afterwards is the evidence.
     /// With one range there is one mark, the crash is on the only replica there is,
     /// and a node that lost it has nothing left to compare it against.
+    ///
+    /// [`SwitchForgetsLateApplies`](Self::SwitchForgetsLateApplies) is the fourth: the
+    /// family the shape's second restart was filed with as issue #113, a job the
+    /// replaced core queued before a live install's hold landing after the switch.
     // PROPOSED(D-081): the re-seed shape's variant, approved as D-067.
+    // PROPOSED(D-126): the shape's fourth.
     pub const SHAPE: &'static [NodeVariant] = &[
         NodeVariant::ReseedMarkNotSynced,
         NodeVariant::RestartAppliesFromZero,
         NodeVariant::RecordNeverQueued,
+        NodeVariant::SwitchForgetsLateApplies,
     ];
 
-    /// RAFT.md:209-212's bounds on a stream, and the answer that keeps the restart bound
-    /// from counting the wrong thing: the two ways to get D-090 wrong.
+    /// RAFT.md:209-212's bounds on a stream, and the answers that keep each bound from
+    /// counting the wrong thing: the two ways to get D-090 wrong, and D-127's one way to
+    /// make the resend bound count a receiver's deliberate silence.
     ///
     /// They are neither the `snapshot` task's discipline ([`SNAPSHOT`](Self::SNAPSHOT))
     /// nor its running inside the node ([`WIRING`](Self::WIRING)) but the *sender's*
@@ -569,11 +816,16 @@ impl NodeVariant {
     /// [`CapWaitIsAStartOver`](Self::CapWaitIsAStartOver) is one a node of a single range
     /// could not be wrong about; [`RestartsNotCounted`](Self::RestartsNotCounted) is
     /// wrong with one range too.
+    /// [`SilentWhileInstalling`](Self::SilentWhileInstalling) is the receiver's half of
+    /// the resend bound: the sender's count is right, and what it counts is a silence
+    /// the receiver chose.
     // PROPOSED(D-090): the node honours RAFT.md's restart bound, and a cap-wait is not
     // one of the asks it counts.
+    // PROPOSED(D-127)
     pub const BOUNDS: &'static [NodeVariant] = &[
         NodeVariant::CapWaitIsAStartOver,
         NodeVariant::RestartsNotCounted,
+        NodeVariant::SilentWhileInstalling,
     ];
 
     /// The bit this variant takes in a [`NodeVariants`].
@@ -605,7 +857,10 @@ impl NodeVariant {
             NodeVariant::OpenNewestEvenIfLost => 1 << 23,
             NodeVariant::ServeBeforeRefusedMark => 1 << 24,
             // PROPOSED(D-108): bit 25 held D-077's sixth, `IncarnationPerRangeStream`,
-            // until it moved to the range layer's set; it is free.
+            // until it moved to the range layer's set.
+            // D-117: bit 25 is D-117's, the start's tasks on the refused
+            // directory.
+            NodeVariant::TasksOnTheRefusedDir => 1 << 25,
             // Bits 20 to 25 were D-077's six, which `main` took while the snapshot
             // review's slice was open; before that merge the review's four held 20 to
             // 23. They take 26 to 29 instead, and D-083's ten follow at 30 to 39, so no
@@ -639,20 +894,56 @@ impl NodeVariant {
             // seed for every core. Seventeen bits are left.
             NodeVariant::RefusedReadLeft => 1 << 45,
             NodeVariant::OneSeedForEveryCore => 1 << 46,
-            // PROPOSED(D-095): the apply task that waits for every range. Sixteen bits are
+            // D-095: the apply task that waits for every range. Sixteen bits are
             // left.
             NodeVariant::ApplyWaitsForEveryRange => 1 << 47,
-            // Bit 48 held PROPOSED D-096's `AnyFreshNodeBootstraps`, a fresh store taken
+            // Bit 48 held D-096's `AnyFreshNodeBootstraps`, a fresh store taken
             // for a bootstrap, until PROPOSED D-108 moved it to the range layer's set.
-            // PROPOSED(D-105): bits 49 to 53 held §10's five — D-097's three for
+            // D-105: bits 49 to 53 held §10's five — D-097's three for
             // routing, D-098's one for the meta range and D-099's one for the range-id
             // blocks — until D-105 moved them to the range layer's own set
             // (`crate::range_variant`).
             // PROPOSED(D-108): bits 25 and 48 to 53 are free, and seventeen bits are
             // left.
-            // PROPOSED(D-110): the overlap rule's fresh take never made. Bits 25 and 49
+            // D-110: the overlap rule's fresh take never made. Bits 25 and 49
             // to 53 are free, and sixteen bits are left.
+            // D-117: bit 25 taken above; the free bits are named below.
             NodeVariant::RetakeNeverAfterOverlap => 1 << 48,
+            // Bit 49 was D-128's variant, which went with D-225. It is free.
+            // D-130: a right half made on a quarantined parent with no
+            // quarantine. Bits 51 to 53 are free, and thirteen bits are left.
+            NodeVariant::SplitLeavesQuarantineBehind => 1 << 50,
+            // D-132: an initialised replica's install replacing the plan's copy
+            // of its spans. Bits 52 and 53 are free, and twelve bits are left.
+            NodeVariant::InstallReplacesCopiedSpan => 1 << 51,
+            // PROPOSED(D-133): a split's apply landing inside its range's switch.
+            NodeVariant::SplitAppliesInsideTheSwitch => 1 << 52,
+            // PROPOSED(D-126): a late job's applies forgotten at a switch. Bit 53: D-126 took
+            // bit 52 on a tree without D-133, which took it too and merged first, and was
+            // renumbered at the Stage C integration.
+            NodeVariant::SwitchForgetsLateApplies => 1 << 53,
+            // D-225: the bit of D-138's variant, which went with the replay, and the last one
+            // that is free beside #381's.
+            NodeVariant::ReseedMakesUserRanges => 1 << 54,
+            NodeVariant::LaterStartMakesUserRanges => 1 << 63,
+            // PROPOSED(D-127): a stream the node holds answered nothing while its install
+            // is made. Bit 55: D-127 took bit 52 on a tree without D-133, D-126 or D-138, and
+            // was renumbered at the Stage C integration.
+            NodeVariant::SilentWhileInstalling => 1 << 55,
+            // D-195: a request for a range with no core dropped, not answered.
+            NodeVariant::UnheldLocalDropped => 1 << 56,
+            // D-180: a placeholder's rejection dropped where it has no route.
+            NodeVariant::PlaceholderRefusalDropped => 1 << 57,
+            // D-180: a slot taken by a stream the node has no route to answer.
+            NodeVariant::UnanswerableStreamTakesASlot => 1 << 58,
+            // D-212: a re-seed that ends with no marker and is opened without one.
+            NodeVariant::UnfinishedReseedOpened => 1 << 59,
+            // D-217: a clean-up of old versions that reads the record before the listing.
+            NodeVariant::SweepReadsTheRecordFirst => 1 << 60,
+            // D-220: the jobs of a range run inside its install's switch.
+            NodeVariant::JobsRunInsideTheSwitch => 1 << 61,
+            // D-226: a stream is known by its take as well. One bit is left.
+            NodeVariant::StreamOfNoTake => 1 << 62,
         }
     }
 
@@ -685,6 +976,7 @@ impl NodeVariant {
             NodeVariant::ReuseLostGeneration => "ReuseLostGeneration",
             NodeVariant::OpenNewestEvenIfLost => "OpenNewestEvenIfLost",
             NodeVariant::ServeBeforeRefusedMark => "ServeBeforeRefusedMark",
+            NodeVariant::TasksOnTheRefusedDir => "TasksOnTheRefusedDir",
             NodeVariant::InstallWrongRangesSpans => "InstallWrongRangesSpans",
             NodeVariant::AdmitsAnUnhostedRange => "AdmitsAnUnhostedRange",
             NodeVariant::AssemblyHeldForDepartedSender => "AssemblyHeldForDepartedSender",
@@ -708,6 +1000,20 @@ impl NodeVariant {
             NodeVariant::OneSeedForEveryCore => "OneSeedForEveryCore",
             NodeVariant::ApplyWaitsForEveryRange => "ApplyWaitsForEveryRange",
             NodeVariant::RetakeNeverAfterOverlap => "RetakeNeverAfterOverlap",
+            NodeVariant::SplitLeavesQuarantineBehind => "SplitLeavesQuarantineBehind",
+            NodeVariant::InstallReplacesCopiedSpan => "InstallReplacesCopiedSpan",
+            NodeVariant::SplitAppliesInsideTheSwitch => "SplitAppliesInsideTheSwitch",
+            NodeVariant::SwitchForgetsLateApplies => "SwitchForgetsLateApplies",
+            NodeVariant::ReseedMakesUserRanges => "ReseedMakesUserRanges",
+            NodeVariant::LaterStartMakesUserRanges => "LaterStartMakesUserRanges",
+            NodeVariant::SilentWhileInstalling => "SilentWhileInstalling",
+            NodeVariant::UnheldLocalDropped => "UnheldLocalDropped",
+            NodeVariant::PlaceholderRefusalDropped => "PlaceholderRefusalDropped",
+            NodeVariant::UnanswerableStreamTakesASlot => "UnanswerableStreamTakesASlot",
+            NodeVariant::SweepReadsTheRecordFirst => "SweepReadsTheRecordFirst",
+            NodeVariant::UnfinishedReseedOpened => "UnfinishedReseedOpened",
+            NodeVariant::JobsRunInsideTheSwitch => "JobsRunInsideTheSwitch",
+            NodeVariant::StreamOfNoTake => "StreamOfNoTake",
         }
     }
 }
@@ -719,10 +1025,9 @@ impl fmt::Display for NodeVariant {
 }
 
 /// A set of [`NodeVariant`]s, shaped like [`ananke_raft::core::Variants`] so the two
-/// read alike where a scenario configures both. The word is 64 bits and Raft's is 32:
-/// the node's variants outgrew a `u32` when the snapshot wiring's ten, Q15's six and
-/// the re-seed shape's three met on one tree, and nothing but this module reads the
-/// bits.
+/// read alike where a scenario configures both. The word is 64 bits, as Raft's is: the
+/// node's variants outgrew a `u32` when the snapshot wiring's ten, Q15's six and the
+/// re-seed shape's three met on one tree, and nothing but this module reads the bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeVariants(u64);
 
@@ -799,13 +1104,42 @@ mod tests {
         // the snapshot wiring, D-081's three for the directed re-seed shape, D-090's two
         // for a stream's bounds, D-076's review's two and D-095's one for the `apply`
         // task that waits for every range. §10's five that D-097 to D-099 built here are
-        // the range layer's since PROPOSED D-105 (`crate::range_variant`), and no
+        // the range layer's since D-105 (`crate::range_variant`), and no
         // variant of §10 is a node variant; D-077's sixth and D-096's one, range-layer
         // instruments outside §10's count, are the range layer's since PROPOSED D-108.
-        // D-110's one is the overlap rule's fresh take never made.
+        // D-110's one is the overlap rule's fresh take never made. D-128's one went with
+        // D-225, as D-138's did.
+        // D-117's one, the start's tasks on the refused directory, is Q15's sixth. D-130's
+        // one is a right half made on a quarantined parent with no quarantine. D-132's one
+        // is an initialised replica's install replacing the plan's copy of its spans, and
+        // D-133's one a split's apply landing inside its range's switch.
+        // D-126's one is the shape's fourth, a late job's applies a switch forgot. D-138's
+        // one went with the replay, and D-225 has two in its place: a re-seed and a later start
+        // that make the user ranges. D-127's
+        // one, the bounds' third, a receiver silent while it installs. D-195's one is a
+        // request for a range with no core dropped instead of answered. D-180's two are a
+        // placeholder's rejection dropped where the node has no route to its leader, and a
+        // receive slot taken by a stream the node has no route to answer. D-217's one is a
+        // clean-up of old snapshot versions that reads the record before it lists them.
+        // D-212's one is Q15's seventh, a directory opened whose re-seed never finished.
+        // D-220's one is a range's jobs run inside its install's switch.
         // PROPOSED(D-108)
-        // PROPOSED(D-110)
-        assert_eq!(NodeVariant::BUGS.len(), 48);
+        // D-110
+        // D-117
+        // D-128
+        // D-130
+        // D-132
+        // PROPOSED(D-133)
+        // PROPOSED(D-126)
+        // PROPOSED(D-138)
+        // PROPOSED(D-127)
+        // D-195
+        // D-180
+        // D-217
+        // D-212
+        // D-220
+        // D-226
+        assert_eq!(NodeVariant::BUGS.len(), 63);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
@@ -820,9 +1154,9 @@ mod tests {
         }
         assert_eq!(NodeVariant::SNAPSHOT.len(), 15);
         assert_eq!(NodeVariant::WIRING.len(), 10);
-        assert_eq!(NodeVariant::RESEED.len(), 5);
-        assert_eq!(NodeVariant::SHAPE.len(), 3);
-        assert_eq!(NodeVariant::BOUNDS.len(), 2);
+        assert_eq!(NodeVariant::RESEED.len(), 7);
+        assert_eq!(NodeVariant::SHAPE.len(), 4);
+        assert_eq!(NodeVariant::BOUNDS.len(), 3);
         // The discipline, the wiring, the re-seed, the shape and the bounds are pairwise
         // disjoint: a
         // variant is a way to get the `snapshot` task's keys, caps and frames wrong, a
@@ -846,7 +1180,7 @@ mod tests {
                 }
             }
         }
-        // D-090's two are a fourth kind: the sender's bookkeeping over a stream's
+        // D-090's two and D-127's one are a fourth kind: a stream's bookkeeping over its
         // answers, which is none of the three above.
         for variant in NodeVariant::BOUNDS {
             assert!(
