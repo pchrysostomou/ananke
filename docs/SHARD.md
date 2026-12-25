@@ -1120,7 +1120,7 @@ that of the node's R, replaces that R too. A range holds its start key as long a
 lives, so R has ended by then. It does not replace a frozen R that the node's own
 initialised replica of L may still need, which is one below `h` or `Merging` with it,
 unless the same snapshot replaces that replica too. That replica applies the merge
-itself, or gets a snapshot of L first (Q27, D-208).
+itself, gets a snapshot of L first, or is collected (Q27, D-208).
 
 **Abort and unfreeze.** The coordinator proposes `MergeAbort { right: R, begun: h }` to
 L when it has read that R's generation or voters are not those of the attempt, or when

@@ -42728,8 +42728,8 @@ M2 proposes the rest of section 6's additions, with its model. Six things must b
   snapshots for good. So a snapshot of any other range that holds R's start key at a higher generation
   replaces that R. A frozen R stays if the node's own L has data and may still need it, and the same snapshot
   does not replace that L too. Without the first condition a placeholder of L that nobody feeds would keep the
-  new range out for good. Without the second an L that ended as well would do so. M8a brings a run of each
-  order.
+  new range out for good. Without the second an L that ended as well would keep out the range that took it in,
+  as long as that range's leader lives. M8a brings a run of each order.
 
 M2's model runs without each of the six as well, and has to show the harm that is named here.
 
@@ -42860,11 +42860,10 @@ holds no wait, and D-191 says what a node does then.
 - **§12, every stage's exit.** It was "One scenario is excepted by name". They are two.
 - **§12, Stage E.** The entry criterion was "Stage D's exit. Question 1 approved." Point 1's exception stands there
   now. Question 1 was "If the node cannot set it, (e) cannot be built as written". It is answered. What the
-  stage builds has the gate now, the request and the read by their names, R's leader that asks after every
-  bound, the second exception to the overlap rule, and the mark raised to *never* before each of the four
-  switches. The exit line of (e) was "node 1 appended `MergeAbort` above `m` and applied `m` as a merge". It
-  has the three runs. Of the re-add window stood "this reading of Q26 is put to the owner with the plan". It
-  is settled.
+  stage builds has the gate now, R's leader that asks after every bound, the second exception to the overlap
+  rule, and the mark raised to *never* before each of the four switches. The exit line of (e) was "node 1
+  appended `MergeAbort` above `m` and applied `m` as a merge". It has the three runs. Of the re-add window
+  stood "this reading of Q26 is put to the owner with the plan". It is settled.
 - **§13, Q24.** It was "the rebalancer makes replica sets equal before a merge". It is "the operator or the
   scenario", and the gate is there too. "Shape (e)'s wait bound stays Stage E's question 1" now says that
   D-191 and this entry answer it. Q24 and Q27 also have the rules of point 6 on how R is read, on who asks
