@@ -28,7 +28,9 @@ use super::*;
 
 const NODES: usize = 5;
 const RANGES: usize = 5;
-const LOG: usize = 14;
+const LOG: usize = 16;
+/// More states than this and a setting is too large for a debug build.
+const MOST: usize = 700_000;
 const FORK: usize = 3;
 const SEGMENTS: usize = 6;
 const NONE: u8 = u8::MAX;
@@ -615,10 +617,6 @@ impl World {
 
     fn harm(&mut self, harm: Harm) {
         self.harms |= 1 << harm as u8;
-    }
-
-    fn is_up(&self, node: usize) -> bool {
-        self.up & bit(node) != 0
     }
 
     /// The nodes that run and whose replica of the range is of one of these kinds.
@@ -1971,6 +1969,7 @@ impl Model {
         } else {
             open.pop_back()
         } {
+            assert!(came.len() < MOST, "{}: too many states", self.setting.name);
             let mut steps = Vec::new();
             world.progress(self, &mut steps);
             let own = steps.len();
