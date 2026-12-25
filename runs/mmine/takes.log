@@ -1,0 +1,321 @@
+﻿2026-12-25T20:28:27.6290598Z Current runner version: '2.338.2'
+##[group]Runner Image Provisioner
+Hosted Compute Agent
+Version: 20261207.648
+Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
+Build Date: 2026-12-07T12:11:09Z
+Worker ID: {e26dcca0-d109-43d2-896e-0ea11592f902}
+Region: westus2
+Cloud: Azure
+##[endgroup]
+##[group]Operating System
+Ubuntu
+26.04.1
+LTS
+##[endgroup]
+##[group]Runner Image
+Image: ubuntu-26.04
+Version: 20261214.36.1
+Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261214.36/images/ubuntu/Ubuntu2604-Readme.md
+Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261214.36
+##[endgroup]
+##[group]GITHUB_TOKEN Permissions
+Contents: read
+Metadata: read
+##[endgroup]
+Secret source: Actions
+Cache mode: write
+Prepare workflow directory
+Prepare all required actions
+Getting action download info
+Download action repository 'actions/checkout@v7' (SHA:3d3c42e5aac5ba805825da76410c181273ba90b1)
+Complete job name: takes
+##[group]Run actions/checkout@v7
+with:
+  repository: pchrysostomou/ananke
+  token: ***
+  ssh-strict: true
+  ssh-user: git
+  persist-credentials: true
+  clean: true
+  sparse-checkout-cone-mode: true
+  fetch-depth: 1
+  fetch-tags: false
+  show-progress: true
+  lfs: false
+  submodules: false
+  set-safe-directory: true
+  allow-unsafe-pr-checkout: false
+env:
+  CARGO_TERM_COLOR: never
+##[endgroup]
+Syncing repository: pchrysostomou/ananke
+##[group]Getting Git version info
+Working directory is '/home/runner/work/ananke/ananke'
+[command]/usr/bin/git version
+git version 2.56.1
+##[endgroup]
+Temporarily overriding HOME='/home/runner/work/_temp/6bf4d4e8-469c-4687-97cf-61fe222c8a97' before making global git config changes
+Adding repository directory to the temporary git global config as a safe directory
+[command]/usr/bin/git config --global --add safe.directory /home/runner/work/ananke/ananke
+Deleting the contents of '/home/runner/work/ananke/ananke'
+##[group]Determining repository object format
+##[endgroup]
+##[group]Initializing the repository
+[command]/usr/bin/git init /home/runner/work/ananke/ananke
+hint: Using 'master' as the name for the initial branch. This default branch name
+hint: will change to "main" in Git 3.0. To configure the initial branch name
+hint: to use in all of your new repositories, which will suppress this warning,
+hint: call:
+hint:
+hint: 	git config --global init.defaultBranch <name>
+hint:
+hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+hint: 'development'. The just-created branch can be renamed via this command:
+hint:
+hint: 	git branch -m <name>
+hint:
+hint: Disable this message with "git config set advice.defaultBranchName false"
+Initialized empty Git repository in /home/runner/work/ananke/ananke/.git/
+[command]/usr/bin/git remote add origin https://github.com/pchrysostomou/ananke
+##[endgroup]
+##[group]Disabling automatic garbage collection
+[command]/usr/bin/git config --local gc.auto 0
+##[endgroup]
+##[group]Setting up auth
+Removing SSH command configuration
+[command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+Removing HTTP extra header
+[command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+Removing includeIf entries pointing to credentials config files
+[command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+[command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+[command]/usr/bin/git config --file /home/runner/work/_temp/git-credentials-a62c9fa2-b13c-49f0-9ea0-d43b63f75882.config http.https://github.com/.extraheader AUTHORIZATION: basic ***
+[command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/ananke/ananke/.git.path /home/runner/work/_temp/git-credentials-a62c9fa2-b13c-49f0-9ea0-d43b63f75882.config
+[command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/ananke/ananke/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-a62c9fa2-b13c-49f0-9ea0-d43b63f75882.config
+[command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-a62c9fa2-b13c-49f0-9ea0-d43b63f75882.config
+[command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-a62c9fa2-b13c-49f0-9ea0-d43b63f75882.config
+##[endgroup]
+##[group]Fetching the repository
+[command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +7526b655052b66d0e8fe1630925638d4cc7ea325:refs/remotes/origin/plants-trial-f383-mmine
+From https://github.com/pchrysostomou/ananke
+ * [new ref]         7526b655052b66d0e8fe1630925638d4cc7ea325 -> origin/plants-trial-f383-mmine
+[command]/usr/bin/git branch --list --remote origin/plants-trial-f383-mmine
+  origin/plants-trial-f383-mmine
+[command]/usr/bin/git rev-parse refs/remotes/origin/plants-trial-f383-mmine
+7526b655052b66d0e8fe1630925638d4cc7ea325
+##[endgroup]
+##[group]Determining the checkout info
+##[endgroup]
+[command]/usr/bin/git sparse-checkout disable
+[command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+##[group]Checking out the ref
+[command]/usr/bin/git checkout --progress --force -B plants-trial-f383-mmine refs/remotes/origin/plants-trial-f383-mmine
+Switched to a new branch 'plants-trial-f383-mmine'
+branch 'plants-trial-f383-mmine' set up to track 'origin/plants-trial-f383-mmine'.
+##[endgroup]
+[command]/usr/bin/git log -1 --format=%H
+7526b655052b66d0e8fe1630925638d4cc7ea325
+##[group]Run git rev-parse HEAD 'HEAD^{tree}'
+[36;1mgit rev-parse HEAD 'HEAD^{tree}'[0m
+shell: /usr/bin/bash -e {0}
+env:
+  CARGO_TERM_COLOR: never
+##[endgroup]
+7526b655052b66d0e8fe1630925638d4cc7ea325
+aa1550a603c5fc227edc0adb25ee96f12542eaea
+##[group]Run rustup toolchain install
+[36;1mrustup toolchain install[0m
+shell: /usr/bin/bash -e {0}
+env:
+  CARGO_TERM_COLOR: never
+##[endgroup]
+info: syncing channel updates for 1.98.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-09-03 for version 1.98.1 (48a229cea 2026-09-01)
+info: downloading 5 components
+info: the active toolchain `1.98.1-x86_64-unknown-linux-gnu` has been installed
+info: it's active because: overridden by '/home/runner/work/ananke/ananke/rust-toolchain.toml'
+##[group]Run scripts/plant.sh
+[36;1mscripts/plant.sh[0m
+shell: /usr/bin/bash -e {0}
+env:
+  CARGO_TERM_COLOR: never
+  CASE: {
+  "name": "takes",
+  "expect": "pass",
+  "test": "--profile sweep -p ananke-shard --lib install::tests::takes -- --nocapture"
+}
+  BASE: 
+##[endgroup]
+== cargo test --profile sweep -p ananke-shard --lib install::tests::takes --no-run
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg-if v1.0.4
+  Downloaded siphasher v1.0.3
+  Downloaded moirae-sched v0.0.2
+  Downloaded tokio-macros v2.7.2
+  Downloaded moirae-trace v0.0.2
+  Downloaded pin-project-lite v0.2.17
+  Downloaded crossbeam-epoch v0.9.20
+  Downloaded crossbeam-utils v0.8.22
+  Downloaded crossbeam-skiplist v0.1.3
+  Downloaded quote v1.0.47
+  Downloaded socket2 v0.6.5
+  Downloaded tracing-attributes v0.1.31
+  Downloaded once_cell v1.21.4
+  Downloaded proc-macro2 v1.0.107
+  Downloaded tracing-core v0.1.36
+  Downloaded unicode-ident v1.0.24
+  Downloaded bytes v1.12.1
+  Downloaded getrandom v0.4.3
+  Downloaded mio v1.2.3
+  Downloaded syn v2.0.119
+  Downloaded syn v3.0.5
+  Downloaded tracing v0.1.44
+  Downloaded libc v0.2.189
+  Downloaded tokio v1.53.1
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling libc v0.2.189
+   Compiling crossbeam-utils v0.8.22
+   Compiling once_cell v1.21.4
+   Compiling pin-project-lite v0.2.17
+   Compiling getrandom v0.4.3
+   Compiling crossbeam-epoch v0.9.20
+   Compiling tracing-core v0.1.36
+   Compiling syn v3.0.5
+   Compiling syn v2.0.119
+   Compiling mio v1.2.3
+   Compiling socket2 v0.6.5
+   Compiling moirae-trace v0.0.2
+   Compiling bytes v1.12.1
+   Compiling cfg-if v1.0.4
+   Compiling moirae-sched v0.0.2
+   Compiling siphasher v1.0.3
+   Compiling crossbeam-skiplist v0.1.3
+   Compiling tokio-macros v2.7.2
+   Compiling tokio v1.53.1
+   Compiling tracing-attributes v0.1.31
+   Compiling tracing v0.1.44
+   Compiling ananke-env v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke-env)
+   Compiling ananke-storage v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke-storage)
+   Compiling ananke-raft v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke-raft)
+   Compiling ananke-shard v0.3.0 (/home/runner/work/ananke/ananke/crates/ananke-shard)
+    Finished `sweep` profile [optimized] target(s) in 58.24s
+  Executable unittests src/lib.rs (target/sweep/deps/ananke_shard-a4c6af4403ef62f8)
+== ANANKE_SEEDS=unset cargo test --profile sweep -p ananke-shard --lib install::tests::takes -- --nocapture
+    Finished `sweep` profile [optimized] target(s) in 0.03s
+     Running unittests src/lib.rs (target/sweep/deps/ananke_shard-a4c6af4403ef62f8)
+
+running 11 tests
+test install::tests::takes::a_chunk_from_the_middle_of_a_file_begins_no_assembly ... ok
+test install::tests::takes::a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader ... ok
+test install::tests::takes::an_answer_to_another_take_does_not_keep_a_stream_alive ... ok
+test install::tests::takes::an_assembly_looks_only_where_something_can_lie ... ok
+test install::tests::takes::an_installed_answer_ends_the_stream_whichever_take_it_names ... ok
+test install::tests::takes::no_assembly_begins_beside_a_file_of_an_older_stream ... ok
+TAKES| another boundary: Layout { first: 54, moved: true, tables: [[922, 884, 464], [863, 884, 523]] }; the same: Layout { first: 1, moved: false, tables: [[869, 884, 464], [870, 884, 464]] }
+TAKES| restarts c, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts R, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| boundary moved: true, chunk 4096, (NodeVariants(0), Correct): 210 cases, 0 lost keys, 0 given up, 0 never ended, 0 older tables installed, 0 refused; the first ten: []
+TAKES| restarts RR, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| own answers, chunk 4096, the one on its way lost: false: 294 cases, 0 lost keys, 52 given up, 0 never ended; the first three: [("Own { answer: 0, behind: 2, lost: false }, restarted at round 3", GivenUp), ("Own { answer: 0, behind: 3, lost: false }, restarted at round 3", GivenUp), ("Own { answer: 0, behind: 4, lost: false }, restarted at round 3", GivenUp)]
+TAKES| restarts Rc, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts cR, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| boundary moved: true, chunk 4096, (NodeVariants(4611686018427387904), OpenIgnoresEntry): 210 cases, 3 lost keys, 11 given up, 0 never ended, 18 older tables installed, 12 refused; the first ten: [("Chunk(1) in front of round 6", GivenUp), ("Chunk(1) in front of round 7", GivenUp), ("Chunk(2) in front of round 9", Lost(["k06"])), ("Chunk(2) in front of round 10", Lost(["k06"])), ("Chunk(2) in front of round 11", Lost(["k06"])), ("Answer(3) in front of round 6", GivenUp), ("AnswerAlone(3) in front of round 6", GivenUp), ("Chunk(3) in front of round 6", GivenUp), ("Answer(3) in front of round 7", GivenUp), ("Chunk(3) in front of round 10", GivenUp)]
+TAKES| restarts RcR, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| own answers, chunk 4096, the one on its way lost: true: 294 cases, 0 lost keys, 52 given up, 0 never ended; the first three: [("Own { answer: 0, behind: 3, lost: true }, restarted at round 4", GivenUp), ("Own { answer: 0, behind: 4, lost: true }, restarted at round 4", GivenUp), ("Own { answer: 0, behind: 5, lost: true }, restarted at round 4", GivenUp)]
+TAKES| boundary moved: true, chunk 4096, (NodeVariants(4611686018427387904), Correct): 210 cases, 0 lost keys, 11 given up, 0 never ended, 0 older tables installed, 30 refused; the first ten: [("Chunk(1) in front of round 6", GivenUp), ("Chunk(1) in front of round 7", GivenUp), ("Answer(3) in front of round 6", GivenUp), ("AnswerAlone(3) in front of round 6", GivenUp), ("Chunk(3) in front of round 6", GivenUp), ("Answer(3) in front of round 7", GivenUp), ("Chunk(3) in front of round 10", GivenUp), ("Chunk(3) in front of round 11", GivenUp), ("Chunk(4) in front of round 8", GivenUp), ("Answer(4) in front of round 9", GivenUp)]
+
+thread 'install::tests::takes::a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key' (2842) panicked at crates/ananke-shard/src/install/tests/takes.rs:1162:17:
+(NodeVariants(4611686018427387904), Correct): [("Chunk(1) in front of round 6", GivenUp), ("Chunk(1) in front of round 7", GivenUp), ("Answer(3) in front of round 6", GivenUp), ("AnswerAlone(3) in front of round 6", GivenUp), ("Chunk(3) in front of round 6", GivenUp), ("Answer(3) in front of round 7", GivenUp), ("Chunk(3) in front of round 10", GivenUp), ("Chunk(3) in front of round 11", GivenUp), ("Chunk(4) in front of round 8", GivenUp), ("Answer(4) in front of round 9", GivenUp), ("Answer(4) in front of round 10", GivenUp)]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test install::tests::takes::a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key ... FAILED
+test install::tests::takes::no_refusal_of_another_take_moves_or_ends_a_stream ... ok
+TAKES| restarts RcR, 0 files gone, chunk 300: 364 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts r, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rr, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rc, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts cr, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rcr, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rcr, 0 files gone, chunk 300: 364 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts Rcr, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rcR, 0 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts RxR, 1 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts RcxR, 1 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts RcxR, 1 files gone, chunk 300: 364 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rxr, 1 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rcxr, 1 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rcxr, 1 files gone, chunk 300: 364 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts RxR, 2 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts RcxR, 2 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| own answers, chunk 300, the one on its way lost: false: 2548 cases, 0 lost keys, 318 given up, 0 never ended; the first three: [("Own { answer: 0, behind: 0, lost: false }, restarted at round 3", GivenUp), ("Own { answer: 0, behind: 1, lost: false }, restarted at round 3", GivenUp), ("Own { answer: 0, behind: 2, lost: false }, restarted at round 3", GivenUp)]
+TAKES| restarts RcxR, 2 files gone, chunk 300: 364 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rxr, 2 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rcxr, 2 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rcxr, 2 files gone, chunk 300: 364 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts RxR, 3 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts RcxR, 3 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| drawn, chunk 4096, (NodeVariants(0), Correct): 6000 cases, 3886 whole, 0 lost keys, 0 never ended, 60 older tables installed, 40 refused; the first three: []
+
+thread 'install::tests::takes::no_drawn_order_of_late_messages_and_restarts_installs_a_store_without_a_key' (2849) panicked at crates/ananke-shard/src/install/tests/takes.rs:1109:17:
+assertion `left == right` failed: the correct node staged an older table
+  left: 100
+ right: 0
+test install::tests::takes::no_drawn_order_of_late_messages_and_restarts_installs_a_store_without_a_key ... FAILED
+TAKES| restarts RcxR, 3 files gone, chunk 300: 364 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rxr, 3 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rcxr, 3 files gone, chunk 4096: 84 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+TAKES| restarts rcxr, 3 files gone, chunk 300: 364 cases, 0 lost keys, 0 given up, 0 never ended; the first three: []
+test install::tests::takes::a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key ... ok
+TAKES| own answers, chunk 300, the one on its way lost: true: 2548 cases, 0 lost keys, 319 given up, 0 never ended; the first three: [("Own { answer: 0, behind: 1, lost: true }, restarted at round 4", GivenUp), ("Own { answer: 0, behind: 2, lost: true }, restarted at round 4", GivenUp), ("Own { answer: 0, behind: 3, lost: true }, restarted at round 4", GivenUp)]
+test install::tests::takes::an_answer_from_before_a_restart_costs_the_install_no_key ... ok
+
+failures:
+
+failures:
+    install::tests::takes::a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key
+    install::tests::takes::no_drawn_order_of_late_messages_and_restarts_installs_a_store_without_a_key
+
+test result: FAILED. 9 passed; 2 failed; 0 ignored; 0 measured; 469 filtered out; finished in 7.08s
+
+error: test failed, to rerun pass `-p ananke-shard --lib`
+== exit 101: 11 started, 9 passed, 2 failed
+plant.sh: takes: NOT AS EXPECTED: exit 101, 9 passed, 2 failed
+##[error]Process completed with exit code 1.
+Post job cleanup.
+[command]/usr/bin/git version
+git version 2.56.1
+Temporarily overriding HOME='/home/runner/work/_temp/78297d00-d87f-457e-8d82-45d285837d5e' before making global git config changes
+Adding repository directory to the temporary git global config as a safe directory
+[command]/usr/bin/git config --global --add safe.directory /home/runner/work/ananke/ananke
+Removing SSH command configuration
+[command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+Removing HTTP extra header
+[command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+Removing includeIf entries pointing to credentials config files
+[command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+includeif.gitdir:/home/runner/work/ananke/ananke/.git.path
+includeif.gitdir:/home/runner/work/ananke/ananke/.git/worktrees/*.path
+includeif.gitdir:/github/workspace/.git.path
+includeif.gitdir:/github/workspace/.git/worktrees/*.path
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/ananke/ananke/.git.path
+/home/runner/work/_temp/git-credentials-a62c9fa2-b13c-49f0-9ea0-d43b63f75882.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/ananke/ananke/.git.path \/home\/runner\/work\/_temp\/git\-credentials\-a62c9fa2\-b13c\-49f0\-9ea0\-d43b63f75882\.config
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/ananke/ananke/.git/worktrees/*.path
+/home/runner/work/_temp/git-credentials-a62c9fa2-b13c-49f0-9ea0-d43b63f75882.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/ananke/ananke/.git/worktrees/*.path \/home\/runner\/work\/_temp\/git\-credentials\-a62c9fa2\-b13c\-49f0\-9ea0\-d43b63f75882\.config
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+/github/runner_temp/git-credentials-a62c9fa2-b13c-49f0-9ea0-d43b63f75882.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-credentials\-a62c9fa2\-b13c\-49f0\-9ea0\-d43b63f75882\.config
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+/github/runner_temp/git-credentials-a62c9fa2-b13c-49f0-9ea0-d43b63f75882.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner_temp\/git\-credentials\-a62c9fa2\-b13c\-49f0\-9ea0\-d43b63f75882\.config
+[command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+Removing credentials config '/home/runner/work/_temp/git-credentials-a62c9fa2-b13c-49f0-9ea0-d43b63f75882.config'
+Cleaning up orphan processes
