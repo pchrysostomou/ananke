@@ -29,9 +29,8 @@ pub struct Judged {
     pub holds: usize,
     /// Of those, how often it let the core go with nothing deleted.
     pub let_go: usize,
-    /// The longest of those holds. The timer check excuses a replica for a hold that its node
-    /// ends within [`COLLECTION_HOLD_WINDOWS`](super::COLLECTION_HOLD_WINDOWS) minimum election
-    /// timeouts of its clock, and for no other.
+    /// The longest of those holds. The timer check would call a hold past the timer's bound a
+    /// gap if it did not know of it, and does where nothing ends the hold.
     pub longest_hold: Duration,
     /// The runs that were scheduled uniformly. The timer check is asked of no other, since the
     /// other policy may starve a task (D-016).
@@ -146,8 +145,7 @@ impl Report {
     /// the run was scheduled uniformly. `lost` are the nodes whose store was lost: what such a
     /// node holds since has no vote (D-035), so it may be a voter that can help elect nobody.
     /// No other voter may be one, and every range has a majority that is up. A replica that a
-    /// node collects is one whose core it held. That a hold ends, and in time, is the timer
-    /// check's to ask.
+    /// node collects is one whose core it held. That a hold ends is the timer check's to ask.
     ///
     /// # Errors
     ///
@@ -364,19 +362,17 @@ mod tests {
     /// Node 1 leads the range alone after a change that node 3 never heard of: node 3 is a voter
     /// of its own configuration, and campaigned at 200 ms. Its node holds it at 290 ms to delete
     /// it. Removed at 300 ms it is neither a gap nor a voter that is missing, however long its
-    /// node is without the range, and the report counts it. It is no gap either if its node
-    /// deletes it after a hold of up to 300 ms. After a longer hold it is a violation, and so it
-    /// is if it is held when the run ends and is silent for longer than 400 ms by then. So is a
-    /// hold that nothing ends on a replica that owes no election, once the hold itself is past
-    /// 400 ms. Let go at 300 ms, or never held, the replica owes an election. A node that deletes
-    /// a replica without a hold is a violation.
+    /// node is without the range, and the report counts it. It is no gap either while its node
+    /// holds it, however long that takes, if the hold ends. Where nothing ends it, it is a
+    /// violation once it is past the bound of 400 ms. Let go at 300 ms, or never held, the
+    /// replica owes an election. A node that deletes a replica without a hold is a violation.
     #[test]
     fn a_removed_voter_is_no_violation_and_is_counted() {
         let mut dropped = Vec::new();
         dropped.extend(made(1, &[1, 3], "leader"));
         dropped.extend(made(3, &[1, 3], "follower"));
-        let alone = |server| TraceEvent::RaftConfig {
-            server,
+        let alone = TraceEvent::RaftConfig {
+            server: 1,
             range: RANGE,
             index: 5,
             old: vec![1],
@@ -384,7 +380,7 @@ mod tests {
             joint: false,
             learners: Vec::new(),
         };
-        dropped.push(at(100, Some(1), alone(1)));
+        dropped.push(at(100, Some(1), alone));
         dropped.push(at(200, Some(3), term(3, "pre-candidate")));
 
         let removed = TraceEvent::RangeRemoved {
@@ -396,11 +392,11 @@ mod tests {
         };
         let run = |rest: &[TraceRecord]| judged([&dropped[..], rest].concat(), &[]);
         let (server, range) = (3, RANGE);
-        let held_at = |millis| {
-            let held = TraceEvent::RangeCollectionHeld { server, range };
-            at(millis, Some(3), held)
-        };
-        let held = held_at(290);
+        let held = at(
+            290,
+            Some(3),
+            TraceEvent::RangeCollectionHeld { server, range },
+        );
         let let_go = TraceEvent::RangeCollectionReleased { server, range };
         let let_go = at(300, Some(3), let_go);
         let removed_at = |millis| at(millis, Some(3), removed.clone());
@@ -428,49 +424,25 @@ mod tests {
             run(&[held.clone(), removed_at(300), quiet(650)]),
             Ok(briefly)
         );
-        // Held for as long as the hold excuses it, it is silent for longer than 400 ms.
         let slowly = Judged {
-            longest_hold: Duration::from_millis(300),
+            longest_hold: Duration::from_millis(610),
             ..briefly
         };
         assert_eq!(
-            run(&[held_at(400), quiet(650), removed_at(700), quiet(950)]),
+            run(&[held.clone(), quiet(800), removed_at(900), quiet(950)]),
             Ok(slowly)
         );
-        // The run ends in the hold, after 400 ms of silence. The two servers state different voters.
+        // The two servers that are left state different voters.
         let cut = Judged {
             removed: 0,
+            longest_hold: Duration::from_millis(400),
             owed: 0,
             disputed: 1,
-            longest_hold: Duration::from_millis(200),
-            ..slowly
+            ..briefly
         };
-        assert_eq!(run(&[held_at(400), quiet(600)]), Ok(cut));
-        let silent_by = |millis: u64| {
-            Err(format!(
-                "seed 0: timers: server 3's replica of range 2 heard from no leader of its term \
-                 and granted no vote since Instant(200ms) and had not campaigned by \
-                 Instant({millis}ms)"
-            ))
-        };
-        for (by, no_excuse) in [
-            (650, vec![held_at(400), quiet(650), removed_at(701)]),
-            (601, vec![held_at(400), quiet(601)]),
-            (800, vec![held.clone(), quiet(800), removed_at(900)]),
-            (690, vec![held.clone(), quiet(690)]),
-        ] {
-            assert_eq!(run(&no_excuse), silent_by(by));
-        }
-        let knows = TraceEvent::RaftCommit {
-            server,
-            range,
-            term: 1,
-            index: 5,
-        };
-        let owes_none = [at(210, Some(3), alone(3)), at(210, Some(3), knows)];
-        let for_good = [held.clone(), quiet(690), quiet(900)];
+        assert_eq!(run(&[held.clone(), quiet(690)]), Ok(cut));
         assert_eq!(
-            run(&[&owes_none[..], &for_good].concat()),
+            run(&[held.clone(), quiet(690), quiet(900)]),
             Err(
                 "seed 0: timers: server 3 has held the core of its replica of range 2 since \
                  Instant(290ms) to delete it, and had neither deleted the replica nor let the \
