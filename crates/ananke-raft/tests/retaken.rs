@@ -18,6 +18,7 @@ use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_env::{Clock, Environment, FileSystem};
 use ananke_raft::apply::{Command, apply_command, user_key};
 use ananke_raft::core::{Persist, Variants};
+use ananke_raft::format::record_format;
 use ananke_raft::message::Message;
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::snapshot::{Assembler, Feed, Repair, Sender, adopt_staged, take_version};
@@ -244,6 +245,7 @@ fn every_case(variants: Variants) -> Vec<(End, String)> {
                 for held in 1..chunks {
                     let dir = PathBuf::from(format!("/follower-{at}-{held}"));
                     env.fs().create_dir_all(&dir).await.unwrap();
+                    record_format(&env, &dir).await.unwrap();
                     let assembler = Assembler::new(env.clone(), &dir, variants, prefix());
                     let mut to = Receiver { dir, assembler };
                     let open = async |dir: &Path| {
