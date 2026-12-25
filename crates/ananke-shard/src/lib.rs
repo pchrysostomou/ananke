@@ -88,6 +88,7 @@ pub mod node;
 pub mod outbox;
 pub mod range;
 pub mod range_variant;
+pub mod rebalance;
 pub mod registry;
 pub mod reseed;
 mod returned;

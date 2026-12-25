@@ -1,0 +1,532 @@
+//! A model of a cluster under the rebalancer's policy: what a move, a hand-over, a crash and a
+//! lost store do to the [`View`] that the policy reads. The tests of [`super`] run it in two
+//! ways. [`every_order`] takes a small cluster through every order of events. [`Run`] takes a
+//! cluster of any size through time, with moves that last, fail and are given up.
+// D-NNN
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_env::{Environment, Rng};
+use ananke_raft::ServerId;
+
+use super::{APART, Action, NodeView, Pending, RangeView, Settings, View, step};
+use crate::range::RangeId;
+
+/// The nodes that ranges 0 and 1 stay on.
+const BOOTSTRAP: u64 = 3;
+
+fn node(id: u64) -> ServerId {
+    ServerId(id)
+}
+
+/// `nodes` nodes, and `user` ranges beside ranges 0 and 1. All of them are on the three bootstrap
+/// nodes, and node 1 leads them all, as splits leave it (Q21).
+pub(crate) fn as_splits_leave_it(nodes: u64, user: u64) -> View {
+    let range = RangeView {
+        voters: (1..=BOOTSTRAP).map(node).collect(),
+        leftovers: BTreeSet::new(),
+        leader: Some(node(1)),
+        live: true,
+        pending: None,
+    };
+    View {
+        nodes: (1..=nodes)
+            .map(|id| (node(id), NodeView::default()))
+            .collect(),
+        ranges: (0..user + 2)
+            .map(|id| (RangeId(id), range.clone()))
+            .collect(),
+    }
+}
+
+/// How many replicas and how many leaders each node has: its votes, as the policy counts them.
+pub(crate) fn loads(view: &View) -> BTreeMap<ServerId, (usize, usize)> {
+    let load = |id: &ServerId| {
+        let ranges = view.ranges.values();
+        let votes = ranges
+            .clone()
+            .filter(|range| range.voters.contains(id))
+            .count();
+        let leads = ranges.filter(|range| range.leader == Some(*id)).count();
+        (*id, (votes, leads))
+    };
+    view.nodes.keys().map(load).collect()
+}
+
+fn holds(range: &RangeView, id: ServerId) -> bool {
+    range.voters.contains(&id) || range.leftovers.contains(&id)
+}
+
+/// The policy's next step, with every rule that a single step has to keep asked of it.
+pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
+    let actions = step(view, settings);
+    let changing =
+        |range: &&RangeView| matches!(range.pending, Some(Pending::Move { .. } | Pending::Change));
+    let in_flight = view.ranges.values().filter(changing).count();
+    let mut touched = BTreeSet::new();
+    let mut begun = 0;
+    let mut transfers = 0;
+    for action in &actions {
+        let (Action::Move { range: id, .. } | Action::Transfer { range: id, .. }) = *action;
+        let range = &view.ranges[&id];
+        assert!(touched.insert(id), "{id} is acted on twice in one step");
+        assert_eq!(range.pending, None, "{id} has something under way");
+        assert!(id.get() > 1, "{id} is a system range");
+        assert!(range.live, "{id} is merging or frozen");
+        match *action {
+            Action::Move { from, to, .. } => {
+                begun += 1;
+                let target = view.nodes[&to];
+                assert!(range.voters.contains(&from), "{from} does not vote on {id}");
+                assert!(!holds(range, to), "node {to} already has {id}");
+                assert!(!target.reseeded, "node {to} lost its store");
+                assert!(!target.draining, "node {to} is to go");
+                assert_ne!(range.leader, Some(from), "{id}'s leader is moved");
+                assert_ne!(range.leader, None, "{id} has no leader to ask");
+            }
+            Action::Transfer { from, to, .. } => {
+                transfers += 1;
+                assert_eq!(range.leader, Some(from), "{from} does not lead {id}");
+                assert!(from != to && range.voters.contains(&to), "{id} to {to}");
+                assert!(!view.nodes[&to].reseeded, "node {to} lost its store");
+            }
+        }
+    }
+    assert!(
+        begun == 0 || in_flight + begun <= settings.moves,
+        "{in_flight} moves in flight and {begun} more, over the cap of {}",
+        settings.moves
+    );
+    assert!(transfers <= settings.transfers, "{transfers} transfers");
+    actions
+}
+
+/// Asserts that a view at which the policy rests has nothing left to do. It looks at each move
+/// and each transfer that the rules allow, and none of them may help.
+pub(crate) fn assert_nothing_left(view: &View) {
+    let loads = loads(view);
+    for (id, range) in &view.ranges {
+        let (Some(leader), true, true) = (range.leader, range.live, id.get() > 1) else {
+            continue;
+        };
+        for (to, target) in &view.nodes {
+            if target.draining || target.reseeded {
+                continue;
+            }
+            for from in &range.voters {
+                let source = view.nodes[from];
+                if holds(range, *to) {
+                    continue;
+                }
+                assert!(
+                    !source.reseeded && !source.draining,
+                    "at rest, {id} is still on node {from} and could go to node {to}"
+                );
+                assert!(
+                    loads[from].0 < loads[to].0 + APART,
+                    "at rest, {id} could go from node {from} to node {to}: {loads:?}"
+                );
+            }
+            if range.voters.contains(to) && !view.nodes[&leader].draining {
+                assert!(
+                    loads[&leader].1 < loads[to].1 + APART,
+                    "at rest, node {leader} could hand {id} to node {to}: {loads:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Puts a step's actions under way.
+fn put_under_way(view: &mut View, actions: &[Action]) {
+    for action in actions {
+        let (id, pending) = match *action {
+            Action::Move { range, from, to } => (range, Pending::Move { from, to }),
+            Action::Transfer { range, to, .. } => (range, Pending::Transfer { to }),
+        };
+        range_of(view, id).pending = Some(pending);
+    }
+}
+
+fn range_of(view: &mut View, id: RangeId) -> &mut RangeView {
+    view.ranges.get_mut(&id).expect("the range is there")
+}
+
+/// Ends what is under way for `id`: `well`, or given up. The replica that a move removed stays
+/// on its node until it is deleted. A move that is given up can leave a `learner` behind.
+fn end(view: &mut View, id: RangeId, well: bool, learner: bool) {
+    let lost = |id: &ServerId| view.nodes[id].reseeded;
+    // A replica on a store that a re-seed built stands for no election.
+    let refused = matches!(&view.ranges[&id].pending, Some(Pending::Transfer { to }) if lost(to));
+    let range = range_of(view, id);
+    match range.pending.take() {
+        Some(Pending::Move { from, to }) if well => {
+            range.voters.remove(&from);
+            range.voters.insert(to);
+            range.leftovers.insert(from);
+        }
+        Some(Pending::Move { to, .. }) if learner => {
+            range.leftovers.insert(to);
+        }
+        Some(Pending::Transfer { to }) if well && !refused => range.leader = Some(to),
+        _ => {}
+    }
+}
+
+/// The voters that can lead `range` when `gone` does not.
+fn electable(view: &View, id: RangeId, gone: ServerId) -> Vec<ServerId> {
+    let voters = view.ranges[&id].voters.iter().copied();
+    voters
+        .filter(|voter| *voter != gone && !view.nodes[voter].reseeded)
+        .collect()
+}
+
+/// The ranges that `gone` leads.
+fn led_by(view: &View, gone: ServerId) -> Vec<RangeId> {
+    let ranges = view.ranges.iter();
+    ranges
+        .filter(|(_, range)| range.leader == Some(gone))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// How many more events of each kind the small cluster may meet.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Events {
+    /// What is under way fails.
+    pub(crate) failures: u8,
+    /// A node crashes: other voters lead its ranges. It comes back with its replicas.
+    pub(crate) crashes: u8,
+    /// One more node is registered.
+    pub(crate) adds: u8,
+    /// Node 4 is to go.
+    pub(crate) drains: u8,
+    /// Node 1 or node 4 loses its store. Other voters lead its ranges.
+    pub(crate) losses: u8,
+    /// Range 2 is frozen for a while, by a merge.
+    pub(crate) freezes: u8,
+}
+
+#[derive(Clone, Debug)]
+struct Small {
+    view: View,
+    left: Events,
+}
+
+impl Small {
+    /// The state in a few bytes.
+    fn key(&self) -> Vec<u8> {
+        let bits = |nodes: &BTreeSet<ServerId>| nodes.iter().map(|id| 1_u8 << id.0).sum::<u8>();
+        let byte = |id: ServerId| u8::try_from(id.0).expect("few nodes");
+        let mut key = vec![
+            self.left.failures,
+            self.left.crashes,
+            self.left.adds,
+            self.left.drains,
+            self.left.losses,
+            self.left.freezes,
+        ];
+        for node in self.view.nodes.values() {
+            key.push(u8::from(node.draining) + 2 * u8::from(node.reseeded));
+        }
+        for range in self.view.ranges.values() {
+            key.extend([bits(&range.voters), bits(&range.leftovers)]);
+            key.push(range.leader.map_or(0, byte) + 16 * u8::from(range.live));
+            key.push(match range.pending {
+                None => 0,
+                Some(Pending::Move { from, to }) => 1 + 2 * (byte(from) + 8 * byte(to)),
+                Some(Pending::Transfer { to }) => 128 + byte(to),
+                Some(Pending::Change) => 255,
+            });
+        }
+        key
+    }
+
+    /// The states after one more event, whatever it is.
+    fn next(&self, settings: &Settings) -> Vec<Self> {
+        let mut next = Vec::new();
+        let mut then = |change: &dyn Fn(&mut Self)| {
+            let mut state = self.clone();
+            change(&mut state);
+            next.push(state);
+        };
+        let actions = checked(&self.view, settings);
+        if actions.is_empty() {
+            if self
+                .view
+                .ranges
+                .values()
+                .all(|range| range.pending.is_none())
+            {
+                assert_nothing_left(&self.view);
+            }
+        } else {
+            then(&|state| put_under_way(&mut state.view, &actions));
+        }
+        for (id, range) in &self.view.ranges {
+            if range.pending.is_some() {
+                then(&|state| end(&mut state.view, *id, true, false));
+                if self.left.failures > 0 {
+                    for learner in [false, true] {
+                        then(&|state| {
+                            state.left.failures -= 1;
+                            end(&mut state.view, *id, false, learner);
+                        });
+                    }
+                }
+            }
+            for left in &range.leftovers {
+                then(&|state| {
+                    range_of(&mut state.view, *id).leftovers.remove(left);
+                });
+            }
+            if !range.live {
+                then(&|state| range_of(&mut state.view, *id).live = true);
+            }
+        }
+        let fall = |state: &mut Self, gone: ServerId, last: bool| {
+            for id in led_by(&state.view, gone) {
+                let others = electable(&state.view, id, gone);
+                let heir = if last { others.last() } else { others.first() };
+                range_of(&mut state.view, id).leader = heir.copied();
+            }
+        };
+        for last in [false, true] {
+            if self.left.crashes > 0 {
+                for gone in self.view.nodes.keys() {
+                    then(&|state| {
+                        state.left.crashes -= 1;
+                        fall(state, *gone, last);
+                    });
+                }
+            }
+            if self.left.losses > 0 {
+                for gone in [node(1), node(4)] {
+                    then(&|state| {
+                        state.left.losses -= 1;
+                        state.view.nodes.entry(gone).or_default().reseeded = true;
+                        fall(state, gone, last);
+                    });
+                }
+            }
+        }
+        if self.left.adds > 0 {
+            then(&|state| {
+                state.left.adds -= 1;
+                let id = node(state.view.nodes.len() as u64 + 1);
+                state.view.nodes.insert(id, NodeView::default());
+            });
+        }
+        if self.left.drains > 0 {
+            then(&|state| {
+                state.left.drains -= 1;
+                state.view.nodes.entry(node(4)).or_default().draining = true;
+            });
+        }
+        if self.left.freezes > 0 {
+            then(&|state| {
+                state.left.freezes -= 1;
+                range_of(&mut state.view, RangeId(2)).live = false;
+            });
+        }
+        next
+    }
+}
+
+/// Takes `view` through every order in which steps of the policy, ends of what is under way and
+/// `events` can come, and says how many states there were. Each step keeps the rules of
+/// [`checked`]. Each state in which the policy rests has nothing left to do. And no state comes
+/// back: there are finitely many, so every run comes to rest.
+pub(crate) fn every_order(view: View, events: Events, settings: &Settings) -> usize {
+    let first = Small { view, left: events };
+    // Whether a state's successors have all been looked at. One that comes back before that is on
+    // the way to itself.
+    let mut seen = BTreeMap::from([(first.key(), false)]);
+    let mut path = vec![(first.key(), first.next(settings))];
+    while let Some((key, next)) = path.last_mut() {
+        let Some(state) = next.pop() else {
+            seen.insert(std::mem::take(key), true);
+            path.pop();
+            continue;
+        };
+        let key = state.key();
+        match seen.get(&key) {
+            Some(true) => {}
+            Some(false) => panic!("the policy never rests: {:?} comes back", state.view),
+            None => {
+                seen.insert(key.clone(), false);
+                let next = state.next(settings);
+                path.push((key, next));
+            }
+        }
+    }
+    seen.len()
+}
+
+/// How a [`Run`]'s moves and transfers go. Times are in ticks, and the policy takes one step a
+/// tick.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pace {
+    /// The longest that a move takes. A shorter one is as likely.
+    pub(crate) longest: u64,
+    /// How many of a hundred moves and transfers fail.
+    pub(crate) failing: u64,
+}
+
+/// Everything ends well before the next step.
+pub(crate) const IDEAL: Pace = Pace {
+    longest: 1,
+    failing: 0,
+};
+
+/// Moves take from one tick to twenty, and one in ten fails.
+pub(crate) const FAULTY: Pace = Pace {
+    longest: 20,
+    failing: 10,
+};
+
+/// A cluster going through time under the policy.
+pub(crate) struct Run {
+    pub(crate) view: View,
+    pub(crate) settings: Settings,
+    pace: Pace,
+    env: SimEnv,
+    pub(crate) tick: u64,
+    /// When what is under way for a range ends.
+    ends: BTreeMap<RangeId, u64>,
+    /// The leftovers, each with the tick at which it is deleted.
+    deletions: BTreeMap<(RangeId, ServerId), u64>,
+    /// The node that is down, and the tick at which it comes back.
+    down: Option<(ServerId, u64)>,
+    /// How many moves the policy began, and how many transfers it asked for.
+    pub(crate) begun: (usize, usize),
+}
+
+impl Run {
+    pub(crate) fn new(view: View, settings: Settings, pace: Pace, seed: u64) -> Self {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let node = sim.add_node();
+        Self {
+            view,
+            settings,
+            pace,
+            env: sim.env(node),
+            tick: 0,
+            ends: BTreeMap::new(),
+            deletions: BTreeMap::new(),
+            down: None,
+            begun: (0, 0),
+        }
+    }
+
+    /// A number from 1 to `most`, from the seed.
+    fn draw(&self, most: u64) -> u64 {
+        1 + self.env.rng().next_u64() % most
+    }
+
+    fn is_down(&self, id: ServerId) -> bool {
+        self.down.is_some_and(|(down, _)| down == id)
+    }
+
+    /// Registers one more node.
+    pub(crate) fn add(&mut self) {
+        let id = node(self.view.nodes.len() as u64 + 1);
+        self.view.nodes.insert(id, NodeView::default());
+    }
+
+    /// An operator asks for `id`'s removal.
+    pub(crate) fn remove(&mut self, id: u64) {
+        self.view.nodes.entry(node(id)).or_default().draining = true;
+    }
+
+    /// `id` crashes and is down for `ticks`. For each range that it leads another voter is
+    /// elected, whichever comes first.
+    pub(crate) fn crash(&mut self, id: u64, ticks: u64) {
+        let gone = node(id);
+        self.down = Some((gone, self.tick + ticks));
+        for range in led_by(&self.view, gone) {
+            let others = electable(&self.view, range, gone);
+            let heir = others[(self.draw(others.len() as u64) - 1) as usize];
+            self.elect(range, heir);
+            // A hand-over that the crashed leader was asked for came to nothing.
+            let range = range_of(&mut self.view, range);
+            if matches!(range.pending, Some(Pending::Transfer { .. })) {
+                range.pending = None;
+            }
+        }
+        let pending = |id: &RangeId| self.view.ranges[id].pending.is_some();
+        self.ends.retain(|id, _| pending(id));
+    }
+
+    fn elect(&mut self, id: RangeId, leader: ServerId) {
+        range_of(&mut self.view, id).leader = Some(leader);
+    }
+
+    /// One tick: what is due ends, and the policy takes a step. `false` once nothing is under
+    /// way and the policy has nothing to begin.
+    pub(crate) fn go_on(&mut self) -> bool {
+        self.tick += 1;
+        let now = self.tick;
+        self.down = self.down.filter(|(_, back)| *back > now);
+        let due = self.ends.iter().filter(|(_, at)| **at <= now);
+        for id in due.map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.ends.remove(&id);
+            self.end(id);
+        }
+        let gone = self.deletions.iter().filter(|(_, at)| **at <= now);
+        for (id, node) in gone.map(|(which, _)| *which).collect::<Vec<_>>() {
+            self.deletions.remove(&(id, node));
+            range_of(&mut self.view, id).leftovers.remove(&node);
+        }
+        let actions = checked(&self.view, &self.settings);
+        put_under_way(&mut self.view, &actions);
+        for action in &actions {
+            let (id, takes) = match *action {
+                Action::Move { range, .. } => {
+                    self.begun.0 += 1;
+                    (range, self.draw(self.pace.longest))
+                }
+                Action::Transfer { range, .. } => {
+                    self.begun.1 += 1;
+                    (range, 1)
+                }
+            };
+            self.ends.insert(id, now + takes);
+        }
+        !(actions.is_empty() && self.ends.is_empty() && self.deletions.is_empty())
+            || self.down.is_some()
+    }
+
+    /// Ends what is under way for `id`. It fails if its target is down, and otherwise as often as
+    /// the pace says. Half of the moves that fail on a live node leave a learner.
+    fn end(&mut self, id: RangeId) {
+        let Some(pending) = self.view.ranges[&id].pending else {
+            return;
+        };
+        let (Pending::Move { to, .. } | Pending::Transfer { to }) = pending else {
+            return;
+        };
+        let down = self.is_down(to);
+        let well = !down && self.draw(100) > self.pace.failing;
+        let learner = !down && self.draw(2) == 1;
+        if well && let Pending::Transfer { to } = pending {
+            self.elect(id, to);
+        }
+        end(&mut self.view, id, well, learner);
+        for left in self.view.ranges[&id].leftovers.clone() {
+            let at = self.tick + self.draw(self.pace.longest);
+            self.deletions.entry((id, left)).or_insert(at);
+        }
+    }
+
+    /// Goes on until the policy rests, and says how many ticks that took.
+    pub(crate) fn rest(&mut self) -> u64 {
+        let from = self.tick;
+        while self.go_on() {
+            assert!(self.tick < from + 100_000, "the policy does not rest");
+        }
+        assert_nothing_left(&self.view);
+        self.tick - from
+    }
+}
