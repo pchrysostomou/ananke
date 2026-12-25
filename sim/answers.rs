@@ -19,7 +19,7 @@
 //! snapshot stream is left out too. It names the store as well, but it goes to the node's
 //! `snapshot` task, which can be at work on another stream for as long as the disk takes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
@@ -82,9 +82,10 @@ struct Waiting {
 /// the run's records in their order, in one piece or in several.
 pub struct Judge {
     checker: Checker,
-    /// The changes under way, each by its leader's node and its range. No answer from outside
-    /// one matters: with each change a leader's record of a learner begins anew.
-    changing: BTreeSet<(u64, u64)>,
+    /// The changes under way, each by its leader's node and its range, with the voters that it
+    /// asks for. No answer from outside one matters: with each change a leader's record of a
+    /// learner begins anew.
+    changing: BTreeMap<(u64, u64), Vec<u64>>,
     sent: BTreeMap<MessageId, Sent>,
     waiting: Vec<Waiting>,
     /// The nodes that stand still, each since when.
@@ -97,7 +98,7 @@ impl Judge {
     pub fn new(checker: Checker) -> Self {
         Self {
             checker: checker.with_deliveries(),
-            changing: BTreeSet::new(),
+            changing: BTreeMap::new(),
             sent: BTreeMap::new(),
             waiting: Vec::new(),
             paused: BTreeMap::new(),
@@ -130,8 +131,16 @@ impl Judge {
         let node = record.node.map(|node| u64::from(node.get()));
         self.checker.push(Traced::new(node, &record.event));
         match &record.event {
-            TraceEvent::RaftChangeAccepted { range, .. } => {
-                self.changing.extend(node.map(|leader| (leader, *range)));
+            TraceEvent::RaftChangeAccepted { range, voters, .. } => {
+                let Some(leader) = node.map(|node| (node, *range)) else {
+                    return;
+                };
+                // The same request again leaves the change as it is (D-029).
+                let last = self.changing.insert(leader, voters.clone());
+                if last.as_ref() != Some(voters) {
+                    self.waiting
+                        .retain(|one| (u64::from(one.to.get()), one.answer.group) != leader);
+                }
             }
             // The joint entry is what the check asks about, and a leader that traces a term
             // leads no more.
@@ -295,12 +304,10 @@ mod tests {
         [at(when - 1, 4, sent), at(when, to_node, there)]
     }
 
-    /// Whether check 13 names the joint entry of the run with `middle` in it. The entry is traced
-    /// `sync` ms after it was decided.
-    fn named(middle: Vec<TraceRecord>, sync: u64) -> bool {
-        let range = GROUP;
-        let created = |incarnation| TraceEvent::RangeCreated {
-            range,
+    /// Server 4 has a new store.
+    fn created(incarnation: u64) -> TraceEvent {
+        TraceEvent::RangeCreated {
+            range: GROUP,
             cause: ananke_env::RangeCause::Snapshot,
             parent: None,
             start: Bytes::new(),
@@ -310,7 +317,13 @@ mod tests {
             floor_index: 3,
             floor_term: 1,
             incarnation,
-        };
+        }
+    }
+
+    /// Whether check 13 names the joint entry of the run with `middle` in it. The entry is traced
+    /// `sync` ms after it was decided.
+    fn named(middle: Vec<TraceRecord>, sync: u64) -> bool {
+        let range = GROUP;
         let mut records = vec![
             at(
                 1,
@@ -490,6 +503,38 @@ mod tests {
         };
         *from = "10.9.9.9:1".parse().expect("an address");
         assert!(named(relayed, 0));
+    }
+
+    /// An answer that came before the leader accepted the change says nothing of it, though
+    /// another change was under way.
+    #[test]
+    fn an_answer_from_before_the_change_says_nothing() {
+        let story = |came: u64| {
+            let change = TraceEvent::RaftChangeAccepted {
+                range: GROUP,
+                voters: vec![1, 4],
+                applied: 0,
+                term: 2,
+            };
+            let taken = TraceEvent::RaftAppend {
+                server: 4,
+                range: GROUP,
+                index: 7,
+                entry_term: 2,
+                hash: 7,
+            };
+            let mut middle = delivered(came, 1, 1, payload(0)).to_vec();
+            middle.extend([
+                at(510, 1, change),
+                at(511, 4, created(8)),
+                at(512, 4, taken),
+                at(513, 4, created(9)),
+            ]);
+            middle.sort_by_key(|record| record.at);
+            named(middle, 0)
+        };
+        assert!(story(520));
+        assert!(!story(500));
     }
 
     /// The joint entry of another range takes no answer of this one out of the wait. That there is

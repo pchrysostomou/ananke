@@ -45481,8 +45481,11 @@ the caller has the answers. There are two callers:
 - *The simulator's reader* (`sim/answers.rs`). The simulator records every delivery itself
   (`MessageDelivered`), whatever the server says. The reader takes the message's bytes and looks for answers
   to appends in them. The scenarios of whole nodes that ask check 13 go through this reader. One test of a
-  split (`sim/tests/split.rs`) does not, and still asks the strict question.
-- *The harnesses on bare cores* (`sim/returning.rs` and the tests of the Raft crate). They have no simulator.
+  split (`sim/tests/split.rs`) does not, and still asks the strict question. The reader hands a leader's
+  answers out at that leader's own joint entry, so one that says that there is no store waits until then for
+  the answer of a store that takes it back.
+- *The harnesses on bare cores* (`sim/returning.rs`, `sim/cores.rs` and the tests of the Raft crate). They
+  have no simulator.
   A core steps there as the message is delivered, so they give each answer at that moment.
 
 **The margin.** On a node a delivered message waits before the leader's core steps on it. So a correct leader
@@ -45497,9 +45500,11 @@ stands still takes nothing in.
 
 - One that the leader's inbox refused because it was full. The node records the refusal, with the range and
   not the sender, so every answer about that range that still waits then is forgotten.
-- A frame that the reader does not know. The answers that a node sends back for another one, which #320
-  adds, come in a frame of version 2. Until the reader is taught that version, it holds no answer. That lets
-  a broken leader pass and fails no correct one.
+- One in a frame that names another server. Answers that go back to where a request came from say whom they
+  are for (D-230), and a node drops a frame that is for another. The reader compares that name with the node
+  that the frame reached. Whose answer it is, the reader takes from the frame as well and not from the
+  address: a frame that a scenario held back can come from an address that no server has.
+- A frame that the reader does not know. That lets a broken leader pass and fails no correct one.
 - The last answer of a snapshot stream. It names the learner's store too, but it goes to the node's
   `snapshot` task, which can be busy with another stream for as long as the disk takes. The next answer to an
   append says the same.
