@@ -677,11 +677,13 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
         "a loss in the shared engine refuses every replica on the node"
     );
 
-    // Each replica's durable refused mark is in the new engine, and none of them
-    // traced anything of its own before its mark was durable.
+    // The re-seed makes ranges 0 and 1 alone, each with its durable refused mark in the new
+    // engine, and neither traced anything of its own before its mark was durable. A user range
+    // comes back by an install (D-NNN), and this node is alone, so it has none here.
+    let made = BTreeSet::from([ranges::ROOT_RANGE, ranges::META_RANGE]);
     assert_eq!(
-        read.marked, every_range,
-        "every re-seeded replica's refused mark is durable"
+        read.marked, made,
+        "the refused mark of every replica that the re-seed makes is durable"
     );
     assert_eq!(
         read.served_before_the_mark,
@@ -722,8 +724,9 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
     // first incarnation a fresh store opens at (Q26, D-042).
     assert_eq!(
         read.incarnations.keys().copied().collect::<BTreeSet<u64>>(),
-        every_range,
-        "every replica restates an incarnation of its own"
+        made,
+        "every replica that the re-seed makes restates an incarnation of its own, and no user \
+         range has a replica"
     );
     assert!(
         read.incarnations.values().all(|&i| i > 1),
@@ -749,6 +752,23 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
         dirs.get("node-g1"),
         Some(&false),
         "the re-seed built the generation beside it: {dirs:?}"
+    );
+
+    // D-NNN: the re-seed that makes the user ranges too is seen by both clauses.
+    let makes_all = ranges::refusal(&ranges::refused_whole(
+        1,
+        for_,
+        NodeVariants::of(&[NodeVariant::ReseedMakesUserRanges]),
+        RangeVariants::correct(),
+    ));
+    assert_eq!(makes_all.marked, every_range);
+    assert_eq!(
+        makes_all
+            .incarnations
+            .keys()
+            .copied()
+            .collect::<BTreeSet<u64>>(),
+        every_range
     );
 
     // The pair rule, each variant beside the correct node above. Each says what the
@@ -825,35 +845,43 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
     // range layer's set since PROPOSED D-108, which moved it out of the node's set
     // and measured the move: this run's incarnations and trace unchanged.
     // PROPOSED(D-108)
-    let per_range = ranges::refusal(&ranges::refused_whole(
-        1,
-        for_,
-        NodeVariants::correct(),
-        RangeVariants::of(&[RangeVariant::IncarnationPerRangeStream]),
-    ));
-    // Every replica still restates an incarnation — the variant is a different draw,
-    // not a missing one — and every one of them is a different number from the node
-    // generator's. Asserting only that the two maps differ would pass on a run that
-    // traced no incarnation at all.
-    assert_eq!(
-        per_range
-            .incarnations
-            .keys()
-            .copied()
-            .collect::<BTreeSet<u64>>(),
-        every_range,
-        "IncarnationPerRangeStream still gives every replica an incarnation: {:?}",
-        per_range.incarnations
-    );
-    for range in &every_range {
-        assert_ne!(
-            per_range.incarnations.get(range),
-            read.incarnations.get(range),
-            "IncarnationPerRangeStream draws range {range}'s number from its range's \
-             stream and not from the node's: {:?} against {:?}",
-            per_range.incarnations,
-            read.incarnations
+    // D-NNN: on the correct node for the two ranges that the re-seed makes, and beside the
+    // re-seed that makes the user ranges too for all six, as before.
+    let all = NodeVariants::of(&[NodeVariant::ReseedMakesUserRanges]);
+    for (node, by_the_node, ranges_made) in [
+        (NodeVariants::correct(), &read, &made),
+        (all, &makes_all, &every_range),
+    ] {
+        let per_range = ranges::refusal(&ranges::refused_whole(
+            1,
+            for_,
+            node,
+            RangeVariants::of(&[RangeVariant::IncarnationPerRangeStream]),
+        ));
+        // Every replica still restates an incarnation — the variant is a different draw,
+        // not a missing one — and every one of them is a different number from the node
+        // generator's. Asserting only that the two maps differ would pass on a run that
+        // traced no incarnation at all.
+        assert_eq!(
+            per_range
+                .incarnations
+                .keys()
+                .copied()
+                .collect::<BTreeSet<u64>>(),
+            *ranges_made,
+            "IncarnationPerRangeStream still gives every replica an incarnation: {:?}",
+            per_range.incarnations
         );
+        for range in ranges_made {
+            assert_ne!(
+                per_range.incarnations.get(range),
+                by_the_node.incarnations.get(range),
+                "IncarnationPerRangeStream draws range {range}'s number from its range's \
+             stream and not from the node's: {:?} against {:?}",
+                per_range.incarnations,
+                by_the_node.incarnations
+            );
+        }
     }
 }
 
@@ -996,11 +1024,29 @@ fn a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_agai
         "the refused directory stays lost, the re-seed's generation is the live one, \
          and the restart built no third: {dirs:?}"
     );
-    // The marks the re-seed made durable are what the restart read back: each replica
-    // is restated quarantined, on the disk's word rather than on the re-seed's.
+    // The marks the re-seed made durable are what the restart read back: each replica that it
+    // made is restated quarantined, on the disk's word rather than on the re-seed's. The start
+    // makes no user range either (D-NNN), and the variant that does is seen here.
+    let made = BTreeSet::from([ranges::ROOT_RANGE, ranges::META_RANGE]);
+    let stated =
+        |read: &ranges::Refusal| -> BTreeSet<u64> { read.incarnations.keys().copied().collect() };
     assert_eq!(
-        read.marked, every_range,
-        "every replica's refused mark survives the crash and is restated"
+        (&read.marked, stated(&read)),
+        (&made, made.clone()),
+        "the refused mark of ranges 0 and 1 survives the crash and is restated, and the start \
+         makes no other replica"
+    );
+    let (later, _) = ranges::refused_whole_restarted(
+        1,
+        for_,
+        NodeVariants::of(&[NodeVariant::LaterStartMakesUserRanges]),
+        RangeVariants::correct(),
+    );
+    let later = ranges::refusal(&later);
+    assert_eq!(
+        (&later.marked, stated(&later)),
+        (&made, every_range),
+        "LaterStartMakesUserRanges makes the user ranges at the second start, with no mark"
     );
     assert!(
         read.failures.is_empty(),

@@ -237,14 +237,25 @@ fn the_shape_reaches_its_situation_and_says_what_it_saw() {
 /// What a crash keeps of an unsynced write is the disk's draw, so the mark survives on
 /// some seeds and not on others; where it does not, the replica opens fresh — no mark, no
 /// quarantine, incarnation 1 — and (d) sees it restate as `Neither` where it must restate
-/// as `Refused`. Measured at 48 % of a hundred seeds, so the catch is asserted at every
+/// as `Refused`. Measured at 48 % of a hundred seeds, before D-NNN and since: range 1 comes back
+/// as `Neither` on the 48 and as `Refused` on the other 52. So the catch is asserted at every
 /// tier. The rate depends on the arm landing on the mark's own trace event, before
 /// anything else syncs the new engine's log (D-067): with an audit of the refused
 /// directory in front of the crash it falls to 1 %, which is why that audit is taken
 /// after the crash and the entry says so.
 #[test]
 fn a_refused_mark_written_unsynced_is_caught() {
-    caught(NodeVariant::ReseedMarkNotSynced, HIGH_RATE_SHARE);
+    let whys = caught(NodeVariant::ReseedMarkNotSynced, HIGH_RATE_SHARE);
+    // D-NNN: every catch by (d) and in its own words, and none by what the replica then does.
+    let by_d = whys
+        .iter()
+        .filter(|(_, why)| why.contains("(d)") && why.contains("Neither"))
+        .count();
+    println!(
+        "ReseedMarkNotSynced: (d) names {by_d} of the {} catches",
+        whys.len()
+    );
+    assert_eq!(by_d, whys.len(), "(d) names every lost mark: {whys:?}");
 }
 
 /// A follower's compaction record queued nowhere.
@@ -294,10 +305,11 @@ fn a_node_that_serves_before_its_refused_mark_is_caught_by_the_order() {
 
 /// (c)'s second half is not a constant.
 ///
-/// Keyed on the mark alone it was: an empty replica answers AppendEntries with rejections
-/// whether or not its re-seed ever completed, so every run had all four ranges in it —
-/// including runs where a range was never installed at all. Keyed on each range's *own*
-/// install it tracks the installs, which is what it is evidence of.
+/// Keyed on an answer alone it was: the node answers AppendEntries with rejections whether or
+/// not a range's re-seed ever completed, so every run had all four ranges in it — including
+/// runs where a range was never installed at all. The answers were an empty replica's until
+/// D-NNN and are a placeholder's since. Keyed on each range's *own* install it tracks the
+/// installs, which is what it is evidence of.
 #[test]
 fn an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer() {
     // A run where one or more ranges are never re-seeded at all.
@@ -310,10 +322,12 @@ fn an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer() {
         "the plant leaves at least one range un-installed: {:?}",
         read.installs
     );
+    // D-NNN: a range without an install has a placeholder alone, which has no mark of its own
+    // and answers all the same.
     assert_eq!(
-        read.answered_after_the_mark, every,
-        "every range answers after its mark even where nothing was installed, which is \
-         why the mark is the wrong key: {read:?}"
+        read.answered_after_the_refusal, every,
+        "the node answers in every range even where nothing was installed, which is \
+         why an answer alone is the wrong key: {read:?}"
     );
     assert!(
         read.answered_after_the_install.len() < streamed.len(),
@@ -323,10 +337,10 @@ fn an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer() {
     );
     println!(
         "reseed shape: on a run with {} of {} streamed ranges installed, answers after \
-         the mark {:?}, answers after the install {:?}",
+         the refusal {:?}, answers after the install {:?}",
         read.installs.len(),
         streamed.len(),
-        read.answered_after_the_mark,
+        read.answered_after_the_refusal,
         read.answered_after_the_install
     );
 }
@@ -335,7 +349,7 @@ fn an_answer_that_is_evidence_of_the_install_is_not_the_same_as_any_answer() {
 ///
 /// Both variants here are caught on about half the seeds or more, so the catch is
 /// asserted at every tier (D-061 gates only what is caught on under 5 %).
-fn caught(variant: NodeVariant, run: u64) {
+fn caught(variant: NodeVariant, run: u64) -> Vec<(u64, String)> {
     tier(&format!("{variant}"), run);
     let results = sweep(run, |seed| {
         with(seed, variant).check().err().map(|why| (seed, why))
@@ -354,6 +368,7 @@ fn caught(variant: NodeVariant, run: u64) {
         !caught.is_empty(),
         "{variant} was caught on no seed of {run}"
     );
+    caught
 }
 
 /// A re-seeded node's right half comes back through its placeholder, quarantined
@@ -935,7 +950,7 @@ fn seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shap
 const CUT_SHORT_CAP: u64 = 1_000;
 
 /// The milliseconds after the refusal at which seed 3's re-seed is cut short: from before its
-/// first write to after its last, which comes about 53 ms after the refusal.
+/// first write to after its last, which comes about 43 ms after the refusal.
 // D-212
 const EVERY_MILLISECOND: u64 = 61;
 
@@ -973,6 +988,40 @@ fn no_millisecond_of_a_reseed_is_a_bad_moment_to_crash() {
         unfinished > 0 && unfinished < runs.len(),
         "the crashes must fall on both sides of the re-seed's end, not on one: {unfinished}"
     );
+}
+
+/// A crash inside the re-seed's last write, the one that marks its directory whole, with the
+/// refused directory cleared away. The marker is written in place, so the crash leaves one that
+/// is there and says nothing ([`ananke_raft::store::Marker::of`]). The directory is not a
+/// finished one, so the start that finds it alone refuses the node, by what that marker says and
+/// not as an unfinished re-seed: a different sentence from the one of a crash before that write.
+///
+/// Seed 0 at 39 ms is the lowest seed and moment with it. Over the first hundred seeds and the
+/// milliseconds 20 to 64 it is 78 of 4,500 runs, 76 of them in the four milliseconds before the
+/// first at which the directory is whole. The sweep's moments fell on it, on seed 99, when the
+/// re-seed of two replicas had become shorter than that of six (D-NNN).
+// D-NNN
+#[test]
+fn seed_0_a_crash_inside_the_write_that_ends_a_reseed_refuses_the_node_by_its_marker() {
+    let crash = Crash {
+        after: Duration::from_millis(39),
+        cleared: true,
+    };
+    let run = reseed_cut_short::run(0, crash, NodeVariants::correct());
+    let marker = run.torn.as_deref().expect(
+        "seed 0 no longer crashes the node inside the write of the marker: look for the \
+         millisecond again",
+    );
+    assert!(
+        run.cleared && !run.whole,
+        "the directory stands alone, unfinished"
+    );
+    let reason = run.refused_again.as_deref().expect("the start is refused");
+    assert!(
+        reason.ends_with(marker) && reason != ananke_shard::UNFINISHED_RESEED,
+        "the refusal names the marker {marker:?}: {reason}"
+    );
+    run.check().unwrap();
 }
 
 /// A crash inside the re-seed, one moment of each seed, on the correct node. The next start

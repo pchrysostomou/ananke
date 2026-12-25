@@ -2708,45 +2708,20 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
     }
 }
 
-/// Seed 1068, D-113's (b) where it stands since PROPOSED D-127 moved seed 463 off it, as D-130
-/// moved seed 986 and #200 seeds 128 and 643: two stores refused and a leader left unable to
-/// confirm a read, which it refuses at the step and drops (D-129). Under
-/// `UnconfirmableReadKept` nothing answers them, the clients' retries pile up and the node fails
-/// itself at `READS_OUTSTANDING`. Seed 1068 is the lowest of the plain schedules with two stores
-/// refused, a read refused and the variant caught there on D-127's tree.
+/// Seed 657, D-113's (b) where it stands since a re-seed makes no user range (D-NNN): two stores
+/// refused and a leader left unable to confirm a read, which it refuses at the step and drops
+/// (D-129). Under `UnconfirmableReadKept` nothing answers them, the clients' retries pile up and
+/// the node fails itself at `READS_OUTSTANDING`. Seed 657 is the lowest of the plain schedules with
+/// two stores refused and the variant caught there, and it runs on the correct node.
 ///
-/// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
-/// replica of, the clients' traffic and the schedule changed: one store is refused on it now. So
-/// the pin runs the seed as it was found ([`as_found`]: such a request dropped, as before D-195),
-/// and asserts a leader unable to confirm a read absent from the correct node's run on the same
-/// schedule, so that the day that run reaches it again this says so and the pin is upgraded back to
-/// it (CLAUDE.md).
+/// Seeds 128, 643, 986, 463 and 1068 were it before. D-195 had moved the last one off the shape,
+/// and the pin ran it as it was found.
 // PROPOSED(D-127): re-pinned from seed 463, whose schedule D-127 moved.
-// D-195: run as found; the situation asserted absent from the correct node's run.
+// D-NNN: re-pinned from seed 1068, and on the correct node again.
 #[test]
-fn seed_1068_a_leader_refuses_the_reads_it_can_never_confirm() {
-    let seed = 1068;
-    let report = pinned_as_found(seed);
-    // D-195: the situation, absent from the correct node's run.
-    let now = pinned(seed);
-    now.check().unwrap();
-    moved_by_d195(
-        &report,
-        &now,
-        "a leader unable to confirm a read",
-        |report| {
-            report.records().iter().any(|record| {
-                matches!(
-                    record.event,
-                    TraceEvent::RaftReadRefused { .. }
-                        | TraceEvent::RaftReadsConfirmable {
-                            confirmable: false,
-                            ..
-                        }
-                )
-            })
-        },
-    );
+fn seed_657_a_leader_refuses_the_reads_it_can_never_confirm() {
+    let seed = 657;
+    let report = pinned(seed);
     report.check().unwrap();
     assert_eq!(report.refusals().len(), 2, "two stores refused");
     let refused = report
@@ -2765,7 +2740,7 @@ fn seed_1068_a_leader_refuses_the_reads_it_can_never_confirm() {
         )),
         "no leader was traced unable to confirm a read"
     );
-    let why = pinned_of_as_found(
+    let why = pinned_of(
         seed,
         Variant::UnconfirmableReadKept,
         NodeVariants::correct(),
@@ -3670,44 +3645,23 @@ fn caught_by_its_vote(report: &shard::Report, node: u64, range: u64) {
     );
 }
 
-/// Seed 329: a quarantine a right half took at its split's apply is durable and a restart
-/// restates it. Node 1 is refused and re-seeded, applies a split of range 28 on its quarantined
-/// replica of it, and range 51 takes the quarantine in the split's batch and states it. Node 1
+/// Seed 313: a quarantine a right half took at its split's apply is durable and a restart
+/// restates it. Node 3 is refused and re-seeded, applies a split of range 2 on its quarantined
+/// replica of it, and range 13 takes the quarantine in the split's batch and states it. Node 3
 /// then crashes and restarts on the same store, which says quarantined, and the restart says
-/// so. Under `SplitLeavesQuarantineBehind` the same restart states range 51 with no quarantine,
+/// so. Under `SplitLeavesQuarantineBehind` the same restart states range 13 with no quarantine,
 /// and the replica has already voted (D-130).
 ///
-/// **Pinned on seed 2097 until PROPOSED D-127**, where node 2's range 27 took the quarantine at
-/// range 2's split at 143: the node's answers to the chunks it holds moved that schedule off the
-/// shape, and seed 329 is the lowest of the plain schedules to carry it whole on this tree, the
-/// variant's half included (seed 40 carries the correct half, and under the variant its replica
-/// never votes).
-///
-/// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
-/// replica of, the clients' traffic and the schedule changed: node 1's store is refused twice on it
-/// now, and no restart restates a quarantine taken at a split. So the pin runs the seed as it was
-/// found ([`as_found`]: such a request dropped, as before D-195), and asserts a restart that
-/// restates such a quarantine, on any node and range
-/// (`a_restart_restates_a_quarantine_taken_at_a_split`), absent from the correct node's run on the
-/// same schedule, so that the day that run reaches it again this says so and the pin is upgraded
-/// back to it (CLAUDE.md).
+/// It was pinned on seed 2097 until PROPOSED D-127 and on seed 329 until D-NNN. D-195 had moved
+/// that one off the shape, and the pin ran it as it was found. Of the first 5,000 plain schedules
+/// 56 have the situation, and seed 313 is the lowest whose variant is caught by the replica's vote.
 // D-130
 // PROPOSED(D-127): re-pinned from seed 2097, whose schedule D-127 moved.
-// D-195: run as found; the situation asserted absent from the correct node's run.
+// D-NNN: re-pinned from seed 329, and on the correct node again.
 #[test]
-fn seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
-    let (seed, node, parent, right, split) = (329, 1, 28, 51, 151);
-    // D-195: the correct half as the seed was found.
-    let correct = pinned_as_found(seed);
-    // D-195: the situation, absent from the correct node's run.
-    let now = pinned(seed);
-    now.check().unwrap();
-    moved_by_d195(
-        &correct,
-        &now,
-        "a restart restating the quarantine a right half took at its split",
-        a_restart_restates_a_quarantine_taken_at_a_split,
-    );
+fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
+    let (seed, node, parent, right, split) = (313, 3, 2, 13, 101);
+    let correct = pinned(seed);
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -3780,7 +3734,7 @@ fn seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
         "the quarantined replica granted a vote"
     );
 
-    let variant = pinned_of_as_found(
+    let variant = pinned_of(
         seed,
         Variants::default(),
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
@@ -3812,12 +3766,12 @@ fn seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
     );
 }
 
-/// Seed 68: a right half made on a quarantined right half takes the quarantine too, so a chain of
-/// splits carries it down. Node 1 is refused and the re-seed quarantines its replica of range 2.
-/// It applies range 2's split at 54 and range 27 takes the quarantine. A live install on range 27
-/// builds no new store and leaves it quarantined. It applies range 27's split at 86 and range 28,
-/// the second generation, takes the quarantine from a parent a split made; and it applies range
-/// 28's at 96 and range 3 takes it from a parent that took no install. Each is stated quarantined
+/// Seed 300: a right half made on a quarantined right half takes the quarantine too, so a chain of
+/// splits carries it down. Node 2 is refused, and an install makes its replica of range 2 again,
+/// quarantined (D-NNN). It applies range 2's split at 112 and range 35 takes the quarantine. A live
+/// install on range 35 builds no new store and leaves it quarantined. It applies range 35's split
+/// at 214 and range 19, the second generation, takes the quarantine from a parent a split made; and
+/// it applies range 19's at 245 and range 20 takes it from a parent that took no install. Each is stated quarantined
 /// at its creation and, asked for a vote, grants none. Only this pin fails if a split-made parent
 /// stops passing the quarantine on: the store's test shows a right half reopens quarantined, the
 /// other pins that a quarantined parent passes it on, and the sweep's checks say so only where the
@@ -3825,28 +3779,19 @@ fn seed_329_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
 /// Under `SplitLeavesQuarantineBehind` the first link's replica has no quarantine, and votes,
 /// and no right half the node makes by a split after its refusal is quarantined (D-130).
 ///
-/// **Pinned on seed 9 until PROPOSED D-127**, node 2's chain 2, 3, 4, 5 at 57, 76 and 90: the
-/// node's answers to the chunks it holds moved that schedule off the chain, and seed 68 is the
-/// lowest of the plain schedules to carry it whole on this tree, the live install on the first
-/// link and none on the second. Under the variant seed 9 made the same three right halves; no
-/// seed of the plain schedules searched on D-127's tree does, since the first link's vote moves
-/// the variant's run, so the variant's half asserts the first link and every right half after.
-///
-/// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
-/// replica of, the clients' traffic and the schedule changed: no store is refused on it now. So the
-/// pin runs the seed as it was found ([`as_found`]: such a request dropped, as before D-195), and
-/// asserts a right half that took the quarantine of a right half, on any node and range
-/// (`a_right_half_takes_a_right_halfs_quarantine`), absent from the correct node's run on the same
-/// schedule, so that the day that run reaches it again this says so and the pin is upgraded back to
-/// it (CLAUDE.md).
+/// It was pinned on seed 9 until PROPOSED D-127 and on seed 68 until D-NNN. D-195 had moved that one
+/// off the shape, and the pin ran it as it was found. Seed 300 is the lowest plain schedule with a
+/// chain of three, a live install of the first link and none of the second, whose variant is caught
+/// by the first link's vote. That vote moves the variant's run, so the variant's half asserts the
+/// first link and every right half after.
 // D-130
 // PROPOSED(D-127): re-pinned from seed 9, whose schedule D-127 moved.
-// D-195: run as found; the situation asserted absent from the correct node's run.
+// D-NNN: re-pinned from seed 68, and on the correct node again.
 #[test]
-fn seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too() {
-    let (seed, node) = (68, 1);
+fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too() {
+    let (seed, node) = (300, 2);
     // The links, in order: the parent on the node, the right half it makes and the split's index.
-    let chain = [(2, 27, 54), (27, 28, 86), (28, 3, 96)];
+    let chain = [(2, 35, 112), (35, 19, 214), (19, 20, 245)];
     let made_on = |record: &TraceRecord, parent: u64, right: u64, split: u64| {
         node_of(record) == Some(node)
             && matches!(record.event, TraceEvent::RangeCreated {
@@ -3861,17 +3806,7 @@ fn seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_to
         matches!(record.event, TraceEvent::RaftVote { server, range, granted: true, .. }
             if server == node && range == right)
     };
-    // D-195: the correct half as the seed was found.
-    let correct = pinned_as_found(seed);
-    // D-195: the situation, absent from the correct node's run.
-    let now = pinned(seed);
-    now.check().unwrap();
-    moved_by_d195(
-        &correct,
-        &now,
-        "a right half made on a quarantined right half and quarantined too",
-        a_right_half_takes_a_right_halfs_quarantine,
-    );
+    let correct = pinned(seed);
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -3890,7 +3825,7 @@ fn seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_to
     );
     let reseeded = at(
         refused,
-        "the re-seed's quarantine of range 2",
+        "range 2 marked again",
         &|record| matches!(record.event, TraceEvent::RaftReseeded { server, range: 2 } if server == node),
     );
     let mut from = reseeded;
@@ -3960,7 +3895,7 @@ fn seed_68_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_to
         "range {second} took an install before its split"
     );
 
-    let variant = pinned_of_as_found(
+    let variant = pinned_of(
         seed,
         Variants::default(),
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
@@ -4800,80 +4735,35 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
         );
     }
 }
-
-/// Seed 992 under `RefusedAfterRefill`, the instrument's pair at every tier (PROPOSED D-137, issue
-/// #222): the restart arm's split, refused `NoRangeId` on node 1's new run, is retried after the
-/// last fault's heal, and once the refill lands the variant refuses it `NotLive`. The asker stops on
-/// that answer and the split never applies. D-092's check names it as taking no effect, and the
-/// reading as first written, which took any answer but `NoRangeId` for one, passes the same asker.
-/// The correct half is asserted here too, on the same seed and schedule: on the correct node the
-/// same asker's retry is proposed and applied, and the split had applied when it was answered.
-/// Until the Stage C integration it was the pin above on the same seed; PROPOSED D-127 moved that
-/// pin's lost answer to seed 1314, where the variant's asker is never asked of, and this seed
-/// keeps the variant's catch. D-143 moved the lost answer again, to seed 448 on the sweep's
-/// schedule, and this pin holds on its tree unchanged.
+/// Seed 156 under `RefusedAfterRefill`, the instrument's pair at every tier (PROPOSED D-137, issue
+/// #222): the restart arm's split of range 19, refused `NoRangeId` on its node's new run, is
+/// retried after the last fault's heal, and once the refill lands the variant refuses it `NotLive`.
+/// The asker stops on that answer and the split never applies. D-092's check names it as taking no
+/// effect, and the reading as first written, which took any answer but `NoRangeId` for one, passes
+/// the same asker. The correct half is asserted here too, on the same seed and schedule: on the
+/// correct node the same asker's retry is proposed and applied, and the split had applied when it
+/// was answered.
 ///
-/// Both halves run the schedule the pin was found on, `shard::Schedule::shaped`: on the sweep's,
-/// `Fault::MetaReorder` moved the restart arm's split off its `NoRangeId` (PROPOSED D-135; the Stage
-/// C integration, D-137 beside D-135), and under the variant no asker is asked of there. The pin
-/// asserts that absence ([`absent_from_the_sweep_of`], the variant on the sweep's schedule).
-///
-/// **D-195 moved the seed off the shape**: on the correct node's run of the schedule it was found
-/// on, a client took an `Outcome` from another server than its send's target after a refusal from
-/// a node with no replica, which counts since K1's amendment and did not before it, the schedule
-/// moved with it, and no asker of the restart arm's split is asked of, under the variant or not.
-/// So both halves run the seed as it was found ([`as_found`]: such a request dropped, as before
-/// D-195), and the pin asserts the situation absent from the correct node's runs of that schedule,
-/// the variant's ([`moved_by_d195`]) and the correct half's, so that the day either reaches it
-/// again this says so and the pin is upgraded back to it (CLAUDE.md).
+/// Until D-NNN it was seed 992, on the schedule before `Fault::MetaReorder` and, since D-195, as it
+/// was found. Seed 156 is the lowest with it on the sweep's own schedule, so both halves run what
+/// the sweep runs.
 // PROPOSED(D-137)
-// PROPOSED(D-135): on the shaped schedule, as the correct half; the situation absent from the sweep's.
-// D-195: run as found; the situation asserted absent from the correct node's runs.
+// D-NNN: re-pinned from seed 992, on the sweep's schedule and the correct node.
 #[test]
-fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
-    let refill = RangeVariants::of(&[RangeVariant::RefusedAfterRefill]);
-    let report = shard::run_with(
-        992,
-        shard::Schedule::shaped(992),
-        raft_as_found(Variants::default()),
-        as_found(NodeVariants::correct()),
-        ranges_as_found(refill),
-    );
-    let what = "an asker asked of under `RefusedAfterRefill` and refused `NotLive`";
-    let refused_not_live = |report: &shard::Report| {
-        report
-            .retries_asked()
-            .iter()
-            .any(|retried| retried.refusal == Some(SplitRefusal::NotLive))
-    };
-    absent_from_the_sweep_of(
-        &report,
-        &shard::run_of(992, Variants::default(), NodeVariants::correct(), refill),
-        what,
-        refused_not_live,
-    );
-    // D-195: the situation, absent from the correct node's run of the same schedule.
-    let now = shard::run_with(
-        992,
-        shard::Schedule::shaped(992),
-        Variants::default(),
-        NodeVariants::correct(),
-        refill,
-    );
-    moved_by_d195(&report, &now, what, refused_not_live);
+fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
+    let seed = 156;
+    let on = |range| shard::run_of(seed, Variants::default(), NodeVariants::correct(), range);
+    let report = on(RangeVariants::of(&[RangeVariant::RefusedAfterRefill]));
     let asked = report.retries_asked();
-    assert_eq!(
-        asked.len(),
-        1,
-        "seed 992's asker is asked of under the variant: {:?}",
-        report.driver.retried
-    );
-    let retried = &asked[0];
-    assert_eq!(
-        retried.refusal,
-        Some(SplitRefusal::NotLive),
-        "the retry was refused `NotLive` once the refill landed: {retried:?}"
-    );
+    let retried = asked
+        .iter()
+        .find(|retried| retried.refusal == Some(SplitRefusal::NotLive))
+        .unwrap_or_else(|| {
+            panic!(
+                "seed {seed}: no retry was refused `NotLive` once the refill landed: {:?}",
+                report.driver.retried
+            )
+        });
     assert_eq!(
         report.split_fate(retried),
         shard::SplitFate::default(),
@@ -4882,7 +4772,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     let why = report.check().expect_err("the retry took no effect");
     assert!(
         why.contains("was answered `not-live`") && why.contains("and took no effect"),
-        "seed 992's catch under the variant is the retry's effect: {why}"
+        "seed {seed}'s catch under the variant is the retry's effect: {why}"
     );
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
     assert_eq!(
@@ -4892,19 +4782,8 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
     );
     // The correct half on the same seed and schedule: the same split's asker, asked of, takes
     // effect by its answer.
-    let correct = shaped_as_found(992);
+    let correct = on(RangeVariants::correct());
     correct.check().unwrap();
-    // D-195: on the correct node's run of the same schedule that asker is not asked of.
-    let now = shaped_of(992, NodeVariants::correct());
-    now.check().unwrap();
-    assert!(
-        !now.retries_asked()
-            .iter()
-            .any(|asker| (asker.range, &asker.key) == (retried.range, &retried.key)),
-        "seed 992: the same split's asker is asked of on the correct node's run again: run the \
-         correct half there (CLAUDE.md): {:?}",
-        now.retries_asked()
-    );
     assert!(
         correct.retries_asked().iter().any(|asker| {
             (asker.range, &asker.key) == (retried.range, &retried.key)
@@ -4913,7 +4792,7 @@ fn seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
                     .applied
                     .is_some_and(|at| at <= asker.ended)
         }),
-        "seed 992: on the correct node the same split's asker is not asked of, or its retry took \
+        "seed {seed}: on the correct node the same split's asker is not asked of, or its retry took \
          no effect: {:?}",
         correct.retries_asked()
     );
