@@ -29,9 +29,9 @@ pub struct Judged {
     pub holds: usize,
     /// Of those, how often it let the core go with nothing deleted.
     pub let_go: usize,
-    /// The longest of those holds. The timer check excuses a replica for a hold of up to
-    /// [`COLLECTION_HOLD_WINDOWS`](super::COLLECTION_HOLD_WINDOWS) minimum election timeouts of
-    /// its node's clock, and for no longer one.
+    /// The longest of those holds. The timer check excuses a replica for a hold that its node
+    /// ends within [`COLLECTION_HOLD_WINDOWS`](super::COLLECTION_HOLD_WINDOWS) minimum election
+    /// timeouts of its clock, and for no other.
     pub longest_hold: Duration,
     /// The runs that were scheduled uniformly. The timer check is asked of no other, since the
     /// other policy may starve a task (D-016).
@@ -364,11 +364,12 @@ mod tests {
     /// Node 1 leads the range alone after a change that node 3 never heard of: node 3 is a voter
     /// of its own configuration, and campaigned at 200 ms. Its node holds it at 290 ms to delete
     /// it. Removed at 300 ms it is neither a gap nor a voter that is missing, however long its
-    /// node is without the range, and the report counts it. It is no gap either while its node
-    /// holds it, for up to 300 ms. Held for longer it is a violation, whether or not the hold
-    /// ends. So is a hold that nothing ends on a replica that owes no election, once it is past
-    /// the bound of 400 ms. Let go at 300 ms, or never held, the replica owes an election. A node
-    /// that deletes a replica without a hold is a violation.
+    /// node is without the range, and the report counts it. It is no gap either if its node
+    /// deletes it after a hold of up to 300 ms. After a longer hold it is a violation, and so it
+    /// is if it is held when the run ends and is silent for longer than 400 ms by then. So is a
+    /// hold that nothing ends on a replica that owes no election, once the hold itself is past
+    /// 400 ms. Let go at 300 ms, or never held, the replica owes an election. A node that deletes
+    /// a replica without a hold is a violation.
     #[test]
     fn a_removed_voter_is_no_violation_and_is_counted() {
         let mut dropped = Vec::new();
@@ -436,14 +437,15 @@ mod tests {
             run(&[held_at(400), quiet(650), removed_at(700), quiet(950)]),
             Ok(slowly)
         );
-        // The two servers that are left state different voters.
+        // The run ends in the hold, after 400 ms of silence. The two servers state different voters.
         let cut = Judged {
             removed: 0,
             owed: 0,
             disputed: 1,
+            longest_hold: Duration::from_millis(200),
             ..slowly
         };
-        assert_eq!(run(&[held_at(400), quiet(650), quiet(700)]), Ok(cut));
+        assert_eq!(run(&[held_at(400), quiet(600)]), Ok(cut));
         let silent_by = |millis: u64| {
             Err(format!(
                 "seed 0: timers: server 3's replica of range 2 heard from no leader of its term \
@@ -451,13 +453,13 @@ mod tests {
                  Instant({millis}ms)"
             ))
         };
-        for (by, held_for_longer) in [
+        for (by, no_excuse) in [
             (650, vec![held_at(400), quiet(650), removed_at(701)]),
-            (650, vec![held_at(400), quiet(650), quiet(701)]),
+            (601, vec![held_at(400), quiet(601)]),
             (800, vec![held.clone(), quiet(800), removed_at(900)]),
             (690, vec![held.clone(), quiet(690)]),
         ] {
-            assert_eq!(run(&held_for_longer), silent_by(by));
+            assert_eq!(run(&no_excuse), silent_by(by));
         }
         let knows = TraceEvent::RaftCommit {
             server,
