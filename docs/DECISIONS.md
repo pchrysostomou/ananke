@@ -44357,4 +44357,79 @@ Replay with `cargo test -p ananke-sim --all-features --lib raft::`.
 
 ---
 
+## D-NNN — A start compares each table with its entry in the manifest, and drops an intact table that is another one (SPEC.md §2.4, RAFT.md §1; #383; amends D-022 and D-226; decided under the owner's delegation)
+
+The storage engine keeps its data in tables: files that are written once and never changed. The manifest
+is the file that lists them. It has an entry for each table: the number that names the file, the level,
+the file's size, the number of writes, the first and the last key, and the lowest and the highest sequence
+number. The sequence number is the number of a write's record in the engine's log.
+
+**What was wrong.** When a store opens, it reads every table that the manifest lists and checks it against
+itself: its checksums, the order of its keys, its own count. Nobody compared it with its entry. So an
+intact table with the wrong contents opened. With two tables under each other's names the store opened as
+whole, and answered with a value that a later acknowledged write had replaced. It was found while #381 was
+repaired (D-226): the files of two snapshots can end in one directory, where one name stands for two tables.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**1. The comparison.** A start compares the table's size, its number of writes, its first and its last key,
+and its lowest and its highest sequence number with the entry, in this order. A table that differs is
+dropped as a corrupt one is. The trace's `SstDropped` names the first field that differs, for example
+`first key differs from the manifest`. What follows is as for a corrupt table: its writes count as lost,
+and a server under Raft refuses the store (D-044). No format changes. Releases 0.2.0 and 0.3.0 made their
+entries from the same six values, so a store of theirs opens as before.
+
+**2. What it costs.** No read. `SstReader::verify` already read every block of every table at a start
+(D-022). It now returns what it read. That is a look at the last eight bytes of each key, and for each
+table two keys decoded and six comparisons. The runs of the storage sweeps are the same, byte for byte, with the comparison and without it.
+
+**3. Each place that takes a table for an entry.**
+
+| Place | Does it compare? |
+|---|---|
+| The open of a store | Yes. |
+| A fallback, which looks for an older manifest whose every table is there (D-022) | Yes. It passes over a manifest with a table that differs (`TableDamaged`). |
+| `open_span_source`, from which a running engine installs a snapshot (D-054) | Yes. It refuses the source, and the stream starts again. |
+| `Assembler::verify`, the end of a snapshot's stream to a server with one group | Yes. The next open would find the table too, but only when the old store is gone. |
+| `Assembler::finish` and `adopt_staged`, which come after it | No. They read and copy the files that `verify` compared. The engine opens the copies and compares again. |
+| `staged_value`, `staged_record` and `staged_record_and_next`, which read one or two keys of a snapshot | No. Before an install they read a directory that `open_span_source` then compares, before anything changes. The leader's own reading of its checkpoint decides only whether it takes a new one. |
+| A table that the engine has just written: by a flush, a compaction, an install or a checkpoint | No. One writer makes the bytes and the entry, and the file is new. The next open compares. |
+| `checkpoint`, which copies the tables in service | No. They were compared at the open or written since. Whoever opens the copy compares. |
+
+**4. What this changes for D-226.** Two of its tests run a broken server whose streams do not say their take
+(`StreamOfNoTake`). It ended with an older take's table under a newer one's name, installed it, and lacked
+keys. The comparison refuses that table now, and the server asks for the stream again. So the tests assert the
+refusal where they asserted the lost keys: the broken server ends with a wrong table and is refused for it,
+and the correct server never has one. No store without keys is installed by either.
+
+**5. What holds each rule.** `Variant::OpenIgnoresEntry` is the broken engine, which leaves the comparison out.
+Each test runs it beside the correct one, but for the two of the last lines. A plant is one line of the code
+broken by hand. Each one fails the tests that the table names for it.
+
+| Rule | Test |
+|---|---|
+| Two tables under each other's names are dropped, and named | `two_tables_under_each_others_names_are_dropped` |
+| Each of the six fields is compared, and the first that differs is named; the table itself, written again, is taken | `a_table_that_differs_from_its_entry_in_one_field_is_dropped_for_that_field` |
+| A fallback passes over such a manifest | `a_fallback_passes_over_a_manifest_whose_table_is_not_the_one_listed` |
+| A source with such a table is refused | `a_source_with_an_earlier_checkpoints_table_is_refused` |
+| A stream that ends with such a table is refused, before the install | `a_streamed_table_that_is_not_the_one_listed_is_refused_before_the_install` |
+| `verify` returns what the writer put in | `verify_returns_what_the_table_holds` |
+
+**Not chosen.** A checksum of the whole table in the entry would tell any two tables apart. It changes the
+manifest's format, and the six fields are there already. An open that refuses the store at once would be a second
+way to treat the same loss: whether a store with lost writes may run is the caller's choice (D-044).
+
+**Not covered.** Two intact tables that agree in all six fields and differ in a value between are not told apart.
+The level is not compared, since the file does not say it. A file that is exchanged while the engine runs is found
+at the next open. A wrong table is found and not repaired. No sweep shows the broken engine, because no run was
+seen to put one table in another's place.
+
+**Sentences that changed.** docs/SPEC.md §2.4 said nothing of a start; its last point is new. docs/RAFT.md §1 said
+that the receiver "verifies every staged table with the engine's own checks and the staged snapshot record against the
+stream's identity". It says now "with the engine's own checks and against its entry in the staged manifest, and the
+staged snapshot record against the stream's identity".
+
+---
+
 _Next entry: D-228. Add one before implementing anything not covered above._
