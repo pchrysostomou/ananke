@@ -12,7 +12,8 @@
 //!
 //! - the correct system meets (a) to (e) on every seed, and the arm fires on every seed;
 //! - each clause with a plant is seen to fail on it: `ServeBeforeRefusedMark` on (c)'s
-//!   ordering, `ReseedMarkNotSynced` on (d), `RecordNeverQueued` on (a) and (b);
+//!   ordering, `ReseedMarkNotSynced` on (d), `RecordNeverQueued` on (a) and on the followers'
+//!   logs;
 //! - (c)'s second half — a replica answering *after its own install* — is shown not to be
 //!   a constant, which is what it was when it was keyed on the mark alone;
 //! - a re-seeded node's right half, which configuration never names, comes back through
@@ -104,10 +105,10 @@ fn shape_seeds() -> u64 {
 /// Under [`TIER_CAP`] this is **twenty at every tier**, and it is written as a constant
 /// rather than as a tenth of the tier so that it says so: a tenth of a capped tier is
 /// twenty from the gate to the nightly, and D-082's phrase "a tenth of the tier" would be
-/// false here above two hundred seeds. Four variants run on it. `ReseedMarkNotSynced` and
-/// `RecordNeverQueued` are caught at 48 % and 77 %, at which twenty seeds miss with
-/// probability 4e-7 and 5e-13. `ServeBeforeRefusedMark` and `TasksOnTheRefusedDir` are caught
-/// on every seed measured, 100 of 100 and 200 of 200.
+/// false here above two hundred seeds. Four variants run on it. `ReseedMarkNotSynced` is
+/// caught at 48 %, at which twenty seeds miss with probability 2e-6. `RecordNeverQueued`,
+/// `ServeBeforeRefusedMark` and `TasksOnTheRefusedDir` are caught on every seed measured, 100 of
+/// 100, 100 of 100 and 200 of 200.
 const HIGH_RATE_SHARE: u64 = 20;
 
 /// Prints what tier was asked for and what actually ran, once per test.
@@ -262,11 +263,57 @@ fn a_refused_mark_written_unsynced_is_caught() {
 ///
 /// The core that asked for one never hears back and never asks again, so it never
 /// compacts and — once it takes office over a range it had been following — never takes a
-/// snapshot, and the re-seed it owes that range's replica never streams. 77 % of a
-/// hundred seeds.
+/// snapshot, and the re-seed it owes that range's replica never streams.
+///
+/// Caught on every seed, in one of two ways (D-NNN). On 79 of a hundred seeds the node that loses
+/// its store led one of the four ranges, so a follower takes office there, and (a) misses its
+/// stream. On the other 21 it led none. Every stream then comes from a leader that takes
+/// snapshots, and (a) and (b) hold: while they alone were asked, the variant passed there. What is
+/// wrong on those seeds as well is the log of each follower, which is never compacted, and the
+/// shape asks for that too. On the correct node the two nodes that keep their stores compact all
+/// four ranges on every seed.
 #[test]
 fn a_node_that_queues_no_compaction_record_is_caught() {
-    caught(NodeVariant::RecordNeverQueued, HIGH_RATE_SHARE);
+    let whys = caught(NodeVariant::RecordNeverQueued, HIGH_RATE_SHARE);
+    let by_the_log = whys
+        .iter()
+        .filter(|(_, why)| why.contains("never compacted its log"))
+        .count();
+    println!(
+        "RecordNeverQueued: a follower's log names {by_the_log} of the {} catches",
+        whys.len()
+    );
+    assert_eq!(
+        whys.len() as u64,
+        HIGH_RATE_SHARE,
+        "caught on every seed, whichever node led: {whys:?}"
+    );
+}
+
+/// (a)'s sentence on a replica that an install makes twice, on whole runs of the correct node.
+///
+/// The disk forgets the marker that ends a re-seed ([`reseed::run_forgetting_the_end`]), as it
+/// would if the node never synced it. The start refuses the directory and builds the next
+/// (D-212), so what installs had made there is lost. A refusal ends what the library's checks
+/// hold a node to, and each of them passes. The replicas come back quarantined, so (d) is content
+/// too. (a) alone counts the installs. [`the_reseed_shape_holds_on_every_seed`] is the other
+/// half: with the marker on the disk, each replica is made once.
+// D-NNN
+#[test]
+fn a_replica_that_an_install_made_and_that_is_lost_again_is_caught() {
+    let run = HIGH_RATE_SHARE;
+    tier("a re-seed whose end the disk forgets", run);
+    let verdicts = sweep(run, |seed| {
+        let report = reseed::run_forgetting_the_end(seed);
+        invariants::all(&report.records).map_err(|why| format!("seed {seed}: {why}"))?;
+        match report.check() {
+            Err(why) if why.contains("(a)") && why.contains("made by an install 2 times") => Ok(()),
+            other => Err(format!(
+                "seed {seed}: (a) names the second creation, and not {other:?}"
+            )),
+        }
+    });
+    verdict(&verdicts).expect("(a) names the replica that was made twice on every seed");
 }
 
 /// (c)'s plant: a node whose replicas answer with no refused mark written at all.

@@ -85,7 +85,7 @@
 4	returning	0.2	a_server_that_holds_the_entry_revives_nothing	4
 4	ranges	0.1	a_node_holds_four_ranges_from_its_configuration_and_every_one_of_them_runs	2
 4	returning	0.2	a_lease_that_outlived_its_leader_takes_a_voters_entries	4
-# shard 5: 6253.5 cpu s
+# shard 5: 6268.0 cpu s
 5	engine	4128.2	an_install_in_two_switches_is_caught	1
 5	node	681.0	a_node_that_refuses_only_one_range_is_caught_on_the_sharded_quorum_scenario	3
 5	node	565.1	a_server_whose_adoption_is_as_built_is_not_re_asserted_on_the_node_yet	6
@@ -97,6 +97,7 @@
 5	reseed	27.6	a_start_that_opens_an_unfinished_reseed_is_caught	2
 5	node	27.0	the_range_layers_folds_agree_one_by_one_and_checks_9_and_10_trip_under_apply_ignores_span_on_the_sharded_sweep	3
 5	raft	19.8	a_leader_that_counts_a_reseeded_follower_at_once_stays_through_the_early_cut	2
+5	reseed	14.5	a_replica_that_an_install_made_and_that_is_lost_again_is_caught	1
 5	parallel	4.3	a_seed_inside_the_driver_gives_the_sequential_trace	4
 5	node	2.3	seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it	6
 5	node	0.6	seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it	5

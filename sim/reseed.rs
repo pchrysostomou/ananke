@@ -63,7 +63,9 @@
 //! - **(e)** the run ends with the refused directory still marked lost and not one byte
 //!   of it changed since the arm's crash (D-041). The baseline is read there and not at
 //!   the refusal: an audit costs simulated disk time, and one taken at the refusal would
-//!   push the arm's crash past the syncs D-067 requires it to precede.
+//!   push the arm's crash past the syncs D-067 requires it to precede;
+//! - after them, the two nodes that kept their stores compacted their logs of all four ranges,
+//!   as followers too (D-065, D-NNN).
 //!
 //! The arm's firing is asserted on every seed. `NodeVariant::ReseedMarkNotSynced` (D-067)
 //! is caught at 48 % of a hundred seeds, so at every tier, and the rate is printed.
@@ -84,16 +86,16 @@ use ananke_raft::apply::Command;
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::message::Message;
-use ananke_raft::store::{STORE_MARKER, is_marked_lost, mark_store_lost};
+use ananke_raft::store::{STORE_MARKER, is_marked_lost, mark_store_lost, marker_path};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
-use ananke_shard::generation_dir;
 use ananke_shard::invariants::{Held, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
 use ananke_shard::snapshot::parse_version;
 use ananke_shard::variant::NodeVariants;
+use ananke_shard::{generation_dir, generation_of};
 use ananke_storage::{Engine, EngineConfig};
 use bytes::Bytes;
 
@@ -780,6 +782,20 @@ impl Report {
                  never written to again (D-041, D-044)"
             ));
         }
+        // D-NNN: the nodes that kept their stores compacted their logs of every user range, as
+        // followers too (D-065). A follower whose record goes nowhere never does. (a) sees that
+        // only where such a follower takes office, since it can then stream no snapshot: where
+        // node VICTIM led one of the ranges.
+        if let Some((server, range)) = (1..=SERVERS)
+            .filter(|server| *server != VICTIM)
+            .flat_map(|server| streamed.iter().map(move |range| (server, *range)))
+            .find(|replica| !read.compacted.contains(replica))
+        {
+            return Err(format!(
+                "seed {seed}: server {server} never compacted its log of range {range}: nothing \
+                 bounds the log of a follower whose compaction record goes nowhere (D-065)"
+            ));
+        }
         // D-212: last, so a run that breaks one of the clauses names that one. Checks 1 to 4
         // and the commit majority, which the shape did not ask before.
         crate::raft_checks(&self.records, SERVERS, self.variants)
@@ -840,6 +856,9 @@ pub struct Read {
     /// How often an install made each range's replica on the victim.
     // D-NNN
     pub made_by_installs: BTreeMap<u64, usize>,
+    /// The replicas that compacted their logs, on any node: `(server, range)`.
+    // D-NNN
+    pub compacted: BTreeSet<(u64, u64)>,
     /// Where the append of [`Read::first_appended_after_the_mark`] stands in the trace.
     // D-NNN
     pub first_appended_at: BTreeMap<u64, usize>,
@@ -1008,6 +1027,9 @@ pub fn read(records: &[TraceRecord], victim: u64, node_of: BTreeMap<NodeId, u64>
                     .entry(*range)
                     .or_insert(*index);
                 out.first_appended_at.entry(*range).or_insert(at);
+            }
+            TraceEvent::RaftCompacted { server, range, .. } => {
+                out.compacted.insert((*server, *range));
             }
             TraceEvent::RaftAdopted { server } if *server == victim => out.adoptions += 1,
             TraceEvent::RaftServerFailed { server, reason } if *server == victim => {
@@ -1339,7 +1361,7 @@ pub fn late_applies(records: &[TraceRecord]) -> Vec<(u64, u64, u64)> {
 /// Runs the shape for `seed`.
 #[must_use]
 pub fn run(seed: u64, variants: impl Into<Variants>, node_variants: NodeVariants) -> Report {
-    shape(seed, variants.into(), node_variants, false)
+    shape(seed, variants.into(), node_variants, Beyond::Nothing)
 }
 
 /// The shape with a second restart after its `AFTER` window: issue #113's recipe, a node
@@ -1366,10 +1388,72 @@ pub fn run_restarted_again(
     variants: impl Into<Variants>,
     node_variants: NodeVariants,
 ) -> Report {
-    shape(seed, variants.into(), node_variants, true)
+    shape(seed, variants.into(), node_variants, Beyond::OneMoreRestart)
 }
 
-fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, again: bool) -> Report {
+/// The shape on a disk that forgets the end of the re-seed: while the second crash keeps the node
+/// down, the marker that says that its newest directory is whole is taken away, as if it had never
+/// been synced. The correct node then refuses that directory and builds the next (D-212). So the
+/// replica that the crash fell on, which an install had made, is lost, and an install makes it
+/// again. [`Report::check`] says so in (a), and nothing else does: a refusal ends what the
+/// library's checks hold a node to, and the replica comes back quarantined, as (d) asks.
+// D-NNN
+#[must_use]
+pub fn run_forgetting_the_end(seed: u64) -> Report {
+    shape(
+        seed,
+        Variants::default(),
+        NodeVariants::correct(),
+        Beyond::EndForgotten,
+    )
+}
+
+/// What a run does beyond the shape.
+// D-NNN
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Beyond {
+    Nothing,
+    /// [`run_restarted_again`].
+    OneMoreRestart,
+    /// [`run_forgetting_the_end`].
+    EndForgotten,
+}
+
+/// Takes the marker of the newest of node `at`'s engine directories away.
+// D-NNN
+fn unmark_the_newest(sim: &mut Sim, at: NodeId) {
+    let done: Arc<Mutex<bool>> = Arc::default();
+    let out = done.clone();
+    let env = sim.env(at);
+    let inner = env.clone();
+    env.spawn("operator", async move {
+        let base = Path::new(DIR);
+        let parent = base.parent().expect("the directory has a parent");
+        let beside = inner.fs().read_dir(parent).await.expect("a listing");
+        let newest = beside
+            .iter()
+            .filter_map(|path| path.file_name())
+            .filter_map(|name| generation_of(base, &name.to_string_lossy()))
+            .max()
+            .expect("an engine directory");
+        let dir = generation_dir(base, newest);
+        let removed = inner.fs().remove_file(&marker_path(&dir)).await;
+        removed.expect("the newest directory is marked whole");
+        inner.fs().sync_dir(&dir).await.expect("a synced directory");
+        *out.lock().expect("the flag") = true;
+    });
+    let mut waited = Duration::ZERO;
+    while waited < AUDIT_BUDGET && !*done.lock().expect("the flag") {
+        sim.run_for(ARM_STEP);
+        waited += ARM_STEP;
+    }
+    assert!(
+        *done.lock().expect("the flag"),
+        "the marker is gone in time"
+    );
+}
+
+fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, beyond: Beyond) -> Report {
     let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..SERVERS as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
@@ -1514,6 +1598,9 @@ fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, again: bool
             sim.crash(at);
             sim.run_for(DOWN);
             sim.restart(at);
+            if beyond == Beyond::EndForgotten {
+                unmark_the_newest(&mut sim, at);
+            }
             spawn(&sim, at, VICTIM, variants, node_variants, false);
             install_arm.restarted = Some(sim.now());
         }
@@ -1521,7 +1608,7 @@ fn shape(seed: u64, variants: Variants, node_variants: NodeVariants, again: bool
 
     // The four streams, through two slots, and the installs they complete.
     sim.run_for(AFTER);
-    if again {
+    if beyond == Beyond::OneMoreRestart {
         sim.crash(at);
         sim.run_for(DOWN);
         sim.restart(at);
