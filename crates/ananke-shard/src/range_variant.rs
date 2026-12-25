@@ -729,9 +729,9 @@ mod tests {
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
-        // task and its commands as they were, and D-NNN's two for a voter's address, none
-        // of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 31);
+        // task and its commands as they were, and D-NNN's three for a voter's address,
+        // none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 32);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -751,8 +751,8 @@ mod tests {
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
         // client as built and K3 as first ruled, D-214's split as built, D-210's and
-        // D-209's, which keep the `meta` task and its commands as they were, and D-NNN's two
-        // for a voter's address.
+        // D-209's, which keep the `meta` task and its commands as they were, and D-NNN's
+        // three for a voter's address.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
