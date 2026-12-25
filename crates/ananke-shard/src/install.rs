@@ -66,7 +66,7 @@ use ananke_env::{
     Socket, StartOver, TraceEvent, race,
 };
 use ananke_raft::core::{RaftConfig, SnapshotAction};
-use ananke_raft::message::{Frame, Message, SnapshotStatus};
+use ananke_raft::message::{Frame, Message, SnapshotStatus, take_mark};
 use ananke_raft::queue::Queue;
 use ananke_raft::snapshot::{self, Repair, Sender};
 use ananke_raft::store::{KeyPrefix, PURPOSE_LOG, RaftStore};
@@ -351,6 +351,7 @@ pub fn queued(id: ServerId, range: RangeId, message: &Message) -> Option<Bytes> 
         term,
         last_index,
         last_term,
+        take,
         ..
     } = message
     else {
@@ -358,7 +359,7 @@ pub fn queued(id: ServerId, range: RangeId, message: &Message) -> Option<Bytes> 
     };
     let encoded = Frame {
         from: id,
-        message: snapshot::waiting(*term, (*last_index, *last_term)),
+        message: snapshot::waiting(*term, (*last_index, *last_term, *take)),
     }
     .encode();
     let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
@@ -545,7 +546,7 @@ fn booked(step: Step, counted: Counted) -> Counted {
 /// cap-wait at all, so making this arm send [`snapshot::start_over`] again reinstated
 /// the conflation with every test still passing.
 // PROPOSED(D-090): the answer says which refusal it is, not only the trace.
-fn refusal(status: SnapshotStatus, term: Term, at: (Index, Term)) -> Message {
+fn refusal(status: SnapshotStatus, term: Term, at: snapshot::Echoed) -> Message {
     match status {
         SnapshotStatus::Waiting => snapshot::waiting(term, at),
         // D-110: the overlap rule's refusal says so on the wire.
@@ -702,20 +703,16 @@ pub(crate) fn admission(
 /// since no replica on the node owns them (the overlap rule keeps it so, SHARD.md §5,
 /// Q27). [`NodeVariant::InstallReplacesCopiedSpan`] replaces the copy (D-132).
 ///
-/// **A replica with none** holds no key the node can call its own: a re-seeded user
-/// range, or a joining node's replica, hosted at configuration's span only because
-/// nothing else names one (`run`). Its span is the snapshot's, and the keys configuration
-/// names beyond it may be another replica's: a right half the node got back through its
-/// placeholder before this stream completed, which the overlap rule lets in because a
-/// replica with no descriptor is not initialised. So its switch replaces the Raft
-/// interval and the snapshot's span and nothing else, as a placeholder's does (D-109 §2;
-/// SHARD.md §11, storage 5: an install removes "the span's keys").
-/// [`NodeVariant::InstallReplacesHostedSpan`] replaces what the plan hosts it at.
+/// **A replica with none** is not the correct node's: a bootstrap, a split's batch and an
+/// install each write a descriptor, and a re-seed makes no user range (D-225). Only
+/// [`NodeVariant::ReseedMakesUserRanges`] makes one, hosted at configuration's span, and the
+/// branch for it is there for that variant alone. It replaces the snapshot's span, as D-128 had
+/// it, so that the variant is the node as it was before D-225.
 ///
 /// A free function for the reason [`admission`] is: inside `finish` this was one field
 /// of the install read at one call, and no run of the tree told the two apart until the
 /// sharded sweep linearized a key that span had removed.
-// D-128: a span-less replica's install replaces the snapshot's span alone.
+// D-128: a span-less replica's install replaces the snapshot's span alone. The variant's, D-225.
 // D-132: an initialised replica's, the host's descriptor's span at the switch.
 fn switched_spans(
     prefix: &KeyPrefix,
@@ -724,9 +721,7 @@ fn switched_spans(
     streamed: &RangeDescriptor,
     variants: NodeVariants,
 ) -> Vec<KeyRange<Bytes>> {
-    if variants.contains(NodeVariant::InstallReplacesHostedSpan)
-        || (in_force.is_some() && variants.contains(NodeVariant::InstallReplacesCopiedSpan))
-    {
+    if in_force.is_some() && variants.contains(NodeVariant::InstallReplacesCopiedSpan) {
         return hosted.to_vec();
     }
     let span = in_force.unwrap_or(streamed);
@@ -1011,6 +1006,39 @@ struct Inbound {
     pending: Option<Box<Install>>,
 }
 
+/// In which staging directories something may lie. Those an assembly empties before it begins,
+/// and for the others it makes no file operation.
+// D-226: an assembly begins with an empty directory.
+struct Stagings {
+    /// Whether something may lie there, for each directory that the engine's open found, that
+    /// the task staged a chunk into, or that it emptied.
+    known: BTreeMap<PathBuf, bool>,
+    /// The same for every other one: true where nobody listed the engine directory.
+    others: bool,
+}
+
+impl Stagings {
+    /// What the open of `engine` found under `engine_dir`. An engine of another directory says
+    /// nothing of this one.
+    fn found<E: Environment>(engine_dir: &Path, engine: &ananke_storage::Engine<E>) -> Self {
+        let listed = engine.dir() == engine_dir;
+        let names = if listed { engine.found() } else { &[] };
+        let known = names
+            .iter()
+            .filter(|name| name.to_string_lossy().starts_with("staging"))
+            .map(|name| (engine_dir.join(name), true))
+            .collect();
+        Self {
+            known,
+            others: !listed,
+        }
+    }
+
+    fn may_hold(&self, dir: &Path) -> bool {
+        self.known.get(dir).copied().unwrap_or(self.others)
+    }
+}
+
 /// The node's `snapshot` task.
 pub struct Task<E: Environment> {
     env: E,
@@ -1041,6 +1069,8 @@ pub struct Task<E: Environment> {
     snaps: Queue<SnapJob>,
     sending: BTreeMap<(RangeId, ServerId), Outbound>,
     receiving: BTreeMap<(RangeId, ServerId), Inbound>,
+    // D-226: an assembly begins with an empty directory.
+    stagings: Stagings,
     /// The streams refused under the overlap rule, waiting out a minimum election
     /// timeout before their range's core may ask for them again (SHARD.md §5, Q27).
     // D-110: the leader's wait.
@@ -1141,6 +1171,7 @@ impl<E: Environment> Task<E> {
         installing: Installing,
     ) -> Self {
         Self {
+            stagings: Stagings::found(&engine_dir, anchor.engine()),
             env,
             id,
             sock,
@@ -1392,7 +1423,7 @@ impl<E: Environment> Task<E> {
         self.receiving.retain(|&(r, _), _| r != range);
         self.overlapped.retain(|&(r, _), _| r != range);
         for dir in staged {
-            self.clear(&dir).await;
+            let _ = self.empty(&dir).await;
         }
         self.sweep_versions(range, &BTreeSet::new()).await;
         Ok(true)
@@ -1502,6 +1533,7 @@ impl<E: Environment> Task<E> {
                 .map_or(0, |store| store.term()),
             last_index: index,
             last_term: term,
+            take: 0,
         };
         // A range this node does not host has no version to stream and no core to
         // answer; the ask cannot have come from here.
@@ -1575,6 +1607,17 @@ impl<E: Environment> Task<E> {
             Ok(Some(dir)) => dir,
             _ => return self.retake(range, to),
         };
+        // D-226: a stream is known by its take as well, which its directory's name says. The
+        // variant's streams do not say it, which is the node as it was, on both ends.
+        let take = if self.variants.contains(NodeVariant::StreamOfNoTake) {
+            0
+        } else {
+            take_of(&dir)
+        };
+        let at = Identity {
+            take: take_mark(take),
+            ..at
+        };
         if self.plan.is_streaming(range, to, at) {
             return;
         }
@@ -1584,7 +1627,7 @@ impl<E: Environment> Task<E> {
             return self.give_up(range, to);
         }
         let sender = match Sender::open(&self.env, &dir, to, index, term, at.term).await {
-            Ok(sender) => sender,
+            Ok(sender) => sender.of_take(take),
             Err(_) => {
                 self.plan.sent(range, to);
                 return self.retake(range, to);
@@ -1668,6 +1711,7 @@ impl<E: Environment> Task<E> {
             term,
             last_index,
             last_term,
+            take,
             file,
             offset,
             total,
@@ -1677,6 +1721,8 @@ impl<E: Environment> Task<E> {
         else {
             return;
         };
+        // D-226: every answer names the stream of its chunk, the take included.
+        let echoed = (last_index, last_term, take);
         let store = lock(&self.stores).get(&range).cloned();
         // A placeholder's stream (SHARD.md §5, Q22): the node holds no replica of the
         // range, and its placeholder asked for the snapshot with a refused server's
@@ -1726,7 +1772,7 @@ impl<E: Environment> Task<E> {
             .is_some_and(|store| store.applied() >= last_index)
         {
             // Everything the snapshot carries is already here: say so.
-            let answer = snapshot::installed(held_term(), (last_index, last_term));
+            let answer = snapshot::installed(held_term(), echoed);
             return self.answer(range, from, answer, incarnation()).await;
         }
         if self
@@ -1741,22 +1787,50 @@ impl<E: Environment> Task<E> {
             // and counts against `CHUNK_RESENDS` (#120).
             // PROPOSED(D-127): a stream whose install is pending is answered `Waiting`.
             return self
-                .held(
-                    range,
-                    from,
-                    held_term(),
-                    (last_index, last_term),
-                    incarnation(),
-                )
+                .held(range, from, held_term(), echoed, incarnation())
                 .await;
         }
         let at = Identity {
             term,
             last_index,
             last_term,
+            // D-226: a stream is known by its take as well.
+            take,
         };
         let bytes = data.len();
-        match self.plan.on_chunk(range, from, at, bytes, done) {
+        let begins = self.plan.begins(range, from);
+        let landing = self.plan.on_chunk(range, from, at, bytes, done);
+        // D-226: an assembly begins with the first byte of a file and in an empty directory.
+        // What may lie there is of a stream that this task no longer holds: one from before the
+        // node's restart, which the task forgets and the disk does not, one whose assembly was
+        // displaced or abandoned, or one whose files could not be cleared. It can be another
+        // take's, and a file of it would stand in this stream's store. It goes here, in front of
+        // the first write, so a crash on the way leaves files that the next open finds. Where
+        // nothing can lie, no file operation is made. A chunk from the middle of a stream begins
+        // no assembly: what came before it is gone, and the sender starts over at once.
+        let as_before = self.variants.contains(NodeVariant::StreamOfNoTake);
+        let into = if begins && !as_before {
+            landing.stages_into()
+        } else {
+            None
+        };
+        if let Some(dir) = into {
+            let refused = if offset != 0 {
+                Some(StartOver::Identity)
+            } else if self.stagings.may_hold(dir) && self.empty(dir).await.is_err() {
+                Some(StartOver::Unusable)
+            } else {
+                None
+            };
+            if let Some(reason) = refused {
+                self.plan.not_begun(range, from);
+                return self
+                    .start_over(range, from, reason, held_term(), echoed)
+                    .await;
+            }
+            self.receiving.insert((range, from), Inbound::default());
+        }
+        match landing {
             Landing::Waiting { .. } => {
                 // The node is assembling as many streams as its cap allows and this is
                 // not one of them: nothing was written and no other assembly was
@@ -1777,7 +1851,7 @@ impl<E: Environment> Task<E> {
                     cap_status(self.variants),
                     StartOver::Cap,
                     held_term(),
-                    (last_index, last_term),
+                    echoed,
                 )
                 .await;
             }
@@ -1790,51 +1864,34 @@ impl<E: Environment> Task<E> {
                 // The sender starts over and finds the range where it now lives
                 // (D-075). The reason is its own, so a run refusing unhosted ranges
                 // does not read in the trace as one starved of slots.
-                self.start_over(
-                    range,
-                    from,
-                    StartOver::NotHosted,
-                    held_term(),
-                    (last_index, last_term),
-                )
-                .await;
+                self.start_over(range, from, StartOver::NotHosted, held_term(), echoed)
+                    .await;
             }
             Landing::Installed { .. } => {
                 // This stream's last chunk again, at the identity this assembly has
                 // already completed: its answer was lost, so the node answers the
                 // resend what it answered the first — installed — and installs
                 // nothing a second time (D-075).
-                let answer = snapshot::installed(held_term(), (last_index, last_term));
+                let answer = snapshot::installed(held_term(), echoed);
                 self.answer(range, from, answer, incarnation()).await;
             }
             Landing::Restarted { dir, .. } => {
-                self.clear(&dir).await;
+                // What stays after an error goes where the assembly begins anew (D-226).
+                let _ = self.empty(&dir).await;
                 self.receiving.insert((range, from), Inbound::default());
-                self.start_over(
-                    range,
-                    from,
-                    StartOver::Identity,
-                    held_term(),
-                    (last_index, last_term),
-                )
-                .await;
+                self.start_over(range, from, StartOver::Identity, held_term(), echoed)
+                    .await;
             }
             Landing::Staged { dir, .. } => {
                 if self.stage(&dir, &file, offset, &data).await.is_err() {
                     return self
-                        .start_over(
-                            range,
-                            from,
-                            StartOver::Unusable,
-                            held_term(),
-                            (last_index, last_term),
-                        )
+                        .start_over(range, from, StartOver::Unusable, held_term(), echoed)
                         .await;
                 }
                 let inbound = self.receiving.entry((range, from)).or_default();
                 advance(inbound, &file, offset, total, data.len());
                 let (want, at_offset) = wanted(inbound);
-                let answer = snapshot::ack(held_term(), (last_index, last_term), want, at_offset);
+                let answer = snapshot::ack(held_term(), echoed, want, at_offset);
                 self.answer(range, from, answer, incarnation()).await;
             }
             Landing::Complete(install) => {
@@ -1844,13 +1901,7 @@ impl<E: Environment> Task<E> {
                     .is_err()
                 {
                     return self
-                        .start_over(
-                            range,
-                            from,
-                            StartOver::Unusable,
-                            held_term(),
-                            (last_index, last_term),
-                        )
+                        .start_over(range, from, StartOver::Unusable, held_term(), echoed)
                         .await;
                 }
                 if placeholder {
@@ -1878,6 +1929,7 @@ impl<E: Environment> Task<E> {
         let Message::InstallSnapshotResponse {
             last_index,
             last_term,
+            take,
             file,
             offset,
             status,
@@ -1893,6 +1945,12 @@ impl<E: Environment> Task<E> {
         };
         if out.sender.last_index != last_index || out.sender.last_term != last_term {
             // An answer to a stream this node is no longer sending: stale.
+            return;
+        }
+        // D-226: a stream is known by its take as well. What an answer to a stream of
+        // another take says of its place or its files is nothing about this stream's. That
+        // the snapshot is installed is true whichever take it came from.
+        if out.sender.take != take && status != SnapshotStatus::Installed {
             return;
         }
         // The step, and then the record of it: one statement each, so the counters the
@@ -2083,7 +2141,7 @@ impl<E: Environment> Task<E> {
                 .await;
         }
         if admitted == Admission::Overlaps {
-            self.clear(&install.source).await;
+            let _ = self.empty(&install.source).await;
             self.plan.finish(range, from);
             self.receiving.remove(&(range, from));
             self.refuse(
@@ -2092,7 +2150,7 @@ impl<E: Environment> Task<E> {
                 SnapshotStatus::Overlaps,
                 StartOver::Overlaps,
                 repair.term,
-                (install.at.last_index, install.at.last_term),
+                install.at.echoed(),
             )
             .await;
             return self.release(range, installing);
@@ -2423,8 +2481,7 @@ impl<E: Environment> Task<E> {
             self.env
                 .trace_decided(installing, TraceEvent::RaftAdopted { server: self.id.0 });
         }
-        let answer =
-            snapshot::installed(repair.term, (install.at.last_index, install.at.last_term));
+        let answer = snapshot::installed(repair.term, install.at.echoed());
         self.answer(range, from, answer, store.incarnation()).await;
         self.local
             .push(crate::server::Local::Snapshot(SnapAnswer::Switched {
@@ -2449,10 +2506,10 @@ impl<E: Environment> Task<E> {
         store: &RaftStore<E>,
         decided: Decision,
     ) {
-        self.clear(&install.source).await;
+        let _ = self.empty(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
-        let answer = snapshot::installed(term, (install.at.last_index, install.at.last_term));
+        let answer = snapshot::installed(term, install.at.echoed());
         self.answer(range, from, answer, store.incarnation()).await;
         self.release(range, decided);
     }
@@ -2755,7 +2812,7 @@ impl<E: Environment> Task<E> {
         self.receiving.remove(&(range, from));
         self.as_placeholder.remove(&range);
         self.plan.host(range, spans);
-        let answer = snapshot::installed(at.term, (at.last_index, at.last_term));
+        let answer = snapshot::installed(at.term, at.echoed());
         self.answer(range, from, answer, store.incarnation()).await;
         self.local
             .push(crate::server::Local::Snapshot(SnapAnswer::Switched {
@@ -2784,7 +2841,7 @@ impl<E: Environment> Task<E> {
         install: &Install,
         reason: StartOver,
     ) {
-        self.clear(&install.source).await;
+        let _ = self.empty(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
         let status = match reason {
@@ -2797,7 +2854,7 @@ impl<E: Environment> Task<E> {
             status,
             reason,
             install.at.term,
-            (install.at.last_index, install.at.last_term),
+            install.at.echoed(),
         )
         .await;
     }
@@ -2813,7 +2870,7 @@ impl<E: Environment> Task<E> {
         store: &RaftStore<E>,
         decided: Decision,
     ) {
-        self.clear(&install.source).await;
+        let _ = self.empty(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
         self.start_over(
@@ -2821,7 +2878,7 @@ impl<E: Environment> Task<E> {
             from,
             StartOver::Unusable,
             store.term(),
-            (install.at.last_index, install.at.last_term),
+            install.at.echoed(),
         )
         .await;
         self.local
@@ -2960,7 +3017,7 @@ impl<E: Environment> Task<E> {
             }
         }
         for name in self.plan.sweep(&names, range, &keep) {
-            self.clear(&self.engine_dir.join(&name)).await;
+            let _ = self.clear(&self.engine_dir.join(&name)).await;
         }
     }
 
@@ -2973,7 +3030,7 @@ impl<E: Environment> Task<E> {
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
         for name in self.plan.sweep(&names, range, keep) {
-            self.clear(&self.engine_dir.join(&name)).await;
+            let _ = self.clear(&self.engine_dir.join(&name)).await;
         }
     }
 
@@ -2988,7 +3045,15 @@ impl<E: Environment> Task<E> {
     }
 
     /// Writes one chunk's bytes into the staging directory.
-    async fn stage(&self, dir: &Path, file: &Bytes, offset: u64, data: &Bytes) -> io::Result<()> {
+    async fn stage(
+        &mut self,
+        dir: &Path,
+        file: &Bytes,
+        offset: u64,
+        data: &Bytes,
+    ) -> io::Result<()> {
+        // D-226: before the write, since one that fails can leave a file.
+        self.stagings.known.insert(dir.to_path_buf(), true);
         let fs = self.env.fs();
         fs.create_dir_all(dir).await?;
         let name = str::from_utf8(file)
@@ -3003,29 +3068,42 @@ impl<E: Environment> Task<E> {
         Ok(())
     }
 
-    /// Empties one directory, leaving it there.
-    async fn clear(&self, dir: &Path) {
+    /// Empties one directory, leaving it there. After an error something may lie in it still.
+    async fn clear(&self, dir: &Path) -> io::Result<()> {
         let fs = self.env.fs();
-        let Ok(names) = fs.read_dir(dir).await else {
-            return;
+        let names = match fs.read_dir(dir).await {
+            Ok(names) => names,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
         };
+        let mut cleared = Ok(());
         for name in names {
-            let _ = fs.remove_file(&dir.join(name)).await;
+            cleared = cleared.and(fs.remove_file(&dir.join(name)).await);
         }
-        let _ = fs.sync_dir(dir).await;
+        cleared.and(fs.sync_dir(dir).await)
+    }
+
+    /// Empties one staging directory. Where that fails, the next assembly in it empties it
+    /// first, or begins not at all.
+    // D-226: an assembly begins with an empty directory.
+    async fn empty(&mut self, dir: &Path) -> io::Result<()> {
+        self.clear(dir).await?;
+        self.stagings.known.insert(dir.to_path_buf(), false);
+        Ok(())
     }
 
     /// Empties the staging directory an install has just read: this one alone.
-    async fn clear_staging(&self, source: &Path) {
+    async fn clear_staging(&mut self, source: &Path) {
         let Ok(names) = self.env.fs().read_dir(&self.engine_dir).await else {
-            return self.clear(source).await;
+            let _ = self.empty(source).await;
+            return;
         };
         let names: Vec<String> = names
             .iter()
             .filter_map(|name| name.to_str().map(str::to_owned))
             .collect();
         for name in swept_on_install(source, &names, self.variants) {
-            self.clear(&self.engine_dir.join(name)).await;
+            let _ = self.empty(&self.engine_dir.join(name)).await;
         }
     }
 
@@ -3155,7 +3233,7 @@ impl<E: Environment> Task<E> {
         from: ServerId,
         reason: StartOver,
         term: Term,
-        at: (Index, Term),
+        at: snapshot::Echoed,
     ) {
         self.refuse(range, from, SnapshotStatus::Restart, reason, term, at)
             .await;
@@ -3186,7 +3264,7 @@ impl<E: Environment> Task<E> {
         status: SnapshotStatus,
         reason: StartOver,
         term: Term,
-        at: (Index, Term),
+        at: snapshot::Echoed,
     ) {
         self.env.trace(TraceEvent::RaftSnapshotStartOver {
             server: self.id.0,
@@ -3218,7 +3296,7 @@ impl<E: Environment> Task<E> {
         range: RangeId,
         from: ServerId,
         term: Term,
-        at: (Index, Term),
+        at: snapshot::Echoed,
         incarnation: u64,
     ) {
         if self.variants.contains(NodeVariant::SilentWhileInstalling) {
@@ -3235,6 +3313,7 @@ impl<E: Environment> Task<E> {
                 term,
                 last_index,
                 last_term,
+                take,
                 file,
                 offset,
                 status,
@@ -3243,6 +3322,7 @@ impl<E: Environment> Task<E> {
                 term,
                 last_index,
                 last_term,
+                take,
                 file,
                 offset,
                 status,
@@ -3512,6 +3592,14 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 pub(crate) mod tests {
     use super::*;
 
+    /// Two takes at one index, and a late message of the older one's stream.
+    // D-226
+    mod takes;
+
+    /// The mark of the take that every stream of these tests is of, so that an answer that
+    /// names no take is seen.
+    // D-226
+    const TAKE: u32 = 7;
     const R2: RangeId = RangeId(2);
     const R5: RangeId = RangeId(5);
     const HOSTED: [RangeId; 3] = [RangeId(1), R2, R5];
@@ -3703,6 +3791,7 @@ pub(crate) mod tests {
             term: 4,
             last_index: 40,
             last_term: 4,
+            take: TAKE,
         };
         let mut streams: Vec<Stream> = ranges
             .iter()
@@ -4046,9 +4135,10 @@ pub(crate) mod tests {
         }
         assert_eq!(counted.restarts, 0);
         assert!(matches!(
-            refusal(SnapshotStatus::Overlaps, 4, (40, 3)),
+            refusal(SnapshotStatus::Overlaps, 4, (40, 3, TAKE)),
             Message::InstallSnapshotResponse {
                 status: SnapshotStatus::Overlaps,
+                take: TAKE,
                 ..
             }
         ));
@@ -4067,16 +4157,17 @@ pub(crate) mod tests {
     #[test]
     fn a_cap_wait_is_refused_with_a_waiting_answer_and_every_other_refusal_with_a_start_over() {
         const TERM: Term = 4;
-        const AT: (Index, Term) = (40, 3);
+        const AT: snapshot::Echoed = (40, 3, TAKE);
         let read = |message: Message| match message {
             Message::InstallSnapshotResponse {
                 term,
                 last_index,
                 last_term,
+                take: TAKE,
                 status,
                 ..
             } => (term, last_index, last_term, status),
-            other => panic!("a refusal is an InstallSnapshotResponse, not {other:?}"),
+            other => panic!("a refusal is an InstallSnapshotResponse of its take, not {other:?}"),
         };
 
         // The cap-wait, taken through the function that chooses the status: the two
@@ -4394,22 +4485,34 @@ pub(crate) mod tests {
         Queue<crate::server::Local>,
         Follower<E>,
     ) {
+        let config = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
+        task_at(env, config, 7000, range, held).await
+    }
+
+    /// [`task_on`], with its engine under `config` and its socket at `port`: the socket handed
+    /// back is three ports above it. A test that needs both ends of a stream builds two.
+    // D-226
+    async fn task_at<E: Environment>(
+        env: &E,
+        config: ananke_storage::EngineConfig,
+        port: u16,
+        range: RangeId,
+        held: &[RangeDescriptor],
+    ) -> (
+        Task<E>,
+        Arc<RaftStore<E>>,
+        Queue<crate::server::Local>,
+        Follower<E>,
+    ) {
         let prefix = KeyPrefix::group(range.get());
-        let (store, _) = RaftStore::open_dir(
-            env.clone(),
-            ananke_storage::EngineConfig::new(PathBuf::from("/n1")),
-            prefix.clone(),
-        )
-        .await
-        .expect("the store opens");
+        let dir = config.dir.clone();
+        let (store, _) = RaftStore::open_dir(env.clone(), config, prefix.clone())
+            .await
+            .expect("the store opens");
         let store = Arc::new(store);
-        let sock = Arc::new(
-            env.net()
-                .bind("10.0.0.1:7000".parse().expect("an address"))
-                .await
-                .expect("a socket"),
-        );
-        let at: SocketAddr = "10.0.0.1:7003".parse().expect("an address");
+        let here = |port: u16| SocketAddr::from(([10, 0, 0, 1], port));
+        let sock = Arc::new(env.net().bind(here(port)).await.expect("a socket"));
+        let at = here(port + 3);
         let follower = Arc::new(env.net().bind(at).await.expect("the follower's socket"));
         let stores = Arc::new(std::sync::Mutex::new(
             [(range, store.clone())].into_iter().collect(),
@@ -4417,7 +4520,7 @@ pub(crate) mod tests {
         let descriptors = Arc::new(std::sync::Mutex::new(
             held.iter().map(|held| (held.range, held.clone())).collect(),
         ));
-        let mut plan = Snapshots::new("/n1", ServerId(1), 4, NodeVariants::correct());
+        let mut plan = Snapshots::new(&dir, ServerId(1), 4, NodeVariants::correct());
         let span = held.iter().find(|held| held.range == range).map_or_else(
             || key("k0")..key("k9"),
             |held| held.start.clone()..held.end.clone(),
@@ -4432,7 +4535,7 @@ pub(crate) mod tests {
             stores,
             RaftConfig::default(),
             NodeVariants::correct(),
-            PathBuf::from("/n1"),
+            dir,
             descriptors,
             Arc::default(),
             plan,
@@ -4461,7 +4564,12 @@ pub(crate) mod tests {
             .messages
             .into_iter()
             .find_map(|tagged| match tagged.frame.message {
-                Message::InstallSnapshotResponse { status, .. } => Some(status),
+                Message::InstallSnapshotResponse { status, take, .. } => {
+                    // D-226: the sender drops an answer that names another take than its
+                    // stream's, so a stream whose answers do not echo it never ends.
+                    assert_eq!(take, TAKE, "{status:?} names the take of its chunk");
+                    Some(status)
+                }
                 _ => None,
             })
     }
@@ -4637,6 +4745,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: 40,
                         last_term: 2,
+                        take: TAKE,
                     },
                     source: source.clone(),
                     spans: vec![KeyPrefix::group(R2.get()).span()],
@@ -5113,6 +5222,21 @@ pub(crate) mod tests {
         user: &[&str],
         dir: &Path,
     ) {
+        let voters = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+        checkpoint_naming(env, range, index, descriptor, user, voters, dir).await;
+    }
+
+    /// [`checkpoint_with`], of a range whose configuration is `voters`.
+    // D-223: a configuration carries its voters' addresses.
+    async fn checkpoint_naming<E: Environment>(
+        env: &E,
+        range: RangeId,
+        index: Index,
+        descriptor: Option<&RangeDescriptor>,
+        user: &[&str],
+        voters: Configuration,
+        dir: &Path,
+    ) {
         let prefix = KeyPrefix::group(range.get());
         let (leader, _) = RaftStore::open_dir(
             env.clone(),
@@ -5139,7 +5263,7 @@ pub(crate) mod tests {
             .record_snapshot(&ananke_raft::store::SnapshotRecord {
                 last_index: index,
                 last_term: 2,
-                config: Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]),
+                config: voters,
                 dir: String::new(),
                 taken: true,
                 take: 1,
@@ -5166,6 +5290,7 @@ pub(crate) mod tests {
             term: 2,
             last_index: 30,
             last_term: 2,
+            take: TAKE,
             file: Bytes::from_static(b"CURRENT"),
             offset: 0,
             total: 16,
@@ -5191,6 +5316,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
+                    take: TAKE,
                 };
                 let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
                 else {
@@ -5232,6 +5358,7 @@ pub(crate) mod tests {
                 term: 2,
                 last_index: 30,
                 last_term: 2,
+                take: TAKE,
             };
             let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
                 panic!("the stream completes");
@@ -5268,6 +5395,7 @@ pub(crate) mod tests {
                     status: SnapshotStatus::Waiting,
                     last_index: 30,
                     last_term: 2,
+                    take: TAKE,
                     ..
                 }
             ),
@@ -5275,7 +5403,7 @@ pub(crate) mod tests {
             tagged.frame.message
         );
         assert!(
-            queued(ServerId(1), R2, &snapshot::waiting(2, (30, 2))).is_none(),
+            queued(ServerId(1), R2, &snapshot::waiting(2, (30, 2, TAKE))).is_none(),
             "an answer is not a chunk, and is not answered"
         );
     }
@@ -5316,6 +5444,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
+                    take: TAKE,
                     file: Bytes::from_static(b"CURRENT"),
                     offset: 0,
                     total: 16,
@@ -5398,7 +5527,7 @@ pub(crate) mod tests {
             task.snaps.push(SnapJob::Response {
                 range: R2,
                 from: FOLLOWER,
-                message: snapshot::ack(2, (30, 2), Bytes::new(), 0),
+                message: snapshot::ack(2, (30, 2, 1), Bytes::new(), 0),
             });
             task.due().await;
             let out = &task.sending[&(R2, FOLLOWER)];
@@ -5895,6 +6024,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 45,
                     last_term: 2,
+                    take: TAKE,
                 },
                 source,
                 spans: vec![KeyPrefix::group(R2.get()).span()],
@@ -5969,6 +6099,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 45,
                     last_term: 2,
+                    take: TAKE,
                 },
                 source,
                 spans: vec![
@@ -6208,6 +6339,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: 30,
                         last_term: 2,
+                        take: TAKE,
                     },
                     source,
                     spans: vec![KeyPrefix::group(R2.get()).span(), span],
@@ -6281,17 +6413,14 @@ pub(crate) mod tests {
         let snapshot = described(R2, "k0", "k1", 2);
         let host = described(R2, "k0", "k2", 2);
         let correct = NodeVariants::correct();
-        let hosted = NodeVariants::of(&[NodeVariant::InstallReplacesHostedSpan]);
         let copied = NodeVariants::of(&[NodeVariant::InstallReplacesCopiedSpan]);
         let of_host = vec![prefix.span(), key("k0")..key("k2")];
         let of_snapshot = vec![prefix.span(), key("k0")..key("k1")];
         for (held, variants, expected) in [
             (Some(&host), correct, &of_host),
             (None, correct, &of_snapshot),
-            (Some(&host), hosted, &copy),
-            (None, hosted, &copy),
             (Some(&host), copied, &copy),
-            // A replica with no descriptor is D-128's, under this one too.
+            // A replica with no descriptor has no such copy, under this one too.
             (None, copied, &of_snapshot),
         ] {
             assert_eq!(
@@ -6392,6 +6521,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: index,
                         last_term: 2,
+                        take: TAKE,
                     };
                     let Landing::Complete(install) = task.plan.on_chunk(R2, from, at, 16, true)
                     else {
@@ -6565,6 +6695,7 @@ pub(crate) mod tests {
                             term: 2,
                             last_index: case.snapshot,
                             last_term: 2,
+                            take: TAKE,
                         };
                         let Landing::Complete(install) =
                             task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
@@ -6800,6 +6931,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: case.snapshot,
                         last_term: 2,
+                        take: TAKE,
                     };
                     let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
                     else {
@@ -7034,6 +7166,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
+                    take: TAKE,
                 };
                 let staged = completed(&mut task, R2, at);
                 let left = described(R2, "k0", "k5", 2);
@@ -7268,6 +7401,7 @@ pub(crate) mod tests {
                             term: 2,
                             last_index: 40,
                             last_term: 2,
+                            take: TAKE,
                         },
                         source,
                         spans: vec![KeyPrefix::group(of.get()).span()],
@@ -7711,6 +7845,7 @@ pub(crate) mod tests {
                 term: 2,
                 last_index: 30,
                 last_term: 2,
+                take: TAKE,
             };
             let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
                 panic!("the stream completes");
@@ -7943,6 +8078,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: index,
                     last_term: 2,
+                    take: TAKE,
                 };
                 let r9 = |index: Index| Install {
                     range: R9,
@@ -8097,6 +8233,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: index,
                     last_term: 2,
+                    take: TAKE,
                 };
                 let left = described(R2, "k0", "k5", 2);
                 let staged = completed(&mut task, R2, at(30));
@@ -8193,6 +8330,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
+                    take: TAKE,
                 };
                 let left = described(R2, "k0", "k5", 2);
                 if variants == copied {
@@ -8261,6 +8399,7 @@ pub(crate) mod tests {
                 term: 2,
                 last_index: 30,
                 last_term: 2,
+                take: TAKE,
             };
             let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
                 panic!("the stream completes");
@@ -8315,6 +8454,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: index,
                     last_term: 2,
+                    take: TAKE,
                 };
                 let staged = completed(&mut task, R2, at);
                 checkpoint_with(&env, R2, index, Some(&left), &["k0x"], &staged).await;
@@ -8351,10 +8491,8 @@ pub(crate) mod tests {
     ///
     /// On the correct node the switch replaces `[k0, k1)`: R9's key is there after it, the
     /// plan hosts R2 at the snapshot's span and the host's table has its descriptor from the
-    /// switch, and the state read back is traced, over the snapshot's span. Under
-    /// `InstallReplacesHostedSpan` the switch replaces what the plan hosts and R9's key is
-    /// gone, with every descriptor as it was; check 8's install clause reads the switch's spans
-    /// off the same trace. Under `JobsRunInsideTheSwitch` the table has no descriptor of R2
+    /// switch, and the state read back is traced, over the snapshot's span. Only
+    /// `ReseedMakesUserRanges` makes such a replica (D-225). Under `JobsRunInsideTheSwitch` the table has no descriptor of R2
     /// until `Switched`, and the read-back is over the snapshot's span all the same.
     // D-128
     // D-220: the table.
@@ -8373,13 +8511,6 @@ pub(crate) mod tests {
                 switched_end: "k1",
                 right_key_kept: true,
                 clause_green: true,
-                in_the_table: true,
-            },
-            Case {
-                variants: NodeVariants::of(&[NodeVariant::InstallReplacesHostedSpan]),
-                switched_end: "k9",
-                right_key_kept: false,
-                clause_green: false,
                 in_the_table: true,
             },
             Case {
@@ -8412,6 +8543,7 @@ pub(crate) mod tests {
                             term: 2,
                             last_index: 30,
                             last_term: 2,
+                            take: TAKE,
                         },
                         source,
                         spans: vec![KeyPrefix::group(R2.get()).span(), key("k0")..key("k9")],
@@ -8556,6 +8688,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: 40,
                         last_term: 2,
+                        take: TAKE,
                     },
                     source,
                     spans: vec![KeyPrefix::group(R9.get()).span()],
@@ -8608,6 +8741,7 @@ pub(crate) mod tests {
                         term: 2,
                         last_index: 40,
                         last_term: 2,
+                        take: TAKE,
                     },
                     source,
                     spans: vec![KeyPrefix::group(R9.get()).span()],
@@ -8625,6 +8759,48 @@ pub(crate) mod tests {
             });
             assert_eq!((quarantined, settled), (on_a_reseed, false));
         }
+    }
+
+    /// What a placeholder's install writes of the range's configuration: the snapshot's, with
+    /// its voters' addresses (SHARD.md §7). The core that the install hands the node reads the
+    /// snapshot itself, so only a node that starts again reads what was written, and it is read
+    /// here as a start reads it. Every range of a node that lost its store is made so (D-225).
+    // D-223: a configuration carries its voters' addresses.
+    #[test]
+    fn a_filled_placeholder_is_opened_with_its_voters_addresses() {
+        let at = Bytes::from_static(b"10.0.0.3:7000");
+        let voters = Configuration::of(&[ServerId(1), ServerId(2), FOLLOWER])
+            .with_addresses(&BTreeMap::from([(FOLLOWER, at)]));
+        let named = voters.clone();
+        let (opened, _) = on_a_node(move |env| async move {
+            let (mut task, store, _local, _follower) = task_on(&env, R2, &[]).await;
+            let source = PathBuf::from("/n1/staging-r9-s3");
+            let streamed = described(R9, "k1", "k2", 2);
+            checkpoint_naming(&env, R9, 40, Some(&streamed), &[], named, &source).await;
+            let install = Install {
+                range: R9,
+                from: FOLLOWER,
+                at: Identity {
+                    term: 2,
+                    last_index: 40,
+                    last_term: 2,
+                    take: TAKE,
+                },
+                source,
+                spans: vec![KeyPrefix::group(R9.get()).span()],
+                repair_in_switch: true,
+                reopens_engine: false,
+                adopted: false,
+            };
+            task.install_placeholder(R9, FOLLOWER, install).await;
+            assert!(lock(&task.stores).contains_key(&R9), "the install made R9");
+            let (_, recovered) = store
+                .open_sibling(KeyPrefix::group(R9.get()))
+                .await
+                .expect("R9's store opens");
+            recovered.snapshot.expect("R9's floor").config
+        });
+        assert_eq!(opened, voters);
     }
 
     /// A job the replaced core queued before the hold that applies past the snapshot while
@@ -8677,6 +8853,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
+                    take: TAKE,
                 };
                 let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
                 else {
@@ -8781,6 +8958,7 @@ pub(crate) mod tests {
                     term: 2,
                     last_index: 6,
                     last_term: 2,
+                    take: TAKE,
                 };
                 let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
                 else {
