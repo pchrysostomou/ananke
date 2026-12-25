@@ -2047,3 +2047,67 @@ fn an_install_clears_the_lost_mark() {
         })
     });
 }
+
+/// Never committed: the receiver holds part of a stream of one version. The sender's next stream is of a newer
+/// version at the same index, whose tables have other numbers. It never gets past its first chunk.
+#[test]
+fn c21_a_stream_of_a_retaken_version_never_ends() {
+    let mut sim = Sim::new(SimConfig::new(81));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (store, first) = build_leader(&env).await;
+            let config = members(&[1, 2, 3]);
+            let names = |env: SimEnv, dir: PathBuf| async move {
+                env.fs().read_dir(&dir).await.unwrap().iter().map(|n| n.to_str().unwrap().to_owned()).collect::<Vec<_>>()
+            };
+            let mut assembler = Assembler::new(env.clone(), Path::new("/follower"), Variants::correct(), prefix());
+            // The receiver takes the first version up to the middle of its first table.
+            let mut one = Sender::open(&env, &first, ServerId(2), 5, 1, 4).await.unwrap();
+            let mut held = String::new();
+            for _ in 0..200 {
+                let Message::InstallSnapshot { term, last_index, last_term, file, offset, total, done, data } = one.chunk(&env, 64).await.unwrap() else { unreachable!() };
+                let Ok(Feed::Ack { file, offset }) = assembler.on_chunk(ServerId(1), term, last_index, last_term, file, offset, total, done, data).await else { panic!("no more") };
+                one.on_more(&file, offset);
+                held = format!("{} {offset}", String::from_utf8_lossy(&file));
+                if held.contains(".sst") { break; }
+            }
+            // The leader's log goes on and nothing is applied: its tables are compacted into others.
+            let mut second = first.clone();
+            let mut at = 7;
+            for _ in 0..60 {
+                store.persist(&Persist {
+                    term: 4, vote: Some(ServerId(1)), truncate_from: None,
+                    append: (at..at + 8).map(|index| entry(4, index, &"x".repeat(300))).collect(),
+                    config: None, compact_to: None,
+                }).await.unwrap();
+                at += 8;
+                env.clock().sleep(Duration::from_millis(30)).await;
+                second = take_version(&env, &store, Path::new("/leader"), 5, 1, &config).await.unwrap();
+                if !names(env.clone(), second.clone()).await.iter().any(|name| held.starts_with(name.as_str())) { break; }
+            }
+            let mut two = Sender::open(&env, &second, ServerId(2), 5, 1, 4).await.unwrap();
+            let (mut first_chunks, mut moved, mut ended) = (0, 0, "never");
+            for _ in 0..10_000 {
+                let Message::InstallSnapshot { term, last_index, last_term, file, offset, total, done, data } = two.chunk(&env, 64).await.unwrap() else { unreachable!() };
+                if file[..] == FORMAT_FILE.as_bytes()[..] && offset == 0 { first_chunks += 1; } else { moved += 1; }
+                match assembler.on_chunk(ServerId(1), term, last_index, last_term, file, offset, total, done, data).await {
+                    Ok(Feed::Ack { file, offset }) => { two.on_more(&file, offset); }
+                    Ok(Feed::Staged(_)) => { ended = "installed"; break; }
+                    Ok(Feed::Restart) | Err(_) => { ended = "asked to start over"; break; }
+                }
+            }
+            println!("DIRECTED|the receiver holds {held}|first {:?}|second {:?}|ended: {ended}, the first chunk was sent {first_chunks} times, any other {moved}", names(env.clone(), first.clone()).await, names(env.clone(), second.clone()).await);
+            // A second copy of the last chunk of a stream that was refused is taken for a stream of its own.
+            let mut fresh = Assembler::new(env.clone(), Path::new("/other"), Variants::correct(), prefix());
+            let mut last = Sender::open(&env, &first, ServerId(2), 5, 1, 4).await.unwrap();
+            let name = names(env.clone(), first.clone()).await.pop().unwrap();
+            last.on_more(name.as_bytes(), 0);
+            let Message::InstallSnapshot { term, last_index, last_term, file, offset, total, done, data } = last.chunk(&env, 4096).await.unwrap() else { unreachable!() };
+            let said = match fresh.on_chunk(ServerId(1), term, last_index, last_term, file.clone(), offset, total, done, data).await {
+                Ok(Feed::Ack { .. }) => "an ack".to_owned(), Ok(Feed::Restart) => "start over".to_owned(), Ok(Feed::Staged(_)) => "staged".to_owned(), Err(why) => format!("refused: {why}"),
+            };
+            println!("DIRECTED|the last chunk alone ({} at {offset}, done {done}): {said}", String::from_utf8_lossy(&file));
+        })
+    });
+}

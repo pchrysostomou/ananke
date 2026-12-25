@@ -2079,7 +2079,7 @@ impl Schedule {
             ],
             faults,
             gaps,
-            settle: election_max() * LIVENESS_TIMEOUTS + Duration::from_millis(200),
+            settle: election_max() * LIVENESS_TIMEOUTS + Duration::from_millis(200) + Duration::from_millis(EXTRA.with(std::cell::Cell::get)),
             drifts,
             skews,
             range_picks: Vec::new(),
@@ -2211,7 +2211,7 @@ impl Schedule {
                 quiet: Duration::from_millis(500),
             }],
             gaps: vec![Duration::from_millis(500)],
-            settle: election_max() * LIVENESS_TIMEOUTS + Duration::from_millis(200),
+            settle: election_max() * LIVENESS_TIMEOUTS + Duration::from_millis(200) + Duration::from_millis(EXTRA.with(std::cell::Cell::get)),
             drifts: vec![0; SERVERS as usize],
             skews: vec![0; SERVERS as usize],
             range_picks: Vec::new(),
@@ -18800,4 +18800,9 @@ mod refusers {
             assert_eq!((counted.completed, counted.lookups), (2, 0), "{counted:?}");
         }
     }
+}
+
+thread_local! {
+    /// Trial: how much longer the next run of this thread goes on at its end, in milliseconds.
+    pub static EXTRA: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

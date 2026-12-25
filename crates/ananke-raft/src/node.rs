@@ -2027,7 +2027,10 @@ async fn snapshot_task<E: Environment>(
                         });
                         staged = Some(ready);
                     }
-                    Err(_) => {
+                    Err(why) => {
+                        if snapshot::trial::SAY.with(std::cell::Cell::get) {
+                            println!("REFUSED|{:?}|s{}|{why}", env.clock().now(), id.0);
+                        }
                         assembler.abandon().await;
                         let message = snapshot::start_over(store.term(), (last_index, last_term));
                         send_message(&env, &sock, &addrs, id, from, message, store.incarnation())
@@ -2143,6 +2146,9 @@ async fn snapshot_task<E: Environment>(
                     }
                     SnapshotStatus::Restart => {
                         out.restarts += 1;
+                        if snapshot::trial::SAY.with(std::cell::Cell::get) {
+                            println!("ASKED TO START OVER|{:?}|s{} by s{}|{} times", env.clock().now(), id.0, from.0, out.restarts);
+                        }
                         if out.restarts > STREAM_RESTARTS {
                             inbox.push(Event::StreamFailed {
                                 to: from,
@@ -2185,6 +2191,9 @@ async fn snapshot_task<E: Environment>(
                         ended = true;
                     }
                     SnapshotStatus::More => {
+                        if !out.sender.knows(&file) {
+                            snapshot::trial::unknown(id.0, from.0, last_index, env.clock().now().as_nanos());
+                        }
                         if out.sender.on_more(&file, offset) {
                             env.trace(TraceEvent::RaftSnapshotResumed {
                                 server,
