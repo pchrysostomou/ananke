@@ -4516,6 +4516,8 @@ mod tests {
             arrivals: &[arrival(R1, append(1, 1))],
             feed: &[(soon, from(2, 2)), (soon * 2, from(3, 3))],
             unrouted: &[LEADER],
+            // The three persists come one after the other.
+            duration: Duration::from_millis(160),
             ..Setup::new(NodeVariants::correct(), &[(R1, Duration::from_millis(40))])
         });
         let matched = run.returned.iter().flat_map(|(sender, answers)| {
@@ -4527,6 +4529,50 @@ mod tests {
         assert_eq!(
             matched.collect::<Vec<_>>(),
             [(address(LEADER), 1), (at(2), 2), (at(3), 3)]
+        );
+    }
+
+    /// A vote that is refused goes back as well. It has the higher term, and from it a server
+    /// that fell behind learns that its own is over (D-NNN).
+    // D-NNN: an answer without a route goes back to its request's sender.
+    #[test]
+    fn a_refused_vote_goes_back_with_the_higher_term() {
+        const BEHIND: ServerId = ServerId(3);
+        let asks = |message| Received {
+            from: BEHIND,
+            sender: address(BEHIND),
+            ..arrival(R2, message)
+        };
+        let (term, last_index, last_term) = (3, 0, 0);
+        let pre_vote = Message::PreVote {
+            term,
+            last_index,
+            last_term,
+        };
+        // Its leader asked for this election, so the promise to server 2 does not silence it.
+        let vote = Message::RequestVote {
+            term,
+            last_index,
+            last_term,
+            transfer: true,
+        };
+        let run = run_with(Setup {
+            arrivals: &[arrival(R2, heartbeat(5))],
+            feed: &[
+                (Duration::from_millis(10), asks(pre_vote)),
+                (Duration::from_millis(20), asks(vote)),
+            ],
+            unrouted: &[BEHIND],
+            ..Setup::new(NodeVariants::correct(), &[])
+        });
+        let (term, granted) = (5, false);
+        let refused = [
+            Message::PreVoteResponse { term, granted },
+            Message::RequestVoteResponse { term, granted },
+        ];
+        assert_eq!(
+            run.returned,
+            refused.map(|answer| (address(BEHIND), vec![(R2, answer)]))
         );
     }
 
