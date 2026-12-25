@@ -22,6 +22,7 @@
 // D-181: the clients, and the state that `SplitNotAtomicWithDescriptor` leaves.
 
 use std::ops::Range;
+use std::slice::from_ref;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -141,9 +142,8 @@ fn on_victim(record: &TraceRecord) -> bool {
 }
 
 impl SplitCrash {
-    /// Every check of the run: those of a run that moves a replica, to its end
-    /// ([`HeldMove::check`](crate::r#move::HeldMove::check)), and that the clients' history has
-    /// an order.
+    /// Every check of the run: those of a run that moves a replica, to its end (`checked` of
+    /// `sim/move.rs`), and that the clients' history has an order.
     ///
     /// # Errors
     ///
@@ -593,7 +593,7 @@ pub fn crash_splitting(seed: u64, variants: RangeVariants) -> SplitCrash {
     };
     let (mut cluster, parent) = moved_cluster(seed, variants);
     let before = [LEFT_KEY, RIGHT_KEY].map(|of| (put(of, 0), None));
-    run_client(&mut cluster, EARLY, &[parent.clone()], before.into());
+    run_client(&mut cluster, EARLY, from_ref(&parent), before.into());
     cluster.sim.run_for(SETTLE);
     let seq = crash_at_the_sync(&mut cluster, seed);
     cluster.sim.run_for(SETTLE);
@@ -724,10 +724,10 @@ mod tests {
 
     /// The `nth` answer that `client` had.
     fn answer(run: &mut SplitCrash, client: u64, nth: usize) -> &mut TraceRecord {
-        let answers = run.records.iter_mut().filter(|record| {
+        let mut answers = run.records.iter_mut().filter(|record| {
             matches!(record.event, TraceEvent::ClientReturn { client: of, .. } if of == client)
         });
-        answers.skip(nth).next().expect("the client was answered")
+        answers.nth(nth).expect("the client was answered")
     }
 
     fn answer_with(run: &mut SplitCrash, client: u64, nth: usize, with: ClientResult) {
