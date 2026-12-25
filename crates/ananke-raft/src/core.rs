@@ -279,6 +279,33 @@ pub enum Variant {
     /// it, and a new group has none to send, so nothing is committed any more (#374).
     // D-215: a leader takes nothing from an answer to an append of an earlier term.
     AnswerToAnEarlierTermCounts,
+    /// A snapshot stream does not say which take it is of, in its chunks or in the answers
+    /// to them: the server before D-226. A receiver that holds a part of one take goes on
+    /// with the files of the next at the same index and term. Where the next has no file
+    /// of the name that the receiver is at, the stream never ends; where one name stands
+    /// for two contents, the receiver can install a store that lacks keys.
+    // D-226: a stream is known by its take as well.
+    StreamOfNoTake,
+    /// A leader takes a rejection for the answer that confirms a read, and does not serve the
+    /// reads that it has just confirmed: the core as built before D-NNN. They wait for the next
+    /// success, for an entry to be applied, or for a later read under a lease. Where one server
+    /// of three is down and the other is being fed a snapshot, that one rejects every heartbeat
+    /// until the install has ended, and the reads wait for as long (#375).
+    // D-NNN: a leader serves the reads that a rejection has confirmed.
+    ConfirmedReadWaitsForSuccess,
+    /// The joint entry of a change waits for the fence of a server that arrives and for no
+    /// other: the core as built before D-NNN. The open fence of a voter that stays then needs a
+    /// majority of the new voters as well. Where too few of those count, the group stops for
+    /// good with every server up, though the voters before the change could have settled the
+    /// loss (#377).
+    // D-NNN: the joint entry waits for every open fence.
+    JointEntryBesideAnOpenFence,
+    /// A learner's round that is open goes on when an answer comes from another store than the
+    /// one that the leader heard before: the core as built before D-NNN. A late answer of a
+    /// store that is lost then ends the round, and the joint entry names a voter that holds
+    /// nothing (#377).
+    // D-NNN: a late answer of a lost store ends no round.
+    LostStoreEndsTheOpenRound,
 }
 
 impl Variant {
@@ -320,6 +347,10 @@ impl Variant {
         Variant::SilentServerKeepsItsLeader,
         Variant::LateTicksAfterMessages,
         Variant::AnswerToAnEarlierTermCounts,
+        Variant::StreamOfNoTake,
+        Variant::ConfirmedReadWaitsForSuccess,
+        Variant::JointEntryBesideAnOpenFence,
+        Variant::LostStoreEndsTheOpenRound,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -362,6 +393,10 @@ impl Variant {
             Variant::SilentServerKeepsItsLeader => 1 << 30,
             Variant::LateTicksAfterMessages => 1 << 31,
             Variant::AnswerToAnEarlierTermCounts => 1 << 32,
+            Variant::StreamOfNoTake => 1 << 33,
+            Variant::ConfirmedReadWaitsForSuccess => 1 << 34,
+            Variant::JointEntryBesideAnOpenFence => 1 << 35,
+            Variant::LostStoreEndsTheOpenRound => 1 << 36,
         }
     }
 }
@@ -559,6 +594,11 @@ pub struct RaftConfig {
     /// this. It is for check 13 of SHARD.md §8, which has to name such an entry.
     // D-216
     pub round_before_the_noop: bool,
+    /// Whether the host says where each server is that a change adds, or that nobody has a
+    /// record of it ([`Raft::tell_address`]). The joint entry waits for the word as it waits
+    /// for the server to catch up. Off where the servers know each other from the start.
+    // D-223: a configuration carries its voters' addresses.
+    pub host_tells_addresses: bool,
 }
 
 impl Default for RaftConfig {
@@ -578,6 +618,7 @@ impl Default for RaftConfig {
             range: crate::node::SINGLE_GROUP,
             joint_before_caught_up: false,
             round_before_the_noop: false,
+            host_tells_addresses: false,
         }
     }
 }
@@ -914,8 +955,8 @@ impl Guard {
 
 /// A membership change under way on the leader, before its joint entry exists
 /// (RAFT.md §1): the servers being added catch up as non-voting learners first
-/// (thesis §4.2.1). The state is leader-local and volatile: a leadership change or
-/// a step-down abandons the change, the operator sees no joint entry in the trace
+/// (thesis §4.2.1), and every fence that is open has to commit (D-NNN). The state is
+/// leader-local and volatile: a leadership change or a step-down abandons the change, the operator sees no joint entry in the trace
 /// and asks again. D-032: the catch-up phase is not replicated. All it leaves on the
 /// log is no-ops: the one the leader appends when it accepts the change, the learners'
 /// first round's target (D-196), and one for each catch-up that starts over (D-212);
@@ -926,6 +967,10 @@ struct Change {
     new_voters: Vec<ServerId>,
     /// The learners catching up, each with its round under way.
     learners: BTreeMap<ServerId, Learner>,
+    /// The addresses for the joint entry: those of the configuration in force, and those
+    /// that the host has said since ([`Raft::tell_address`]).
+    // D-223: a configuration carries its voters' addresses.
+    addresses: BTreeMap<ServerId, Bytes>,
 }
 
 /// One learner's catch-up (thesis §4.2.1), measured in the leader's ticks: a round
@@ -933,10 +978,10 @@ struct Change {
 /// than the minimum election timeout ends the catch-up. The first round's target is
 /// the no-op the leader appended when it accepted the change, and a later round's
 /// the leader's last index when that round started (D-196). An answer with the re-seeded
-/// mark takes back what the catch-up came to. The first success without it, once the fence
-/// is committed, starts the catch-up over, behind a new no-op (D-212). So the joint entry
-/// waits until a loss that the leader has heard of is settled, and the learner has been
-/// told so.
+/// mark takes back what the catch-up came to, and so does one from another store than the
+/// leader heard before (D-NNN). The first success without the mark, once the fence is
+/// committed, starts the catch-up over, behind a new no-op (D-212). So the joint entry waits
+/// until a loss that the leader has heard of is settled, and the learner has been told so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Learner {
     /// The tick the round under way started at.
@@ -950,11 +995,19 @@ struct Learner {
     /// The index an answer must acknowledge to end the round: the change's no-op
     /// for the first round, the leader's last index when it started for a later one
     /// (D-196). None while no round is under way: the learner answered with the re-seeded
-    /// mark, or from another store after it had caught up, and no success without the mark
-    /// has come since with the fence committed (D-212).
+    /// mark, or from another store than the leader heard before, and no success without the
+    /// mark has come since with the fence committed (D-212, D-NNN).
     target: Option<Index>,
+    /// The number of the last store that the leader heard the learner on (D-042); None before
+    /// the first. It stays while the learner says that it has no store.
+    // D-NNN: a late answer of a lost store ends no round.
+    store: Option<u64>,
     /// Whether a round finished within the minimum election timeout.
     caught_up: bool,
+    /// Whether the host has said where the server is, or that nobody has a record of it. True
+    /// from the start for a host that says nothing ([`RaftConfig::host_tells_addresses`]).
+    // D-223: a configuration carries its voters' addresses.
+    located: bool,
 }
 
 /// A membership change a leader has accepted and not proposed yet, as
@@ -1517,8 +1570,9 @@ impl Raft {
     /// it was asked for and the learners among them. `None` on a server that leads no such
     /// change: before one is accepted, on a follower, after a step-down, which abandons
     /// it, and from the joint entry's append on, where the configuration in force names
-    /// the new voters instead ([`Raft::membership`]). A change that only removes appends
-    /// its joint entry as it is accepted, so it is never here.
+    /// the new voters instead ([`Raft::membership`]). A change that only removes has no
+    /// learner. It is here only while a fence is open: otherwise its joint entry is appended
+    /// as it is accepted (D-NNN).
     ///
     /// Until that joint entry nothing in the log names a server the change adds, so
     /// whether a range is about to name a server takes both answers.
@@ -1530,6 +1584,45 @@ impl Raft {
             new_voters: &change.new_voters,
             learners: change.learners.keys().copied().collect(),
         })
+    }
+
+    /// The servers that the change in flight adds and that the host has said nothing of yet
+    /// ([`Raft::tell_address`]). The joint entry waits for each of them.
+    // D-223: a configuration carries its voters' addresses.
+    pub fn addresses_wanted(&self) -> impl Iterator<Item = ServerId> + '_ {
+        let learners = self.change.iter().flat_map(|change| &change.learners);
+        learners.filter_map(|(server, learner)| (!learner.located).then_some(*server))
+    }
+
+    /// Where `server`, which the change in flight adds, is. `None` says that nobody has a
+    /// record of it. The joint entry carries the address and so does `C_new`, and with them it
+    /// reaches every server that has the configuration.
+    ///
+    /// It appends nothing itself. The last word that a change waits for has each learner that
+    /// had caught up run one round more, from now to the leader's last index. The word may
+    /// have taken an hour, and a server that fell behind in it must not come into force
+    /// (thesis §4.2.1). One that kept up ends that round at its next answer, a heartbeat away,
+    /// and the joint entry goes out.
+    // D-223: a configuration carries its voters' addresses.
+    pub fn tell_address(&mut self, server: ServerId, address: Option<Bytes>) {
+        let (ticks, last) = (self.ticks, self.last_index());
+        let Some(change) = &mut self.change else {
+            return;
+        };
+        let Some(learner) = change.learners.get_mut(&server) else {
+            return;
+        };
+        let waited = !std::mem::replace(&mut learner.located, true);
+        if let Some(address) = address {
+            change.addresses.entry(server).or_insert(address);
+        }
+        if waited && change.learners.values().all(|l| l.located) {
+            for learner in change.learners.values_mut().filter(|l| l.caught_up) {
+                learner.caught_up = false;
+                learner.round_start = ticks;
+                learner.target = Some(last);
+            }
+        }
     }
 
     /// The configuration in force: the latest configuration entry in the log,
@@ -2506,9 +2599,8 @@ impl Raft {
     /// designation start over as they do when a leader takes office; the answer
     /// is then processed as usual and the normal probe walks back from its hint.
     /// A stream in flight is left to the snapshot task, which ends it either way.
-    /// A learner that had caught up was caught up on the store it lost, so its
-    /// catch-up starts over as well, even where the new store gives no mark: an older
-    /// leader may have told it (D-212). The first answer seen only records.
+    /// A learner's catch-up came to what it did on the store it lost, so it starts over as
+    /// well ([`Raft::is_on_another_store`]). The first answer seen only records.
     /// Returns whether progress was reset.
     /// [`Variant::IgnoreIncarnation`] records and never resets: the leader as
     /// built before this rule.
@@ -2518,8 +2610,8 @@ impl Raft {
         let Some(progress) = self.progress.get_mut(&from) else {
             return false;
         };
-        let changed = progress.incarnation.is_some_and(|seen| seen != incarnation);
-        progress.incarnation = Some(incarnation);
+        let before = progress.incarnation.replace(incarnation);
+        let changed = before.is_some_and(|seen| seen != incarnation);
         if changed {
             // PROPOSED(D-069): the next rise of `matched` is the first under this
             // incarnation, whether or not the progress itself is reset — the
@@ -2530,19 +2622,20 @@ impl Raft {
             // this one came with, if it is an AppendEntries answer, says it again.
             progress.echoed_zero = false;
         }
+        let other_store = self.is_on_another_store(from, before, incarnation);
         if !changed || self.config.variants.contains(Variant::IgnoreIncarnation) {
             return false;
         }
+        let Some(progress) = self.progress.get_mut(&from) else {
+            return false;
+        };
         progress.matched = 0;
         progress.next = last + 1;
         progress.inflight.clear();
         progress.probe = None;
         progress.needs_snapshot = false;
-        // D-212: where a change brings in several servers, one that has caught up may lose
-        // its store while the others have not. The leader before D-212 goes on.
-        if !self.config.variants.contains(Variant::ReseededCountsAtOnce)
-            && self.learner(from).is_some_and(|learner| learner.caught_up)
-        {
+        // D-212: the leader before it goes on.
+        if other_store && !self.config.variants.contains(Variant::ReseededCountsAtOnce) {
             self.take_back_catch_up(from);
         }
         self.trace(TraceEvent::RaftProgressReset {
@@ -2552,6 +2645,42 @@ impl Raft {
             incarnation,
         });
         true
+    }
+
+    /// Whether the answer of learner `from` with this store number takes back what its
+    /// catch-up came to, and records the store. `before` is the number of its answer before.
+    ///
+    /// What a store acknowledged says nothing of the next one, and an answer of a lost store
+    /// can come late, behind the next one's. Store numbers have no order (D-042), so the
+    /// leader cannot tell which of two stores is the later one. It takes the catch-up back at
+    /// each change, whether the round had ended or not. The first success after that starts
+    /// the catch-up over behind a new no-op, and only a store that is there still can
+    /// acknowledge that one. Where the late answer is that success, it ends no round.
+    ///
+    /// Number 0 says that the server has no store. Without the re-seeded mark, which takes the
+    /// catch-up back by itself, the server has lost none: a placeholder says it before its
+    /// first store, and one whose node has collected the replica of an earlier membership says
+    /// it (D-211). So the store that comes next is a first one and takes nothing back. The
+    /// store that was there before cannot come back, so an answer of it is late. A round that
+    /// has ended is taken back at the 0 itself, since the joint entry may go in at any moment.
+    // D-NNN: a late answer of a lost store ends no round.
+    fn is_on_another_store(&mut self, from: ServerId, before: Option<u64>, number: u64) -> bool {
+        let as_built = self
+            .config
+            .variants
+            .contains(Variant::LostStoreEndsTheOpenRound);
+        let Some(learner) = self.learner(from) else {
+            return false;
+        };
+        let last = match number {
+            0 => learner.store,
+            _ => learner.store.replace(number),
+        };
+        if learner.caught_up || as_built {
+            return learner.caught_up;
+        }
+        let had_none = before == Some(0);
+        number != 0 && last.is_some_and(|store| (store == number) == had_none)
     }
 
     /// Puts a fence behind the loss of `from`, which answered with the re-seeded mark: a
@@ -2797,7 +2926,8 @@ impl Raft {
     /// A membership change (RAFT.md §1, thesis §4.3). The servers to add catch up
     /// as learners first, behind a no-op of this term that the leader appends as it
     /// accepts the change and that is their first round's target (D-196); a change
-    /// that only removes proposes the joint entry at once. One change is in flight
+    /// that only removes proposes the joint entry at once, or once every open fence is
+    /// committed ([`Raft::propose_joint`]). One change is in flight
     /// at a time, the catch-up phase included: a request for different voters while
     /// one is under way, or while the latest configuration entry is uncommitted, is
     /// refused the way a proposal to a non-leader is; a request for the voters of
@@ -2865,7 +2995,12 @@ impl Raft {
             }
             // D-169: the early joint entry waits for no learner.
             if learners.is_empty() || self.config.joint_before_caught_up {
-                self.append_joint(target);
+                self.change = Some(Change {
+                    new_voters: target,
+                    learners: BTreeMap::new(),
+                    addresses: self.membership.addresses.clone(),
+                });
+                self.propose_joint();
             } else {
                 // D-196: the learners' first round runs to a no-op of this term,
                 // appended now, and not to the last index. Within this term only
@@ -2885,13 +3020,16 @@ impl Raft {
                             round_start: self.ticks,
                             from_index: 0,
                             target: Some(runs_to),
+                            store: None,
                             caught_up: false,
+                            located: !self.config.host_tells_addresses,
                         },
                     );
                 }
                 self.change = Some(Change {
                     new_voters: target,
                     learners: tracked,
+                    addresses: self.membership.addresses.clone(),
                 });
                 self.append_local(vec![Entry {
                     term: self.term,
@@ -2930,19 +3068,52 @@ impl Raft {
         }
     }
 
+    /// Proposes the joint entry of the change under way, unless something holds it back. It
+    /// waits for each learner to catch up, for the host's word where each is (D-223), and for
+    /// every open fence. Whichever of them ends last brings the entry in: a learner's answer
+    /// ([`Raft::note_learner_round`]), which the host's last word asks for once more
+    /// ([`Raft::tell_address`]), or the commit of a fence ([`Raft::maybe_commit`]).
+    ///
+    /// The entry brings the new voters in force, and a fence that is still open then needs a
+    /// majority of them too. Too few of them may count: the change can have fewer voters, or
+    /// a server that arrives can lose its store. Then the group stops for good with every
+    /// server up, though the voters in force could have settled the loss among themselves. So
+    /// they do that first. It holds nothing up that could have gone on: the joint entry needs a
+    /// majority of the same voters for its own commit.
+    // D-NNN: the joint entry waits for every open fence.
+    fn propose_joint(&mut self) {
+        let Some(change) = &self.change else {
+            return;
+        };
+        let beside = Variant::JointEntryBesideAnOpenFence;
+        if change.learners.values().all(|l| l.caught_up && l.located)
+            && (self.config.variants.contains(beside)
+                || self.progress.values().all(|progress| self.counts(progress)))
+        {
+            self.append_joint(change.new_voters.clone());
+        }
+    }
+
     /// Appends the joint entry `C_old,new` and replicates it: from here elections
     /// and commits need majorities of both voter sets, on this leader at once and
     /// on every server the entry reaches (thesis §4.3).
+    ///
+    /// The entry carries every address that this leader has of a voter of either set.
     fn append_joint(&mut self, new_voters: Vec<ServerId>) {
-        self.change = None;
+        // D-223: a configuration carries its voters' addresses.
+        let known = self.change.take().map_or_else(
+            || self.membership.addresses.clone(),
+            |change| change.addresses,
+        );
+        let joint = Configuration {
+            voters: self.membership.voters.clone(),
+            new_voters: Some(new_voters),
+            ..Configuration::default()
+        };
         let entry = Entry {
             term: self.term,
             index: self.last_index() + 1,
-            payload: Payload::Config(Configuration {
-                voters: self.membership.voters.clone(),
-                new_voters: Some(new_voters),
-                learners: Vec::new(),
-            }),
+            payload: Payload::Config(joint.with_addresses(&known)),
         };
         self.append_local(vec![entry]);
         for peer in self.replication_peers() {
@@ -2974,7 +3145,9 @@ impl Raft {
     /// first round, the leader's last index when it started for a later one — a round
     /// shorter than the minimum election timeout ends the catch-up, and a longer one
     /// starts the next from this answer's match to the leader's current last index.
-    /// Once every learner is caught up the joint entry is proposed.
+    /// Once every learner is caught up, the host has said where each is and no fence is open,
+    /// the joint entry is proposed ([`Raft::propose_joint`]). A wait for the host's word ends
+    /// in one round more ([`Raft::tell_address`]).
     ///
     /// The joint entry brings the new voters in force, and a fence that is open then needs
     /// a majority of them as well, which the learner is not in. Where a voter that stays is
@@ -3016,6 +3189,7 @@ impl Raft {
                     from_index: 0,
                     target: Some(last + 1),
                     caught_up: false,
+                    ..*learner
                 };
                 self.append_noop_for(from);
                 return;
@@ -3030,29 +3204,26 @@ impl Raft {
                     ticks: ticks - learner.round_start,
                     caught_up,
                 });
-                if caught_up {
-                    learner.caught_up = true;
-                } else {
+                learner.caught_up = caught_up;
+                learner.from_index = matched;
+                if !caught_up {
                     learner.round_start = ticks;
-                    learner.from_index = matched;
                     learner.target = Some(last);
                 }
             }
         }
-        let done = change.learners.values().all(|l| l.caught_up);
         if let Some(round) = round {
             self.trace(round);
         }
-        if done && let Some(target) = self.change.as_ref().map(|change| change.new_voters.clone()) {
-            self.append_joint(target);
-        }
+        self.propose_joint();
     }
 
     /// What a leader's advancing commit index obliges of a change (thesis §4.3):
     /// once the joint entry is committed, propose `C_new`; once `C_new` is
     /// committed and this leader is not in it, step down. Both run on whichever
     /// leader holds the configuration when its commit index gets there, so a
-    /// change survives the leader that started it.
+    /// change survives the leader that started it. So do the addresses of the voters,
+    /// which `C_new` takes from the joint entry.
     fn after_commit(&mut self) {
         if self.role != Role::Leader
             || self.membership_index == 0
@@ -3064,11 +3235,10 @@ impl Raft {
             let entry = Entry {
                 term: self.term,
                 index: self.last_index() + 1,
-                payload: Payload::Config(Configuration {
-                    voters: new,
-                    new_voters: None,
-                    learners: Vec::new(),
-                }),
+                // D-223: a configuration carries its voters' addresses.
+                payload: Payload::Config(
+                    Configuration::of(&new).with_addresses(&self.membership.addresses),
+                ),
             };
             self.append_local(vec![entry]);
             for peer in self.replication_peers() {
@@ -3693,7 +3863,9 @@ impl Raft {
     /// rejection moves `next` back to the hint and probes with one message at a
     /// time. While probing, only a rejection of the outstanding probe counts: the
     /// pipeline's other messages are rejected too, each carrying an older
-    /// `prev_index`, and acting on each would restart the probe as many times.
+    /// `prev_index`, and acting on each would restart the probe as many times. Any answer
+    /// says that this server was leader still, so the reads that it confirms are served
+    /// whichever of these it is.
     fn on_append_entries_response(&mut self, from: ServerId, ack: Ack) {
         if self.role != Role::Leader {
             return;
@@ -3823,6 +3995,14 @@ impl Raft {
             if prev_index == 0 {
                 progress.needs_snapshot = true;
             }
+            // D-NNN: before the answer to an older probe is left, which confirms a read too.
+            let waits = Variant::ConfirmedReadWaitsForSuccess;
+            if !self.config.variants.contains(waits) {
+                self.serve_reads();
+            }
+            let Some(progress) = self.progress.get_mut(&from) else {
+                return;
+            };
             if progress.probe.is_some_and(|probe| probe != prev_index) {
                 return;
             }
@@ -3840,7 +4020,8 @@ impl Raft {
     /// Advances the commit index as far as a majority holds the entries
     /// ([`Raft::commit_once`]). A commit that reaches the fence of a re-seeded follower
     /// makes that follower countable, and what it holds past the fence may be on a majority
-    /// now, so it is counted once more, for as long as a commit passes a fence.
+    /// now, so it is counted once more, for as long as a commit passes a fence. A change that
+    /// waited for that fence alone proposes its joint entry here (D-NNN).
     // D-212: a re-seeded follower counts behind a fence.
     fn maybe_commit(&mut self) {
         loop {
@@ -3854,6 +4035,7 @@ impl Raft {
             if self.role != Role::Leader || !self.progress.values().any(passed) {
                 return;
             }
+            self.propose_joint();
         }
     }
 
