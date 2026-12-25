@@ -285,7 +285,7 @@
 16	shard	0.4	seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken	5
 16	echo	0.1	a_busy_looping_task_fails_the_scenario_instead_of_hanging	6
 16	ranges	0.1	the_ranges_of_one_node_draw_their_own_election_timeouts	2
-# shard 17: 6500.4 cpu s
+# shard 17: 6563.1 cpu s
 17	node	2333.3	the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_no_placeholder_reset	4
 17	split	1755.2	a_placeholder_that_grants_votes_grants_one_on_every_seed_of_the_vote_shape	4
 17	raft	709.4	on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count	1
@@ -296,6 +296,7 @@
 17	shard	162.8	a_read_checked_only_at_receipt_is_caught_by_check_9_on_the_sharded_sweep	4
 17	left_out	124.1	a_left_out_server_that_counts_its_own_vote_breaks_election_safety	6
 17	collection	101.7	a_split_that_comes_again_makes_no_right_half_that_its_node_left	2
+17	ranges	62.7	a_voter_that_was_fed_while_it_ran_starts_again_with_what_the_install_wrote	5
 17	collection	39.9	a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica	2
 17	echo	31.7	every_seed_satisfies_the_invariants_and_the_sweep_exercises_the_disk_faults	5
 17	raft	6.6	the_nightlies_removed_catches_meet_the_sweeps_assertions	6
