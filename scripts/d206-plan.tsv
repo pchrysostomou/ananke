@@ -1,0 +1,4 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	shard	seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	shard	seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read	1000	100

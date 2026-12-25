@@ -181,6 +181,9 @@ enum End {
     Installed,
     /// The receiver installed it, and the store it opened lacks these keys of that state.
     KeysLost(Vec<String>),
+    /// The stream ended with a table that is not the one its manifest lists, and the
+    /// receiver refused it for the field that this names (D-233).
+    WrongTable(String),
     /// It was still going after [`ROUNDS`] chunks.
     Never,
 }
@@ -261,8 +264,12 @@ impl Receiver {
                 Fed::Done(opened(env, &self.dir).await)
             }
             Ok(Feed::Restart) => Fed::Over,
-            Err(_) => {
+            Err(error) => {
                 self.assembler.abandon().await;
+                let why = error.to_string();
+                if why.ends_with("differs from the manifest") {
+                    return Fed::Done(End::WrongTable(why));
+                }
                 Fed::Over
             }
         }
@@ -497,8 +504,9 @@ fn a_newer_takes_stream_installs_the_state_whatever_the_receiver_holds_of_an_old
 }
 
 /// No table of an older take stands in the installed store for the newer take's table of
-/// the same name. Where the stream does not say its take one can, and the store that the
-/// receiver installs lacks keys, with no check that sees it.
+/// the same name. Where the stream does not say its take the receiver ends with one, and
+/// only the comparison with the manifest's entry sees it. Before that comparison the store
+/// that it installed lacked keys (D-233).
 #[test]
 fn a_table_of_an_older_take_is_never_installed_for_the_newer_takes_table_of_its_name() {
     let correct = one_name_for_two_tables(Variants::correct());
@@ -508,8 +516,15 @@ fn a_table_of_an_older_take_is_never_installed_for_the_newer_takes_table_of_its_
         buggy.len(),
         "the same takes and the same places"
     );
-    let lost = |case: &&(End, String)| matches!(case.0, End::KeysLost(_));
-    assert!(buggy.iter().any(|case| lost(&case)), "no key is lost");
+    let count = |is: fn(&End) -> bool| buggy.iter().filter(|(end, _)| is(end)).count();
+    let wrong = count(|end| matches!(end, End::WrongTable(_)));
+    let lost = count(|end| matches!(end, End::KeysLost(_)));
+    println!(
+        "{wrong} wrong tables and {lost} stores without keys in {}",
+        buggy.len()
+    );
+    assert!(wrong > 0, "no table stands for another");
+    assert_eq!(lost, 0, "a wrong table was installed");
     assert!(failed(&correct).is_empty(), "{:?}", failed(&correct)[0]);
 }
 
@@ -565,29 +580,34 @@ async fn answer_to<S: Socket>(
 }
 
 /// Streams the take at `dir` to server 1 as a leader does, until server 1 says that it is
-/// installed or has given `most` answers. Whether it was installed.
+/// installed or has given `most` answers. Whether it was installed, and how often server 1
+/// asked for the stream from its first byte.
 async fn lead<S: Socket>(
     env: &SimEnv,
     sock: &S,
     dir: &Path,
     variants: Variants,
     most: usize,
-) -> bool {
+) -> (bool, usize) {
     let mut sender = stream(env, dir, variants).await;
+    let mut over = 0;
     for _ in 0..most {
         let chunk = sender.chunk(env, CHUNK).await.unwrap();
         let (status, take, file, offset) = answer_to(env, sock, &chunk).await;
         assert_eq!(take, sender.take, "{status:?} names the take of its chunk");
         match status {
-            SnapshotStatus::Installed => return true,
-            SnapshotStatus::Restart => sender.restart(),
+            SnapshotStatus::Installed => return (true, over),
+            SnapshotStatus::Restart => {
+                over += 1;
+                sender.restart();
+            }
             SnapshotStatus::More => {
                 sender.on_more(&file, offset);
             }
             other => panic!("{other:?} from a server with one stream"),
         }
     }
-    false
+    (false, over)
 }
 
 /// The directory of the real server.
@@ -708,10 +728,11 @@ fn spawn_peer(sim: &Sim, node: NodeId, id: u8, chunks: Arc<AtomicUsize>, answers
 /// A real server is fed by a leader that is written by hand: first as many chunks of an
 /// older take as `held` says, and then the whole stream of a newer one at the same index and
 /// term. The two hold one name for two tables, and the older table is not the shorter one.
-/// How the second stream ended, read from the store that the server left on its disk.
-fn a_real_server_is_fed(variants: Variants, held: fn(&[Message]) -> usize) -> End {
+/// How the second stream ended, read from the store that the server left on its disk, and how
+/// often the server asked for that stream from its first byte.
+fn a_real_server_is_fed(variants: Variants, held: fn(&[Message]) -> usize) -> (End, usize) {
     let (mut sim, server, leader) = a_real_server(variants, false);
-    let installed = on_node(&mut sim, leader, move |env| async move {
+    let (installed, over) = on_node(&mut sim, leader, move |env| async move {
         let sock = env.net().bind(addr(2)).await.unwrap();
         for more in 1..=10 {
             let dir = PathBuf::from(format!("/leader-{more}"));
@@ -723,7 +744,7 @@ fn a_real_server_is_fed(variants: Variants, held: fn(&[Message]) -> usize) -> En
                 .expect("the table of the memtables");
             if new.iter().any(|(name, other)| name == two && size >= other) {
                 let held = held(&chunks(&env, &first, variants).await);
-                let older = lead(&env, &sock, &first, variants, held).await;
+                let (older, _) = lead(&env, &sock, &first, variants, held).await;
                 assert!(!older, "{held} chunks are not the whole of it");
                 return lead(&env, &sock, &second, variants, ROUNDS).await;
             }
@@ -731,18 +752,21 @@ fn a_real_server_is_fed(variants: Variants, held: fn(&[Message]) -> usize) -> En
         unreachable!("in no pair the older table is as long as the newer one")
     });
     if !installed {
-        return End::Never;
+        return (End::Never, over);
     }
     sim.crash(server);
     sim.restart(server);
-    on_node(&mut sim, server, |env| async move {
+    let end = on_node(&mut sim, server, |env| async move {
         held_in(&env, Path::new(SERVER_DIR)).await
-    })
+    });
+    (end, over)
 }
 
 /// A real server that holds every table of an older take, one of them under the name of
-/// another table of the newer take, installs the newer take whole. Without the take in the
-/// stream it keeps its own table and says that it installed a store without the keys.
+/// another table of the newer take, installs the newer take whole and at once. Without the
+/// take in the stream it keeps its own table. The comparison of a table with its entry
+/// refuses that at the stream's end, so the server asks for the whole stream again. Before
+/// the comparison it said that it installed a store, which lacked the eight user keys (D-233).
 // D-226: a stream is known by its take as well.
 #[test]
 fn a_real_server_that_holds_an_older_takes_tables_installs_the_newer_take_whole() {
@@ -753,13 +777,13 @@ fn a_real_server_that_holds_an_older_takes_tables_installs_the_newer_take_whole(
     };
     assert_eq!(
         a_real_server_is_fed(Variants::correct(), tables),
-        End::Installed
+        (End::Installed, 0)
     );
-    let before = a_real_server_is_fed(Variant::StreamOfNoTake.into(), tables);
-    let End::KeysLost(lost) = &before else {
-        panic!("the server of before installs a store that lacks keys, not {before:?}");
-    };
-    assert_eq!(lost.len(), 8, "every user key is lost: {lost:?}");
+    assert_eq!(
+        a_real_server_is_fed(Variant::StreamOfNoTake.into(), tables),
+        (End::Installed, 1),
+        "the wrong table was refused once"
+    );
 }
 
 /// A real server that holds a part of a table of an older take, whose name the newer take
@@ -774,11 +798,11 @@ fn a_real_server_that_holds_a_part_of_a_table_that_left_installs_the_newer_take(
         whole.expect("a table of more than one chunk") + 1
     };
     assert_eq!(
-        a_real_server_is_fed(Variants::correct(), a_part),
+        a_real_server_is_fed(Variants::correct(), a_part).0,
         End::Installed
     );
     assert_eq!(
-        a_real_server_is_fed(Variant::StreamOfNoTake.into(), a_part),
+        a_real_server_is_fed(Variant::StreamOfNoTake.into(), a_part).0,
         End::Never
     );
 }
