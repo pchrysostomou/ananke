@@ -16,10 +16,9 @@ use ananke_raft::apply::user_key;
 
 use super::*;
 
-/// The first key of the right half.
-const CUT: &[u8] = b"k5";
-/// A key of the right half, written before X's checkpoint.
-const RIGHT_KEY: &[u8] = b"k7";
+/// The first key of the right half, and one that it holds: X's large value, which is written
+/// before X's checkpoint ([`compact_first_range`]).
+const CUT: &[u8] = b"k1";
 
 /// One run in which node 4 applies X's split as a learner.
 pub struct ReplayedSplit {
@@ -87,7 +86,7 @@ impl ReplayedSplit {
                     index,
                     key: Some(key),
                     ..
-                } if *key == user_key(RIGHT_KEY) => Some(*index),
+                } if *key == user_key(CUT) => Some(*index),
                 _ => None,
             })
             .ok_or_else(|| lost("no write of a right half's key"))?;
@@ -167,15 +166,6 @@ impl ReplayedSplit {
 #[must_use]
 pub fn replay_a_split(seed: u64, variants: RangeVariants) -> ReplayedSplit {
     let mut cluster = ready_cluster(seed, variants);
-    let put = Command::Put {
-        key: Bytes::from_static(RIGHT_KEY),
-        value: Bytes::from_static(b"right"),
-    };
-    assert_eq!(
-        cluster.call(FIRST_RANGE, put),
-        Reply::Outcome(Outcome::Done),
-        "seed {seed}: the right half's key"
-    );
     // The checkpoint goes first and the split next to it, so that the split and the learner's
     // no-op are in the log behind the checkpoint that node 4 is fed.
     compact_first_range(&mut cluster);
