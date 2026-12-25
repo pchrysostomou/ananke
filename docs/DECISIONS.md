@@ -36296,7 +36296,8 @@ rule, 20 plants, and the same tests catch them
 - **The right range of a merge.** Once a merge has ended R, no leader of R is left to tell a node that still has a
   replica of it. Stage E needs a second proof (SHARD.md §12).
 - **A removal that a crash cuts from the trace** (above), and an install of R that puts it back and is cut.
-- **`GcBeforeRemovalCommitted`** and shape (b) of the moves are not built (#47).
+- **`GcBeforeRemovalCommitted`** and shape (b) of the moves are not built (#47). D-NNN built both since. #47,
+  which is to carry the variant to a client, stays open.
 - **No sweep has a collection beside a crash.** The sharded sweep draws no move, and the membership scenario crashes
   no node.
 
@@ -43911,6 +43912,126 @@ two schedules each:
 Replay with `cargo test --profile sweep -p ananke-sim --all-features --test ranges -- a_range_that_comes_back
 a_node_that_starts_again a_later_start a_second_loss` and `cargo test --profile sweep -p ananke-sim
 --all-features --test reseed`.
+
+---
+
+## D-NNN — A leader that is cut off with its own removal uncommitted keeps its replica until it is told: `GcBeforeRemovalCommitted`, and shape (b) of `sim/move.rs` (SHARD.md §7, §10, §12; Stage D; follows D-166, D-167 and D-211; decided under the owner's delegation)
+
+**Question.** A move replaces one voter of a range X. X's leader first writes a joint configuration into the
+log, which has the old voters and the new ones. When that has committed, the leader appends the last one, which
+names the new voters alone. A node that this last one leaves out is to delete its replica of X. When may it? Not
+when the entry stands in its log. An entry that has not committed can still be replaced, and then the node is a
+voter as before. The others may count on what its replica acknowledged. So the node waits for proof: a leader's
+answer with a descriptor that leaves it out (D-166). A descriptor is what a replica states of its range, its span
+and its voters, and it changes only where a committed configuration is applied.
+
+SHARD.md §12 lists a broken node that does not wait, `GcBeforeRemovalCommitted`, and a run that shows the harm,
+shape (b) of `sim/move.rs`. Neither was built. So nothing showed that check 14 sees such a deletion. Check 14 is
+the check that every deletion rests on evidence.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The broken node
+
+Bit 22 of the range layer's set, one of §10's. When a step of the replica has made a configuration durable that
+leaves the node out, and the replica's own descriptor still names the node, the node deletes the replica. It asks
+nobody. Everything else is as on the correct node. The replica's core is held, the apply queue drains, no other
+range has a key of the span, the mark is durable first, and the deletion is one switch of the manifest (D-167).
+
+- **The mark** is what a node keeps of a replica that it deleted, so that the range comes back to it no older
+  than it left (D-211). It has the generation of the answer, and here there is none. The broken node keeps the
+  generation of its own descriptor. A later one has not come into force, and with a later one the node could
+  never take the range back from the leader that still counts it as a voter. §9 describes just that return.
+- **A learner is left alone.** A node that is being added has a descriptor that leaves it out from its first
+  snapshot on. That is no removal, so the broken node must not take it for one.
+
+What a deletion rests on is now a type, `Collection`: a leader's answer, or an appended configuration. The
+questions that the correct node asks before a deletion stand in one place, `Task::may_delete`, which is asked
+twice, before the mark and after it. They were written out twice before. Nothing else changes for a correct node,
+and no trace of it moves.
+
+### Shape (b)
+
+`sim/move/superseded.rs`. X has the voters 1, 2 and 3, node 3 leads it, and X moves from node 3 to node 4.
+
+1. The driver looks after every step of the simulation. When node 3 has traced the configuration [1, 2, 4], which
+   it does when that entry is on its disk, it is cut off from the other three servers, at the same instant. What
+   it had sent is lost with the links. So nobody else has the entry.
+2. The others are still in the joint configuration. They elect a leader. It puts an entry of its own in that
+   place, which commits, and then ends the move.
+3. The cut lasts 2.5 s. That is half a second longer than the silence after which a node asks whether it is out,
+   ten maximum election timeouts. Then the network heals, and the run goes on for another 2.5 s.
+
+**Read off the trace on each seed**, or the run says which part was missing: the entry on node 3's disk at the
+instant of the cut, and on no other server's disk in the whole run; all six directed links cut; no commit of it by
+node 3; and an entry in that place which another server committed, of a later term that another node led. *Any*
+later leader's will do. The first one can lose its office before its entry commits, and a correct run would then
+fail for no fault.
+
+**The correct node** asks in the cut whether it is out, on every seed. Nobody hears it. It keeps its replica,
+though its log leaves it out. After the heal it asks again, and deletes the replica once, after some replica of X
+has applied a descriptor that leaves it out. An applied entry has committed, so a majority had it. Every check of a
+run with moves passes to the run's end (`invariants::all_for_moves`), and every Raft check of a group whose voters
+change. That the question was asked in the cut is asserted, since a node that never asks would keep its replica
+too and show nothing. The first draft of this shape stopped one second after the cut, and passed on a tree that
+never deletes anything.
+
+**`GcBeforeRemovalCommitted`** deletes the replica once, in the cut, and check 14 says so in the words that it had:
+"node 3 removed range 2 at generation 1 as collected without its preceding evidence". Check 14 asks for a stated
+descriptor that leaves the node out first, and for the leader's answer second. If another replica had applied the
+change before the deletion, it would name the missing answer instead. So the time between the two is what makes
+the words sure, and the test prints the smallest.
+
+Check 23 says a word too: what the node keeps is no answer's (its second clause). The verdict of the run is check
+14's, which is asked first. No other check of the range layer says anything, and no Raft check: the others never
+hear of node 3 again, and have no need of it.
+
+@FIGURES@
+
+The variant is caught on every seed, so its arm runs a tenth of the tier, and at least twenty seeds (D-061). Each
+arm also compares every check that is fed the run in pieces with one folded over the whole, at eight prefixes, on
+the tier's first seeds. That is §12's comparison of check 14 against this variant. The shape is in the test that a
+seed gives the same trace alone and inside the parallel driver (`sim/tests/parallel.rs`).
+
+### Not chosen
+
+- **No mark for the broken node.** It would break D-211's rule as well as §7's, and a restart would put the
+  range back from its configuration.
+- **A condition that the entry has not committed yet.** The rule that is broken is that the node goes by its log.
+  In shape (b) the entry never commits.
+
+### What holds each rule
+
+@PLANTS@
+
+### SHARD.md
+
+It is the owner's text, edited under the same delegation. Each edit:
+
+- **§10, `sim/move.rs`.** (b) was: "X's leader cut off with `C_new` appended on node 3 and not committed, and a new
+  leader elected without it, as the membership scenario's partition phase is built (sim/membership.rs:565-614)". It
+  is the shape as above, with what it asserts on each seed.
+- **§10, the row of `GcBeforeRemovalCommitted`.** "the variant collects when the replica appends `C_new`" is "when
+  the replica has made `C_new` durable". The check was "check 14", and is "check 14 at the removal, and check 23's
+  second clause, since what the node keeps is no answer's".
+- **§12, the exit criteria.** After "were in place," now follows: "in (b) node 3's `C_new` was replaced and node 3
+  asked in the cut whether it is out,".
+- **§12, the variants.** "caught by check 14" is "caught by check 14, and by check 23's clause on what a node keeps".
+
+### Not covered
+
+- **The harm to a client.** What the deleted replica had acknowledged is gone, and a client can lose a write by it
+  only if the node is fed an older state and then helps to elect a leader without that write. No scenario builds
+  that ([#47](https://github.com/pchrysostomou/ananke/issues/47)).
+- **A follower that has the entry.** The variant would delete there too. Shape (b) has a leader, since a leader is
+  the one node that is sure to have the entry alone.
+- **A removal that is taken back.** Here the later leader ends the same move, so node 3 is out in the end. A run in
+  which the range keeps node 3 needs a leader that never had the joint entry, and that entry had committed here.
+
+Replay with `cargo test --profile sweep -p ananke-sim --all-features --test node --
+a_leader_cut_off_with_its_own_removal --nocapture` and `cargo test -p ananke-shard --lib --
+a_host_collects_on_a_durable_append`.
 
 ---
 

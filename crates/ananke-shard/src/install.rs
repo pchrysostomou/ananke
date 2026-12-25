@@ -4514,7 +4514,10 @@ pub(crate) mod tests {
                             last_contact,
                         },
                     };
-                    let collected = task.collect(proof).await.expect("the engine stays up");
+                    let collected = task
+                        .collect(Collection::Proven(proof))
+                        .await
+                        .expect("the engine stays up");
                     assert_eq!(collected, collects, "{what}");
                     let kept = (!collects).then_some(held);
                     assert_eq!(lock(&task.descriptors).get(&R2), kept.as_ref(), "{what}");
@@ -4615,7 +4618,11 @@ pub(crate) mod tests {
             let ((answered, stands, left, staged), trace) = on_a_node(move |env| async move {
                 let (mut task, follower, proof, held) = out_at_four(&env, promised).await;
                 task.range_variants = variants;
-                assert!(task.collect(proof).await.expect("the engine stays up"));
+                assert!(
+                    task.collect(Collection::Proven(proof))
+                        .await
+                        .expect("the engine stays up")
+                );
                 let left: Vec<PathBuf> = env
                     .fs()
                     .read_dir(Path::new("/"))
@@ -4928,7 +4935,7 @@ pub(crate) mod tests {
                 task.range_variants = variants;
                 *lock(&ready) = true;
                 env.clock().sleep(Duration::from_millis(5)).await;
-                let _ = task.collect(proof).await;
+                let _ = task.collect(Collection::Proven(proof)).await;
                 std::future::pending::<()>().await;
             }
         });
@@ -5046,7 +5053,10 @@ pub(crate) mod tests {
                     task.base_dir = PathBuf::from("/gone/n1");
                 }
                 let started = env.clock().now();
-                let first = task.collect(proof.clone()).await.expect("the engine is up");
+                let first = task
+                    .collect(Collection::Proven(proof.clone()))
+                    .await
+                    .expect("the engine is up");
                 task.base_dir = base;
                 let between = lock(&heard).is_some_and(|at| at > started);
                 let holds = |task: &Task<ananke_env::sim::SimEnv>| {
@@ -5067,7 +5077,10 @@ pub(crate) mod tests {
                 if let (Meanwhile::ALeaderIsHeard, Some(at)) = (meanwhile, *lock(&heard)) {
                     later.candidate.last_contact = at;
                 }
-                let second = task.collect(later).await.expect("the engine is up");
+                let second = task
+                    .collect(Collection::Proven(later))
+                    .await
+                    .expect("the engine is up");
                 let names = env.fs().read_dir(Path::new("/")).await.expect("a listing");
                 let marks: Vec<String> = names
                     .iter()
@@ -5877,7 +5890,11 @@ pub(crate) mod tests {
             };
             let removed = lock(&task.stores)[&R2].clone();
             take(&removed, 40).await;
-            assert!(task.collect(proof).await.expect("the engine stays up"));
+            assert!(
+                task.collect(Collection::Proven(proof))
+                    .await
+                    .expect("the engine stays up")
+            );
             let back = RangeDescriptor {
                 generation: 4,
                 ..held
@@ -7547,7 +7564,10 @@ pub(crate) mod tests {
                     }
                 });
                 env.clock().sleep(Duration::from_millis(15)).await;
-                let collected = task.collect(proof).await.expect("the engine stays up");
+                let collected = task
+                    .collect(Collection::Proven(proof))
+                    .await
+                    .expect("the engine stays up");
                 while lock(&took).is_none() {
                     env.clock().sleep(Duration::from_millis(1)).await;
                 }
@@ -7873,7 +7893,10 @@ pub(crate) mod tests {
                         *lock(&took) = Some(applied);
                     }
                 });
-                let collected = task.collect(proof).await.expect("the engine stays up");
+                let collected = task
+                    .collect(Collection::Proven(proof))
+                    .await
+                    .expect("the engine stays up");
                 let waited = *lock(&began) == Some(true) && lock(&took).is_none();
                 while lock(&took).is_none() {
                     env.clock().sleep(Duration::from_millis(1)).await;

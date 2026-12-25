@@ -11298,7 +11298,7 @@ fn the_removal_first_move_is_caught(seed: u64, compare: bool) -> Result<(usize, 
         compare_moves_folds(
             system,
             (seed, &run.records),
-            Some((Fold::ReplicationFactor, &words)),
+            Some((Fold::ReplicationFactor, &words[..])),
         )?;
     }
     run.incoming_traffic()
