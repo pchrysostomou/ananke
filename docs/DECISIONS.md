@@ -42954,22 +42954,24 @@ M2 proposes the rest of section 6's additions, with its model. Seven things must
   range's leader gave it, its voters leave the node out, and it covers the replica's start key at a higher
   generation than the replica's own. Without the last part a descriptor of any other range would do. And no
   replica of L on the same node may still need it: one that has data and has not applied `h` yet, or is still
-  `Merging` in that attempt. M2's model found this fourth part. L is split at `k` after the merge, and the new
-  right half moves off a node whose L has not come to `m` yet. Its leader's answer has the first three parts.
-  If the node then deleted R, its L would come to `m`, find no R and stand still, though no disk was lost.
-  If one more of L's voters then failed for good, L would have no leader any more.
+  `Merging` in that attempt. An R that is not frozen names no L and no `h`, and L's apply could not use it as it
+  stands, so there the first three parts are the proof. M2's model found this fourth part. L is split at `k`
+  after the merge, and the new right half moves off a node whose L has not come to `m` yet. Its leader's answer
+  has the first three parts. If the node then deleted R, its L would come to `m`, find no R and stand still,
+  though no disk was lost. If one more of L's voters then failed for good, L would have no leader any more.
 - *A server that joins after a merge.* It counts as caught up only once it has applied the last merge that L's
-  leader has applied. The merge's batch keeps that merge's index in L's table, since a leader can restart. The
-  leader learns what the server has applied as the coordinator learns it of R's replicas. M2's model found the
-  order that needs this. A change of L begins to feed node 4 and comes to nothing, because the leader loses
-  office. Node 4 keeps its replica of L, and it has none of R. L merges R, and nobody asks node 4, which is no
-  voter. Then the same change is asked for again. Node 4 gets the rest of the log, and D-029's round counts the
-  log that a server has and not what it has applied. So node 4 becomes a voter. But without R it stops at the
-  merge, and it grants no vote until it gets a snapshot. If one of the other two voters then fails for good,
-  nobody can lead L any more, and so nobody can send that snapshot, though no disk was lost. *Not chosen:* to take
-  a change only once the new server has said that it holds no replica of L. That would put a question in front of
-  every change of every range. This rule changes nothing for a range that has never merged. *What holds it:* the
-  model with the rule and without it. Check 13 asks it on every run (M3b), and M8b brings the rule.
+  leader has applied, or has installed a snapshot from at or above it. The merge's batch keeps that merge's
+  index in L's table, since a leader can restart, and a snapshot of L takes it along with that table. The leader
+  learns what the server has applied as the coordinator learns it of R's replicas. M2's model found the order
+  that needs this. A change of L begins to feed node 4 and comes to nothing, because the leader loses office.
+  Node 4 keeps its replica of L, and it has none of R. L merges R, and nobody asks node 4, which is no voter.
+  Then the same change is asked for again. Node 4 gets the rest of the log, and D-029's round counts the log
+  that a server has and not what it has applied. So node 4 becomes a voter. But without R it stops at the merge,
+  and it grants no vote until it gets a snapshot. If one of the other two voters then fails for good, nobody can
+  lead L any more, and so nobody can send that snapshot, though no disk was lost. *Not chosen:* to take a change
+  only once the new server has said that it holds no replica of L. That would put a question in front of every
+  change of every range. This rule changes nothing for a range that has never merged. *What holds it:* the model
+  with the rule and without it. Check 13 asks it on every run (M3b), and M8b brings the rule.
 - *An R that the merge left behind.* L can be split again after the merge, at `k` or below it. A node that was
   cut off meanwhile keeps its frozen R, which overlaps the new right half, and would refuse that range's
   snapshots for good. So a snapshot of any other range that holds R's start key at a higher generation
@@ -43038,9 +43040,10 @@ majority has answered.
   cannot apply a merge answers as a placeholder does. If it is on a re-seeded node, it says so too, until it has
   been told that the loss is settled, by D-212's own rule (M8b). If its node lost nothing, it does not: that is a
   server which joins after a merge (point 6).
-- **A replica with no descriptor on disk** (D-138). A re-seeded replica of a range that the configuration
-  names has none until an entry writes one. It replays its log from the first entry, and a split starts from
-  the configured descriptor there. Each of the merge's entries must do the same (M4).
+- **A replica with no descriptor on disk** (D-138). The correct node has none any more (D-225): a re-seeded node
+  gets every user range by a snapshot, and that brings the descriptor. Only the node before that entry, on which
+  some pinned seeds run, replays a user range without one. So the merge's entries need no rule for it (M4). But
+  a merge widens L's claim by an entry of its log, and D-225 asks that D-214 be read again for that (M2, M7).
 - **What a node answers as a range ends there** (D-195). A node that has a range's descriptor or its store and
   no core for it answers that there is no leader, and the client asks it again. So where R ends, both leave
   the node's tables before its core or with it (M7).
@@ -43097,7 +43100,8 @@ holds no wait, and D-191 says what a node does then.
   scenario does it now, and the reason stands there.
 - **§7.** A paragraph on ranges that are merging or frozen is new, before "At most four moves". Of the catch-up
   stood that "a move adds no applied-index or install gate to it". A range that has merged another one has such a
-  gate now, for that merge alone. Q28 says so too, and check 13 (§8) asks it from Stage E on.
+  gate now, for that merge alone. Q28 says so too, and check 13 (§8) asks it from Stage E on. Step 1 says now
+  that a change which came to nothing can have left a replica, and step 5 and Q27 name the second proof.
 - **§11 and §12.** `sim/scale.rs` stands with the new scenarios, in what the stage builds and in the table of the
   stages. The assertion on the gate stands with the folds. The operator's request and the read have their
   names in §11.
@@ -43112,10 +43116,11 @@ holds no wait, and D-191 says what a node does then.
 - **§12, every stage's exit.** It was "One scenario is excepted by name". They are two.
 - **§12, Stage E.** The entry criterion was "Stage D's exit. Question 1 approved." Point 1's exception stands there
   now. Question 1 was "If the node cannot set it, (e) cannot be built as written". It is answered. What the
-  stage builds has the gate now, R's leader that asks after every bound, the second exception to the overlap
-  rule, and the mark raised to *never* before each of the four switches. The exit line of (e) was "node 1
-  appended `MergeAbort` above `m` and applied `m` as a merge". It has the three runs. Of the re-add window
-  stood "this reading of Q26 is put to the owner with the plan". It is settled.
+  stage builds has the gate now, the server that joins after a merge with check 13's question about it, R's
+  leader that asks after every bound, the second exception to the overlap rule, and the mark raised to *never*
+  before each of the four switches. The exit line of (e) was "node 1 appended `MergeAbort` above `m` and applied
+  `m` as a merge". It has the three runs. Of the re-add window stood "this reading of Q26 is put to the owner
+  with the plan". It is settled.
 - **§13, Q24.** It was "the rebalancer makes replica sets equal before a merge". It is "the operator or the
   scenario", and the gate is there too. "Shape (e)'s wait bound stays Stage E's question 1" now says that
   D-191 and this entry answer it. Q24 and Q27 also have the rules of point 6 on how R is read, on who asks
@@ -43359,11 +43364,11 @@ one, so a difference between the two says little.
 shows something rare. D-222 pins seed 4088 of the third sweep, where the network lost the only write
 that range 2 was asked for after the heal. That run has moved with the others. Now the range is
 asked for 13 writes after the heal, and each reaches a server
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51806245220)). No other seed was found
-that shows the case: in 100,000 runs, all the uniform ones of seeds 0 to 199,999, each range that
-was asked for a write after the heal completed one
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51827137276)). On `main` before this
-entry the same search finds seed 4088
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51806245220), a gate that is red for
+this test alone and was then stopped). No other seed was found that shows the case: in 100,000 runs,
+all the uniform ones of seeds 0 to 199,999, each range that was asked for a write after the heal
+completed one ([run](https://github.com/pchrysostomou/ananke/actions/runs/51827137276)). On `main`
+before this entry the same search finds seed 4088
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51828277664)). So the test
 `seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal` runs the seed with
 `EntryLeavesOutAddresses`, which is the server before this entry, and asks what it asked before. The
@@ -43530,7 +43535,7 @@ judged at once. So each of them could fail a correct run:
 Three other checks are safe as built. Check 22 reads only records of the server that accepted the
 change, in its own term. Check 14 reads the configuration and the descriptor that a start states,
 and check 21 the incarnation. Neither asks check 7's map for a value that nobody has traced. Checks
-8, 15, 17, 20, 23 and 24 are not given that map at all. Check
+8, 15, 17, 20 and 23 to 25 are not given that map at all. Check
 11 is not built yet. It will read the first traces of three events, and it needs the same wait.
 
 ### The rule
