@@ -795,9 +795,10 @@ fn most_open_at_once(ops: &[&ananke_sim::lin::Op]) -> usize {
 /// of either run has even eight operations open at once now. So both seeds run as they were
 /// found ([`raft_as_found`]), where each window is asserted, and the window is asserted absent
 /// from the server as it stands. Beside them stands seed 594, whose run on the server as it
-/// stands has a window: 359 operations on `"k1"`, 178 of them gets, 15 open at once. It and
-/// seed 317 are the two of seeds 0..1000 that do. (Seed 954 stood there until D-231, which serves
-/// reads earlier. The window is as rare as before: two of a thousand then, 954 and 747.)
+/// stands has a window: 359 operations on `"k1"`, 178 of them gets, 15 open at once. It is the
+/// wider of the two of seeds 0..1000 that do, and seed 317's has 13. (Seed 954 stood there until
+/// D-231, which serves reads earlier. The window is as rare as before: two of a thousand then,
+/// 954 and 747.)
 // D-221: the two seeds as they were found, and one that has the window as things stand.
 // D-231: that one is seed 594.
 #[test]
@@ -1556,7 +1557,8 @@ fn refused_on_its_marker_after_a_loss(report: &raft::Report, server: u64, mark: 
 ///
 /// Seed 5 held this pin until D-231 moved its run: no store is refused on it now. The first of
 /// seeds 0..1000 that reaches it is seed 10, on the same server. 60 of them do, where 50 did. The
-/// 62 of D-221 had some whose marker could not be read. The test asks for the loss itself now.
+/// words that this test looked for until then fit a marker that cannot be read as well
+/// ([`marker_says`]). It asks for the mark of the loss itself now.
 // D-221: the durable mark, pinned on a seed that reaches it.
 // D-231: that seed is 10.
 #[test]
@@ -3286,10 +3288,12 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
     // 5 % rule rather than the coin-flip it was, and only the gate's twenty still
     // needs the pin. **Where the assertion sits is the owner's** (D-056): it stays at
     // the thousand-seed tier until the owner moves it, and this note records that the
-    // reason for putting it there has gone rather than moving it. Since D-231 it is 76 of
-    // the first thousand, the first at seed 0, and still every one the oracle's. Seed 21's
-    // pin holds the second first rise of a refused follower's match at every tier, and seed
-    // 102's holds the catch by state machine safety, on seed 3905.
+    // reason for putting it there has gone rather than moving it. Since D-231 it is 78 of
+    // the first thousand, the first at seed 0. 76 of them are the oracle's. On seeds 278 and
+    // 337 commit majority catches it: the leader counts a store that was built after the
+    // server's first was lost. None is state machine safety's. Seed 21's pin holds the second
+    // first rise of a refused follower's match at every tier, and seed 102's holds the catch
+    // by state machine safety, on seed 3905.
     if released_seeds() >= 1000 {
         assert!(!caught.is_empty(), "RefusalNotDurable was never caught");
     }
@@ -3311,8 +3315,8 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
 /// Since D-231 server 2 refuses its store on it again, twice, each time for a damaged log. No
 /// recovery loses state, so the variant has nothing to forget, and the fold is quiet for that
 /// reason. The shape stands on seed 0, with server 2 as well. (Seed 59 held it from D-221 to
-/// D-231.) The variant is caught on 76 of seeds 0..1000, each time by this fold and because the
-/// refusal is read; it was 62, on 59 of them by this fold.
+/// D-231.) The variant is caught on 78 of seeds 0..1000, on 76 of them by this fold and because
+/// the refusal is read. It was 62, on 59 of them by this fold.
 // D-221: seed 21 as it was found.
 // D-231: seed 0 on the server as it stands.
 #[test]
