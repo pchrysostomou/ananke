@@ -1,149 +1,152 @@
-//! A placeholder's rejection where the node holds no route to the leader it answers
-//! (SHARD.md §5, D-180).
+//! An answer that this node has no route for (SHARD.md §5; D-180, D-230).
 //!
-//! A Raft message that the `raft` task sends goes to a server id, through the per-peer
-//! [`Outbox`](crate::outbox::Outbox), to the address configuration names or the one range
-//! 0 registered (§2, Q8; D-159). A node can be reached by a leader it holds neither for:
-//! it restarted or lost its store while range 0 had no leader to answer its lookup, or it
-//! is cut off from every replica of range 0. Its placeholder's rejection would then be
-//! dropped, and the leader would count the silent node able to confirm reads it never can
-//! (D-129). So the rejection goes back to the transport sender of the frame that carried
-//! the AppendEntries, the address `recv` gave that frame (D-015).
+//! A Raft message goes to a server id: through the per-peer [`Outbox`](crate::outbox::Outbox)
+//! or in a frame of the `snapshot` task, to the address that this node's configuration file, a
+//! configuration of a range on this node or range 0 gives (§2, Q8; §7; D-159, D-223). A server
+//! can ask this node something while the node has none of the three: the node was away while
+//! the server joined the range, or it holds nothing of the range, or range 0 has no leader to
+//! ask. Then the answer goes back to the transport sender of the frame that brought the
+//! request, the address that `recv` gave that frame (D-015).
 //!
-//! That path is gated on what the message says, and not on who asked for it. [`Returns`]
-//! builds every frame that takes it, and holds only [`Rejection`]s. A [`Rejection`] comes
-//! from [`Taken::rejection`] alone, which refuses every message but a placeholder's one
-//! answer to the append it is about. So an acknowledgement, a vote and a chunk answer
-//! never go this way, whatever built them: a leader would count as able a replica it
-//! cannot hear from.
+//! [`Asked`] is the request as far as its one answer must fit it. An output that is no answer
+//! to it never gets the address, so a request of this node's own cannot go this way. The
+//! address goes with the answer and with nothing else: no map holds it, and no later send
+//! finds it.
 //!
-//! [`Returns`] is one round's. Nothing in it is kept or sent again, and nothing is learned
-//! from it: the address is read once, off the frame being answered.
+//! **The frame says whom it is for** ([`Builder::for_one`]). A route is the address of one
+//! server: a file names it so, and range 0 gives no address to two. The sender of a frame has
+//! no such promise. Another server can be reached at the same address, or have it after the
+//! one that asked. An answer names the server it is from and not the one it is for, and a vote
+//! that a second candidate of the term took for its own would count twice. So a server drops a
+//! returned frame that is not for it.
 // D-180
+// D-230: an answer without a route goes back to its request's sender.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use ananke_env::TraceEvent;
-use ananke_raft::{Frame, Index, Message, ServerId, Term};
+use ananke_raft::{Frame, Message, ServerId};
 use bytes::Bytes;
 
 use crate::frame::Builder;
 use crate::range::RangeId;
 
-/// An AppendEntries this node took off its socket, as far as its one rejection must match
-/// it.
-///
-/// It is not `Clone`, and [`rejection`](Self::rejection) consumes it, so that one append
-/// sends back one rejection.
-#[derive(Debug)]
-pub(crate) struct Taken {
-    /// The transport sender of the frame that carried it (D-015).
-    sender: SocketAddr,
-    /// The leader the Raft frame named.
-    leader: ServerId,
-    range: RangeId,
-    term: Term,
-    prev_index: Index,
+/// What a request asks, as far as its answer's kind follows from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    PreVote,
+    Vote,
+    Append,
+    Chunk,
 }
 
-impl Taken {
-    /// What `message` asks, if it is an AppendEntries and came in a frame from `sender`.
-    /// A message with no such sender did not come off the socket in this round, and
-    /// draws nothing that could go back.
-    pub(crate) fn append(
-        range: RangeId,
-        leader: ServerId,
+/// A request that this node took off its socket, as far as its one answer must fit it.
+///
+/// It is not `Clone`: whoever sends the answer takes it, so that one request sends back one
+/// answer.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    /// The transport sender of the frame that carried it (D-015).
+    pub(crate) sender: SocketAddr,
+    /// The server that the Raft frame named.
+    from: ServerId,
+    kind: Kind,
+}
+
+impl Asked {
+    /// What `message` asks, if it is a request that is answered and came in a frame from
+    /// `sender`. A message with no such sender did not come off the socket, and nothing goes
+    /// back for it. A `TimeoutNow` is a request that nobody answers.
+    pub(crate) fn of(
+        from: ServerId,
         sender: Option<SocketAddr>,
         message: &Message,
     ) -> Option<Self> {
-        let Message::AppendEntries {
-            term, prev_index, ..
-        } = *message
-        else {
-            return None;
+        let kind = match message {
+            Message::PreVote { .. } => Kind::PreVote,
+            Message::RequestVote { .. } => Kind::Vote,
+            Message::AppendEntries { .. } => Kind::Append,
+            Message::InstallSnapshot { .. } => Kind::Chunk,
+            _ => return None,
         };
         Some(Self {
             sender: sender?,
-            leader,
-            range,
-            term,
-            prev_index,
+            from,
+            kind,
         })
     }
 
-    /// `frame`, which leaves for `to`, as this append's rejection; `None` if it is
-    /// anything else.
-    ///
-    /// It is one only if it is addressed to the leader that sent the append, repeats the
-    /// append's term and previous index, and says all of what a node with no replica says
-    /// (SHARD.md §5): not a success, the refused mark, a match of 0, a hint of 1, an echo
-    /// of 0 and store incarnation 0. Read it as it leaves, stamped: a node whose store
-    /// for the range opened meanwhile stamps that store's incarnation, and is no
-    /// placeholder's any more. `local`, the sender's clock, is stamped too and says
-    /// nothing: a leader reads it only beside an echo. The re-seeded mark may be there or
-    /// not: it says what the node lost before, and a node that lost an engine is the one
-    /// that most needs this way back (D-212).
-    pub(crate) fn rejection(self, to: ServerId, frame: &Frame) -> Option<Rejection> {
-        let Message::AppendEntriesResponse {
-            term,
+    /// Whether `message`, which leaves for `to`, answers this request: it is of the answer's
+    /// kind and goes to the server that asked.
+    pub(crate) fn is_answered_by(&self, to: ServerId, message: &Message) -> bool {
+        let kind = match message {
+            Message::PreVoteResponse { .. } => Kind::PreVote,
+            Message::RequestVoteResponse { .. } => Kind::Vote,
+            Message::AppendEntriesResponse { .. } => Kind::Append,
+            Message::InstallSnapshotResponse { .. } => Kind::Chunk,
+            _ => return false,
+        };
+        to == self.from && kind == self.kind
+    }
+}
+
+/// Whether `message` is all of what a node with no replica of a range says to an append
+/// (SHARD.md §5): not a success, the refused mark, a match of 0, a hint of 1, an echo of 0 and
+/// store incarnation 0. `local`, the sender's clock, says nothing beside such an echo, and the
+/// re-seeded mark says what the node lost before (D-212).
+// D-180
+pub(crate) fn is_a_placeholders_rejection(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::AppendEntriesResponse {
             success: false,
-            prev_index,
             match_index: 0,
             hint: 1,
             echo: 0,
-            local: _,
             incarnation: 0,
             refused: true,
-            reseeded: _,
-        } = frame.message
-        else {
-            return None;
-        };
-        (to == self.leader && term == self.term && prev_index == self.prev_index).then(|| {
-            Rejection {
-                of: self,
-                from: frame.from,
-                bytes: frame.encode(),
-            }
-        })
-    }
-}
-
-/// One placeholder's rejection of one append, encoded as it leaves.
-/// [`Taken::rejection`] is the only thing that makes one.
-#[derive(Debug)]
-pub(crate) struct Rejection {
-    of: Taken,
-    from: ServerId,
-    bytes: Bytes,
-}
-
-impl Rejection {
-    /// What the node traces as it sends it back.
-    pub(crate) fn event(&self) -> TraceEvent {
-        TraceEvent::PlaceholderRefusalReturned {
-            server: self.from.0,
-            leader: self.of.leader.0,
-            range: self.of.range.get(),
-            term: self.of.term,
-            prev_index: self.of.prev_index,
+            ..
         }
+    )
+}
+
+/// What the node traces as it sends `frame`, an answer about `range`, back for `to`. A
+/// placeholder's rejection has an event of its own, which says what it rejected.
+pub(crate) fn event(to: ServerId, range: RangeId, frame: &Frame) -> TraceEvent {
+    match frame.message {
+        Message::AppendEntriesResponse {
+            term, prev_index, ..
+        } if is_a_placeholders_rejection(&frame.message) => {
+            TraceEvent::PlaceholderRefusalReturned {
+                server: frame.from.0,
+                leader: to.0,
+                range: range.get(),
+                term,
+                prev_index,
+            }
+        }
+        _ => TraceEvent::AnswerReturned {
+            server: frame.from.0,
+            range: range.get(),
+            to: to.0,
+            kind: frame.message.kind(),
+        },
     }
 }
 
-/// One round's rejections, each in a frame to the sender of the append it answers, with
-/// nothing but such rejections beside it.
+/// The answers of one flush that go back, each in a frame to the sender of the request it
+/// answers, with nothing but such answers beside it.
 ///
-/// A frame is cut under the socket's cap, as the outbox's are. A sender owed more than one
-/// frame carries gets another in the same round, since nothing here waits for a later one.
+/// A frame is cut under the socket's cap, as the outbox's are. A server owed more than one
+/// frame carries gets another in the same flush, since nothing here waits for a later one.
 pub(crate) struct Returns {
     cap: usize,
-    to: BTreeMap<SocketAddr, Vec<Builder>>,
+    to: BTreeMap<(SocketAddr, ServerId), Vec<Builder>>,
 }
 
 impl Returns {
-    /// No rejection yet, for frames of at most `cap` bytes.
+    /// No answer yet, for frames of at most `cap` bytes.
     pub(crate) fn new(cap: usize) -> Self {
         Self {
             cap,
@@ -151,26 +154,33 @@ impl Returns {
         }
     }
 
-    /// Puts `rejection` in its sender's frame. `false` is a rejection no frame under the
-    /// cap can carry, which the outbox would refuse too (D-072).
-    pub(crate) fn push(&mut self, rejection: &Rejection) -> bool {
-        let len = rejection.bytes.len();
-        let frames = self.to.entry(rejection.of.sender).or_default();
-        if !frames.last().is_some_and(|frame| frame.fits(len)) {
-            let next = Builder::new(self.cap);
-            if !next.fits(len) {
+    /// Puts `frame`, an answer about `range`, in the frame that goes back to `to` at `sender`.
+    /// `false` is an answer that no frame under the cap can carry, which the outbox would
+    /// refuse too (D-072).
+    pub(crate) fn push(
+        &mut self,
+        (sender, to): (SocketAddr, ServerId),
+        range: RangeId,
+        frame: &Frame,
+    ) -> bool {
+        let bytes = frame.encode();
+        let frames = self.to.entry((sender, to)).or_default();
+        if !frames.last().is_some_and(|frame| frame.fits(bytes.len())) {
+            let next = Builder::for_one(self.cap, to);
+            if !next.fits(bytes.len()) {
                 return false;
             }
             frames.push(next);
         }
-        let frame = frames.last_mut().expect("a frame with room for it");
-        frame.push(rejection.of.range, &rejection.bytes);
+        let last = frames.last_mut().expect("a frame with room for it");
+        last.push(range, &bytes);
         true
     }
 
-    /// The round's frames, each with the sender it goes back to.
-    pub(crate) fn frames(self) -> impl Iterator<Item = (SocketAddr, Bytes)> {
-        self.to.into_iter().flat_map(|(sender, frames)| {
+    /// The frames so far, each with the sender it goes back to. None is left here.
+    pub(crate) fn take(&mut self) -> impl Iterator<Item = (SocketAddr, Bytes)> + use<> {
+        let to = std::mem::take(&mut self.to);
+        to.into_iter().flat_map(|((sender, _), frames)| {
             frames
                 .into_iter()
                 .map(move |frame| (sender, frame.finish()))
@@ -188,30 +198,63 @@ mod tests {
     const ME: ServerId = ServerId(5);
     const LEADER: ServerId = ServerId(4);
     const RANGE: RangeId = RangeId(9);
+    /// A returned frame's header: the server that it is for, beside the ordinary one.
+    const RETURNED_LEN: usize = HEADER_LEN + 8;
 
     fn address(host: u8) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, host], 7000))
     }
 
-    /// The append every rejection here is about, unless a check says otherwise.
-    fn append() -> Message {
-        Message::AppendEntries {
-            term: 3,
-            prev_index: 11,
-            prev_term: 2,
-            entries: Vec::new(),
-            commit: 11,
-            sent: 70,
-            settled: false,
-        }
+    /// Every message, by what it is.
+    fn messages() -> [Message; 9] {
+        [
+            Message::PreVote {
+                term: 3,
+                last_index: 11,
+                last_term: 2,
+            },
+            Message::RequestVote {
+                term: 3,
+                last_index: 11,
+                last_term: 2,
+                transfer: false,
+            },
+            Message::AppendEntries {
+                term: 3,
+                prev_index: 11,
+                prev_term: 2,
+                entries: Vec::new(),
+                commit: 11,
+                sent: 70,
+                settled: false,
+            },
+            Message::InstallSnapshot {
+                term: 3,
+                last_index: 11,
+                last_term: 2,
+                take: 0,
+                file: Bytes::from_static(b"f"),
+                offset: 0,
+                total: 1,
+                done: true,
+                data: Bytes::from_static(b"d"),
+            },
+            Message::TimeoutNow { term: 3 },
+            Message::PreVoteResponse {
+                term: 3,
+                granted: true,
+            },
+            Message::RequestVoteResponse {
+                term: 3,
+                granted: true,
+            },
+            refusal(),
+            installed(3, (11, 2, 0)),
+        ]
     }
 
-    fn taken() -> Taken {
-        Taken::append(RANGE, LEADER, Some(address(4)), &append()).expect("an append off the wire")
-    }
-
-    /// What a placeholder answers [`append`], as it leaves: the host has stamped its clock,
-    /// and the incarnation of no store.
+    /// What a placeholder answers an append of term 3 at previous index 11, as it leaves: the
+    /// host has stamped its clock, and the incarnation of no store.
     fn refusal() -> Message {
         Message::AppendEntriesResponse {
             term: 3,
@@ -231,29 +274,54 @@ mod tests {
         Frame { from: ME, message }
     }
 
-    fn rejection(range: RangeId, sender: SocketAddr) -> Rejection {
-        Taken::append(range, LEADER, Some(sender), &append())
-            .and_then(|append| append.rejection(LEADER, &from_me(refusal())))
-            .expect("a placeholder's rejection of its append")
+    /// The four requests that are answered and their four answers, each with the other alone,
+    /// and only to the server that asked. Nothing else is an answer: no request of this node's
+    /// own, whoever it is for, gets the address. A message that came in no frame has none.
+    // D-230: an answer without a route goes back to its request's sender.
+    #[test]
+    fn the_address_is_for_the_answer_to_its_own_request_and_for_no_request() {
+        let answered = [(0, 5), (1, 6), (2, 7), (3, 8)];
+        let messages = messages();
+        for (asks, request) in messages.iter().enumerate() {
+            let asked = Asked::of(LEADER, Some(address(4)), request);
+            assert_eq!(asked.is_some(), asks < 4, "{request:?} is answered");
+            assert!(Asked::of(LEADER, None, request).is_none());
+            for (says, message) in messages.iter().enumerate() {
+                let fits = |to| {
+                    let asked = asked.as_ref();
+                    asked.is_some_and(|asked| asked.is_answered_by(to, message))
+                };
+                assert_eq!(
+                    fits(LEADER),
+                    answered.contains(&(asks, says)),
+                    "{request:?}, {message:?}"
+                );
+                assert!(!fits(ServerId(1)), "to another server");
+            }
+        }
+        let waits = waiting(3, (11, 2, 0));
+        let chunk = Asked::of(LEADER, Some(address(4)), &messages[3]);
+        assert!(chunk.is_some_and(|chunk| chunk.is_answered_by(LEADER, &waits)));
     }
 
-    /// The gate is on what the message says (D-180). A placeholder's rejection of the
-    /// append passes it. The same message with any one field changed does not, but for two:
-    /// `local`, the sender's clock, which says nothing without an echo, and the re-seeded
-    /// mark, which speaks of what the node lost. Nor does it pass when it goes to another
-    /// server than the append's.
+    /// A placeholder's rejection is traced as that, with the append that it rejects, and every
+    /// other answer by its kind. With any field of the rejection changed but the clock and the
+    /// re-seeded mark it is another answer.
     #[test]
-    fn only_a_placeholders_rejection_of_the_append_it_answers_may_go_back() {
-        let passes = |to, message| taken().rejection(to, &from_me(message)).is_some();
-        assert!(passes(LEADER, refusal()));
-        assert!(!passes(ServerId(1), refusal()), "to another server");
-
+    fn a_returned_answer_is_traced_by_what_it_says() {
+        let rejection = TraceEvent::PlaceholderRefusalReturned {
+            server: 5,
+            leader: 4,
+            range: 9,
+            term: 3,
+            prev_index: 11,
+        };
+        let traced = |message| event(LEADER, RANGE, &from_me(message));
+        assert_eq!(traced(refusal()), rejection);
         let changed = |change: &str| {
             let mut message = refusal();
             let Message::AppendEntriesResponse {
-                term,
                 success,
-                prev_index,
                 match_index,
                 hint,
                 echo,
@@ -261,19 +329,15 @@ mod tests {
                 incarnation,
                 refused,
                 reseeded,
+                ..
             } = &mut message
             else {
                 unreachable!("a refusal is an append's response");
             };
             match change {
-                "a higher term" => *term += 1,
-                "a lower term" => *term -= 1,
                 "success" => *success = true,
-                "a higher previous index" => *prev_index += 1,
-                "a lower previous index" => *prev_index -= 1,
                 "a match" => *match_index = 1,
                 "a hint past the first entry" => *hint = 2,
-                "no hint" => *hint = 0,
                 "an echo" => *echo = 70,
                 "another clock" => *local = 0,
                 "a store's incarnation" => *incarnation = 1,
@@ -283,153 +347,68 @@ mod tests {
             }
             message
         };
-        assert!(passes(LEADER, changed("another clock")));
-        // D-212: a placeholder on a node that a re-seed rebuilt says so, and goes back too.
-        assert!(passes(LEADER, changed("the re-seeded mark")));
+        assert_eq!(traced(changed("another clock")), rejection);
+        assert_eq!(traced(changed("the re-seeded mark")), rejection);
+        let other = |kind| TraceEvent::AnswerReturned {
+            server: 5,
+            range: 9,
+            to: 4,
+            kind,
+        };
         for change in [
-            "a higher term",
-            "a lower term",
             "success",
-            "a higher previous index",
-            "a lower previous index",
             "a match",
             "a hint past the first entry",
-            "no hint",
             "an echo",
             "a store's incarnation",
             "no refused mark",
         ] {
-            assert!(!passes(LEADER, changed(change)), "{change}");
+            let message = changed(change);
+            let kind = message.kind();
+            assert_eq!(traced(message), other(kind), "{change}");
+        }
+        for message in &messages()[5..7] {
+            assert_eq!(traced(message.clone()), other(message.kind()));
         }
     }
 
-    /// No other message goes back, whatever a placeholder sends it for: not a grant, not a
-    /// chunk's answer and not an acknowledgement as a replica would send it.
+    /// Each server gets its own frame back, with its id in it and nothing but answers to it,
+    /// also where two are at one address. A server owed more than one frame carries gets the
+    /// rest in another at once, cut under the cap. Nothing is left for the next flush.
     #[test]
-    fn no_other_message_may_go_back() {
-        for message in [
-            append(),
-            Message::RequestVoteResponse {
-                term: 3,
-                granted: true,
-            },
-            Message::PreVoteResponse {
-                term: 3,
-                granted: true,
-            },
-            installed(3, (11, 2, 0)),
-            waiting(3, (11, 2, 0)),
-            Message::AppendEntriesResponse {
-                term: 3,
-                success: true,
-                prev_index: 11,
-                match_index: 11,
-                hint: 12,
-                echo: 70,
-                local: 90,
-                incarnation: 0,
-                refused: false,
-                reseeded: false,
-            },
-        ] {
-            let frame = from_me(message);
-            assert!(taken().rejection(LEADER, &frame).is_none(), "{frame:?}");
+    fn answers_go_back_in_frames_of_their_own_under_the_cap() {
+        let one = from_me(refusal()).encode().len();
+        let cap = RETURNED_LEN + 2 * (TAG_LEN + one);
+        let mut returns = Returns::new(cap);
+        for range in 1..=3 {
+            assert!(returns.push((address(4), LEADER), RangeId(range), &from_me(refusal())));
         }
-    }
-
-    /// Only an AppendEntries off the wire draws a rejection that may go back.
-    #[test]
-    fn only_an_append_with_a_transport_sender_draws_one() {
-        assert!(
-            Taken::append(RANGE, LEADER, None, &append()).is_none(),
-            "no frame brought it in this round"
-        );
-        for message in [
-            refusal(),
-            Message::RequestVote {
-                term: 3,
-                last_index: 11,
-                last_term: 2,
-                transfer: false,
-            },
-            waiting(3, (11, 2, 0)),
-        ] {
-            let taken = Taken::append(RANGE, LEADER, Some(address(4)), &message);
-            assert!(taken.is_none(), "{message:?}");
-        }
-    }
-
-    /// What is traced says which append was answered, and by whom.
-    #[test]
-    fn a_rejection_is_traced_with_the_append_it_answers() {
-        assert_eq!(
-            rejection(RANGE, address(4)).event(),
-            TraceEvent::PlaceholderRefusalReturned {
-                server: 5,
-                leader: 4,
-                range: 9,
-                term: 3,
-                prev_index: 11,
-            }
-        );
-    }
-
-    /// What each frame carries, by the sender it goes back to.
-    fn carried(returns: Returns) -> Vec<(SocketAddr, Vec<RangeId>)> {
-        returns
-            .frames()
+        let same_address = (address(4), ServerId(6));
+        assert!(returns.push(same_address, RANGE, &from_me(refusal())));
+        let frames: Vec<(SocketAddr, Bytes)> = returns.take().collect();
+        let read: Vec<(SocketAddr, Option<ServerId>, Vec<u64>)> = frames
+            .iter()
             .map(|(sender, frame)| {
-                let decoded = decode(&frame).expect("a frame this module built decodes");
-                assert_eq!(decoded.malformed, 0);
-                for tagged in &decoded.messages {
-                    assert_eq!(tagged.frame, from_me(refusal()));
-                }
-                let ranges = decoded.messages.iter().map(|tagged| tagged.range).collect();
-                (sender, ranges)
+                assert!(frame.len() <= cap, "a frame under the cap");
+                let decoded = decode(frame).expect("a frame");
+                let ranges = decoded.messages.iter().map(|message| {
+                    assert_eq!(message.frame, from_me(refusal()));
+                    message.range.get()
+                });
+                (*sender, decoded.to, ranges.collect())
             })
-            .collect()
-    }
-
-    /// One frame to a sender, whichever ranges it carried appends of, and one sender's
-    /// rejections never beside another's.
-    #[test]
-    fn each_sender_gets_one_frame_of_its_own_rejections() {
-        let mut returns = Returns::new(4096);
-        for (range, host) in [(7, 4), (8, 1), (9, 4)] {
-            assert!(returns.push(&rejection(RangeId(range), address(host))));
-        }
+            .collect();
         assert_eq!(
-            carried(returns),
+            read,
             [
-                (address(1), vec![RangeId(8)]),
-                (address(4), vec![RangeId(7), RangeId(9)]),
+                (address(4), Some(LEADER), vec![1, 2]),
+                (address(4), Some(LEADER), vec![3]),
+                (address(4), Some(ServerId(6)), vec![9]),
             ]
         );
-        assert!(carried(Returns::new(4096)).is_empty(), "nothing to answer");
-    }
-
-    /// A round owes a sender more rejections than a frame carries: the rest leave in
-    /// frames of their own in the same round, since nothing here waits for a later one.
-    /// Where the cap admits no rejection at all, none is sent and the caller is told.
-    #[test]
-    fn a_full_frame_is_followed_by_another_in_the_same_round() {
-        let one = TAG_LEN + from_me(refusal()).encode().len();
-        let mut returns = Returns::new(HEADER_LEN + 2 * one);
-        for range in 1..=5 {
-            assert!(returns.push(&rejection(RangeId(range), address(4))));
-        }
-        let ranges = |ids: &[u64]| ids.iter().copied().map(RangeId).collect::<Vec<_>>();
-        assert_eq!(
-            carried(returns),
-            [
-                (address(4), ranges(&[1, 2])),
-                (address(4), ranges(&[3, 4])),
-                (address(4), ranges(&[5])),
-            ]
-        );
-
-        let mut returns = Returns::new(HEADER_LEN + one - 1);
-        assert!(!returns.push(&rejection(RANGE, address(4))));
-        assert!(carried(returns).is_empty());
+        assert_eq!(returns.take().count(), 0, "nothing is kept");
+        let mut none_fits = Returns::new(cap - TAG_LEN - one - 1);
+        assert!(!none_fits.push((address(4), LEADER), RANGE, &from_me(refusal())));
+        assert_eq!(none_fits.take().count(), 0);
     }
 }
