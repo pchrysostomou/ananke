@@ -42504,6 +42504,163 @@ Replay with `cargo test --profile sweep -p ananke-sim --all-features --lib membe
 `ANANKE_SEEDS=10000 cargo test --profile sweep -p ananke-sim --all-features --test raft
 the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one`.
 
+## D-179 — A node crashes at the write that applies a split, and comes back with both halves (`sim/split.rs` (iii); SHARD.md §5, §10, §12; Stage D; decided under the owner's delegation)
+
+**Question.** Every range of keys is a Raft group of its own. A split is an entry of the group's log. A voter
+that applies it writes four things in one batch: the group's applied index, the new key span of the left half,
+the span of the right half, and the first Raft state of the right half's group (SHARD.md §5). A crash there has
+to leave all four or none. SHARD.md §10 asks for a run that crashes a node at that write. No run did.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The run
+
+The simulator runs four nodes. P is the range that splits, R the right half that comes of it, and `s` the
+split's index in P's log.
+
+1. P moves from node 1 to node 4, so its voters are nodes 2, 3 and 4. Node 4 holds P and no other range. A
+   client writes one key of each half. Then nothing writes to P for a second.
+2. P's leader is asked for the split. Node 4 appends `s`, syncs it, and learns that `s` is committed. To learn
+   that writes nothing, and node 4 has nothing else to write. So the next sync of its log is the apply of `s`.
+3. The driver looks every 250 µs. At the first look that finds this sync it crashes node 4, which starts again
+   on the disk that is left (`Fault::CrashSplitting`). The seed draws where the looks fall and how long the node
+   is down, 100 to 400 ms, from a random stream of the fault's own, `split-crash` (D-031).
+4. Node 4 is given the lead of P. A client whose route is from before the split writes a key of the right half
+   through node 4. After its answer a second client asks for today's routes. It reads that key and the two keys
+   of step 1, and then writes and reads each half.
+
+### What is asked on every seed
+
+That the run is of this shape is read off the trace, never taken from the driver (`SplitCrash::window`):
+
+- Node 4 held P with voters 2, 3 and 4 and no other range. It had applied everything before `s` at least a
+  heartbeat before the split was proposed.
+- It had `s` in its log before it learned that `s` is committed.
+- The first sync after that covered one record, the one after the last, and the crash came at most 250 µs later.
+
+Then the outcome. Node 4 comes back with P and R, both applied to `s`, each with its own span and voters. The
+first client's write is proposed in R and nowhere else, and the second client reads it. Both halves serve. Every
+check of a run with moves holds to the run's end, and the clients' history is linearizable.
+
+**Measured** over 1,000 seeds, all of which pass
+([51810835683](https://github.com/pchrysostomou/ananke/actions/runs/51810835683)). The sync came at most 3.9 ms
+after the commit, and the crash at most 249.02 µs after the sync. No other sync fell between the commit and the
+crash. Node 4 did two more things there, and neither writes to the disk
+([51812086279](https://github.com/pchrysostomou/ananke/actions/runs/51812086279)):
+
+- On 64 seeds a message of R came before node 4's apply, and node 4 made the placeholder that waits for R.
+- On 14 seeds it refused a pre-vote of node 1 for P. Node 1 left P in step 1 and nobody has told it so. A
+  pre-vote, granted or refused, changes nothing that a server stores.
+
+A second sync is possible there. R's first election can reach node 4 right after the apply, and a vote is
+written. So the test prints how many runs had one, and does not ask for none.
+
+### The client of these runs
+
+The file had a scripted client, for the late copies of D-147. It went round nodes 1 to 3. Here node 1 has left
+P, and since D-195 a node without a range refuses at once. The client sent the same request to node 1 a thousand
+times in two seconds and gave up, on every seed
+([51809178043](https://github.com/pchrysostomou/ananke/actions/runs/51809178043)). Now a client has its own three
+servers, and goes on to the next one where a refusal does not name the range that it asked for. That is D-195's
+rule for the real client.
+
+The older tests see no change. Their late-copy runs have the same trace, byte for byte, before and after: 1,000
+seeds under each of four versions of the node. Every line that the older tests of the file print at 1,000 seeds
+is the same too
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51812107670),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51812086279)).
+
+### What was broken on purpose
+
+Each change was made alone, and the test of this shape failed at 20 seeds
+([51812933641](https://github.com/pchrysostomou/ananke/actions/runs/51812933641) and
+[51812960003](https://github.com/pchrysostomou/ananke/actions/runs/51812960003), both with controls that pass):
+
+| Change | What the test said |
+|---|---|
+| The batch leaves out the span of R, or R's Raft state | a client gets no answer |
+| It leaves out the new span of P | node 4 comes back with P's old span beside R |
+| It is written in two, as D-181's node does | node 4 comes back with P as it was before the split |
+| A server does not look at the key of a request when it takes it | the first client's write is proposed in P too |
+| The driver crashes node 4 a look later | the crash is more than 250 µs after the sync |
+| It crashes node 4 at the commit | no sync comes before the crash |
+| The writes to P go on until the split | node 4 applied an entry less than a heartbeat before it |
+| A refused client stays at the same server | the client does not end |
+
+The readings of the trace have tests of their own (`sim/split/crash.rs`). They change one part of a run's
+records at a time, and each change has to be told. With the conditions of a reading taken out, its test names the
+changes that go untold ([51812960003](https://github.com/pchrysostomou/ananke/actions/runs/51812960003),
+[51815008134](https://github.com/pchrysostomou/ananke/actions/runs/51815008134)).
+
+**Not covered.** The crash is at the sync, so the write is always whole on the disk. A crash before the sync
+ends, where the node has to apply `s` again from its log, is left to the random crashes of the sweeps.
+
+## D-181 — A split applied in two batches brings the old span back and loses a write: `SplitNotAtomicWithDescriptor` (SHARD.md §5, §8, §10, §12; Stage D; decided under the owner's delegation)
+
+**Question.** D-179 crashes a node at the one batch that applies a split. Would its run see a node that uses two?
+SHARD.md §10 lists that broken node, and Stage D owes it.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The broken node
+
+`RangeVariant::SplitNotAtomicWithDescriptor` writes the applied index of P in a batch of its own and syncs it.
+The spans of both halves and R's Raft state follow in a second batch. All else is the correct node.
+
+A crash between the two leaves a P that has applied `s`, still has its old span, and has no R beside it. Raft
+does not repair this. The log of node 4 is complete and its applied index is past `s`, so nobody sends it `s`
+again and it does not apply it again.
+
+### What a client loses
+
+1. Node 4 leads P. A client whose route is from before the split sends it a write to `k15`, a key of R.
+2. By node 4's old span the key is P's. Node 4 proposes the write in P, applies it, and answers that it is done.
+   Nodes 2 and 3 apply the same entry as refused, because their P ends before that key.
+3. A client with today's routes reads `k15` from R, on node 2 or 3. It finds nothing. A write that was answered
+   is lost.
+
+### What sees it
+
+| Check | What it asks | Where it trips |
+|---|---|---|
+| 7 | the replicas of a range have the same descriptor at the same applied index | node 4's start |
+| 8 | a voter that has applied a split holds the right half | the same start |
+| 9 | a range applies only what is in its span | node 4's apply of the stale write |
+| linearizability | the history of each key has an order | `k15` |
+
+SHARD.md §10 named 7, 8 and linearizability. Check 9 trips on the same seeds, and its table says so now.
+
+**Measured.** On 990 of 1,000 seeds all four trip
+([51810835683](https://github.com/pchrysostomou/ananke/actions/runs/51810835683)). On the other ten the second
+batch was on the disk, though its sync had not returned. Those runs are asked what a run of the correct node is,
+and pass. The first twenty seeds all trip, and 98 of the first hundred.
+
+So the sweep's test asks for one such seed at every tier, and for nine in ten from 1,000 seeds on (D-061).
+The equivalence test, which feeds each check a run in pieces and as a whole and compares the two, holds checks
+7, 8 and 9 to this variant at every tier, on at most 100 seeds. All three tripped on 98, and no other check on any
+([51812578355](https://github.com/pchrysostomou/ananke/actions/runs/51812578355)).
+
+**The nightly's table** (D-206) has rows for the test of D-179 and the two of this entry. Beside `ranges`' test of
+the correct node, 28.49 s on the machine, D-179's took 21.60 s and the equivalence test 5.33 s. The sweep of this
+entry took 26.28 s on a machine where the same test took 35.08 s. Each ran alone
+([51813658944](https://github.com/pchrysostomou/ananke/actions/runs/51813658944)).
+
+### What was broken on purpose
+
+| Change | What failed |
+|---|---|
+| The spans and R's Raft state go first, and the applied index second | the sweep: node 4 comes back with both halves, and P's index is before `s` |
+| Two batches only where `s` is even, over 1,000 seeds | the sweep: 338 seeds, and it asks for 900 |
+| Check 7 asks nothing at a start | the sweep and the equivalence test |
+| Check 8 asks nothing at a start | the same two |
+| Check 9 asks nothing at an apply | the equivalence test |
+| The client goes on as it did before D-179 | the sweep: the second client does not end |
+
+The second ran 1,000 seeds, the others 20 ([51812933641](https://github.com/pchrysostomou/ananke/actions/runs/51812933641),
+[51812960003](https://github.com/pchrysostomou/ananke/actions/runs/51812960003)).
+
 ---
 
 _Next entry: D-223. Add one before implementing anything not covered above._
