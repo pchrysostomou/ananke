@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -2575,9 +2575,7 @@
+@@ -2572,9 +2572,7 @@
              .into_iter()
              .partition(|change| change.range == range && self.known_below(change, descriptors));
          self.waiting = waiting;

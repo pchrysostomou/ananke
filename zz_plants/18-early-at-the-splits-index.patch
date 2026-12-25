@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -2766,7 +2766,7 @@
+@@ -2763,7 +2763,7 @@
                  }
                  // D-NNN: a replica from below this split is not of the range that it makes.
                  let older = (self.early.get(right))

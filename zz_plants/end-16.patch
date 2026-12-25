@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -4460,7 +4460,7 @@
+@@ -4457,7 +4457,7 @@
          match fold {
              Fold::ServingWithinSpan => self.serving.ended(&self.descriptors),
              Fold::GenerationsRise => self.generations.ended(&self.descriptors),

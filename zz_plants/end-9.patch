@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -4458,7 +4458,7 @@
+@@ -4455,7 +4455,7 @@
      // D-NNN
      pub fn ended_of(&self, fold: Fold) -> Result<(), String> {
          match fold {

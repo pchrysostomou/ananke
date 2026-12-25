@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -2778,7 +2778,7 @@
+@@ -2775,7 +2775,7 @@
                      // that had stated nothing below the index is of no range the map can have.
                      let below = index.saturating_sub(1);
                      let (at, generation) = (descriptors.stated_ahead(node, *range, below))

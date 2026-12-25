@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -3671,7 +3671,6 @@
+@@ -3668,7 +3668,6 @@
              }
              TraceEvent::RangeDescriptor { range, .. } => {
                  self.refresh(*range, descriptors, node, "descriptor", false);

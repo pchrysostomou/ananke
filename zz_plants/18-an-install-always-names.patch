@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -2724,7 +2724,7 @@
+@@ -2721,7 +2721,7 @@
                      self.creations
                          .entry(*range)
                          .or_insert((*parent, *floor_index, *floor_term));

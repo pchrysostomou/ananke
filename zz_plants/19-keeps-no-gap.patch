@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -3713,7 +3713,7 @@
+@@ -3710,7 +3710,7 @@
                      }
                      if !(self.waiting.iter()).any(|gap| (&gap.start, &gap.end) == (&start, &end)) {
                          let stated = stated.iter().map(|&(of, it)| (of, it.clone())).collect();

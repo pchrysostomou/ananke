@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -3014,7 +3014,6 @@
+@@ -3011,7 +3011,6 @@
          let mut ended = self.clone();
          for change in &self.waiting {
              ended.violation = ended.violation.or_else(|| change.at_once.clone());

@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -3016,7 +3016,7 @@
+@@ -3013,7 +3013,7 @@
              ended.violation = ended.violation.or_else(|| change.at_once.clone());
              ended.judge(change, descriptors);
          }

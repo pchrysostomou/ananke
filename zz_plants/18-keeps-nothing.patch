@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -2521,7 +2521,7 @@
+@@ -2518,7 +2518,7 @@
              let mut now = self.clone();
              now.judge(&change, descriptors);
              change.at_once = now.violation;

@@ -56,17 +56,15 @@ waits-past-a-later-value	invariants::tests::restated::a_value_above_the_statemen
 10-waits-only-by-both	-	mine
 10-earlier-in-any-range	-	mine
 10-takes-the-late-generation	invariants::tests::restated::a_late_write_of_a_lower_generation_leaves_the_last_one_as_it_was	mine
-10-takes-the-late-ones-map	-	mine
+10-takes-the-late-ones-map	invariants::tests::restated::a_late_write_of_a_lower_generation_leaves_the_last_one_as_it_was	mine
 18-keeps-nothing	-	mine
 18-lands-unasked	-	mine
 18-forgets-the-rest	invariants::tests::restated::a_change_that_waits_is_kept_where_another_one_lands	mine
 18-a-lost-configuration-is-known	invariants::tests::restated::a_change_above_an_untraced_configuration_waits_for_it	mine
 18-a-lost-configuration-waits	invariants::tests::restated::a_change_above_an_untraced_configuration_waits_for_it	mine
 18-the-id-waits-too	invariants::tests::restated::the_id_of_a_split_that_waits_is_judged_at_once	mine
-18-an-install-never-names	-	mine
+18-an-install-never-names	invariants::tests::restated::an_install_that_is_of_no_traced_split_is_a_second_use_of_the_id	mine
 18-an-install-always-names	-	mine
-18-early-not-noted	-	mine
-18-early-of-a-taken-id	-	mine
 18-early-at-the-splits-index	-	mine
 19-keeps-no-gap	-	mine
 19-keeps-no-overlap	-	mine
@@ -76,5 +74,5 @@ waits-past-a-later-value	invariants::tests::restated::a_value_above_the_statemen
 19-an-overlap-lands-though-they-meet	invariants::tests::restated::a_statement_that_lands_excuses_no_span_that_is_still_wrong	mine
 19-every-statement-has-to-land	invariants::tests::restated::spans_are_let_go_by_the_statement_that_makes_them_right	mine
 19-settles-not-at-a-descriptor	invariants::tests::restated::spans_are_let_go_by_the_statement_that_makes_them_right	mine
-19-settles-not-at-a-merge	-	mine
+19-settles-not-at-a-merge	invariants::tests::restated::a_statement_that_lands_excuses_no_span_that_is_still_wrong	mine
 19-a-span-inside-another	-	mine

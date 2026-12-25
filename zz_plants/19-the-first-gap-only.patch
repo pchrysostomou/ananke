@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -3698,7 +3698,7 @@
+@@ -3695,7 +3695,7 @@
                  }
                  let stated: Vec<_> = descriptors.stated_past_the_latest().collect();
                  let spans = in_order(stated.iter().map(|(_, statement)| &statement.held));

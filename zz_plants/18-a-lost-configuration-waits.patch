@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -2559,7 +2559,7 @@
+@@ -2556,7 +2556,7 @@
                  Some(entry) if candidates.iter().any(|c| c.entry.as_ref() == Some(entry)) => {
                      return true;
                  }

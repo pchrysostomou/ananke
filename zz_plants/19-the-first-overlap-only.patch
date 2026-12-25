@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -3818,6 +3818,7 @@
+@@ -3815,6 +3815,7 @@
                      clear,
                      words,
                  });

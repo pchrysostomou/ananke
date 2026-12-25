@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -3888,7 +3888,7 @@
+@@ -3885,7 +3885,7 @@
      // D-NNN
      pub fn ended(&self) -> Result<(), String> {
          self.verdict()?;

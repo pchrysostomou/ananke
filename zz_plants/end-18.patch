@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -4461,7 +4461,7 @@
+@@ -4458,7 +4458,7 @@
              Fold::ServingWithinSpan => self.serving.ended(&self.descriptors),
              Fold::GenerationsRise => self.generations.ended(&self.descriptors),
              Fold::MetaNeverGoesBack => self.meta.ended(),

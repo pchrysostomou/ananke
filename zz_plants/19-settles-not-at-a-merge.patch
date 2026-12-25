@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -3684,7 +3684,6 @@
+@@ -3681,7 +3681,6 @@
                          .map_or(0, |(index, _)| *index);
                      self.dropped.insert(*right, highest.max(*right_index));
                      self.gap = self.first_gap();

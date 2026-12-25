@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -3707,7 +3707,7 @@
+@@ -3704,7 +3704,7 @@
                          effect.as_str()
                      );
                      // D-NNN: a gap that stated descriptors hold waits for their values.

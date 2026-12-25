@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -2856,7 +2856,9 @@
+@@ -2853,7 +2853,9 @@
                      },
                      descriptors,
                  );

@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -2555,7 +2555,7 @@
+@@ -2552,7 +2552,7 @@
                  return true;
              }
              match self.committed.get(&(range, *at)) {

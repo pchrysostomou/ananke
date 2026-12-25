@@ -1,6 +1,6 @@
 --- a/crates/ananke-shard/src/invariants.rs
 +++ b/crates/ananke-shard/src/invariants.rs
-@@ -3840,8 +3840,7 @@
+@@ -3837,8 +3837,7 @@
              let landed = (gap.stated.iter())
                  .filter(|(range, statement)| descriptors.landed(*range, statement));
              let landed = in_order(landed.map(|(_, statement)| &statement.held));
