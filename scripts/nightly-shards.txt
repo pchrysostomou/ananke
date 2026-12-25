@@ -90,7 +90,7 @@
 5	reseed	4.9	a_node_whose_tasks_stay_on_the_refused_directory_is_caught	1
 5	node	1.0	a_seed_replays_to_the_same_trace_on_the_node	4
 5	node	0.6	seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse	5
-5	shard	0.5	seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replicas	3
+5	shard	0.5	seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read	3
 5	shard	0.3	seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands	5
 5	shard	0.2	seed_8934_a_placeholders_answer_overtaken_by_the_new_stores_begins_the_tracking_afresh	5
 # shard 6: 7666.5 cpu s

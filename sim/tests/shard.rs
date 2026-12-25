@@ -5326,30 +5326,151 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
     );
 }
 
-/// Seed 833, where Stage D's driver of replica moves found D-180: a voter lost its store while
-/// range 0 had no leader, and its placeholder held no address for the node that led its range.
-/// The placeholder was silent, and the leader kept reads no round could confirm until its node
-/// stopped. The schedule here moves no replica, so nodes 4 and 5 hold
-/// nothing, and every node has every other's address in its configuration. So no placeholder
-/// is without a route, and none sends its rejection back to an append's sender. The situation
-/// is absent, asserted, with that reason.
+/// Seed 7745: a rejection that a placeholder sends back tells a leader that it can confirm no read.
+/// Node 4 leads range 28, which a move brought it. Node 1, a voter of that range, loses its store,
+/// comes back as a placeholder and has no address of node 4. Its rejection goes back to where the
+/// append came from. In the step that takes it node 4 drops the reads that wait on node 1, and it
+/// confirms none after that and refuses the ones that come.
 ///
-/// The sweep moves replicas now, and this seed runs the schedule without moves, on which its claim
-/// was made (D-NNN). D-180 lists what a pin of the situation asserts, under "For the PR that
-/// brings the moves".
-// D-180
+/// With `PlaceholderRefusalDropped` node 4 is told nothing. Check 25 names the first rejection that
+/// is dropped, at the instant at which the correct node sends it back. In a run that is read to its
+/// end node 4 goes on registering reads, and stops with one more than its bound allows. Seed 833 had
+/// both on the tree on which D-180 was found, and the schedule moved.
+///
+/// Of seeds 0 to 9999 this is the only one with all of it. The bound alone is `lost_voter`'s, in
+/// `sim/ranges/placeholder.rs`, on every seed.
+// D-180: what it asserts, point by point.
+// D-NNN: the seed, and that check 25 comes before the bound (D-223, D-230).
 #[test]
-fn seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replicas() {
-    let report = sweep_without_moves(833);
+fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() {
+    const SEED: u64 = 7745;
+    const LEADER: u64 = 4;
+    const HOLDER: u64 = 1;
+    const RANGE: u64 = 28;
+    let first = |records: &[TraceRecord], from: usize, want: &dyn Fn(&TraceEvent) -> bool| {
+        let at = records[from..]
+            .iter()
+            .position(|record| want(&record.event));
+        at.map(|at| from + at)
+    };
+    let tells = |event: &TraceEvent| {
+        matches!(
+            event,
+            TraceEvent::RaftReadsConfirmable {
+                server: LEADER,
+                range: RANGE,
+                follower: HOLDER,
+                confirmable: false,
+                ..
+            }
+        )
+    };
+
+    let report = shard::run(SEED);
+    let records = report.records();
+    let returned = first(records, 0, &|event| {
+        matches!(
+            event,
+            TraceEvent::PlaceholderRefusalReturned {
+                server: HOLDER,
+                leader: LEADER,
+                range: RANGE,
+                ..
+            }
+        )
+    })
+    .expect("node 1's placeholder sent no rejection back");
+    let heard = first(records, returned, &|event| {
+        matches!(event, TraceEvent::MessageDelivered { from, to, .. }
+            if (*from, *to) == (raft::server_addr(HOLDER), raft::server_addr(LEADER)))
+    })
+    .expect("no rejection arrived");
+    let told = first(records, returned, &tells).expect("node 4 was not told");
+    let reset = first(records, returned, &|event| {
+        matches!(
+            event,
+            TraceEvent::RaftProgressReset {
+                server: LEADER,
+                range: RANGE,
+                follower: HOLDER,
+                incarnation: 0,
+            }
+        )
+    })
+    .expect("node 4 kept what it knew of the lost store");
+    // 1: both in the step that takes the first rejection.
+    assert_eq!(records[told].decided, records[heard].at);
+    assert_eq!(records[reset].decided, records[heard].at);
+    let TraceEvent::RaftReadsConfirmable { dropped, .. } = records[told].event else {
+        unreachable!("`tells` finds nothing else")
+    };
+    assert!(dropped > 0, "no read had waited on node 1");
+    // 2: no later read of the range is confirmed, and those that come are refused.
+    let later = |want: &dyn Fn(&TraceEvent) -> bool| {
+        let after = &records[told..];
+        after.iter().filter(|record| want(&record.event)).count()
+    };
+    let refused = later(&|event| matches!(event, TraceEvent::RaftReadRefused { range: RANGE, .. }));
+    let confirmed = later(&|event| matches!(event, TraceEvent::RaftRead { range: RANGE, .. }));
+    assert!(refused > 0 && confirmed == 0, "{refused}, {confirmed}");
+    // 3: it stays within the bound of its registered reads, which is the reads' of one range.
+    let most = |records: &[TraceRecord]| {
+        let held = records.iter().filter_map(|record| match record.event {
+            TraceEvent::RaftReadsOutstanding {
+                range: RANGE,
+                outstanding,
+                ..
+            } => Some(outstanding),
+            _ => None,
+        });
+        held.max().unwrap_or(0)
+    };
+    let held = most(records);
+    assert!(held <= 38, "{held}");
+    // 4: the sweep's whole verdict.
+    let checked = &report.checked;
     report.check().unwrap();
-    let returned = report
-        .records()
-        .iter()
-        .find(|record| matches!(record.event, TraceEvent::PlaceholderRefusalReturned { .. }));
+    checked.right_half_held().unwrap();
+    checked.writes_keep_their_seq().unwrap();
+    checked.sends_back_to_a_refuser().unwrap();
+    lease::promises_kept(SEED, records, &checked.schedule.drifts).unwrap();
+
+    // 5: the node that drops it.
+    let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
+    let named = shard::run_of(SEED, Variants::default(), node, RangeVariants::correct());
+    let why = named.check().unwrap_err();
     assert!(
-        returned.is_none(),
-        "seed 833 reaches a placeholder without a route: pin it on its mechanism, as D-180 lists \
-         it for the PR that brings the moves (CLAUDE.md): {returned:?}"
+        why.contains(
+            "server 1 has no address of server 4, which asked it about range 28: it dropped the \
+             answer"
+        ),
+        "{why}"
+    );
+    let unrouted =
+        |event: &TraceEvent| matches!(event, TraceEvent::FrameUnrouted { answer: true, .. });
+    let dropped_at = first(named.records(), 0, &unrouted).expect("check 25 read one");
+    assert_eq!(
+        named.records()[dropped_at].decided,
+        records[returned].decided,
+        "check 25 did not name the first rejection that was dropped"
+    );
+    let whole = shard::run_to_the_end(SEED, Variants::default(), node, RangeVariants::correct());
+    let whole = whole.records();
+    let dropped_at = first(whole, 0, &unrouted).expect("the same run");
+    let failed = first(whole, dropped_at, &|event| {
+        matches!(event, TraceEvent::RaftServerFailed { server: LEADER, reason, .. }
+            if reason.contains("range 28 holds 39 registered reads, over the 38"))
+    })
+    .expect("node 4 stayed within its bound with nobody to tell it");
+    assert!(
+        first(&whole[..failed], dropped_at, &tells).is_none(),
+        "node 4 was told all the same"
+    );
+    println!(
+        "shard: seed 7745: {dropped} reads dropped, {refused} refused, {held} held at most; with \
+         the rejection dropped {} held at most, the bound passed at {:?}",
+        most(whole),
+        whole[failed].at
     );
 }
 
