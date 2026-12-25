@@ -44002,8 +44002,9 @@ from the cut or from the heal:
 The entry in that place was the first later leader's on every seed. The last row is thin. It never fell below zero
 here, so check 14 named the missing descriptor on every seed of the thousand. The test does not rest on that.
 
-Node 3 has three other user ranges and asks about those as well. Where another node leads one, the silence there
-begins at the cut, so that question comes first: 1.99 s after the cut at the median
+A node that leads is not in silence, so node 3 asks about X two seconds after it gave up its office. It has three
+other user ranges and asks about those as well. Where another node leads one, the silence began with that leader's
+last message before the cut, so that question comes first: 1.99 s after the cut at the median
 ([51832645680](https://github.com/pchrysostomou/ananke/actions/runs/51832645680)). The question about X is told
 from it by the key that it looks up. An early form of the test took the first question of any range for it.
 
@@ -44045,8 +44046,8 @@ deletion on silence, the descriptor, the broken node that waits, the two checks'
 [51833482163](https://github.com/pchrysostomou/ananke/actions/runs/51833482163). The two cuts and the tree that
 deletes nothing are in [51834063227](https://github.com/pchrysostomou/ananke/actions/runs/51834063227). The last
 two runs are red for plants that were caught in other words than their manifest asked for; the table has the words
-of the logs. The first of the two is red also for one of the tests on doctored records, which was wrong itself. It is
-green in the second.
+of the logs. The first of the two is red also for one of the tests on doctored records, which was wrong itself and is
+green in the second, and for a measurement that asked for more seeds than the tool takes.
 
 **The cost.** The test's weight is 1,273.6 CPU seconds at the nightly's 10,000 seeds: 305.75 CPU seconds at 1,000
 seeds beside 246.61 of the reference test, on two machines
