@@ -4254,23 +4254,22 @@ impl Report {
     /// configuration, a majority of voters that are able and whose logs are no more up to date
     /// than its own. Whether that server is itself a voter makes no difference (D-213).
     ///
-    /// - It never calls a range live that could elect nobody, with two exceptions. Take the
+    /// - It never calls a range live that could elect nobody, with one exception. Take the
     ///   server it finds. If that server may stand, its timer fires, and each of those voters
     ///   grants, since a vote looks at the log and never at who is a member. The same voters
     ///   then acknowledge its entries. If it may not, its configuration leaves it out, and it
     ///   knows two entries to be committed: the one of that configuration, and one of the last
     ///   term in its log. Then one of those voters holds both. Of all of them the one with the
-    ///   best log has the same configuration, may stand and wins (D-213). The first exception is
+    ///   best log has the same configuration, may stand and wins (D-213). The exception is
     ///   a right half that needs the vote of a placeholder, which grants nothing (Q22). SHARD.md
     ///   §5 says where no apply ends it: an install put that voter's replica of the parent past
     ///   the split, or it has no replica of the parent (#220), or the parent left its node first.
     ///   Only a leader of the right half could then install it there, and nobody is elected. The
     ///   range is called live all the same, as it was before.
     ///   [`crate::shard::RightHalf::excused`] answers for #220's shape in the meta convergence
-    ///   bound alone (D-113, D-142). The second is a voter that has no address of another one
-    ///   while range 0 has no leader to give it (#320). The rule reads no routes, so it counts
-    ///   the two as able to elect each other. No sweep on main reaches that: every node there has
-    ///   every address in its configuration.
+    ///   bound alone (D-113, D-142). The rule reads no routes, and it needs none. The one that
+    ///   stands has the address of every voter of its configuration (D-223), and a voter without
+    ///   the address of the one that stands answers it where its request came from (D-NNN, #320).
     /// - It never excuses a range that a majority could serve. Nobody else can win, but with a
     ///   vote that was given before: a replica that is down or removed does not answer, a
     ///   quarantined one refuses, and so does one with a more up-to-date log. A sitting leader
@@ -5024,7 +5023,7 @@ impl Report {
         if let Err(violation) = crate::raft_checks(&self.records, SERVERS, self.variants) {
             return fail(violation);
         }
-        // SHARD.md §8's checks 7 to 10 and 14 to 24, those of them `range_layer` asks,
+        // SHARD.md §8's checks 7 to 10 and 14 to 25, those of them `range_layer` asks,
         // folded over the whole trace of a run that traces descriptors: the node's. One
         // group traces none (Q40).
         // D-097
@@ -11623,7 +11622,7 @@ pub(crate) struct Watch {
     /// check kept across looks, so a look costs only the records since the last
     /// one (D-046).
     checker: invariants::Checker,
-    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 23, of them 15 only in a
+    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 25, of them 15 only in a
     /// watch from [`Watch::for_moves`] — fed the same records at the same looks (Q40).
     /// Inactive on one group.
     // D-097
@@ -12450,6 +12449,12 @@ mod tests {
         // A vote behind the flag that was decided before the hold.
         assert_eq!(
             removal(vec![let_go(200), silence(ms(501)), votes(510, 50)]),
+            (3, Ok(vec![TimerRemoval::ResetMovedBack { reset: 4 }]))
+        );
+        // The flag was decided 420 ms after the last sign of life that the trace had then, less the
+        // hold, so it alone is no reason. The vote was decided in the hold.
+        assert_eq!(
+            removal(vec![let_go(200), flag(601, 520), votes(610, 130)]),
             (3, Ok(vec![TimerRemoval::ResetMovedBack { reset: 4 }]))
         );
     }
@@ -14430,6 +14435,7 @@ mod tests {
         let alive = vec![
             hold(100),
             let_go(200),
+            quiet(450),
             campaigns,
             hold(850),
             quiet(1100),
@@ -14717,6 +14723,27 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // And none of them but the removal ends the hold. This one lasts 350 ms, which is too long to
+        // excuse, so the silence that it began in is a gap whatever comes next.
+        for (what, records) in one(440) {
+            if what == "its removal" {
+                continue;
+            }
+            let mut all = vec![
+                on(0, term(1, 1, "follower", None)),
+                on(350, TraceEvent::RangeCollectionHeld { server, range }),
+                silence(ms(405)),
+            ];
+            all.extend(records);
+            all.push(on(
+                700,
+                TraceEvent::RangeCollectionReleased { server, range },
+            ));
+            let found = report(all, Vec::new()).timer_gaps(TimerResets::ALL);
+            let first = found.first().map(|gap| (gap.since, gap.at));
+            assert_eq!(first, Some((ms(0), ms(405))), "{what} in a long hold");
         }
     }
 
