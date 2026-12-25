@@ -62,6 +62,60 @@ fn chain(parts: Vec<Vec<TraceRecord>>) -> Vec<TraceRecord> {
     parts.concat()
 }
 
+/// Two ranges beside each other, and node 3's start past an untraced split of range 2.
+fn two_ranges(sixth: Vec<TraceRecord>) -> Vec<TraceRecord> {
+    let mut records = Vec::new();
+    for node in 1..=3 {
+        records.push(created(node, 2, b"a", b"z", 1, &[1, 2, 3]));
+        records.push(created(node, 3, b"z", b"zz", 1, &[1, 2, 3]));
+    }
+    records.extend([restated(1, &[2, 3]), restated(3, &[2, 3])]);
+    records.push(leased(1, 1, run_of(1), 6, 9, 1));
+    records.extend([leader(1, 2, 2, 3), leader(1, 3, 2, 3), crashed(3)]);
+    records.extend([recovered(3, 2, 5), stated(3, 2, 5, b"a", b"m", 2)]);
+    records.extend([recovered(3, 6, 5), stated(3, 6, 5, b"m", b"z", 2)]);
+    records.extend([recovered(3, 3, 3), stated(3, 3, 3, b"z", b"zz", 1)]);
+    records.push(restated(3, &[2, 3, 6]));
+    records.extend(sixth);
+    records
+}
+
+#[test]
+fn review319_second_round() {
+    use ApplyEffect::{Applied, OutOfSpan};
+    let twice = || split_records(1, 3, 50, 2, b"zm", b"z", b"zz", 1, 6);
+    let there = || vec![installed_as_created(9, 6, 6, b"m", b"z", 2)];
+    show("19 id 6 is taken twice, node 9 has the first by an install, run ends",
+        &chain(vec![two_ranges(there()), twice()]));
+    show("20 the same, and the first split is traced after",
+        &chain(vec![two_ranges(there()), twice(), split_traced()]));
+    show("21 the first alone, traced after (right)", &chain(vec![two_ranges(there()), split_traced()]));
+    show("22 a range that nobody made, served, run ends", &chain(vec![
+        started(b"m", 2)[..8].to_vec(),
+        vec![recovered(3, 2, 0), stated(3, 2, 0, b"a", b"z", 1)],
+        vec![recovered(3, 99, 3), stated(3, 99, 3, b"z", b"zz", 4), restated(3, &[2, 99])],
+        vec![applied(3, 99, 4, b"zb", Applied), read(3, 99, b"zb", 4)],
+    ]));
+    show("23 wrong at one start, right at the next, run ends", &chain(vec![
+        started(b"k", 2)[..10].to_vec(),
+        vec![restated(3, &[2]), leader(3, 2, 3, 5), applied(3, 2, 6, b"l", OutOfSpan)],
+        vec![crashed(3), recovered(3, 2, 6), stated(3, 2, 6, b"a", b"z", 1), restated(3, &[2])],
+        vec![applied(3, 2, 7, b"l", Applied)],
+    ]));
+    let folded = |records: &[TraceRecord]| super::folded(records);
+    let late = chain(vec![
+        started(b"m", 2)[..8].to_vec(),
+        vec![recovered(3, 2, 5), stated(3, 2, 5, b"a", b"m", 2)],
+        vec![recovered(3, 6, 6), stated(3, 6, 6, b"m", b"z", 5), restated(3, &[2, 6])],
+        vec![applied(3, 6, 7, b"x", Applied)],
+        split_traced(),
+    ]);
+    show("24 a write at a stated generation 5, of a range whose creation lands after", &late);
+    let map = folded(&late);
+    println!("R319\t24 a write at a stated generation 5, of a range whose creation lands after\tthe map before that write at the end: generation {:?}",
+        map.descriptors().before(6, 7).map(|held| held.generation));
+}
+
 #[test]
 fn review319_faults_by_hand() {
     use ApplyEffect::{Applied, OutOfSpan};
