@@ -2137,6 +2137,12 @@ fn clients_cut_off_past_the_bound_after_the_heal_are_caught_by_the_reading_from_
 // its asker, asking anew after `SPLIT_RETRY`, was answered before the last heal and was no longer
 // one D-092's check asks of. It is re-pinned on seed 448, on the sweep's own schedule, found by a
 // search of seeds 0 to 9 999 on both. Every other pin here holds on D-143's tree as it stood.
+//
+// D-225: a store that was lost comes back by snapshots alone on the correct node. Four pins that need
+// a lost store have a new seed, with the same shape on the correct node, and what is said of the old
+// one above is history: 1068, 329 and 68 are 657, 313 and 300, on the plain schedule, and 992 under
+// `RefusedAfterRefill` is 156, on the sweep's own. For 2147 and 1137 no other seed among 17 000 has
+// the shape, and they run as they were found.
 
 /// A shape-drawn pin's run on the schedule it was found on, [`shard::Schedule::shaped`]: the
 /// sweep's before `Fault::MetaReorder` moved it.
