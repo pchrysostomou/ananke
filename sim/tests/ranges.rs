@@ -27,16 +27,36 @@
 //! (`ranges::placeholder`, SHARD.md §5, D-180), each with a pair that is seen to fail: its
 //! rejection reaches the leader and teaches its node no address, a leader is told by it that
 //! it can confirm no read, and a stream the node cannot answer takes no receive slot.
+//!
+//! So has a split that a node's log brings it after the right half, or a part of it, has come
+//! (`ranges::held`, SHARD.md §5, D-214): the split leaves what is there as it is, and without
+//! the rule it makes the right half over it, or removes its keys. And one that comes once the
+//! right half has left the node again (`ranges::left`, D-211): it makes none.
+//!
+//! So has an install that meets the deletes of its range that still wait in its node's queue
+//! (`ranges::queued`, SHARD.md §5, D-220): the snapshot's keys stay, and without the rule a late
+//! delete takes them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::TraceEvent;
+use ananke_env::sim::TraceRecord;
 use ananke_raft::core::Variants;
+use ananke_raft::invariants::{IncomingJudged, no_vote_after_a_loss};
+use ananke_shard::invariants::{self, Judged};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
-use ananke_sim::{VariantOutcome, assert_decided, ranges, seeds, sweep, verdict, write_trace};
+use ananke_sim::ranges::addresses::{self, Outage, Restarted};
+use ananke_sim::ranges::held::{self, Beside, Case, Found};
+use ananke_sim::ranges::left;
+use ananke_sim::ranges::placeholder::{self, Arm, Third, Traffic};
+use ananke_sim::ranges::queued;
+use ananke_sim::switch::SwitchWaits;
+use ananke_sim::{
+    VariantOutcome, assert_decided, lease, raft_checks, ranges, seeds, sweep, tally, traced,
+    verdict, write_trace,
+};
 
 /// The correct node, on the seeds this tier runs.
 fn correct(seed: u64) -> ranges::Report {
@@ -93,9 +113,16 @@ fn every_seed_passes_on_the_correct_node() {
     let mut per_range_per_second = 0.0f64;
     let mut busiest_range_per_second = 0.0f64;
     let mut multi_range_frames = 0usize;
+    // D-216: how often the checks that can have nothing to judge had something.
+    let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(seeds, |seed| {
         let report = correct(seed);
-        let outcome = report.check();
+        let had = invariants::judged(report.records());
+        *tally(&judged) += had;
+        // D-215: no replica votes while a lease can count on its promise. No clock drifts here.
+        let outcome = report
+            .check()
+            .and_then(|()| lease::promises_kept(seed, report.records(), &[]));
         if outcome.is_err() {
             write_trace(&format!("ranges-{seed}"), &report.checked.jsonl());
         }
@@ -150,6 +177,7 @@ fn every_seed_passes_on_the_correct_node() {
         multi_range_frames += several;
     }
     let bound = ranges::Report::write_bound();
+    println!("ranges: {}", judged.into_inner().unwrap());
     println!(
         "ranges: {seeds} seeds, {creations} bootstrap creations, leaders by range {leaders:?}, \
          applies by range {applies:?}, {records} records in all, at most \
@@ -599,6 +627,16 @@ fn the_ranges_of_one_node_draw_their_own_election_timeouts() {
     );
 }
 
+/// What every run of a server that lost its store is asked, to the end of the run: checks 1 to 4
+/// and the commit majority, that no store is told twice that its loss is settled, and that the
+/// server gives no vote and leads nothing afterwards. The node of these runs is alone, so nothing
+/// is committed, and what they can show is a replica that votes or leads.
+// D-212
+fn sound(records: &[TraceRecord]) {
+    raft_checks(records, ranges::NODES, Variants::default()).expect("checks 1 to 4");
+    no_vote_after_a_loss(traced(records)).expect("no vote after the loss");
+}
+
 /// Q15's whole-node refusal and its re-seed, on the node that has real range
 /// membership (SHARD.md §11, storage 8; §12's "A loss in the shared engine").
 ///
@@ -628,6 +666,7 @@ fn a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it() {
 
     let (records, dirs) =
         ranges::refused_whole_dirs(1, for_, NodeVariants::correct(), RangeVariants::correct());
+    sound(&records);
     let read = ranges::refusal(&records);
 
     // The node is refused once, as a node, and every replica it holds is refused with
@@ -918,9 +957,9 @@ fn each_range_draws_its_election_timer_from_its_own_stream() {
 ///
 /// The re-seed's own choice is made in the run above. This one is made in
 /// `server::run`, before any store opens, over the listing beside the node, and until
-/// this test nothing in the simulator asked it — `newest_not_lost` was driven only by
-/// `reseed::tests` calling it directly, so a `run` that ignored it and opened the
-/// directory configuration names every time passed the whole tree. That is the defect
+/// this test nothing in the simulator asked it — the choice (`start_dir` since D-212) was
+/// driven only by `reseed::tests` calling it directly, so a `run` that ignored it and opened
+/// the directory configuration names every time passed the whole tree. That is the defect
 /// a check that drives the helper instead of the thing under test leaves behind.
 ///
 /// The evidence is what a wrong answer would cost: the configured directory is marked
@@ -939,6 +978,7 @@ fn a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_agai
 
     let (records, dirs) =
         ranges::refused_whole_restarted(1, for_, NodeVariants::correct(), RangeVariants::correct());
+    sound(&records);
     let read = ranges::refusal(&records);
 
     assert_eq!(
@@ -1119,11 +1159,38 @@ fn spread<T>(seeds: &[T], figure: impl Fn(&T) -> u64) -> (u64, u64) {
     (figures().min().unwrap_or(0), figures().max().unwrap_or(0))
 }
 
+/// What the checks that can have nothing to judge had to judge over a sweep's runs: check
+/// 13's incoming voters, and the range layer's.
+// D-216
+#[derive(Default)]
+struct Asked(std::sync::Mutex<(IncomingJudged, Judged)>);
+
+impl Asked {
+    fn add(&self, records: &[TraceRecord]) {
+        let (incoming, judged) = (placeholder::incoming(records), invariants::judged(records));
+        let mut sums = tally(&self.0);
+        sums.0 += incoming;
+        sums.1 += judged;
+    }
+
+    fn print(self, what: &str) {
+        let (incoming, judged) = self.0.into_inner().unwrap();
+        println!("ranges: {what}: {judged}");
+        println!("ranges: {what}: {incoming}");
+    }
+}
+
 /// Runs node 5's cut from range 0 under `arm` and prints what passed between it and its
 /// leader.
 // D-180
 fn cut_off(seeds: u64, arm: Arm) {
-    let traffic = each(seeds, |seed| placeholder::cut(seed, arm)?.check());
+    let asked = Asked::default();
+    let traffic = each(seeds, |seed| {
+        let run = placeholder::cut(seed, arm)?;
+        asked.add(&run.records);
+        run.check()
+    });
+    asked.print(&format!("node 5 cut off from range 0, {arm:?}"));
     let of = |figure: fn(&Traffic) -> usize| spread(&traffic, |t| figure(t) as u64);
     println!(
         "ranges: node 5 cut off from range 0, {arm:?}, on {seeds} seeds, least and most a seed: \
@@ -1162,6 +1229,16 @@ fn a_placeholder_with_a_configured_route_is_fed_without_range_zero() {
     cut_off(share(), Arm::Configured);
 }
 
+/// The same cut, with the leader a voter of the other range from before node 5's crash. The
+/// configuration of that range is on node 5 and carries the address (D-NNN), so the correct
+/// node needs no configured one: it answers its leader over that route from its start on, sends
+/// nothing back to a sender, asks range 0 for nothing and is fed inside the cut. On every seed.
+// D-NNN
+#[test]
+fn a_placeholder_whose_leader_another_range_names_is_fed_without_range_zero() {
+    cut_off(share(), Arm::Named);
+}
+
 /// The pair, `PlaceholderRefusalDropped`, the node before D-180, in the same cut: the
 /// leader's appends reach it, it sends its leader nothing, and no stream is opened. On every
 /// seed.
@@ -1196,9 +1273,13 @@ fn reads(what: &str, reads: &[placeholder::Reads]) {
 // D-180
 #[test]
 fn a_lost_voters_leader_is_told_that_it_can_confirm_no_read() {
+    let asked = Asked::default();
     let held = each(seeds(), |seed| {
-        placeholder::lost_voter(seed, NodeVariants::correct())?.check()
+        let run = placeholder::lost_voter(seed, NodeVariants::correct())?;
+        asked.add(&run.records);
+        run.check()
     });
+    asked.print("a voter lost while range 0 has no leader, the correct node");
     reads("the correct node", &held);
 }
 
@@ -1238,10 +1319,27 @@ fn slots(what: &str, slots: &[placeholder::Slots]) {
 // D-180
 #[test]
 fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
+    let asked = Asked::default();
     let held = each(seeds(), |seed| {
-        placeholder::three_streams(seed, NodeVariants::correct())?.check()
+        let run = placeholder::three_streams(seed, NodeVariants::correct(), Third::NamesAnother)?;
+        asked.add(&run.records);
+        run.check()
     });
+    asked.print("two streams no answer leaves for and one with a route, the correct node");
     slots("the correct node", &held);
+}
+
+/// The same three streams, with the leader of the first two a voter of the third range. The
+/// snapshot of the third brings its address (D-NNN), so the node can answer the first two from
+/// there on and is fed them too, while range 0 has no leader. On every seed.
+// D-NNN
+#[test]
+fn a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges() {
+    let fed = each(share(), |seed| {
+        let node = NodeVariants::correct();
+        placeholder::three_streams(seed, node, Third::NamesTheLeader)?.told_by_a_snapshot()
+    });
+    slots("the third names the leader of the two", &fed);
 }
 
 /// The pair, `UnanswerableStreamTakesASlot`: the two hold both slots, and the third waits
@@ -1251,7 +1349,328 @@ fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
 fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
     let node = NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]);
     let caught = each(share(), |seed| {
-        placeholder::three_streams(seed, node)?.starved()
+        placeholder::three_streams(seed, node, Third::NamesAnother)?.starved()
     });
     slots("UnanswerableStreamTakesASlot", &caught);
+}
+
+/// Runs two voters that start again while range 0 has no leader, and prints how soon each range
+/// had one of them for its leader.
+// D-NNN
+fn elect_again(
+    what: &str,
+    seeds: u64,
+    run: impl Fn(u64) -> Result<Restarted, String> + Sync + Send,
+) {
+    let asked = Asked::default();
+    let elected = each(seeds, |seed| {
+        let run = run(seed)?;
+        asked.add(&run.records);
+        run.check()
+    });
+    asked.print(what);
+    for (at, half) in ["the range", "its right half"].iter().enumerate() {
+        if elected[0].len() > at {
+            let (least, most) = spread(&elected, |after| after[at].as_millis() as u64);
+            println!("ranges: {what}: {half} led after {least} to {most} ms on {seeds} seeds");
+        }
+    }
+}
+
+/// Two voters that joined start again on their own stores. They are most of their range and hold
+/// all of its log. Every node is up, and range 0 has no voter that may lead
+/// (`addresses::restarted`). The configuration on each carries the other's address (SHARD.md
+/// §7), so they elect a leader and ask range 0 for nothing. On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_elect_a_leader_while_range_zero_has_none() {
+    elect_again(
+        "two voters that joined, range 0 without a leader",
+        seeds(),
+        |seed| addresses::restarted(seed, Outage::NobodyMayLead, RangeVariants::correct()),
+    );
+}
+
+/// The same with every bootstrap node down, in a range that has split: its right half has the
+/// addresses in the configuration that the split's apply wrote. On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_lead_both_halves_with_every_bootstrap_node_down() {
+    elect_again("two halves, every bootstrap node down", share(), |seed| {
+        addresses::restarted(seed, Outage::AllDown, RangeVariants::correct())
+    });
+}
+
+/// Two voters that joined under `variant`, in each outage: nobody is elected in five seconds,
+/// each drops its requests to the other and asks range 0 in vain, and check 25 says so.
+// D-NNN
+fn no_route_between_them(variant: RangeVariant) {
+    for outage in [Outage::NobodyMayLead, Outage::AllDown] {
+        let words = each(share(), |seed| {
+            addresses::restarted(seed, outage, RangeVariants::of(&[variant]))?.caught()
+        });
+        println!(
+            "ranges: {variant:?}, {outage:?}: on {} seeds: {}",
+            words.len(),
+            words[0]
+        );
+    }
+}
+
+/// The pair, `EntryLeavesOutAddresses`, the server before D-NNN. On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_elect_nobody_where_the_entry_leaves_their_addresses_out() {
+    no_route_between_them(RangeVariant::EntryLeavesOutAddresses);
+}
+
+/// The pair, `StartIgnoresAddresses`: the entry carries them and the start does not read them.
+/// On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_elect_nobody_where_a_start_ignores_their_addresses() {
+    no_route_between_them(RangeVariant::StartIgnoresAddresses);
+}
+
+/// The pair while the operator changes the files. Those of the bootstrap nodes, one of which
+/// leads both changes, name nodes 4 and 5 already, and the two's own files do not name each
+/// other yet. The leader asks range 0 all the same, so its entries carry both addresses.
+// D-NNN
+#[test]
+fn a_leader_whose_own_file_names_a_joining_server_still_carries_its_address() {
+    let after = each(share(), |seed| {
+        let correct = RangeVariants::correct();
+        addresses::restarted_where_the_leaders_file_names_them(seed, correct)?.check()
+    });
+    println!(
+        "ranges: the leader's file names them: on {} seeds a leader after {:?} to {:?}",
+        after.len(),
+        after.iter().flatten().min(),
+        after.iter().flatten().max()
+    );
+}
+
+/// The same with `LeaderTrustsItsFile`: the leader does not ask, and the entries carry no
+/// address. On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_elect_nobody_where_the_leader_trusts_its_own_file() {
+    let words = each(share(), |seed| {
+        let trusts = RangeVariants::of(&[RangeVariant::LeaderTrustsItsFile]);
+        addresses::restarted_where_the_leaders_file_names_them(seed, trusts)?.caught()
+    });
+    println!(
+        "ranges: LeaderTrustsItsFile: on {} seeds: {}",
+        words.len(),
+        words[0]
+    );
+}
+
+/// Builds a split beside its right half as `case` says on each of `seeds` seeds, every node
+/// under `range`, asks `verdict` of each run, and prints what the splits found and left, and what
+/// the checks had to judge.
+// D-214
+fn beside(
+    seeds: u64,
+    case: Case,
+    range: RangeVariants,
+    verdict: fn(&Beside) -> Result<Found, String>,
+) {
+    let asked = Asked::default();
+    let found = each(seeds, |seed| {
+        let run = held::beside(seed, case, range)?;
+        asked.add(&run.records);
+        verdict(&run)
+    });
+    asked.print(&format!("a split beside its right half, {case:?}, {range}"));
+    println!(
+        "ranges: a split beside its right half, {case:?}, {range}, on {seeds} seeds: least and \
+         most a seed, the node's range {:?} entries past the split, {:?} of its {} keys on the \
+         node's disk at the end; it followed its leader on {}",
+        spread(&found, |f| f.ahead),
+        spread(&found, |f| f.kept as u64),
+        case.keys().len(),
+        found.iter().filter(|f| f.follows).count(),
+    );
+}
+
+/// A split that a node's log brings it after its right half has (`held::beside`). The node lost
+/// its store, the right half's leader reached it first, and the right half it holds is past the
+/// split. The split's apply changes the parent and leaves that right half as it is: one replica
+/// of it, every key of it on the disk, and it follows its leader. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::Voter, correct, Beside::check);
+}
+
+/// The same where the node starts again before the split reaches it, so it holds the right half
+/// from that start. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_right_half_that_its_node_started_with() {
+    let correct = RangeVariants::correct();
+    beside(share(), Case::Restarted, correct, Beside::check);
+}
+
+/// The same where the parent has split twice. Both right halves reached the node first, and the
+/// parent's log brings both splits, each beside its own. No voter is changed. The first split gives
+/// the parent a descriptor, whose span the second right half lies in. Check 8 names the two on
+/// every seed, from the first split to the second: **asserted open**.
+// D-214
+#[test]
+fn a_split_after_another_leaves_a_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(share(), Case::Twice, correct, Beside::check);
+}
+
+/// The same where the right half has split since, and has left the node: what reached the node
+/// first is the right half's own right half, and the right half does not come. The split's apply
+/// leaves that part as it is and makes nothing over it. Check 8 has the node wait for the right
+/// half from there. On every seed.
+// D-214
+#[test]
+fn a_split_leaves_a_part_of_its_right_half_that_reached_its_node_first() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::Part, correct, Beside::check);
+}
+
+/// The same on a node that was no voter of the parent at the split, whose apply removes the keys
+/// of the right half's span where the node holds none of it. Here it holds the right half, or
+/// a part of it alone. The parent's log then holds a change of its voters below the split, and
+/// that change's apply gives the parent its whole old span beside what is there. Check 8 names
+/// it on every seed, before the split: **asserted open**.
+// D-214
+#[test]
+fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
+    let correct = RangeVariants::correct();
+    beside(seeds(), Case::NonVoter, correct, Beside::check);
+    beside(share(), Case::NonVoterPart, correct, Beside::check);
+}
+
+/// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent. The
+/// split makes the right half a second time, under the core that the install gave it. The node
+/// refuses every entry that the right half commits from there on, or it cannot open the store
+/// that the split made (`Beside::caught`). Check 8's created-twice clause names it. No other fold
+/// does, but for the overlap clause where the parent has split twice, which names what it names on
+/// the correct node. Where a part of the right half is there, the split makes the right half over
+/// it, and the overlap clause alone names the two. On every seed.
+// D-214
+#[test]
+fn a_split_that_ignores_a_right_half_makes_one_over_it() {
+    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
+    for case in [Case::Voter, Case::Restarted, Case::Twice, Case::Part] {
+        beside(share(), case, ignores, Beside::caught);
+    }
+}
+
+/// The same pair on a node that was no voter of the parent: the split removes every key that the
+/// node holds of the right half, or of a part of it. Check 8's install clause names it. On every
+/// seed.
+// D-214
+#[test]
+fn a_split_that_ignores_a_right_half_removes_its_keys() {
+    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
+    for case in [Case::NonVoter, Case::NonVoterPart] {
+        beside(share(), case, ignores, Beside::caught);
+    }
+}
+
+/// A split that a node's log brings it once it has left the right half (`left::split_after`). The
+/// node made its mark of the right half since it started, so no start has read it, and the split's
+/// apply runs in another task than the one that made it. It sees the mark and makes no right half.
+/// The range takes the node in again later, and its leader feeds it. On every seed.
+///
+/// The pair, `ReturnsBelowRemoval`: the split asks no mark and makes the right half of before the
+/// node left it. Check 23 names that, and no other fold does. On every seed.
+// D-211
+#[test]
+fn a_split_makes_no_right_half_that_its_node_left_since_it_started() {
+    let asked = Asked::default();
+    let after = each(share(), |seed| {
+        let run = left::split_after(seed, RangeVariants::correct())?;
+        asked.add(&run.records);
+        run.check()
+    });
+    asked.print("a split after its right half was left, the correct node");
+    println!(
+        "ranges: a split after its right half was left, on {} seeds, least and most a seed: \
+         {:?} ms after the removal",
+        after.len(),
+        spread(&after, |after| after.as_millis() as u64),
+    );
+    let asks_no_mark = RangeVariants::of(&[RangeVariant::ReturnsBelowRemoval]);
+    each(share(), |seed| {
+        left::split_after(seed, asks_no_mark)?.caught()
+    });
+}
+
+/// Prints what the installs left whose nodes still had deletes of their range to apply, and
+/// returns how the two sides waited for each other.
+// D-220
+fn beside_deletes(what: &str, found: &[queued::Found]) -> SwitchWaits {
+    let mut waits = SwitchWaits::default();
+    found.iter().for_each(|f| waits.add(f.waits));
+    let runs = |of: fn(&queued::Found) -> bool| found.iter().filter(|f| of(f)).count();
+    println!(
+        "ranges: an install beside {} deletes that wait, {what}, on {} seeds: least and most a \
+         seed, {:?} of them applied once the switch had its number, {:?} keys lost and {:?} found \
+         missing by a client; {} seeds lost a key, a client found one missing on {}, and the \
+         store refused an entry on {}; a job waited for the install {}, and the install for a \
+         job {}",
+        queued::KEYS,
+        found.len(),
+        spread(found, |f| f.late as u64),
+        spread(found, |f| f.lost as u64),
+        spread(found, |f| f.unread as u64),
+        runs(|f| f.lost > 0),
+        runs(|f| f.unread > 0),
+        runs(|f| f.refused),
+        waits.jobs,
+        waits.for_jobs,
+    );
+    waits
+}
+
+/// An install that meets deletes of its range in its node's queue (`queued::queued`). The
+/// snapshot has every deleted key again. The deletes wait for the install, or it waits for them,
+/// so every key is on the node at the end and a client reads each there once the node leads. On
+/// every seed, and every tier has both waits.
+// D-220
+#[test]
+fn an_install_keeps_the_keys_whose_deletes_wait_on_its_node() {
+    let asked = Asked::default();
+    let found = each(seeds(), |seed| {
+        let run = queued::queued(seed, NodeVariants::correct())?;
+        asked.add(&run.records);
+        run.check()
+    });
+    asked.print("an install beside deletes that wait, the correct node");
+    let waits = beside_deletes("the correct node", &found);
+    assert!(
+        waits.jobs.times > 0 && waits.for_jobs.times > 0,
+        "one of the two sides never waited: {waits}"
+    );
+}
+
+/// The pair, `JobsRunInsideTheSwitch`, the hold before D-220. The deletes that run once the
+/// engine has numbered the switch stay on top of the snapshot's keys, and those keys are gone: on
+/// 977 of a thousand seeds. On 248 of them the node leads, and a client that reads the keys there
+/// finds them missing, which breaks linearizability, and check 24 names the install that left them
+/// out (D-216). On the other 729 a delete still runs when the install ends, and the range fails on
+/// that node.
+// D-220
+#[test]
+fn an_install_loses_the_keys_whose_deletes_run_inside_it() {
+    let node = NodeVariants::of(&[NodeVariant::JobsRunInsideTheSwitch]);
+    let found = each(share(), |seed| queued::queued(seed, node)?.caught());
+    beside_deletes("JobsRunInsideTheSwitch", &found);
+    let share_of = |of: fn(&queued::Found) -> bool| {
+        found.iter().filter(|f| of(f)).count() as f64 / found.len() as f64
+    };
+    assert!(
+        share_of(|f| f.lost > 0) > 0.5 && share_of(|f| f.unread > 0) > 0.05,
+        "too few seeds lost a key, or too few clients found one missing: {found:?}"
+    );
 }
