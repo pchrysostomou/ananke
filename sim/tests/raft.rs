@@ -4845,9 +4845,7 @@ struct QuorumFigures {
     /// commit.
     // D-222
     by_installs: BTreeMap<usize, u64>,
-    /// The runs in which that commit came later than [`quorum::HOLD`] after the cut, which the
-    /// open half let none do before D-222.
-    commits_past_the_old_hold: u64,
+    late_commits: quorum::LateCommits,
     chunk_acks: usize,
     refused_rejections: usize,
     oversized: usize,
@@ -4874,9 +4872,8 @@ impl QuorumFigures {
         if let Some(at) = hold.commit_after_install {
             self.commits_after_install += 1;
             self.slowest_commit_windows = self.slowest_commit_windows.max(windows(at));
-            let late = at.duration_since(cut) > quorum::HOLD;
-            self.commits_past_the_old_hold += u64::from(late);
         }
+        self.late_commits.add(cut, &hold);
         *self.by_installs.entry(hold.installs.len()).or_default() += 1;
         self.chunk_acks += hold.chunk_acks;
         self.refused_rejections += hold.refused_rejections;
@@ -4910,16 +4907,9 @@ fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open
             Half::Blocked => assert_eq!(figures.step_downs_naming_the_refused, figures.seeds),
             Half::Open => {
                 assert_eq!(figures.commits_after_install, figures.seeds);
-                // D-222: 49 of the first sixty thousand seeds, and at most 12 of ten thousand in a
-                // row. A fault that makes more runs late is seen here, whatever each looks like.
-                let most = 2 + figures.seeds / 500;
-                assert!(
-                    figures.commits_past_the_old_hold <= most,
-                    "{} of {} runs committed later than {:?} after the cut, more than {most}",
-                    figures.commits_past_the_old_hold,
-                    figures.seeds,
-                    quorum::HOLD
-                );
+                // D-222: 124 of the first 140,000 seeds, and at most 15 of ten thousand in a row. A
+                // fault that makes more runs late is seen here, whatever each looks like.
+                assert_eq!(figures.late_commits.check(), Ok(()));
             }
             Half::Early => unreachable!("the early cut has its own tests below"),
         }

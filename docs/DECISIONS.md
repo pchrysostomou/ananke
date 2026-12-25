@@ -41964,14 +41964,17 @@ while it streams. Its runs look as if no client had written. Clause 6 asks for t
   messages follow: the heartbeat, the follower's refusal, the next snapshot's first chunk and its answer.
   That makes the bound.
 - *After the last install* a correct leader needs a few messages. "Ready" is the later of that install and
-  the first entry to commit. The slowest commit of 40,000 seeds came 51 ms after it
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51785167739)), and the bound is one check-quorum window.
+  the first entry to commit. The slowest commit of the 80,000 seeds named below came 54 ms after it,
+  and the bound is one check-quorum window.
 - The entry is part of "ready" because nothing makes a client write in time. The slowest run with one
   snapshot shows it: seed 38787 had its snapshot after 0.38 s and nothing to commit for 0.83 s more.
 - *A write that reached the leader* had its entry at the same instant, each of 207,989 in the 60,000 runs
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51793441599)). The bound is a tick.
-- 49 of the 60,000 runs commit later than 1.5 s, and at most 12 of 10,000 seeds in a row. The sweep's
+- 49 of the 60,000 runs commit later than 1.5 s, and at most 15 of 10,000 seeds in a row. The sweep's
   bound there is 22.
+
+A review ran the correct leader on 80,000 other seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51796058066)). None fails. The slowest commits
+came 1.058 s, 1.632 s and 2.206 s after the cut, and 75 runs are late, at most 13 of each ten thousand.
 
 **What the check sees now.** Runs that fail, of the same 1,000 seeds. "Old" is the check before this
 entry, asked of the same runs with the hold ended 1.5 s after the cut. "Second" is this entry's second
@@ -42027,6 +42030,13 @@ two faults, [51793441599](https://github.com/pchrysostomou/ananke/actions/runs/5
   snapshots, each later than the one before, without a silence, and the leader committed in time after the
   last. A correct run can look the same, and 49 of the 60,000 do. The count over the sweep is what sees
   such a fault when it is in more than a few runs.
+- *A leader that streams an older snapshot than it has* is one that only the count sees. If it does so in
+  its first stream, 101 of 1,000 runs failed the old bound, and none fails by itself now. All 101 are late,
+  where 4 may be ([51796058066](https://github.com/pchrysostomou/ananke/actions/runs/51796058066)). In all its streams it is 335 runs and 16, with 333 late.
+- *What the count can miss.* A run that failed the old bound and passes now is always a late one. So at
+  1,000 seeds at most 4 such runs go unseen, and at 10,000 at most 22. At the 100 seeds of a pull request
+  two may, so a fault in 0.5 to 4 % of the runs is seen there less often than before: the same review has
+  40 blocks of 100 seeds with such faults, of which 11 fail, where the old bound failed 29.
 - *A write that waits 5 ms or 9 ms for its entry* passes. The old bound failed none and one of 1,000 runs.
 
 Clause 3 rests on a network that loses nothing, as this scenario's is. A lost chunk is sent again only
@@ -42189,6 +42199,10 @@ The second repair of the open half has runs of its own:
   counted from the first install. The test fails each time ([51794727215](https://github.com/pchrysostomou/ananke/actions/runs/51794727215)).
 - `the_open_half_fails_a_leader_that_makes_no_entry_of_a_write_that_reached_it` does the same for clause 6,
   and fails with each of six changes to it, in the same run.
+- `a_sweep_of_the_open_half_allows_a_few_runs_that_commit_late` holds the count. A review took it away, and
+  no test fell. It also found two changes that the first two tests let pass: the longer bound for the first
+  step after the cut, and clause 6 asked only until the last install. Each of the three changes makes a
+  test fail now ([51798574056](https://github.com/pchrysostomou/ananke/actions/runs/51798574056)).
 
 No row of `scripts/nightly-shards.txt` moves. The three tests that run the open half were weighed twice each at
 10,000 seeds ([51771488823](https://github.com/pchrysostomou/ananke/actions/runs/51771488823)). The open

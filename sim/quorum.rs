@@ -302,6 +302,43 @@ pub struct Install {
     pub last_index: u64,
 }
 
+/// The runs of a sweep of the open half, and how many of them committed later than [`HOLD`] after
+/// the cut, which none was allowed to before D-222.
+///
+/// A correct leader does so in about one run of a thousand, where the follower needs more than one
+/// snapshot. So one such run says nothing. A fault that makes more runs late can be one that no
+/// single run shows: a leader that streams an older snapshot than it has, for one.
+// D-222
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LateCommits {
+    runs: u64,
+    late: u64,
+}
+
+impl LateCommits {
+    /// Counts one run, by its cut and what happened in its hold.
+    pub fn add(&mut self, cut: Instant, hold: &Hold) {
+        let commit = hold.commit_after_install;
+        self.runs += 1;
+        self.late += u64::from(commit.is_some_and(|at| at.duration_since(cut) > HOLD));
+    }
+
+    /// Fails if more than two runs and one in 500 were late.
+    ///
+    /// # Errors
+    ///
+    /// How many were, and how many may be.
+    pub fn check(&self) -> Result<(), String> {
+        let (Self { runs, late }, most) = (*self, 2 + self.runs / 500);
+        if late > most {
+            return Err(format!(
+                "commit: {late} of {runs} runs committed later than {HOLD:?} after the cut, more than {most}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn node(id: u64) -> NodeId {
     NodeId::new(u32::try_from(id).expect("small"))
 }
@@ -2393,9 +2430,9 @@ mod tests {
 
         // So it is from the cut on.
         let after_cut = |r: &TraceRecord| r.decided > cut;
-        let by = cut + ms(30) - hold.steps[0].at;
-        assert_eq!(judged(&mut report, later(&own, after_cut, by)), Ok(()));
-        let late = later(&own, after_cut, by + nano);
+        let begins = cut + ms(30) - hold.steps[0].at;
+        assert_eq!(judged(&mut report, later(&own, after_cut, begins)), Ok(()));
+        let late = later(&own, after_cut, begins + nano);
         fails(judged(&mut report, late), "heard nothing new");
 
         // More snapshots than one, all installed before the commit, each `apart` from the last.
@@ -2435,6 +2472,11 @@ mod tests {
         let rising =
             |more: u64| -> Vec<u64> { (1..=more).map(|n| install.last_index + n).collect() };
         fails(judged(&mut report, with(&rising(3), nano)), "more than 3");
+        // The first step has the shorter bound also where another snapshot follows.
+        let two = with(&rising(1), nano);
+        assert_eq!(judged(&mut report, later(&two, after_cut, begins)), Ok(()));
+        let late = later(&two, after_cut, begins + nano);
+        fails(judged(&mut report, late), "heard nothing new");
         // The next snapshot starts in time, and one nanosecond too late. The leader's time to
         // commit goes from the last of them.
         let next = with(&rising(2), ms(60));
@@ -2513,11 +2555,43 @@ mod tests {
         assert_eq!(judged(&mut report, late), Ok(()));
         report.disk = Disk::Instant;
 
-        // What comes after the commit is not asked.
+        // The message of a write, and its delivery, both at `at`.
+        let message = |operation: (u64, u64), at: Instant| -> [TraceRecord; 2] {
+            let of = |r: &TraceRecord| match &r.event {
+                TraceEvent::MessageSent {
+                    id, to, payload, ..
+                } if server_of(*to) == Some(cast.leader) => {
+                    let request = Cluster::OneGroup.decode_request(payload.clone())?;
+                    ((request.client, request.seq) == operation).then_some(*id)
+                }
+                _ => None,
+            };
+            let sent = own.iter().find(|r| of(r).is_some()).expect("its message");
+            let heard = |r: &&TraceRecord| match r.event {
+                TraceEvent::MessageDelivered { id, .. } => Some(id) == of(sent),
+                _ => false,
+            };
+            let heard = own.iter().find(heard).expect("its delivery");
+            [sent, heard].map(|r| TraceRecord {
+                at,
+                decided: at,
+                ..r.clone()
+            })
+        };
+
+        // What comes after the commit is not asked, and what comes just before it is, also if the
+        // follower has its last snapshot by then.
         let last = hold.writes.iter().max_by_key(|(_, (heard, _))| *heard);
         let (&operation, &(heard, _)) = last.expect("a write reaches the leader");
         assert!(heard > commit, "the last one does so after the commit");
         assert_eq!(judged(&mut report, without(operation)), Ok(()));
+        let install = hold.installs.last().expect("the follower installs one");
+        let ready = own.iter().position(|r| r.decided > install.at);
+        let ready = ready.expect("records after the install");
+        assert!(install.at + nano < commit, "the commit comes after it");
+        let mut records = without(operation);
+        records.splice(ready..ready, message(operation, install.at + nano));
+        fails(judged(&mut report, records));
 
         // Nor is a copy of a write that had its entry before the cut.
         let before_cut = own.iter().filter(|r| r.decided <= cut);
@@ -2533,25 +2607,40 @@ mod tests {
         let operation = taken
             .last()
             .expect("the leader took a write before the cut");
-        let message = own.iter().find_map(|r| match &r.event {
-            TraceEvent::MessageSent {
-                id, to, payload, ..
-            } if server_of(*to) == Some(cast.leader) => {
-                let request = Cluster::OneGroup.decode_request(payload.clone())?;
-                ((request.client, request.seq) == operation).then_some(*id)
-            }
-            _ => None,
-        });
-        let message = message.expect("its message");
-        let mut copy = own
-            .iter()
-            .find(|r| matches!(r.event, TraceEvent::MessageDelivered { id, .. } if id == message))
-            .expect("its delivery")
-            .clone();
-        (copy.at, copy.decided) = (cut + nano, cut + nano);
+        let [_, copy] = message(operation, cut + nano);
         let place = own.iter().position(|r| r.decided > cut);
         let mut records = own.clone();
         records.insert(place.expect("records after the cut"), copy);
         assert_eq!(judged(&mut report, records), Ok(()));
+    }
+
+    // D-222
+    #[test]
+    fn a_sweep_of_the_open_half_allows_a_few_runs_that_commit_late() {
+        let cut = Instant::ZERO + Duration::from_secs(1);
+        let hold = |after: Option<Duration>| Hold {
+            commit_after_install: after.map(|after| cut + after),
+            ..Hold::default()
+        };
+        let sweep = |runs: u64, late: u64| {
+            let mut commits = LateCommits::default();
+            for run in 0..runs {
+                let by = Duration::from_nanos(u64::from(run < late));
+                commits.add(cut, &hold(Some(HOLD + by)));
+            }
+            commits.check()
+        };
+        for (runs, most) in [(20, 2), (499, 2), (500, 3), (1_000, 4), (10_000, 22)] {
+            assert_eq!(sweep(runs, most), Ok(()));
+            let why = sweep(runs, most + 1).expect_err("one more is too many");
+            assert!(
+                why.contains(&format!("{} of {runs} runs", most + 1)),
+                "{why}"
+            );
+        }
+        // A run without a commit fails by itself, and is not late.
+        let mut commits = LateCommits::default();
+        (0..3).for_each(|_| commits.add(cut, &hold(None)));
+        assert_eq!(commits.check(), Ok(()));
     }
 }
