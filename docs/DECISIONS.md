@@ -3681,6 +3681,9 @@ no verdict changed on a seed whose trace did not.
 
 **Amended by D-212.** A quarantined follower counts for check quorum once its fence is committed.
 
+**Amended by D-222.** The cut of the open half lasts 2.5 s, and its follower may need three snapshots at
+most.
+
 ---
 
 ## PROPOSED D-050 — A term's record carries when the message its step took was received
@@ -20096,6 +20099,9 @@ owner's ruling. Issue #145.
 
 - **Approved (D-139), this entry's:** the not-asked arm and the strengthening, as built.
 - **PROPOSED, for the owner:** the scenario change above (#145).
+
+**Amended by D-222.** A write counts against its range once one of its requests was delivered to a server
+and its client had given it up. The scenario change (#145) is still open.
 
 ---
 
@@ -40107,14 +40113,20 @@ On a node it takes more. This is by reading the code, and no run has it.
   the next store of that server belongs to a placeholder first. A re-seed makes only the replicas
   that configuration names, without those that the node has left (D-211). A placeholder on a rebuilt
   engine gives the mark whatever it is told, for it has no store to keep the word in. So the leader
-  hears the mark before a replica is there that can take the word, but for three ways. A leader that
-  has been replaced can have streamed to the placeholder, and told the replica that came of it. Or
-  the leader streams to a server that it has not heard for a while (D-037), and every answer of the
-  placeholder is lost while the stream gets through. Or the range is the right half of a split: the
-  parent comes back by its log, and the split's apply makes the replica before the leader's next
-  append. That takes a node that was left out of the range while it held no replica of it, since
-  otherwise the node has a mark of its removal and makes none (D-211). In all three the late answer
-  has to outlast all of that.
+  hears the mark before a replica is there that can take the word, unless the replica comes about
+  without an answer that the leader has heard. Four ways to that are known:
+  - A leader that has been replaced streamed to the placeholder, and told the replica that came of
+    it.
+  - The leader streams to a server that is far behind and that it has not heard for a while (D-037),
+    and no answer of the placeholder reaches it before the stream is through.
+  - The stream that filled the lost store's placeholder comes a second time, in late copies of its
+    chunks, and fills the next one. A chunk does not say which store it is meant for.
+  - The range is the right half of a split. The parent comes back by its log, and the split's apply
+    makes the replica before the leader's next append. That takes a node that was left out of the
+    range while it held no replica of it, since otherwise the node has a mark of its removal and
+    makes none (D-211).
+
+  In each of them the late answer has to outlast all of that.
 
 No sweep moves replicas so far. The random schedules of the cores do not ask check 13, and the walks
 of D-211 lose no store, so neither says anything of this case. A trial that is not in this tree does
@@ -41858,4 +41870,142 @@ seeds at every tier. `ANANKE_SEEDS=1000` gives the rates.
 
 ---
 
-_Next entry: D-222. Add one before implementing anything not covered above._
+## D-222 — Two checks were tighter than their scenarios: a follower can need three snapshots in a row, and a write that no server heard says nothing of its range (`sim/quorum.rs`, `sim/membership.rs`; amends D-049 and D-103; decided under the owner's delegation)
+
+The branch of D-209 to D-221 passed every test at 1,000 seeds. Its first run at 10,000 seeds failed in
+two tests ([51762051463](https://github.com/pchrysostomou/ananke/actions/runs/51762051463)). Both ask
+the correct server. The open half of the quorum scenario failed on six seeds, and the membership
+scenario on the node on one. In neither did a server do anything wrong. Each check asked for more than
+its scenario gives.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The open half of the quorum scenario
+
+In the open half of D-049's scenario a leader re-seeds a follower while its other follower is cut off.
+It has to stay in office, and to commit through the re-seeded follower before the cut heals. The cut
+lasted 1.5 s. On seeds 2306, 2462, 2583, 7693, 8311 and 9446 the commit came later.
+
+**Why it can take longer.** A leader compacts its log through a snapshot that it has taken, also while
+it streams an older one (D-043). A follower that has installed the older one can then need the newer
+one before it can take entries. In this scenario that happens at most twice:
+
+- The first snapshot is the one under way at the cut.
+- The second is the newest one that the leader has when the first is installed.
+- A third is taken after that. So it is at the leader's commit index at the cut, since nothing is
+  committed until the follower has everything. A fourth would need a later index.
+
+Since D-212 the cut waits until the fence is committed. In that time the leader goes on committing with
+its other follower, and it can take a snapshot. This made two in a row more common, and three possible.
+Measured with a hold of 4 s, 10,000 seeds on each tree:
+
+| Tree | One snapshot | Two | Three | The slowest commit after the cut |
+|---|---|---|---|---|
+| `main` before D-209 ([51768419897](https://github.com/pchrysostomou/ananke/actions/runs/51768419897)) | 7,227 | 2,773 | 0 | 1.481 s |
+| with D-209 to D-221 ([51768406634](https://github.com/pchrysostomou/ananke/actions/runs/51768406634)) | 5,985 | 4,008 | 7 | 1.923 s |
+
+On both trees every one of the 10,000 runs commits, and no leader loses its office. The old hold left
+`main` 19 ms.
+
+**The change.**
+
+1. The cut of the open half lasts 2.5 s (`OPEN_HOLD`). The other halves keep 1.5 s.
+2. A run of the open half fails as well if the follower installs more than three snapshots before the
+   leader commits (`MOST_INSTALLS`). A longer cut alone could hide a leader that feeds its follower one
+   snapshot after another.
+3. The test prints how many runs needed one, two and three.
+
+The leader now has to keep its office for a second longer, so that part of the check asks for more. What
+passes now and did not before is a commit that comes between 1.5 s and 2.5 s after the cut and took no
+more than three snapshots.
+
+The same half on the sweep's disk has the longer cut too. Most runs fail there whatever the leader
+counts, because it loses its office while the follower opens its new store (D-049). The few runs that
+failed only because the re-seed was not done in time are fewer now. Of 1,000 seeds they were 6 under the
+correct leader and 8 under `RefusedCountsForQuorum`
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51762051463)), and are none and 2
+([now](https://github.com/pchrysostomou/ananke/actions/runs/51770932296)).
+
+**Not decided here** is whether a leader should compact past the snapshot that it streams. Where the
+group goes on committing, a follower can be fed one snapshot after another for seconds. `main` does
+the same ([#382](https://github.com/pchrysostomou/ananke/issues/382)).
+
+### A write that no server heard
+
+By D-103 a range of the membership scenario fails if a client asked it for a write after the last heal
+and it completed none. The entry names a case in which that is wrong, and expects it once in several
+runs of 10,000 seeds: the network lost the only write. It drops one message in twenty here, and a client
+that gets no answer to a write does not send it again.
+
+Seed 4088 is that case. After the heal range 2 was asked for one write, and the network dropped the
+request. Server 1 led the range all the time. Its servers heard 11 reads, and 10 were answered. The last
+one reached the leader 1 ms before its client gave up. In
+30,000 seeds on each tree no other range was left without a completed write
+([with D-209 to D-221](https://github.com/pchrysostomou/ananke/actions/runs/51768929262),
+[`main`](https://github.com/pchrysostomou/ananke/actions/runs/51768944096)).
+
+**The rule.** An operation says something of its range if it returned to its client, or if one of its
+requests was delivered to a server and the client had given it up when the run ended. The rest is
+D-103's. A range that completed no write after the heal fails if one of its writes says something
+(`Report::write_heard_after_heal_of`). It fails as well if some operation says something and none
+returned.
+
+A write whose client still waits when the run ends has no outcome yet. The raft sweep leaves such a write
+out for the same reason (D-102).
+
+**What the check still sees.** A range that hears a write and drops it fails as before. D-103's planted
+wedge shows it: the node drops each client write of range 5 that it receives from 3.0 s of its own clock
+on. Of 1,250 uniform runs, 1,247 complete no write of range 5 after the heal. In each of these a server
+heard one, and the clause fails all 1,247.
+
+**What it no longer sees** is a range that would not have served a write if one had reached it, in a run
+in which none did. The sweep prints each such range with its seed (`ranges_not_heard_after_heal`),
+beside those that were asked for no write.
+
+**What can still fail a correct range** is a write that reached a server, but not the leader. Its client
+can be sent back and forth between servers that have left the range
+([#146](https://github.com/pchrysostomou/ananke/issues/146)). Or the network loses the answer that names
+the leader, or the request that follows it. In 60,000 runs none of these left a range without a write.
+
+The change of the scenario that D-103 proposes would end these too, and stays open. The driver would
+write to each range after the heal until it is answered. That moves every membership run on the node
+([#145](https://github.com/pchrysostomou/ananke/issues/145)).
+
+### Verification
+
+The first run is [51770932296](https://github.com/pchrysostomou/ananke/actions/runs/51770932296). It ended
+red because one of its 17 cases had a number of seeds that the trial script does not take. That case, the
+membership scenario over more seeds, is in the second run,
+[51771424039](https://github.com/pchrysostomou/ananke/actions/runs/51771424039).
+
+- The open half passes 10,000 seeds: 5,985 with one snapshot, 4,008 with two and 7 with three, as in the
+  table above.
+- The membership scenario on the node passes 10,000 seeds. Range 2 of seed 4088 is the only range that
+  was asked for a write after the heal and had none that a server heard.
+- `seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal` holds the seed to its mechanism:
+  one write asked, its only message dropped by the network, reads answered, and the run passes.
+- `a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is` has two new cases,
+  both cut from the same run: the write asked and its delivery left out, and the write delivered while
+  its client still waits. Both pass. The cases that fail are what they were, with the write delivered
+  and given up.
+- Eight plants, each caught:
+
+| Plant | Caught by |
+|---|---|
+| the operations of any range count | the shape of that test fails |
+| a write that was asked counts without a server that heard it (D-103's rule) | the write that was lost; seed 4088 |
+| a request that was sent counts as delivered | the same two |
+| a write counts while its client waits | the case of the client that still waits |
+| an answer shows nothing | the shape; seed 4088 |
+| a range that answers nothing passes | the reads that stay unanswered |
+| a write counts only if the history has it | the write that was heard and never proposed |
+| at most one snapshot, in place of three | the open half at 20 seeds |
+
+Replay with `cargo test --profile sweep -p ananke-sim --all-features --lib membership::tests` and
+`ANANKE_SEEDS=10000 cargo test --profile sweep -p ananke-sim --all-features --test raft
+the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one`.
+
+---
+
+_Next entry: D-223. Add one before implementing anything not covered above._

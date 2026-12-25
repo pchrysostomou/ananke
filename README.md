@@ -28,8 +28,8 @@ test.
 > [Status](#status) says what is there.
 
 Every source of non-determinism the code touches goes through one `Environment` trait:
-disk, network, clock, randomness and task scheduling. The same code that runs on real
-machines runs inside a deterministic simulator, which injects the faults under a seed.
+disk, network, clock, randomness and task scheduling. The same code that is to run on
+real machines runs inside a deterministic simulator, which injects the faults under a seed.
 
 - **One seam for all I/O.** Every crate is generic over `E: Environment`. Direct calls
   to `std::time`, `std::fs`, `std::net`, tokio's I/O, `rand` or thread spawning are

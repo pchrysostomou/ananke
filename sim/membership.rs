@@ -205,10 +205,11 @@ pub const RANGE_AVAILABILITY_TIMEOUTS: u32 = 25;
 /// [`Report::longest_completion_gap_of`] states. This is not D-084's "nothing to
 /// tune and no margin to get wrong": on 314ac8f seed 1969's range 5 was asked only
 /// reads after the heal, served every one, and the clause as D-084 wrote it called it
-/// wedged. Seed 4088's range 2 was asked for one write and the network lost it, since a
-/// client does not send a write again (D-222). A range whose only writes after the heal
-/// were abandoned between two servers a shrink removed (issue #146) still fails it, correct
-/// as the range is; the same scenario change closes that (issue #145).
+/// wedged. Seed 4088's range 2 was asked for one write and the network lost it (D-222). A
+/// client sends no write again that got no answer. A range whose only writes after the heal
+/// reached a server, but not its leader, still fails it, correct as the range is: one kind
+/// is the write abandoned between two servers a shrink removed (issue #146). The same
+/// scenario change closes that (issue #145).
 // PROPOSED(D-084): a liveness check of a node is a check of each of its ranges.
 // PROPOSED(D-103): the bound cannot trip in a window of about 2.4 s; the owner's.
 pub const RANGE_LIVENESS_TIMEOUTS: u32 = 30;
@@ -900,12 +901,12 @@ impl Report {
     /// or after the last heal, and the client's wait for it was over when the run ended.
     ///
     /// This is what makes "no write of the range completed after the heal" evidence of a
-    /// wedge. The network here drops a twentieth of the messages, a client sends a write once
-    /// and gives it up after [`WRITE_TIMEOUT`], and a run can ask a range for a single write
-    /// after the heal. Seed 4088 did: the network lost the request, range 2 answered every
-    /// read before and after it, and the clause called the range wedged (nightly 51762051463,
-    /// the only failure of ten thousand). A write whose client still waited when the run ended
-    /// has no outcome either, as in the raft sweep (D-102).
+    /// wedge. The network here drops a twentieth of the messages. A client that gets no answer
+    /// to a write does not send it again, and gives it up after [`WRITE_TIMEOUT`]. And a run
+    /// can ask a range for a single write after the heal. Seed 4088 did: the network lost the
+    /// request, range 2 went on answering reads, and the clause called the range wedged
+    /// (nightly 51762051463, the only failure of ten thousand). A write whose client still
+    /// waited when the run ended has no outcome either, as in the raft sweep (D-102).
     ///
     /// A range that drops the writes it hears still fails: they were delivered.
     // D-222: a write that no server heard is no evidence.
@@ -932,9 +933,9 @@ impl Report {
     }
 
     /// The operations of `range` asked for at or after the last heal that say something of it.
-    /// One that returned does. So does one of which a request was delivered to a server, once
-    /// its client's wait was over before the run ended. A read goes out again until then
-    /// ([`OP_TIMEOUT`]), a write does not.
+    /// One that returned does. So does one of which a request was delivered to a server, if
+    /// its client's wait for it ([`WRITE_TIMEOUT`], or [`OP_TIMEOUT`] for a read) was over
+    /// before the run ended.
     // D-222
     fn heard_after_heal_of(&self, range: u64) -> Vec<Heard> {
         let key_range = self.cluster.key_range();
