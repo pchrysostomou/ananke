@@ -514,14 +514,20 @@ pub enum NodeVariant {
     // PROPOSED(D-126)
     // D-220
     SwitchForgetsLateApplies,
-    /// The tree before D-138: a split's apply on a replica that holds no descriptor is
-    /// refused, `NotLive`, as a split of a range the node does not hold live. Such a replica
-    /// is a re-seeded user range its log brought back from the first entry, so every other
-    /// replica applies the same entry over configuration's descriptor and takes it, and state
-    /// machine safety sees the entry applied to `took` on them and `refused` on this one
-    /// (#199). The correct node applies it from the descriptor configuration names.
-    // PROPOSED(D-138)
-    ReplayedRangeRefusesItsSplit,
+    /// The node before D-NNN: a re-seed makes every range that configuration names, the user
+    /// ranges with a refused mark and no descriptor, and a user range comes back by its log
+    /// where its leader still has the first entry. The overlap rule reads descriptors, so it
+    /// lets the range's right half in beside it. The replay then writes old values over that
+    /// right half's keys, leaves keys outside its next snapshot, or gives the range a
+    /// descriptor over the right half, and an install can then remove the right half's keys
+    /// (#248, #372). The four cases of `sim/ranges/ways.rs` catch it.
+    // D-NNN
+    ReseedMakesUserRanges,
+    /// A later start on a directory that a re-seed built makes the user ranges that
+    /// configuration names. Nothing marked them there, so each opens as a first start and votes
+    /// on the store that the node lost. `no_vote_after_a_loss` names it.
+    // D-NNN
+    LaterStartMakesUserRanges,
     /// The node as it stood before D-127: a stream it holds and has not finished with
     /// is answered nothing. Its last chunk goes unanswered until the install it
     /// completes is made, a chunk of it that arrives while that install is pending is
@@ -680,7 +686,8 @@ impl NodeVariant {
         NodeVariant::InstallReplacesCopiedSpan,
         NodeVariant::SplitAppliesInsideTheSwitch,
         NodeVariant::SwitchForgetsLateApplies,
-        NodeVariant::ReplayedRangeRefusesItsSplit,
+        NodeVariant::ReseedMakesUserRanges,
+        NodeVariant::LaterStartMakesUserRanges,
         NodeVariant::SilentWhileInstalling,
         NodeVariant::UnheldLocalDropped,
         NodeVariant::PlaceholderRefusalDropped,
@@ -919,10 +926,10 @@ impl NodeVariant {
             // bit 52 on a tree without D-133, which took it too and merged first, and was
             // renumbered at the Stage C integration.
             NodeVariant::SwitchForgetsLateApplies => 1 << 53,
-            // PROPOSED(D-138): a replica with no descriptor refusing a split. Bit 54: D-138
-            // took bit 52 on a tree without D-133 or D-126, and was renumbered at the Stage C
-            // integration.
-            NodeVariant::ReplayedRangeRefusesItsSplit => 1 << 54,
+            // D-NNN: the bit of D-138's variant, which went with the replay, and the last one
+            // that is free beside #381's.
+            NodeVariant::ReseedMakesUserRanges => 1 << 54,
+            NodeVariant::LaterStartMakesUserRanges => 1 << 63,
             // PROPOSED(D-127): a stream the node holds answered nothing while its install
             // is made. Bit 55: D-127 took bit 52 on a tree without D-133, D-126 or D-138, and
             // was renumbered at the Stage C integration.
@@ -1000,7 +1007,8 @@ impl NodeVariant {
             NodeVariant::InstallReplacesCopiedSpan => "InstallReplacesCopiedSpan",
             NodeVariant::SplitAppliesInsideTheSwitch => "SplitAppliesInsideTheSwitch",
             NodeVariant::SwitchForgetsLateApplies => "SwitchForgetsLateApplies",
-            NodeVariant::ReplayedRangeRefusesItsSplit => "ReplayedRangeRefusesItsSplit",
+            NodeVariant::ReseedMakesUserRanges => "ReseedMakesUserRanges",
+            NodeVariant::LaterStartMakesUserRanges => "LaterStartMakesUserRanges",
             NodeVariant::SilentWhileInstalling => "SilentWhileInstalling",
             NodeVariant::UnheldLocalDropped => "UnheldLocalDropped",
             NodeVariant::PlaceholderRefusalDropped => "PlaceholderRefusalDropped",
@@ -1108,7 +1116,8 @@ mod tests {
         // is an initialised replica's install replacing the plan's copy of its spans, and
         // D-133's one a split's apply landing inside its range's switch.
         // D-126's one is the shape's fourth, a late job's applies a switch forgot. D-138's
-        // one is a replica with no descriptor refusing a split its log brings, and D-127's
+        // one went with the replay, and D-NNN has two in its place: a re-seed and a later start
+        // that make the user ranges. D-127's
         // one, the bounds' third, a receiver silent while it installs. D-195's one is a
         // request for a range with no core dropped instead of answered. D-180's two are a
         // placeholder's rejection dropped where the node has no route to its leader, and a
@@ -1131,7 +1140,7 @@ mod tests {
         // D-217
         // D-212
         // D-220
-        assert_eq!(NodeVariant::BUGS.len(), 62);
+        assert_eq!(NodeVariant::BUGS.len(), 63);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)

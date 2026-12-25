@@ -2739,9 +2739,7 @@ pub fn run_split_after_reseed(seed: u64, node_variants: NodeVariants) -> AfterSp
 /// holds configuration's descriptor from its bootstrap and takes the split. The run asks for
 /// the split once the re-seed's start has run `SPLIT_AFTER`, waits up to
 /// `SECOND_SPLIT_BUDGET` for `x` to apply it, and gives every replica `SECOND_SPLIT_SETTLE`
-/// more. Before D-138 `x` refused it, `NotLive`, and state machine safety saw the split's
-/// entry applied to `took` on the others and to `refused` on `x`;
-/// `NodeVariant::ReplayedRangeRefusesItsSplit` keeps that.
+/// more. A replay is `NodeVariant::ReseedMakesUserRanges`'s alone (D-NNN).
 // PROPOSED(D-138)
 #[must_use]
 pub fn run_split_of_a_replayed_range(seed: u64, node_variants: NodeVariants) -> AfterSplit {

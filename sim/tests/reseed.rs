@@ -36,10 +36,6 @@
 //! - issue #113's recipe, the shape with a second restart over the replicas its installs
 //!   filled, holds on the issue's seed 26 with no late job, and `RestartAppliesFromZero` is
 //!   caught there by its gap (`reseed::run_restarted_again`, PROPOSED D-126);
-//! - a re-seeded node takes the split of a range its log brought back, which holds no
-//!   descriptor, from the descriptor configuration names, and `ReplayedRangeRefusesItsSplit`,
-//!   the refusal it made before, is caught by state machine safety on every seed
-//!   (`reseed::run_split_of_a_replayed_range`, #199, PROPOSED D-138);
 //! - a crash inside the re-seed leaves no replica without its refused mark: the next start
 //!   refuses the node again, with the refused directory beside the unfinished one and with
 //!   that one cleared away. A start that opens the unfinished directory is caught
@@ -1001,107 +997,6 @@ fn seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shap
         why.contains("which the core does not hold"),
         "seed {seed}: {variant} caught by something other than its gap: {why}"
     );
-}
-
-/// A re-seeded node takes the split of a range its log brought back (#199; PROPOSED D-138):
-/// `reseed::run_split_of_a_replayed_range`, on every seed of the tier.
-///
-/// The re-seed writes a user range no descriptor, and range 3, which no writer writes and
-/// whose leader never compacts, comes back to `x` by its log from the first entry, never by
-/// a stream, so `x`'s replica of it holds none when the split reaches it. On every seed the
-/// run reaches that (`replayed_reached`: `x` installed no snapshot of range 3 after its
-/// refusal and applied the split's entry), every check of the trace passes, state machine
-/// safety among them, and `x` applies the split as a first apply does
-/// (`replayed_split_taken`): its apply took, it traced the split and range 3's descriptor
-/// over `[k2, k3)` at the second generation, and it created the right half over `[k3, k4)`
-/// with every server its voter.
-// PROPOSED(D-138)
-#[test]
-fn a_reseeded_node_takes_the_split_of_a_range_its_log_brought_back() {
-    let run = shape_seeds();
-    tier_under(
-        "the split of a range the log rebuilt, correct",
-        run,
-        "D-138",
-    );
-    // D-216: how often the checks that can have nothing to judge had something.
-    let judged = std::sync::Mutex::new(Judged::default());
-    let verdicts = sweep(run, |seed| {
-        let report = reseed::run_split_of_a_replayed_range(seed, NodeVariants::correct());
-        let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
-        report.replayed_reached()?;
-        report.check()?;
-        report.replayed_split_taken()
-    });
-    println!(
-        "the split of a range the log rebuilt, correct: {}",
-        judged.into_inner().unwrap()
-    );
-    verdict(&verdicts)
-        .expect("a re-seeded node takes the split of a range its log brought back on every seed");
-}
-
-/// The pair's buggy half (CLAUDE.md; PROPOSED D-138): `ReplayedRangeRefusesItsSplit` on
-/// `reseed::run_split_of_a_replayed_range`, on [`HIGH_RATE_SHARE`] seeds, the first of the
-/// correct node's above.
-///
-/// On every seed the run reaches its situation as the correct node's does, `x` applies the
-/// split's entry to `refused` and traces no split of range 3, and state machine safety
-/// names that entry of range 3 applied to `took` on one server and `refused` on another.
-/// #199 measured it on 40 of 40 seeds, so it is asserted at every tier (D-061).
-// PROPOSED(D-138)
-#[test]
-fn a_reseeded_node_that_refuses_the_split_of_a_range_its_log_brought_back_is_caught() {
-    let run = HIGH_RATE_SHARE;
-    let variant = NodeVariant::ReplayedRangeRefusesItsSplit;
-    tier_under(
-        &format!("the split of a range the log rebuilt, {variant}"),
-        run,
-        "D-138",
-    );
-    let verdicts = sweep(run, |seed| {
-        let report =
-            reseed::run_split_of_a_replayed_range(seed, NodeVariants::correct().with(variant));
-        report.replayed_reached()?;
-        let x = report.x;
-        let range = reseed::REPLAYED_RANGE;
-        let (index, _) = report
-            .replayed_split()
-            .expect("`replayed_reached` names the split");
-        let effect = report.applied_after_refusal(range, index);
-        if effect != Some(ApplyEffect::Refused) || report.second_right.is_some() {
-            return Err(format!(
-                "seed {seed}: {variant}: node {x} applied entry {index} of range {range} to \
-                 {effect:?} and made the right half {:?}: it should refuse it and make none",
-                report.second_right
-            ));
-        }
-        let expected = format!(
-            "seed {seed}: state machine safety: index {index} of group {range} was applied to \
-             effect "
-        );
-        match report.check() {
-            Err(words)
-                if words.starts_with(&expected)
-                    && words.contains("took")
-                    && words.contains("refused") =>
-            {
-                Ok(())
-            }
-            other => Err(format!(
-                "seed {seed}: {variant} should fail state machine safety at entry {index} of \
-                 range {range}, and the checks said {other:?}"
-            )),
-        }
-    });
-    let caught = verdicts.iter().filter(|verdict| verdict.is_ok()).count();
-    println!(
-        "reseed: {variant} failed state machine safety at the split of range {} on {caught} of \
-         {run} seeds",
-        reseed::REPLAYED_RANGE
-    );
-    verdict(&verdicts).expect("the refusal is caught by state machine safety on every seed");
 }
 
 /// The most runs of [`reseed_cut_short`]'s sweep of the correct node, at any tier. A run is

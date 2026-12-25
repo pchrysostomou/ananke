@@ -51,6 +51,7 @@ use ananke_sim::ranges::held::{self, Beside, Case, Found};
 use ananke_sim::ranges::left;
 use ananke_sim::ranges::placeholder::{self, Arm, Traffic};
 use ananke_sim::ranges::queued;
+use ananke_sim::ranges::ways::{self, Case as Way};
 use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
     VariantOutcome, assert_decided, lease, raft_checks, ranges, seeds, sweep, tally, traced,
@@ -1537,4 +1538,57 @@ fn an_install_loses_the_keys_whose_deletes_run_inside_it() {
         share_of(|f| f.lost > 0) > 0.5 && share_of(|f| f.unread > 0) > 0.05,
         "too few seeds lost a key, or too few clients found one missing: {found:?}"
     );
+}
+
+/// One case of `ranges::ways` on each seed: every run is built, and says `want` and `names`.
+fn ways_of(run: u64, case: Way, variants: NodeVariants, want: &str, names: &str) {
+    let found = sweep(run, |seed| ways::way(seed, case, variants));
+    for (seed, found) in found.iter().enumerate() {
+        assert!(
+            found
+                .as_ref()
+                .is_ok_and(|said| said.starts_with(want) && said.contains(names)),
+            "seed {seed}, {case:?}: {found:?}, not {want} with {names}"
+        );
+    }
+    println!("ways, {case:?}, {variants}: {want} on {run} of {run} seeds");
+}
+
+/// A node that lost its store gets a user range back by a snapshot, which brings the range's
+/// descriptor, and never by its log. So the range's right half is never beside it: its keys keep
+/// their values, no key is left outside every range, and no two ranges claim one span (#248,
+/// #372). Nor does a node that starts again on that store vote in a range it lost. On every seed.
+// D-NNN
+#[test]
+fn a_range_comes_back_to_a_lost_store_beside_nothing_of_its_right_half() {
+    for case in ways::REPLAYS.into_iter().chain([Way::Later]) {
+        ways_of(seeds(), case, NodeVariants::correct(), "GOOD", "votes ok");
+    }
+}
+
+/// The pair, `ReseedMakesUserRanges`, the node before D-NNN: the log of the range writes old
+/// values over the right half's keys, or leaves keys that no range holds, or gives the range a
+/// descriptor over the right half, whose keys a later install then removes. On every seed.
+// D-NNN
+#[test]
+fn a_range_that_comes_back_by_its_log_harms_its_right_half() {
+    let replay = NodeVariants::of(&[NodeVariant::ReseedMakesUserRanges]);
+    for (case, names) in [
+        (Way::Values, "stale [\""),
+        (Way::Outside, "extra [\""),
+        (Way::Described, "\"Overlap\""),
+        (Way::Worse, "missing [\""),
+    ] {
+        ways_of(share(), case, replay, "BAD", names);
+    }
+}
+
+/// The pair, `LaterStartMakesUserRanges`: a later start on the store that a re-seed built makes
+/// the user ranges as first starts, and one of them votes. `no_vote_after_a_loss` names it. On
+/// every seed.
+// D-NNN
+#[test]
+fn a_later_start_that_makes_the_user_ranges_votes_on_a_lost_store() {
+    let later = NodeVariants::of(&[NodeVariant::LaterStartMakesUserRanges]);
+    ways_of(share(), Way::Later, later, "BAD", "votes BROKEN");
 }
