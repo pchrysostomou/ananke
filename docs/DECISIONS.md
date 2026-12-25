@@ -39329,6 +39329,15 @@ for every leader and every other voter as the asker
 of a refill 13 or 14 reached the leader where every third is expected, and 20 or 21 where every
 second is. Of the 43 sends of an update 15 did, and 21 or 22.
 
+**The node sweep catches one planted bug less often.** `MetaOverwritesByArrival` stores an update of an
+old descriptor over a newer one. For that an old update has to be on its way still when the split's has
+landed. Before this entry a node whose update had lost its answer went on sending it for as long as that
+leader led, so there were many of them. Now the next copy gets an answer. Check 16 names 5 of 1,000 runs
+on the joined tree, 19 with this entry taken out, and 33 with every rule of the batch taken out
+([51781964544](https://github.com/pchrysostomou/ananke/actions/runs/51781964544)). On `main` it named 32.
+The sharded sweep has a fault that makes this order by itself (`Fault::MetaReorder`), at every tier. There
+check 16 names 331 of 1,000 runs, and named 327 on `main`.
+
 ### Not chosen
 
 - **Answering a copy from the leader's record, with no entry.** For an update that is easy,
