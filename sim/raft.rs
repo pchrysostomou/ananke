@@ -6207,6 +6207,11 @@ impl Report {
     /// Whether a replica campaigned in time is about when it decided to, so the
     /// replay reads every record by its decision time (D-047).
     fn timers_fire(&self) -> Result<(), String> {
+        self.timers_fire_trial()
+    }
+
+    /// Trial: the timer check by itself.
+    pub fn timers_fire_trial(&self) -> Result<(), String> {
         self.timers_fire_by(RecordTime::Decided)
     }
 
