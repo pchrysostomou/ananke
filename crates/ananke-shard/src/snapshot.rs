@@ -247,6 +247,10 @@ pub struct Identity {
     pub last_index: Index,
     /// That entry's term.
     pub last_term: Term,
+    /// The mark of the take that the stream is of
+    /// ([`take_mark`](ananke_raft::message::take_mark)), or 0 where nothing says it.
+    // D-NNN: a stream is known by its take as well.
+    pub take: u32,
 }
 
 impl fmt::Display for Identity {
@@ -623,6 +627,13 @@ impl Snapshots {
         self.hosted.get(&range).map(Vec::as_slice)
     }
 
+    pub(crate) fn forget(&mut self, range: RangeId) {
+        self.hosted.remove(&range);
+        self.sending.retain(|&(r, _), _| r != range);
+        self.receiving.retain(|&(r, _), _| r != range);
+        self.waiting.retain(|&(r, _)| r != range);
+    }
+
     /// Counts a frame the task dropped for want of a route ([`Streams::unrouted`]).
     // D-180
     pub fn count_unrouted(&mut self) {
@@ -671,7 +682,10 @@ impl Snapshots {
     }
 
     /// What a sweep of `range` deletes, given every name in the engine directory and
-    /// the (index, take) pairs `range`'s own snapshot record pins.
+    /// the (index, take) pairs to keep. Those are the version that `range`'s own snapshot
+    /// record names and, while that record is a take's, the ones from the take that the sweep
+    /// runs behind, or from an install after that take (D-217). They are also the versions that
+    /// the range's streams read and that a wait of its will read (D-043, D-110).
     ///
     /// A range sweeps its own versions and nothing else. Today's sweep deletes every
     /// unpinned version directory (snapshot.rs:193-228), which on a node is every
@@ -755,10 +769,15 @@ impl Snapshots {
         staging_name(range, self.me)
     }
 
-    /// Whether a stream to this (range, follower) is running, at this identity.
+    /// Whether a stream to this (range, follower) is running at this identity, of this
+    /// take or of another: a stream stays with the take it opened (D-043), and a newer take
+    /// at its index is no reason for a second stream beside it (PROPOSED D-086, D-NNN).
     #[must_use]
     pub fn is_streaming(&self, range: RangeId, to: ServerId, at: Identity) -> bool {
-        self.sending.get(&(range, to)).is_some_and(|s| s.at == at)
+        self.sending.get(&(range, to)).is_some_and(|running| {
+            let take = at.take;
+            Identity { take, ..running.at } == at
+        })
     }
 
     /// Ends the stream to this (range, follower).
@@ -1126,11 +1145,13 @@ mod tests {
         term: 4,
         last_index: 9,
         last_term: 3,
+        take: 0,
     };
     const LATER: Identity = Identity {
         term: 5,
         last_index: 12,
         last_term: 5,
+        take: 0,
     };
 
     /// The node these checks run on: not one of the peers it streams to or from, so a
