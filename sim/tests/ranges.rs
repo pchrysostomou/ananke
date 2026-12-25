@@ -1330,8 +1330,9 @@ fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
 }
 
 /// The same three streams, with the leader of the first two a voter of the third range. The
-/// snapshot of the third brings its address (D-NNN), so the node can answer the first two from
-/// there on and is fed them too, while range 0 has no leader. On every seed.
+/// snapshot of the third brings its address (D-NNN), and no entry past the snapshot does. So the
+/// node can answer the first two from there on and is fed them too, while range 0 has no
+/// leader. On every seed.
 // D-NNN
 #[test]
 fn a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges() {

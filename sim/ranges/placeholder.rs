@@ -38,6 +38,7 @@ use ananke_raft::client::Reply;
 use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::message::Message;
 use ananke_raft::store::mark_store_lost;
+use ananke_raft::types::Payload;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
@@ -294,6 +295,28 @@ impl Run {
         Ok(())
     }
 
+    /// Writes [`WRITES`] more to `range`, and waits until its leader has compacted its log past
+    /// the configuration in force. Whoever has to be fed then gets that configuration from a
+    /// snapshot, and from no entry. Returns the configuration's index.
+    // D-NNN
+    pub(super) fn compact_past_the_change(&mut self, range: u64) -> Result<u64, String> {
+        let leader = raft::leader_of_range(&self.cluster.sim, range);
+        let Some(changed) = in_force(&self.sim().trace(), leader, range) else {
+            return self.not_built(format!("range {range} has not changed its voters"));
+        };
+        let from = self.sim().trace_len();
+        self.write(range, WRITES)?;
+        self.until(
+            from,
+            "the log was not compacted past the change",
+            |record| {
+                matches!(record.event, TraceEvent::RaftCompacted { server, range: of, through }
+                if (server, of) == (leader, range) && through >= changed)
+            },
+        )?;
+        Ok(changed)
+    }
+
     /// Has `server` lead `range`, and waits until each of its other voters has acknowledged
     /// its log: each then has a route to it, which range 0 gave where `server` joined.
     ///
@@ -507,6 +530,75 @@ fn installed(records: &[TraceRecord], range: u64) -> Option<usize> {
             && matches!(record.event, TraceEvent::RangeCreated {
                 range: of, cause: RangeCause::Snapshot, ..
             } if of == range)
+    })
+}
+
+/// Where the configuration of `range` that `server` was on last is, which it was not joint on.
+// D-NNN
+fn in_force(records: &[TraceRecord], server: u64, range: u64) -> Option<u64> {
+    records.iter().rev().find_map(|record| match record.event {
+        TraceEvent::RaftConfig {
+            server: by,
+            range: of,
+            index,
+            joint: false,
+            ..
+        } if (by, of) == (server, range) => Some(index),
+        _ => None,
+    })
+}
+
+/// That a snapshot alone told server `to` the configuration of `range` that `leader` is on. From
+/// `from` on `to` installed one that covers the entry of that configuration, and no append of
+/// the range that reached it had a configuration in it.
+// D-NNN
+pub(super) fn told_by_a_snapshot_alone(
+    records: &[TraceRecord],
+    from: usize,
+    (leader, to): (u64, u64),
+    range: u64,
+) -> Result<(), String> {
+    let changed = in_force(records, leader, range);
+    let covered = records[from..].iter().any(|record| {
+        matches!(record.event, TraceEvent::RaftSnapshot {
+            server, range: of, last_index, taken: false, ..
+        } if (server, of) == (to, range) && changed.is_some_and(|at| last_index >= at))
+    });
+    if !covered {
+        return Err(format!(
+            "server {to} installed no snapshot of range {range} that covers the change at \
+             {changed:?}"
+        ));
+    }
+    let mut carrying = BTreeSet::new();
+    for (at, record) in records.iter().enumerate() {
+        match &record.event {
+            TraceEvent::MessageSent {
+                id,
+                to: target,
+                payload,
+                ..
+            } if *target == server_addr(to) && brings_a_configuration(payload, range) => {
+                carrying.insert(*id);
+            }
+            TraceEvent::MessageDelivered { id, .. } if at >= from && carrying.contains(id) => {
+                return Err(format!(
+                    "an append brought server {to} a configuration of range {range}"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether an append of `range` in `payload` has an entry with a configuration.
+// D-NNN
+fn brings_a_configuration(payload: &Bytes, range: u64) -> bool {
+    messages_of(payload).iter().any(|(of, message)| {
+        *of == range
+            && matches!(message, Message::AppendEntries { entries, .. }
+                if entries.iter().any(|entry| matches!(entry.payload, Payload::Config(_))))
     })
 }
 
@@ -1279,6 +1371,9 @@ pub struct Slots {
 /// placeholder of each range its leaders name. Node 1 cannot reach it until both of node
 /// 4's streams have, so where those take slots they take both.
 ///
+/// Under [`Third::NamesTheLeader`] node 1 has compacted [`ROUTED`] past the change that made
+/// node 4 a voter, so the snapshot has node 4's address and no entry after it does.
+///
 /// # Errors
 ///
 /// What of this did not come about, with the seed.
@@ -1292,6 +1387,10 @@ pub fn three_streams(seed: u64, node: NodeVariants, third: Third) -> Result<Thre
         run.place(range, STAYS, LEADER)?;
     }
     run.place_on(ROUTED, STAYS, [beside, HOLDER], STAYS)?;
+    // The other arm's runs stay what they were.
+    if third == Third::NamesTheLeader {
+        run.compact_past_the_change(ROUTED)?;
+    }
     run.root_outage(STAYS);
     run.crash(HOLDER);
     let (holder, stays) = (run.node(HOLDER), run.node(STAYS));
@@ -1384,7 +1483,8 @@ impl ThreeStreams {
 
     /// The verdict on the correct node under [`Third::NamesTheLeader`]: sound as a whole, and
     /// fed all three. The snapshot of [`ROUTED`] comes first, and its configuration has the
-    /// address of node 4. The other two follow, and range 0 has told node 5 nothing.
+    /// address of node 4. No append of [`ROUTED`] brings node 5 a configuration, and range 0
+    /// has told it nothing. The other two follow.
     ///
     /// # Errors
     ///
@@ -1401,6 +1501,8 @@ impl ThreeStreams {
         }) {
             return Err(format!("seed {seed}: range 0 told node 5 where node 4 is"));
         }
+        told_by_a_snapshot_alone(&self.records, self.from, (STAYS, HOLDER), ROUTED)
+            .map_err(|why| format!("seed {seed}: {why}"))?;
         let [first, second] = UNROUTED.map(|range| installed(records, range));
         match (installed(records, ROUTED), first, second) {
             (Some(from), Some(first), Some(second)) if from < first.min(second) => Ok(slots),
