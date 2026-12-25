@@ -300,11 +300,12 @@ impl Descriptors {
     /// The descriptor that the replica of `range` on `node` goes by at `index`, where the map
     /// has none as late there: the replica's own last statement, at or below `index`. A node
     /// that crashed between a durable apply and its trace restates what it applied, and goes
-    /// on from it before any replica has traced the change. `None` once one has.
+    /// on from it before any replica has traced the change. `None` once one has. With it comes the
+    /// index that the statement was made at: a value above that index is not what was stated.
     // D-NNN
-    fn stated_ahead(&self, node: Option<u64>, range: u64, index: u64) -> Option<&Held> {
+    fn stated_ahead(&self, node: Option<u64>, range: u64, index: u64) -> Option<(u64, &Held)> {
         let (at, held) = self.own.get(&(node?, range))?;
-        (*at <= index && !self.reaches(range, index, held.generation)).then_some(held)
+        (*at <= index && !self.reaches(range, index, held.generation)).then_some((*at, held))
     }
 
     /// Whether the map's value for `range` at `index` is of `generation` or a later one.
@@ -1810,10 +1811,10 @@ const UNTRACED: &str = "judged where the run ends, for no apply had traced the c
 // D-NNN: what a replica serves by a descriptor that only it has stated.
 #[derive(Clone, Debug, Default)]
 pub struct ServingWithinSpan {
-    /// What waits, in trace order, each with the generation its replica had stated, and with
-    /// the violation that it was by the map when it began to wait.
+    /// What waits, in trace order, each with the index and the generation that its replica had
+    /// stated, and with the violation that it was by the map when it began to wait.
     // D-NNN
-    waiting: Vec<(u64, Served, Option<String>)>,
+    waiting: Vec<((u64, u64), Served, Option<String>)>,
     /// How many have waited.
     // D-NNN
     waited: usize,
@@ -1938,10 +1939,10 @@ impl ServingWithinSpan {
         };
         let node = record.node.map(|node| u64::from(node.get()));
         // D-NNN: by its own statement first, and then by the map once that has caught up.
-        if let Some(stated) = descriptors.stated_ahead(node, served.range, served.after()) {
+        if let Some((at, stated)) = descriptors.stated_ahead(node, served.range, served.after()) {
             self.violation = served.fault(Some(stated));
             let at_once = served.fault(served.held(descriptors));
-            self.waiting.push((stated.generation, served, at_once));
+            (self.waiting).push(((at, stated.generation), served, at_once));
             self.waited += 1;
         } else {
             self.violation = served.fault(served.held(descriptors));
@@ -1951,8 +1952,8 @@ impl ServingWithinSpan {
     /// Judges what waited for `range`, wherever the map has caught up with the statement.
     // D-NNN
     fn landed(&mut self, range: u64, descriptors: &Descriptors) {
-        let caught_up = |(generation, served, _): &(u64, Served, Option<String>)| {
-            served.range == range && descriptors.reaches(range, served.after(), *generation)
+        let caught_up = |((at, generation), served, _): &((u64, u64), Served, Option<String>)| {
+            served.range == range && descriptors.reaches(range, *at, *generation)
         };
         if !self.waiting.iter().any(caught_up) {
             return;
@@ -2005,8 +2006,8 @@ pub struct GenerationsRise {
     seen: BTreeMap<(u64, u64), ()>,
     /// Per key, the (generation, range, index) that last wrote it.
     last: BTreeMap<Bytes, (u64, u64, u64)>,
-    /// The writes that break the rule by the map alone, in trace order: the range, the index,
-    /// the generation the replica had stated, and the violation's words.
+    /// The writes that break the rule by the map alone, in trace order: the range, the index and
+    /// the generation that the replica had stated, and the violation's words.
     // D-NNN
     waiting: Vec<(u64, u64, u64, String)>,
     /// How many have waited.
@@ -2033,8 +2034,8 @@ impl GenerationsRise {
             // them broke the rule.
             // D-NNN
             TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeDescriptor { range, .. } => {
-                self.waiting.retain(|(of, index, generation, _)| {
-                    of != range || !descriptors.reaches(*of, index.saturating_sub(1), *generation)
+                self.waiting.retain(|(of, at, generation, _)| {
+                    of != range || !descriptors.reaches(*of, *at, *generation)
                 });
                 return;
             }
@@ -2067,11 +2068,11 @@ impl GenerationsRise {
         // D-NNN: the generation that only this replica has stated.
         let stated = descriptors
             .stated_ahead(node, range, index.saturating_sub(1))
-            .map(|held| held.generation);
-        let generation = stated.or(by_map);
+            .map(|(at, held)| (at, held.generation));
+        let generation = stated.map(|(_, generation)| generation).or(by_map);
         self.violation = fault(generation);
-        if let (None, Some(stated), Some(words)) = (&self.violation, stated, fault(by_map)) {
-            self.waiting.push((range, index, stated, words));
+        if let (None, Some((at, stated)), Some(words)) = (&self.violation, stated, fault(by_map)) {
+            self.waiting.push((range, at, stated, words));
             self.waited += 1;
         }
         let earlier = (self.last.get(key)).is_some_and(|&(_, by, at)| by == range && at > index);
@@ -2339,9 +2340,9 @@ pub struct SplitLineage {
 struct Change {
     range: u64,
     index: u64,
-    /// The generation that the replica had stated below `index`, where the map had none as
-    /// late.
-    stated: Option<u64>,
+    /// The index and the generation that the replica had stated below `index`, where the map had
+    /// none as late.
+    stated: Option<(u64, u64)>,
     what: ChangeOf,
     /// The violation that it was by the trace when it began to wait.
     at_once: Option<String>,
@@ -2443,7 +2444,8 @@ impl SplitLineage {
     // D-NNN
     fn known_below(&self, change: &Change, descriptors: &Descriptors) -> bool {
         let (range, below) = (change.range, change.index.saturating_sub(1));
-        if (change.stated).is_some_and(|stated| !descriptors.reaches(range, below, stated)) {
+        let unlanded = |(at, generation)| !descriptors.reaches(range, at, generation);
+        if change.stated.is_some_and(unlanded) {
             return false;
         }
         let Some(history) = self.configs.get(&range) else {
@@ -2676,8 +2678,9 @@ impl SplitLineage {
                     // D-NNN: the split that makes this range is still to be traced. A replica
                     // that had stated nothing below the index is of no range the map can have.
                     let below = index.saturating_sub(1);
-                    let stated = descriptors.stated_ahead(node, *range, below);
-                    self.had_early(*range, below, stated.map_or(u64::MAX, |it| it.generation));
+                    let (at, generation) = (descriptors.stated_ahead(node, *range, below))
+                        .map_or((below, u64::MAX), |(at, held)| (at, held.generation));
+                    self.had_early(*range, at, generation);
                 }
                 self.named.insert(*right);
                 self.splits.insert((*range, *index), (*right, key.clone()));
@@ -2694,7 +2697,7 @@ impl SplitLineage {
                 // D-NNN: the generation that only this replica has stated below the index.
                 let stated = descriptors
                     .stated_ahead(node, *range, index.saturating_sub(1))
-                    .map(|held| held.generation);
+                    .map(|(at, held)| (at, held.generation));
                 // The entry a range first applied at an index holding a configuration
                 // is the committed one there (check 4 holds every later apply to it).
                 // D-106: the configuration history keyed on the one in force.
