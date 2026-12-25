@@ -159,15 +159,10 @@ one place where the batch's other parts add theirs. The pins that moved are
 repaired by the batch's one audit.
 
 **2026-12-23, Stage D, checks for runs with moves and removals (D-216, D-217).**
-Check 13 asks two questions. The strict one is the one that it had: the new voter's
-own log holds the round's target as the joint entry is traced. A scenario leaves it
-out by name if a correct run fails it. One does so far, the walks of
-`sim/returning.rs` in which a leader was made to stand still: 6 of 91,964 fail it. What a
-scenario no longer sees without it is what #386 is about. The new one asks what the
-voter's log took from its leader since the leader accepted the change. A cut under a
-later term, or the replica's removal, does not fail it, and an answer from before the
-change does not pass it. What a store took that is gone since counts until the leader
-has heard a later one, or last that there is none.
+Check 13 asks what a new voter's log took from its leader since the leader accepted
+the change. A cut under a later term, or the replica's removal, no longer fails it,
+and an answer from before the change no longer passes it. What a store took that is
+gone since counts until the leader has heard a later one, or last that there is none.
 Check 21 goes by the incarnation: a start with the one its node removed is a deletion
 that did not last, and a start with another one is a new replica. A start must state
 every replica its node has, which is check 23's to ask (D-211), and an install must
@@ -290,7 +285,7 @@ snapshot from node 4, and the hold's write stays unanswered. The Raft checks
 are compared over the move's runs as the range layer's are, in pieces against
 whole. Check 13 can fail a correct run in which a leader that was replaced ends
 its round late. No run here reaches that. It has to be settled before moves join
-the sharded sweep. D-216 has a scenario leave out the question that such a run fails.
+the sharded sweep (D-216 settles it).
 
 **2026-12-23, Stage D, the replication factor through a move (D-168).**
 `sim/move.rs` holds its first directed move, shape (a). A stayer crashes the
