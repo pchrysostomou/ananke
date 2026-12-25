@@ -1997,29 +1997,92 @@ impl ServingWithinSpan {
 /// Check 10, owners' generations rise, over check 7's map.
 ///
 /// A write is taken at the generation its replica had stated where the map has none as late
-/// yet. One that breaks the rule by that generation is a violation at once. One that breaks it
-/// by the map alone waits until the map has a value of that generation, and is a violation at
-/// the run's end if none lands ([`GenerationsRise::ended`]). And within one range the log
-/// orders the writes, not the trace: a crash can hide the first apply of an index until after
-/// a later index of the same range was applied and traced.
+/// yet. One that breaks the rule by that generation is a violation at once. One that the map does
+/// not show to be right waits until the map has a value of that generation. If none lands, it is a
+/// violation at the run's end where the map made it one at once, and where the map as it stands
+/// does ([`GenerationsRise::ended`]). For that the map gives the generation of both writes: what a
+/// replica stated for the first is not held against what the map has for the second. And within one
+/// range the log orders the writes, not the trace: a crash can hide the first apply of an index
+/// until after a later index of the same range was applied and traced.
 // D-NNN: the generation that only the replica has stated, and the order of one range's writes.
 #[derive(Clone, Debug, Default)]
 pub struct GenerationsRise {
     /// Each (range, index) whose first applied write has been folded.
     seen: BTreeMap<(u64, u64), ()>,
-    /// Per key, the (generation, range, index) that last wrote it.
-    last: BTreeMap<Bytes, (u64, u64, u64)>,
-    /// The writes that break the rule by the map alone, in trace order: the range, the index and
-    /// the generation that the replica had stated, and the violation's words.
+    /// Per key, the write that came last.
+    last: BTreeMap<Bytes, Written>,
+    /// The writes that the map did not show to be right, in trace order.
     // D-NNN
-    waiting: Vec<(u64, u64, u64, String)>,
+    waiting: Vec<Unshown>,
     /// How many have waited.
     // D-NNN
     waited: usize,
     violation: Option<String>,
 }
 
+/// A write of a key, as check 10 holds the next one to it.
+// D-NNN
+#[derive(Clone, Copy, Debug)]
+struct Written {
+    range: u64,
+    index: u64,
+    /// The generation that it was taken at: the one that its replica had stated, or the map's.
+    generation: u64,
+    /// The generation that the map gave it, if it had one.
+    by_map: Option<u64>,
+}
+
+/// A write that waits.
+// D-NNN
+#[derive(Clone, Debug)]
+struct Unshown {
+    key: Bytes,
+    range: u64,
+    index: u64,
+    /// The index and the generation that its replica had stated.
+    stated: (u64, u64),
+    /// The range and the index of the write that it came after.
+    after: Option<(u64, u64)>,
+    /// The violation that it was by the map when it began to wait.
+    at_once: Option<String>,
+}
+
+impl Unshown {
+    /// What is wrong with it by the map as it stands.
+    fn fault(&self, descriptors: &Descriptors) -> Option<String> {
+        let by_map = |range, index| Some(descriptors.before(range, index)?.generation);
+        let after = (self.after).and_then(|(by, at)| Some((by_map(by, at)?, by)));
+        let generation = by_map(self.range, self.index);
+        GenerationsRise::fault(&self.key, (self.range, self.index), generation, after)
+    }
+}
+
 impl GenerationsRise {
+    /// What is wrong with a write of `key` at the range and index of `at` by `generation`, after
+    /// one by the generation and the range of `last`.
+    fn fault(
+        key: &Bytes,
+        at: (u64, u64),
+        generation: Option<u64>,
+        last: Option<(u64, u64)>,
+    ) -> Option<String> {
+        let (range, index) = at;
+        let Some(generation) = generation else {
+            return Some(format!(
+                "owners' generations: index {index} of range {range} wrote {key:?} with no \
+                 descriptor in force before it"
+            ));
+        };
+        let (last, by) = last?;
+        (generation < last || (by != range && generation <= last)).then(|| {
+            format!(
+                "owners' generations: range {range} wrote {key:?} at index {index} at \
+                 generation {generation}, after range {by} wrote it at generation {last}: \
+                 along the ownership of a key generations strictly rise (SHARD.md §1)"
+            )
+        })
+    }
+
     /// Folds one record against `descriptors` as they stand.
     pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors) {
         if self.violation.is_some() {
@@ -2037,8 +2100,9 @@ impl GenerationsRise {
             // them broke the rule.
             // D-NNN
             TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeDescriptor { range, .. } => {
-                self.waiting.retain(|(of, at, generation, _)| {
-                    of != range || !descriptors.reaches(*of, *at, *generation)
+                self.waiting.retain(|write| {
+                    let (at, generation) = write.stated;
+                    write.range != *range || !descriptors.reaches(*range, at, generation)
                 });
                 return;
             }
@@ -2047,53 +2111,68 @@ impl GenerationsRise {
         if self.seen.insert((range, index), ()).is_some() {
             return;
         }
-        let fault = |generation: Option<u64>| match (generation, self.last.get(key)) {
-            (None, _) => Some(format!(
-                "owners' generations: index {index} of range {range} wrote {key:?} with no \
-                 descriptor in force before it"
-            )),
-            // An earlier write of the range that wrote the key last, first traced after it.
-            // D-NNN
-            (Some(_), Some(&(_, by, at))) if by == range && at > index => None,
-            (Some(generation), Some(&(last, by, _)))
-                if generation < last || (by != range && generation <= last) =>
-            {
-                Some(format!(
-                    "owners' generations: range {range} wrote {key:?} at index {index} at \
-                     generation {generation}, after range {by} wrote it at generation {last}: \
-                     along the ownership of a key generations strictly rise (SHARD.md §1)"
-                ))
-            }
-            _ => None,
-        };
         let node = record.node.map(|node| u64::from(node.get()));
         let by_map = descriptors.before(range, index).map(|held| held.generation);
         // D-NNN: the generation that only this replica has stated.
         let stated = descriptors
             .stated_ahead(node, range, index.saturating_sub(1))
             .map(|(at, held)| (at, held.generation));
+        // An earlier write of the range that wrote the key last, first traced after it.
+        // D-NNN
+        let last = self.last.get(key).copied();
+        let earlier = last.is_some_and(|last| last.range == range && last.index > index);
+        let after = last.filter(|_| !earlier);
+        let taken = after.map(|last| (last.generation, last.range));
+        let fault = |generation, last| Self::fault(key, (range, index), generation, last);
         let generation = stated.map(|(_, generation)| generation).or(by_map);
-        self.violation = fault(generation);
-        if let (None, Some((at, stated)), Some(words)) = (&self.violation, stated, fault(by_map)) {
-            self.waiting.push((range, at, stated, words));
+        self.violation = fault(generation, taken);
+        let (None, Some(generation)) = (&self.violation, generation) else {
+            return;
+        };
+        // D-NNN: by the map alone, and so by the generations that the map gave to both.
+        if let (Some(stated), Some(_)) = (stated, fault(by_map, taken)) {
+            let by_both = after.and_then(|last| Some((last.by_map?, last.range)));
+            self.waiting.push(Unshown {
+                key: key.clone(),
+                range,
+                index,
+                stated,
+                after: after.map(|last| (last.range, last.index)),
+                at_once: fault(by_map, by_both),
+            });
             self.waited += 1;
         }
-        let earlier = (self.last.get(key)).is_some_and(|&(_, by, at)| by == range && at > index);
-        if let (None, Some(generation), false) = (&self.violation, generation, earlier) {
-            self.last.insert(key.clone(), (generation, range, index));
+        match self.last.get_mut(key).filter(|_| earlier) {
+            // The later write stays the last, and is of no lower generation than this one.
+            Some(last) => {
+                last.generation = last.generation.max(generation);
+                last.by_map = last.by_map.max(by_map);
+            }
+            None => {
+                let written = Written {
+                    range,
+                    index,
+                    generation,
+                    by_map,
+                };
+                self.last.insert(key.clone(), written);
+            }
         }
     }
 
-    /// Check 10's verdict on a whole run: [`GenerationsRise::verdict`], and then the first
-    /// write that still waits. Never asked of a prefix (D-192).
+    /// Check 10's verdict on a whole run: [`GenerationsRise::verdict`], and then what still waits.
+    /// It is a violation where the map made it one when it began to wait, and where the map as it
+    /// stands does. Never asked of a prefix (D-192).
     ///
     /// # Errors
     ///
     /// The violation, in words naming it.
     // D-NNN
-    pub fn ended(&self) -> Result<(), String> {
+    pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
         self.verdict()?;
-        (self.waiting.first()).map_or(Ok(()), |(.., fault)| Err(format!("{fault}; {UNTRACED}")))
+        (self.waiting.iter())
+            .find_map(|write| (write.at_once.clone()).or_else(|| write.fault(descriptors)))
+            .map_or(Ok(()), |fault| Err(format!("{fault}; {UNTRACED}")))
     }
 
     /// The first violation, if one was folded.
@@ -4363,7 +4442,7 @@ impl Checker {
     pub fn ended_of(&self, fold: Fold) -> Result<(), String> {
         match fold {
             Fold::ServingWithinSpan => self.serving.ended(&self.descriptors),
-            Fold::GenerationsRise => self.generations.ended(),
+            Fold::GenerationsRise => self.generations.ended(&self.descriptors),
             Fold::MetaNeverGoesBack => self.meta.ended(),
             Fold::SplitLineage => self.lineage.ended(&self.descriptors),
             Fold::Tiling => self.tiling.ended(),

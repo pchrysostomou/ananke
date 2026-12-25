@@ -106,6 +106,39 @@ fn a_right_half_that_is_only_restated_serves() {
     assert_eq!(all(&records), Ok(()));
 }
 
+/// The run ends before any replica has traced what node 3 stated. By the map its two writes of one
+/// key are of one generation, and neither breaks the rule. So neither is a violation there.
+#[test]
+fn two_writes_by_one_statement_are_right_where_the_run_ends() {
+    let mut records = started(b"m", 2);
+    for index in [6, 7] {
+        records.push(applied(3, 2, index, b"b", ApplyEffect::Applied));
+        passes_at_every_prefix(&records);
+        assert_eq!(all(&records), Ok(()), "after the write at index {index}");
+    }
+    records.extend(split_traced());
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+    // Node 3 has applied a second split too, at index 8. Only the first one is traced, between the
+    // two writes, and the map has the later write at the later generation.
+    let mut records = started(b"m", 2);
+    records.extend([
+        crashed(3),
+        recovered(3, 2, 8),
+        stated(3, 2, 8, b"a", b"f", 3),
+        recovered(3, 6, 5),
+        stated(3, 6, 5, b"m", b"z", 2),
+        recovered(3, 10, 8),
+        stated(3, 10, 8, b"f", b"m", 3),
+        restated(3, &[2, 6, 10]),
+        applied(3, 2, 9, b"b", ApplyEffect::Applied),
+    ]);
+    records.extend(split_traced());
+    records.push(applied(3, 2, 10, b"b", ApplyEffect::Applied));
+    passes_at_every_prefix(&records);
+    assert_eq!(all(&records), Ok(()));
+}
+
 /// The write at index 4 was durable on node 3 and not traced when it crashed. Node 1 traces it
 /// after node 3's write at index 6, of a later generation.
 #[test]
@@ -117,6 +150,40 @@ fn a_write_first_traced_late_is_not_a_later_write() {
     records.push(applied(1, 2, 4, b"b", ApplyEffect::Applied));
     passes_at_every_prefix(&records);
     assert_eq!(all(&records), Ok(()));
+}
+
+/// Node 2 writes at index 7 and has not said that it applied the split at index 5. The write at index
+/// 6 is traced late, at the generation of the split. The next range's write has to be above both.
+#[test]
+fn a_write_first_traced_late_still_counts_for_the_next_range() {
+    let mut records = started(b"m", 2)[..7].to_vec();
+    records.push(applied(2, 2, 7, b"b", ApplyEffect::Applied));
+    records.extend(split_traced());
+    records.push(applied(1, 2, 6, b"b", ApplyEffect::Applied));
+    let rises = |records: &[TraceRecord]| folded(records).verdict_of(Fold::GenerationsRise);
+    assert_eq!(rises(&records), Ok(()));
+    records.push(applied(1, 6, 6, b"b", ApplyEffect::Applied));
+    let words = "owners' generations: range 6";
+    let lower = rises(&records).expect_err("2 is not above 2");
+    assert!(lower.starts_with(words), "{lower}");
+    // The same where node 3 had stated the split before its write at index 7, and then a generation
+    // of range 6 that nobody commits. Range 6 takes another one below the write.
+    let mut records = started(b"m", 2);
+    records.push(applied(3, 2, 7, b"b", ApplyEffect::Applied));
+    records.extend(split_traced());
+    records.extend([
+        applied(1, 2, 6, b"b", ApplyEffect::Applied),
+        crashed(3),
+        recovered(3, 6, 8),
+        stated(3, 6, 8, b"m", b"z", 9),
+        restated(3, &[6]),
+        applied(3, 6, 9, b"b", ApplyEffect::Applied),
+    ]);
+    records.extend(split_records(1, 6, 7, 2, b"t", b"m", b"z", 2, 11));
+    assert_eq!(rises(&records), Ok(()));
+    let lower = folded(&records).ended_of(Fold::GenerationsRise);
+    let lower = lower.expect_err("2 was not above 2");
+    assert!(lower.starts_with(words), "{lower}");
 }
 
 /// A statement that nobody committed hides nothing: the value that lands judges it and what
@@ -316,23 +383,28 @@ fn a_wrong_second_split_on_a_restated_one_is_still_caught() {
     );
 }
 
-/// A write by a generation that nobody committed. Range 6 had the key by then.
+/// A write by a generation that nobody committed. Range 6 had the key by then. The map can come to
+/// range 6's write before that one or after it.
 #[test]
 fn a_write_by_a_generation_that_nobody_committed_fails_check_10_where_the_run_ends() {
-    let mut records = started(b"m", 2);
-    records.extend(split_traced());
-    records.push(applied(1, 6, 6, b"x", ApplyEffect::Applied));
-    let mut restart = restarts(b"m", 2, 5);
-    restart[2] = stated(3, 2, 5, b"a", b"z", 9);
-    records.extend(restart);
-    records.push(applied(3, 2, 7, b"x", ApplyEffect::Applied));
-    let folded = folded(&records);
-    // The node has the key in two of its own spans.
-    assert!(folded.verdict_of(Fold::Overlap).is_err());
-    assert_eq!(folded.verdict_of(Fold::GenerationsRise), Ok(()));
-    let lower = folded.generations.ended().expect_err("2 is not above 2");
-    assert!(lower.starts_with("owners' generations: range 2"), "{lower}");
-    assert!(folded.serving.ended(&folded.descriptors).is_err());
+    let mut writes = restarts(b"m", 2, 5);
+    writes[2] = stated(3, 2, 5, b"a", b"z", 9);
+    writes.push(applied(3, 2, 7, b"x", ApplyEffect::Applied));
+    let by_node = |node| vec![applied(node, 6, 6, b"x", ApplyEffect::Applied)];
+    for order in [
+        [split_traced(), by_node(1), writes.clone()],
+        [by_node(3), split_traced(), writes.clone()],
+        [by_node(3), writes, split_traced()],
+    ] {
+        let folded = folded(&[started(b"m", 2), order.concat()].concat());
+        // The node has the key in two of its own spans.
+        assert!(folded.verdict_of(Fold::Overlap).is_err());
+        assert_eq!(folded.verdict_of(Fold::GenerationsRise), Ok(()));
+        let ended = |fold| folded.ended_of(fold);
+        let lower = ended(Fold::GenerationsRise).expect_err("2 is not above 2");
+        assert!(lower.starts_with("owners' generations: range 2"), "{lower}");
+        assert!(ended(Fold::ServingWithinSpan).is_err());
+    }
 }
 
 fn voters_of(mut records: Vec<TraceRecord>, of: &[u64]) -> Vec<TraceRecord> {
@@ -504,10 +576,18 @@ fn an_id_that_a_node_had_before_its_split_is_taken_once() {
 /// beside it.
 #[test]
 fn each_end_is_asked_of_a_whole_run() {
-    // A generation that nobody commits: the write at 7 is below the one at 6 by the map alone.
-    let mut lower = started(b"z", 2);
-    lower.retain(|record| !matches!(record.event, TraceEvent::RangeDescriptor { range: 6, .. }));
-    lower.extend([6, 7].map(|index| applied(3, 2, index, b"b", ApplyEffect::Applied)));
+    // A generation that nobody commits: by the map alone the write at index 4 is of the generation
+    // before the split, and range 6 has written the key.
+    let mut lower = started(b"m", 2)[..7].to_vec();
+    lower.extend(split_traced());
+    lower.extend([
+        applied(1, 6, 6, b"x", ApplyEffect::Applied),
+        crashed(3),
+        recovered(3, 2, 3),
+        stated(3, 2, 3, b"a", b"z", 9),
+        restated(3, &[2]),
+        applied(3, 2, 4, b"x", ApplyEffect::Applied),
+    ]);
     // The parent gives up `[m, z)`, and only node 3's statement holds it.
     let mut gap = started(b"m", 2);
     gap.extend(split_traced().into_iter().filter(|record| {
@@ -624,6 +704,23 @@ fn a_statement_that_never_lands_excuses_nothing() {
         let ended = checker.ended_of(fold).expect_err(words);
         assert!(ended.starts_with(words), "{ended}");
     }
+    // Range 2 takes generation 3 below the write, and not the 9 that node 3 had stated. By the map
+    // the write was as low as range 6's when it was traced.
+    let mut records = [started(b"m", 2), split_traced()].concat();
+    records.extend([
+        applied(1, 6, 6, b"x", ApplyEffect::Applied),
+        crashed(3),
+        recovered(3, 2, 8),
+        stated(3, 2, 8, b"a", b"z", 9),
+        restated(3, &[2]),
+        applied(3, 2, 9, b"x", ApplyEffect::Applied),
+    ]);
+    records.extend(split_records(1, 2, 7, 2, b"f", b"a", b"m", 2, 7));
+    let checker = folded(&records);
+    assert_eq!(checker.verdict_of(Fold::GenerationsRise), Ok(()));
+    let words = "owners' generations: range 2 wrote";
+    let ended = checker.ended_of(Fold::GenerationsRise).expect_err(words);
+    assert!(ended.starts_with(words), "{ended}");
     // Node 3 splits range 6, which it had stated at generation 9 or not at all, and a crash cuts
     // the apply from the trace. Then range 6's own split is traced.
     let mut splits_it = split_records(3, 6, 8, 2, b"t", b"m", b"z", 9, 11);
