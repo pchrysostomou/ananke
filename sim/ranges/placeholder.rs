@@ -104,10 +104,23 @@ impl Run {
         last: u64,
         ranges: RangeVariants,
     ) -> Result<Self, String> {
+        Self::fed_and_naming(seed, last, ranges, &[])
+    }
+
+    /// The same, where the bootstrap nodes' own files name `named` too, and nobody else's do.
+    // D-NNN
+    pub(super) fn fed_and_naming(
+        seed: u64,
+        last: u64,
+        ranges: RangeVariants,
+        named: &[u64],
+    ) -> Result<Self, String> {
         Self::of(seed, last, |config| {
             config.range_variants = ranges;
             if config.id.0 <= NODES {
                 config.raft.snapshot_threshold = SNAPSHOT_THRESHOLD;
+                let named = named.iter().map(|&id| (ServerId(id), server_addr(id)));
+                config.servers.extend(named);
             }
         })
     }

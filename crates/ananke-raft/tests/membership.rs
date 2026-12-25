@@ -1673,54 +1673,87 @@ fn a_change_asked_again_appends_a_no_op_only_when_taken_on_anew() {
     invariants::commit_majority(&group.events, 3).unwrap();
 }
 
-/// A leader of {1, 2, 3} is told where 4 is while 4 catches up, and later where 5 is. The
-/// joint entry and `C_new` carry each address, on every server that has them, and `C_new`
-/// takes them from the joint entry. A voter that leaves takes its address along, and with no
-/// address left the configuration is the one that a group without any would have.
+/// Servers 1 to 3, and 4 and 5 beside them, on cores that wait for the host to say where a
+/// server is that joins. Server 1 leads.
+// D-NNN: a configuration carries its voters' addresses.
+fn group_that_is_told() -> Group {
+    let told = RaftConfig {
+        host_tells_addresses: true,
+        ..config(Variant::Correct)
+    };
+    let three: &[u64] = &[1, 2, 3];
+    let members = [(1, three), (2, three), (3, three), (4, &[]), (5, &[])];
+    let mut group = Group::with_config(&members, &told);
+    group.elect(s(1));
+    group.settle();
+    group.apply_committed(s(1));
+    group
+}
+
+/// The addresses of servers 4 and 5 that are in `of`. Nobody has a record of the others.
+fn addresses(of: &[u64]) -> BTreeMap<ServerId, Bytes> {
+    let recorded = of.iter().filter(|n| **n > 3);
+    recorded
+        .map(|&n| (s(n), Bytes::from(format!("10.0.0.{n}:7000"))))
+        .collect()
+}
+
+/// Has `leader` take on `voters`. The servers that join, `joins`, catch up, and the leader
+/// waits: it has no joint entry until it has been told of each. Then its heartbeats and what
+/// follows from them go between the servers that `reaches` names.
+// D-NNN: a configuration carries its voters' addresses.
+fn change_told(
+    group: &mut Group,
+    leader: u64,
+    voters: &[u64],
+    joins: &[u64],
+    reaches: impl Fn(u64) -> bool,
+) {
+    let before = group.membership(s(leader)).clone();
+    let outputs = group.step(s(leader), Input::Change(ids(voters)));
+    assert!(!rejected(&outputs), "{voters:?}: the change was accepted");
+    group.settle();
+    group.tick(s(leader), 4);
+    group.settle();
+    for &n in joins {
+        let last = group.rounds(n).last().copied();
+        assert!(last.is_some_and(|(_, _, done)| done), "{n} caught up");
+    }
+    assert_eq!(group.membership(s(leader)), &before, "the entry waits");
+    let core = group.cores.get_mut(&s(leader)).expect("the leader");
+    assert_eq!(core.addresses_wanted().collect::<Vec<_>>(), ids(joins));
+    for &n in joins {
+        core.tell_address(s(n), addresses(&[n]).remove(&s(n)));
+    }
+    // One that the change does not add is not kept.
+    core.tell_address(s(9), Some(Bytes::from_static(b"10.0.0.9:7000")));
+    assert_eq!(core.addresses_wanted().count(), 0);
+    group.tick(s(leader), 4);
+    group.settle_where(|from, to, _| reaches(from.0) && reaches(to.0));
+}
+
+/// A leader of {1, 2, 3} takes 4 on, later 5, and then has 2 and 3 back. Each joint entry waits
+/// for the word on every server that joins, and the word that nobody has a record of 2 and 3
+/// is one. The joint entry and `C_new` carry each address, on every server that has them, and
+/// `C_new` takes them from the joint entry. A voter that leaves takes its address along, and
+/// with no address left the configuration is the one of a group without any.
 // D-NNN: a configuration carries its voters' addresses.
 #[test]
 fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
     type Servers = &'static [u64];
-    let mut group = Group::new(
-        &[
-            (1, &[1, 2, 3]),
-            (2, &[1, 2, 3]),
-            (3, &[1, 2, 3]),
-            (4, &[]),
-            (5, &[]),
-        ],
-        Variant::Correct,
-    );
-    group.elect(s(1));
-    group.settle();
-    group.apply_committed(s(1));
-    let address = |n: u64| Bytes::from(format!("10.0.0.{n}:7000"));
-    let carried = |of: &[u64]| -> BTreeMap<ServerId, Bytes> {
-        of.iter().map(|&n| (s(n), address(n))).collect()
-    };
+    let mut group = group_that_is_told();
     assert_eq!(group.cores[&s(1)].addresses_wanted().count(), 0);
     let changes: [(Servers, Servers, Servers, Servers); 3] = [
         (&[1, 2, 4], &[4], &[4], &[4]),
         (&[1, 4, 5], &[5], &[4, 5], &[4, 5]),
-        (&[1, 2, 3], &[], &[4, 5], &[]),
+        (&[1, 2, 3], &[2, 3], &[4, 5], &[]),
     ];
-    for (voters, told, in_joint, in_new) in changes {
-        let outputs = group.step(s(1), Input::Change(ids(voters)));
-        assert!(!rejected(&outputs), "{voters:?}: the change was accepted");
-        let leader = group.cores.get_mut(&s(1)).expect("the leader");
-        for &n in told {
-            assert!(leader.addresses_wanted().any(|server| server == s(n)));
-            leader.tell_address(s(n), address(n));
-            assert!(!leader.addresses_wanted().any(|server| server == s(n)));
-        }
-        // One that the change does not name is not kept.
-        leader.tell_address(s(9), address(9));
-        group.settle();
+    for (voters, joins, in_joint, in_new) in changes {
+        change_told(&mut group, 1, voters, joins, |_| true);
         group.apply_committed(s(1));
         for &n in voters {
-            let configurations: Vec<&Configuration> = group.cores[&s(n)]
-                .log()
-                .iter()
+            let log = group.cores[&s(n)].log().iter();
+            let configurations: Vec<&Configuration> = log
                 .filter_map(|entry| match &entry.payload {
                     Payload::Config(config) => Some(config),
                     _ => None,
@@ -1729,18 +1762,65 @@ fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
             let [.., joint, last] = configurations[..] else {
                 panic!("{voters:?}: server {n} has no joint entry and `C_new`");
             };
-            assert_eq!(
-                joint.new_voters,
-                Some(ids(voters)),
-                "{voters:?}: server {n}"
-            );
-            assert_eq!(joint.addresses, carried(in_joint), "{voters:?}: server {n}");
-            assert_eq!(last.voters, ids(voters), "{voters:?}: server {n}");
-            assert_eq!(last.addresses, carried(in_new), "{voters:?}: server {n}");
-            assert_eq!(group.membership(s(n)), last, "{voters:?}: server {n}");
+            let named = format!("{voters:?}: server {n}");
+            assert_eq!(joint.new_voters, Some(ids(voters)), "{named}");
+            assert_eq!(joint.addresses, addresses(in_joint), "{named}");
+            assert_eq!(last.voters, ids(voters), "{named}");
+            assert_eq!(last.addresses, addresses(in_new), "{named}");
+            assert_eq!(group.membership(s(n)), last, "{named}");
         }
     }
     assert_eq!(group.membership(s(1)), &Configuration::of(&ids(&[1, 2, 3])));
+}
+
+/// A joint entry that is taken back takes its addresses along, and the ones of the
+/// configuration before it are in force again.
+///
+/// Servers 1, 2 and 4 are the voters, and 4's address is in force. Server 1 appends the joint
+/// entry for {1, 4, 5}, which reaches server 5 alone. Servers 2 and 4 hear no more of server 1
+/// and elect server 2, whose log takes the entry back on server 1. Server 2 makes the change
+/// again. It asks for itself where server 5 is, and its entries carry both addresses.
+// D-NNN: a configuration carries its voters' addresses.
+#[test]
+fn a_joint_entry_that_is_taken_back_leaves_the_addresses_in_force_before_it() {
+    let mut group = group_that_is_told();
+    change_told(&mut group, 1, &[1, 2, 4], &[4], |_| true);
+    group.apply_committed(s(1));
+    let in_force = group.membership(s(1)).clone();
+    assert_eq!(in_force.addresses, addresses(&[4]));
+
+    change_told(&mut group, 1, &[1, 4, 5], &[5], |n| n == 1 || n == 5);
+    for n in [1, 5] {
+        let joint = group.membership(s(n));
+        assert_eq!(joint.new_voters, Some(ids(&[1, 4, 5])), "server {n}");
+        assert_eq!(joint.addresses, addresses(&[4, 5]), "server {n}");
+    }
+    group.inbox.clear();
+    group.tick(s(4), 10);
+    group.inbox.clear();
+    for _ in 0..200 {
+        if group.cores[&s(2)].role() == Role::Leader {
+            break;
+        }
+        group.tick(s(2), 1);
+        group.settle_where(|from, to, _| [2, 4].contains(&from.0) && [2, 4].contains(&to.0));
+    }
+    assert_eq!(group.cores[&s(2)].role(), Role::Leader);
+    assert!(group.membership(s(1)).new_voters.is_some(), "still there");
+
+    group.inbox.clear();
+    group.tick(s(2), 4);
+    group.settle();
+    for n in [1, 2, 4] {
+        assert_eq!(group.membership(s(n)), &in_force, "server {n}");
+    }
+    group.apply_committed(s(2));
+    change_told(&mut group, 2, &[1, 4, 5], &[5], |_| true);
+    for n in [1, 4, 5] {
+        let last = group.membership(s(n));
+        assert_eq!((&last.voters, &last.new_voters), (&ids(&[1, 4, 5]), &None));
+        assert_eq!(last.addresses, addresses(&[4, 5]), "server {n}");
+    }
 }
 
 /// The early joint entry (`RaftConfig::joint_before_caught_up`), on and off. The leader

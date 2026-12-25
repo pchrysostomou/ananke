@@ -36,14 +36,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 
-use ananke_env::{Decision, Environment};
+use ananke_env::{Clock, Decision, Environment};
 use ananke_raft::core::SnapshotAction;
 use ananke_raft::types::Configuration;
 use ananke_raft::{Index, Input, Message, Output, Persist, Raft, ServerId};
-use bytes::Bytes;
 
 use crate::RangeId;
-use crate::registry::PeerLookup;
+use crate::registry::{PeerLookup, Question};
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// The stamps a step's outputs carry.
@@ -220,6 +219,10 @@ struct Slot {
     /// The messages and ticks handed to this core while its persist was outstanding,
     /// in the order they arrived or fell due.
     held: VecDeque<Held>,
+    /// What this leader has asked range 0 about the servers that its change in flight adds.
+    /// They go with the change, so the next one asks for itself.
+    // D-NNN: a configuration carries its voters' addresses.
+    questions: BTreeMap<ServerId, Question>,
 }
 
 impl Slot {
@@ -230,6 +233,7 @@ impl Slot {
             installing: false,
             deferred: Vec::new(),
             held: VecDeque::new(),
+            questions: BTreeMap::new(),
         }
     }
 }
@@ -748,17 +752,17 @@ impl Cores {
             .variants
             .contains(ananke_raft::core::Variant::SendBeforePersist);
         let prefix_before = slot.core.snapshot().0;
-        // D-NNN: a configuration carries its voters' addresses. The leader has the one of
-        // a server that catches up from the lookup that its first frame to it asked for, so
-        // it has it here before the answer that ends the catch-up.
+        // D-NNN: a configuration carries its voters' addresses. The joint entry waits until
+        // the core has been told of each server that the change adds.
         if let Some(addresses) = &self.addresses {
-            let told: Vec<(ServerId, Bytes)> = slot
-                .core
-                .addresses_wanted()
-                .filter_map(|server| Some((server, addresses.told(server)?)))
-                .collect();
-            for (server, address) in told {
-                slot.core.tell_address(server, address);
+            let wanted: Vec<ServerId> = slot.core.addresses_wanted().collect();
+            slot.questions.retain(|server, _| wanted.contains(server));
+            for server in wanted {
+                let question = slot.questions.entry(server).or_default();
+                let answer = addresses.joining(server, question, env.clock().now());
+                if let Some(address) = answer {
+                    slot.core.tell_address(server, address);
+                }
             }
         }
         let outputs = slot.core.step(input);

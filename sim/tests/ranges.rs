@@ -1432,6 +1432,40 @@ fn voters_that_joined_elect_nobody_where_a_start_ignores_their_addresses() {
     no_route_between_them(RangeVariant::StartIgnoresAddresses);
 }
 
+/// The pair while the operator changes the files. Those of the bootstrap nodes, one of which
+/// leads both changes, name nodes 4 and 5 already, and the two's own files do not name each
+/// other yet. The leader asks range 0 all the same, so its entries carry both addresses.
+// D-NNN
+#[test]
+fn a_leader_whose_own_file_names_a_joining_server_still_carries_its_address() {
+    let after = each(share(), |seed| {
+        let correct = RangeVariants::correct();
+        addresses::restarted_where_the_leaders_file_names_them(seed, correct)?.check()
+    });
+    println!(
+        "ranges: the leader's file names them: on {} seeds a leader after {:?} to {:?}",
+        after.len(),
+        after.iter().flatten().min(),
+        after.iter().flatten().max()
+    );
+}
+
+/// The same with `LeaderTrustsItsFile`: the leader does not ask, and the entries carry no
+/// address. On every seed.
+// D-NNN
+#[test]
+fn voters_that_joined_elect_nobody_where_the_leader_trusts_its_own_file() {
+    let words = each(share(), |seed| {
+        let trusts = RangeVariants::of(&[RangeVariant::LeaderTrustsItsFile]);
+        addresses::restarted_where_the_leaders_file_names_them(seed, trusts)?.caught()
+    });
+    println!(
+        "ranges: LeaderTrustsItsFile: on {} seeds: {}",
+        words.len(),
+        words[0]
+    );
+}
+
 /// Builds a split beside its right half as `case` says on each of `seeds` seeds, every node
 /// under `range`, asks `verdict` of each run, and prints what the splits found and left, and what
 /// the checks had to judge.

@@ -559,6 +559,11 @@ pub struct RaftConfig {
     /// this. It is for check 13 of SHARD.md §8, which has to name such an entry.
     // D-216
     pub round_before_the_noop: bool,
+    /// Whether the host says where each server is that a change adds, or that nobody has a
+    /// record of it ([`Raft::tell_address`]). The joint entry waits for the word as it waits
+    /// for the server to catch up. Off where the servers know each other from the start.
+    // D-NNN: a configuration carries its voters' addresses.
+    pub host_tells_addresses: bool,
 }
 
 impl Default for RaftConfig {
@@ -578,6 +583,7 @@ impl Default for RaftConfig {
             range: crate::node::SINGLE_GROUP,
             joint_before_caught_up: false,
             round_before_the_noop: false,
+            host_tells_addresses: false,
         }
     }
 }
@@ -959,6 +965,10 @@ struct Learner {
     target: Option<Index>,
     /// Whether a round finished within the minimum election timeout.
     caught_up: bool,
+    /// Whether the host has said where the server is, or that nobody has a record of it. True
+    /// from the start for a host that says nothing ([`RaftConfig::host_tells_addresses`]).
+    // D-NNN: a configuration carries its voters' addresses.
+    located: bool,
 }
 
 /// A membership change a leader has accepted and not proposed yet, as
@@ -1536,28 +1546,29 @@ impl Raft {
         })
     }
 
-    /// The voters of the change in flight that this leader has no address of. The host
-    /// tells it the ones it has been told itself ([`Raft::tell_address`]).
+    /// The servers that the change in flight adds and that the host has said nothing of yet
+    /// ([`Raft::tell_address`]). The joint entry waits for each of them.
     // D-NNN: a configuration carries its voters' addresses.
     pub fn addresses_wanted(&self) -> impl Iterator<Item = ServerId> + '_ {
-        self.change.iter().flat_map(|change| {
-            let known = |server: &ServerId| change.addresses.contains_key(server);
-            change.new_voters.iter().copied().filter(move |s| !known(s))
-        })
+        let learners = self.change.iter().flat_map(|change| &change.learners);
+        learners.filter_map(|(server, learner)| (!learner.located).then_some(*server))
     }
 
-    /// Where `server`, a voter of the change in flight, is. The joint entry carries it and
-    /// so does `C_new`, and with them it reaches every server that has the configuration.
-    /// Nothing else follows from it: no message, and no other entry.
+    /// Where `server`, which the change in flight adds, is. `None` says that nobody has a
+    /// record of it. The joint entry carries the address and so does `C_new`, and with them it
+    /// reaches every server that has the configuration.
     ///
-    /// The host says it before the step that ends the catch-up. It can, because it needed
-    /// the address itself to send that server what it has just acknowledged.
+    /// It appends nothing itself. A joint entry that waited for this word alone goes out at
+    /// the next answer of a server that the change adds, a heartbeat away.
     // D-NNN: a configuration carries its voters' addresses.
-    pub fn tell_address(&mut self, server: ServerId, address: Bytes) {
+    pub fn tell_address(&mut self, server: ServerId, address: Option<Bytes>) {
         if let Some(change) = &mut self.change
-            && change.new_voters.contains(&server)
+            && let Some(learner) = change.learners.get_mut(&server)
         {
-            change.addresses.entry(server).or_insert(address);
+            learner.located = true;
+            if let Some(address) = address {
+                change.addresses.entry(server).or_insert(address);
+            }
         }
     }
 
@@ -2915,6 +2926,7 @@ impl Raft {
                             from_index: 0,
                             target: Some(runs_to),
                             caught_up: false,
+                            located: !self.config.host_tells_addresses,
                         },
                     );
                 }
@@ -3011,7 +3023,8 @@ impl Raft {
     /// first round, the leader's last index when it started for a later one — a round
     /// shorter than the minimum election timeout ends the catch-up, and a longer one
     /// starts the next from this answer's match to the leader's current last index.
-    /// Once every learner is caught up the joint entry is proposed.
+    /// Once every learner is caught up, and the host has said where each is, the joint entry
+    /// is proposed.
     ///
     /// The joint entry brings the new voters in force, and a fence that is open then needs
     /// a majority of them as well, which the learner is not in. Where a voter that stays is
@@ -3053,6 +3066,7 @@ impl Raft {
                     from_index: 0,
                     target: Some(last + 1),
                     caught_up: false,
+                    located: learner.located,
                 };
                 self.append_noop_for(from);
                 return;
@@ -3076,7 +3090,8 @@ impl Raft {
                 }
             }
         }
-        let done = change.learners.values().all(|l| l.caught_up);
+        // D-NNN: a configuration carries its voters' addresses, so the entry waits for them.
+        let done = change.learners.values().all(|l| l.caught_up && l.located);
         if let Some(round) = round {
             self.trace(round);
         }

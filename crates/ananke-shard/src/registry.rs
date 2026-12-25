@@ -1,8 +1,9 @@
 //! Range 0's operator records (SHARD.md §§2 and 7, D-159).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,6 +54,24 @@ pub(crate) struct PeerLookup {
     cache: Arc<Mutex<Addresses>>,
     jobs: Queue<MetaJob>,
     retry: Duration,
+    /// The servers that every node knows from the start: the bootstrap nodes.
+    // D-NNN: a configuration carries its voters' addresses.
+    known_to_all: Arc<BTreeSet<ServerId>>,
+    /// The servers that this node's own configuration file names.
+    // D-NNN
+    in_the_file: Arc<BTreeSet<ServerId>>,
+}
+
+/// What a leader asks range 0 before a server joins a range: whether there is a record of the
+/// server. Each change asks for itself, after it was accepted, so an answer that was given
+/// before a registration never stands for the time after it.
+// D-NNN: a configuration carries its voters' addresses.
+#[derive(Debug, Default)]
+pub(crate) struct Question {
+    /// When it was asked last.
+    asked: Option<Instant>,
+    /// Range 0 has answered that it has no record.
+    no_record: Arc<AtomicBool>,
 }
 
 /// The half of [`PeerLookup`] that writes the cache: the `meta` task's, for range 0's
@@ -78,7 +97,61 @@ impl PeerLookup {
         let answers = RootAnswers {
             cache: cache.clone(),
         };
-        (Self { cache, jobs, retry }, answers)
+        let lookup = Self {
+            cache,
+            jobs,
+            retry,
+            known_to_all: Arc::default(),
+            in_the_file: Arc::default(),
+        };
+        (lookup, answers)
+    }
+
+    /// The same, told which servers every node knows and which ones this node's file names.
+    // D-NNN: a configuration carries its voters' addresses.
+    pub(crate) fn naming(
+        mut self,
+        known_to_all: impl IntoIterator<Item = ServerId>,
+        in_the_file: impl IntoIterator<Item = ServerId>,
+    ) -> Self {
+        self.known_to_all = Arc::new(known_to_all.into_iter().collect());
+        self.in_the_file = Arc::new(in_the_file.into_iter().collect());
+        self
+    }
+
+    /// Where `node` is, which joins a range that this node leads, in the form that a
+    /// configuration carries it in. `Some(None)` is a node whose address no configuration has
+    /// to carry: every node knows it from the start, or range 0 has no record of it. `None`
+    /// is no answer yet, and it has range 0 asked, again where an answer stays away.
+    ///
+    /// An address in this node's own file is no answer: the other voters' files may lack it,
+    /// and a wrong one must not become every node's. A node that the file does not name is
+    /// asked for by the first frame to it ([`route`]), so it is not asked for here.
+    // D-NNN: a configuration carries its voters' addresses.
+    pub(crate) fn joining(
+        &self,
+        node: ServerId,
+        question: &mut Question,
+        now: Instant,
+    ) -> Option<Option<Bytes>> {
+        if self.known_to_all.contains(&node) {
+            return Some(None);
+        }
+        if let Some(address) = self.told(node) {
+            return Some(Some(address));
+        }
+        if question.no_record.load(Ordering::Relaxed) {
+            return Some(None);
+        }
+        let waits = |asked| now.duration_since(asked) < self.retry;
+        if self.in_the_file.contains(&node) && !question.asked.is_some_and(waits) {
+            question.asked = Some(now);
+            self.jobs.push(MetaJob::LookupJoining {
+                node,
+                no_record: question.no_record.clone(),
+            });
+        }
+        None
     }
 
     pub(crate) fn address(&self, node: ServerId, now: Instant) -> Option<SocketAddr> {
@@ -365,5 +438,41 @@ mod tests {
             [4, 5, 6].map(|n| lookup.told(ServerId(n))),
             [Some(bytes(4)), Some(bytes(5)), None]
         );
+    }
+
+    /// A leader asks range 0 about a joining server that its own file names, whatever address
+    /// the file has. The answer that there is no record is one, for the change that asked and
+    /// for no later one. A bootstrap node needs no address, and a server that the file does not
+    /// name is left to the first frame to it.
+    // D-NNN: a configuration carries its voters' addresses.
+    #[test]
+    fn a_leader_asks_range_0_about_a_joining_server_that_its_own_file_names() {
+        let mut sim = Sim::new(SimConfig::new(3));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let jobs = Queue::new();
+        let (lookup, answers) = PeerLookup::new(jobs.clone(), RETRY);
+        let lookup = lookup.naming([ServerId(1)], [ServerId(1), LEADER]);
+        let asked = || {
+            jobs.count(|job| matches!(job, MetaJob::LookupJoining { node, .. } if *node == LEADER))
+        };
+        let now = env.clock().now();
+        let mut first = Question::default();
+        assert_eq!(lookup.joining(ServerId(1), &mut first, now), Some(None));
+        assert_eq!(lookup.joining(ServerId(5), &mut first, now), None);
+        assert_eq!(jobs.count(|_| true), 0);
+        assert_eq!(lookup.joining(LEADER, &mut first, now), None);
+        assert_eq!(lookup.joining(LEADER, &mut first, now), None);
+        assert_eq!(asked(), 1, "a question under way is not asked again");
+        assert_eq!(lookup.joining(LEADER, &mut first, now + RETRY), None);
+        assert_eq!(asked(), 2, "one without an answer is");
+        first.no_record.store(true, Ordering::Relaxed);
+        assert_eq!(lookup.joining(LEADER, &mut first, now), Some(None));
+        let mut second = Question::default();
+        assert_eq!(lookup.joining(LEADER, &mut second, now), None);
+        assert_eq!(asked(), 3, "the next change asks for itself");
+        answers.learn(LEADER, address(4));
+        let registered = Some(Some(Bytes::from(address(4).to_string())));
+        assert_eq!(lookup.joining(LEADER, &mut second, now), registered);
     }
 }

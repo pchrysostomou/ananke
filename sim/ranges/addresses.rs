@@ -65,7 +65,30 @@ pub struct Restarted {
 ///
 /// What of this did not come about, with the seed.
 pub fn restarted(seed: u64, outage: Outage, variants: RangeVariants) -> Result<Restarted, String> {
-    let mut run = Run::fed_by_snapshots(seed, HOLDER, variants)?;
+    restarted_on(seed, outage, variants, &[])
+}
+
+/// [`restarted`] while the operator changes the files: those of the bootstrap nodes name nodes
+/// 4 and 5 already, and those of nodes 4 and 5 do not name each other yet. A bootstrap node
+/// leads both changes, so the leader's own file has the address of each server that joins.
+///
+/// # Errors
+///
+/// What of this did not come about, with the seed.
+pub fn restarted_where_the_leaders_file_names_them(
+    seed: u64,
+    variants: RangeVariants,
+) -> Result<Restarted, String> {
+    restarted_on(seed, Outage::NobodyMayLead, variants, &[LEADER, HOLDER])
+}
+
+fn restarted_on(
+    seed: u64,
+    outage: Outage,
+    variants: RangeVariants,
+    named: &[u64],
+) -> Result<Restarted, String> {
+    let mut run = Run::fed_and_naming(seed, HOLDER, variants, named)?;
     let stay = raft::leader_of_range(&run.cluster.sim, RANGE);
     run.place(RANGE, stay, LEADER)?;
     let mut ranges = vec![RANGE];

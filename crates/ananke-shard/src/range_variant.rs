@@ -394,6 +394,12 @@ pub enum RangeVariant {
     /// tests catch it.
     // D-NNN
     StartIgnoresAddresses,
+    /// A leader takes the address of a joining server that its own configuration file has for
+    /// one that every node has. It neither asks range 0 nor puts the address in, so a voter
+    /// whose file lacks the server cannot reach it without range 0. An instrument outside
+    /// §10's count.
+    // D-NNN
+    LeaderTrustsItsFile,
 }
 
 impl RangeVariant {
@@ -430,6 +436,7 @@ impl RangeVariant {
         RangeVariant::RefillTurnMovesTwice,
         RangeVariant::EntryLeavesOutAddresses,
         RangeVariant::StartIgnoresAddresses,
+        RangeVariant::LeaderTrustsItsFile,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -498,6 +505,7 @@ impl RangeVariant {
             RangeVariant::ReturnsInTheStreamsTerm => 1 << 30,
             RangeVariant::EntryLeavesOutAddresses => 1 << 31,
             RangeVariant::StartIgnoresAddresses => 1 << 32,
+            RangeVariant::LeaderTrustsItsFile => 1 << 33,
         }
     }
 
@@ -537,7 +545,8 @@ impl RangeVariant {
             | RangeVariant::MetaHintOutlivesItsLeader
             | RangeVariant::RefillTurnMovesTwice
             | RangeVariant::EntryLeavesOutAddresses
-            | RangeVariant::StartIgnoresAddresses => false,
+            | RangeVariant::StartIgnoresAddresses
+            | RangeVariant::LeaderTrustsItsFile => false,
         }
     }
 
@@ -576,6 +585,7 @@ impl RangeVariant {
             RangeVariant::RefillTurnMovesTwice => "RefillTurnMovesTwice",
             RangeVariant::EntryLeavesOutAddresses => "EntryLeavesOutAddresses",
             RangeVariant::StartIgnoresAddresses => "StartIgnoresAddresses",
+            RangeVariant::LeaderTrustsItsFile => "LeaderTrustsItsFile",
         }
     }
 }
@@ -765,7 +775,8 @@ mod tests {
                 "MetaHintOutlivesItsLeader",
                 "RefillTurnMovesTwice",
                 "EntryLeavesOutAddresses",
-                "StartIgnoresAddresses"
+                "StartIgnoresAddresses",
+                "LeaderTrustsItsFile"
             ],
             "the range layer's instruments outside §10's count"
         );

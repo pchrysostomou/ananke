@@ -42,7 +42,8 @@ use std::net::SocketAddr;
 use std::ops::Range as KeyRange;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ananke_env::{
@@ -634,6 +635,15 @@ pub enum MetaJob {
     },
     /// Resolve a peer that has no configured address through range 0 (Q8).
     LookupNode(ServerId),
+    /// Ask range 0 for its record of a server that joins a range which this node leads
+    /// (SHARD.md §7), and say so where it has none.
+    // D-NNN: a configuration carries its voters' addresses.
+    LookupJoining {
+        /// The server.
+        node: ServerId,
+        /// Set once range 0 has answered that it has no record.
+        no_record: Arc<AtomicBool>,
+    },
     /// A core of `range` took office: its descriptor goes to the meta range.
     Send {
         /// The range.
@@ -705,6 +715,13 @@ pub fn meta_client(id: ServerId) -> u64 {
 // cannot acknowledge a refill or a meta update sent by this socket.
 fn lookup_client(id: ServerId) -> u64 {
     meta_client(id) ^ (1 << 63)
+}
+
+/// The client id a leader asks under for the record of a server that joins. Its requests have
+/// the `meta` task's own numbers.
+// D-NNN: a configuration carries its voters' addresses.
+fn joining_client(id: ServerId) -> u64 {
+    lookup_client(id) ^ (1 << 61)
 }
 
 /// The client id a node's collector asks under. The read names its node beside it, and
@@ -4352,6 +4369,8 @@ async fn meta_sender<E: Environment>(
     // (SHARD.md §5, Q17; D-099).
     let mut refill: Option<(u64, u64)> = None;
     let mut refills = Target::new(variants);
+    // D-NNN: the questions about servers that join, by their numbers, each with its asker.
+    let mut joining: BTreeMap<u64, (ServerId, Weak<AtomicBool>)> = BTreeMap::new();
     loop {
         let due = if before_d209 {
             (!pending.is_empty() || refill.is_some()).then(|| env.clock().now() + resend)
@@ -4406,6 +4425,43 @@ async fn meta_sender<E: Environment>(
                 // on the next send after the minimum election timeout.
                 for addr in voters.iter().filter_map(|voter| addrs.get(voter)) {
                     let _ = sock.send(*addr, request.clone()).await;
+                }
+            }
+            // D-NNN: the same question under a number of its own, because its answer may be
+            // that there is no record, and then only the number says whom it is about.
+            Either::Left(Either::Left(Some(MetaJob::LookupJoining { node, no_record }))) => {
+                seq = seq.wrapping_add(1);
+                joining.retain(|_, (_, asker)| asker.strong_count() > 0);
+                joining.insert(seq, (node, Arc::downgrade(&no_record)));
+                let request = RangedRequest {
+                    range: ROOT_RANGE,
+                    generation: root_generation,
+                    request: Request {
+                        client: joining_client(id),
+                        seq,
+                        command: Command::LookupNode { node: node.0 },
+                    },
+                }
+                .encode();
+                for addr in voters.iter().filter_map(|voter| addrs.get(voter)) {
+                    let _ = sock.send(*addr, request.clone()).await;
+                }
+            }
+            Either::Left(Either::Right(Some(RangedResponse { response, .. })))
+                if response.client == joining_client(id) =>
+            {
+                if let Some((node, asker)) = joining.get(&response.seq)
+                    && let Reply::Outcome(Outcome::Value(value)) = response.reply
+                {
+                    match value.map(|bytes| NodeRecord::decode(&bytes)) {
+                        Some(Ok(record)) => root_answers.learn(*node, record.address),
+                        Some(Err(_)) => {}
+                        None => {
+                            if let Some(no_record) = asker.upgrade() {
+                                no_record.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
                 }
             }
             Either::Left(Either::Right(Some(RangedResponse { response, .. })))
@@ -4577,6 +4633,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // D-169: every core of this server is built from this configuration, at a start, at an
     // install and at a split.
     raft.joint_before_caught_up |= range_variants.contains(RangeVariant::JointBeforeCaughtUp);
+    // D-NNN: a configuration carries its voters' addresses, and the joint entry waits for them.
+    raft.host_tells_addresses = !range_variants.contains(RangeVariant::EntryLeavesOutAddresses);
     let server = id.0;
     let variants = raft.variants;
     // SHARD.md §2: exactly three bootstrap nodes, the replication factor (Q7, Q32). A
@@ -4705,7 +4763,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                             });
                         } else if answered.response.client == meta_client(id)
                             || (answered.range == ROOT_RANGE
-                                && answered.response.client == lookup_client(id)
+                                && [lookup_client(id), joining_client(id)]
+                                    .contains(&answered.response.client)
                                 && root_peers.contains(&from))
                         {
                             // An answer to one of the node's own requests, for the `meta`
@@ -5167,7 +5226,14 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // the voters of its ranges before range 0 has a leader.
     if !range_variants.contains(RangeVariant::EntryLeavesOutAddresses) {
         let read_those_held = !range_variants.contains(RangeVariant::StartIgnoresAddresses);
-        cores.share_addresses(peer_lookup.clone(), read_those_held);
+        let file = addrs.keys().copied();
+        // `LeaderTrustsItsFile`: whom the leader's own file names, every node knows.
+        let named = if range_variants.contains(RangeVariant::LeaderTrustsItsFile) {
+            peer_lookup.clone().naming(file.clone(), file)
+        } else {
+            peer_lookup.clone().naming(bootstrap.iter().copied(), file)
+        };
+        cores.share_addresses(named, read_those_held);
     }
     let host = ServerHost {
         env: env.clone(),
