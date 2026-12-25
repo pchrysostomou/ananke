@@ -2927,12 +2927,14 @@ fn a_server_that_ignores_the_span_at_apply_is_caught_with_trust_and_after_a_spli
 /// generation) and stored by the variant, where check 16 sees the generation fall.
 /// Before the split every update named the first generation and the variant had no
 /// path (D-098). A rate, the schedule's to give, and a low one since check 16
-/// reads "from one meta index to the next" by index (D-109): 0 of 20 at the
-/// gate, 2 of 100 and 19 of 1 000. The trace-order reading before it counted 3, 18 and
-/// 149, most of them a lagging follower's apply of an index below the split's, which
-/// is no fall. So the catch is asserted over a thousand seeds, at the premerge and the
-/// nightly, where at 1.9 % a thousand see none about 5 times in 10^9 (D-061); below the
-/// premerge the test runs the share. The split landing is asserted at every tier, and
+/// reads "from one meta index to the next" by index (D-109). It is lower still since an
+/// update whose answer is lost is answered at the next copy, so that few old ones are on
+/// their way when the split's lands (D-210): 5 of 1 000, where 32 were. So the catch is
+/// asserted over a thousand seeds, at the premerge and the nightly (D-061). At 0.5 %
+/// another thousand would see none about seven times in 1 000. If a change of the schedule
+/// brings that, measure it again and do not drop it. The sharded sweep, which draws the
+/// order as a fault (`Fault::MetaReorder`), asserts the catch at every tier. Below the
+/// premerge this test runs the share. The split landing is asserted at every tier, and
 /// the variant is seen injected by its updates each winning their whole span where the
 /// correct meta range's win nothing but the split's.
 #[test]
