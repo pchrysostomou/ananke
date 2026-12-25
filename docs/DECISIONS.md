@@ -30896,6 +30896,9 @@ order: node 3's commit of the split, its crash, its restatement of range 2 at ge
 D-113 pinned seed 3291: with node 3's restated `RangeDescriptor`s removed, check 16's own
 verdict fails at the meta apply with "had not traced before it".
 
+**Followed by D-232.** The run is `sim/split/restated.rs` now. It gets to this order on every seed, so
+the test asks it of the seeds of every tier, and no seed is pinned.
+
 ### Measured
 
 Over seeds 0 to 999 in release, on this entry's checker, counting the descriptors that
@@ -45095,4 +45098,105 @@ on, all 35 fail with rule 1 alone, and none fails with rule 2 or with rule 3 alo
 
 ---
 
-_Next entry: D-232. Add one before implementing anything not covered above._
+## D-232 — A leader comes back with a split that no node has traced, on every seed, and checks 16 and 20 take it for what it is (`sim/split/restated.rs`; SHARD.md §8, §12; tests only; Stage D; follows D-113, D-179 and D-192; decided under the owner's delegation)
+
+**Question.** Every range of keys is a Raft group of its own. A node that applies a split of range P writes one
+batch, which holds both halves, and writes the split into the run's trace once the batch is on its disk. It can
+crash between the two. At its next start it states both halves, and nothing in the trace says yet that anybody
+applied the split. Two of the checks that read a trace have only that statement to go by for a while:
+
+- *Check 20.* A node votes only in a range that it holds. The node votes in R, the right half, and never traces
+  how it came by R. The check counts the statement (D-113).
+- *Check 16.* The meta range, which says where each range is, names only what some node has applied. The node
+  tells it P's new span, and it applies that before any node has traced the split. The check lets the name wait
+  for the first node that does, and fails one that still waits when the run ends (D-192).
+
+Both rules were found on the correct system. Unit tests hold them on records written by hand. On the node only
+seeds did. Check 20's was seed 3291 of the sharded sweep and then seed 9699, which runs a node as it was before
+D-195. Check 16's was seed 1 of a directed run that never came to `main`, and D-192 says that its test is still
+owed. Such seeds move with every change of a schedule.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)): a run that gets there
+on every seed. No server changes.
+
+### The run
+
+P's leader is node 3. The meta range is on nodes 1 to 3.
+
+1. P moves from node 1 to node 4, as in D-179's run, so P is on nodes 2 to 4. From then on the meta range can go
+   on while P stands still.
+2. Node 4 crashes. P is asked for the split. Node 2 acknowledges the entry and crashes when node 3 commits it.
+3. Node 3 crashes when its log is synced next. That sync is of the split's batch, and the task that waits for it
+   has not run, so the disk has the split and the trace does not. Node 3 starts again at once.
+4. A second later node 4 starts again. Its log ends before the split, so only node 3 can lead P. When node 3 takes
+   office it tells the meta range of P (SHARD.md §1). The link from node 3 to node 4 is cut at that point, and is
+   healed when the meta range has applied it. Then node 4 gets the entry and is the first to trace the split.
+5. R's lead goes to node 4, unless it has it. Node 2 is still down, so node 4 needs node 3's vote. Node 2 starts
+   again at the end.
+
+Points 2 to 4 say "when" and mean it: the driver takes the scheduler's steps one at a time there and looks at the
+trace after each. So the order hangs on no delay and on no draw of the disk.
+
+### What is asked on every seed
+
+The order is read off the trace (`Restated::order`): node 3's crash at the instant of the sync, with both
+followers down; its statement of both halves, with the split applied; the meta range's apply that names P; node
+4's trace of the split, the first of all; and node 3's vote for another node in R, with no trace of how it came
+by R. Then:
+
+- Every check of a run with moves passes, to the run's end.
+- Check 20 holds the vote by the statement and by nothing else. With the statements out of the trace it says that
+  node 3 voted in a range that it does not hold.
+- Check 16 lets the name of P wait from the record where the meta range applies it, up to the first apply of the
+  split that a node traces, and no longer. With node 3's statement out of the trace it fails at that record.
+
+**Measured.** All of 1,000 seeds pass
+([51846425871](https://github.com/pchrysostomou/ananke/actions/runs/51846425871)). The name waited at least twice
+on each: two nodes of the meta range are up then, and every apply that names P counts. At 1,000 seeds, alone, on two machines
+together, the test took 196.9 CPU seconds where `ranges`' test of the correct node took 268.1
+([51847029160](https://github.com/pchrysostomou/ananke/actions/runs/51847029160)). So its row in
+`scripts/nightly-shards.txt` says 754.5 (D-206).
+
+### Not chosen
+
+- *The run as it was first written*, `restart_before_first_split_trace`. It has three nodes, crashes the leader a
+  microsecond before the end of the sync, and leaves the rest to the seed. Over seeds 0 to 999 its disk kept the
+  batch on 525, and on each of these node 3 stated the split before any node had traced it. It voted by that
+  statement on 448, and a name waited at the meta range on 6. One seed had both, 415. So it would need two pinned
+  seeds again ([51846425871](https://github.com/pchrysostomou/ananke/actions/runs/51846425871), a red page, because a new
+  unit test beside it was wrong there).
+- *Pins of the new run.* It gets there on every seed, so the test runs as many as its tier has.
+- *One run with D-179's.* That one crashes a follower at the same batch while the others go on. They have traced
+  the split before it is back, so no check waits. The two share the move of P and the change of a lead.
+
+### What was broken on purpose
+
+Each change was made alone, at 100 seeds, and the test failed
+([51847047414](https://github.com/pchrysostomou/ananke/actions/runs/51847047414), a red page, because the sixth
+did not compile there, and [51848360644](https://github.com/pchrysostomou/ananke/actions/runs/51848360644) for
+that one). In the same run it passes with nothing broken:
+
+| Change | What the test said |
+|---|---|
+| Check 20 does not count a statement | node 3 voted in R, which it does not hold |
+| Check 16 does not wait | the meta range names P as no node has traced it |
+| Check 16's wait never ends | the name still waits when the run ends |
+| Check 16 takes the statement for the apply and does not wait | nothing waited |
+| Check 20 lets any vote pass | it passes without the statement too |
+| Node 3 crashes a microsecond after the sync | the crash is not at the sync |
+| Node 4 crashes with node 2, and so has the entry | node 3 does not lead P again, on 73 seeds |
+| The link is not cut | node 4 had the split before the meta range named P, on 32 seeds |
+| Node 4 is not given R's lead | node 3 voted for nobody in R |
+
+### What this does not cover
+
+- A node that states a wrong right half, so that the wait ends in a violation. The unit tests of D-192 have it.
+- A crash that leaves a part of the batch on the disk. The log drops such a record when it is read again
+  (SPEC.md §2.2), and the node is as it was before the split.
+- Checks 9, 10, 18 and 19 have the same wait since D-224. The test does not ask whether they use it in this run.
+- Seed 9699 stays as it is. The next audit of pinned seeds can drop it for this test.
+
+---
+
+_Next entry: D-233. Add one before implementing anything not covered above._
