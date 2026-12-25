@@ -98,6 +98,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
+use ananke_storage::engine::Variant as EngineVariant;
 use bytes::Bytes;
 use moirae_sched::Policy;
 
@@ -432,21 +433,36 @@ impl Cluster {
         node: NodeVariants,
         range: RangeVariants,
     ) {
+        self.spawn_on(EngineVariant::Correct, sim, id, variants, node, range);
+    }
+
+    /// [`Cluster::spawn`], with the server's storage engine under `engine` ([`run_on_engine`]).
+    // D-NNN
+    fn spawn_on(
+        self,
+        engine: EngineVariant,
+        sim: &Sim,
+        id: u64,
+        variants: Variants,
+        node: NodeVariants,
+        range: RangeVariants,
+    ) {
         let env = sim.env(node_of_server(id));
         let inner = env.clone();
         match self {
             Self::OneGroup => {
                 env.spawn("raft", async move {
-                    let _ = run_server(inner, node_config(id, variants)).await;
+                    let mut config = node_config(id, variants);
+                    config.engine.variant = engine;
+                    let _ = run_server(inner, config).await;
                 });
             }
             Self::Node => {
                 env.spawn("node", async move {
-                    let _ = ananke_shard::server::run(
-                        inner,
-                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD),
-                    )
-                    .await;
+                    let mut config =
+                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD);
+                    config.engine.variant = engine;
+                    let _ = ananke_shard::server::run(inner, config).await;
                 });
             }
         }
@@ -5024,7 +5040,7 @@ impl Report {
         if let Err(violation) = crate::raft_checks(&self.records, SERVERS, self.variants) {
             return fail(violation);
         }
-        // SHARD.md §8's checks 7 to 10 and 14 to 24, those of them `range_layer` asks,
+        // SHARD.md §8's checks 7 to 10 and 14 to 25, those of them `range_layer` asks,
         // folded over the whole trace of a run that traces descriptors: the node's. One
         // group traces none (Q40).
         // D-097
@@ -9486,12 +9502,10 @@ pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
 /// [`NODE_SNAPSHOT_THRESHOLD`], the one-group sweep's 12, so that every seed reaches
 /// the path — the takes, the records and the streams §10's four stream variants are
 /// measured on (PROPOSED D-086). `sim/quorum.rs` passes its own
-/// [`crate::quorum::NODE_SNAPSHOT_THRESHOLD`], `1 << 30`, which keeps the path
-/// unreached under that scenario's configuration: not because the `snapshot` task is
-/// not wired — it is, since PROPOSED D-083 — but because PROPOSED D-085's four answers
-/// and D-087's figures were measured with no stream toward the victim, and a threshold
-/// that opened one would move every one of their rates and tiers. That scenario
-/// asserts the absence its own threshold produces, with this reason, and the stream
+/// [`crate::quorum::NODE_SNAPSHOT_THRESHOLD`], `1 << 30`, so that no leader there compacts of
+/// itself: ranges 0 and 1 of its refused node are filled from the log, as PROPOSED D-085 and
+/// D-087 measured them, and the only streams are the ones that the placeholders of the node's
+/// user ranges ask for (D-225). That scenario asserts both, and the stream
 /// path is this sweep's to measure (D-082, D-086).
 ///
 /// The disk does not rot on this cluster ([`Cluster::bitrot`]), which is the other
@@ -10944,6 +10958,36 @@ pub fn run_on(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
+    run_on_engine(
+        |_| EngineVariant::Correct,
+        cluster,
+        seed,
+        schedule,
+        variants,
+        node_variants,
+        range_variants,
+    )
+}
+
+/// [`run_on`], with the storage engine of server `id` under `engines(id)`. It is for a pin of a
+/// broken server whose fault reached a store before the engine compared each table with its
+/// entry in the manifest: with [`EngineVariant::OpenIgnoresEntry`] beside the server's own
+/// variant the wrong table is installed as it was. No sweep draws it from a seed, and
+/// [`run_on`] runs the correct engine.
+///
+/// On one group this is the engine alone. The end of a snapshot's stream compares there
+/// whatever the engine does (`Assembler::verify`).
+// D-NNN
+#[must_use]
+pub fn run_on_engine(
+    engines: impl Fn(u64) -> EngineVariant,
+    cluster: Cluster,
+    seed: u64,
+    schedule: Schedule,
+    variants: impl Into<Variants>,
+    node_variants: NodeVariants,
+    range_variants: RangeVariants,
+) -> Report {
     let variants = variants.into();
     let mut sim = Sim::with_panic_decoder(config_on(cluster, seed, &schedule), cluster.decoder());
     let servers: Vec<NodeId> = (0..SERVERS as usize)
@@ -10953,7 +10997,14 @@ pub fn run_on(
     let admin = sim.add_node();
     let stats: Vec<SharedStats> = (0..CLIENTS).map(|_| SharedStats::default()).collect();
     for id in 1..=SERVERS {
-        cluster.spawn(&sim, id, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(id),
+            &sim,
+            id,
+            variants,
+            node_variants,
+            range_variants,
+        );
     }
     for (i, &node) in clients.iter().enumerate() {
         let env = sim.env(node);
@@ -10990,7 +11041,14 @@ pub fn run_on(
     advance(&mut sim, schedule.warmup, &mut watch);
     let restart = |sim: &mut Sim, server: u64| {
         sim.restart(node_of_server(server));
-        cluster.spawn(sim, server, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(server),
+            sim,
+            server,
+            variants,
+            node_variants,
+            range_variants,
+        );
     };
     // The lease trials: the operator hands leadership to the slowest clock, which
     // leads for a while and is then cut off with client 1; twice, so the variant's
@@ -11623,7 +11681,7 @@ pub(crate) struct Watch {
     /// check kept across looks, so a look costs only the records since the last
     /// one (D-046).
     checker: invariants::Checker,
-    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 23, of them 15 only in a
+    /// The range layer's checks — SHARD.md §8's 7 to 10 and 14 to 25, of them 15 only in a
     /// watch from [`Watch::for_moves`] — fed the same records at the same looks (Q40).
     /// Inactive on one group.
     // D-097
@@ -12452,6 +12510,12 @@ mod tests {
             removal(vec![let_go(200), silence(ms(501)), votes(510, 50)]),
             (3, Ok(vec![TimerRemoval::ResetMovedBack { reset: 4 }]))
         );
+        // The flag was decided 420 ms after the last sign of life that the trace had then, less the
+        // hold, so it alone is no reason. The vote was decided in the hold.
+        assert_eq!(
+            removal(vec![let_go(200), flag(601, 520), votes(610, 130)]),
+            (3, Ok(vec![TimerRemoval::ResetMovedBack { reset: 4 }]))
+        );
     }
 
     /// Leadership decided before the flag record and traced after it, which is no
@@ -12689,6 +12753,7 @@ mod tests {
                     term: stream,
                     last_index: 72,
                     last_term: 2,
+                    take: 0,
                     file: bytes::Bytes::from_static(b"snapshot"),
                     offset: 0,
                     total: 1,
@@ -12829,6 +12894,7 @@ mod tests {
             term: stream,
             last_index,
             last_term: 2,
+            take: 0,
             file: bytes::Bytes::from_static(b"snapshot"),
             offset: 0,
             total: 1,
@@ -13029,6 +13095,7 @@ mod tests {
                 term: 5,
                 last_index: 72,
                 last_term: 2,
+                take: 0,
                 file: bytes::Bytes::from_static(b"snapshot"),
                 offset: 0,
                 total: 1,
@@ -14430,6 +14497,7 @@ mod tests {
         let alive = vec![
             hold(100),
             let_go(200),
+            quiet(450),
             campaigns,
             hold(850),
             quiet(1100),
@@ -14717,6 +14785,27 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // And none of them but the removal ends the hold. This one lasts 350 ms, which is too long to
+        // excuse, so the silence that it began in is a gap whatever comes next.
+        for (what, records) in one(440) {
+            if what == "its removal" {
+                continue;
+            }
+            let mut all = vec![
+                on(0, term(1, 1, "follower", None)),
+                on(350, TraceEvent::RangeCollectionHeld { server, range }),
+                silence(ms(405)),
+            ];
+            all.extend(records);
+            all.push(on(
+                700,
+                TraceEvent::RangeCollectionReleased { server, range },
+            ));
+            let found = report(all, Vec::new()).timer_gaps(TimerResets::ALL);
+            let first = found.first().map(|gap| (gap.since, gap.at));
+            assert_eq!(first, Some((ms(0), ms(405))), "{what} in a long hold");
         }
     }
 
