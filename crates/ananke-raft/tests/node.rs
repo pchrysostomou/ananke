@@ -249,6 +249,83 @@ fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
     );
 }
 
+/// A server of one group hosts no range, so it has none that could merge. It refuses each
+/// command of a merge at receipt, as it does every other command about a range, and puts none
+/// of them in its log: a leader that did not would apply it as nothing and answer `Done`.
+// D-NNN
+#[test]
+fn a_one_group_leader_refuses_every_command_of_a_merge_and_appends_none() {
+    let mut sim = Sim::new(SimConfig::new(3));
+    let server = sim.add_node();
+    spawn_server(&sim, server, node_config(1, &[1]));
+    let client = sim.add_node();
+    sim.run_for(Duration::from_millis(500));
+    let commands = [
+        Command::MergeBegin {
+            right: 3,
+            right_generation: 1,
+            boundary: Bytes::from_static(b"k"),
+            voters: vec![1],
+        },
+        Command::Subsume {
+            into: 2,
+            into_start: Bytes::from_static(b"a"),
+            begun: 4,
+            right_generation: 1,
+            voters: vec![1],
+        },
+        Command::Merge {
+            right: Bytes::from_static(b"d"),
+            begun: 4,
+            right_index: 5,
+        },
+        Command::MergeAbort { right: 3, begun: 4 },
+        Command::Unfreeze {
+            from: 2,
+            begun: 4,
+            index: 5,
+        },
+        Command::RequestMerge { right: 3 },
+        Command::MergeStatus { left: 2, begun: 4 },
+        // Last, so that the server is known to lead and to propose.
+        Command::Put {
+            key: Bytes::from_static(b"k"),
+            value: Bytes::from_static(b"v"),
+        },
+    ];
+    let replies = on_node(&mut sim, client, |env| {
+        Box::pin(async move {
+            let sock = env.net().bind(addr(9)).await.unwrap();
+            let mut replies = Vec::new();
+            for (seq, command) in (0..).zip(commands) {
+                let request = Request {
+                    client: 1,
+                    seq,
+                    command,
+                };
+                sock.send(addr(1), request.encode()).await.unwrap();
+                let (_, bytes) = sock.recv().await.unwrap();
+                let response = Response::decode(bytes).unwrap();
+                assert_eq!((response.client, response.seq), (1, seq));
+                replies.push(response.reply);
+            }
+            replies
+        })
+    });
+    let refused = Reply::RangeMismatch {
+        descriptors: Vec::new(),
+    };
+    let mut expected = vec![refused; 7];
+    expected.push(Reply::Outcome(Outcome::Done));
+    assert_eq!(replies, expected);
+    let proposed = sim
+        .trace()
+        .iter()
+        .filter(|record| matches!(record.event, TraceEvent::RaftProposed { .. }))
+        .count();
+    assert_eq!(proposed, 1, "only the put is an entry");
+}
+
 #[test]
 fn three_servers_elect_a_leader_and_a_clients_write_is_applied_on_every_server() {
     let mut sim = Sim::new(SimConfig::new(3));
