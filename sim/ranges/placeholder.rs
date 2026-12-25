@@ -1161,6 +1161,9 @@ pub struct LostVoter {
     pub from: usize,
     /// Whether a write was still answered after the hold.
     pub committed: bool,
+    /// Whether node 5 was the node before D-NNN.
+    // D-NNN
+    only_rejects: bool,
 }
 
 /// What [`lost_voter`]'s leader did with its clients' reads.
@@ -1174,9 +1177,19 @@ pub struct Reads {
     pub refused: usize,
     /// The most reads it held registered at once.
     pub outstanding: u64,
+    /// From node 5's restart to the install that fed it, and to the end of its loss (D-212).
+    // D-NNN
+    pub fed_after: Duration,
+    /// See `fed_after`.
+    // D-NNN
+    pub settled_after: Duration,
+    /// The longest that it counted node 5 able to confirm a read after that install.
+    // D-NNN
+    pub able_for: Duration,
 }
 
-/// A voter that loses its store while range 0 has no leader, for `seed`.
+/// A voter that loses its store while range 0 has no leader, for `seed`. Node 5 comes back
+/// under `node` and `ranges`.
 ///
 /// [`READ`]'s voters are one bootstrap node, node 4, which leads, and node 5. The bootstrap
 /// node loses its store first, while range 0 still answers, and is re-seeded: quarantined,
@@ -1189,7 +1202,11 @@ pub struct Reads {
 /// # Errors
 ///
 /// What of this did not come about, with the seed.
-pub fn lost_voter(seed: u64, node: NodeVariants) -> Result<LostVoter, String> {
+pub fn lost_voter(
+    seed: u64,
+    node: NodeVariants,
+    ranges: RangeVariants,
+) -> Result<LostVoter, String> {
     let mut run = Run::new(seed)?;
     let stay = raft::leader_of_range(&run.cluster.sim, READ);
     run.place(READ, stay, LEADER)?;
@@ -1222,7 +1239,10 @@ pub fn lost_voter(seed: u64, node: NodeVariants) -> Result<LostVoter, String> {
         env.spawn("reader", reader);
     }
     run.sim().run_for(DOWN);
-    let from = run.restart(HOLDER, true, |config| config.node = node);
+    let from = run.restart(HOLDER, true, |config| {
+        config.node = node;
+        config.range_variants = ranges;
+    });
     run.sim().run_for(READS_HOLD);
     let last = Command::Put {
         key: Bytes::from_static(b"k0"),
@@ -1237,6 +1257,7 @@ pub fn lost_voter(seed: u64, node: NodeVariants) -> Result<LostVoter, String> {
         records: run.sim().trace(),
         from,
         committed,
+        only_rejects: ranges.contains(RangeVariant::UnroutedAnswerDropped),
     })
 }
 
@@ -1286,10 +1307,15 @@ impl LostVoter {
         })
     }
 
-    /// The first message node 5 sent the leader since its restart that is no placeholder's
-    /// rejection with the mark of the store it lost, with its range, if it sent one.
-    fn besides_rejections(&self) -> Option<(u64, Message)> {
-        let sent = self.records[self.from..]
+    /// The first message that node 5 sent the leader from its restart until it had a route to
+    /// it and that is neither an answer nor, for a node that only rejects, a placeholder's
+    /// rejection with the mark of the store it lost. With its range, if it sent one.
+    fn out_of_place(&self) -> Option<(u64, Message)> {
+        let routed = self.first(|event| {
+            matches!(event, TraceEvent::RaftConfig { server: HOLDER, old, new, .. }
+                if old.iter().chain(new).any(|voter| *voter == LEADER))
+        });
+        let sent = self.records[self.from..routed.unwrap_or(self.records.len())]
             .iter()
             .filter_map(|record| match &record.event {
                 TraceEvent::MessageSent {
@@ -1299,8 +1325,31 @@ impl LostVoter {
                 }
                 _ => None,
             });
-        sent.flatten()
-            .find(|(_, message)| rejected(message, true).is_none())
+        sent.flatten().find(|(_, message)| {
+            if self.only_rejects {
+                rejected(message, true).is_none()
+            } else {
+                !message.kind().ends_with("-response")
+            }
+        })
+    }
+
+    /// Where node 5's replica of the range was made again from a snapshot, and where its leader
+    /// told it that its loss is settled.
+    // D-NNN
+    fn fed(&self) -> (Option<usize>, Option<usize>) {
+        let made = installed(&self.records[self.from..], READ);
+        let settled = self.first(|event| {
+            matches!(
+                event,
+                TraceEvent::RaftReseedSettled {
+                    server: HOLDER,
+                    range: READ,
+                    ..
+                }
+            )
+        });
+        (made.map(|at| self.from + at), settled)
     }
 
     /// Where the leader's trace says that an answer of node 5's left it unable to confirm.
@@ -1319,17 +1368,24 @@ impl LostVoter {
         })
     }
 
-    /// The correct run's verdict: sound as a whole, and the leader told by the placeholder's
-    /// first frame what no silence could tell it.
+    /// The run's verdict: sound as a whole, and the leader told by the placeholder's first
+    /// frame what no silence could tell it.
     ///
-    /// Node 5 never learns its leader's address. So from its restart on it sends the leader
-    /// nothing but rejections, each sent back for want of a route. The leader takes the first
+    /// Range 0 never tells node 5 its leader's address. So the rejection goes back for want of a
+    /// route. The leader takes the first
     /// frame of them at the instant it arrives: its clients only read until then, and no
     /// write holds the range's core. At that instant it forgets the follower's old log
     /// (D-042), finds that no round can confirm a read, and drops the reads that wait. A
     /// leader that passes that frame over and acts on a later one fails here. From there on
     /// the leader refuses every read, confirms none, holds no more than before, and goes on
     /// committing.
+    ///
+    /// The correct node answers the chunks of the snapshot the same way, so it is fed, and its
+    /// leader settles its loss (D-212): it counts for commits again, though range 0 is silent.
+    /// Both followers stay quarantined, so still no read is confirmed. The install has the leader
+    /// count node 5 able until its next answer, which comes at once, and the reads that it took
+    /// on in between are dropped there. The node before D-NNN sends the leader nothing but
+    /// rejections and is never fed.
     ///
     /// # Errors
     ///
@@ -1355,7 +1411,7 @@ impl LostVoter {
         if heard < returned {
             return no("node 5 was heard before it sent a rejection back");
         }
-        if let Some((range, message)) = self.besides_rejections() {
+        if let Some((range, message)) = self.out_of_place() {
             return no(&format!(
                 "node 5 sent node 4 a message of range {range} by no route: {message:?}"
             ));
@@ -1388,17 +1444,37 @@ impl LostVoter {
         if dropped == 0 {
             return no("no read had waited on node 5 while it was silent");
         }
-        let changed = self.records[told..].iter().any(|record| {
-            matches!(
-                record.event,
-                TraceEvent::RaftReadsConfirmable {
-                    server: LEADER,
-                    range: READ,
-                    confirmable: true,
-                    ..
+        let fed = self.fed();
+        // An install starts the leader's account of the follower anew, so it counts it able until
+        // its next answer to an append says that it is quarantined.
+        let mut able: Option<Instant> = None;
+        let mut able_for = Duration::ZERO;
+        for (at, record) in self.records.iter().enumerate().skip(told + 1) {
+            let TraceEvent::RaftReadsConfirmable {
+                server: LEADER,
+                range: READ,
+                confirmable,
+                ..
+            } = record.event
+            else {
+                continue;
+            };
+            if confirmable && !fed.0.is_some_and(|fed| fed < at) {
+                return no("the leader counts node 5 able before it is fed");
+            }
+            match (confirmable, able.take()) {
+                (true, _) => able = Some(record.at),
+                (false, since) => {
+                    let since = since.unwrap_or(record.at);
+                    able_for = able_for.max(record.at.duration_since(since));
                 }
-            )
-        });
+            }
+        }
+        if able.is_some() || able_for > READS_SETTLED {
+            return no(&format!(
+                "the leader goes on counting node 5 able: from {able:?}, for {able_for:?}"
+            ));
+        }
         let confirmed = self.records[told..].iter().any(|record| {
             record.at > step + READS_SETTLED
                 && matches!(
@@ -1411,7 +1487,7 @@ impl LostVoter {
                     }
                 )
         });
-        if changed || confirmed {
+        if confirmed {
             return no("the leader confirmed a read that nobody can confirm");
         }
         let refused = self.refused(told);
@@ -1423,11 +1499,26 @@ impl LostVoter {
         if !self.committed {
             return no("the leader stopped committing");
         }
+        let after = |at: usize| {
+            self.records[at]
+                .at
+                .duration_since(self.records[self.from].at)
+        };
+        let (fed_after, settled_after) = match fed {
+            (Some(fed), Some(settled)) if fed < settled && !self.only_rejects => {
+                (after(fed), after(settled))
+            }
+            (None, None) if self.only_rejects => Default::default(),
+            other => return no(&format!("node 5 was fed again and settled: {other:?}")),
+        };
         Ok(Reads {
-            heard_after: arrived.duration_since(self.records[self.from].at),
+            heard_after: after(heard),
             dropped,
             refused,
             outstanding: self.outstanding(),
+            fed_after,
+            settled_after,
+            able_for,
         })
     }
 
@@ -1458,9 +1549,9 @@ impl LostVoter {
     }
 }
 
-/// The two ranges of [`three_streams`] whose streams node 5 cannot answer.
+/// The two ranges of [`three_streams`] whose leader node 5 has no route to.
 pub const UNROUTED: [u64; 2] = [FIRST_RANGE, FIRST_RANGE + 1];
-/// The range of [`three_streams`] whose stream it can.
+/// The range of [`three_streams`] whose leader it has a route to.
 pub const ROUTED: u64 = FIRST_RANGE + 2;
 /// The bootstrap node that leads [`ROUTED`] and stays up through the outage.
 const STAYS: u64 = 1;
@@ -1499,15 +1590,19 @@ pub struct ThreeStreams {
 /// What node 5 did with the three streams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Slots {
-    /// The chunks that reached it of the two streams it cannot answer.
-    pub unanswerable: usize,
+    /// The chunks that reached it of the two streams whose sender it has no route to.
+    pub unrouted: usize,
+    /// Its answers to those that went back to where the chunks came from.
+    // D-NNN
+    pub returned: usize,
     /// How often it told [`ROUTED`]'s leader to wait for a slot.
     pub waits: usize,
     /// From that leader reaching node 5 to its snapshot's install.
     pub fed_after: Option<Duration>,
 }
 
-/// Two streams that node 5 cannot answer, and then a third that it can, for `seed`.
+/// Two streams from a leader that node 5 has no route to, and then a third from one that it has
+/// a route to, for `seed`. Node 5 comes back under `node` and `ranges`.
 ///
 /// The voters of the two of [`UNROUTED`] are node 1 and nodes 4 and 5, and node 4 leads them.
 /// Node 1 leads [`ROUTED`], whose voters are itself, node 5 and the one that `third` says.
@@ -1522,7 +1617,12 @@ pub struct Slots {
 /// # Errors
 ///
 /// What of this did not come about, with the seed.
-pub fn three_streams(seed: u64, node: NodeVariants, third: Third) -> Result<ThreeStreams, String> {
+pub fn three_streams(
+    seed: u64,
+    node: NodeVariants,
+    ranges: RangeVariants,
+    third: Third,
+) -> Result<ThreeStreams, String> {
     let (last, beside) = match third {
         Third::NamesAnother => (BESIDE, BESIDE),
         Third::NamesTheLeader => (HOLDER, LEADER),
@@ -1542,6 +1642,7 @@ pub fn three_streams(seed: u64, node: NodeVariants, third: Third) -> Result<Thre
     run.sim().partition(&[holder], &[stays]);
     let from = run.restart(HOLDER, true, |config| {
         config.node = node;
+        config.range_variants = ranges;
         config.snapshot_cap = RECEIVE_CAP;
     });
     let mut sent = BTreeMap::new();
@@ -1563,8 +1664,9 @@ pub fn three_streams(seed: u64, node: NodeVariants, third: Third) -> Result<Thre
     })
 }
 
-/// Whether `record` is an answer of node 5 to node 4 that only a route takes there: one to a
-/// snapshot chunk, and no `Waiting`. Two answers go back to where their message came from, so
+/// Whether `record` is an answer of node 5 to node 4 that only a route takes there in the node
+/// before D-NNN: one to a snapshot chunk, and no `Waiting`. That node sends two answers back to where
+/// their message came from, so
 /// they are no sign of a route: a placeholder's rejection of an append (D-180), and the
 /// `Waiting` that a node gives every chunk while it makes an install, of whatever range (D-127).
 // D-223
@@ -1607,48 +1709,98 @@ fn chunk_of(sent: &mut Chunks, record: &TraceRecord, from: u64) -> Option<u64> {
 }
 
 impl ThreeStreams {
-    /// The run's verdict: sound as a whole, both of node 4's streams at node 5 before node
-    /// 1's and neither ever fed, and node 1's fed whole without waiting for a slot.
+    /// The correct node's verdict: sound as a whole, and fed all three ranges, though nobody
+    /// tells it where node 4 is before one of node 4's two is there.
+    ///
+    /// Until then its answers to node 4's chunks go back to where the chunks came from, each traced
+    /// as it leaves. Both of node 4's streams are at node 5 before node 1's, and there are two
+    /// slots. A stream that is answered ends, and gives its slot back, so node 1's is fed too,
+    /// whether it waited or not.
     ///
     /// # Errors
     ///
     /// Every clause that does not hold, with the seed.
+    // D-NNN
     pub fn check(&self) -> Result<Slots, String> {
         let seed = self.seed;
         sound(seed, &self.records, 3 * PLACED)?;
+        let records = &self.records[self.from..];
+        let slots = self.slots();
+        let ([Some(one), Some(other)], Some(_)) = (
+            UNROUTED.map(|range| installed(records, range)),
+            slots.fed_after,
+        ) else {
+            return Err(format!(
+                "seed {seed}: node 5 was not fed all three: {slots:?}"
+            ));
+        };
+        let before = &records[..one.min(other)];
+        let goes_back = |at: Instant, range: u64, message: &Message| {
+            let answer = Some((HOLDER, LEADER, (range, message.kind(), None)));
+            let mut back = before.iter().filter(|record| record.at == at);
+            back.any(|record| went_back(&record.event) == answer)
+        };
+        let mut answered = 0;
+        for record in before {
+            let TraceEvent::MessageSent {
+                from, to, payload, ..
+            } = &record.event
+            else {
+                continue;
+            };
+            if (*from, *to) != (server_addr(HOLDER), server_addr(LEADER)) {
+                continue;
+            }
+            for (range, message) in messages_of(payload) {
+                let to_a_chunk = matches!(message, Message::InstallSnapshotResponse { .. });
+                if to_a_chunk && !says_waiting(&message) {
+                    if !goes_back(record.at, range, &message) {
+                        return Err(format!(
+                            "seed {seed}: node 5 answered a chunk of range {range} by a route that \
+                             nobody gave it: {message:?}"
+                        ));
+                    }
+                    answered += 1;
+                }
+            }
+        }
+        if answered == 0 {
+            return Err(format!("seed {seed}: no answer to a chunk went back"));
+        }
+        Ok(slots)
+    }
+
+    /// The verdict on [`RangeVariant::UnroutedAnswerDropped`]'s run, `Ok` where it is caught:
+    /// neither of node 4's ranges is ever fed, since no answer to a chunk of them leaves.
+    ///
+    /// Everything else is as D-180 had it. The run is sound, for that node does not even take
+    /// a chunk that it cannot answer. So the two hold no slot, and node 1's stream is fed whole
+    /// and never waits for one.
+    ///
+    /// # Errors
+    ///
+    /// Every clause that does not hold, with the seed.
+    // D-NNN
+    pub fn unfed(&self) -> Result<Slots, String> {
+        let seed = self.seed;
         self.feeds_no_other()?;
         let slots = self.slots();
-        if slots.waits > 0 || slots.fed_after.is_none() {
+        if slots.returned > 0 || slots.waits > 0 || slots.fed_after.is_none() {
             return Err(format!(
                 "seed {seed}: the stream node 5 could answer waited for a slot: {slots:?}"
             ));
         }
-        Ok(slots)
-    }
-
-    /// The verdict on [`NodeVariant::UnanswerableStreamTakesASlot`]'s run, `Ok` when it is
-    /// caught: node 1's stream was told to wait and was not fed in the three seconds it had.
-    ///
-    /// # Errors
-    ///
-    /// What else the run did, with the seed.
-    pub fn starved(&self) -> Result<Slots, String> {
-        let seed = self.seed;
         sound(seed, &self.records, 3 * PLACED)?;
-        self.feeds_no_other()?;
-        let slots = self.slots();
-        if slots.waits == 0 || slots.fed_after.is_some() {
-            return Err(format!(
-                "seed {seed}: the two streams left the third a slot: {slots:?}"
-            ));
-        }
         Ok(slots)
     }
 
-    /// The verdict on the correct node under [`Third::NamesTheLeader`]: sound as a whole, and
+    /// The verdict under [`Third::NamesTheLeader`]: sound as a whole, and
     /// fed all three. The snapshot of [`ROUTED`] comes first, and its configuration has the
     /// address of node 4. No append of [`ROUTED`] brings node 5 a configuration, and range 0
     /// has told it nothing. The other two follow.
+    ///
+    /// It is asked of [`RangeVariant::UnroutedAnswerDropped`]'s run, where the configuration is
+    /// the only way to answer node 4. The correct node answers it without one.
     ///
     /// No answer of node 5 takes a route to node 4 until that snapshot is there, and one does
     /// before another is. Node 1 may compact its log again while it sends the first, and then
@@ -1739,7 +1891,13 @@ impl ThreeStreams {
         let mut sent = BTreeMap::new();
         let mut slots = Slots::default();
         for record in &self.records[self.from..] {
-            slots.unanswerable += usize::from(chunk_of(&mut sent, record, LEADER).is_some());
+            slots.unrouted += usize::from(chunk_of(&mut sent, record, LEADER).is_some());
+            slots.returned += usize::from(went_back(&record.event).is_some_and(|back| {
+                matches!(
+                    back,
+                    (HOLDER, LEADER, (_, "install-snapshot-response", None))
+                )
+            }));
             slots.waits += usize::from(matches!(
                 record.event,
                 TraceEvent::RaftSnapshotStartOver {
