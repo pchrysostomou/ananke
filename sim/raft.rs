@@ -7613,9 +7613,8 @@ struct CollectionHold {
 
 /// The holds of a trace, in its order, by replica as (range, server).
 ///
-/// An install's hold is none of these. It has no record before its switch or its release, so one
-/// that comes to neither exempts nothing. One whose switch is traced and whose core is never given
-/// back does exempt its replica, until the node crashes or the run ends (PROPOSED D-091, D-134).
+/// An install's hold is none of these. It has a record where it begins, leaves its replica out
+/// from there on, and is asked for its own length ([`install_holds`]; D-134, D-NNN).
 // D-166
 #[derive(Default)]
 struct CollectionHolds(BTreeMap<(u64, u64), Vec<CollectionHold>>);
@@ -12762,6 +12761,48 @@ mod tests {
                 assert_eq!(!before.is_empty(), named, "{end:?}: {before:?}");
             }
         }
+    }
+
+    /// The removal of a replica ends its hold, and the crash of another node ends none.
+    // D-NNN
+    #[test]
+    fn a_removal_ends_its_own_hold_and_the_crash_of_another_node_ends_none() {
+        let follower = record(ms(0), ms(0), Some(1), term(1, 1, "follower", None));
+        let removed = TraceEvent::RangeRemoved {
+            range: SINGLE_GROUP,
+            generation: 1,
+            incarnation: 2,
+            cause: ananke_env::RangeRemovedCause::Collected,
+            kept: None,
+        };
+        let run = report(
+            vec![
+                follower.clone(),
+                install_hold(ms(100)),
+                record(ms(300), ms(300), Some(1), removed),
+                silence(ms(3_000)),
+            ],
+            Vec::new(),
+        );
+        let hold = run.install_holds()[0];
+        assert_eq!(
+            (hold.lasted(), hold.end),
+            (Duration::from_millis(200), HoldEnd::Removed)
+        );
+        assert_eq!(run.timers_fire(), Ok(()));
+
+        let node = NodeId::new(2);
+        let run = report(
+            vec![
+                follower,
+                install_hold(ms(100)),
+                record(ms(300), ms(300), Some(2), TraceEvent::NodeCrashed { node }),
+                silence(ms(3_000)),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(run.install_holds()[0].end, HoldEnd::RunEnded);
+        assert!(run.timers_fire().is_err());
     }
 
     /// A term that the core decided in the instant at which it was held is traced after its sync,

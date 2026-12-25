@@ -14,7 +14,7 @@
 //! record of that names a range and no sender, so every answer about the range that still waits
 //! then is forgotten. A frame can name the server that it is for (D-230), and a node drops one
 //! that names another. Whose answer it is, the frame says too, whatever address it came from. A
-//! frame that [`Sent::read`] does not know holds no answer here, and so a node that writes
+//! frame that `Sent::read` does not know holds no answer here, and so a node that writes
 //! answers in another frame has to be read there first. The final answer of a
 //! snapshot stream is left out too. It names the store as well, but it goes to the node's
 //! `snapshot` task, which can be at work on another stream for as long as the disk takes.
@@ -492,6 +492,33 @@ mod tests {
         };
         assert!(named(delivered(500, 1, 1, naming(1)).into(), 0));
         assert!(!named(delivered(500, 1, 1, naming(2)).into(), 0));
+    }
+
+    /// A node's frame holds messages of several ranges, and an answer counts wherever it stands in
+    /// it.
+    // D-NNN
+    #[test]
+    fn an_answer_counts_wherever_it_stands_in_its_frame() {
+        let frame = |ranges: &[u64]| {
+            let answer = payload(7);
+            let mut frame = vec![ananke_shard::frame::VERSION_FOR_ONE];
+            frame.extend(1_u64.to_le_bytes());
+            frame.extend(u32::try_from(ranges.len()).expect("few").to_le_bytes());
+            for range in ranges {
+                frame.extend(range.to_le_bytes());
+                frame.extend(u32::try_from(answer.len()).expect("short").to_le_bytes());
+                frame.extend(&answer);
+            }
+            Bytes::from(frame)
+        };
+        for (ranges, counts) in [
+            (vec![GROUP], true),
+            (vec![GROUP - 1], false),
+            (vec![GROUP - 1, GROUP], true),
+        ] {
+            let run = delivered(500, 1, 1, frame(&ranges)).into();
+            assert_eq!(named(run, 0), counts, "{ranges:?}");
+        }
     }
 
     /// An answer is of the server that its frame gives, from whatever address it was sent.
