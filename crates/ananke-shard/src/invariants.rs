@@ -130,6 +130,7 @@
 // D-216: check 21 by the incarnation, and check 24.
 // D-218: check 8's right halves, owed until their node removes them.
 
+pub mod balance;
 mod durable;
 mod factor;
 mod installed;
