@@ -42110,6 +42110,11 @@ and 99th percentile:
   too. No range that had a leader at the end was left out, on either node
   ([old](https://github.com/pchrysostomou/ananke/actions/runs/51795641560),
   [now](https://github.com/pchrysostomou/ananke/actions/runs/51795662380)).
+- **The night is longer.** At 10,000 seeds the five tests of the ways back take 11,236 CPU seconds, and
+  9,632 of them go to two: the one in which P comes back by a snapshot after its node stopped, and the one
+  in which a part of P's log lies below the split
+  ([weights](https://github.com/pchrysostomou/ananke/actions/runs/51823889790)). All rows of the table are
+  divided again, so that no shard is longer than the longest was.
 
 ### What holds it
 
@@ -42118,8 +42123,9 @@ Two broken nodes stay in the code. `ReseedMakesUserRanges` is the node before th
 
 | What is asked | Where | What fails it |
 |---|---|---|
-| R beside a returned P: its values, its keys, no key that no range holds, no two claims | `a_range_comes_back_to_a_lost_store_beside_nothing_of_its_right_half`, every seed | the old node, on each of the four cases and every seed, by that case's own words: `a_range_that_comes_back_by_its_log_harms_its_right_half` |
-| no vote after a loss, over two later starts | the same test's fifth case | the later start that makes the ranges, on every seed: `a_later_start_that_makes_the_user_ranges_votes_on_a_lost_store` |
+| R beside a returned P: its values, its keys, no key that no range holds, no two claims. The run has to come to that: R is there first, and P comes back | every seed, a test for each way in which the old node went wrong: `a_range_that_comes_back_puts_no_old_value_over_its_right_half`, `..._leaves_no_key_outside_every_range`, `..._claims_no_span_of_its_right_half`, `..._removes_no_key_of_its_right_half` | the old node, on each of the four cases and every seed, by that case's own words: `a_range_that_comes_back_by_its_log_harms_its_right_half` |
+| no vote after a loss, over two later starts | `a_node_that_starts_again_on_a_new_store_votes_in_no_range_it_lost`, every seed | the later start that makes the ranges, on every seed: `a_later_start_that_makes_the_user_ranges_votes_on_a_lost_store` |
+| a store lost twice: the second refusal names every range that configuration places on the node, though the start would have made only ranges 0 and 1 | `a_second_loss_names_every_range_and_makes_ranges_0_and_1_again`, one seed | a start that names only the ranges it would have made. All 142 other tests of `ranges`, `reseed` and `node` pass on it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51824939400), a red page because nothing saw this break, and [with this test](https://github.com/pchrysostomou/ananke/actions/runs/51826086128)) |
 | no install removes another range's keys (check 8) | the old node's fourth case, checked entry by entry and all at once | the old node: `..._check_8_trips_under_reseed_makes_user_ranges` |
 | each range is made once, by an install, and every snapshot arrives whole | the re-seed shape, (a) and (b) | a store whose disk forgets that the new store is whole: `a_replica_that_an_install_made_and_that_is_lost_again_is_caught` |
 | before a range is back, its placeholder only rejects, and says that the store was lost | the re-seed shape, (c), and the sharded quorum scenario | a placeholder without either of its two marks, and a replica without them |
@@ -42153,8 +42159,11 @@ every run of the node scenario, of the membership scenario on the node and of th
 cut off, and all 559 runs of the sharded sweep that lose no store
 ([before](https://github.com/pchrysostomou/ananke/actions/runs/51782046593),
 [now](https://github.com/pchrysostomou/ananke/actions/runs/51782306877)). On the broken node
-`ReseedMakesUserRanges` the sharded sweep has the old traces on all 1,000 seeds, those with a loss too. So
-that variant is the node before this entry.
+`ReseedMakesUserRanges` the sharded sweep has the old traces on all 1,000 seeds, those with a loss too.
+So that variant is the node before this entry. On the last code the four sweeps gave the same runs again
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51819589269)), and so did every directed
+scenario of the simulation at 200 seeds: 12,603 of its runs lose no store, and none of them moved
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51822116804)).
 
 **Pinned seeds.** Six seeds of the sharded sweep are pinned for a situation that needs a lost store. Four
 have moved to a seed that has the same situation on this node: 1068 to 657, 329 to 313, 68 to 300 and 992
@@ -42182,8 +42191,9 @@ two schedules each:
   shape. The shape asks now whether the two nodes that keep their stores have cut theirs, and catches it
   on every seed.
 
-Replay with `cargo test --profile sweep -p ananke-sim --all-features --test ranges lost_store` and
-`cargo test --profile sweep -p ananke-sim --all-features --test reseed`.
+Replay with `cargo test --profile sweep -p ananke-sim --all-features --test ranges -- a_range_that_comes_back
+a_node_that_starts_again a_later_start a_second_loss` and `cargo test --profile sweep -p ananke-sim
+--all-features --test reseed`.
 
 ---
 

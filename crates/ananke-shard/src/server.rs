@@ -4894,7 +4894,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             )
             .await?;
             reseeded_meta = reseeded.meta;
-            // The node hosts what the re-seed made, and no more (D-NNN).
+            // The node hosts what the re-seed made, and no more (D-NNN). It would do the same with
+            // the longer list: whoever reads it below asks a range's mark or its descriptor first.
             hosted = reseeded
                 .opened
                 .iter()

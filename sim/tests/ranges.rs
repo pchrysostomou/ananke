@@ -1055,6 +1055,24 @@ fn a_restarted_node_opens_the_directory_its_reseed_built_and_is_not_refused_agai
     );
 }
 
+/// A node that loses the new store too names every range that configuration places on it when it
+/// refuses to start, the user ranges as well, though a start on a new store makes none of them
+/// (D-NNN). The re-seed that follows makes ranges 0 and 1 again, and no other.
+// D-NNN
+#[test]
+fn a_second_loss_names_every_range_and_makes_ranges_0_and_1_again() {
+    let for_ = std::time::Duration::from_secs(2);
+    let records = ranges::refused_whole_twice(1, for_, NodeVariants::correct());
+    let read = ranges::refusal(&records);
+    let system = BTreeSet::from([ranges::ROOT_RANGE, ranges::META_RANGE]);
+    let user = (0..4).map(|n| ranges::FIRST_RANGE + n);
+    let every: BTreeSet<u64> = system.iter().copied().chain(user).collect();
+    assert_eq!(read.refusals, 1);
+    assert_eq!(read.replicas_refused, every);
+    let made: BTreeSet<u64> = read.incarnations.keys().copied().collect();
+    assert_eq!(made, system);
+}
+
 /// The pair rule again, for the path this scenario asserts **absent**: a core that
 /// reaches the snapshot threshold fails the run, and the check says why.
 ///
@@ -1594,8 +1612,15 @@ fn an_install_loses_the_keys_whose_deletes_run_inside_it() {
     );
 }
 
-/// One case of `ranges::ways` on each seed: every run is built, and says `want` and `names`.
-fn ways_of(run: u64, case: Way, variants: NodeVariants, want: &str, names: &str) {
+/// One case of `ranges::ways` on each seed, and what the runs say: every run is built, and says
+/// `want` and `names`.
+fn ways_of(
+    run: u64,
+    case: Way,
+    variants: NodeVariants,
+    want: &str,
+    names: &str,
+) -> Vec<Result<String, String>> {
     let found = sweep(run, |seed| ways::way(seed, case, variants));
     for (seed, found) in found.iter().enumerate() {
         assert!(
@@ -1606,6 +1631,7 @@ fn ways_of(run: u64, case: Way, variants: NodeVariants, want: &str, names: &str)
         );
     }
     println!("ways, {case:?}, {variants}: {want} on {run} of {run} seeds");
+    found
 }
 
 /// One case of `ranges::ways` on the correct node, on every seed. A node that lost its store gets
@@ -1613,8 +1639,17 @@ fn ways_of(run: u64, case: Way, variants: NodeVariants, want: &str, names: &str)
 /// the range is never beside its right half with an older state. The run asks each time that the
 /// right half's keys keep their values, that no key is left outside every range, that no two
 /// ranges claim one span (#248, #372), and that the node votes in no range that it lost.
+///
+/// The run has to come to that: the right half is there first, where the case has one, and the
+/// range itself comes back.
 fn comes_back(case: Way) {
-    ways_of(seeds(), case, NodeVariants::correct(), "GOOD", "votes ok");
+    let found = ways_of(seeds(), case, NodeVariants::correct(), "GOOD", "votes ok");
+    for (seed, said) in found.iter().flatten().enumerate() {
+        assert!(
+            !said.contains("was held back") && said.contains("back Some("),
+            "seed {seed}, {case:?}: {said}"
+        );
+    }
 }
 
 /// The log of the range holds old values of the right half's keys ([`Way::Values`]).
