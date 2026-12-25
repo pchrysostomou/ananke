@@ -1206,10 +1206,12 @@ fn a_promise_keeps_every_kind_of_answer_out() {
             term,
             last_index: 1,
             last_term: 1,
+            take: 0,
             file: Bytes::new(),
             offset: 0,
             status: SnapshotStatus::More,
             incarnation: 1,
+            answers: 0,
         },
     ];
     for answer in answers {
