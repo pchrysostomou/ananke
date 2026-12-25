@@ -8,7 +8,7 @@ use std::time::Duration;
 use ananke_env::sim::{Sim, SimConfig};
 use ananke_env::{Environment, File, FileSystem, OpenOptions};
 use ananke_storage::ikey::{self, LATEST};
-use ananke_storage::sst::{SstReader, SstWriter};
+use ananke_storage::sst::{Contents, SstReader, SstWriter};
 use ananke_storage::{Seq, Value};
 use bytes::Bytes;
 
@@ -255,4 +255,56 @@ fn a_lookup_at_a_snapshot_sees_the_newest_write_at_or_below_it() {
             })
         },
     );
+}
+
+/// What `verify` says a table holds is what the writer says went in, over many blocks: the
+/// file's size, the writes, the first and the last user key and the range of sequence
+/// numbers (D-NNN). The keys have a zero byte, which an internal key escapes, each is
+/// written twice, and the numbers do not follow the keys.
+#[test]
+fn verify_returns_what_the_table_holds() {
+    let mut writer = SstWriter::new();
+    for i in 0..500u32 {
+        let user = [&b"k\0"[..], &i.to_be_bytes()[..]].concat();
+        let older = 10 + 2 * u64::from(i * 7919 % 500);
+        writer.add(&user, older + 1, &value(i));
+        writer.add(&user, older, &value(i + 1));
+    }
+    let (entries, key_range) = (writer.entries(), writer.key_range());
+    let seq_range = writer.seq_range();
+    let bytes = writer.finish();
+    assert_eq!((entries, seq_range), (1000, Some((10, 1009))));
+    let first = Bytes::from_static(b"k\0\0\0\0\0");
+    assert_eq!(key_range.as_ref().map(|(k, _)| k), Some(&first));
+    let written = Contents {
+        bytes: bytes.len() as u64,
+        entries,
+        key_range,
+        seq_range,
+    };
+    let read = |bytes: Bytes| {
+        with_table(
+            383,
+            bytes,
+            |_| {},
+            |reader| {
+                Box::pin(async move {
+                    let reader = reader.unwrap();
+                    (reader.blocks(), reader.verify().await.unwrap())
+                })
+            },
+        )
+    };
+    let (blocks, contents) = read(bytes);
+    assert!(blocks > 10, "{blocks} blocks");
+    assert_eq!(contents, written);
+    // A table without a write says so by its count, and has no ranges.
+    let empty = SstWriter::new().finish();
+    let nothing = Contents {
+        bytes: empty.len() as u64,
+        entries: 0,
+        key_range: None,
+        seq_range: None,
+    };
+    assert_eq!(read(empty), (0, nothing));
 }
