@@ -1,4 +1,4 @@
-//! Check 8's clause on a node that is no voter of a range at the range's split (D-NNN), on traces
+//! Check 8's clause on a node that is no voter of a range at the range's split (D-228), on traces
 //! written by hand. Range 2 is `[a, z)` on nodes 1, 2 and 3. Its split at index 9 leaves it
 //! `[a, m)` and makes range 6 `[m, z)`.
 

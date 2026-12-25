@@ -11747,7 +11747,7 @@ use ananke_sim::r#move::replaying::{Did, ReplayedSplit, replay_a_split};
 
 /// What check 8 says of node 4's right half in `run`, up to the reference: node 4 was no voter of
 /// X at the split.
-// D-NNN
+// D-228
 fn made_by_no_voter(run: &ReplayedSplit) -> Result<String, String> {
     let learner = run.learner()?;
     Ok(format!(
@@ -11761,7 +11761,7 @@ fn made_by_no_voter(run: &ReplayedSplit) -> Result<String, String> {
 /// split and applies the split, at whose index it is no voter yet. The correct node deletes the
 /// right half's keys there and makes no replica, and passes every check. The range layer's folds
 /// are compared one by one too, on [`range_folds_compared`]'s seeds, and none is in violation.
-// D-NNN
+// D-228
 #[test]
 fn a_learner_that_replays_a_split_deletes_the_right_half_and_makes_none() {
     let (seeds, compared) = (seeds(), range_folds_compared());
@@ -11793,7 +11793,7 @@ fn a_learner_that_replays_a_split_deletes_the_right_half_and_makes_none() {
 /// §10, §12) on the same run: node 4 makes the right half and deletes nothing. The clause is the
 /// first violation of the run on every seed, and on [`range_folds_compared`]'s seeds the only fold
 /// of the range layer in violation.
-// D-NNN
+// D-228
 #[test]
 fn a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8() {
     let (seeds, compared) = (high_rate_share(), range_folds_compared());

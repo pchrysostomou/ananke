@@ -58,7 +58,7 @@ impl Made {
 /// of it has been traced, as check 18's changes do, and where the trace has no configuration of
 /// P yet. It is judged with the record that brings the last of them. Where a run ends before
 /// that, it is judged by what has been traced by then ([`NonVoters::ended`]).
-// D-NNN
+// D-228
 #[derive(Clone, Debug, Default)]
 pub(super) struct NonVoters {
     /// The creations that wait.

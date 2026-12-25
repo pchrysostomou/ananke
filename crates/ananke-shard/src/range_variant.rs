@@ -32,7 +32,7 @@
 //!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166) and
 //!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
 //!   [`RangeVariant::SplitNotAtomicWithDescriptor`] (a split's apply, D-181),
-//!   [`RangeVariant::SplitCreatesRightOnNonVoter`] (the same on a learner, D-NNN), and three that
+//!   [`RangeVariant::SplitCreatesRightOnNonVoter`] (the same on a learner, D-228), and three that
 //!   break D-211's rules for collection, [`RangeVariant::LeaseAnswersACollector`],
 //!   [`RangeVariant::ReturnsBelowRemoval`] and
 //!   [`RangeVariant::ReturnsInTheStreamsTerm`]. The
@@ -93,7 +93,7 @@
 // D-214: a split's apply as built, on a node that holds the right half or a part of it.
 // D-209, D-210: the `meta` task and its two commands as they were.
 // D-167: `RemovalNotDurable`, §10's variant for a collection's deletion.
-// D-NNN: `SplitCreatesRightOnNonVoter`, §10's variant for a split on a learner.
+// D-228: `SplitCreatesRightOnNonVoter`, §10's variant for a split on a learner.
 // D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
 
 use std::fmt;
@@ -418,7 +418,7 @@ pub enum RangeVariant {
     /// parent's configuration there (SHARD.md §5, Q23). The correct node makes it on a voter
     /// alone, and on a learner deletes the right half's keys. The learner of this variant holds a
     /// replica that no configuration names. Its bit is the one that was kept for it.
-    // D-NNN
+    // D-228
     SplitCreatesRightOnNonVoter,
 }
 
@@ -531,7 +531,7 @@ impl RangeVariant {
             // Bit 34 is left to a branch that this tree does not carry.
             // D-181: a split's apply in two batches.
             RangeVariant::SplitNotAtomicWithDescriptor => 1 << 35,
-            // D-NNN
+            // D-228
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 23,
         }
     }

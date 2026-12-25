@@ -3120,7 +3120,7 @@ impl<E: Environment> ServerApplier<E> {
         };
         // Only a voter of the parent makes R. `SplitCreatesRightOnNonVoter` makes it on every
         // replica that applies the split.
-        // D-NNN: §10's variant for the rule.
+        // D-228: §10's variant for the rule.
         let is_voter = config.voters.contains(&self.id)
             || self
                 .range_variants

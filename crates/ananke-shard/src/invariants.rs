@@ -137,7 +137,7 @@
 // D-214: a part of a right half, in check 8.
 // D-216: check 21 by the incarnation, and check 24.
 // D-218: check 8's right halves, owed until their node removes them.
-// D-NNN: check 8's clause on a node that is no voter at a split.
+// D-228: check 8's clause on a node that is no voter at a split.
 
 mod configurations;
 use configurations::{Candidate, Configurations};
@@ -2373,7 +2373,7 @@ impl IdsUnique {
 pub struct SplitLineage {
     /// The configurations of each range, which check 8's clause on a node that is no voter
     /// reads too ([`Fold::NonVoterSplit`]).
-    // D-NNN
+    // D-228
     history: Configurations,
     /// The leader of each (range, term), and the run it was in when it took office, as
     /// its node's last `RangesRestated` stated it; `None` where no start of that node had
@@ -2562,7 +2562,7 @@ impl SplitLineage {
     /// Folds one record against check 7's map and check 18's range-id clause as they
     /// stand.
     pub fn push(&mut self, record: &TraceRecord, descriptors: &Descriptors, ids: &IdsUnique) {
-        // D-NNN: before the return, for check 8 reads the history on past a violation of this
+        // D-228: before the return, for check 8 reads the history on past a violation of this
         // check.
         let configuration = self.history.push(&record.event);
         if self.violation.is_some() {
@@ -3893,7 +3893,7 @@ pub enum Fold {
     CreatedTwice,
     /// Check 8's clause on a node that is no voter of the range that splits (`NonVoters`):
     /// asked by [`Checker::verdict`] of every run, last of check 8's.
-    // D-NNN
+    // D-228
     NonVoterSplit,
     /// Check 20, a placeholder grants nothing ([`PlaceholderGrantsNothing`]).
     // D-109
@@ -3930,7 +3930,7 @@ impl Fold {
     /// 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
     // D-216: check 24.
-    // D-NNN: check 8's clause on a non-voter.
+    // D-228: check 8's clause on a non-voter.
     pub const ALL: [Self; 20] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
@@ -3966,7 +3966,7 @@ impl Fold {
     /// fold sees anything (PROPOSED D-140).
     // D-107
     // D-116: the created-twice clause.
-    // D-NNN: the clause on a non-voter, last of check 8's.
+    // D-228: the clause on a non-voter, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
     pub const VERDICT: [Self; 18] = [
         Self::DescriptorAgreement,
@@ -4083,7 +4083,7 @@ pub struct Checker {
     refreshes: ClientRefreshes,
     ids: IdsUnique,
     lineage: SplitLineage,
-    // D-NNN
+    // D-228
     nonvoters: NonVoters,
     // D-109
     placeholders: PlaceholderGrantsNothing,

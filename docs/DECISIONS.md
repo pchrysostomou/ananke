@@ -44377,7 +44377,7 @@ Replay with `cargo test -p ananke-sim --all-features --lib raft::`.
 
 ---
 
-## D-NNN — Only a voter of the parent makes a split's right half: check 8's clause, `SplitCreatesRightOnNonVoter`, and a learner that replays a split (SHARD.md §5, §8, §10, §12; Stage D; decided under the owner's delegation)
+## D-228 — Only a voter of the parent makes a split's right half: check 8's clause, `SplitCreatesRightOnNonVoter`, and a learner that replays a split (SHARD.md §5, §8, §10, §12; Stage D; decided under the owner's delegation)
 
 **Decided 2026-12-25** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).

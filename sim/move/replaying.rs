@@ -12,7 +12,7 @@
 //! split, and every configuration entry that names node 4 as a voter lies above it. What node 4
 //! did with the right half is [`Learner::did`]. The verdict is [`ReplayedSplit::check`], the one
 //! of every move.
-// D-NNN
+// D-228
 
 use ananke_env::RangeCause;
 use ananke_raft::apply::user_key;

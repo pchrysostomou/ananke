@@ -20,13 +20,13 @@ pub(super) struct Candidate {
     /// The voters, or the old voters while joint.
     pub(super) voters: Vec<u64>,
     /// The new voters while joint, and nobody otherwise.
-    // D-NNN
+    // D-228
     pub(super) incoming: Vec<u64>,
 }
 
 impl Candidate {
     /// Whether `node` is a voter of it. A joint configuration has the voters of both halves.
-    // D-NNN
+    // D-228
     pub(super) fn has_voter(&self, node: u64) -> bool {
         self.voters.contains(&node) || self.incoming.contains(&node)
     }
@@ -52,7 +52,7 @@ impl Candidate {
 /// P's configuration and traces none (`restore_compacted`), so a split of a right half
 /// reads the configuration its creation names (issue #138).
 // D-106: check 18's configuration history keyed on the configuration in force.
-// D-NNN: one history for check 18 and check 8, which no violation of check 18 ends.
+// D-228: one history for check 18 and check 8, which no violation of check 18 ends.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Configurations {
     /// Each range's configurations by the index they are in force from, every one
