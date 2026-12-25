@@ -243,11 +243,55 @@ enum End {
     Never,
 }
 
+/// What the receiver of a case has of the range.
+// D-225: a node that lost its store gets every user range back through a placeholder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Has {
+    /// A replica, which the install replaces.
+    Replica,
+    /// A placeholder, which holds no state: the install makes the replica.
+    Placeholder,
+}
+
+/// The receiver of a case, its socket at `port`, as its process starts on what the disk holds.
+async fn receiver_at<E: Environment>(
+    env: &E,
+    port: u16,
+    has: Has,
+) -> (
+    Task<E>,
+    Arc<RaftStore<E>>,
+    Queue<crate::server::Local>,
+    Follower<E>,
+) {
+    let disk = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
+    match has {
+        Has::Replica => task_at(env, disk, port, R2, &[range()]).await,
+        Has::Placeholder => {
+            // The engine is opened through another range's store.
+            let started = task_at(env, disk, port, R5, &[]).await;
+            lock(&started.0.placeholders).insert(R2);
+            started
+        }
+    }
+}
+
+/// [`case_of`] a receiver that has a replica of the range.
+fn case(
+    variants: NodeVariants,
+    layout: &Layout,
+    chunk: usize,
+    late: Option<(Late, usize)>,
+) -> (usize, End) {
+    case_of(Has::Replica, variants, layout, chunk, late)
+}
+
 /// One case: the older take is streamed until its last chunk, which is lost with every resend
 /// of it, so the leader gives the stream up and takes its snapshot anew at the same index.
 /// The newer take is streamed, and in front of its round `place` the message `late` arrives.
 /// How many messages of the older stream arrived in time, and how the newer one ended.
-fn case(
+fn case_of(
+    has: Has,
     variants: NodeVariants,
     layout: &Layout,
     chunk: usize,
@@ -258,7 +302,7 @@ fn case(
         let held = [range()];
         let (mut leader, from, _raft, sent) =
             task_at(&env, small_tables(LEADER_DIR), 7100, R2, &held).await;
-        let (mut receiver, mut to, _local, mut answered) = task_on(&env, R2, &held).await;
+        let (mut receiver, mut to, _local, mut answered) = receiver_at(&env, 7000, has).await;
         let mut port = 7200;
         for task in [&mut leader, &mut receiver] {
             task.variants = variants;
@@ -369,8 +413,7 @@ fn case(
                     }
                     // All that the process knew is gone. The disk stays.
                     drop((receiver, to, answered));
-                    let disk = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
-                    (receiver, to, _, answered) = task_at(&env, disk, port, R2, &held).await;
+                    (receiver, to, _, answered) = receiver_at(&env, port, has).await;
                     receiver.variants = variants;
                     receiver.config.snapshot_chunk = chunk;
                     port += 10;
@@ -399,12 +442,17 @@ fn case(
                     continue;
                 }
                 receiver.chunk(R2, FOLLOWER, chunk).await;
-                let waits = receiver.receiving.get(&(R2, FOLLOWER));
-                if waits.is_none_or(|inbound| inbound.pending.is_none()) {
+                // A placeholder's install is made in the task itself, with the last chunk.
+                if has == Has::Replica {
+                    let waits = receiver.receiving.get(&(R2, FOLLOWER));
+                    if waits.is_none_or(|inbound| inbound.pending.is_none()) {
+                        continue;
+                    }
+                    let decided = receiver.env.decision();
+                    receiver.finish(R2, FOLLOWER, r2_repair(), decided).await;
+                } else if !lock(&receiver.stores).contains_key(&R2) {
                     continue;
                 }
-                let decided = receiver.env.decision();
-                receiver.finish(R2, FOLLOWER, r2_repair(), decided).await;
                 let said = arriving(&env, &answered).await;
                 let whole = said.iter().any(|answer| {
                     matches!(
@@ -892,6 +940,37 @@ fn a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key() {
     let lost = count(&all, |end| matches!(end, End::Lost(_)));
     assert_eq!(lost, 0, "a key is gone: {all:?}");
     assert!(all.is_empty(), "a stream that did not end whole: {all:?}");
+}
+
+/// The same on a node that has only a placeholder of the range, as a node that lost its store has
+/// of every user range (D-225): it stages the stream before it has a replica, and the install
+/// makes one.
+// D-226: an assembly begins with an empty directory.
+#[test]
+fn a_late_chunk_between_two_restarts_costs_a_placeholders_install_no_key() {
+    let layouts = layouts();
+    let moved = layouts.iter().find(|layout| layout.moved).expect("one");
+    let ended = |late| case_of(Has::Placeholder, NodeVariants::correct(), moved, 4096, late);
+    let (messages, end) = ended(None);
+    assert_eq!(end, End::Whole, "the stream alone");
+    let mut wrong = Vec::new();
+    for how in ["RcR", "rcr"] {
+        // The one behind those that arrived in time is the older stream's last chunk.
+        for chunk in 0..=messages {
+            for place in 0..2 * messages + 4 {
+                let late = Late::Restarts {
+                    chunk,
+                    how,
+                    gone: 0,
+                };
+                let (_, end) = ended(Some((late, place)));
+                if end != End::Whole {
+                    wrong.push((format!("{late:?} in front of round {place}"), end));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// What the receiver answered before its process started anew is no longer true of its

@@ -43293,6 +43293,11 @@ which is red for another test, that of seed 4088).
 | no split in the wait | it is let in | | the same, and `a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id` |
 | a question asked again is still one | each goes out under a new number, so the asking task's memory grows while a change waits | | `a_question_about_a_joining_server_goes_out_again_under_its_number` |
 
+One more place was found by the final review of the joined tree: the install into a placeholder.
+Every range of a node that lost its store comes back that way (D-225).
+`a_filled_placeholder_is_opened_with_its_voters_addresses` holds what that install writes to the
+disk. Without the addresses there it is the one test of the crate that fails ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837386551)).
+
 **How a run shows which snapshot brought the address.** In the simulation for a new replica, node 5
 is to get three ranges. Node 4 leads the first two, and node 5 cannot answer it. The snapshot of the
 third range names node 4, and from then on node 5 is fed the other two as well. The leader of the
@@ -43612,10 +43617,10 @@ writes of one range. Raft's check 4 asks the order of each server's applies, and
 2. **Check 18's id clause.** Range 0 hands out the new ids in blocks, and each apply that grants one
    traces `RangeIdsLeased`, which the clause reads. A leader of range 0 can crash between that apply
    and its trace, and then answer the retry from its table of answers. A split can then use the
-   block before any record names it. This has the same root, and its own issue.
+   block before any record names it. This has the same root, and its own issue ([#391](https://github.com/pchrysostomou/ananke/issues/391)).
 3. **Check 19 and two splits.** A node can crash with two splits of one range untraced. If the
    second right half splits before another node traces the first, check 19 still fails a correct
-   run. No seed has shown it, and it has its own issue.
+   run. No seed has shown it, and it has its own issue ([#392](https://github.com/pchrysostomou/ananke/issues/392)).
 4. A true statement that no apply traces by the run's end is a violation there, as in D-192. That
    holds too where only the first of two such changes lands.
 5. **A wrong statement that nothing follows from.** If its generation never comes and its replica
@@ -43862,6 +43867,11 @@ and 99th percentile:
   either case, since a store that was lost gives no vote.
   [#384](https://github.com/pchrysostomou/ananke/issues/384) asks how its leader could still feed the
   others.
+- **A receive slot can stay taken.** A stream can hold one when its leader gives it up, and the range
+  can then leave the node. No leader streams that range to it again, and the collector asks only about
+  ranges that have a replica. So nothing frees the slot. Two such ranges fill a cap of two, and the node
+  gets no other range until it starts again: on 31 of 40 seeds of a run made for it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51835180275)). A right
+  half had this limit before. [#395](https://github.com/pchrysostomou/ananke/issues/395) asks for the repair.
 - **In the sweep at 10,000 seeds** 756 ranges were not back when their run ended, more than 5 s after the
   loss, against 699 on the old node. In 692 of them, against 630, a second of the three stores was lost
   too. No range that had a leader at the end was left out, on either node
@@ -44150,6 +44160,11 @@ That is 46 plants, with the one of both checks below, and 45 are caught. One sho
 leaves the take out of its list of running streams. Only the comparison of rule 4 reads that list, and it leaves
 the take out itself.
 
+The final review of the joined tree found a gap in rule 5: no test held it for a range that comes back through a
+placeholder, as every range of a node that lost its store does (D-225).
+`a_late_chunk_between_two_restarts_costs_a_placeholders_install_no_key` holds it now. If nothing is emptied
+there, the install loses the key `k06` in 5 of 168 orders, and the leader gives the stream up in 2 more ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837386551)).
+
 The tests of the repair are in `crates/ananke-raft/tests/retaken.rs` and `tests/node.rs`, and in
 `crates/ananke-shard/src/install/tests/takes.rs`. What they try, with the counts of the final code:
 
@@ -44299,10 +44314,10 @@ answer sends back in one place, where it did so in several.
 - Points 1 and 3 of #373: a node asks for one more take while one is in flight, and the one-group server can
   empty the version that has just ended.
 - The slot of a leader that is gone, on a range whose next leader streams nothing, or finds another slot free
-  (above).
+  (above; [#394](https://github.com/pchrysostomou/ananke/issues/394)). And the slot of a stream whose range has left the node (D-225; [#395](https://github.com/pchrysostomou/ananke/issues/395)).
 - If the last chunk of a stream cannot be written, the follower has the leader start over. But it answers the
   next chunk `Installed`, and nothing is installed. That is older than this decision, and the second review
-  found it ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766)).
+  found it ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766); [#393](https://github.com/pchrysostomou/ananke/issues/393)).
 - Two builds in one cluster, and a file of 2^40 bytes, are by reading. The crash while a directory is emptied is
   a test that deletes the first files itself.
 
