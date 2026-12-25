@@ -920,6 +920,10 @@ pub struct DriverStats {
     pub moves: Vec<moves::Fate>,
     /// Admins still asking.
     pub outstanding: u64,
+    /// Operators of a move still at work. The liveness window does not wait for them: a range takes
+    /// a write while a replica of it moves, as at any other time.
+    // D-NNN
+    pub operating: u64,
 }
 
 /// One `NoRangeId` read against the trace: what emptied the node's block
@@ -2075,7 +2079,7 @@ fn run_watched(
                 );
             }
             Step::Move(i) => {
-                lock(&driver).outstanding += 1;
+                lock(&driver).operating += 1;
                 let env = sim.env(admin);
                 let inner = env.clone();
                 env.spawn(

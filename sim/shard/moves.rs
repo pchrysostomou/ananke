@@ -156,7 +156,7 @@ pub(super) async fn operate<E: Environment>(
         .unwrap_or_else(|why| Last::Failed(why.to_string()));
     let mut stats = lock(&stats);
     stats.moves.push(fate);
-    stats.outstanding -= 1;
+    stats.operating -= 1;
 }
 
 async fn carry_out<E: Environment>(
