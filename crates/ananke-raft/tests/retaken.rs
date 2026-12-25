@@ -12,13 +12,15 @@ mod support;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::real::RealEnv;
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_env::{
-    Clock, Either, Environment, File, FileSystem, Network, NodeId, OpenOptions, Socket, race,
+    Clock, Either, Environment, File, FileSystem, Network, NodeId, OpenOptions, Socket, TraceEvent,
+    race,
 };
 use ananke_raft::apply::{Command, apply_command, user_key};
 use ananke_raft::core::{Persist, Variant, Variants};
@@ -26,7 +28,7 @@ use ananke_raft::format::{Verdict, check_format, record_format};
 use ananke_raft::message::{Frame, Message, SIZE_LIMIT, SnapshotStatus};
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::snapshot::{
-    Assembler, Feed, Repair, Sender, adopt_staged, parse_version, take_version,
+    self, Assembler, Feed, Repair, Sender, adopt_staged, parse_version, take_version,
 };
 use ananke_raft::store::{KeyPrefix, RaftStore, mark_store_lost};
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
@@ -588,49 +590,119 @@ async fn lead<S: Socket>(
     false
 }
 
+/// The directory of the real server.
+const SERVER_DIR: &str = "/server";
+
+/// A simulator whose wire loses nothing.
+fn a_sound_wire() -> Sim {
+    let mut config = SimConfig::new(381);
+    config.net.p_drop = 0.0;
+    config.net.p_duplicate = 0.0;
+    Sim::new(config)
+}
+
+/// Starts server 1 of three on `node`, over what is in its directory.
+fn start(sim: &Sim, node: NodeId, variants: Variants) {
+    let raft = RaftConfig {
+        variants,
+        ..RaftConfig::default()
+    };
+    let config = NodeConfig {
+        id: ServerId(1),
+        listen: addr(1),
+        servers: (1..=3).map(|n| (ServerId(u64::from(n)), addr(n))).collect(),
+        initial_voters: (1..=3).map(ServerId).collect(),
+        raft,
+        engine: engine_config(Path::new(SERVER_DIR)),
+        inbox_capacity: 64,
+    };
+    let env = sim.env(node);
+    let inner = env.clone();
+    env.spawn("raft", async move {
+        let _ = run(inner, config).await;
+    });
+}
+
 /// A real server on a node of its own, and the node of a leader that is written by hand,
 /// with a wire between them that loses nothing. Where the server `lost` its store, it waits
 /// to be fed it back.
 fn a_real_server(variants: Variants, lost: bool) -> (Sim, NodeId, NodeId) {
-    let mut config = SimConfig::new(381);
-    config.net.p_drop = 0.0;
-    config.net.p_duplicate = 0.0;
-    let mut sim = Sim::new(config);
+    let mut sim = a_sound_wire();
     let (server, leader) = (sim.add_node(), sim.add_node());
-    let dir = Path::new("/server");
-    let start = |sim: &Sim| {
-        let raft = RaftConfig {
-            variants,
-            ..RaftConfig::default()
-        };
-        let config = NodeConfig {
-            id: ServerId(1),
-            listen: addr(1),
-            servers: (1..=3).map(|n| (ServerId(u64::from(n)), addr(n))).collect(),
-            initial_voters: (1..=3).map(ServerId).collect(),
-            raft,
-            engine: engine_config(dir),
-            inbox_capacity: 64,
-        };
-        let env = sim.env(server);
-        let inner = env.clone();
-        env.spawn("raft", async move {
-            let _ = run(inner, config).await;
-        });
-    };
-    start(&sim);
+    start(&sim, server, variants);
     if lost {
         sim.run_for(Duration::from_secs(1));
         sim.crash(server);
         sim.restart(server);
-        on_node(&mut sim, server, move |env| async move {
-            mark_store_lost(&env, dir, "its disk lost writes")
+        on_node(&mut sim, server, |env| async move {
+            mark_store_lost(&env, Path::new(SERVER_DIR), "its disk lost writes")
                 .await
                 .unwrap();
         });
-        start(&sim);
+        start(&sim, server, variants);
     }
     (sim, server, leader)
+}
+
+/// Peer `id` of server 1, written by hand: it grants every vote. Peer 3 takes every append.
+/// Peer 2 has nothing and asks from index 1, so it is fed the snapshot. It counts the chunks in
+/// `chunks`, and where it `answers`, it answers each as one of another take.
+fn spawn_peer(sim: &Sim, node: NodeId, id: u8, chunks: Arc<AtomicUsize>, answers: bool) {
+    let env = sim.env(node);
+    let inner = env.clone();
+    env.spawn("peer", async move {
+        let sock = inner.net().bind(addr(id)).await.unwrap();
+        loop {
+            let (_, bytes) = sock.recv().await.unwrap();
+            let Ok(frame) = Frame::decode(bytes) else {
+                continue;
+            };
+            let granted = true;
+            let message = match frame.message {
+                Message::PreVote { term, .. } => Message::PreVoteResponse { term, granted },
+                Message::RequestVote { term, .. } => Message::RequestVoteResponse { term, granted },
+                Message::AppendEntries {
+                    term,
+                    prev_index,
+                    entries,
+                    sent,
+                    ..
+                } => {
+                    let takes = id == 3;
+                    let held = prev_index + entries.len() as u64;
+                    Message::AppendEntriesResponse {
+                        term,
+                        success: takes,
+                        prev_index,
+                        match_index: if takes { held } else { 0 },
+                        hint: u64::from(!takes),
+                        echo: sent,
+                        local: 1,
+                        incarnation: 1,
+                        refused: false,
+                        reseeded: false,
+                    }
+                }
+                Message::InstallSnapshot {
+                    term,
+                    last_index,
+                    last_term,
+                    take,
+                    ..
+                } => {
+                    chunks.fetch_add(1, Ordering::SeqCst);
+                    if !answers {
+                        continue;
+                    }
+                    let another = (last_index, last_term, take + 1);
+                    snapshot::ack(term, another, Bytes::new(), 0)
+                }
+                _ => continue,
+            };
+            let from = ServerId(u64::from(id));
+            let _ = sock.send(addr(1), Frame { from, message }.encode()).await;
+        }
+    });
 }
 
 /// A real server is fed by a leader that is written by hand: first as many chunks of an
@@ -664,7 +736,7 @@ fn a_real_server_is_fed(variants: Variants, held: fn(&[Message]) -> usize) -> En
     sim.crash(server);
     sim.restart(server);
     on_node(&mut sim, server, |env| async move {
-        held_in(&env, Path::new("/server")).await
+        held_in(&env, Path::new(SERVER_DIR)).await
     })
 }
 
@@ -763,6 +835,51 @@ fn a_real_server_names_the_take_in_every_answer() {
             }
         });
     }
+}
+
+/// An answer to a chunk of another take is no sign of life: a real server that leads gives its
+/// stream up after as many resends as with no answer at all.
+// D-NNN: a stream is known by its take as well.
+#[test]
+fn an_answer_to_another_take_does_not_keep_a_real_servers_stream_alive() {
+    let resends = [false, true].map(|answers| {
+        let mut sim = a_sound_wire();
+        let nodes = [(); 3].map(|()| sim.add_node());
+        on_node(&mut sim, nodes[0], |env| async move {
+            let dir = Path::new(SERVER_DIR);
+            env.fs().create_dir_all(dir).await.unwrap();
+            let Ok(Verdict::Fresh(fresh)) = check_format(&env, dir).await else {
+                unreachable!("an empty directory is fresh")
+            };
+            record_format(&env, fresh).await.unwrap();
+            let store = leader(&env, engine_config(dir)).await;
+            take(&env, &store, dir).await;
+        });
+        sim.crash(nodes[0]);
+        sim.restart(nodes[0]);
+        let chunks = Arc::new(AtomicUsize::new(0));
+        for (node, id) in [(nodes[1], 2), (nodes[2], 3)] {
+            spawn_peer(&sim, node, id, chunks.clone(), answers);
+        }
+        start(&sim, nodes[0], Variants::correct());
+        let mut resumed = 0;
+        // A resend is traced, and the first chunk of a stream is not. So the second chunk that
+        // no trace explains is of the next stream, and the first one was given up before it.
+        for _ in 0..500 {
+            sim.run_for(Duration::from_millis(10));
+            let resend =
+                |event: &TraceEvent| matches!(event, TraceEvent::RaftSnapshotResumed { to: 2, .. });
+            resumed = sim.trace().iter().filter(|r| resend(&r.event)).count();
+            if chunks.load(Ordering::SeqCst) == resumed + 2 {
+                break;
+            }
+        }
+        (resumed, chunks.load(Ordering::SeqCst) - resumed)
+    });
+    let [silent, answered] = resends;
+    assert!(silent.0 >= 2, "a stream is sent again first: {silent:?}");
+    assert_eq!(silent.1, 2, "one was given up, and the next began");
+    assert_eq!(answered, silent, "the other take's answers kept it");
 }
 
 /// A checkpoint with a table of 2^40 bytes, on a real disk, where nearly none of them has a

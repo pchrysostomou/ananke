@@ -164,11 +164,67 @@ enum Late {
     Restarts {
         chunk: usize,
         /// What happens, in order: `c` the chunk arrives, `r` the process starts anew over
-        /// what is on the disk, `x` the first `gone` files of the staging directory are
-        /// deleted and no more, as by a process that dies while it empties the directory.
+        /// what is on the disk, `R` the same, and the answers on their way are lost with it,
+        /// `x` the first `gone` files of the staging directory are deleted and no more, as by a
+        /// process that dies while it empties the directory.
         how: &'static str,
         gone: usize,
     },
+    /// Not of the older stream: the newer one's own answer number `answer`, from before the
+    /// receiver's process started anew, at the leader `behind` rounds after that. The answer
+    /// that was on its way at the restart comes then as well, unless it is `lost`.
+    Own {
+        answer: usize,
+        behind: usize,
+        lost: bool,
+    },
+    /// Several things at several places, drawn from this number: what [`Event`] lists.
+    Drawn(u64),
+}
+
+/// What [`Late::Drawn`] draws from, in front of every third round or so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    /// A chunk of the older stream arrives, its last one included.
+    OlderChunk,
+    /// An answer to the older stream arrives.
+    OlderAnswer,
+    /// A chunk of the newer stream that was sent before arrives again.
+    OwnChunk,
+    /// An answer to the newer stream that was given before arrives again.
+    OwnAnswer,
+    /// The receiver's process starts anew.
+    Restart,
+    /// The same, and the answers on their way are lost with it.
+    RestartUnheard,
+    /// The answers on their way are lost.
+    AnswersLost,
+    /// The chunks on their way are lost.
+    ChunksLost,
+}
+
+/// Every [`Event`], each as likely as the next.
+const EVENTS: [Event; 8] = [
+    Event::OlderChunk,
+    Event::OlderAnswer,
+    Event::OwnChunk,
+    Event::OwnAnswer,
+    Event::Restart,
+    Event::RestartUnheard,
+    Event::AnswersLost,
+    Event::ChunksLost,
+];
+
+/// Numbers from a seed, by xorshift.
+struct Draws(u64);
+
+impl Draws {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from((self.0 >> 11) % n as u64).expect("below n")
+    }
 }
 
 /// How the newer take's stream ended.
@@ -187,7 +243,7 @@ enum End {
 /// One case: the older take is streamed until its last chunk, which is lost with every resend
 /// of it, so the leader gives the stream up and takes its snapshot anew at the same index.
 /// The newer take is streamed, and in front of its round `place` the message `late` arrives.
-/// How many messages the older stream had, and how the newer one ended.
+/// How many messages of the older stream arrived in time, and how the newer one ended.
 fn case(
     variants: NodeVariants,
     layout: &Layout,
@@ -213,11 +269,11 @@ fn case(
         loop {
             let now = arriving(&env, &sent).await;
             assert_eq!(now.len(), 1, "one chunk at a time");
+            chunks.extend(now.clone());
             if matches!(now[0], Message::InstallSnapshot { done: true, .. }) {
                 break;
             }
             receiver.chunk(R2, FOLLOWER, now[0].clone()).await;
-            chunks.extend(now);
             let now = arriving(&env, &answered).await;
             assert_eq!(now.len(), 1, "one answer to a chunk");
             leader.response(R2, FOLLOWER, now[0].clone()).await;
@@ -231,8 +287,20 @@ fn case(
         let newer = take(&env, &from, LEADER_DIR, TAKES[1]).await;
         assert_eq!(newer, layout.tables[1]);
         leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+        // The newer stream's own chunks and answers so far, and how many answers there were
+        // when the receiver's process started anew.
+        let (mut own_chunks, mut own) = (Vec::<Message>::new(), Vec::<Message>::new());
+        let mut before = 0;
+        let mut draws = Draws(match late {
+            Some((Late::Drawn(seed), _)) => (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            _ => 1,
+        });
         for round in 0..ROUNDS {
             let mut lost = false;
+            let mut chunks_lost = false;
+            let mut now = Vec::new();
+            // The steps of a restart: `r` and `R` of `Late::Restarts`.
+            let mut anew = Vec::new();
             match late {
                 Some((Late::Answer(i), place)) if place == round => {
                     leader.response(R2, FOLLOWER, answers[i].clone()).await;
@@ -244,41 +312,76 @@ fn case(
                 Some((Late::Chunk(i), place)) if place == round => {
                     receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
                 }
-                Some((
-                    Late::Restarts {
-                        chunk: i,
-                        how,
-                        gone,
-                    },
-                    place,
-                )) if place == round => {
-                    for step in how.chars() {
-                        if step == 'c' {
-                            receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
-                        } else if step == 'x' {
-                            let dir = receiver.plan.staging(R2, FOLLOWER);
-                            let names = env.fs().read_dir(&dir).await.unwrap_or_default();
-                            for name in names.into_iter().take(gone) {
-                                let file = dir.join(name);
-                                env.fs().remove_file(&file).await.expect("a staged file");
-                            }
-                        } else {
-                            // All that the process knew is gone. The disk stays.
-                            drop((receiver, to, answered));
-                            let disk = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
-                            (receiver, to, _, answered) =
-                                task_at(&env, disk, port, R2, &held).await;
-                            receiver.variants = variants;
-                            receiver.config.snapshot_chunk = chunk;
-                            port += 10;
+                Some((Late::Restarts { chunk, how, .. }, place)) if place == round => {
+                    anew = how.chars().map(|step| (step, chunk)).collect();
+                }
+                Some((Late::Own { lost, .. }, place)) if place == round => {
+                    anew = vec![(if lost { 'R' } else { 'r' }, 0)];
+                }
+                Some((Late::Drawn(_), _)) if draws.below(3) == 0 => {
+                    match EVENTS[draws.below(EVENTS.len())] {
+                        Event::OlderChunk => anew = vec![('c', draws.below(chunks.len()))],
+                        Event::OlderAnswer => {
+                            let answer = answers[draws.below(answers.len())].clone();
+                            leader.response(R2, FOLLOWER, answer).await;
                         }
+                        Event::OwnChunk if !own_chunks.is_empty() => {
+                            let chunk = own_chunks[draws.below(own_chunks.len())].clone();
+                            receiver.chunk(R2, FOLLOWER, chunk).await;
+                        }
+                        Event::OwnAnswer if !own.is_empty() => {
+                            let answer = own[draws.below(own.len())].clone();
+                            leader.response(R2, FOLLOWER, answer).await;
+                        }
+                        Event::OwnChunk | Event::OwnAnswer => {}
+                        Event::Restart => anew = vec![('r', 0)],
+                        Event::RestartUnheard => anew = vec![('R', 0)],
+                        Event::AnswersLost => lost = true,
+                        Event::ChunksLost => chunks_lost = true,
                     }
                 }
                 _ => {}
             }
-            let mut now = arriving(&env, &answered).await;
+            for (step, i) in anew {
+                if step == 'c' {
+                    receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
+                } else if step == 'x' {
+                    let Some((Late::Restarts { gone, .. }, _)) = late else {
+                        unreachable!("only a restart deletes files");
+                    };
+                    let dir = receiver.plan.staging(R2, FOLLOWER);
+                    let names = env.fs().read_dir(&dir).await.unwrap_or_default();
+                    for name in names.into_iter().take(gone) {
+                        let file = dir.join(name);
+                        env.fs().remove_file(&file).await.expect("a staged file");
+                    }
+                } else {
+                    let on_the_way = arriving(&env, &answered).await;
+                    own.extend(on_the_way.clone());
+                    before = own.len();
+                    if step == 'r' {
+                        now.extend(on_the_way);
+                    }
+                    // All that the process knew is gone. The disk stays.
+                    drop((receiver, to, answered));
+                    let disk = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
+                    (receiver, to, _, answered) = task_at(&env, disk, port, R2, &held).await;
+                    receiver.variants = variants;
+                    receiver.config.snapshot_chunk = chunk;
+                    port += 10;
+                }
+            }
+            let answered_now = arriving(&env, &answered).await;
+            own.extend(answered_now.clone());
+            now.extend(answered_now);
             if lost {
                 now.clear();
+            }
+            if let Some((Late::Own { answer, behind, .. }, place)) = late
+                && round == place + behind
+                && answer < before
+            {
+                now.push(own[answer].clone());
             }
             let mut idle = now.is_empty();
             for answer in now {
@@ -286,6 +389,10 @@ fn case(
             }
             for chunk in arriving(&env, &sent).await {
                 idle = false;
+                own_chunks.push(chunk.clone());
+                if chunks_lost {
+                    continue;
+                }
                 receiver.chunk(R2, FOLLOWER, chunk).await;
                 let waits = receiver.receiving.get(&(R2, FOLLOWER));
                 if waits.is_none_or(|inbound| inbound.pending.is_none()) {
@@ -304,6 +411,7 @@ fn case(
                     )
                 });
                 if !whole {
+                    own.extend(said.clone());
                     for answer in said {
                         leader.response(R2, FOLLOWER, answer).await;
                     }
@@ -322,17 +430,17 @@ fn case(
                 } else {
                     End::Lost(missing)
                 };
-                return (chunks.len(), end);
+                return (answers.len(), end);
             }
             if idle {
                 if !leader.sending.contains_key(&(R2, FOLLOWER)) {
-                    return (chunks.len(), End::GivenUp);
+                    return (answers.len(), End::GivenUp);
                 }
                 env.clock().sleep(leader.chunk_timeout()).await;
                 leader.due().await;
             }
         }
-        (chunks.len(), End::Never)
+        (answers.len(), End::Never)
     });
     ended
 }
@@ -584,25 +692,29 @@ fn count(wrong: &[(String, End)], ended: impl Fn(&End) -> bool) -> usize {
 /// A process that starts anew does not know whose files lie in its staging directories. A late
 /// chunk with a whole table of the older take, between two restarts within the newer take's
 /// stream, put that table into the newer take's store. An assembly begins with an empty
-/// directory now, also after a crash that came while the directory was emptied.
+/// directory now, also after a crash that came while the directory was emptied. The answers on
+/// their way at a restart are lost with it in one form of each order, and heard in the other.
 // D-NNN: an assembly begins with an empty directory.
 #[test]
 fn a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key() {
     let layouts = layouts();
     let moved = layouts.iter().find(|layout| layout.moved).expect("one");
-    let mut orders = vec![("r", 0), ("rr", 0), ("rc", 0), ("cr", 0), ("rcr", 0)];
+    let mut orders = vec![("c", 0)];
+    orders.extend(["R", "RR", "Rc", "cR", "RcR"].map(|how| (how, 0)));
+    orders.extend(["r", "rr", "rc", "cr", "rcr", "Rcr", "rcR"].map(|how| (how, 0)));
     for gone in 1..=3 {
-        orders.extend([("rxr", gone), ("rcxr", gone)]);
+        orders.extend(["RxR", "RcxR", "rxr", "rcxr"].map(|how| (how, gone)));
     }
     let mut all = Vec::new();
     for (how, gone) in orders {
         for bytes in [4096, 300] {
-            if bytes == 300 && !["rcr", "rcxr"].contains(&how) {
+            if bytes == 300 && !["RcR", "RcxR", "rcr", "rcxr"].contains(&how) {
                 continue;
             }
             let (messages, _) = case(NodeVariants::correct(), moved, bytes, None);
             let (mut cases, mut wrong) = (0, Vec::new());
-            for chunk in 0..messages {
+            // The one behind those is the older stream's last chunk.
+            for chunk in 0..=messages {
                 for place in 0..2 * messages + 4 {
                     cases += 1;
                     let late = Late::Restarts { chunk, how, gone };
@@ -626,6 +738,92 @@ fn a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key() {
     let lost = count(&all, |end| matches!(end, End::Lost(_)));
     assert_eq!(lost, 0, "a key is gone: {all:?}");
     assert!(all.is_empty(), "a stream that did not end whole: {all:?}");
+}
+
+/// What the receiver answered before its process started anew is no longer true of its
+/// directory. Such an answer, late or twice, sends the leader to a place in the middle of the
+/// stream, and the assembly that has begun again gets no chunk for the files before that place.
+/// The install finds that they are missing, and no store is opened without them.
+// D-NNN: an assembly begins with an empty directory.
+#[test]
+fn an_answer_from_before_a_restart_costs_the_install_no_key() {
+    let layouts = layouts();
+    let moved = layouts.iter().find(|layout| layout.moved).expect("one");
+    let mut all = Vec::new();
+    for bytes in [4096, 300] {
+        let (messages, _) = case(NodeVariants::correct(), moved, bytes, None);
+        for lost in [false, true] {
+            let (mut cases, mut wrong) = (0, Vec::new());
+            for place in 1..=messages + 1 {
+                for answer in 0..place {
+                    for behind in 0..2 * messages + 4 {
+                        cases += 1;
+                        let late = Late::Own {
+                            answer,
+                            behind,
+                            lost,
+                        };
+                        let (_, end) =
+                            case(NodeVariants::correct(), moved, bytes, Some((late, place)));
+                        if end != End::Whole {
+                            wrong.push((format!("{late:?}, restarted at round {place}"), end));
+                        }
+                    }
+                }
+            }
+            println!(
+                "TAKES| own answers, chunk {bytes}, the one on its way lost: {lost}: {cases} \
+                 cases, {} lost keys, {} given up, {} never ended; the first three: {:?}",
+                count(&wrong, |end| matches!(end, End::Lost(_))),
+                count(&wrong, |end| *end == End::GivenUp),
+                count(&wrong, |end| *end == End::Never),
+                &wrong[..wrong.len().min(3)],
+            );
+            all.extend(wrong);
+        }
+    }
+    all.retain(|(_, end)| *end != End::GivenUp);
+    assert!(all.is_empty(), "a key is gone, or no end: {all:?}");
+}
+
+/// Orders that nobody wrote down: late chunks and answers of both streams, restarts, losses,
+/// several of them within one stream, drawn from a seed. Whatever comes, a store that is
+/// installed holds every key. Under the variant that knows a stream by its index and term alone,
+/// the same draws lose keys.
+// D-NNN: a stream is known by its take as well, and begins with an empty directory.
+#[test]
+fn no_drawn_order_of_late_messages_and_restarts_installs_a_store_without_a_key() {
+    let layouts = layouts();
+    let moved = layouts.iter().find(|layout| layout.moved).expect("one");
+    let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
+    let mut lost_by_the_variant = 0;
+    for (bytes, seeds) in [(4096, 3000), (300, 1500)] {
+        for variants in [NodeVariants::correct(), before] {
+            let mut ends = Vec::new();
+            for seed in 0..seeds {
+                let late = Late::Drawn(seed);
+                let (_, end) = case(variants, moved, bytes, Some((late, 0)));
+                ends.push((format!("{late:?}"), end));
+            }
+            let whole = count(&ends, |end| *end == End::Whole);
+            let lost = count(&ends, |end| matches!(end, End::Lost(_)));
+            let never = count(&ends, |end| *end == End::Never);
+            ends.retain(|(_, end)| matches!(end, End::Lost(_) | End::Never));
+            println!(
+                "TAKES| drawn, chunk {bytes}, before the rule: {}: {seeds} cases, {whole} whole, \
+                 {lost} lost keys, {never} never ended; the first three: {:?}",
+                variants == before,
+                &ends[..ends.len().min(3)],
+            );
+            if variants == before {
+                lost_by_the_variant += lost;
+            } else {
+                assert!(ends.is_empty(), "the correct node: {ends:?}");
+                assert!(whole > 0, "no stream of {seeds} was installed");
+            }
+        }
+    }
+    assert!(lost_by_the_variant > 0, "the variant lost no key");
 }
 
 #[test]
