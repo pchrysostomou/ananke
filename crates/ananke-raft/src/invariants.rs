@@ -781,12 +781,12 @@ impl IncomingVoters {
         took.is_some_and(|took| took.reach(term) >= target)
     }
 
-    /// `logs` is every replica's log as it is now, and `None` once that view has stopped.
+    /// `logs` is every replica's log as it is now.
     fn push(
         &mut self,
         traced: Traced<'_>,
         leaders: &BTreeMap<(Group, u64), Term>,
-        logs: Option<&Logs>,
+        logs: &Logs,
     ) -> Result<(), String> {
         self.follow(traced);
         match traced.event {
@@ -854,9 +854,8 @@ impl IncomingVoters {
                             "incoming voters: leader {server} added {learner} to group {range} in term {term} before the learner's log reached its round target {target}"
                         ));
                     }
-                    let lost =
-                        logs.is_some_and(|logs| logs.at(*range, *learner, target) == Cell::Absent);
-                    if self.asks_own_log && lost {
+                    // D-164
+                    if self.asks_own_log && logs.at(*range, *learner, target) == Cell::Absent {
                         return Err(format!(
                             "incoming voters: leader {server} added {learner} to group {range} in term {term} when the learner's own log no longer held its round target {target}"
                         ));
@@ -1063,10 +1062,9 @@ impl Checker {
         let traced = traced.into();
         self.replay(traced);
         self.track_leader(traced.event);
-        let logs = (!self.logs_stopped).then_some(&self.logs);
         if self.verdicts.incoming_voters.is_none()
             && let Some(incoming) = &mut self.incoming
-            && let Err(why) = incoming.push(traced, &self.is_leader, logs)
+            && let Err(why) = incoming.push(traced, &self.is_leader, &self.logs)
         {
             self.verdicts.incoming_voters = Some(why);
         }
