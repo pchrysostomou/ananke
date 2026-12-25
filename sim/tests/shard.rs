@@ -5379,7 +5379,7 @@ fn search(from: u64) {
             .and_then(|()| report.checked.sends_back_to_a_refuser().map(|_| ()))
             .and_then(|()| lease::promises_kept(seed, records, &report.checked.schedule.drifts));
         let mut out = Vec::new();
-        let mut dropped: Option<Result<(), String>> = None;
+        let mut dropped: Option<(Option<String>, Vec<String>)> = None;
         for (&(l, r, f), &back) in &firsts {
             let find = |want: &dyn Fn(&TraceEvent) -> bool| {
                 records[back..].iter().position(|x| want(&x.event)).map(|at| back + at)
@@ -5408,9 +5408,11 @@ fn search(from: u64) {
             let four = whole.is_ok();
             let variant = dropped.get_or_insert_with(|| {
                 let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
-                shard::run_of(seed, Variants::default(), node, RangeVariants::correct()).check()
+                let run = shard::run_to_the_end(seed, Variants::default(), node, RangeVariants::correct());
+                let said = run.records().iter().map(|x| format!("{:?} {:?}", x.at, x.event)).filter(|x| x.contains("registered reads")).collect();
+                (run.check().err(), said)
             });
-            let five = variant.as_ref().is_err_and(|why| why.contains(&format!("range {r} holds")) && why.contains("registered reads"));
+            let five = variant.0.is_some() && variant.1.iter().any(|why| why.contains(&format!("range {r} holds")));
             let points = [one, two, three, four, five];
             let score = points.iter().take_while(|p| **p).count();
             let n = match records[told].event {
@@ -5420,7 +5422,7 @@ fn search(from: u64) {
             out.push((score, format!(
                 "SEARCH seed {seed} leader {l} range {r} follower {f}: points {points:?}, dropped {n}, back {:?} told {:?}, refused {refused} served {served} able again {able}, most {most}, dropped variant: {}",
                 records[back].at, records[told].at,
-                variant.as_ref().map_or_else(|why| why.chars().take(110).collect::<String>(), |()| "passes".to_string()),
+                format!("{:?}; its reads {:?}", variant.0.as_ref().map(|why| why.chars().take(90).collect::<String>()), variant.1.iter().map(|why| why.chars().take(140).collect::<String>()).collect::<Vec<_>>()),
             )));
         }
         out
