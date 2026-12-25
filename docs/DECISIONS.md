@@ -43988,7 +43988,28 @@ split. A move feeds the new node a checkpoint, and that was always one from afte
   compare the folds one by one with the same folds over the whole trace, at several prefixes. That
   is the equivalence test of §12 for this clause.
 
-MEASURED
+### Measured
+
+- The correct node, seeds 0 to 999: the learner's run has its shape on every seed, node 4 deletes the
+  right half's keys and makes no replica, and every check passes (run 51833016100). Check 13 had
+  node 4's log to judge on each.
+- The variant, seeds 0 to 999: node 4 makes the replica and deletes nothing on every seed, and the
+  clause is the first violation of each run (run 51833563246, with the
+  test's tenth taken off). So the test runs a tenth of the tier's
+  seeds, and 20 at the least (D-061).
+- Fourteen plants, one break each, and each fails the test that is about it (runs 51832480479,
+  51833002839 and 51833547820). In the clause: the old voters of a joint configuration alone, the
+  latest configuration traced so far, the last one of the run, the creation's own word, no wait for
+  an untraced configuration or for an untraced parent, nothing at the run's end, a clause that stops
+  no run. In the history: no end of a pairing at an install, and an end of the history at check 18's
+  violation. In the run: a learner that is a voter by the split, and a checkpoint from after it. In
+  the server: a correct node that deletes nothing, and a variant that does what the correct node
+  does.
+- No schedule moves. The server's one new line asks for the variant, and draws and awaits nothing.
+- The two rows of `scripts/nightly-shards.txt` weigh 1336.7 and 151.8 CPU seconds. Each test ran alone
+  at 1,000 seeds beside the reference test, on two machines: 131.44, 14.92 and 101.01 seconds (run
+  51833579416). The first would have made the lightest shard the heaviest of all, so all rows are
+  divided again by the table's rule (D-206).
 
 ### What was not chosen
 
