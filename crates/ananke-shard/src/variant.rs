@@ -627,7 +627,9 @@ pub enum NodeVariant {
     ///
     /// An assembly begins as it did then, too: with whatever chunk comes first, also one from
     /// the middle of a file, and beside the files that a stream before it left in the staging
-    /// directory. With this variant on, a run is the run of the node before D-NNN.
+    /// directory. And an assembly that starts over forgets which term its leader has, so a
+    /// leader of a later term does not get its slot of the receive cap. With this variant on, a
+    /// run is the run of the node before D-NNN.
     // D-NNN: a stream is known by its take as well.
     StreamOfNoTake,
 }

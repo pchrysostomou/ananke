@@ -42534,7 +42534,8 @@ the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_on
 copies hold the same keys, but their files can differ. A follower could not tell the copies apart. It could
 put files of both into one store, and install a store that has lost keys. No check saw it. Now every chunk of a
 snapshot and every answer names the copy that it is of. And a node puts a snapshot together only in an
-empty directory.
+empty directory. When that makes a stream begin again, and its leader is gone, the range's next leader gets
+its place on the node.
 
 **Words.**
 
@@ -42625,9 +42626,13 @@ group needed this follower, and nothing was committed any more
 5. **A node begins an assembly with the start of a file and in an empty directory.** If something can lie
    there, it empties the directory in front of the first chunk. If that fails, it stages nothing and has the
    leader start over.
+6. **A slot on a node remembers the term of its leader**, also while nothing is staged in it. A leader of a
+   later term gets the slot of an earlier leader of its range.
 
-The one-group server had the last rule already. Its first chunk always sweeps the staging directory
-(`Assembler::on_chunk`), and so does its start, unless an install was finished there.
+The one-group server had the first half of rule 5 already. Its first chunk always sweeps the staging directory
+(`Assembler::on_chunk`), and so does its start, unless an install was finished there. It has not the second
+half: where a deletion fails, it stages the chunk all the same (`Assembler::abandon`). Rule 6 is nothing to it. It
+holds one stream, and a chunk of any other one takes its place.
 
 ### Why rule 5: a follower that restarts
 
@@ -42646,6 +42651,8 @@ restarts again; take 10's stream goes on to its end.
   directory again.
 - **What it costs.** A stream used to go on after a restart of its follower, because the files were there. Now
   it begins again, and what was sent is sent twice. That counts as one of the two restarts that a stream has.
+  So a follower on a node that restarts more often than a whole stream takes does not catch up. Before, it went
+  on from its files, and did.
 - **What the node cannot see.** The first chunk after a restart can be the start of a later file. Then the
   assembly lacks the files before it, and the stream is refused at its end. Two checks do that, and each is
   enough. The install reads the range's own record out of the staged tables, and stops if a table is not there
@@ -42655,11 +42662,36 @@ restarts again; take 10's stream goes on to its end.
   leader drops the answer, which names the older take. The newer stream then has to begin again. So each
   late copy costs at most one pass, and copies are finite.
 
+### Why rule 6: a leader that is gone
+
+A node takes in only so many streams at once. Each has a *slot*, and a stream that finds none free is told to
+wait. A leader that crashes never gives its slot back. So a leader of a later term takes the slot of an earlier
+leader of the same range (D-075). To find the earlier leader's term the node asked what was staged.
+
+After rule 2 or rule 5 has made a stream begin again, nothing is staged. The leader still has the slot, but the
+node knew no term for it, and the slot gave way to nobody. This order held both slots of a node for good:
+
+1. Leader A streams two ranges to a node with two slots, and the node restarts.
+2. A's next chunk of each stream arrives. It gets a slot. It is from the middle of a file, so rule 5 refuses it.
+3. A crashes. Leader B is elected for both ranges, and streams them.
+4. B is told to wait, each time it asks. The node gets no snapshot of any range until it starts anew.
+
+The second review of this decision found that by a test ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766)). No sweep
+has failed by it. A part of it is older: a chunk of a snapshot at another index made a stream begin again before this
+decision as well, and the slot was lost in the same way. Now the slot keeps the term of the last chunk that came
+for it, whatever becomes of the chunk.
+
+If B has nothing to stream, because the follower can go on from B's log, no chunk comes and A's slot stays taken.
+RAFT.md §1 says that the node ends such an assembly when it learns of the new leader. No code does that, neither
+before this decision nor now.
+
 ### What holds each rule
 
 Each line of the rules was taken out alone, on the final code. The plants of rules 1 to 4 are in
 [51811887697](https://github.com/pchrysostomou/ananke/actions/runs/51811887697), those of rule 5 in
-[51811380035](https://github.com/pchrysostomou/ananke/actions/runs/51811380035).
+[51811380035](https://github.com/pchrysostomou/ananke/actions/runs/51811380035). Those of rule 6, and the two lines that the second
+review found without a test, are in [51823854914](https://github.com/pchrysostomou/ananke/actions/runs/51823854914): `Overlaps` in rule 3, and a last
+chunk in rule 5. That run has all earlier plants in the files that rule 6 touches once more.
 
 | Taken out | A test that turns red |
 |---|---|
@@ -42672,15 +42704,19 @@ Each line of the rules was taken out alone, on the final code. The plants of rul
 | node: the same | `a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key` |
 | **3.** the leader takes any answer | one group: `a_real_leader_takes_no_place_from_an_answer_to_another_takes_stream`; node: `a_late_message_...` |
 | an answer to another take is a sign of life | one group: `an_answer_to_another_take_does_not_keep_a_real_servers_stream_alive`; node: `an_answer_to_another_take_does_not_keep_a_stream_alive` |
+| only `Overlaps` counts, whichever take it names (on a node; no one-group server sends it) | `no_refusal_of_another_take_moves_or_ends_a_stream` |
 | `Installed` is dropped too | one group: `a_real_leader_takes_no_place_...`; node: `an_installed_answer_ends_the_stream_whichever_take_it_names` |
 | **4.** a second stream starts for a newer take | `a_leader_feeds_every_designated_follower_at_once` |
 | **5.** nothing is emptied in front of the first chunk | `a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key` |
+| nothing is emptied where a stream's last chunk begins the assembly | `no_assembly_begins_beside_a_file_of_an_older_stream` |
 | the node forgets what may lie there, at four places, each alone | `no_assembly_begins_beside_a_file_of_an_older_stream` |
 | an assembly begins in the middle of a file | `a_chunk_from_the_middle_of_a_file_begins_no_assembly` |
 | the node looks where nothing can lie, or a start-over empties nothing | `an_assembly_looks_only_where_something_can_lie` |
+| **6.** the slot forgets its leader's term: always, where another stream's chunk comes, or where rule 5 refuses one | `a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader` |
+| `StreamOfNoTake` remembers it too, so it is not the node of before | the same |
 | **The size:** 2^40 is cut, or such a file is not refused | `a_size_of_two_to_the_fortieth_is_not_encoded`; `a_checkpoint_with_a_table_that_no_frame_can_name_is_not_streamed` |
 
-That is 37 plants, with the one of both checks below, and 36 are caught. One shows nowhere: the node's leader
+That is 43 plants, with the one of both checks below, and 42 are caught. One shows nowhere: the node's leader
 leaves the take out of its list of running streams. Only the comparison of rule 4 reads that list, and it leaves the
 take out itself.
 
@@ -42744,8 +42780,8 @@ The four of one group move behind a new take within a stream: the leader drops a
 it took for one to the newer. In the other kinds rule 5 moves most, since nodes restart
 there. The first record that differs shows it. In 512 of the node's 536, in 209 of the 215 sharded runs and in all
 461 of the re-seed it is a step that comes later with the rule. By reading, a directory is emptied first, but for a few
-in which the leader drops an answer as on one group. In 24 and in 4 the follower starts over, where it went on
-before. In two sharded runs, 235 and 525, it is another record. The sweeps of 1,000 seeds are green with the
+in which the leader drops an answer as on one group. In 24 of the node's and in 4 of the sharded the follower
+starts over, where it went on before. In two sharded runs, 235 and 525, it is another record. The sweeps of 1,000 seeds are green with the
 rule (below).
 
 The pinned hash of the studio's seed 42 is another one, because the studio now shows the take. No record of
@@ -42819,6 +42855,10 @@ place, where it did so in several.
   no harm to a stream.
 - Points 1 and 3 of #373: a node asks for one more take while one is in flight, and the one-group server can
   empty the version that has just ended.
+- The slot of a leader that is gone, on a range whose next leader streams nothing (above).
+- If the last chunk of a stream cannot be written, the follower has the leader start over. But it answers the next
+  chunk `Installed`, and nothing is installed. That is older than this decision, and the second review found it
+  ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766)).
 - Two builds in one cluster, and a file of 2^40 bytes, are by reading. The crash while a directory is emptied is
   a test that deletes the first files itself.
 
