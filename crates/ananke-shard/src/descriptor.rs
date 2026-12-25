@@ -115,7 +115,9 @@ impl RangeDescriptor {
                 out.put_u64_le(*begun);
                 out.put_u64_le(*index);
             }
-            _ => out.put_u8(TAG_LIVE),
+            RangeState::Live => out.put_u8(TAG_LIVE),
+            // Live is the worst guess for a state without bytes: a frozen range would serve.
+            _ => unreachable!("a range's state that has no bytes"),
         }
         out.freeze()
     }
