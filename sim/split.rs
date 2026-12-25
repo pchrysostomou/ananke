@@ -91,9 +91,9 @@ use ananke_env::{
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::core::RaftConfig;
+use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::invariants;
-use ananke_raft::message::{self, Message};
+use ananke_raft::message::Message;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::range::RangeId;
@@ -349,7 +349,7 @@ impl Report {
     #[must_use]
     pub fn jsonl(&self) -> String {
         self.run
-            .to_moirae(&self.records, &Export::new(&message::studio))
+            .to_moirae(&self.records, &Export::new(&ananke_shard::frame::studio))
             .expect("the split trace exports to moirae v2")
     }
 
@@ -749,22 +749,20 @@ fn failures_of(records: &[TraceRecord]) -> Vec<String> {
 }
 
 /// A run's verdict, the file's one: checks 1 to 4, the range layer's folds (checks 7 to
-/// 20), and no node stopped.
+/// 20), no node stopped, and no vote after a loss.
 fn checked(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some(failed) = failures_of(records).first() {
         return Err(format!("seed {seed}: a node stopped: {failed}"));
     }
-    if let Err(violation) = invariants::all(crate::traced(records)) {
-        return Err(format!("seed {seed}: {violation}"));
-    }
-    if let Err(violation) = invariants::commit_majority(crate::traced(records), BOOTSTRAP as usize)
-    {
+    if let Err(violation) = crate::raft_checks(records, BOOTSTRAP, Variants::default()) {
         return Err(format!("seed {seed}: {violation}"));
     }
     if let Err(violation) = ananke_shard::invariants::all(records) {
         return Err(format!("seed {seed}: {violation}"));
     }
-    Ok(())
+    // D-212
+    invariants::no_vote_after_a_loss(crate::traced(records))
+        .map_err(|violation| format!("seed {seed}: {violation}"))
 }
 
 /// The range a key is in, and its generation, as the writer last learnt them.
@@ -1018,7 +1016,7 @@ fn prefix(
         Shape::Resplit => (resplit_config(seed), OVERLAP_LOAD, "split-resplit"),
         Shape::Vote => (config(seed), VOTE_LOAD, "split-vote"),
     };
-    let mut sim = Sim::with_panic_decoder(config, &ananke_raft::message::studio);
+    let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     for id in 1..=NODES {
@@ -1318,7 +1316,7 @@ pub fn run_overlap_resplit(seed: u64, node: NodeVariants) -> Report {
 #[must_use]
 pub fn run_cut_from_the_start(seed: u64) -> Report {
     let range_variants = RangeVariants::correct();
-    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_raft::message::studio);
+    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let mut draw = moirae_sched::stream(seed, "split-cut");
@@ -1673,7 +1671,7 @@ impl LateCopy {
     #[must_use]
     pub fn jsonl(&self) -> String {
         self.run
-            .to_moirae(&self.records, &Export::new(&message::studio))
+            .to_moirae(&self.records, &Export::new(&ananke_shard::frame::studio))
             .expect("the late-copy trace exports to moirae v2")
     }
 
@@ -2611,7 +2609,7 @@ pub fn run_late_copy_with(
     range_variants: RangeVariants,
     node: NodeVariants,
 ) -> LateCopy {
-    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_raft::message::studio);
+    let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     for id in 1..=NODES {
@@ -3113,7 +3111,7 @@ impl UnheldClient {
     #[must_use]
     pub fn jsonl(&self) -> String {
         self.run
-            .to_moirae(&self.records, &Export::new(&message::studio))
+            .to_moirae(&self.records, &Export::new(&ananke_shard::frame::studio))
             .expect("the directed client trace exports to moirae v2")
     }
 
@@ -3188,7 +3186,7 @@ fn directed_nodes(
 ) -> DirectedNodes {
     let mut config = config(seed);
     net.configure(&mut config);
-    let mut sim = Sim::with_panic_decoder(config, &ananke_raft::message::studio);
+    let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
     let clients: Vec<NodeId> = (0..2).map(|_| sim.add_node()).collect();
     for id in 1..=NODES {
