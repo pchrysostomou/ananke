@@ -46,11 +46,11 @@
 //! D-085): one `mark_store_lost` refuses a node and every replica it holds (D-077) — the
 //! four user ranges' and, since D-096, the root's and the meta range's — and
 //! check quorum is then asked separately of each range's own leader about that one
-//! node, the system ranges' included (D-119). It is not D-049's two halves.
-//! Those are about a *store-less* refused server, whose rejections are stamped
-//! incarnation 0, and about the re-seed stream whose acknowledgements make them count;
-//! the node produces neither, and [`NodeReport::check`] asserts both absences per seed,
-//! with the reason and with what would upgrade them.
+//! node, the system ranges' included (D-119). It is not D-049's two halves, which cut the
+//! third server off while the stream to the refused one runs or is blocked. The refused node
+//! makes its replicas of ranges 0 and 1 itself, and their leaders fill them from the log. Its
+//! user ranges come back through placeholders, each by a snapshot (D-NNN). The cut waits until
+//! all of them are back, so it falls into no stream, and [`NodeReport::check`] asserts both.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -76,18 +76,13 @@ use crate::raft::{
     node_server_config, server_of,
 };
 /// The **node** cluster's `snapshot_threshold` for this scenario, `1 << 30`: far above
-/// what a run writes, so no leader compacts past the victim's re-seeded replicas and
-/// no stream is opened toward them.
+/// what a run writes, so no leader compacts its log of itself. The victim's replicas of ranges
+/// 0 and 1 are then filled from the log, as PROPOSED D-085 and PROPOSED D-087 measured them,
+/// and the only streams are the ones that the placeholders of its user ranges ask for (D-NNN).
+/// [`NodeReport::check`] asserts both.
 ///
-/// The `snapshot` task is wired (PROPOSED D-083) and `sim/tests/node.rs`'s raft-arms
-/// sweep runs its node at 12 and measures the path on every seed (PROPOSED D-086);
-/// this scenario keeps its own setting because PROPOSED D-085's four answers and
-/// PROPOSED D-087's figures — 282 marked rejections, 0 step-downs naming anyone
-/// `uncounted`, the pair caught 0 of 1 000 — were measured with no stream toward the
-/// victim, and a threshold that opened one is the scenario D-049's open half needs,
-/// with every figure re-measured: the owner's to take, and D-086 records it as not
-/// taken. [`NodeReport::check`] asserts the absence this setting produces, with this
-/// reason.
+/// `sim/tests/node.rs`'s raft-arms sweep runs its node at 12 and measures the streams that a
+/// compaction asks for (PROPOSED D-086).
 // PROPOSED(D-086): the threshold is this scenario's own, not the raft sweep's.
 pub const NODE_SNAPSHOT_THRESHOLD: u64 = 1 << 30;
 /// The frames the blocked link direction still carries, in bytes: a heartbeat and a
@@ -325,7 +320,10 @@ const FENCE_WAIT: Duration = Duration::from_millis(500);
 struct Fences {
     follower: u64,
     scanned: usize,
-    /// The groups whose replica of the follower a re-seed rebuilt.
+    /// The groups whose replica of the follower was refused with its node (D-077).
+    refused: BTreeSet<u64>,
+    /// The groups whose replica of the follower is back: the re-seed rebuilt it, or an install
+    /// made it (D-NNN).
     reseeded: BTreeSet<u64>,
     /// The groups in which a leader has told the follower that its loss is settled.
     settled: BTreeSet<u64>,
@@ -340,6 +338,7 @@ impl Fences {
         Self {
             follower,
             scanned: 0,
+            refused: BTreeSet::new(),
             reseeded: BTreeSet::new(),
             settled: BTreeSet::new(),
             open: BTreeMap::new(),
@@ -358,6 +357,9 @@ impl Fences {
                         scanned: self.scanned,
                         ..Self::of(self.follower)
                     };
+                }
+                TraceEvent::RaftReplicaRefused { server, range } if *server == self.follower => {
+                    self.refused.insert(*range);
                 }
                 TraceEvent::RaftReseeded { server, range } if *server == self.follower => {
                     self.reseeded.insert(*range);
@@ -409,6 +411,13 @@ impl Fences {
     fn counts_if_reseeded(&self, range: u64, leader: u64) -> bool {
         !self.reseeded.contains(&range) || self.counts(range, leader)
     }
+
+    /// Whether the follower's replica of `range` is back since its node was refused. One that was
+    /// not refused never went.
+    // D-NNN
+    fn is_back(&self, range: u64) -> bool {
+        !self.refused.contains(&range) || self.reseeded.contains(&range)
+    }
 }
 
 /// How long the node's ranges elect before the victim is refused.
@@ -429,10 +438,11 @@ const HOLD_PUTS: u64 = 4;
 // D-119: the hold clauses ask the system ranges too.
 pub const SYSTEM_ENTRY_DEADLINE: Duration = Duration::from_millis(750);
 
-/// How long the scenario gives the whole-node re-seed to land and the ranges the
-/// victim led to find leaders again, before it takes the cast and cuts the third node
-/// off. Every range must be led by a node that is not the victim when the cast is
-/// taken, or the seed is a setup failure and says so.
+/// How long the scenario gives the refused node to get all its replicas back, its user ranges'
+/// by snapshots (D-NNN), and the ranges the victim led to find leaders again, before it takes
+/// the cast and cuts the third node off. Every range must be led by a node that is not the
+/// victim when the cast is taken, and have its replica there back, or the seed is a setup
+/// failure and says so.
 const SETTLE: Duration = Duration::from_millis(1500);
 
 /// The parts of the sharded scenario, which are per node and then per range.
@@ -486,7 +496,8 @@ pub struct RangeHold {
     pub incarnation: Option<u64>,
     /// The store incarnations that replica's answers of this range actually carried
     /// to this range's leader in the hold: the leader's own evidence of it, which
-    /// only a range whose leader the cut left reachable has.
+    /// only a range whose leader the cut left reachable has. A placeholder's answer has no
+    /// store to name, and one that was under way at the cut is not counted here.
     pub answered_incarnations: BTreeSet<u64>,
     /// The leader's term at the cut.
     pub term: u64,
@@ -502,63 +513,69 @@ pub struct RangeHold {
     /// hold **without** the refused mark: a re-seeded replica that has since been
     /// caught up, which check quorum counts as any follower's (D-049).
     pub store_rejections: usize,
-    /// Answers of this range the victim delivered to this range's leader in the hold
-    /// stamped **incarnation 0**, from no store at all. D-077's node has no such
-    /// state — it rebuilds every range's store before any replica serves — and that
-    /// half of PROPOSED D-085's finding stands after D-087: what changed is that a
-    /// replica with a store of its own now *says* it holds nothing of the log, with
-    /// the mark, instead of the leader inferring it from a stamp the node never
-    /// sends. This must stay 0, or the re-seed's shape moved under both entries.
+    /// Answers of this range that the victim **sent** from no store, stamped **incarnation 0**,
+    /// where only a store can answer: of range 0 or 1, whose store the re-seed builds before
+    /// anything is served (D-077), or of a user range after its replica had answered. This must
+    /// stay 0, or the re-seed's shape moved.
     // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
+    // D-NNN: a user range's placeholder has no store.
     pub store_less_answers: usize,
-    /// Whether the victim has yet **sent** an answer of this range that fitted, since
-    /// this range's replica was re-seeded. Send order, not delivery order: see
-    /// `marked_after_fitted`. Reset at the re-seed — before it this replica was a
-    /// caught-up follower sending nothing but successes, and it is the re-seed that
-    /// empties its log — and counted whoever the answer went to, because the re-seed
-    /// is before the cut and leadership can move between the two.
+    /// Answers of this range that the victim's **placeholder** sent after the refusal: stamped
+    /// incarnation 0, before the replica that an install made had answered.
+    // D-NNN
+    pub placeholder_answers: usize,
+    /// The ones of these that acknowledged something, or did not carry both marks: the refused
+    /// one, since nothing of the log is there, and the re-seeded one, since the node lost the
+    /// store that may have voted (D-212). Until the install writes the replica's own mark, the
+    /// loss is told by the placeholder's answers alone. This must stay 0.
+    // D-NNN
+    pub placeholder_without_a_mark: usize,
+    /// Whether the victim has yet **sent** an answer of this range from a store, since the
+    /// refusal.
+    // D-NNN
+    pub answered_from_a_store: bool,
+    /// `RangeCreated` of this range on the victim by an install, after the refusal.
+    // D-NNN
+    pub made_by_an_install: usize,
+    /// Whether the victim's replica of this range holds something of the log, as far as the
+    /// answers the victim has **sent** can tell. Send order, not delivery order: see
+    /// `marked_after_filled`. A replica that the re-seed built holds nothing until it has sent an
+    /// answer that fitted. One that an install made is filled from its first answer on (D-NNN),
+    /// and before that the placeholder answers. Reset at the re-seed: before it this replica was
+    /// a caught-up follower sending nothing but successes. Counted whoever the answer went to,
+    /// because the re-seed is before the cut and leadership can move between the two.
     // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
-    pub sent_fitted: bool,
-    /// Marked rejections of this range the victim **sent** after it had already sent an
-    /// answer of this range that fitted. The mark says the replica holds nothing of
-    /// this log, and a replica that has accepted an entry holds something, so in send
-    /// order this is **0** unless the mark is computed from something other than this
-    /// range's own log — a mark read per *node*, say, from "this node was refused",
-    /// which is the shape a node of four ranges makes available and one group cannot:
-    /// at one instant the node's four replicas have caught up to four different places,
-    /// and a per-node mark is wrong for every one of them that is ahead.
+    pub filled: bool,
+    /// Marked rejections of this range the victim **sent** once its replica was `filled`. The
+    /// mark says the replica holds nothing of this log, so in send order this is **0** unless the
+    /// mark is computed from something other than this range's own log. A mark read per *node*,
+    /// say, from "this node was refused", is the shape a node of several ranges makes available
+    /// and one group cannot: at one instant the node's replicas have caught up to different
+    /// places, and a per-node mark is wrong for every one of them that is ahead.
     // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
-    pub marked_after_fitted: usize,
-    /// Its dual: rejections of this range the victim **sent** this range's leader after
-    /// the re-seed and before it had sent anything of this range that fitted, carrying
-    /// **no** mark. The re-seed leaves this replica quarantined with an empty log, which
-    /// is the whole of [`ananke_raft::Raft::refused`], and it stays that way until
-    /// something lands — and the first thing that lands is the first thing that fits.
-    /// So in send order every rejection in that window carries the mark, and this is
-    /// **0**.
+    pub marked_after_filled: usize,
+    /// Its dual: rejections of this range the victim **sent** this range's leader after its
+    /// replica was refused and before it was `filled`, carrying **no** mark. The re-seed leaves a
+    /// replica of range 0 or 1 quarantined with an empty log, which is the whole of
+    /// [`ananke_raft::Raft::refused`], and a user range has a placeholder alone. Both stay that
+    /// way until something lands. So in send order every rejection in that window carries the
+    /// mark, and this is **0**.
     ///
-    /// `marked_after_fitted` catches a mark that is set too widely; this catches one set
+    /// `marked_after_filled` catches a mark that is set too widely; this catches one set
     /// too narrowly, and only a node of several ranges can. The sweep-wide
     /// `refused_rejections > 0` in `sim/tests/node.rs` sees only the mark's *total*
     /// disappearance: a mark computed once per node from one replica and stamped on the
-    /// other three leaves three quarters of the node silently claiming to hold logs they
-    /// have nothing of, and every other figure in this struct unmoved. That is the same
-    /// "read per node where it is per (range, node)" defect the incarnation clause above
-    /// catches for stamps, and it is why the mark needs both directions asserted.
-    ///
-    /// The one other way the window closes is an **install**, which lands a snapshot
-    /// with no answer of its own that fitted: this would then read as a missing mark
-    /// on correct code. It cannot happen under this scenario's configuration — its
-    /// node runs at [`NODE_SNAPSHOT_THRESHOLD`], so no leader compacts and no stream
-    /// is opened toward the victim — and `streams` is asserted 0 by a clause that
-    /// runs *before* this one, so the day the threshold is lowered the seed fails
-    /// there, saying so, and this clause is re-read with it.
+    /// others leaves most of the node silently claiming to hold logs they have nothing of, and
+    /// every other figure in this struct unmoved. That is the same "read per node where it is
+    /// per (range, node)" defect the incarnation clause above catches for stamps, and it is why
+    /// the mark needs both directions asserted.
     // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
-    pub unmarked_before_fitted: usize,
+    // D-NNN: an install fills a replica too.
+    pub unmarked_before_filled: usize,
     /// Rejections of this range the victim delivered to this range's leader in the
     /// hold **carrying the refused mark**: the answer D-049's rule is the whole of.
     /// Until PROPOSED D-087 this counted rejections stamped incarnation 0 instead,
-    /// of which the node sends none — the rule had no site here. Its replicas send
+    /// of which the node's replicas send none — the rule had no site here. They send
     /// the mark on a store of their own, and this is now non-zero.
     // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
     pub refused_rejections: usize,
@@ -591,7 +608,9 @@ pub struct RangeHold {
     /// whose question is what the vote elected.
     // D-119: the hold clauses ask the system ranges too.
     pub votes_granted: usize,
-    /// Snapshot streams opened toward the victim for this range: the wiring's path.
+    /// Snapshot streams opened toward the victim for this range: none for ranges 0 and 1, which
+    /// are filled from the log, and one at least for a user range, which comes back in no other
+    /// way (D-NNN).
     pub streams: usize,
 }
 
@@ -609,6 +628,14 @@ pub struct NodeReport {
     pub cast: Option<NodeCast>,
     /// When the third node was cut off, and when the hold ended.
     pub cut: Option<(Instant, Instant)>,
+    /// How long the scenario waited between the refused node's restart and the cut, at most
+    /// [`SETTLE`].
+    // D-NNN
+    pub settled: Duration,
+    /// The ranges whose refused replica was not back when that wait ended: none, or the seed is a
+    /// setup failure.
+    // D-NNN
+    pub missing: BTreeSet<u64>,
     /// `RaftRefused` of the victim: the setup's own non-vacuity.
     pub refusals: usize,
     /// Whether the cut left ranges on both sides — the keeper's majority of itself
@@ -644,10 +671,11 @@ pub struct NodeReport {
 /// but one fault and an answer per range. Four things change in kind, and none of them
 /// can be said in a single-range world:
 ///
-/// 1. **The refusal is the node's.** The one mark refuses all six replicas and re-seeds
-///    all six, each with a store incarnation of its own drawn from the node's generator
-///    (D-077). `NodeVariant::RefuseOneRangeOnly` refuses one, and this scenario
-///    catches it on every seed.
+/// 1. **The refusal is the node's.** The one mark refuses all six replicas, and all six come
+///    back quarantined, each with a store incarnation of its own drawn from the node's generator
+///    (D-077). The node makes ranges 0 and 1 itself; the user ranges come back through
+///    placeholders, each by a snapshot (D-NNN). `NodeVariant::RefuseOneRangeOnly` refuses one,
+///    and this scenario catches it on every seed.
 /// 2. **The leader is per range.** The ranges need not agree on a leader, so the
 ///    cast is a leader per range, each with its own term, its own commit index at the
 ///    cut and its own check-quorum window on its own clock.
@@ -664,11 +692,9 @@ pub struct NodeReport {
 ///    the keeper alone is no majority. A single range asserts one or the other and never
 ///    both.
 ///
-/// **What this is not.** It is not D-049's two halves. Those are about a *store-less*
-/// refused server, whose rejections are stamped incarnation 0, and about the re-seed
-/// stream whose acknowledgements make them count; the node produces neither, and
-/// [`NodeReport::check`] asserts both absences per seed with the reason and the
-/// trigger that upgrades them.
+/// **What this is not.** It is not D-049's two halves, which cut the third server off while the
+/// stream to a store-less refused server runs or is blocked. A placeholder of the refused node is
+/// store-less and is fed by a stream too, but the cut waits until every replica is back.
 // PROPOSED(D-085): sharded is one fault and four answers, not the scenario four times.
 #[must_use]
 pub fn node_run(
@@ -736,6 +762,8 @@ pub fn node_run(
         node: node_variants,
         cast: None,
         cut: None,
+        settled: Duration::ZERO,
+        missing: BTreeSet::new(),
         refusals: 0,
         both_outcomes: false,
         drifts,
@@ -787,6 +815,8 @@ pub fn node_run(
     // nobody; the cast is taken only once none of them names the victim.
     // D-212: and once each leader may count the refused node, because the cut would leave it
     // nobody else to commit with. A leader of `ReseededCountsAtOnce` counts it at once.
+    // D-NNN: and once each refused replica is back. A user range's comes by a snapshot, and
+    // nothing can be committed through a placeholder.
     let waits = !variants.contains(Variant::ReseededCountsAtOnce);
     let mut fences = Fences::of(victim);
     let mut settled = Duration::ZERO;
@@ -810,15 +840,22 @@ pub fn node_run(
             )
         {
             fences.look(&sim);
-            if !waits
-                || leaders
-                    .iter()
-                    .all(|(&range, &leader)| fences.counts_if_reseeded(range, leader))
+            report.missing = leaders
+                .keys()
+                .copied()
+                .filter(|&range| !fences.is_back(range))
+                .collect();
+            if report.missing.is_empty()
+                && (!waits
+                    || leaders
+                        .iter()
+                        .all(|(&range, &leader)| fences.counts_if_reseeded(range, leader)))
             {
                 break;
             }
         }
     }
+    report.settled = settled;
     if leaders.values().all(|&leader| leader != victim) {
         // The keeper is the node that leads most of what is left, so the ranges it
         // leads — at least two of four on two eligible nodes — are the ones whose
@@ -1006,7 +1043,17 @@ impl NodeReport {
                         // it had sent before is not evidence that it holds anything now.
                         // PROPOSED(D-087): D-049's rule keyed on a refused mark the
                         // answer carries.
-                        hold.sent_fitted = false;
+                        hold.filled = false;
+                    }
+                }
+                // D-NNN: an install made the victim's replica of a user range.
+                TraceEvent::RangeCreated {
+                    range,
+                    cause: RangeCause::Snapshot,
+                    ..
+                } if i > refusal && r.node.is_some_and(|n| u64::from(n.get()) == victim) => {
+                    if let Some(hold) = holds.get_mut(range) {
+                        hold.made_by_an_install += 1;
                     }
                 }
                 // The re-seeded replica's own restatement of the store it built, which
@@ -1113,7 +1160,7 @@ impl NodeReport {
                     //
                     // Read from the refusal on, not from the cut: the re-seed is before
                     // the cut, and a replica that caught up between the two would make
-                    // `sent_fitted` start false inside the hold and hide both counters.
+                    // `filled` start false inside the hold and hide both counters.
                     // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer
                     // carries.
                     if i <= refusal {
@@ -1130,28 +1177,42 @@ impl NodeReport {
                             continue;
                         }
                         let to_leader = server_of(*to) == Some(hold.leader);
-                        match tagged.frame.message {
-                            // Whoever it went to: the question is what this replica
-                            // holds, and holding is not addressed to anyone.
-                            Message::AppendEntriesResponse { success: true, .. } => {
-                                hold.sent_fitted = true;
-                            }
-                            Message::AppendEntriesResponse {
-                                success: false,
-                                refused: true,
-                                ..
-                            } if to_leader => {
-                                hold.marked_after_fitted += usize::from(hold.sent_fitted);
-                            }
-                            Message::AppendEntriesResponse {
-                                success: false,
-                                refused: false,
-                                ..
-                            } if to_leader => {
-                                hold.unmarked_before_fitted +=
-                                    usize::from(hold.reseeded && !hold.sent_fitted);
-                            }
-                            _ => {}
+                        let Message::AppendEntriesResponse {
+                            success,
+                            incarnation,
+                            refused,
+                            reseeded,
+                            ..
+                        } = tagged.frame.message
+                        else {
+                            continue;
+                        };
+                        // Whoever it went to: the question is what this replica
+                        // holds, and holding is not addressed to anyone.
+                        //
+                        // D-NNN: whose answer it is stands on it. A placeholder has no store
+                        // and stamps incarnation 0; the replica that an install made stamps its
+                        // own, and holds the snapshot from its first answer on.
+                        if incarnation != 0 {
+                            hold.answered_from_a_store = true;
+                            hold.filled |= hold.made_by_an_install > 0;
+                        } else if RangeId(hold.range).is_system() || hold.answered_from_a_store {
+                            hold.store_less_answers += 1;
+                        } else {
+                            // A leader of `ReseededCountsAtOnce` is told of no loss.
+                            let told =
+                                reseeded || self.variants.contains(Variant::ReseededCountsAtOnce);
+                            hold.placeholder_answers += 1;
+                            hold.placeholder_without_a_mark +=
+                                usize::from(success || !refused || !told);
+                        }
+                        if success {
+                            hold.filled = true;
+                        } else if to_leader && refused {
+                            hold.marked_after_filled += usize::from(hold.filled);
+                        } else if to_leader {
+                            hold.unmarked_before_filled +=
+                                usize::from(hold.replica_refused && !hold.filled);
                         }
                     }
                 }
@@ -1196,18 +1257,11 @@ impl NodeReport {
                         // old key those were one field, and this reading could not
                         // exist.
                         //
-                        // So the stamp is counted *beside* the mark and not instead
-                        // of it. An arm matching `incarnation: 0` first would read
-                        // the two as one field again — the very thing D-087 undid —
-                        // and would swallow a store-less answer's mark the day the
-                        // node has one to send.
+                        // So the stamp is read *beside* the mark and not instead of it. A
+                        // placeholder's answer that was under way at the cut has the mark and
+                        // no incarnation (D-NNN); what it may say is judged where it is sent.
                         // PROPOSED(D-087): D-049's rule keyed on a refused mark the
                         // answer carries.
-                        if let Message::AppendEntriesResponse { incarnation: 0, .. } =
-                            tagged.frame.message
-                        {
-                            hold.store_less_answers += 1;
-                        }
                         match tagged.frame.message {
                             Message::AppendEntriesResponse {
                                 success: true,
@@ -1224,7 +1278,9 @@ impl NodeReport {
                                 ..
                             } => {
                                 hold.refused_rejections += 1;
-                                hold.answered_incarnations.insert(incarnation);
+                                if incarnation != 0 {
+                                    hold.answered_incarnations.insert(incarnation);
+                                }
                             }
                             Message::AppendEntriesResponse {
                                 success: false,
@@ -1250,16 +1306,20 @@ impl NodeReport {
     /// Asked per seed, and inside it per range, in this order:
     ///
     /// 1. **The setup.** The one `mark_store_lost` refused the node — an absence read
-    ///    off a run that refused nothing is no evidence at all — and every range found
-    ///    a leader that is not the victim before the cut.
+    ///    off a run that refused nothing is no evidence at all — and before the cut every range
+    ///    found a leader that is not the victim, and every refused replica was back.
     /// 2. **The safety checks** of §8 keyed by range, commit by majority, the range
     ///    layer's checks — 7, 9, 10, 16, 17 and 18, folded over the whole trace as every
     ///    other node scenario folds them (issue #140) — and linearizability over the
     ///    trace.
-    /// 3. **The fan-out (D-077).** Every one of the node's six replicas — the four user
-    ///    ranges' and the root's and the meta range's (D-096) — was refused
-    ///    with it and re-seeded, each stamping its answers with a store incarnation of
-    ///    its own, the six of them six different numbers.
+    /// 3. **The fan-out (D-077), and the way back (D-NNN).** Every one of the node's six
+    ///    replicas — the four user ranges' and the root's and the meta range's (D-096) — was
+    ///    refused with it and came back quarantined, each stamping its answers with a store
+    ///    incarnation of its own, the six of them six different numbers. The root's and the meta
+    ///    range's were rebuilt by the re-seed and filled from the log, with no stream and no
+    ///    answer from no store. Each user range's was made once, by the install of a stream. Until
+    ///    then a placeholder answered for it, acknowledged nothing, and said in every answer that
+    ///    nothing of the log is there and that the node lost a store.
     /// 4. **Check quorum, per range, of every range the node hosts.** A range the
     ///    keeper leads keeps its leader through the hold, on answers of the replica the
     ///    refusal re-seeded, and a user range it leads commits an entry of its term past
@@ -1281,29 +1341,24 @@ impl NodeReport {
     ///    same majority; a system range with none is asked nothing about its commit.
     /// 5. **The mark tracks each range's own log, not the node's refusal** (PROPOSED
     ///    D-087), in **both** directions, which is the pair of clauses a single-range
-    ///    world cannot state. No marked rejection of a range was *sent* after that
-    ///    range's replica had already answered it something that fitted — a mark set too
-    ///    widely; and no *unmarked* rejection of a range was sent after that range's
-    ///    replica was re-seeded and before it had sent anything of that range that
-    ///    fitted — a mark set too narrowly, which is what a mark read once per node from
-    ///    one replica and stamped on the other three looks like. Send order for both,
+    ///    world cannot state. No marked rejection of a range was *sent* once that range's
+    ///    replica held something of the log — a mark set too widely; and no *unmarked*
+    ///    rejection of a range was sent after its replica was refused and before anything had
+    ///    landed in it — a mark set too narrowly, which is what a mark read once per node from
+    ///    one replica and stamped on the others looks like. An answer that fitted shows that
+    ///    something landed, and so does any answer of a replica that an install made (D-NNN).
+    ///    Send order for both,
     ///    not delivery: different delays reorder messages, and 32 of the node's 282
     ///    marked rejections at a thousand seeds arrive after a success that was sent
     ///    later. Both read from the refusal on rather than from the cut, because the
     ///    re-seed is before the cut.
-    /// 6. **The one absence D-049's open half still needs, with what keeps it.** No
-    ///    snapshot stream was opened toward the victim and no replica was created by
-    ///    an install: the wiring is in the tree (PR #107, PROPOSED D-083), and what
-    ///    keeps the path unreached here is this scenario's own
-    ///    [`NODE_SNAPSHOT_THRESHOLD`] — the day it is lowered this fails and says so.
-    ///    The *other* absence this clause used to carry — that no answer of the
-    ///    victim's was a refused server's, so no step-down left anything `uncounted` —
-    ///    is gone: PROPOSED D-087 keyed D-049's rule on a refused mark the answer
-    ///    carries rather than on the store-less stamp the node never sends, and the
-    ///    victim's replicas now send the mark. The rule has a site here, so what was
-    ///    asserted absent is asserted **present**, over the sweep, in
-    ///    `sim/tests/node.rs`.
+    /// 6. **Whose streams there are.** No leader compacts of itself under this scenario's
+    ///    [`NODE_SNAPSHOT_THRESHOLD`], so the only replicas that an install makes are the
+    ///    refused node's user ranges', after its refusal. D-049's rule has a site here since
+    ///    PROPOSED D-087 keyed it on a refused mark that the answer carries: the victim's
+    ///    replicas and placeholders send it, which `sim/tests/node.rs` asserts over the sweep.
     // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
+    // D-NNN: the user ranges come back by streams.
     ///
     /// # Errors
     ///
@@ -1329,6 +1384,13 @@ impl NodeReport {
                  restart, so the cut had no keeper to leave a majority with"
             ));
         };
+        if !self.missing.is_empty() {
+            return fail(format!(
+                "setup: the refused node's replicas of {:?} were not back {SETTLE:?} after its \
+                 restart, so the cut came while their streams ran, which is another question",
+                self.missing
+            ));
+        }
         crate::raft_checks(&self.records, SERVERS, self.variants)
             .map_err(|v| format!("seed {seed}: {v}"))?;
         // SHARD.md §8's checks 7, 9, 10, 16, 17 and 18, which D-098 said every node
@@ -1391,53 +1453,70 @@ impl NodeReport {
                     "range {range}: node {victim}'s replica of it was refused and never re-seeded"
                 ));
             }
-            if hold.streams > 0 {
+            // D-NNN: ranges 0 and 1 are the re-seed's and the log's, a user range is a stream's.
+            if RangeId(range).is_system() && hold.streams > 0 {
                 return fail(format!(
                     "range {range}: {} snapshot streams were opened toward refused node {victim}, \
-                     where this scenario's `snapshot_threshold` of {NODE_SNAPSHOT_THRESHOLD} \
-                     keeps every leader from compacting: the threshold has been lowered, so \
-                     D-049's open half can be built here and D-085's and D-087's figures are \
-                     re-measured with it",
+                     whose re-seed made this range and whose leader fills it from the log, since \
+                     this scenario's `snapshot_threshold` of {NODE_SNAPSHOT_THRESHOLD} keeps \
+                     every leader from compacting of itself. If the threshold has been lowered, \
+                     re-measure D-085's and D-087's figures with it",
                     hold.streams
+                ));
+            }
+            if !RangeId(range).is_system() && (hold.streams == 0 || hold.made_by_an_install != 1) {
+                return fail(format!(
+                    "range {range}: refused node {victim} got it back by {} installs of a new \
+                     replica and {} streams, where a user range comes back through a placeholder, \
+                     by one install, and never from configuration or by its log (D-NNN)",
+                    hold.made_by_an_install, hold.streams
                 ));
             }
             if hold.store_less_answers > 0 {
                 return fail(format!(
-                    "range {range}: node {victim} answered leader {} {} times from **no store**, \
-                     stamped incarnation 0, where D-077's node rebuilds every range's store \
-                     before any replica serves. The half of PROPOSED D-085's finding that \
-                     survives D-087 is that the node has no store-less state; if it has one now, \
-                     D-077's re-seed changed shape and both entries must be re-read",
-                    hold.leader, hold.store_less_answers
+                    "range {range}: node {victim} sent {} answers from **no store**, stamped \
+                     incarnation 0, where only a store can answer. The re-seed builds the stores \
+                     of ranges 0 and 1 before the node serves (D-077), and a user range has a \
+                     placeholder only until its replica is made (D-NNN)",
+                    hold.store_less_answers
                 ));
             }
-            if hold.marked_after_fitted > 0 {
+            if hold.placeholder_without_a_mark > 0 {
+                return fail(format!(
+                    "range {range}: {} of the {} answers of node {victim}'s placeholder \
+                     acknowledged something, or did not say both that nothing of the log is there \
+                     and that the node lost a store. Until an install makes the replica and its \
+                     mark, those answers are all that a leader hears of the loss (D-212, D-NNN)",
+                    hold.placeholder_without_a_mark, hold.placeholder_answers
+                ));
+            }
+            if hold.marked_after_filled > 0 {
                 return fail(format!(
                     "range {range}: node {victim} sent leader {} {} rejections carrying the \
-                     refused mark **after** it had sent an answer of this range that fitted. \
-                     The mark says this replica holds nothing of this range's log, and a replica \
-                     that accepted an entry holds something, so the mark is being computed from \
-                     something other than this range's own log — from the node's refusal, most \
-                     likely, which is right for the replicas still behind and wrong for every \
-                     one that has caught up. One group cannot be wrong about this: it has one \
-                     replica, so per node and per replica are the same predicate",
-                    hold.leader, hold.marked_after_fitted
+                     refused mark **after** its replica held something of this range's log, as an \
+                     answer that fitted or the install that made it shows. The mark says that it \
+                     holds nothing, so the mark is being computed from something other than this \
+                     range's own log — from the node's refusal, most likely, which is right for \
+                     the replicas still behind and wrong for every one that has caught up. One \
+                     group cannot be wrong about this: it has one replica, so per node and per \
+                     replica are the same predicate",
+                    hold.leader, hold.marked_after_filled
                 ));
             }
-            if hold.unmarked_before_fitted > 0 {
+            if hold.unmarked_before_filled > 0 {
                 return fail(format!(
                     "range {range}: node {victim} sent leader {} {} rejections of this range \
-                     carrying **no** refused mark, after its re-seed and before it had sent \
-                     anything of this range that fitted. In that window the replica is \
-                     quarantined on a store the re-seed built with nothing of this log in it, \
-                     which is exactly `Raft::refused`, so every rejection in it carries the \
-                     mark. One missing means the mark is being computed from something other \
-                     than this range's own state — read once per **node** and stamped on every \
-                     range, most likely, which is right for whichever replica it was read from \
-                     and wrong for the others. The sweep-wide `refused_rejections > 0` cannot \
-                     see that: most of the marks can go without it reaching zero. One group \
-                     cannot see it at all, having one replica",
-                    hold.leader, hold.unmarked_before_fitted
+                     carrying **no** refused mark, after its replica was refused and before \
+                     anything of this range had landed there. In that window a replica of range 0 \
+                     or 1 is quarantined on a store the re-seed built with nothing of this log in \
+                     it, which is exactly `Raft::refused`, and a user range has a placeholder, so \
+                     every rejection in it carries the mark. One missing means the mark is being \
+                     computed from something other than this range's own state — read once per \
+                     **node** and stamped on every range, most likely, which is right for \
+                     whichever replica it was read from and wrong for the others. The sweep-wide \
+                     `refused_rejections > 0` cannot see that: most of the marks can go without \
+                     it reaching zero. One group cannot see it at all, having one replica",
+                    hold.leader, hold.unmarked_before_filled
                 ));
             }
             // Until PROPOSED D-087 two clauses stood here asserting the *absence*
@@ -1452,8 +1531,8 @@ impl NodeReport {
             let Some(incarnation) = hold.incarnation else {
                 return fail(format!(
                     "range {range}: node {victim}'s re-seeded replica of it restated no store \
-                     incarnation of its own, where every re-seeded replica draws one from the \
-                     node's generator (D-077)"
+                     incarnation of its own, where every replica that comes back draws one from \
+                     the node's generator (D-077)"
                 ));
             };
             if let Some(twin) = incarnations.insert(incarnation, range) {
