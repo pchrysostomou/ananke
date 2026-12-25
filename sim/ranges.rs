@@ -1581,6 +1581,8 @@ pub mod held;
 pub mod left;
 pub mod placeholder;
 pub mod queued;
+// D-NNN
+pub mod waits;
 
 #[cfg(test)]
 mod deposed;

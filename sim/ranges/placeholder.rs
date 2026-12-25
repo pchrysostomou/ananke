@@ -224,7 +224,7 @@ impl Run {
     /// Writes the first key of `range` `times` over. One write is answered once its leader
     /// has applied an entry of its own term and all before it, which a change and a
     /// transfer wait for.
-    fn write(&mut self, range: u64, times: u8) -> Result<(), String> {
+    pub(super) fn write(&mut self, range: u64, times: u8) -> Result<(), String> {
         let key = match self.right {
             Some((right, key)) if right == range => Bytes::from(key),
             _ => Bytes::from(format!("k{}", (range - FIRST_RANGE) * 2)),

@@ -52,6 +52,7 @@ use ananke_sim::ranges::held::{self, Beside, Case, Found};
 use ananke_sim::ranges::left;
 use ananke_sim::ranges::placeholder::{self, Arm, Third, Traffic};
 use ananke_sim::ranges::queued;
+use ananke_sim::ranges::waits::{self, End};
 use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
     VariantOutcome, assert_decided, lease, raft_checks, ranges, seeds, sweep, tally, traced,
@@ -1719,5 +1720,64 @@ fn an_install_loses_the_keys_whose_deletes_run_inside_it() {
     assert!(
         share_of(|f| f.lost > 0) > 0.5 && share_of(|f| f.unread > 0) > 0.05,
         "too few seeds lost a key, or too few clients found one missing: {found:?}"
+    );
+}
+
+/// Runs a change that waits for range 0's word on a joining server until `end`, on the correct
+/// nodes, and prints what the waits came to.
+// D-NNN
+fn wait_until(what: &str, end: End) {
+    let asked = Asked::default();
+    let found = each(seeds(), |seed| {
+        let run = waits::waited(seed, end, RangeVariants::correct())?;
+        asked.add(&run.records);
+        run.check()
+    });
+    asked.print(what);
+    println!(
+        "ranges: {what}: on {} seeds, least and most a seed: {:?} questions while range 0 had no \
+         leader, and the joint entry {:?} ms after its answer; on {} the joiner gave its replica \
+         up before the change was asked again",
+        found.len(),
+        spread(&found, |f| f.asked as u64),
+        spread(&found, |f| f.joint_after.as_millis() as u64),
+        found.iter().filter(|f| f.collected).count(),
+    );
+}
+
+/// A change takes on a server that its leader's own file names, and range 0 loses its leader
+/// before it says where the server is (`waits::waited`). The server catches up and the range
+/// takes a write, but no joint entry goes out, and the leader asks again and again. Once range 0
+/// has a leader it answers. The server then runs one round more, over that write, and the joint
+/// entry and `C_new` carry its address (SHARD.md §7). On every seed.
+// D-NNN
+#[test]
+fn a_change_waits_for_a_joining_servers_address_until_range_zero_has_a_leader() {
+    wait_until("a change that range 0 ends the wait of", End::Answered);
+}
+
+/// The same, and the leader hands the lead over while range 0 has no leader. That ends the wait
+/// and the change with it: nobody asks any more and no joint entry comes, also once range 0 has a
+/// leader. The change is then asked again, of the new leader, and ends with the address. On every
+/// seed.
+// D-NNN
+#[test]
+fn moving_the_lead_ends_a_change_that_waits_for_an_address() {
+    wait_until("a change whose leader hands the lead over", End::LeadMoved);
+}
+
+/// The pair, `LeaderTrustsItsFile`: the leader asks nobody. The joint entry and `C_new` go out
+/// while range 0 has no leader, and neither carries the server's address. On every seed.
+// D-NNN
+#[test]
+fn a_change_waits_for_nothing_where_the_leader_trusts_its_own_file() {
+    let words = each(share(), |seed| {
+        let trusts = RangeVariants::of(&[RangeVariant::LeaderTrustsItsFile]);
+        waits::waited(seed, End::Answered, trusts)?.caught()
+    });
+    println!(
+        "ranges: LeaderTrustsItsFile and a change that waits: on {} seeds: {}",
+        words.len(),
+        words[0]
     );
 }
