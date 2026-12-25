@@ -88,6 +88,7 @@ struct Group {
     placeholder: bool,
     /// The answer of 4 that is lost on its way, by its number in `heard`.
     skips: Option<usize>,
+    newest: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +99,8 @@ struct Heard {
     store: u64,
     store_now: u64,
     marked: bool,
+    /// The store that answers, or the one that a placeholder waits for.
+    tag: u64,
 }
 
 impl Group {
@@ -139,12 +142,13 @@ impl Group {
             heard: Vec::new(),
             placeholder: false,
             skips: None,
+            newest: 0,
         }
     }
 
     fn step(&mut self, id: ServerId, input: Input) -> Vec<Output> {
         if let Input::Message { from, message, .. } = &input {
-            if let Message::AppendEntriesResponse { success, match_index, incarnation, reseeded, .. } = message
+            if let Message::AppendEntriesResponse { success, match_index, incarnation, reseeded, local, .. } = message
                 && (id, *from) == (s(1), s(4))
             {
                 self.heard.push(Heard {
@@ -154,7 +158,13 @@ impl Group {
                     store: *incarnation,
                     store_now: self.incarnation(s(4)),
                     marked: *reseeded,
+                    tag: if *incarnation == 0 { *local } else { *incarnation },
                 });
+                let tag = self.heard.last().expect("just heard").tag;
+                self.newest = self.newest.max(tag);
+                if self.skips == Some(usize::MAX) && tag < self.newest {
+                    return Vec::new();
+                }
                 if self.skips == Some(self.heard.len() - 1) {
                     return Vec::new();
                 }
@@ -169,7 +179,7 @@ impl Group {
                         match_index: 0,
                         hint: 1,
                         echo: 0,
-                        local: 0,
+                        local: self.incarnation(s(4)),
                         incarnation: 0,
                         refused: true,
                         reseeded: true,
@@ -4131,29 +4141,21 @@ fn looser_13b() {
                 };
                 let h = group.heard[n];
                 let before = &group.heard[..n];
-                let next_heard = before.iter().find(|b| b.store > h.store || b.store == 0);
-                let open = next_heard.is_some_and(|b| {
-                    !group.events[..b.at].iter().any(|event| {
-                        matches!(event, TraceEvent::RaftLearnerRound { learner: 4, caught_up: true, .. })
-                    })
-                });
-                let (again, _, _) = world(seed, mode, Some(n));
+                let newer = || before.iter().filter(|b| b.tag > h.store);
+                let (again, _, _) = world(seed, mode, Some(usize::MAX));
                 let cured = fails(&again) == (None, None);
                 let class = format!(
-                    "{what}: rests on a success={} of a {} store, sent before the loss and heard after it={}, \
-                     the next store heard before it={}, its round still open then={}, a mark heard before it={}, \
-                     losses before it={}, passes without that one answer={cured}",
-                    h.success,
-                    if h.store < h.store_now { "LOST" } else { "PRESENT" },
-                    losses.first().is_some_and(|&loss| loss <= h.at) && h.store < h.store_now,
-                    next_heard.is_some(),
-                    open,
-                    before.iter().any(|b| b.marked),
-                    losses.iter().filter(|&&loss| loss <= h.at).count(),
+                    "{what}: rests on a success of the {} store; the next store or its placeholder was heard before={}; \
+                     a mark of that loss was heard before={}; the first answer heard of the next replica had the mark={:?}; \
+                     passes without the late answers of lost stores={cured}",
+                    if h.store < h.store_now { "LOST" } else if h.store > 1 { "NEXT" } else { "FIRST" },
+                    newer().count() > 0,
+                    newer().any(|b| b.marked),
+                    newer().find(|b| b.store > 0).map(|b| b.marked),
                 );
                 let row = tally.entry(class).or_default();
                 row.push(seed);
-                if mode > 0 && row.len() == 1 {
+                if row.len() == 1 {
                     println!("L|13b|{name}|world {seed}, {what} at {at}, losses {losses:?}, heard {:?}", group.heard);
                     if let Some((_, why)) = &commit {
                         println!("L|13b|{name}|world {seed}|{why}");
