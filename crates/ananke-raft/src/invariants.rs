@@ -646,11 +646,22 @@ struct Accepted {
 /// knew of the voter (`RaftProgressReset`, D-042). From then on the earlier stores count for
 /// nothing. If the voter answers that it has no store, no store that has ended counts until the
 /// leader hears one again.
+///
+/// **The strict question.** For all of that the check believes the leader about what it has
+/// heard. A leader that ignores the answer of another store never says that it heard one, and
+/// the lost store goes on counting. So the check asks a second question, and there it believes
+/// nobody: as the joint entry is traced, the new voter's own log holds the round's target. The
+/// two share the round. A correct learner can have lost its log by then, so a scenario in which
+/// one can leaves the second question out ([`Checker::learners_can_lose_their_logs`]).
 // D-164
-// D-216: the log is the learner's under that leader, since the change began.
+// D-216: the log is the learner's under that leader, since the change began. The question of
+// D-164, which is the strict one, is asked beside it.
 #[derive(Default)]
 struct IncomingVoters {
     minimum_ticks: u64,
+    /// Whether the strict question is asked.
+    // D-216
+    asks_own_log: bool,
     /// Per leader.
     // D-216
     changes: BTreeMap<(Group, u64), Accepted>,
@@ -770,10 +781,12 @@ impl IncomingVoters {
         took.is_some_and(|took| took.reach(term) >= target)
     }
 
+    /// `logs` is every replica's log as it is now, and `None` once that view has stopped.
     fn push(
         &mut self,
         traced: Traced<'_>,
         leaders: &BTreeMap<(Group, u64), Term>,
+        logs: Option<&Logs>,
     ) -> Result<(), String> {
         self.follow(traced);
         match traced.event {
@@ -839,6 +852,13 @@ impl IncomingVoters {
                     if !self.reached(*range, *learner, term, target) {
                         return Err(format!(
                             "incoming voters: leader {server} added {learner} to group {range} in term {term} before the learner's log reached its round target {target}"
+                        ));
+                    }
+                    let lost =
+                        logs.is_some_and(|logs| logs.at(*range, *learner, target) == Cell::Absent);
+                    if self.asks_own_log && lost {
+                        return Err(format!(
+                            "incoming voters: leader {server} added {learner} to group {range} in term {term} when the learner's own log no longer held its round target {target}"
                         ));
                     }
                 }
@@ -956,15 +976,40 @@ impl Checker {
     /// Also check SHARD.md §8 rule 13, using the minimum election timeout in
     /// ticks from the servers' configuration. Supply the recording node on
     /// learner rounds so the checker can identify their leader.
+    ///
+    /// The rule asks two questions of a new voter: how far one of its stores had taken the
+    /// leader's log, and whether its own log holds the round's target as the joint entry is
+    /// traced. A scenario leaves out the second one by name
+    /// ([`Self::learners_can_lose_their_logs`]).
     #[must_use]
     pub fn for_membership(servers: usize, minimum_ticks: u64) -> Self {
         Self {
             incoming: Some(IncomingVoters {
                 minimum_ticks,
+                asks_own_log: true,
                 ..IncomingVoters::default()
             }),
             ..Self::new(servers)
         }
+    }
+
+    /// The same checker for a scenario in which a correct learner can lose the log that it had
+    /// answered with, before its leader's joint entry is traced: its node refuses the store or
+    /// removes the replica, or a later leader cuts the log. Rule 13 then does not ask what the
+    /// learner's own log holds at that moment.
+    ///
+    /// What is left believes the leader about the stores that it has heard, so it passes a
+    /// leader that ignores the answer of a new one
+    /// ([`crate::core::Variant::IgnoreIncarnation`]). A scenario calls this only where a correct
+    /// run of it fails without it, and says there how such a learner loses its log.
+    // D-216
+    #[must_use]
+    pub fn learners_can_lose_their_logs(self) -> Self {
+        let incoming = self.incoming.map(|incoming| IncomingVoters {
+            asks_own_log: false,
+            ..incoming
+        });
+        Self { incoming, ..self }
     }
 
     /// The same checker with the commit check as it was before D-212: a server holds an entry
@@ -1018,9 +1063,10 @@ impl Checker {
         let traced = traced.into();
         self.replay(traced);
         self.track_leader(traced.event);
+        let logs = (!self.logs_stopped).then_some(&self.logs);
         if self.verdicts.incoming_voters.is_none()
             && let Some(incoming) = &mut self.incoming
-            && let Err(why) = incoming.push(traced, &self.is_leader)
+            && let Err(why) = incoming.push(traced, &self.is_leader, logs)
         {
             self.verdicts.incoming_voters = Some(why);
         }
@@ -1106,9 +1152,10 @@ impl Checker {
     ///
     /// The first voter that a leader's joint entry took on without a completed catch-up
     /// round, or before one of its stores had taken that leader's log through the round's target
-    /// since the change began.
+    /// since the change began, or when its own log did not hold that target. A checker made for
+    /// [`Self::learners_can_lose_their_logs`] leaves out the last.
     // D-169
-    // D-216: under that leader, since the change began.
+    // D-216: under that leader, since the change began. And the voter's own log beside it.
     pub fn incoming_voters(&self) -> Result<(), String> {
         verdict(&self.verdicts.incoming_voters)
     }
