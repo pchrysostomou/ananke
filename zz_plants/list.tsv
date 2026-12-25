@@ -65,6 +65,7 @@ waits-past-a-later-value	invariants::tests::restated::a_value_above_the_statemen
 18-the-id-waits-too	invariants::tests::restated::the_id_of_a_split_that_waits_is_judged_at_once	mine
 18-an-install-never-names	invariants::tests::restated::an_install_that_is_of_no_traced_split_is_a_second_use_of_the_id	mine
 18-an-install-always-names	-	mine
+18-early-not-noted	-	mine
 18-early-at-the-splits-index	-	mine
 19-keeps-no-gap	-	mine
 19-keeps-no-overlap	-	mine
