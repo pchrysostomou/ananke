@@ -1579,6 +1579,7 @@ pub mod held;
 pub mod left;
 pub mod placeholder;
 pub mod queued;
+pub mod ways;
 
 #[cfg(test)]
 mod deposed;

@@ -1347,8 +1347,7 @@ fn convert(
             range,
             last_index,
             last_term,
-            older,
-            newer,
+            keys,
         } => log(
             "ananke.raft.snapshot-left",
             Some(Json::obj(vec![
@@ -1357,12 +1356,8 @@ fn convert(
                 ("last_index", int(*last_index)),
                 ("last_term", int(*last_term)),
                 (
-                    "older",
-                    Json::Array(older.iter().map(|key| Json::str(&hex(key))).collect()),
-                ),
-                (
-                    "newer",
-                    Json::Array(newer.iter().map(|key| Json::str(&hex(key))).collect()),
+                    "keys",
+                    Json::Array(keys.iter().map(|key| Json::str(&hex(key))).collect()),
                 ),
             ])),
         ),
