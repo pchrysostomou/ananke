@@ -273,7 +273,7 @@
 15	node	0.9	the_range_layers_folds_agree_one_by_one_and_check_17_trips_under_client_ignores_mismatch	6
 15	node	0.6	seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it	5
 15	reseed	0.5	the_shape_reaches_its_situation_and_says_what_it_saw	6
-15	raft	0.3	seed_102_no_longer_reaches_a_lost_state_refusal	6
+15	raft	0.3	seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it	6
 15	raft	0.2	seed_7381_which_the_first_nightly_found_stays_green	6
 15	ranges	0.1	each_range_draws_its_election_timer_from_its_own_stream	6
 15	node	145.4	a_server_that_applies_before_commit_is_caught_on_the_node	3
@@ -322,7 +322,7 @@
 18	install	9.4	a_receiver_silent_while_it_installs_has_its_streams_given_up	6
 18	raft	6.6	the_nightlies_removed_catches_meet_the_sweeps_assertions	6
 18	raft	0.4	seed_5909_passes_under_both_bugs_together_which_is_the_finding	3
-18	raft	0.3	seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing	6
+18	raft	0.3	seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing_as_built	6
 18	ranges	0.2	a_core_that_asks_for_a_snapshot_action_fails_the_run	6
 18	ranges	0.1	no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server	2
 # shard 19: 7667.1 cpu s

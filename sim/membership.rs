@@ -2502,9 +2502,14 @@ mod tests {
     /// and where range 5 is cut, range 4 is still owed the write that it was asked. Seed 1969
     /// has the whole shape again. So has about every third seed after it: 91 of the 300 from
     /// 1969 on.
+    ///
+    /// D-231 serves some reads earlier, which moved seed 1969 off the shape: where range 5 is cut,
+    /// range 4 is still owed a write. The first from 1969 on that has the whole shape is seed 1972
+    /// again. 327 of the 1,000 from 1969 on have it, where 329 did.
     // PROPOSED(D-127)
-    // D-195: from seed 1972. D-166: back to it from seed 1973. D-221: to seed 1969.
-    const SHAPE_SEED: u64 = 1969;
+    // D-195: from seed 1972. D-166: back to it from seed 1973. D-221: to seed 1969. D-231: back
+    // to seed 1972.
+    const SHAPE_SEED: u64 = 1972;
 
     /// Seed 1969, pinned in CLAUDE.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
@@ -2564,9 +2569,9 @@ mod tests {
     /// The run was seed 1969's own until PROPOSED D-127, whose answers to the chunks a node
     /// holds moved its schedule so that no range of it was asked reads before its first write
     /// after the heal any more, and seed 1972's until D-195 moved that one's schedule off the
-    /// shape. Then it was seed 1973's until D-166 and seed 1972's again until D-209 and D-213,
-    /// and it is seed 1969's own once more, the first from 1969 on that carries it
-    /// ([`SHAPE_SEED`]).
+    /// shape. Then it was seed 1973's until D-166, seed 1972's again until D-209 and D-213, and
+    /// seed 1969's own until D-231. It is seed 1972's once more, the first from 1969 on that
+    /// carries it ([`SHAPE_SEED`]).
     ///
     /// On 314ac8f the seed's range 5 was asked for reads and no write after the heal, and
     /// answered every read. On this tree no range of the run is left so (the pin above),
@@ -2599,6 +2604,7 @@ mod tests {
     // D-195: built on seed 1973, since D-195 moved seed 1972 off it.
     // D-166: built on seed 1972 again, since D-166 moved seed 1973 off it and 1972 back.
     // D-221: built on seed 1969 again, since D-209 and D-213 moved seed 1972 off it.
+    // D-231: built on seed 1972 again, since D-231 moved seed 1969 off it.
     #[test]
     fn a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is() {
         let mut report = run_on(Cluster::Node, SHAPE_SEED, Variant::Correct);
@@ -2819,7 +2825,7 @@ mod tests {
             panic!("the last record of the write is its message, not {sent:?}");
         };
         let gone = format!(
-            "seed 1969: server {} is gone: at {:?}, after the last heal at {heal:?}, a message \
+            "seed {SHAPE_SEED}: server {} is gone: at {:?}, after the last heal at {heal:?}, a message \
              found no socket at its address, and this scenario stops no server",
             server_of(to).expect("the write went to a server"),
             sent.at
