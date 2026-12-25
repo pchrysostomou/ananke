@@ -326,7 +326,7 @@
 18	raft	0.3	seed_102_no_longer_reaches_a_lost_state_refusal	6
 18	ranges	0.2	a_core_that_asks_for_a_snapshot_action_fails_the_run	6
 18	wal	0.1	same_seed_gives_byte_identical_trace	6
-# shard 19: 6524.8 cpu s
+# shard 19: 6569.2 cpu s
 19	raft	2150.7	a_leader_that_shares_one_snapshot_directory_and_streams_one_follower_at_a_time_is_caught	2
 19	raft	1843.6	a_server_that_resets_its_timer_on_any_message_is_caught	4
 19	ranges	850.8	a_node_that_steps_a_core_while_its_persist_is_outstanding_is_caught	6
@@ -339,6 +339,7 @@
 19	lease	113.7	a_server_that_stood_still_and_counts_old_ticks_is_caught	2
 19	ranges	82.0	voters_that_joined_lead_a_right_half_that_alone_names_both	5
 19	collection	44.4	a_success_of_a_collected_replica_ends_no_round_of_the_new_one	5
+19	collection	44.4	a_verdict_beside_the_readd_window_asks_what_waits_at_the_runs_end	5
 19	node	1.5	seed_189_under_a_shared_snapshot_dir_fails_the_per_range_answer_through_a_half_alone	6
 19	raft	0.8	seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the_variant	6
 19	shard	0.6	seed_992_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so	6
