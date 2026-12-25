@@ -501,6 +501,52 @@ fn an_installed_answer_ends_the_stream_whichever_take_it_names() {
     assert_eq!(ended, [true; 3]);
 }
 
+/// Every other answer that names another take is about another stream, and the leader does
+/// nothing at it: it sends no chunk, counts nothing, waits no longer, and does not end its
+/// stream. `Overlaps` would end it: the leader would let the follower wait for a minimum
+/// election timeout, and begin again from the first byte. Naming the stream's own take it does.
+// D-NNN: a stream is known by its take as well.
+#[test]
+fn no_refusal_of_another_take_moves_or_ends_a_stream() {
+    /// What the leader counts for its stream, when it sends again, and how far it has come.
+    fn stands<E: Environment>(
+        leader: &Task<E>,
+    ) -> Option<(Counted, ananke_env::Instant, (usize, u64))> {
+        let out = leader.sending.get(&(R2, FOLLOWER))?;
+        Some((out.counted, out.deadline, out.furthest))
+    }
+    let (seen, _) = on_a_node(|env| async move {
+        let (mut leader, from, raft, sent) =
+            task_at(&env, small_tables(LEADER_DIR), 7100, R2, &[range()]).await;
+        fill(&from, 1).await;
+        take(&env, &from, LEADER_DIR, TAKES[1]).await;
+        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+        arriving(&env, &sent).await;
+        let mut seen = Vec::new();
+        for number in TAKES {
+            let named = (AT.0, AT.1, take_mark(number));
+            for answer in [
+                snapshot::ack(AT.1, named, Bytes::new(), 0),
+                snapshot::start_over(AT.1, named),
+                snapshot::waiting(AT.1, named),
+                snapshot::overlaps(AT.1, named),
+            ] {
+                let was = stands(&leader);
+                leader.response(R2, FOLLOWER, answer).await;
+                let moved = stands(&leader) != was
+                    || !arriving(&env, &sent).await.is_empty()
+                    || !leader.overlapped.is_empty()
+                    || !raft.is_empty();
+                seen.push((moved, leader.sending.contains_key(&(R2, FOLLOWER))));
+            }
+        }
+        seen
+    });
+    // The older take's four answers, and then the four of the take that is streamed.
+    let own = [(true, true), (true, true), (true, true), (true, false)];
+    assert_eq!(seen, [[(false, true); 4], own].concat());
+}
+
 /// A node that starts anew is sent the chunk that is owed to it, from the middle of a file. What
 /// came before that chunk is gone with the assembly. The node says so at once, and stages
 /// nothing until the stream begins again.
@@ -555,7 +601,9 @@ fn first_of(term: Term, take: u64, file: &'static str) -> Message {
 
 /// A file of an older stream lies in the staging directory, in each of the ways in which the
 /// task does not hold that stream any more. The next assembly begins with its own file alone,
-/// and it does not begin at all while a file stays.
+/// and it does not begin at all while a file stays. So it is as well where the chunk that
+/// begins it is its stream's last one: a node that starts anew at the end of a stream is sent
+/// that chunk, and the install then waits for the `raft` task beside whatever lies there.
 // D-NNN: an assembly begins with an empty directory.
 #[test]
 fn no_assembly_begins_beside_a_file_of_an_older_stream() {
@@ -566,8 +614,8 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
         "nobody listed the directory",
         "cannot be emptied",
     ];
-    for way in ways {
-        let ((more, names), _) = on_a_node(move |env| async move {
+    for (way, last) in ways.iter().flat_map(|way| [(*way, false), (*way, true)]) {
+        let ((begun, names), _) = on_a_node(move |env| async move {
             let held = [range()];
             let (mut receiver, to, _local, mut answered) = task_on(&env, R2, &held).await;
             // One slot, and a second sender beside the first.
@@ -607,7 +655,10 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
                 }
             }
             arriving(&env, &answered).await;
-            let newer = first_of(4, TAKES[1], "000002.sst");
+            let mut newer = first_of(4, TAKES[1], "000002.sst");
+            if let Message::InstallSnapshot { done, .. } = &mut newer {
+                *done = last;
+            }
             receiver.chunk(R2, FOLLOWER, newer).await;
             let more = arriving(&env, &answered).await.iter().any(|answer| {
                 matches!(
