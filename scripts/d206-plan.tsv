@@ -1,0 +1,4 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	ranges	a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	ranges	a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges	1000	100
