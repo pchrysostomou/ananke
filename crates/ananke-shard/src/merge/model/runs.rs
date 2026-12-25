@@ -224,7 +224,7 @@ fn the_variants_are_found() {
         Harm::LostWrites,
     );
     shows(
-        one_merge(),
+        one_merge([1, 0, 0, 0, 0]),
         Rule::HigherGeneration,
         Harm::GenerationNotAbove,
     );
