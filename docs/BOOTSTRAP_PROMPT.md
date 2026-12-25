@@ -161,7 +161,9 @@ repaired by the batch's one audit.
 **2026-12-23, Stage D, checks for runs with moves and removals (D-216, D-217).**
 Check 13 asks two questions. The strict one is the one that it had: the new voter's
 own log holds the round's target as the joint entry is traced. A scenario leaves it
-out by name if a correct run fails it, and none does so far. The new one asks what the
+out by name if a correct run fails it. One does so far, the walks of
+`sim/returning.rs` whose leaders stand still: 6 of 450,000 fail it. What a scenario
+no longer sees without it is #386's to name. The new one asks what the
 voter's log took from its leader since the leader accepted the change. A cut under a
 later term, or the replica's removal, does not fail it, and an answer from before the
 change does not pass it. What a store took that is gone since counts until the leader

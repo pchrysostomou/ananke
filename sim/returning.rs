@@ -38,6 +38,10 @@
 //! which of them its leader has heard. So the harness records what a node's trace says of it: a
 //! crash, all that a start states, and what an install states of the replica that it fills. These
 //! are records and no steps. No schedule goes another way for them.
+//!
+//! Check 13 asks for the voter's own log too, which is its strict question. The walks whose
+//! leaders stand still leave that one out ([`walk_with_leaders_that_stand_still`]), because a
+//! correct learner can lose its log there. Every other schedule asks it.
 // D-211
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -267,6 +271,10 @@ struct Group {
     numbers: u64,
     /// A server whose replica was just made again.
     back: Option<ServerId>,
+    /// Whether leaders stand still in this schedule on a learner's answer. Check 13 then leaves
+    /// out its strict question.
+    // D-216
+    leaders_stand_still: bool,
     /// The leader that stands still, where one does.
     still: Option<Still>,
     trace: Vec<TraceRecord>,
@@ -296,6 +304,7 @@ impl Group {
             slept: BTreeMap::new(),
             numbers: 1,
             back: None,
+            leaders_stand_still: false,
             still: None,
             trace: Vec::new(),
             counted: Counted::default(),
@@ -1036,10 +1045,20 @@ impl Group {
         invariants::all(crate::traced(&self.trace)).err()
     }
 
-    /// Check 13 over the trace: its violation, and how often it had a log to compare.
+    /// Check 13 over the trace: its violation, and how often it had a log to compare. Every
+    /// schedule of this file is judged here.
     // D-216
     fn thirteen(&self) -> (Option<String>, IncomingJudged) {
         let mut checker = Checker::for_membership(self.first.len(), self.config.election_ticks.0);
+        if self.leaders_stand_still {
+            // The true answer of a learner is on its way while its leader stands still. A later
+            // leader leads meanwhile. The learner's node hears that it is out and removes the
+            // replica, and that leader's checkpoint makes it another one, whose log begins below
+            // the target. The first leader goes on, hears the answer and names the learner. That
+            // is right, and the strict question fails it: 6 of 450,000 such walks, of which the
+            // tests below have one.
+            checker = checker.learners_can_lose_their_logs();
+        }
         checker.extend(crate::traced(&self.trace));
         (checker.incoming_voters().err(), checker.incoming_judged())
     }
@@ -1473,7 +1492,8 @@ pub fn walk(seed: u64, rules: Rules) -> Ended {
 }
 
 /// The same, where a leader stands still now and then as a learner's answer is on its way to it.
-/// It hears the answer first when it goes on, and may have been deposed for long by then.
+/// It hears the answer first when it goes on, and may have been deposed for long by then. The
+/// learner can have lost its log since, so check 13 leaves out its strict question here.
 // D-216
 #[must_use]
 pub fn walk_with_leaders_that_stand_still(seed: u64, rules: Rules) -> Ended {
@@ -1481,12 +1501,23 @@ pub fn walk_with_leaders_that_stand_still(seed: u64, rules: Rules) -> Ended {
 }
 
 fn walked(seed: u64, rules: Rules, stand_still: bool) -> Ended {
+    let mut group = played(seed, rules, stand_still);
+    let mut stuck = None;
+    if seed.is_multiple_of(5) && group.broken().is_none() {
+        stuck = group.heal().err();
+    }
+    group.ended(stuck)
+}
+
+/// The group of a walk after its last draw.
+fn played(seed: u64, rules: Rules, stand_still: bool) -> Group {
     let mut draw = Draw::new(seed);
     let first = 3 + draw.below(3);
     // Some leaders take a checkpoint at every turn, and some keep an old one for long.
     let upto = [8, 80][draw.below(2) as usize];
     let threshold = 2 + draw.below(upto);
     let mut group = Group::new(draw, rules, SERVERS, first, threshold);
+    group.leaders_stand_still = stand_still;
     for _ in 0..STEPS {
         if stand_still && group.stands_still() {
             continue;
@@ -1494,11 +1525,7 @@ fn walked(seed: u64, rules: Rules, stand_still: bool) -> Ended {
         group.walk();
         group.keeps_still();
     }
-    let mut stuck = None;
-    if seed.is_multiple_of(5) && group.broken().is_none() {
-        stuck = group.heal().err();
-    }
-    group.ended(stuck)
+    group
 }
 
 /// How a server comes back to a state from before its removal, in [`claimed`].
@@ -1805,4 +1832,264 @@ pub fn suspended(seed: u64, rules: Rules) -> Result<Claimed, &'static str> {
         led_without,
         ended: group.ended(stuck),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! Which walks leave out the strict question of check 13, by one that has to, and which ask it
+    //! (D-216).
+
+    use super::*;
+
+    /// The first record after `after` that is a `what`. How a walk goes is a chain of these.
+    fn next(
+        trace: &[TraceRecord],
+        what: &str,
+        after: usize,
+        is: impl Fn(u64, &TraceEvent) -> bool,
+    ) -> usize {
+        let rest = trace.iter().enumerate().skip(after + 1);
+        rest.filter_map(|(at, record)| Some((at, u64::from(record.node?.get()), &record.event)))
+            .find(|(_, node, event)| is(*node, event))
+            .unwrap_or_else(|| panic!("no {what} after record {after}"))
+            .0
+    }
+
+    /// Walk 44 239 with leaders that stand still, and it is right. Leader 5 of term 16 takes
+    /// server 3 on and feeds it a checkpoint through 51, the target of its round. It stands still
+    /// while 3's true answer is on its way. Server 4 leads term 17 meanwhile and tells 3 that it is
+    /// out, so node 3 removes the replica. A checkpoint makes it another one, whose log begins at
+    /// 46. Leader 5 goes on, hears the answer of the first replica and names 3.
+    ///
+    /// The strict question of check 13 alone fails that joint entry, and this kind of walk does not
+    /// ask it.
+    // D-216
+    #[test]
+    fn a_learner_that_lost_its_log_while_its_leader_stood_still_fails_the_strict_question_alone() {
+        const WALK: u64 = 44_239;
+        let own = walk_with_leaders_that_stand_still(WALK, Rules::CORRECT);
+        assert_eq!(own.broken, None);
+        assert_eq!(own.returned_wrongly, None);
+
+        // The same trace, judged as a walk whose leaders do not stand still.
+        let mut group = played(WALK, Rules::CORRECT, true);
+        group.leaders_stand_still = false;
+        let named = "incoming voters: leader 5 added 3 to group 2 in term 16 when the learner's \
+                     own log no longer held its round target 51";
+        assert_eq!(group.thirteen().0.as_deref(), Some(named));
+
+        // How it goes. Each record is the first of its kind after the one before.
+        let trace = &group.trace;
+        let next = |what: &str, after: usize, is: &dyn Fn(u64, &TraceEvent) -> bool| {
+            next(trace, what, after, is)
+        };
+        let accepted = next("change", 0, &|node, event| {
+            let TraceEvent::RaftChangeAccepted { voters, term, .. } = event else {
+                return false;
+            };
+            (node, *term) == (5, 16) && voters.contains(&3)
+        });
+        // What node 3 has of the group begins at a checkpoint: its last entry, and the replica.
+        let replica = |floor: Index, number: u64| {
+            move |node: u64, event: &TraceEvent| {
+                let TraceEvent::RangeCreated {
+                    floor_index,
+                    incarnation,
+                    ..
+                } = event
+                else {
+                    return false;
+                };
+                (node, *floor_index, *incarnation) == (3, floor, number)
+            }
+        };
+        let took = next("replica at the target", accepted, &replica(51, 30));
+        let removed = next("removal", took, &|node, event| {
+            let TraceEvent::RangeRemoved {
+                cause, incarnation, ..
+            } = event
+            else {
+                return false;
+            };
+            (node, *incarnation) == (3, 30) && *cause == RangeRemovedCause::Collected
+        });
+        let made = next("replica below the target", removed, &replica(46, 34));
+        // The answer names the replica that gave it, which is gone. So it was sent before.
+        let heard = next("answer of the first replica", made, &|node, event| {
+            let TraceEvent::RaftMatchStarted {
+                follower,
+                incarnation,
+                matched,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            (node, *follower, *incarnation, *matched) == (5, 3, 30, 51)
+        });
+        let ended = next("round", heard, &|node, event| {
+            let TraceEvent::RaftLearnerRound {
+                learner,
+                to_index,
+                caught_up,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            (node, *learner, *to_index, *caught_up) == (5, 3, 51, true)
+        });
+        next("joint entry", ended, &|node, event| {
+            let TraceEvent::RaftConfig {
+                index,
+                joint,
+                old,
+                new,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            (node, *index, *joint) == (5, 52, true) && !old.contains(&3) && new.contains(&3)
+        });
+        // Leader 5 stood still all the while.
+        let by_5 = |record: &TraceRecord| record.node == Some(NodeId::new(5));
+        assert!(!trace[took..=made].iter().any(by_5));
+    }
+
+    /// Walk 655 with any checkpoint let in. Its leaders do not stand still, and the strict question
+    /// of check 13 alone fails it. So a walk of this kind asks that question.
+    ///
+    /// The learner's own log holds the target here, whatever the question says: the checks had
+    /// stopped reading the logs. Server 1 takes a checkpoint from before its removal and leads term
+    /// 3 without entries that term 2 had committed. Server 2 gives those up for the new leader's,
+    /// and takes a checkpoint at 10, in term 3. Server 6 has one at 10 in term 2. The checks read
+    /// no log after two checkpoints that disagree. Leader 5 then takes server 2 on and feeds it
+    /// the target, 12, which the question does not find.
+    ///
+    /// Of 700,000 walks of this kind with this rule 17 fail the strict question alone. In 16 of them
+    /// the learner's log holds the target, and in one (885,718) it was lost.
+    // D-216
+    #[test]
+    fn a_walk_whose_leaders_do_not_stand_still_asks_the_strict_question() {
+        const WALK: u64 = 655;
+        let any_checkpoint = Rules {
+            generation: false,
+            ..Rules::CORRECT
+        };
+        let mut group = played(WALK, any_checkpoint, false);
+        let named = "incoming voters: leader 5 added 2 to group 2 in term 4 when the learner's \
+                     own log no longer held its round target 12";
+        assert_eq!(group.thirteen().0.as_deref(), Some(named));
+        // The new question passes the same trace.
+        group.leaders_stand_still = true;
+        assert_eq!(group.thirteen().0, None);
+
+        let trace = &group.trace;
+        let next = |what: &str, after: usize, is: &dyn Fn(u64, &TraceEvent) -> bool| {
+            next(trace, what, after, is)
+        };
+        let removed = next("removal", 0, &|node, event| {
+            let TraceEvent::RangeRemoved {
+                kept: Some(kept), ..
+            } = event
+            else {
+                return false;
+            };
+            (node, kept.excluded_at) == (1, 2)
+        });
+        let back = next("replica from before it", removed, &|node, event| {
+            let TraceEvent::RangeCreated {
+                generation,
+                floor_index,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            (node, *generation, *floor_index) == (1, 1, 4)
+        });
+        let led = next("leader without the entries", back, &|_, event| {
+            let TraceEvent::RaftLeader {
+                server,
+                term,
+                last_index,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            (*server, *term, *last_index) == (1, 3, 4)
+        });
+        let stopped = next("checkpoint that disagrees", led, &|_, event| {
+            let TraceEvent::RaftSnapshot {
+                server,
+                last_index,
+                last_term,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            (*server, *last_index, *last_term) == (2, 10, 3)
+        });
+        // It is the first one that does, so the checks read the logs up to here.
+        let disagree = "log matching: server 2's snapshot at index 10 of group 2 has term 3 but \
+                        server 6's snapshot there has term 2";
+        let until = |end: usize| invariants::log_matching(crate::traced(&trace[..end]));
+        assert_eq!(until(stopped), Ok(()));
+        assert_eq!(until(stopped + 1), Err(disagree.to_string()));
+
+        let accepted = next("change", stopped, &|node, event| {
+            let TraceEvent::RaftChangeAccepted { voters, term, .. } = event else {
+                return false;
+            };
+            (node, *term) == (5, 4) && voters.contains(&2)
+        });
+        let took = next("target in the learner's log", accepted, &|_, event| {
+            let TraceEvent::RaftAppend {
+                server,
+                index,
+                entry_term,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            (*server, *index, *entry_term) == (2, 12, 4)
+        });
+        let ended = next("round", took, &|node, event| {
+            let TraceEvent::RaftLearnerRound {
+                learner,
+                to_index,
+                caught_up,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            (node, *learner, *to_index, *caught_up) == (5, 2, 12, true)
+        });
+        let joint = next("joint entry", ended, &|node, event| {
+            let TraceEvent::RaftConfig {
+                index,
+                joint,
+                old,
+                new,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            (node, *index, *joint) == (5, 15, true) && !old.contains(&2) && new.contains(&2)
+        });
+        // Nothing has taken the target from the learner's log by then.
+        for record in &trace[took..=joint] {
+            let adds = matches!(
+                record.event,
+                TraceEvent::RaftAppend { .. } | TraceEvent::RaftCommit { .. }
+            );
+            assert!(adds || record.node != Some(NodeId::new(2)), "{record:?}");
+        }
+    }
 }

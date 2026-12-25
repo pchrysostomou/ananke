@@ -37549,17 +37549,29 @@ replica, or a later leader cuts the log, as on seed 822. In the same worlds with
 the servers lose their stores at random too, and there the strict question names 1,645 that the new
 one passes.
 
-No scenario of this tree leaves it out, because no correct run here fails it. Two runs asked both
-questions everywhere: the gate's tests at 20 seeds
+**One scenario leaves it out: the walks of D-211 whose leaders stand still** (`sim/returning.rs`). A
+learner's true answer is on its way there while its leader stands still. A later leader leads
+meanwhile. The learner's node hears that it is out and removes the replica, and that leader's
+checkpoint makes it another one, whose log begins below the target. The first leader goes on, hears
+the answer and names the learner. Of 450,000 such walks 6 fail, each by the strict question alone
+([51787591238](https://github.com/pchrysostomou/ananke/actions/runs/51787591238)). Of 850,000 walks
+whose leaders do not stand still none fails, so those keep the question (the same run and
+[51790858142](https://github.com/pchrysostomou/ananke/actions/runs/51790858142)). That is a
+measurement and no proof, since a server can stand still for a while in them too. The nightly tier
+makes 100,000 walks of each kind, and walk 44,239 is one of the 6. `returning` came with D-211 and is
+not on `main`, so nothing that `main` asks is lost.
+
+No other scenario leaves it out. Two runs asked both questions everywhere: the gate's tests at 20 seeds
 ([51783308357](https://github.com/pchrysostomou/ananke/actions/runs/51783308357)) and the premerge
 tier at 1,000 ([51783323466](https://github.com/pchrysostomou/ananke/actions/runs/51783323466)).
 Six tests failed in each, all of them this entry's own traces of a learner that had lost its log.
-Those tests say now what each question answers.
+Those tests say now what each question answers. Neither tier makes one of the 6 walks.
 
 **What stays open.** Where a scenario leaves the strict question out, a leader that ignores the answer
 of a new store passes. A clause that goes by the answers that reached the leader, and not by the
-leader's word, would name it. It is for the change that lets sweeps draw moves, the first that can
-need the name.
+leader's word, would name it
+([#386](https://github.com/pchrysostomou/ananke/issues/386)). It is for the change that lets sweeps
+draw moves, which can need the name in a sweep.
 
 The rest of this section is about the new question.
 
@@ -38051,6 +38063,17 @@ creations on another node and of another range, which end no removal, are among 
   walks of each kind none fails. The check compared 525,195 voters in the first and 507,175 in the
   second, and in 110 walks of the second one of them had gone on to a later term
   ([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822)).
+- `a_learner_that_lost_its_log_while_its_leader_stood_still_fails_the_strict_question_alone`
+  (`sim/returning.rs`) is walk 44,239, one of the 6 of section 1. Its own verdict passes. The same
+  trace judged as another walk fails, by the strict question alone, and the test follows its way
+  record by record.
+- `a_walk_whose_leaders_do_not_stand_still_asks_the_strict_question` (the same file) is walk 655 with
+  any checkpoint let in. The strict question alone fails it, though the learner's log holds the
+  target. The checks read no log after two snapshots that disagree, which this rule leads to, and the
+  learner takes the target later. So the test shows that these walks ask the question, and not that
+  it is right there. Of 700,000 such walks 17 fail the strict question alone. In one of them, 885,718,
+  the learner had lost its log ([51789837717](https://github.com/pchrysostomou/ananke/actions/runs/51789837717)
+  and [51793866986](https://github.com/pchrysostomou/ananke/actions/runs/51793866986)).
 - The harness of the walks states what a node states: a crash, the whole of a start, and what an
   install leaves. No walk goes another way for it. The steps of 100,000 walks, and of 100,000 with any
   checkpoint let in, have the digests that they had before ([51639124993](https://github.com/pchrysostomou/ananke/actions/runs/51639124993)).
@@ -38059,11 +38082,13 @@ creations on another node and of another range, which end no removal, are among 
   are, and 39 if all of it is ([51643169746](https://github.com/pchrysostomou/ananke/actions/runs/51643169746)).
   What an install states changes no verdict there. It is stated because a node does so.
 - `a_leader_from_before_the_noop_is_caught_by_check_13_on_random_schedules` has the leader from
-  before D-196 in these walks. The check fails 35 of 100,000, and 13 of 100,000 where leaders stand
-  still. Half of the test's walks are of each kind, so one seed of about 400 shows it, and the
-  nightly alone asserts it. The leader from before D-212 is caught on none of 100,000 walks, and on
-  one of 100,000 where leaders stand still
-  ([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822) has all four). No tier can
+  before D-196 in these walks. The new question fails 34 of 100,000, and 13 of 100,000 where leaders
+  stand still. Half of the test's walks are of each kind, so 26 of its 100,000 at the nightly's
+  count fail. They were 28 while the strict question was asked where leaders stand still too
+  ([51789837717](https://github.com/pchrysostomou/ananke/actions/runs/51789837717)). That is one seed of
+  about 400, and the nightly alone asserts it. The leader from before D-212 is caught on none of
+  100,000 walks, and on one of 100,000 where leaders stand still
+  ([51643149822](https://github.com/pchrysostomou/ananke/actions/runs/51643149822)). No tier can
   assert that, so `a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13` stays its test.
   In that one walk (45,032) a leader takes on two servers. The first one's round has ended when the
   next leader has its replica removed. The old leader hears that the server has no store, goes on, and
