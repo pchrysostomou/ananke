@@ -695,7 +695,7 @@ fn spawn_peer(sim: &Sim, node: NodeId, id: u8, chunks: Arc<AtomicUsize>, answers
                     if !answers {
                         continue;
                     }
-                    let another = (last_index, last_term, take + 1);
+                    let another = (last_index, last_term, take + 1, 0);
                     snapshot::ack(term, another, Bytes::new(), 0)
                 }
                 _ => continue,

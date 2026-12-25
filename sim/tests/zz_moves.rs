@@ -160,7 +160,7 @@ fn cost(records: &[TraceRecord], node: bool) -> (usize, usize, usize, usize, u12
     for ((from, to, range, _, index, term, take), at) in &first {
         let end = done.get(&(from.clone(), to.clone(), *range, *index, *term, *take)).and_then(|all| all.iter().find(|end| *end >= at));
         match end {
-            Some(end) => longest = longest.max(end.saturating_duration_since(*at).as_micros()),
+            Some(end) => longest = longest.max(end.duration_since(*at).as_micros()),
             None => open += 1,
         }
     }
