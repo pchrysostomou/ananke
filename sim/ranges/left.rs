@@ -1,10 +1,10 @@
 //! A split that a node's log brings it once the node has left the right half (SHARD.md §5;
 //! D-211).
 //!
-//! It begins as the runs of [`super::held`] do. A node loses its store. Range P comes back to it
-//! by P's log from the first entry, and P's leader is cut off from it meanwhile. The leader of
-//! P's right half R reaches it first and has it install R. Here R then leaves the node, which
-//! deletes its replica and keeps a mark of R. Only now does P's log bring the split.
+//! It begins as the runs of [`super::held`] do. A node loses its store. P's leader is cut off from
+//! it meanwhile. The leader of P's right half R reaches it first and has it install R. Here R then
+//! leaves the node, which deletes its replica and keeps a mark of R. Only now does P come back,
+//! and P's log brings the split ([`Back`]).
 //!
 //! The node has made that mark since it started, in its `snapshot` task, and the split's apply
 //! runs in another. It has to see the mark all the same, and makes no R. R's range then takes the
@@ -41,6 +41,22 @@ const SETTLE: Duration = Duration::from_millis(500);
 const TRANSFER: Duration = Duration::from_millis(100);
 const TRANSFERS: u64 = 40;
 
+/// How often P's leader takes a snapshot in [`Back::Snapshot`]'s runs. Once before the split, and
+/// after it P's log grows by less than this.
+// D-225
+const TAKEN_AT: u64 = 16;
+
+/// How P comes back to the node.
+// D-225
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Back {
+    /// The correct node: by a snapshot that P's leader took before the split. P's log goes on
+    /// from there.
+    Snapshot,
+    /// The node before D-225, as in [`super::held`]: by its log from the first entry.
+    Log,
+}
+
 /// One run of [`split_after`].
 #[derive(Clone, Debug)]
 pub struct Left {
@@ -62,7 +78,8 @@ pub struct Left {
     pub made: usize,
 }
 
-/// The split after its right half was left, for `seed`, every node under `range`.
+/// The split after its right half was left, for `seed`, every node under `range`, where P comes
+/// back as `back` says.
 ///
 /// P's leader is cut off from the node from its loss until the node has deleted the right half.
 /// Another node leads all that the node needs meanwhile: the right half, and the root and the
@@ -72,9 +89,18 @@ pub struct Left {
 /// # Errors
 ///
 /// What of this did not come about, with the seed.
-pub fn split_after(seed: u64, range: RangeVariants) -> Result<Left, String> {
-    let mut run = Run::of(seed, JOINER, |config| config.range_variants = range)?;
+pub fn split_after(seed: u64, range: RangeVariants, back: Back) -> Result<Left, String> {
+    let mut run = Run::of(seed, JOINER, |config| {
+        config.range_variants = range;
+        match back {
+            Back::Snapshot => config.raft.snapshot_threshold = TAKEN_AT,
+            Back::Log => config.node = super::held::replays(),
+        }
+    })?;
     let first = raft::leader_of_range(&run.cluster.sim, PARENT);
+    if back == Back::Snapshot {
+        takes_a_snapshot(&mut run, first)?;
+    }
     let second = first % NODES + 1;
     let node = (1..=NODES).sum::<u64>() - first - second;
     let configured = [1, 2, 3];
@@ -138,6 +164,30 @@ pub fn split_after(seed: u64, range: RangeVariants) -> Result<Left, String> {
         applied,
         made,
     })
+}
+
+/// Writes to P until `leader` has taken a snapshot of it.
+// D-225
+fn takes_a_snapshot(run: &mut Run, leader: u64) -> Result<(), String> {
+    let taken = |record: &TraceRecord| {
+        on(record, leader)
+            && matches!(
+                record.event,
+                TraceEvent::RaftSnapshot {
+                    range: PARENT,
+                    taken: true,
+                    ..
+                }
+            )
+    };
+    for _ in 0..2 * TAKEN_AT {
+        if run.sim().trace_from(0).iter().any(taken) {
+            return Ok(());
+        }
+        let (key, value) = (Bytes::from("k0"), Bytes::from("k0"));
+        run.done(PARENT, Command::Put { key, value })?;
+    }
+    run.not_built("the parent's leader took no snapshot before the split")
 }
 
 /// Has `server` lead the root range and the meta range. They hold no key that [`Run::lead`]

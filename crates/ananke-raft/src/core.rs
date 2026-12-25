@@ -279,6 +279,13 @@ pub enum Variant {
     /// it, and a new group has none to send, so nothing is committed any more (#374).
     // D-215: a leader takes nothing from an answer to an append of an earlier term.
     AnswerToAnEarlierTermCounts,
+    /// A snapshot stream does not say which take it is of, in its chunks or in the answers
+    /// to them: the server before D-226. A receiver that holds a part of one take goes on
+    /// with the files of the next at the same index and term. Where the next has no file
+    /// of the name that the receiver is at, the stream never ends; where one name stands
+    /// for two contents, the receiver can install a store that lacks keys.
+    // D-226: a stream is known by its take as well.
+    StreamOfNoTake,
     /// A leader takes a rejection for the answer that confirms a read, and does not serve the
     /// reads that it has just confirmed: the core as built before D-NNN. They wait for the next
     /// success, for an entry to be applied, or for a later read under a lease. Where one server
@@ -340,6 +347,7 @@ impl Variant {
         Variant::SilentServerKeepsItsLeader,
         Variant::LateTicksAfterMessages,
         Variant::AnswerToAnEarlierTermCounts,
+        Variant::StreamOfNoTake,
         Variant::ConfirmedReadWaitsForSuccess,
         Variant::JointEntryBesideAnOpenFence,
         Variant::LostStoreEndsTheOpenRound,
@@ -385,6 +393,7 @@ impl Variant {
             Variant::SilentServerKeepsItsLeader => 1 << 30,
             Variant::LateTicksAfterMessages => 1 << 31,
             Variant::AnswerToAnEarlierTermCounts => 1 << 32,
+            Variant::StreamOfNoTake => 1 << 33,
             Variant::ConfirmedReadWaitsForSuccess => 1 << 34,
             Variant::JointEntryBesideAnOpenFence => 1 << 35,
             Variant::LostStoreEndsTheOpenRound => 1 << 36,
