@@ -42977,4 +42977,117 @@ No older entry changes.
 
 ---
 
+## D-NNN — How a merge is checked where a crash has cut a record: a freeze, its two ends, and a change of voters (SHARD.md §8, checks 12 and 22 and the bound on a frozen range; Stage E; after D-191 and D-208; decided under the owner's delegation)
+
+**Words.** A merge takes a range L and the range R to its right into one. `MergeBegin` at index `h` of L's log
+begins an *attempt*. `Subsume` at `f` in R's log *freezes* R for it: R serves nothing from there on. Then either
+`Merge` in L's log ends both, or `MergeAbort` ends the attempt and `Unfreeze` in R's log ends the freeze. A
+*descriptor* says which keys a range has, on which servers, at which generation and in which state. The *trace* is
+the list of records that a run writes, and a *fold* is a check that reads it record by record. When a node starts,
+it *states* the descriptor of each replica that it has on disk.
+
+**Question.** Check 12 asked that no `RangeUnfrozen` comes before a `RangeMergeAborted` of its attempt. A correct run
+can break that. A node writes an entry's effect in one durable batch and traces it after that:
+
+1. L is merging and R is frozen. Node 1 applies the abort. Its batch is durable, and node 1 crashes before the record.
+2. No other replica of L has applied the abort yet. Node 1 starts and states L as live.
+3. R's leader asks whether the attempt was given up. Any replica of L may answer, and node 1 says yes (§6).
+4. R is unfrozen. The trace has an unfreeze and no abort.
+
+A live L above `h` is no proof by itself, since the merge leaves L live too. So which statement of L is one? And
+where else in the checks of a merge does a cut record matter?
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). The folds are in
+crates/ananke-shard/src/invariants/merge.rs, with their tests on records written by hand. No server merges yet, no
+checker runs them, and no pinned trace moves.
+
+### What was decided
+
+A crash cuts at most the *last* change of a replica from the trace, since every entry that changes a descriptor has a
+batch of its own and is traced before the next one applies. So a descriptor differs by one change from the last one
+shown below its index, and that change can be read from the two.
+
+1. **An unfreeze may rest on a start's statement of L, if only an abort leaves it.** It stands at an applied index
+   above `h`. It is live. In everything else it is the descriptor that L last had while it merged in this attempt:
+   both keys, the generation and the voters. An abort changes the state alone. A merge raises the generation and moves
+   the end. After a merge and a split at the old boundary L has its old keys again, and the generation still tells.
+2. **Only a statement at a start counts, and only for an L that was seen merging in this attempt.** A crash is the one
+   way to lose the record, and the start is the first that can tell. An apply or an install that shows a live L
+   follows a record. And an attempt that nobody saw begin was never given up.
+3. **An attempt is known by L and `h`, a freeze by R and `f`,** and the abort has to name R. An index alone could be
+   that of another range's attempt, and a late copy of `Subsume` can freeze R twice for one attempt.
+4. **A merge and an unfreeze exclude each other, and so do a merge and an abort.** There a cut record hides a wrong
+   order and accuses nobody. So a merge, an unfreeze and an abort that only a descriptor shows count here too. An R
+   that is live above its freeze has been unfrozen, whatever attempt the `Unfreeze` named. The merge excludes an
+   unfreeze of the freeze that it names, and one of any freeze for its attempt: a statement of L does not say `f`.
+5. **A change of voters is judged by every descriptor shown at or below its `applied`,** a start's included. One case
+   is let through: the accepting node has already shown its replica live at a later index. A node traces an apply
+   and puts the new descriptor in its table before its Raft core learns the index. In between, a node that asks its
+   table takes a change for a range that is live again, and the record still has the index below.
+6. **The bound on a freeze is the caller's.** Each freeze is counted alone, from its first record or the last heal, to
+   the first record of its end, or to the end of the run. A start's statement can be either record. A replica that
+   comes to `Subsume` after the end opens nothing. M5 measures the bound (Q39).
+
+*Not chosen:* to take any descriptor of L above `h` that is not merging, as the handover of M1 proposed. L after the
+merge is one, so an unfreeze beside a merged L would pass. Nor to wait with the verdict for a later record of the
+abort: the run can end before one comes.
+
+### Which wrong orders it cannot tell
+
+- *An unfreeze proposed too early that applies after the abort.* No record says when it was proposed. This is as before.
+- *A node that lost L's merging state and states L as live, with no abort.* It looks like a cut abort. If the merge
+  then takes effect, the two exclude each other. If not, check 7 has two descriptors for one index.
+- *An abort whose batch lacks the abort record.* The trace does not show that record. R stays frozen, and the bound
+  sees it, or the coordinator unfreezes it all the same, which harms nothing.
+- *A change accepted in the moment after `h` or `f` has applied, before the core knows.* The record has the index below.
+- *A replica of R that a merge left behind on one node.* The freeze has ended by the first apply of the merge. §6 has
+  that node replace or collect it, and nothing here asks whether it did.
+
+### What it asks of the code that comes
+
+The answer about an abort (`MergeStatus`) may leave a node only after the abort's record is in its trace. A task that
+reads the abort record from the engine can run between the batch and the trace. If the node crashes right then, the
+answer is on its way, and R can be unfrozen before the next start states L. M5 brings that order.
+
+### What holds it
+
+| Rule | Test, in `invariants::merge::tests` |
+|---|---|
+| 3, and check 12's first clause | `an_unfreeze_needs_an_abort_of_its_attempt_before_it` |
+| 1, 2 | `an_abort_that_a_crash_left_unrecorded_is_read_from_the_next_start` |
+| 4 | `a_freeze_does_not_end_by_a_merge_and_by_an_unfreeze`, `an_attempt_does_not_end_by_a_merge_and_by_an_abort`, `an_unfreeze_is_judged_by_the_freeze_that_it_ended` |
+| each clause has a verdict of its own (D-191) | `each_clause_keeps_its_own_first_violation` |
+| 5 | `no_change_is_accepted_where_a_range_merges_or_is_frozen` |
+| 6 | `a_freeze_lasts_no_longer_than_the_bound_it_is_given` |
+| the orders that the two reviews of D-208 found | `the_orders_of_the_two_reviews_are_judged` |
+
+Every list in them is fed record by record, and after each record the fold has to say what the fold over the whole list
+up to there says (D-046). Each rule has a break of its own under which its test fails (D-203). The pull request has the
+runs.
+
+### What is not covered
+
+- **No run of the system has been judged.** The first are M4's and M5's. If one breaks a rule here on the correct
+  system, the order of its records decides whether the rule or the code is wrong.
+- **The checker does not ask these folds yet.** M3b or M4 joins them, with their places in the order of the folds.
+- **Check 7** still refuses a start's statement that a crash left without its record, since a merge's states keep the
+  generation. M3b puts that right.
+
+### SHARD.md
+
+- **§8, check 12.** It was "a `RangeUnfrozen { range: R, begun: h, subsumed: f }` not preceded by a
+  `RangeMergeAborted { range: L, begun: h }` is a violation; a `RangeMerged` of `h` and a `RangeUnfrozen` of `h` at `f`
+  are a violation whichever comes first; so are a `RangeMerged` and a `RangeMergeAborted` of one `h`". It has the
+  statement of a start now, the two keys, and what counts where a record was cut. It folds `RangeDescriptor` too.
+- **§8, check 22.** It was "A `RaftChangeAccepted` whose range's descriptor at its `applied` is `Merging` or
+  `Subsumed`, or whose leader has traced no `RaftApply` of an entry of its own term, is a violation", folded "with
+  check 7's map". It reads every descriptor shown, and has the exception of rule 5.
+- **§8, the checks about time.** It was "a subsumed range is merged or unfrozen within a bound". It says from when the
+  bound is counted, and that each freeze is asked by itself.
+
+No older entry changes.
+
+---
+
 _Next entry: D-223. Add one before implementing anything not covered above._
