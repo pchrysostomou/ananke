@@ -97,8 +97,27 @@ pub const MTU: usize = 1024;
 
 /// How long the leader's other follower stays cut off, and the stream blocked in the
 /// blocked half: fifteen check-quorum windows, several times what a re-seed of the
-/// scenario's state machine takes.
+/// scenario's state machine takes. In the open half it stays cut off for [`OPEN_HOLD`].
 pub const HOLD: Duration = Duration::from_millis(1500);
+
+/// How long the leader's other follower stays cut off in the open half: twenty-five
+/// check-quorum windows. The leader commits once the follower has its whole log, and that can
+/// take [`MOST_INSTALLS`] snapshots one after another, of about five windows each. The slowest
+/// commit in ten thousand seeds came 1.923 s after the cut (D-222).
+// D-222: fifteen windows were too few for three snapshots in a row.
+pub const OPEN_HOLD: Duration = Duration::from_millis(2500);
+
+/// The most snapshots that the refused follower installs after the cut before the leader
+/// commits through it.
+///
+/// A leader compacts its log through a snapshot that it has taken, also while it streams an
+/// older one (D-043), so a follower that has installed one snapshot can need the next. The
+/// first is the one under way at the cut. The second is the newest that the leader has when
+/// the follower has installed the first, and it can be from before the cut. A third is taken
+/// after that, so it is at the leader's commit index at the cut. A fourth would need a later
+/// index, and nothing is committed until the follower has everything.
+// D-222
+pub const MOST_INSTALLS: usize = 3;
 
 /// How long the scenario waits for the leader to open its stream to the refused
 /// follower before it gives the seed up as a setup failure.
@@ -196,6 +215,10 @@ pub struct Hold {
     /// The leader's first commit of its term past its commit index at the cut,
     /// decided after the re-seeded start, in the hold.
     pub commit_after_install: Option<Instant>,
+    /// The last index of each snapshot that the refused follower installed and started on in
+    /// the hold, up to that commit.
+    // D-222
+    pub installs: Vec<u64>,
     /// Chunk acknowledgements from the refused follower delivered to the leader in
     /// the hold, the install's answer included.
     pub chunk_acks: usize,
@@ -1732,7 +1755,8 @@ pub fn run_on(seed: u64, variants: impl Into<Variants>, half: Half, disk: Disk) 
         if half == Half::Blocked {
             sim.limit_frames(node(leader), node(victim), MTU);
         }
-        sim.run_for(HOLD);
+        // D-222
+        sim.run_for(if half == Half::Open { OPEN_HOLD } else { HOLD });
         report.cut = Some((cut, sim.now()));
         sim.heal();
         sim.run_for(Duration::from_millis(1000));
@@ -1789,6 +1813,7 @@ impl Report {
             }
         }
         let mut payloads: BTreeMap<ananke_env::MessageId, bytes::Bytes> = BTreeMap::new();
+        let mut installed = 0;
         for r in &self.records {
             match &r.event {
                 TraceEvent::RaftQuorumLost {
@@ -1803,11 +1828,19 @@ impl Report {
                 {
                     hold.quorum_lost = Some((r.decided, uncounted.clone()));
                 }
-                TraceEvent::RaftReseeded { server, .. }
-                    if *server == refused && in_hold(r.at) && hold.reseeded.is_none() =>
-                {
-                    hold.reseeded = Some(r.at);
+                TraceEvent::RaftReseeded { server, .. } if *server == refused && in_hold(r.at) => {
+                    hold.reseeded.get_or_insert(r.at);
+                    if hold.commit_after_install.is_none() {
+                        hold.installs.push(installed);
+                    }
                 }
+                // D-222: a start on a re-seeded store states its snapshot first.
+                TraceEvent::RaftSnapshot {
+                    server,
+                    last_index,
+                    taken: false,
+                    ..
+                } if *server == refused => installed = *last_index,
                 TraceEvent::RaftCommit {
                     server,
                     term,
@@ -1887,7 +1920,8 @@ impl Report {
     /// - open: the leader kept its office until the refused follower started on
     ///   the store its re-seed built, and then committed an entry of its term past
     ///   its commit index at the cut, with no check-quorum step-down before that
-    ///   commit;
+    ///   commit, and the follower installed at most [`MOST_INSTALLS`] snapshots until then
+    ///   (D-222);
     /// - early: the leader stepped down as in the blocked half, no server committed anything
     ///   past the leader's commit index at the cut in the hold, and one did after it (D-212).
     ///
@@ -2006,10 +2040,17 @@ impl Report {
                         hold.chunk_acks
                     ));
                 }
+                // D-222
+                if hold.installs.len() > MOST_INSTALLS {
+                    return fail(format!(
+                        "re-seed: refused follower {refused} installed the snapshots at {:?} in the hold, more than {MOST_INSTALLS}, before leader {leader} of term {} committed anything past index {}",
+                        hold.installs, hold.term, hold.commit_at_cut
+                    ));
+                }
                 if hold.commit_after_install.is_none() {
                     return fail(format!(
-                        "commit: leader {leader} of term {} committed nothing past index {} after refused follower {refused} was re-seeded at {reseeded:?}",
-                        hold.term, hold.commit_at_cut
+                        "commit: leader {leader} of term {} committed nothing past index {} after refused follower {refused} was re-seeded at {reseeded:?} (snapshots installed: {:?})",
+                        hold.term, hold.commit_at_cut, hold.installs
                     ));
                 }
                 Ok(())

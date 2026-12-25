@@ -4841,6 +4841,10 @@ struct QuorumFigures {
     slowest_reseed_windows: f64,
     commits_after_install: u64,
     slowest_commit_windows: f64,
+    /// The runs by how many snapshots the refused follower installed in the hold until that
+    /// commit.
+    // D-222
+    by_installs: BTreeMap<usize, u64>,
     chunk_acks: usize,
     refused_rejections: usize,
     oversized: usize,
@@ -4868,6 +4872,7 @@ impl QuorumFigures {
             self.commits_after_install += 1;
             self.slowest_commit_windows = self.slowest_commit_windows.max(windows(at));
         }
+        *self.by_installs.entry(hold.installs.len()).or_default() += 1;
         self.chunk_acks += hold.chunk_acks;
         self.refused_rejections += hold.refused_rejections;
         self.oversized += hold.oversized;
@@ -4879,7 +4884,8 @@ impl QuorumFigures {
 /// the correct leader steps down within two check-quorum windows of its re-seed
 /// stream being blocked, naming the refused follower as the answer it did not
 /// count; and with the stream open it keeps its office through the install and
-/// commits through the re-seeded follower after it.
+/// commits through the re-seeded follower after it, which needs at most
+/// [`quorum::MOST_INSTALLS`] snapshots (D-222).
 #[test]
 fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one() {
     for half in [Half::Blocked, Half::Open] {

@@ -2913,8 +2913,9 @@ impl<E: Environment> Task<E> {
                     .contains(NodeVariant::SweepReadsTheRecordFirst)
             {
                 // The takes in the order in which they were made: by the index, and by the
-                // number where two have one index. An install starts the numbers again, and it
-                // is above every take before it.
+                // number where two have one index. An install starts the numbers again. One onto
+                // a replica is above every take before it, and one that makes a replica comes
+                // after a removal that has emptied them all.
                 let first = match self.installed.get(&range) {
                     Some(&at) if ended.0 < at => (at, 0),
                     _ => ended,

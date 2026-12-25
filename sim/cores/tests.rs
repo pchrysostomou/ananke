@@ -256,6 +256,53 @@ fn the_issues_schedule_commits_two_entries_at_one_index_without_the_fence() {
     group.verdict().unwrap();
 }
 
+/// The same under a leader that its own configuration leaves out. Leader 1 takes the group to
+/// {2, 3, 4}, and nobody gets the entry that ends the change. Server 2 is elected in the next
+/// term with server 3's vote, and commits its no-op at the same index with server 3's copy.
+/// Server 3 loses its store, and leader 1 reaches it and server 4 first. Those two are a majority
+/// of the voters that it has by now. It is none of them itself and leads until that entry is
+/// committed, so it owes a fence as any other leader does.
+#[test]
+fn a_leader_that_its_configuration_leaves_out_puts_a_fence_behind_a_loss_too() {
+    let last = |message: &Message| {
+        matches!(message, Message::AppendEntries { entries, .. } if entries.iter().any(|entry| {
+            matches!(&entry.payload, Payload::Config(voters) if voters.new_voters.is_none())
+        }))
+    };
+    let run = |variants| {
+        let mut group = Group::begin(&[1, 2, 3], &[4], variants);
+        group.step(1, Input::Change(ids(&[2, 3, 4])));
+        group.settle_where(|_, _, message| !last(message));
+        group.drop_all_of(1);
+        let voters = Configuration::of(&ids(&[2, 3, 4]));
+        assert_eq!(group.core(1).membership(), &voters, "{}", group.show());
+        let ends_at = group.core(1).last_index();
+        assert_eq!(group.core(1).commit(), ends_at - 1, "{}", group.show());
+
+        group.elect(2, &[2, 3]);
+        group.beat(2, &[2, 3]);
+        assert!(group.leads(1) && group.leads(2), "two leaders");
+        assert!(group.core(2).commit() >= ends_at, "with server 3's store");
+        group.lose(3);
+        for _ in 0..3 {
+            group.beat(1, &[1, 3, 4]);
+        }
+        (group, ends_at)
+    };
+
+    let (broken, ends_at) = run(before());
+    let twice = broken.verdict().unwrap_err();
+    let why = format!("index {ends_at} is committed twice: {ends_at}:noop@2 by server 2 and ");
+    assert!(twice.starts_with(&why), "{twice}");
+
+    let (mut group, ends_at) = run(Variants::default());
+    assert_eq!(group.core(1).commit(), ends_at - 1, "{}", group.show());
+    assert_eq!(group.fences(), 1);
+    group.verdict().unwrap();
+    assert!(group.comes_back(&[1, 2, 3, 4]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
 /// Whoever leads after the loss is settled counts the re-seeded follower at once. Server 2
 /// takes over with server 1's vote, or server 1 restarts and is elected again with server 2's,
 /// and the voter goes away for good before it hears the new leader. A leader that needed a
@@ -1045,5 +1092,172 @@ fn a_joint_entry_before_the_fence_or_the_word_is_a_hasty_one() {
     group.beat(1, &[1, 2, 3, 4]);
     assert!(group.core(4).settled(), "{}", group.show());
     assert_eq!(hasty(&mut group), None);
+    group.verdict().unwrap();
+}
+
+/// What check 13 says of a run in which a server joins. An event that names no server is a
+/// leader's here: server 1's before event `took_over`, and server 2's from there on.
+// D-216
+fn check_13(group: &Group, took_over: usize) -> Result<(), String> {
+    let minimum = group.core(1).config().election_ticks.0;
+    let mut checker = invariants::Checker::for_membership(3, minimum);
+    checker.extend(group.events.iter().enumerate().map(|(at, event)| {
+        let leader = if at < took_over { 1 } else { 2 };
+        invariants::Traced::new(Some(leader), event)
+    }));
+    checker.incoming_voters()
+}
+
+/// A message on its way: from whom, to whom, and what it says.
+type Late = (u64, u64, Message);
+
+/// Leader 1 takes server 4 in for server 3. Server 4 runs on a rebuilt store. The fence behind
+/// that loss is committed and server 4 has been told. Its answers since then are on the way.
+fn joining_on_a_told_store() -> (Group, Vec<Late>) {
+    let mut group = Group::begin(&[1, 2, 3], &[4], Variants::default());
+    group.lose(4);
+    group.step(1, Input::Change(ids(&[1, 2, 4])));
+    let without_the_mark = |from: u64, message: &Message| {
+        from == 4
+            && matches!(
+                message,
+                Message::AppendEntriesResponse {
+                    reseeded: false,
+                    ..
+                }
+            )
+    };
+    for _ in 0..5 {
+        group.settle_where(|from, _, message| !without_the_mark(from, message));
+        if group.core(4).settled() {
+            break;
+        }
+        group.clock += TICK * HEARTBEAT;
+        group.tick(1, HEARTBEAT);
+    }
+    assert!(group.core(4).settled(), "{}", group.show());
+    let answers = group.hold(4, 1);
+    assert!(!answers.is_empty(), "{}", group.show());
+    (group, answers)
+}
+
+/// The end of the two tests below. Server 4 has lost the store that took `leader`'s round, and
+/// its next one has been told before its first answer. `leader` hears that answer and then
+/// `late`, one of the lost store.
+fn an_empty_server_joins(group: &mut Group, leader: u64, voters: &[u64], late: Vec<Late>) {
+    let to_leader = |from: u64, to: u64, _: &Message| (from, to) == (4, leader);
+    let heard_from = group.events.len();
+    let core = group.core(4);
+    assert!(core.settled() && core.last_index() == 0, "{}", group.show());
+    group.settle_where(to_leader);
+    let resets = |event: &&TraceEvent| {
+        matches!(
+            event,
+            TraceEvent::RaftProgressReset { server, follower: 4, .. } if *server == leader
+        )
+    };
+    assert_eq!(group.events[heard_from..].iter().filter(resets).count(), 1);
+    // What would fill the next store arrives after the change.
+    group.hold(leader, 4);
+    let joint = |group: &Group| group.core(leader).membership().new_voters.is_some();
+    assert!(!joint(group), "{}", group.show());
+
+    group.wire.extend(late);
+    group.settle_where(to_leader);
+    assert!(joint(group), "{}", group.show());
+    group.hold(leader, 4);
+    let others: Vec<u64> = voters.iter().copied().filter(|id| *id != 4).collect();
+    group.settle(&others);
+    assert!(group.has_changed_to(leader, voters), "{}", group.show());
+    assert!(group.has_committed_all(leader), "{}", group.show());
+    assert_eq!(group.core(4).last_index(), 0, "server 4 holds nothing");
+    group.verdict().unwrap();
+}
+
+/// One fence serves for every later loss of a server in its leader's term, so the leader goes on
+/// saying the word. Server 4 joins and loses its store again, and the heartbeat that its next
+/// store answers first has told it already. That answer has no mark, so the leader keeps the open
+/// round. A late answer of the lost store ends it. The joint entry names a server that holds
+/// nothing, and commits. No entry is lost, and check 13 names the joint entry. It is open (D-212,
+/// "A round that is still open"; #377).
+// D-212, D-216
+#[test]
+fn a_store_told_before_its_first_answer_leaves_the_lost_ones_round_open() {
+    let (mut group, answers) = joining_on_a_told_store();
+    // At the first answer without the mark the leader appends one more no-op, and the round is
+    // to end there.
+    group.wire.push(answers[0].clone());
+    group.settle_where(|from, to, _| (from, to) == (4, 1));
+    let target = group.core(1).last_index();
+    group.settle_where(|from, to, _| (from, to) == (1, 4));
+    assert_eq!(group.core(4).last_index(), target, "{}", group.show());
+    let late = group.hold(4, 1);
+    group.settle(&[1, 2, 3]);
+
+    group.lose(4);
+    group.clock += TICK * HEARTBEAT;
+    group.tick(1, HEARTBEAT);
+    group.settle_where(|from, to, _| (from, to) == (1, 4));
+    an_empty_server_joins(&mut group, 1, &[1, 2, 4], late);
+    let why = format!("before the learner's log reached its round target {target}");
+    let said = check_13(&group, usize::MAX).unwrap_err();
+    assert!(said.ends_with(&why), "{said}");
+
+    // The leader fills it once they hear each other.
+    group.pass(&[1, 2, 3, 4], 10 * WINDOW);
+    assert_eq!(group.core(4).last_index(), group.core(1).last_index());
+    group.verdict().unwrap();
+}
+
+/// The same, told by a leader that has been replaced and has not heard of it. Server 1 has
+/// committed the fence behind server 4's first loss. Server 2 takes over from it and takes server
+/// 4 in for server 1. Server 4 takes the round's no-op, loses its store, and hears a heartbeat of
+/// server 1 before one of server 2.
+// D-212, D-216
+#[test]
+fn a_store_told_by_a_replaced_leader_leaves_the_lost_ones_round_open() {
+    let (mut group, _) = joining_on_a_told_store();
+    group.settle(&[1, 2, 3]);
+    group.step(1, Input::Transfer(ServerId(2)));
+    group.settle_where(|from, to, message| {
+        (from, to) == (1, 2) && matches!(message, Message::TimeoutNow { .. })
+    });
+    group.wire.retain(|(from, _, _)| *from != 1);
+    group.settle(&[2, 3]);
+    assert!(group.leads(1) && group.leads(2), "{}", group.show());
+    let took_over = group.events.len();
+    group.beat(2, &[2, 3]);
+    group.wire.retain(|(from, to, _)| *from != 4 && *to != 4);
+
+    group.step(2, Input::Change(ids(&[2, 3, 4])));
+    let target = group.core(2).last_index();
+    let ends_the_round = |from: u64, message: &Message| {
+        from == 4
+            && matches!(
+                message,
+                Message::AppendEntriesResponse { success: true, match_index, .. }
+                    if *match_index >= target
+            )
+    };
+    group.settle_where(|from, to, message| from != 1 && to != 1 && !ends_the_round(from, message));
+    assert_eq!(group.core(4).last_index(), target, "{}", group.show());
+    let late = group.hold(4, 2);
+
+    group.lose(4);
+    group.drop_all_of(1);
+    group.clock += TICK * HEARTBEAT;
+    group.tick(1, HEARTBEAT);
+    group.settle_where(|from, to, _| (from, to) == (1, 4));
+    assert!(group.core(4).settled(), "{}", group.show());
+    group.drop_all_of(1);
+    group.tick(2, HEARTBEAT);
+    group.settle_where(|from, to, _| (from, to) == (2, 4));
+    an_empty_server_joins(&mut group, 2, &[2, 3, 4], late);
+    let why = format!("before the learner's log reached its round target {target}");
+    let said = check_13(&group, took_over).unwrap_err();
+    assert!(said.ends_with(&why), "{said}");
+
+    group.pass(&[1, 2, 3, 4], 10 * WINDOW);
+    assert_eq!(group.core(4).last_index(), group.core(2).last_index());
     group.verdict().unwrap();
 }

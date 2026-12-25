@@ -2919,9 +2919,9 @@ impl<E: Environment> ServerApplier<E> {
     /// yet. A node that lost its store can hold one. The parent, a range configuration names,
     /// comes back by its log from the first entry. It holds no descriptor until that log brings
     /// one: this split's, an earlier split's (PROPOSED D-138), or that of a change of its voters
-    /// (D-160). An install of the parent's own, from before this split, brings one too, and the
-    /// host's table has that one once the host has stepped the install (D-133). Till then the
-    /// overlap rule lets R's leader install R beside it (D-128). That R stands at the split or
+    /// (D-160). An install of the parent's own, from before this split, brings one too, and that
+    /// one is in the host's table from its switch on (D-220). Until one of them comes the overlap
+    /// rule lets R's leader install R beside the parent (D-128). That R stands at the split or
     /// past it, with votes and a log of its own. Where R has split since, one of the ranges it
     /// split into can come first, and R later or never.
     ///

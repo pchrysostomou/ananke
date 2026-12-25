@@ -3618,7 +3618,7 @@ linearizability is the server's and the owner's named case is the client's (§10
 three of them bootstrap nodes; directed scenarios take the fault subsets they need; every
 bound and hold measured on the correct system before it is asserted; Phase 2 variants
 re-asserted at the tier each uses today; `sim/balance.rs` records without payloads or
-polls, raises its record cap, runs the balance check, checks 7-23 and linearizability but
+polls, raises its record cap, runs the balance check, checks 7-24 and linearizability but
 not the timer check; the `GcBeforeRemovalCommitted`-to-a-client shape filed as an issue
 rather than built — issue #47; seed shares sized so premerge stays near fifteen minutes.
 Reason: premerge is meant to take about a quarter of an hour (D-040,
@@ -3628,7 +3628,7 @@ forty (DECISIONS.md:1896-1913).
 
 **Q40. Crate boundaries.** _Tunable._ `ananke-shard` holds §4's node (tasks, round, batch
 frames, inbox), descriptors, split and merge, the meta state machine, the rebalancer, the
-range client, checks 7-23 and the range variants; `ananke-raft` keeps the core, codec,
+range client, checks 7-24 and the range variants; `ananke-raft` keeps the core, codec,
 store (parameterised by a key prefix), snapshots, refusal and adoption, checks 1-4 over a
 generic group key, and its Phase 2 variants; it never names a descriptor or span.
 Reason: the crate does not exist yet, `run` in node.rs today is both the tasks and the

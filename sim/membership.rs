@@ -93,7 +93,9 @@ use std::time::Duration;
 
 use ananke_env::moirae::Export;
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
-use ananke_env::{Clock, Either, Environment, Instant, Network, NodeId, Socket, TraceEvent, race};
+use ananke_env::{
+    Clock, Either, Environment, Instant, MessageId, Network, NodeId, Socket, TraceEvent, race,
+};
 use ananke_raft::apply::Command;
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
@@ -109,8 +111,9 @@ use ananke_shard::variant::NodeVariants;
 
 use crate::lin::{self, History};
 use crate::raft::{
-    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, Judged, LIVENESS_TIMEOUTS, SLICE,
-    TICK, admin_addr, client_on, election_max, leader_of_range, server_addr,
+    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, Judged, LIVENESS_TIMEOUTS,
+    OP_TIMEOUT, SLICE, TICK, WRITE_TIMEOUT, admin_addr, client_on, election_max, leader_of_range,
+    server_addr, server_of,
 };
 
 /// The raft sweep's snapshot threshold, which the membership servers run too, so that
@@ -193,19 +196,20 @@ pub const RANGE_AVAILABILITY_TIMEOUTS: u32 = 25;
 /// long enough that the window exceeds this bound.
 ///
 /// What catches a wedged range meanwhile is the clause beside the bound: that no write
-/// of the range completed after the heal **although one was asked** — read off the
-/// clients' invocations ([`Report::write_asked_after_heal_of`]), since the history
-/// drops a write no leader proposed — or, where none was asked, that the range was
-/// asked for operations after the heal and answered none of them. A range asked
-/// nothing after the heal is no evidence and passes, and so does one asked no write
+/// of the range completed after the heal **although a server heard one** — read off the
+/// clients' own records and their messages ([`Report::write_heard_after_heal_of`]), since
+/// the history drops a write no leader proposed — or, where no server heard one, that the
+/// servers heard operations of the range after the heal and answered none of them. A range
+/// asked nothing after the heal is no evidence and passes, and so does one asked no write
 /// that answered one operation and then served nothing — the residual
 /// [`Report::longest_completion_gap_of`] states. This is not D-084's "nothing to
 /// tune and no margin to get wrong": on 314ac8f seed 1969's range 5 was asked only
 /// reads after the heal, served every one, and the clause as D-084 wrote it called it
-/// wedged. And a range whose only writes after the heal never reached a leader in time
-/// — lost in the network, since a client does not retry a write, or abandoned between
-/// two servers a shrink removed (issue #146) — still fails it, correct as the range is;
-/// D-103 says how often, and the same scenario change closes it (issue #145).
+/// wedged. Seed 4088's range 2 was asked for one write and the network lost it (D-222). A
+/// client sends no write again that got no answer. A range whose only writes after the heal
+/// reached a server, but not its leader, still fails it, correct as the range is: one kind
+/// is the write abandoned between two servers a shrink removed (issue #146). The same
+/// scenario change closes that (issue #145).
 // PROPOSED(D-084): a liveness check of a node is a check of each of its ranges.
 // PROPOSED(D-103): the bound cannot trip in a window of about 2.4 s; the owner's.
 pub const RANGE_LIVENESS_TIMEOUTS: u32 = 30;
@@ -764,6 +768,16 @@ pub struct Report {
     pub clients: ClientStats,
 }
 
+/// One client operation that says something of its range ([`Report::heard_after_heal_of`]).
+// D-222
+#[derive(Clone, Copy, Debug)]
+struct Heard {
+    /// Whether it is a write.
+    write: bool,
+    /// Whether it returned.
+    returned: bool,
+}
+
 impl Report {
     /// The trace as moirae JSONL, written from [`Report::records`] under the run's
     /// header now, when it is asked for, rather than at the end of every run; the
@@ -867,6 +881,8 @@ impl Report {
     /// history held no write of range 5 after the heal while the clients had asked for
     /// three to twenty-four (D-103). A history-based "asked" would have passed
     /// every one of them.
+    ///
+    /// Asked is not heard. The clause itself reads [`Report::write_heard_after_heal_of`].
     // D-103: a range no client asked for a write after the heal is no evidence.
     #[must_use]
     pub fn write_asked_after_heal_of(&self, range: u64) -> bool {
@@ -881,38 +897,99 @@ impl Report {
         })
     }
 
-    /// How many client operations of `range`'s keys, reads and writes alike, were
-    /// asked for at or after the last heal, and how many of those returned: read off
-    /// the clients' `ClientInvoke` and `ClientReturn` records, paired by (client, the
-    /// operation's own `seq`), for the reason [`Report::write_asked_after_heal_of`]
-    /// gives — the history drops an operation that returned nothing and was never
-    /// proposed, and every unanswered read is one.
+    /// Whether a server **heard** a client's write of `range`'s keys that was asked for at
+    /// or after the last heal, and the client's wait for it was over when the run ended.
     ///
-    /// What a range not asked for a write after the heal is still held to: asked for
-    /// operations and answering none of them, it served nothing after the heal, which
+    /// This is what makes "no write of the range completed after the heal" evidence of a
+    /// wedge. The network here drops a twentieth of the messages. A client that gets no answer
+    /// to a write does not send it again, and gives it up after [`WRITE_TIMEOUT`]. And a run
+    /// can ask a range for a single write after the heal. Seed 4088 did: the network lost the
+    /// request, range 2 went on answering reads, and the clause called the range wedged
+    /// (nightly 51762051463, the only failure of ten thousand). A write whose client still
+    /// waited when the run ended has no outcome either, as in the raft sweep (D-102).
+    ///
+    /// A range that drops the writes it hears still fails: they were delivered.
+    // D-222: a write that no server heard is no evidence.
+    #[must_use]
+    pub fn write_heard_after_heal_of(&self, range: u64) -> bool {
+        self.heard_after_heal_of(range).iter().any(|it| it.write)
+    }
+
+    /// How many client operations of `range`'s keys, reads and writes alike, a server heard
+    /// of those asked for at or after the last heal, and how many of them returned: read off
+    /// the clients' own records and not the history, for the reason
+    /// [`Report::write_asked_after_heal_of`] gives — the history drops an operation that
+    /// returned nothing and was never proposed, and every unanswered read is one.
+    ///
+    /// What a range that heard no write after the heal is still held to: having heard
+    /// operations and answered none of them, it served nothing after the heal, which
     /// is a wedge whatever the operations were.
     // D-103: a range asked after the heal and answering nothing still fails.
+    // D-222: asked, and heard by a server.
     #[must_use]
     pub fn operations_after_heal_of(&self, range: u64) -> (usize, usize) {
+        let heard = self.heard_after_heal_of(range);
+        (heard.len(), heard.iter().filter(|it| it.returned).count())
+    }
+
+    /// The operations of `range` asked for at or after the last heal that say something of it.
+    /// One that returned does. So does one of which a request was delivered to a server, if
+    /// its client's wait for it ([`WRITE_TIMEOUT`], or [`OP_TIMEOUT`] for a read) was over
+    /// before the run ended.
+    // D-222
+    fn heard_after_heal_of(&self, range: u64) -> Vec<Heard> {
         let key_range = self.cluster.key_range();
-        let mut asked: BTreeSet<(u64, u64)> = BTreeSet::new();
-        let mut returned = 0;
+        let end = self.records.last().map_or(self.last_heal, |r| r.at);
+        // Each operation, by its client and its own number: whether it is a write, and whether
+        // its client's wait was over at the end.
+        let mut asked: BTreeMap<(u64, u64), (bool, bool)> = BTreeMap::new();
+        let mut sends: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+        let mut under_way: BTreeMap<MessageId, (u64, u64)> = BTreeMap::new();
+        let mut heard: BTreeMap<(u64, u64), Heard> = BTreeMap::new();
         for record in &self.records {
             match &record.event {
                 TraceEvent::ClientInvoke { client, seq, op }
                     if record.at >= self.last_heal && key_range(op.key()) == range =>
                 {
-                    asked.insert((*client, *seq));
+                    let write = op.is_write();
+                    let wait = if write { WRITE_TIMEOUT } else { OP_TIMEOUT };
+                    asked.insert((*client, *seq), (write, record.at + wait < end));
                 }
-                TraceEvent::ClientReturn { client, seq, .. }
-                    if asked.contains(&(*client, *seq)) =>
-                {
-                    returned += 1;
+                TraceEvent::ClientSend {
+                    client,
+                    seq,
+                    invoked,
+                    ..
+                } if asked.contains_key(&(*client, *invoked)) => {
+                    sends.insert((*client, *seq), *invoked);
+                }
+                TraceEvent::MessageSent {
+                    id, from, payload, ..
+                } if server_of(*from).is_none() => {
+                    if let Some(request) = self.cluster.decode_request(payload.clone())
+                        && let Some(invoked) = sends.get(&(request.client, request.seq))
+                    {
+                        under_way.insert(*id, (request.client, *invoked));
+                    }
+                }
+                TraceEvent::MessageDelivered { id, .. } => {
+                    if let Some(operation) = under_way.get(id)
+                        && let (write, true) = asked[operation]
+                    {
+                        let returned = false;
+                        heard.entry(*operation).or_insert(Heard { write, returned });
+                    }
+                }
+                TraceEvent::ClientReturn { client, seq, .. } => {
+                    if let Some((write, _)) = asked.get(&(*client, *seq)) {
+                        let (write, returned) = (*write, true);
+                        heard.insert((*client, *seq), Heard { write, returned });
+                    }
                 }
                 _ => {}
             }
         }
-        (asked.len(), returned)
+        heard.into_values().collect()
     }
 
     /// How long after the last heal the first client write completed, if one did.
@@ -961,8 +1038,8 @@ impl Report {
     /// wedged to nothing. With fewer than two completions there is no gap to measure
     /// and this answers `None`, so the range that served *least* is the one this says
     /// least about. The liveness clause fails such a range where it has evidence: a
-    /// write of it asked after the heal and none completed, read off the clients'
-    /// invocations ([`Report::write_asked_after_heal_of`]), or operations of it asked
+    /// write of it asked after the heal and heard by a server, and none completed
+    /// ([`Report::write_heard_after_heal_of`]), or operations of it heard
     /// after the heal and none answered. **A range asked no write after the heal that
     /// answered at least one operation after it passes both clauses, even if it served
     /// nothing after that answer**: the liveness clause asks no more of it, and this one
@@ -1567,19 +1644,22 @@ impl Report {
                              took {took:?}, over {range_bound:?}"
                         ));
                     }
-                    // No client asked this range for a write after the heal: no write of it
-                    // completed because none was asked, which is no evidence of a wedge
-                    // (seed 1969 on 314ac8f). What it *was* asked for still is: a range
-                    // asked for operations after the heal that answered none of them
+                    // No server heard a write of this range after the heal: no write of it
+                    // completed because none was asked (seed 1969 on 314ac8f), or because
+                    // the network lost each one that was (seed 4088), which is no evidence of
+                    // a wedge. What the servers *did* hear still is: a range that heard
+                    // operations after the heal and answered none of them
                     // served nothing, and fails here.
                     // D-103: a range not asked for a write after the heal is
                     // no evidence; one asked for anything and answering nothing still is.
-                    None if !self.write_asked_after_heal_of(range) => {
-                        let (asked, returned) = self.operations_after_heal_of(range);
-                        if asked > 0 && returned == 0 {
+                    // D-222: nor is a write that no server heard.
+                    None if !self.write_heard_after_heal_of(range) => {
+                        let (heard, returned) = self.operations_after_heal_of(range);
+                        if heard > 0 && returned == 0 {
                             return fail(format!(
                                 "liveness: range {range} completed no operation after the last \
-                                 heal at {:?}, of {asked} asked, none of them a write",
+                                 heal at {:?}, of {heard} that a server heard, none of them a \
+                                 write",
                                 self.last_heal
                             ));
                         }
@@ -2277,6 +2357,7 @@ mod tests {
     //! refusal at any tier, so neither the fold's bounds nor the refusal clause is
     //! held by a sweep; both are held here.
 
+    use ananke_env::DropReason;
     use ananke_raft::core::Variant;
     use ananke_raft::node::SINGLE_GROUP;
 
@@ -2519,17 +2600,25 @@ mod tests {
     /// reads are kept, as if the run had ended once it gave them. Then:
     ///
     /// - **the shape passes**: no write was asked, so none completing is no evidence;
-    /// - with those answers left out, it **fails**: a range asked for operations after the
-    ///   heal that answered none of them served nothing;
+    /// - with those answers left out, it **fails**: a range that heard operations after the
+    ///   heal and answered none of them served nothing;
     /// - with the reads left out too, it passes: a range asked nothing is no evidence;
-    /// - cut just *after* that write was asked, it **fails with the original message**: the
-    ///   write was asked and no leader proposed it, which is what a range with no leader
-    ///   leaves behind — and the history holds no such write, which is why the clause reads
-    ///   the invocations;
-    /// - cut just after the range's leader proposed one of its writes, it fails the same
-    ///   way: proposed, and never applied.
+    /// - with that write asked and its request delivered, and nothing after it until its client
+    ///   has given it up, it **fails with the original message**: a server heard the write and
+    ///   no leader proposed it, which is what a range with no leader leaves behind — and the
+    ///   history holds no such write, which is why the clause reads the clients' own records;
+    /// - the same with the delivery left out **passes**, which is seed 4088's shape: no server
+    ///   heard the write (D-222);
+    /// - the same delivered, and cut while the client still waits, passes too: the write has no
+    ///   outcome yet;
+    /// - cut just after the range's leader proposed one of its writes, with nothing more until
+    ///   the clients have given up, it fails with the original message: proposed, and never
+    ///   applied.
+    ///
+    /// Each case adds one record of its own, at its end: time that has passed.
     // D-103: a range not asked for a write after the heal is no evidence; one
     // asked for anything and answering nothing still is.
+    // D-222: nor is a write that no server heard, or whose client still waits.
     // PROPOSED(D-127): built on seed 1972, since D-127 moved seed 1969 off the shape.
     // D-195: built on seed 1973, since D-195 moved seed 1972 off it.
     // D-166: built on seed 1972 again, since D-166 moved seed 1973 off it and 1972 back.
@@ -2595,6 +2684,37 @@ mod tests {
                 TraceEvent::ClientInvoke { client, seq, .. } if reads.contains(&(client, seq))
             )
         };
+        // The messages that carried an operation's requests: the one sent right after each of
+        // its `ClientSend` records.
+        let requests = |of: &[(u64, u64)]| {
+            let mut ids: BTreeSet<MessageId> = BTreeSet::new();
+            let mut sending = false;
+            for record in &ran {
+                match &record.event {
+                    TraceEvent::ClientSend {
+                        client, invoked, ..
+                    } => sending = of.contains(&(*client, *invoked)),
+                    TraceEvent::MessageSent { id, .. } if std::mem::take(&mut sending) => {
+                        ids.insert(*id);
+                    }
+                    _ => {}
+                }
+            }
+            ids
+        };
+        let delivers = |record: &TraceRecord, ids: &BTreeSet<MessageId>| matches!(&record.event, TraceEvent::MessageDelivered { id, .. } if ids.contains(id));
+        // Nothing happens until every client has given up what it asked for.
+        let stands_still = |mut records: Vec<TraceRecord>| {
+            let last = records.last().expect("a run has records").at;
+            let at = last + OP_TIMEOUT + Duration::from_nanos(1);
+            records.push(TraceRecord {
+                at,
+                decided: at,
+                node: None,
+                event: TraceEvent::TimeAdvanced { to: at },
+            });
+            records
+        };
 
         // Seed 1969's shape: asked reads and no write after the heal, every read answered.
         let mut shape = ran[..cut].to_vec();
@@ -2610,6 +2730,7 @@ mod tests {
             "range {range}'s shape passes"
         );
         assert!(!report.write_asked_after_heal_of(range));
+        assert!(!report.write_heard_after_heal_of(range));
         assert_eq!(report.time_to_write_after_heal_of(range), None);
         assert_eq!(
             report.operations_after_heal_of(range),
@@ -2617,17 +2738,25 @@ mod tests {
             "range {range} answered every read it was asked after the heal"
         );
 
-        // The same reads, unanswered.
-        let unanswered: Vec<TraceRecord> = ran[..cut]
+        // The same reads, each heard by a server and unanswered.
+        let carried = requests(&reads);
+        let mut unanswered: Vec<TraceRecord> = ran[..cut]
             .iter()
             .filter(|record| !is_answer(record))
             .cloned()
             .collect();
+        unanswered.extend(
+            ran[cut..]
+                .iter()
+                .filter(|record| delivers(record, &carried))
+                .cloned(),
+        );
+        let unanswered = stands_still(unanswered);
         assert_eq!(
             verdict(&mut report, unanswered.clone()),
             Some(format!(
                 "seed {SHAPE_SEED}: liveness: range {range} completed no operation after the last \
-                 heal at {heal:?}, of {} asked, none of them a write",
+                 heal at {heal:?}, of {} that a server heard, none of them a write",
                 reads.len()
             )),
             "a range asked after the heal and answering nothing"
@@ -2641,13 +2770,55 @@ mod tests {
         assert_eq!(verdict(&mut report, unasked), None, "a range asked nothing");
         assert_eq!(report.operations_after_heal_of(range), (0, 0));
 
-        // The range's first write after the heal asked, and nothing proposed of it.
+        // The range's first write after the heal asked and lost on the way (D-222).
+        let write = match &ran[cut].event {
+            TraceEvent::ClientInvoke { client, seq, .. } => (*client, *seq),
+            other => panic!("the cut is before the write's own record, not {other:?}"),
+        };
+        let carried = requests(&[write]);
+        let mut lost = ran[..=cut].to_vec();
+        lost.extend(
+            ran[cut..]
+                .iter()
+                .filter(|record| match &record.event {
+                    TraceEvent::ClientSend {
+                        client, invoked, ..
+                    } => (*client, *invoked) == write,
+                    TraceEvent::MessageSent { id, .. } => carried.contains(id),
+                    _ => false,
+                })
+                .cloned(),
+        );
         assert_eq!(
-            verdict(&mut report, ran[..=cut].to_vec()),
-            wedged,
-            "asked, never proposed"
+            verdict(&mut report, stands_still(lost.clone())),
+            None,
+            "asked, and no server heard it"
         );
         assert!(report.write_asked_after_heal_of(range));
+        assert!(!report.write_heard_after_heal_of(range));
+
+        // The same write heard by a server: no evidence while its client waits for it.
+        let mut heard = lost;
+        heard.extend(
+            ran[cut..]
+                .iter()
+                .find(|record| delivers(record, &carried))
+                .cloned(),
+        );
+        assert_eq!(
+            verdict(&mut report, heard.clone()),
+            None,
+            "heard, and its client still waits"
+        );
+        assert!(!report.write_heard_after_heal_of(range));
+
+        // Its client has given it up, and nothing was proposed of it.
+        assert_eq!(
+            verdict(&mut report, stands_still(heard)),
+            wedged,
+            "heard, never proposed"
+        );
+        assert!(report.write_heard_after_heal_of(range));
         let writes_in_the_history = |report: &Report| {
             report
                 .history
@@ -2660,7 +2831,7 @@ mod tests {
             writes_in_the_history(&report),
             0,
             "the history leaves out the write no leader proposed, which is why the clause \
-             reads the invocations"
+             reads the clients' own records"
         );
 
         // A write of the range asked after the heal and proposed by its leader, cut before
@@ -2700,7 +2871,7 @@ mod tests {
             })
             .expect("the range's leader proposed a write of it after the heal");
         assert_eq!(
-            verdict(&mut report, ran[..=proposed].to_vec()),
+            verdict(&mut report, stands_still(ran[..=proposed].to_vec())),
             wedged,
             "asked, proposed, never applied"
         );
@@ -2708,6 +2879,72 @@ mod tests {
             writes_in_the_history(&report) > 0,
             "the proposed write is in the history, pending"
         );
+    }
+
+    /// Seed 4088, pinned by its mechanism: after the heal its clients asked range 2 for one
+    /// write, the network lost the request, and the range answered what it heard. The clause
+    /// called that a wedge (nightly 51762051463, the only failure of its ten thousand). In
+    /// sixty thousand runs, half on the tree of D-209 to D-221 and half on `main` before it,
+    /// this was the only range that completed no write after the heal.
+    // D-222: a write that no server heard is no evidence.
+    #[test]
+    fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
+        const RANGE: u64 = 2;
+        let report = run_on(Cluster::Node, 4088, Variant::Correct);
+        assert!(report.uniform(), "seed 4088 is uniformly scheduled");
+        let key_range = Cluster::Node.key_range();
+        // Each write of the range asked for after the heal, with what became of each message
+        // that carried it: the one sent right after each of its `ClientSend` records.
+        let mut writes: BTreeMap<(u64, u64), Vec<Option<DropReason>>> = BTreeMap::new();
+        let mut sending = None;
+        let mut carried: BTreeMap<MessageId, (u64, u64)> = BTreeMap::new();
+        for record in &report.records {
+            match &record.event {
+                TraceEvent::ClientInvoke { client, seq, op }
+                    if record.at >= report.last_heal
+                        && op.is_write()
+                        && key_range(op.key()) == RANGE =>
+                {
+                    writes.insert((*client, *seq), Vec::new());
+                }
+                TraceEvent::ClientSend {
+                    client, invoked, ..
+                } => {
+                    let operation = (*client, *invoked);
+                    sending = writes.contains_key(&operation).then_some(operation);
+                }
+                TraceEvent::MessageSent { id, .. } => {
+                    if let Some(operation) = sending.take() {
+                        carried.insert(*id, operation);
+                    }
+                }
+                TraceEvent::MessageDelivered { id, .. } => {
+                    if let Some(operation) = carried.get(id) {
+                        writes.entry(*operation).or_default().push(None);
+                    }
+                }
+                TraceEvent::MessageDropped { id, reason, .. } => {
+                    if let Some(operation) = carried.get(id) {
+                        writes.entry(*operation).or_default().push(Some(*reason));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let fates: Vec<_> = writes.values().cloned().collect();
+        assert_eq!(
+            fates,
+            [[Some(DropReason::Injected)]],
+            "seed 4088's range {RANGE} is no longer asked for one write after the heal that the \
+             network loses: if its schedule has moved off that, pin a seed that has it"
+        );
+        assert!(report.write_asked_after_heal_of(RANGE));
+        assert!(!report.write_heard_after_heal_of(RANGE));
+        assert_eq!(report.time_to_write_after_heal_of(RANGE), None);
+        let (heard, returned) = report.operations_after_heal_of(RANGE);
+        eprintln!("seed 4088: range {RANGE} answered {returned} of {heard} operations it heard");
+        assert!(returned > 0, "range {RANGE} answered nothing it heard");
+        assert_eq!(report.check().err(), None, "seed 4088 passes");
     }
 
     /// `report`'s verdict with its trace replaced by `records` and its history read from
