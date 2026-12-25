@@ -6,17 +6,22 @@
 //! log and are most of its voters, so they elect a leader, if each can reach the other. All
 //! that says where a node is then is the configuration on the two.
 //!
+//! In [`fed_a_live_install`] neither of the two starts again. One of them is a bootstrap node,
+//! which was down while node 4 joined and learns of it from a snapshot.
+//!
 //! No message is lost at random, as in [`super::placeholder`].
 // D-NNN
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
+use ananke_env::{RangeCause, TraceEvent};
 use ananke_shard::range_variant::RangeVariants;
 
-use super::placeholder::{HOLDER, LEADER, PLACED, Run, asks_for, sound};
+use super::placeholder::{
+    HOLDER, LEADER, PLACED, Run, asks_for, on, sound, told_by_a_snapshot_alone,
+};
 use super::{FIRST_RANGE, NODES, ROOT_RANGE};
 use crate::raft::{self, server_addr};
 
@@ -46,14 +51,14 @@ pub enum Outage {
     RightHalfAlone,
 }
 
-/// One run: two voters of a range start again while range 0 has no leader.
+/// One run: two voters of a range have to elect a leader while range 0 has none.
 #[derive(Clone, Debug)]
 pub struct Restarted {
     /// The seed.
     pub seed: u64,
     /// The run's trace.
     pub records: Vec<TraceRecord>,
-    /// Where the two start again.
+    /// Where the two start again, or where the others go down in [`fed_a_live_install`].
     from: usize,
     /// The two.
     up: [u64; 2],
@@ -129,6 +134,59 @@ fn restarted_on(
     Ok(run)
 }
 
+/// Node 4 joins the range while one bootstrap voter of it is down. That one starts again on its
+/// own store once the leader has compacted its log past the change. So its replica runs on the
+/// configuration from before, and a snapshot replaces it where it runs. Then the other two
+/// bootstrap nodes crash. The one that was fed and node 4 are most of the range's voters, and
+/// neither starts again: a start would read the disk.
+///
+/// # Errors
+///
+/// What of this did not come about, with the seed.
+pub fn fed_a_live_install(seed: u64, variants: RangeVariants) -> Result<Restarted, String> {
+    let mut run = Run::fed_by_snapshots(seed, LEADER, variants)?;
+    let stay = raft::leader_of_range(&run.cluster.sim, RANGE);
+    let behind = stay % NODES + 1;
+    run.crash(behind);
+    run.change(RANGE, [stay, behind, LEADER])?;
+    let changed = run.compact_past_the_change(RANGE)?;
+    let back = run.restart(behind, false, |_| {});
+    run.until(back, "the voter that was down was fed nothing", |record| {
+        matches!(record.event, TraceEvent::RaftSnapshot {
+            server, range: RANGE, last_index, taken: false, ..
+        } if server == behind && last_index >= changed)
+    })?;
+    run.sim().run_for(SETTLES);
+    let from = run.sim().trace_len();
+    run.root_outage(behind);
+    run.sim().run_for(HOLD);
+    let records = run.sim().trace();
+    told_by_a_snapshot_alone(&records, back, (stay, behind), RANGE)
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    let made = records[back..].iter().any(|record| {
+        on(record, behind)
+            && matches!(
+                record.event,
+                TraceEvent::RangeCreated {
+                    range: RANGE,
+                    cause: RangeCause::Snapshot,
+                    ..
+                }
+            )
+    });
+    if made {
+        return run.not_built(format!("the snapshot made a new replica on node {behind}"));
+    }
+    Ok(Restarted {
+        seed,
+        records,
+        from,
+        up: [behind, LEADER],
+        ranges: vec![RANGE],
+        taken_on: 1,
+    })
+}
+
 /// Crashes the nodes of `up`, starts them again and gives them [`HOLD`].
 fn start_again(
     mut run: Run,
@@ -181,7 +239,8 @@ impl Restarted {
 
     /// The verdict on a variant's run, `Ok` where it is caught: neither of the two is elected
     /// in any of the ranges, each dropped a request to the other and asked range 0 in vain,
-    /// and check 25 is the first check to fail. Its words.
+    /// and check 25 is the first check to fail. Its words. A bootstrap node is in every node's
+    /// file, so no request to it is dropped.
     ///
     /// # Errors
     ///
@@ -195,7 +254,7 @@ impl Restarted {
                     "seed {seed}: range {range} has a leader after {after:?}"
                 ));
             }
-            for (one, two) in self.pairs() {
+            for (one, two) in self.pairs().into_iter().filter(|(_, two)| *two > NODES) {
                 let dropped = self.records[self.from..].iter().any(|record| {
                     record.event
                         == TraceEvent::FrameUnrouted {

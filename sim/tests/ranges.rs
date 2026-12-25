@@ -1449,6 +1449,36 @@ fn voters_that_joined_elect_nobody_where_a_start_ignores_their_addresses() {
     no_route_between_them(RangeVariant::StartIgnoresAddresses);
 }
 
+/// A bootstrap voter was down while node 4 joined its range, and the log has been compacted past
+/// that (`addresses::fed_a_live_install`). A snapshot replaces the replica that runs on it, and
+/// is all that tells it where node 4 is. The two elect a leader without the other bootstrap
+/// nodes. On every seed.
+// D-NNN
+#[test]
+fn a_voter_that_was_fed_while_it_ran_reaches_the_server_that_joined_meanwhile() {
+    elect_again(
+        "a voter fed a live install, range 0 without a leader",
+        share(),
+        |seed| addresses::fed_a_live_install(seed, RangeVariants::correct()),
+    );
+}
+
+/// The pair, `EntryLeavesOutAddresses`: the snapshot's configuration has no address either, so
+/// the voter that was fed drops its requests to node 4. On every seed.
+// D-NNN
+#[test]
+fn a_voter_that_was_fed_while_it_ran_elects_nobody_where_the_entry_leaves_addresses_out() {
+    let words = each(share(), |seed| {
+        let leaves_out = RangeVariants::of(&[RangeVariant::EntryLeavesOutAddresses]);
+        addresses::fed_a_live_install(seed, leaves_out)?.caught()
+    });
+    println!(
+        "ranges: EntryLeavesOutAddresses, a live install: on {} seeds: {}",
+        words.len(),
+        words[0]
+    );
+}
+
 /// The pair while the operator changes the files. Those of the bootstrap nodes, one of which
 /// leads both changes, name nodes 4 and 5 already, and the two's own files do not name each
 /// other yet. The leader asks range 0 all the same, so its entries carry both addresses.

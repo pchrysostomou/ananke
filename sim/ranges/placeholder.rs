@@ -410,7 +410,7 @@ impl Run {
 
     /// Crashes every bootstrap node but `stay`, so that range 0 has no majority, elects
     /// nobody and answers no lookup.
-    fn root_outage(&mut self, stay: u64) {
+    pub(super) fn root_outage(&mut self, stay: u64) {
         for id in (1..=NODES).filter(|id| *id != stay) {
             self.crash(id);
         }
