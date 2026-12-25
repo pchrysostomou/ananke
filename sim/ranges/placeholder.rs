@@ -28,6 +28,7 @@ use ananke_env::{Environment, Instant, NodeId, RangeCause, StartOver, TraceEvent
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
+use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::message::Message;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::client::{RangedRequest, RangedResponse};
@@ -52,6 +53,9 @@ pub const HOLDER: u64 = 5;
 const SNAPSHOT_THRESHOLD: u64 = 4;
 /// The writes that take a range past [`SNAPSHOT_THRESHOLD`].
 const WRITES: u8 = 8;
+/// The voters that [`Run::place`] takes on: nodes 4 and 5.
+// D-216
+const PLACED: usize = 2;
 /// The longest a run waits for one step of its setup.
 const BUDGET: Duration = Duration::from_secs(8);
 /// The slice a run advances by while it waits.
@@ -68,48 +72,79 @@ fn start(sim: &Sim, node: NodeId, config: ServerConfig) {
     });
 }
 
-/// The five nodes, driven step by step. A step that does not come about ends the run with
-/// an error naming the seed.
-struct Run {
+/// The nodes, driven step by step. A step that does not come about ends the run with an error
+/// naming the seed. `super::held` and `super::left` drive their runs with it too.
+pub(super) struct Run {
     seed: u64,
-    cluster: Cluster,
+    pub(super) cluster: Cluster,
+    /// The right half [`split`](Self::split) made, and its first key.
+    // D-214
+    right: Option<(u64, &'static str)>,
 }
 
 impl Run {
     /// The five nodes up, and nodes 4 and 5 registered.
     fn new(seed: u64) -> Result<Self, String> {
-        let mut sim = reseed::config(seed);
-        sim.net.p_drop = 0.0;
-        let configs = (1..=HOLDER).map(|id| {
-            let mut config = fixture::config(id);
-            if id <= NODES {
+        Self::of(seed, HOLDER, |config| {
+            if config.id.0 <= NODES {
                 config.raft.snapshot_threshold = SNAPSHOT_THRESHOLD;
             }
+        })
+    }
+
+    /// Nodes 1 to `last` up, each on its configuration as `tune` leaves it, and those that
+    /// are no bootstrap nodes registered.
+    // D-214
+    pub(super) fn of(
+        seed: u64,
+        last: u64,
+        tune: impl Fn(&mut ServerConfig),
+    ) -> Result<Self, String> {
+        let mut sim = reseed::config(seed);
+        sim.net.p_drop = 0.0;
+        let configs = (1..=last).map(|id| {
+            let mut config = fixture::config(id);
+            tune(&mut config);
             config
         });
         let cluster = Cluster::with_sim(sim, configs, start);
-        let mut run = Self { seed, cluster };
-        for id in [LEADER, HOLDER] {
+        let mut run = Self {
+            seed,
+            cluster,
+            right: None,
+        };
+        for id in NODES + 1..=last {
             run.done(ROOT_RANGE, fixture::add(id, server_addr(id)))?;
         }
         Ok(run)
     }
 
-    fn not_built<T>(&self, what: impl Display) -> Result<T, String> {
+    pub(super) fn not_built<T>(&self, what: impl Display) -> Result<T, String> {
         Err(format!("seed {}: the run was not built: {what}", self.seed))
     }
 
-    fn sim(&mut self) -> &mut Sim {
+    pub(super) fn sim(&mut self) -> &mut Sim {
         &mut self.cluster.sim
     }
 
-    fn node(&self, id: u64) -> NodeId {
+    pub(super) fn node(&self, id: u64) -> NodeId {
         self.cluster.nodes[usize::try_from(id - 1).expect("small")].0
     }
 
     /// Runs on until a record from `from` on satisfies `seen`, and returns where it is.
-    fn until(
+    pub(super) fn until(
         &mut self,
+        from: usize,
+        what: &str,
+        seen: impl FnMut(&TraceRecord) -> bool,
+    ) -> Result<usize, String> {
+        self.until_by(SLICE, from, what, seen)
+    }
+
+    /// [`until`](Self::until), which looks at the trace every `slice`.
+    pub(super) fn until_by(
+        &mut self,
+        slice: Duration,
         from: usize,
         what: &str,
         mut seen: impl FnMut(&TraceRecord) -> bool,
@@ -125,13 +160,13 @@ impl Run {
             if self.sim().now() >= deadline {
                 return self.not_built(format!("{what}, in {BUDGET:?}"));
             }
-            self.sim().run_for(SLICE);
+            self.sim().run_for(slice);
         }
     }
 
     /// Has `range`'s leader carry out `command`, and returns where the trace stood when it
     /// was asked.
-    fn done(&mut self, range: u64, command: Command) -> Result<usize, String> {
+    pub(super) fn done(&mut self, range: u64, command: Command) -> Result<usize, String> {
         let from = self.sim().trace_len();
         let target = server_addr(raft::leader_of_range(&self.cluster.sim, range));
         let (_, answer) = self.cluster.send_at(range, command.clone(), target);
@@ -156,7 +191,10 @@ impl Run {
     /// has applied an entry of its own term and all before it, which a change and a
     /// transfer wait for.
     fn write(&mut self, range: u64, times: u8) -> Result<(), String> {
-        let key = Bytes::from(format!("k{}", (range - FIRST_RANGE) * 2));
+        let key = match self.right {
+            Some((right, key)) if right == range => Bytes::from(key),
+            _ => Bytes::from(format!("k{}", (range - FIRST_RANGE) * 2)),
+        };
         for value in 0..times {
             let (key, value) = (key.clone(), Bytes::from(vec![value]));
             self.done(range, Command::Put { key, value })?;
@@ -164,8 +202,46 @@ impl Run {
         Ok(())
     }
 
+    /// Splits `range` at `key`. Returns the right half's id and the split's index, once each of
+    /// `voters` has applied the split and the right half has a leader.
+    // D-214
+    pub(super) fn split(
+        &mut self,
+        range: u64,
+        key: &'static str,
+        voters: [u64; 3],
+    ) -> Result<(u64, u64), String> {
+        self.write(range, 1)?;
+        let split = Command::Split {
+            key: Bytes::from(key),
+            right: 0,
+        };
+        let from = self.done(range, split)?;
+        let mut waits = BTreeSet::from(voters);
+        let mut made = (0, 0);
+        self.until(from, "a voter did not apply the split", |record| {
+            if let TraceEvent::RangeSplit {
+                range: of,
+                right,
+                index,
+                ..
+            } = record.event
+                && of == range
+            {
+                made = (right, index);
+                waits.retain(|voter| !on(record, *voter));
+            }
+            waits.is_empty()
+        })?;
+        self.until(from, "the right half elected no leader", |record| {
+            matches!(record.event, TraceEvent::RaftLeader { range: of, .. } if of == made.0)
+        })?;
+        self.right = Some((made.0, key));
+        Ok(made)
+    }
+
     /// Changes `range`'s voters, and waits for its leader to be on them alone.
-    fn change(&mut self, range: u64, voters: [u64; 3]) -> Result<(), String> {
+    pub(super) fn change(&mut self, range: u64, voters: [u64; 3]) -> Result<(), String> {
         self.write(range, 1)?;
         let leader = raft::leader_of_range(&self.cluster.sim, range);
         let wanted = BTreeSet::from(voters);
@@ -192,7 +268,7 @@ impl Run {
     /// of the new term from an answer, before the vote request reaches it, campaigns at its
     /// next tick, because its election timer ran through all of its own term. It may then
     /// lead again.
-    fn lead(&mut self, range: u64, server: u64, voters: [u64; 3]) -> Result<(), String> {
+    pub(super) fn lead(&mut self, range: u64, server: u64, voters: [u64; 3]) -> Result<(), String> {
         let deadline = self.sim().now() + BUDGET;
         let mut ask = self.sim().now();
         let mut read = 0;
@@ -253,7 +329,7 @@ impl Run {
         self.lead(range, leader, [stay, LEADER, HOLDER])
     }
 
-    fn crash(&mut self, id: u64) {
+    pub(super) fn crash(&mut self, id: u64) {
         let node = self.node(id);
         self.sim().crash(node);
     }
@@ -268,7 +344,12 @@ impl Run {
 
     /// Starts `id` again, on the configuration `change` leaves it, and returns where the
     /// trace stood. `lost` marks its store lost first: the node starts over on an empty one.
-    fn restart(&mut self, id: u64, lost: bool, change: impl FnOnce(&mut ServerConfig)) -> usize {
+    pub(super) fn restart(
+        &mut self,
+        id: u64,
+        lost: bool,
+        change: impl FnOnce(&mut ServerConfig),
+    ) -> usize {
         let (node, mut config) =
             self.cluster.nodes[usize::try_from(id - 1).expect("small")].clone();
         change(&mut config);
@@ -290,10 +371,16 @@ impl Run {
 }
 
 /// The whole run under the checks every run of a node is read by: no server stopped, checks
-/// 1 to 4 over the memberships the run goes through, the range layer's folds, and every
-/// payload well formed. The runs place replicas, so check 15 is asked among the folds.
+/// 1 to 4 over the memberships the run goes through, the range layer's folds, every payload
+/// well formed, and no vote after a loss. The runs place replicas, so check 15 is asked among
+/// the folds.
+///
+/// Check 13 has to have compared the log of each voter that the run took on. Each run waits
+/// for its changes to end, so it owes the same number on every seed: one for each voter that
+/// a change adds, which `taken_on` counts. A check that compares nobody fails the run.
 // D-168
-fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
+// D-216: the voters that check 13 compared.
+pub(super) fn sound(seed: u64, records: &[TraceRecord], taken_on: usize) -> Result<(), String> {
     let failed = records.iter().find_map(|record| match &record.event {
         TraceEvent::RaftServerFailed { server, reason } => Some((server, reason)),
         _ => None,
@@ -301,23 +388,50 @@ fn sound(seed: u64, records: &[TraceRecord]) -> Result<(), String> {
     if let Some((server, reason)) = failed {
         return Err(format!("seed {seed}: server {server} stopped: {reason}"));
     }
-    let mut checker = ananke_raft::invariants::Checker::for_membership(
+    let raft = raft_checks(records);
+    raft.verdict()
+        .map_err(|violation| format!("seed {seed}: {violation}"))?;
+    let voters = raft.incoming_judged().voters;
+    if voters < taken_on {
+        return Err(format!(
+            "seed {seed}: check 13 compared the logs of {voters} incoming voters, and the run \
+             took on {taken_on}"
+        ));
+    }
+    ananke_shard::invariants::all_for_moves(records)
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    raft::payload_is_well_formed(records, &raft::Cluster::Node.hosted())
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    // D-212
+    ananke_raft::invariants::settled_once(crate::traced(records))
+        .and_then(|()| ananke_raft::invariants::no_vote_after_a_loss(crate::traced(records)))
+        .map_err(|why| format!("seed {seed}: {why}"))
+}
+
+/// The Raft checks of a run whose ranges change their voters, check 13 among them, folded over
+/// `records`.
+fn raft_checks(records: &[TraceRecord]) -> Checker {
+    let mut checker = Checker::for_membership(
         usize::try_from(NODES).expect("small"),
         fixture::config(LEADER).raft.election_ticks.0,
     );
     checker.extend(crate::traced(records));
     checker
-        .verdict()
-        .map_err(|violation| format!("seed {seed}: {violation}"))?;
-    ananke_shard::invariants::all_for_moves(records)
-        .map_err(|why| format!("seed {seed}: {why}"))?;
-    raft::payload_is_well_formed(records, &raft::Cluster::Node.hosted())
-        .map_err(|why| format!("seed {seed}: {why}"))
+}
+
+/// How often check 13 had an incoming voter to judge in a run of this module.
+// D-216
+#[must_use]
+pub fn incoming(records: &[TraceRecord]) -> IncomingJudged {
+    raft_checks(records).incoming_judged()
 }
 
 /// The term and the previous index of the append a placeholder rejects, if `message` is a
-/// placeholder's rejection, the whole of it (SHARD.md §5, Q22).
-fn rejected(message: &Message) -> Option<(u64, u64)> {
+/// placeholder's rejection, the whole of it (SHARD.md §5, Q22). `rebuilt` says whether the
+/// node's engine is one that a re-seed built: only there does the rejection carry the re-seeded
+/// mark.
+// D-212
+fn rejected(message: &Message, rebuilt: bool) -> Option<(u64, u64)> {
     match *message {
         Message::AppendEntriesResponse {
             term,
@@ -329,7 +443,8 @@ fn rejected(message: &Message) -> Option<(u64, u64)> {
             local: _,
             incarnation: 0,
             refused: true,
-        } => Some((term, prev_index)),
+            reseeded,
+        } if reseeded == rebuilt => Some((term, prev_index)),
         _ => None,
     }
 }
@@ -345,7 +460,7 @@ fn installed(records: &[TraceRecord], range: u64) -> Option<usize> {
 }
 
 /// Whether `record` is node `id`'s.
-fn on(record: &TraceRecord, id: u64) -> bool {
+pub(super) fn on(record: &TraceRecord, id: u64) -> bool {
     record.node.is_some_and(|node| u64::from(node.get()) == id)
 }
 
@@ -469,7 +584,8 @@ impl Cut {
     /// Every clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Traffic, String> {
         let Self { seed, arm, .. } = *self;
-        sound(seed, &self.records)?;
+        // Two in [`HELD`], and two more in [`JOINED`], by a change each.
+        sound(seed, &self.records, PLACED + 2)?;
         let mut wrong: Vec<String> = Vec::new();
         let created = installed(&self.records, JOINED);
         let fed_inside = created.is_some_and(|at| self.inside.contains(&at));
@@ -594,7 +710,8 @@ impl Cut {
                         return Err(format!("no Raft frame, from node 5 to node 4: {record:?}"));
                     }
                     for (range, message) in &messages {
-                        if let Some((term, prev_index)) = rejected(message) {
+                        // Node 5 has lost no store here, so its rejections carry no mark.
+                        if let Some((term, prev_index)) = rejected(message, false) {
                             traffic.rejections += inside;
                             let append = (*range, term, prev_index);
                             let taken = unanswered.entry(append).or_default();
@@ -662,7 +779,9 @@ impl Cut {
                 }
                 TraceEvent::MessageDelivered { id, to, .. } if *to == leader => {
                     let messages = frames.get(id).into_iter().flatten();
-                    let refusals = messages.filter(|(_, m)| rejected(m).is_some()).count();
+                    let refusals = messages
+                        .filter(|(_, m)| rejected(m, false).is_some())
+                        .count();
                     traffic.received += inside * refusals;
                     heard |= refusals > 0;
                 }
@@ -747,7 +866,8 @@ pub struct Reads {
 ///
 /// [`READ`]'s voters are one bootstrap node, node 4, which leads, and node 5. The bootstrap
 /// node loses its store first, while range 0 still answers, and is re-seeded: quarantined,
-/// it commits with node 4 and confirms no read (D-129). The other two bootstrap nodes then
+/// it commits with node 4 once its loss is settled (D-212), and confirms no read (D-129). The
+/// other two bootstrap nodes then
 /// crash, and range 0 has no leader for the rest of the run. Node 5 loses its store last,
 /// with clients reading at node 4. It comes back a placeholder, and nobody can give it
 /// node 4's address. Whether a read can ever be confirmed is now node 5's to say.
@@ -767,6 +887,15 @@ pub fn lost_voter(seed: u64, node: NodeVariants) -> Result<LostVoter, String> {
         on(record, LEADER)
             && matches!(record.event, TraceEvent::RaftMatchStarted { range: READ, follower, .. }
                 if follower == stay)
+    })?;
+    // D-212: it counts once its leader has committed a fence without it, with node 5's help.
+    let what = "the bootstrap voter's loss was never settled";
+    run.until(from, what, |record| {
+        on(record, stay)
+            && matches!(
+                record.event,
+                TraceEvent::RaftReseedSettled { range: READ, .. }
+            )
     })?;
     run.root_outage(stay);
 
@@ -844,7 +973,7 @@ impl LostVoter {
     }
 
     /// The first message node 5 sent the leader since its restart that is no placeholder's
-    /// rejection, with its range, if it sent one.
+    /// rejection with the mark of the store it lost, with its range, if it sent one.
     fn besides_rejections(&self) -> Option<(u64, Message)> {
         let sent = self.records[self.from..]
             .iter()
@@ -857,7 +986,7 @@ impl LostVoter {
                 _ => None,
             });
         sent.flatten()
-            .find(|(_, message)| rejected(message).is_none())
+            .find(|(_, message)| rejected(message, true).is_none())
     }
 
     /// Where the leader's trace says that an answer of node 5's left it unable to confirm.
@@ -893,7 +1022,7 @@ impl LostVoter {
     /// The first clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Reads, String> {
         let seed = self.seed;
-        sound(seed, &self.records)?;
+        sound(seed, &self.records, PLACED)?;
         let no = |what: &str| Err(format!("seed {seed}: {what}"));
         let returned = self.first(|event| {
             matches!(
@@ -1003,7 +1132,7 @@ impl LostVoter {
         }
         let refused = self.refused(self.from);
         let bound = format!("range {READ} holds 39 registered reads, over the 38");
-        match sound(seed, &self.records) {
+        match sound(seed, &self.records, PLACED) {
             Err(why) if why.contains(&bound) && refused == 0 => Ok(Reads {
                 outstanding: self.outstanding(),
                 ..Reads::default()
@@ -1128,7 +1257,7 @@ impl ThreeStreams {
     /// Every clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Slots, String> {
         let seed = self.seed;
-        sound(seed, &self.records)?;
+        sound(seed, &self.records, 3 * PLACED)?;
         let slots = self.slots()?;
         if slots.waits > 0 || slots.fed_after.is_none() {
             return Err(format!(
@@ -1146,7 +1275,7 @@ impl ThreeStreams {
     /// What else the run did, with the seed.
     pub fn starved(&self) -> Result<Slots, String> {
         let seed = self.seed;
-        sound(seed, &self.records)?;
+        sound(seed, &self.records, 3 * PLACED)?;
         let slots = self.slots()?;
         if slots.waits == 0 || slots.fed_after.is_some() {
             return Err(format!(
@@ -1204,5 +1333,278 @@ mod tests {
         run.records = two_voters_in_force(&run.records);
         let why = run.check().expect_err("two voters are too few");
         assert!(why.starts_with("seed 0: replication factor: "), "{why}");
+    }
+
+    /// [`sound`] asks that check 13 compared the log of every voter the run took on. Without its
+    /// joint entries seed 0's cut takes nobody on, and no other check fails it for that.
+    // D-216
+    #[test]
+    fn a_runs_verdict_asks_for_every_voter_that_check_13_owes() {
+        let mut run = cut(0, Arm::Correct).expect("the cut is built");
+        assert_eq!(incoming(&run.records).voters, PLACED + 2);
+        run.records
+            .retain(|record| !matches!(record.event, TraceEvent::RaftConfig { joint: true, .. }));
+        assert_eq!(
+            run.check().expect_err("nobody was compared"),
+            "seed 0: check 13 compared the logs of 0 incoming voters, and the run took on 4"
+        );
+    }
+
+    /// The review's trial of pull request 358, never merged. What one run of [`parted`] ended in.
+    #[derive(Debug)]
+    struct Parted {
+        /// Whether the majority rule calls [`READ`] live (D-186), and range 0.
+        live: bool,
+        root_live: bool,
+        /// The voters of [`READ`] it counts as unable.
+        impaired: BTreeSet<u64>,
+        /// Who was elected leader of [`READ`] after nodes 4 and 5 started again, and how long
+        /// after.
+        elected: Option<(u64, Duration)>,
+        /// The last index that nodes 4 and 5 hold of [`READ`], each by its own restatement at
+        /// that start or by a later append.
+        ends: BTreeMap<u64, u64>,
+        /// The frames each of the two sent the other after that start, and the times it asked
+        /// range 0 for the other's address.
+        frames: BTreeMap<u64, usize>,
+        lookups: BTreeMap<u64, usize>,
+        /// The placeholders of [`READ`] on nodes 4 and 5 after that start.
+        placeholders: usize,
+    }
+
+    /// Range [`READ`] on one bootstrap node, node 4 and node 5, node 4 leading. Two bootstrap
+    /// nodes lose their stores, that one among them, and are re-seeded. The third starts again
+    /// on its own store, so range 0 has one voter left that may campaign, of three, and elects
+    /// nobody from there on. Then nodes 4 and 5 start again on their own stores. Every node is
+    /// up from there on, nothing is cut, and two of the range's three voters hold all of its
+    /// log. `named` puts the address of each of the two in the other's configuration, and is the
+    /// one thing that the control changes.
+    fn parted(seed: u64, named: bool) -> Result<Parted, String> {
+        let mut run = Run::new(seed)?;
+        let stay = raft::leader_of_range(&run.cluster.sim, READ);
+        run.place(READ, stay, LEADER)?;
+        let other = stay % NODES + 1;
+        let third = other % NODES + 1;
+        for id in [stay, other] {
+            run.crash(id);
+            run.sim().run_for(DOWN);
+            run.restart(id, true, |_| {});
+            run.sim().run_for(Duration::from_secs(1));
+        }
+        run.crash(third);
+        run.sim().run_for(DOWN);
+        run.restart(third, false, |_| {});
+        run.sim().run_for(Duration::from_secs(1));
+        for id in [LEADER, HOLDER] {
+            run.crash(id);
+        }
+        run.sim().run_for(DOWN);
+        let from = run.sim().trace_len();
+        for id in [LEADER, HOLDER] {
+            run.restart(id, false, |config| {
+                if named {
+                    for peer in [LEADER, HOLDER] {
+                        config.servers.push((ServerId(peer), server_addr(peer)));
+                    }
+                }
+            });
+        }
+        let healed = run.sim().now();
+        run.sim().run_for(Duration::from_secs(5));
+
+        let sim = &run.cluster.sim;
+        let records = sim.trace();
+        sound(seed, &records, PLACED)?;
+        let after = &records[from..];
+        let elected = after.iter().find_map(|record| match record.event {
+            TraceEvent::RaftLeader { server, range, .. } if range == READ => {
+                Some((server, record.at.duration_since(healed)))
+            }
+            _ => None,
+        });
+        let mut ends = BTreeMap::new();
+        let (mut frames, mut lookups) = (BTreeMap::new(), BTreeMap::new());
+        let mut placeholders = 0;
+        for record in after {
+            match &record.event {
+                TraceEvent::RaftRecovered {
+                    server,
+                    range,
+                    last_index,
+                    ..
+                } if *range == READ && *server > NODES => {
+                    ends.insert(*server, *last_index);
+                }
+                TraceEvent::RaftAppend {
+                    server,
+                    range,
+                    index,
+                    ..
+                } if *range == READ && *server > NODES => {
+                    ends.insert(*server, *index);
+                }
+                TraceEvent::RangeReplicaCreated { range } if *range == READ => {
+                    placeholders += usize::from(on(record, LEADER) || on(record, HOLDER));
+                }
+                TraceEvent::MessageSent {
+                    from, to, payload, ..
+                } => {
+                    for (one, two) in [(LEADER, HOLDER), (HOLDER, LEADER)] {
+                        if *from != server_addr(one) {
+                            continue;
+                        }
+                        *frames.entry(one).or_default() += usize::from(*to == server_addr(two));
+                        let asks = RangedRequest::decode(payload.clone()).is_ok_and(|asked| {
+                            matches!(asked.request.command, Command::LookupNode { node } if node == two)
+                        });
+                        *lookups.entry(one).or_default() += usize::from(asks);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let report = raft::Report::over_a_run(raft::Run {
+            seed,
+            variants: ananke_raft::core::Variants::correct(),
+            policy: sim.policy(),
+            header: sim.run_header(),
+            last_heal: healed,
+            ended: sim.now(),
+            isolations: Vec::new(),
+            history: crate::lin::History::from_trace(&records),
+            clients: raft::ClientStats::default(),
+            ranges: raft::Cluster::Node.hosted(),
+            key_range: crate::ranges::range_of_key,
+            stopped: None,
+            records,
+        });
+        let live = report.ranges_with_a_majority_up();
+        Ok(Parted {
+            live: live.contains(&READ),
+            root_live: live.contains(&ROOT_RANGE),
+            impaired: report.impaired_voters().remove(&READ).unwrap_or_default(),
+            elected,
+            ends,
+            frames,
+            lookups,
+            placeholders,
+        })
+    }
+
+    /// What D-186 claims of its rule, on both arms: a range that it calls live can elect a
+    /// leader. The whole run is sound by every other check, and the logs are equal.
+    fn f320_called_live_and_led(named: bool) {
+        let mut parted_seeds = Vec::new();
+        for seed in 0..crate::seeds() {
+            let run = parted(seed, named).unwrap_or_else(|why| panic!("{why}"));
+            println!("f320 named {named} seed {seed}: {run:?}");
+            assert_eq!(run.placeholders, 0, "seed {seed}: no placeholder is needed");
+            assert_eq!(run.ends.len(), 2, "seed {seed}: both hold the range");
+            if run.live && run.elected.is_none() {
+                parted_seeds.push(seed);
+            }
+        }
+        assert!(
+            parted_seeds.is_empty(),
+            "f320: called live, and nobody elected in five seconds, on seeds {parted_seeds:?}"
+        );
+    }
+
+    #[test]
+    fn f320_a_range_called_live_has_a_leader_where_the_two_have_no_route() {
+        f320_called_live_and_led(false);
+    }
+
+    #[test]
+    fn f320_a_range_called_live_has_a_leader_where_the_two_have_a_route() {
+        f320_called_live_and_led(true);
+    }
+
+    /// Range [`READ`] moves from the bootstrap nodes to two of them and node 4 while one of the
+    /// two is cut off, so that one has the old configuration. Then the other two are gone and it
+    /// is back. Whether the majority rule calls the range live, and who was elected how soon.
+    fn lagging(seed: u64, named: bool) -> Result<(bool, Option<(u64, Duration)>), String> {
+        let mut run = Run::new(seed)?;
+        let led = raft::leader_of_range(&run.cluster.sim, READ);
+        let behind = led % NODES + 1;
+        let third = behind % NODES + 1;
+        let cut = run.cluster.node(behind).0;
+        run.cluster.isolate(cut);
+        let voters = vec![led, behind, LEADER];
+        let answer = run.cluster.call(READ, Command::Change { voters });
+        let done = ananke_raft::client::Reply::Outcome(ananke_raft::apply::Outcome::Done);
+        if answer != done {
+            return Err(format!("seed {seed}: the change was answered {answer:?}"));
+        }
+        run.sim().run_for(Duration::from_secs(2));
+        for id in [led, third, behind] {
+            run.crash(id);
+        }
+        run.sim().heal();
+        run.sim().run_for(DOWN);
+        let from = run.sim().trace_len();
+        run.restart(behind, false, |config| {
+            if named {
+                config.servers.push((ServerId(LEADER), server_addr(LEADER)));
+            }
+        });
+        let healed = run.sim().now();
+        run.sim().run_for(Duration::from_secs(5));
+        let sim = &run.cluster.sim;
+        let records = sim.trace();
+        let elected = records[from..]
+            .iter()
+            .find_map(|record| match record.event {
+                TraceEvent::RaftLeader { server, range, .. } if range == READ => {
+                    Some((server, record.at.duration_since(healed)))
+                }
+                _ => None,
+            });
+        println!(
+            "f320 lagging named {named} seed {seed}: sound {:?}",
+            sound(seed, &records, 1)
+        );
+        let report = raft::Report::over_a_run(raft::Run {
+            seed,
+            variants: ananke_raft::core::Variants::correct(),
+            policy: sim.policy(),
+            header: sim.run_header(),
+            last_heal: healed,
+            ended: sim.now(),
+            isolations: Vec::new(),
+            history: crate::lin::History::from_trace(&records),
+            clients: raft::ClientStats::default(),
+            ranges: raft::Cluster::Node.hosted(),
+            key_range: crate::ranges::range_of_key,
+            stopped: None,
+            records,
+        });
+        Ok((report.ranges_with_a_majority_up().contains(&READ), elected))
+    }
+
+    fn f320_a_lagging_voter(named: bool) {
+        let mut silent = Vec::new();
+        for seed in 0..crate::seeds() {
+            let (live, elected) = lagging(seed, named).unwrap_or_else(|why| panic!("{why}"));
+            println!("f320 lagging named {named} seed {seed}: live {live}, elected {elected:?}");
+            assert!(live, "seed {seed}: the majority rule calls the range live");
+            if elected.is_none() {
+                silent.push(seed);
+            }
+        }
+        assert!(
+            silent.is_empty(),
+            "f320 lagging: called live, and nobody elected in five seconds, on seeds {silent:?}"
+        );
+    }
+
+    #[test]
+    fn f320_a_voter_that_lags_answers_one_it_has_no_route_to() {
+        f320_a_lagging_voter(false);
+    }
+
+    #[test]
+    fn f320_a_voter_that_lags_answers_one_it_has_a_route_to() {
+        f320_a_lagging_voter(true);
     }
 }
