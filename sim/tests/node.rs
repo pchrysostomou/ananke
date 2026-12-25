@@ -6032,8 +6032,7 @@ impl QuorumNodeFigures {
     fn add(&mut self, report: &NodeReport) {
         self.seeds += 1;
         self.seeds_carrying_both_outcomes += u64::from(report.both_outcomes);
-        self.longest_wait_for_the_replicas =
-            self.longest_wait_for_the_replicas.max(report.settled);
+        self.longest_wait_for_the_replicas = self.longest_wait_for_the_replicas.max(report.settled);
         self.seeds_a_replica_was_missing_at_the_cut += u64::from(!report.missing.is_empty());
         let (Some(cast), Some(holds)) = (report.cast.as_ref(), report.holds()) else {
             return;
@@ -6572,9 +6571,9 @@ fn leader_completeness_group(verdict: &str) -> Option<u64> {
 /// there is no seed to move this pin to. The day this one does, the verdict and the last index
 /// below both say so, and the pin can go back to asserting it.
 ///
-/// The correct node on the same seed is the other half: the same victim, its replica of range 4
-/// refused with its node, restated refused, granting no vote after the refusal (D-035), and the
-/// seed green. Its cut does not move, since its root has a leader by 1.37 s either way.
+/// The correct node on the same seed is the other half: the same victim, its replica of the range
+/// refused with its node, made again by the install of a stream and quarantined there (D-NNN),
+/// asked for votes and granting none (D-035), and the seed green.
 ///
 /// **D-209 and D-212 moved the run** (D-221), and it keeps the shape with other numbers. The victim is
 /// server 2. Its empty replicas of ranges 5, 2 and 1 each grant server 1 the one vote that elects it
@@ -6739,23 +6738,34 @@ fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_th
         )),
         "seed {seed}: the correct node did not refuse the victim's replica of group {group}"
     );
-    let restated = after
+    let (at, restated) = after
         .iter()
-        .find_map(|r| match &r.event {
+        .enumerate()
+        .find_map(|(at, r)| match &r.event {
             TraceEvent::RaftRecovered {
                 server,
                 range,
                 incarnation,
                 state,
                 ..
-            } if *server == victim && *range == group => Some((*incarnation, *state)),
+            } if *server == victim && *range == group => Some((at, (*incarnation, *state))),
             _ => None,
         })
         .expect("the victim's replica of the group restated after the refusal");
     assert!(
-        restated.0 != 1 && restated.1 == RecoveredAs::Refused,
+        restated.0 != 1 && restated.1 == RecoveredAs::Quarantined,
         "seed {seed}: the correct node's replica of group {group} restated as {restated:?}, \
-         not refused on an incarnation of its own"
+         not quarantined on an incarnation of its own"
+    );
+    // D-NNN: an install made it. The node makes no replica of a user range itself.
+    assert!(
+        after[..at].iter().any(|r| matches!(
+            r.event,
+            TraceEvent::RangeCreated { range, cause: RangeCause::Snapshot, .. }
+                if range == group && r.node.is_some_and(|node| u64::from(node.get()) == victim)
+        )),
+        "seed {seed}: the correct node's replica of group {group} was there before an install \
+         made it"
     );
     let votes: Vec<bool> = after
         .iter()
