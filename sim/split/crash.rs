@@ -371,24 +371,38 @@ impl SplitCrash {
     }
 
     /// That node 4 has both halves at work and not only on its disk. It names the two to the
-    /// client with the old route, whose first refusal carries them, and it alone proposes what
-    /// the client with the new routes writes, in each half.
+    /// client with the old route, whose first refusal is node 4's own and carries them, and it
+    /// alone proposes what the client with the new routes writes, in each half.
     ///
     /// # Errors
     ///
     /// What it was instead.
     pub fn node_4_serves(&self) -> Result<(), String> {
         let halves = BTreeSet::from([PARENT, self.window()?.right]);
-        let told = self.records.iter().find_map(|record| match &record.event {
+        let refused = self.records.iter().find_map(|record| match &record.event {
             TraceEvent::ClientMismatch {
                 client: STALE,
+                seq,
                 descriptors,
-                ..
-            } => Some(descriptors.iter().map(|(range, ..)| *range).collect()),
+            } => {
+                let told = descriptors.iter().map(|(range, ..)| *range);
+                Some((*seq, told.collect::<BTreeSet<_>>()))
+            }
             _ => None,
         });
-        if told.as_ref() != Some(&halves) {
+        let told = refused.as_ref().map(|(_, told)| told);
+        if told != Some(&halves) {
             return Err(self.lost_its_shape(&format!("the old route was told of {told:?}")));
+        }
+        let first = refused.as_ref().map(|(seq, _)| seq);
+        let by_node_4 = self.records.iter().any(|record| match &record.event {
+            TraceEvent::RangeMismatchSent {
+                client: STALE, seq, ..
+            } => on_victim(record) && Some(seq) == first,
+            _ => false,
+        });
+        if !by_node_4 {
+            return Err(self.lost_its_shape("the old route was refused by another node"));
         }
         let served: BTreeSet<_> = self.proposed(FRESH).into_iter().collect();
         if served != halves.iter().map(|half| (*half, VICTIM)).collect() {
@@ -668,6 +682,7 @@ mod tests {
     //! that [`SplitCrash::window`], [`SplitCrash::recovered`], [`SplitCrash::lost`] and
     //! [`SplitCrash::both_halves_serve`] read off the trace.
 
+    use ananke_env::NodeId;
     use ananke_shard::range_variant::RangeVariant;
 
     use super::*;
@@ -1097,8 +1112,8 @@ mod tests {
         assert_eq!(unasked.collect::<Vec<usize>>(), [0; 0]);
     }
 
-    /// Node 4 serves both halves only where it named the two to the client with the old route, and
-    /// proposed the new routes' writes itself, in each half.
+    /// Node 4 serves both halves only where it named the two to the client with the old route, in a
+    /// refusal of its own, and proposed the new routes' writes itself, in each half.
     #[test]
     fn a_half_that_another_node_serves_is_not_node_4s() {
         fn refusal(run: &mut SplitCrash) -> &mut TraceEvent {
@@ -1117,7 +1132,7 @@ mod tests {
                 })
                 .expect("the right half took a write")
         }
-        let elsewhere: [(Doctor, &str); 4] = [
+        let elsewhere: [(Doctor, &str); 5] = [
             (
                 |run| {
                     if let TraceEvent::ClientMismatch { descriptors, .. } = refusal(run) {
@@ -1125,6 +1140,16 @@ mod tests {
                     }
                 },
                 "the old route was told of",
+            ),
+            (
+                |run| {
+                    for record in &mut run.records {
+                        if let TraceEvent::RangeMismatchSent { client: STALE, .. } = record.event {
+                            record.node = Some(NodeId::new(2));
+                        }
+                    }
+                },
+                "the old route was refused by another node",
             ),
             (
                 |run| {

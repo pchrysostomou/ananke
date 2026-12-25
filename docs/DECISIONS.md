@@ -42541,15 +42541,18 @@ That the run is of this shape is read off the trace, never taken from the driver
 - The first sync after that covered one record, the one after the last, and the crash came at most 250 µs later.
 
 Then the outcome. Node 4 comes back with P and R, both applied to `s`, each with its own span and voters. It
-names both to the first client. That client's write is proposed in R and nowhere else, and the second client
-reads it. Both halves serve, and node 4 itself is the one that proposes the second client's writes, in P and
-in R. Every check of a run with moves holds to the run's end, and the clients' history is linearizable.
+refuses the first client itself, and names both to it. That client's write is proposed in R and nowhere else,
+and the second client reads it. Both halves serve, and node 4 itself is the one that proposes the second
+client's writes, in P and in R. Every check of a run with moves holds to the run's end, and the clients'
+history is linearizable.
 
 Node 4 has to lead R for this. Nodes 2 and 3 have R in any case. While node 4 was not asked, one of them led R
-on every seed, and a node 4 that named R at its start and did not run it passed.
+on every seed, and a node 4 that named R at its start and did not run it passed
+([51819982840](https://github.com/pchrysostomou/ananke/actions/runs/51819982840), a red page, because a node 4
+that ran R with the wrong voters was meant to be caught there and passed as well).
 
 **Measured** over 1,000 seeds, all of which pass
-([51823618886](https://github.com/pchrysostomou/ananke/actions/runs/51823618886)). The sync came at most 3.9
+([51826747408](https://github.com/pchrysostomou/ananke/actions/runs/51826747408)). The sync came at most 3.9
 ms after the commit, and the crash at most 249.02 µs after the sync. No other sync fell between the commit and
 the crash. Node 4 did two more things there, and neither writes to the disk
 ([51812086279](https://github.com/pchrysostomou/ananke/actions/runs/51812086279)):
@@ -42578,10 +42581,8 @@ is the same too
 
 ### What was broken on purpose
 
-Each change was made alone, and the test of this shape failed at 20 seeds
-([51822703145](https://github.com/pchrysostomou/ananke/actions/runs/51822703145), and
-[51823618886](https://github.com/pchrysostomou/ananke/actions/runs/51823618886) for the same tests with
-nothing broken):
+Each change was made alone, and the test of this shape failed at 20 seeds. In the same run it passes at 1,000
+seeds with nothing broken ([51826747408](https://github.com/pchrysostomou/ananke/actions/runs/51826747408)):
 
 | Change | What the test said |
 |---|---|
@@ -42591,22 +42592,21 @@ nothing broken):
 | The start deletes the keys in R's span | the history of a key of R has no order |
 | The answer to the old route leaves P out | the first client was told of R alone |
 | Node 4 is not given R's lead | another node proposed the second client's write in R |
-| It leaves out the new span of P | node 4 comes back with P's old span beside R |
-| It is written in two, as D-181's node does | node 4 comes back with P as it was before the split |
+| Node 4 answers the old route that it is not the leader, and names node 2 | another node refused the first client |
+| The batch leaves out the new span of P | node 4 comes back with P's old span beside R |
+| The batch is written in two, as D-181's node does | node 4 comes back with P as it was before the split |
 | A server does not look at the key of a request when it takes it | the first client's write is proposed in P too |
 | The driver crashes node 4 a look later | the crash is more than 250 µs after the sync |
-| It crashes node 4 at the commit | no sync comes before the crash |
+| The driver crashes node 4 at the commit | no sync comes before the crash |
 | The writes to P go on until the split | node 4 applied an entry less than a heartbeat before it |
 | A refused client stays at the same server | the client does not end |
 
 A node that writes no Raft state for R breaks R on nodes 2 and 3 too, so that one says nothing about the
-crash. In [51822703145](https://github.com/pchrysostomou/ananke/actions/runs/51822703145) the case with
-nothing broken is red at 1,000 seeds, by a new question of D-181's test that knew only one order of two words.
-It passes in [51823618886](https://github.com/pchrysostomou/ananke/actions/runs/51823618886).
+crash.
 
 The readings of the trace have tests of their own (`sim/split/crash.rs`). They change one part of a run's
 records at a time, and each change has to be told. With the conditions of a reading taken out, its test names
-the changes that go untold ([51822703145](https://github.com/pchrysostomou/ananke/actions/runs/51822703145)).
+the changes that go untold ([51826747408](https://github.com/pchrysostomou/ananke/actions/runs/51826747408)).
 
 **Not covered.** The crash is at the sync, so the write is always whole on the disk. A crash before the sync
 ends, where the node has to apply `s` again from its log, is left to the random crashes of the sweeps.
@@ -42649,9 +42649,10 @@ again and it does not apply it again.
 SHARD.md §10 named 7, 8 and linearizability. Checks 4 and 9 trip on the same seeds, and its table says so now.
 
 **Measured.** On 990 of 1,000 seeds all five trip
-([51823618886](https://github.com/pchrysostomou/ananke/actions/runs/51823618886)). On the other ten the second
-batch was on the disk, though its sync had not returned. Those runs are asked what a run of the correct node
-is, and pass. The first twenty seeds all trip, and 98 of the first hundred.
+([51826747408](https://github.com/pchrysostomou/ananke/actions/runs/51826747408), and
+[51810835683](https://github.com/pchrysostomou/ananke/actions/runs/51810835683) for check 9). On the other ten
+the second batch was on the disk, though its sync had not returned. Those runs are asked what a run of the
+correct node is, and pass. The first twenty seeds all trip, and 98 of the first hundred.
 
 So the sweep's test asks for nine seeds in ten at every tier (D-061). The equivalence test, which feeds each
 check a run in pieces and as a whole and compares the two, holds checks 7, 8 and 9 to this variant at every
@@ -42675,7 +42676,7 @@ times that the test harness prints and not CPU seconds, for all of them alike
 | Check 9 asks nothing at an apply | the equivalence test |
 | The client goes on as it did before D-179 | the sweep: the second client does not end |
 
-Each ran 20 seeds ([51822703145](https://github.com/pchrysostomou/ananke/actions/runs/51822703145)).
+Each ran 20 seeds ([51826747408](https://github.com/pchrysostomou/ananke/actions/runs/51826747408)).
 
 ---
 
