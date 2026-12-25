@@ -40936,6 +40936,12 @@ same delegation.
 - `a_follower_that_restarts_keeps_its_promise` (#362) and
   `a_server_that_starts_ignores_vote_requests_for_one_election_timeout`. The second holds each
   exception of rule 3. With `PromiseForgottenAtStart` (bit 24) the server votes at once.
+- `a_left_out_follower_that_restarts_keeps_its_promise`. A change has made the server a voter again, and
+  its own log still leaves it out. It refuses each heartbeat, and the leader's lease rests on those
+  refusals alone. With the same variant another leader is elected and commits, and a read by the lease is
+  stale. Where such a server alone starts without the promise, this is the one that fails of 460 tests of
+  the core and its harnesses
+  ([51766858755](https://github.com/pchrysostomou/ananke/actions/runs/51766858755)).
 - `an_answer_in_a_later_term_lifts_no_promise` and `a_promise_keeps_every_kind_of_answer_out`, with
   `PromiseForgottenAtAnswer` (bit 25).
 - `an_answer_to_an_earlier_office_is_no_promise` and `an_answer_to_an_earlier_office_confirms_no_read`
