@@ -94,7 +94,8 @@ use std::time::Duration;
 use ananke_env::moirae::Export;
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
 use ananke_env::{
-    Clock, Either, Environment, Instant, MessageId, Network, NodeId, Socket, TraceEvent, race,
+    Clock, DropReason, Either, Environment, Instant, MessageId, Network, NodeId, Socket,
+    TraceEvent, race,
 };
 use ananke_raft::apply::Command;
 use ananke_raft::client::{Reply, Request};
@@ -908,7 +909,9 @@ impl Report {
     /// (nightly 51762051463, the only failure of ten thousand). A write whose client still
     /// waited when the run ended has no outcome either, as in the raft sweep (D-102).
     ///
-    /// A range that drops the writes it hears still fails: they were delivered.
+    /// A range that drops the writes it hears still fails: they were delivered. So does one
+    /// whose servers are gone, since a request that finds no server counts as heard
+    /// ([`Report::heard_after_heal_of`]).
     // D-222: a write that no server heard is no evidence.
     #[must_use]
     pub fn write_heard_after_heal_of(&self, range: u64) -> bool {
@@ -933,9 +936,14 @@ impl Report {
     }
 
     /// The operations of `range` asked for at or after the last heal that say something of it.
-    /// One that returned does. So does one of which a request was delivered to a server, if
-    /// its client's wait for it ([`WRITE_TIMEOUT`], or [`OP_TIMEOUT`] for a read) was over
-    /// before the run ended.
+    /// One that returned does. So does one of which a request was delivered to a server, or
+    /// found no socket at the server's address, if its client's wait for it ([`WRITE_TIMEOUT`],
+    /// or [`OP_TIMEOUT`] for a read) was over before the run ended.
+    ///
+    /// This scenario stops no server, so one that is not at its address has gone by itself. A
+    /// request that was dropped for another reason says nothing of the servers: the network
+    /// lost it, cut the link or let no frame of that length through, or the client's own send
+    /// queue was full.
     // D-222
     fn heard_after_heal_of(&self, range: u64) -> Vec<Heard> {
         let key_range = self.cluster.key_range();
@@ -972,7 +980,12 @@ impl Report {
                         under_way.insert(*id, (request.client, *invoked));
                     }
                 }
-                TraceEvent::MessageDelivered { id, .. } => {
+                TraceEvent::MessageDelivered { id, .. }
+                | TraceEvent::MessageDropped {
+                    id,
+                    reason: DropReason::Unreachable,
+                    ..
+                } => {
                     if let Some(operation) = under_way.get(id)
                         && let (write, true) = asked[operation]
                     {
@@ -2357,7 +2370,6 @@ mod tests {
     //! refusal at any tier, so neither the fold's bounds nor the refusal clause is
     //! held by a sweep; both are held here.
 
-    use ananke_env::DropReason;
     use ananke_raft::core::Variant;
     use ananke_raft::node::SINGLE_GROUP;
 
@@ -2608,7 +2620,8 @@ mod tests {
     ///   no leader proposed it, which is what a range with no leader leaves behind — and the
     ///   history holds no such write, which is why the clause reads the clients' own records;
     /// - the same with the delivery left out **passes**, which is seed 4088's shape: no server
-    ///   heard the write (D-222);
+    ///   heard the write (D-222). So it does with the request dropped, but for one reason: where
+    ///   no server is at its address, it fails with the original message;
     /// - the same delivered, and cut while the client still waits, passes too: the write has no
     ///   outcome yet;
     /// - cut just after the range's leader proposed one of its writes, with nothing more until
@@ -2703,10 +2716,11 @@ mod tests {
             ids
         };
         let delivers = |record: &TraceRecord, ids: &BTreeSet<MessageId>| matches!(&record.event, TraceEvent::MessageDelivered { id, .. } if ids.contains(id));
-        // Nothing happens until every client has given up what it asked for.
-        let stands_still = |mut records: Vec<TraceRecord>| {
+        // Nothing happens until a client that waits for `wait` has given up what it asked for:
+        // `WRITE_TIMEOUT` for a write, and `OP_TIMEOUT`, which is longer, for a read.
+        let stands_still = |mut records: Vec<TraceRecord>, wait: Duration| {
             let last = records.last().expect("a run has records").at;
-            let at = last + OP_TIMEOUT + Duration::from_nanos(1);
+            let at = last + wait + Duration::from_nanos(1);
             records.push(TraceRecord {
                 at,
                 decided: at,
@@ -2751,7 +2765,7 @@ mod tests {
                 .filter(|record| delivers(record, &carried))
                 .cloned(),
         );
-        let unanswered = stands_still(unanswered);
+        let unanswered = stands_still(unanswered, OP_TIMEOUT);
         assert_eq!(
             verdict(&mut report, unanswered.clone()),
             Some(format!(
@@ -2790,12 +2804,40 @@ mod tests {
                 .cloned(),
         );
         assert_eq!(
-            verdict(&mut report, stands_still(lost.clone())),
+            verdict(&mut report, stands_still(lost.clone(), WRITE_TIMEOUT)),
             None,
             "asked, and no server heard it"
         );
         assert!(report.write_asked_after_heal_of(range));
         assert!(!report.write_heard_after_heal_of(range));
+
+        // The same write dropped, for each reason there is. Only where no server is at the
+        // address is that the servers' doing.
+        let sent = lost.last().expect("the write was sent").clone();
+        let TraceEvent::MessageSent { id, from, to, .. } = sent.event else {
+            panic!("the last record of the write is its message, not {sent:?}");
+        };
+        for (reason, expected) in [
+            (DropReason::Unreachable, &wedged),
+            (DropReason::Injected, &None),
+            (DropReason::Partitioned, &None),
+            (DropReason::Oversized, &None),
+            (DropReason::QueueFull, &None),
+        ] {
+            let mut dropped = lost.clone();
+            let event = TraceEvent::MessageDropped {
+                id,
+                from,
+                to,
+                reason,
+            };
+            dropped.push(TraceRecord { event, ..sent });
+            assert_eq!(
+                &verdict(&mut report, stands_still(dropped, WRITE_TIMEOUT)),
+                expected,
+                "asked, and dropped as {reason:?}"
+            );
+        }
 
         // The same write heard by a server: no evidence while its client waits for it.
         let mut heard = lost;
@@ -2814,7 +2856,7 @@ mod tests {
 
         // Its client has given it up, and nothing was proposed of it.
         assert_eq!(
-            verdict(&mut report, stands_still(heard)),
+            verdict(&mut report, stands_still(heard, WRITE_TIMEOUT)),
             wedged,
             "heard, never proposed"
         );
@@ -2871,7 +2913,10 @@ mod tests {
             })
             .expect("the range's leader proposed a write of it after the heal");
         assert_eq!(
-            verdict(&mut report, stands_still(ran[..=proposed].to_vec())),
+            verdict(
+                &mut report,
+                stands_still(ran[..=proposed].to_vec(), WRITE_TIMEOUT)
+            ),
             wedged,
             "asked, proposed, never applied"
         );
@@ -2884,8 +2929,8 @@ mod tests {
     /// Seed 4088, pinned by its mechanism: after the heal its clients asked range 2 for one
     /// write, the network lost the request, and the range answered what it heard. The clause
     /// called that a wedge (nightly 51762051463, the only failure of its ten thousand). In
-    /// sixty thousand runs, half on the tree of D-209 to D-221 and half on `main` before it,
-    /// this was the only range that completed no write after the heal.
+    /// thirty thousand uniform runs, half on the tree of D-209 to D-221 and half on `main`
+    /// before it, this was the only range that completed no write after the heal.
     // D-222: a write that no server heard is no evidence.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
