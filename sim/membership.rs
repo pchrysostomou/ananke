@@ -3038,10 +3038,11 @@ mod tests {
     /// before it, this was the only range that completed no write after the heal.
     ///
     /// The nodes run as they did when the seed was found, which is what
-    /// `EntryLeavesOutAddresses` keeps. Since D-223 a leader asks range 0 about servers 4 and
-    /// 5 before they join, so every run of this scenario is another one, and none of a hundred
-    /// thousand uniform ones has such a range.
-    // D-222: a write that no server heard is no evidence. D-223: the run as it was found.
+    /// `EntryLeavesOutAddresses` and `UnroutedAnswerDropped` keep. Since D-223 a leader asks
+    /// range 0 about servers 4 and 5 before they join, so every run of this scenario is another
+    /// one, and none of a hundred thousand uniform ones has such a range. Since D-230 servers 4
+    /// and 5 answer a leader that they have no address of.
+    // D-222: a write that no server heard is no evidence. D-223, D-230: the run as it was found.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
         const RANGE: u64 = 2;
@@ -3050,7 +3051,10 @@ mod tests {
             4088,
             Variant::Correct,
             NodeVariants::correct(),
-            RangeVariants::of(&[RangeVariant::EntryLeavesOutAddresses]),
+            RangeVariants::of(&[
+                RangeVariant::EntryLeavesOutAddresses,
+                RangeVariant::UnroutedAnswerDropped,
+            ]),
         );
         assert!(report.uniform(), "seed 4088 is uniformly scheduled");
         let key_range = Cluster::Node.key_range();

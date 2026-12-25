@@ -63,6 +63,7 @@
 //! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
 //! | `RangeCollectionHeld` / `RangeCollectionReleased` | `log` `ananke.range.collection-held` / `.collection-released` |
 //! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
+//! | `AnswerReturned`                         | `log` `ananke.range.answer-returned`          |
 //! | `FrameUnrouted`                          | `log` `ananke.range.frame-unrouted`           |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
@@ -1622,6 +1623,21 @@ fn convert(
                 ("range", int(*range)),
                 ("term", int(*term)),
                 ("prev_index", int(*prev_index)),
+            ])),
+        ),
+        // D-230
+        TraceEvent::AnswerReturned {
+            server,
+            range,
+            to,
+            kind,
+        } => log(
+            "ananke.range.answer-returned",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+                ("kind", Json::str(kind)),
             ])),
         ),
         // D-223
