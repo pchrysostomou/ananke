@@ -85,6 +85,10 @@ fn a_right_half_on_a_node_that_is_no_voter_is_caught_where_it_is_made() {
     // The creation is the third of the split's four records.
     assert_eq!(says(&broken[..broken.len() - 2]), Ok(()));
     names(says(&broken[..broken.len() - 1]), 4, "[1, 2, 3]");
+    // It stops the run: no other check has anything to say of it.
+    let run = made_on(&before_a_split(), 1);
+    assert_eq!(folded(&run).verdict(), Ok(()));
+    names(folded(&made_on(&run, 4)).verdict(), 4, "[1, 2, 3]");
 }
 
 #[test]
