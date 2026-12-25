@@ -44043,7 +44043,18 @@ shape" is `a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_u
 | the hook takes a joint entry, a learner or a system range | the host, three plants | each by its name |
 | only the first leader's entry counts | the reading | the second leader's is refused |
 
-The runs: @RUNS@
+The host's five are in [51832645680](https://github.com/pchrysostomou/ananke/actions/runs/51832645680).
+The two checks', the reading's and the one with the descriptor are in
+[51833482163](https://github.com/pchrysostomou/ananke/actions/runs/51833482163). The early cut and the tree that
+deletes nothing are in [51834063227](https://github.com/pchrysostomou/ananke/actions/runs/51834063227). The
+others are in [51835023864](https://github.com/pchrysostomou/ananke/actions/runs/51835023864). The second and
+the third run are red for plants that were caught in other words than their manifest asked for. The last run has
+those again.
+
+**The cost.** The test's weight is 1,273.6 CPU seconds at the nightly's 10,000 seeds: 305.75 CPU seconds at 1,000
+seeds beside 246.61 of the reference test, on two machines
+([51833866935](https://github.com/pchrysostomou/ananke/actions/runs/51833866935)). The lightest shard would have
+become the heaviest with it, so all rows are divided again by the table's rule.
 
 ### SHARD.md
 
