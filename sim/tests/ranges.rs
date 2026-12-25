@@ -1608,16 +1608,51 @@ fn ways_of(run: u64, case: Way, variants: NodeVariants, want: &str, names: &str)
     println!("ways, {case:?}, {variants}: {want} on {run} of {run} seeds");
 }
 
-/// A node that lost its store gets a user range back by a snapshot, which brings the range's
-/// descriptor, and never by its log. So the range's right half is never beside it: its keys keep
-/// their values, no key is left outside every range, and no two ranges claim one span (#248,
-/// #372). Nor does a node that starts again on that store vote in a range it lost. On every seed.
+/// One case of `ranges::ways` on the correct node, on every seed. A node that lost its store gets
+/// a user range back by a snapshot, which brings the range's descriptor, and never by its log. So
+/// the range is never beside its right half with an older state. The run asks each time that the
+/// right half's keys keep their values, that no key is left outside every range, that no two
+/// ranges claim one span (#248, #372), and that the node votes in no range that it lost.
+fn comes_back(case: Way) {
+    ways_of(seeds(), case, NodeVariants::correct(), "GOOD", "votes ok");
+}
+
+/// The log of the range holds old values of the right half's keys ([`Way::Values`]).
 // D-NNN
 #[test]
-fn a_range_comes_back_to_a_lost_store_beside_nothing_of_its_right_half() {
-    for case in ways::REPLAYS.into_iter().chain([Way::Later]) {
-        ways_of(seeds(), case, NodeVariants::correct(), "GOOD", "votes ok");
-    }
+fn a_range_that_comes_back_puts_no_old_value_over_its_right_half() {
+    comes_back(Way::Values);
+}
+
+/// A part of the log would be replayed below the split, and a snapshot brings the rest
+/// ([`Way::Outside`]).
+// D-NNN
+#[test]
+fn a_range_that_comes_back_leaves_no_key_outside_every_range() {
+    comes_back(Way::Outside);
+}
+
+/// An earlier split in the log would give the range a descriptor over its right half
+/// ([`Way::Described`]).
+// D-NNN
+#[test]
+fn a_range_that_comes_back_claims_no_span_of_its_right_half() {
+    comes_back(Way::Described);
+}
+
+/// The node stops after that split, and the range comes by a snapshot ([`Way::Worse`]).
+// D-NNN
+#[test]
+fn a_range_that_comes_back_removes_no_key_of_its_right_half() {
+    comes_back(Way::Worse);
+}
+
+/// The node starts twice more on the store that a re-seed built, before any stream, and the
+/// range's leader is gone ([`Way::Later`]).
+// D-NNN
+#[test]
+fn a_node_that_starts_again_on_a_new_store_votes_in_no_range_it_lost() {
+    comes_back(Way::Later);
 }
 
 /// The pair, `ReseedMakesUserRanges`, the node before D-NNN: the log of the range writes old

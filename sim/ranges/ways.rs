@@ -47,9 +47,6 @@ pub enum Case {
 /// What a case says ([`way`]), and the trace of its run.
 pub type Traced = Result<(String, Vec<TraceRecord>), String>;
 
-/// The cases that begin with a replay of the parent's log.
-pub const REPLAYS: [Case; 4] = [Case::Values, Case::Outside, Case::Described, Case::Worse];
-
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
