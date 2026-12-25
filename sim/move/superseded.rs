@@ -31,8 +31,8 @@ use ananke_shard::range_variant::RangeVariants;
 use super::{INCOMING, OUTGOING, checked, compact_first_range, id, raft_checks, ready_cluster};
 use crate::collection::silence;
 use crate::raft::{leader_of_range, server_addr};
+use crate::ranges::FIRST_RANGE;
 use crate::ranges::fixture::start_move;
-use crate::ranges::{FIRST_RANGE, NODES};
 
 /// How long the driver waits for node 3 to append the last configuration.
 const STEP: Duration = Duration::from_secs(3);
@@ -115,23 +115,24 @@ impl CutOffLeader {
     /// What was not so.
     pub fn replaced(&self) -> Result<Replaced, String> {
         let cut_at = self.records[self.cut].at;
-        let TraceEvent::RaftConfig { index, .. } = self.records[self.appended].event else {
-            return Err(self.lost("node 3 did not append the last configuration"));
-        };
         let own = self.records[..self.cut].iter().rev();
-        let term = own
-            .filter_map(|record| match record.event {
-                TraceEvent::RaftAppend {
-                    server: OUTGOING,
-                    range: FIRST_RANGE,
-                    index: at,
-                    entry_term,
-                    ..
-                } if at == index => Some(entry_term),
-                _ => None,
-            })
-            .next()
-            .ok_or_else(|| self.lost("node 3 had no last configuration on its disk"))?;
+        let last = own.clone().find_map(|record| match record.event {
+            TraceEvent::RaftAppend {
+                server: OUTGOING,
+                range: FIRST_RANGE,
+                index,
+                entry_term,
+                ..
+            } => Some((index, entry_term)),
+            _ => None,
+        });
+        let (index, term) = last.ok_or_else(|| self.lost("node 3 had nothing on its disk"))?;
+        if !matches!(&self.records[self.appended].event, TraceEvent::RaftConfig {
+                server: OUTGOING, range: FIRST_RANGE, index: at, old, joint: false, ..
+            } if *at == index && !old.contains(&OUTGOING))
+        {
+            return Err(self.lost("node 3's last entry before the cut was no removal of its own"));
+        }
         let taken: BTreeSet<(u64, u64)> = self.records[self.cut..]
             .iter()
             .take_while(|record| record.at == cut_at)
@@ -140,7 +141,7 @@ impl CutOffLeader {
                 _ => None,
             })
             .collect();
-        let whole: BTreeSet<(u64, u64)> = (1..=NODES)
+        let whole: BTreeSet<(u64, u64)> = (1..=INCOMING)
             .filter(|&other| other != OUTGOING)
             .flat_map(|other| [(OUTGOING, other), (other, OUTGOING)])
             .collect();
@@ -328,5 +329,242 @@ pub fn cut_off_leader(seed: u64, variants: RangeVariants) -> CutOffLeader {
         cut,
         healed,
         records: cluster.sim.trace(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! What a run of shape (b) must not lose: either half of [`CutOffLeader::check`], and each
+    //! thing that [`CutOffLeader::replaced`] and [`CutOffLeader::removed`] read off the trace.
+
+    use super::*;
+    use crate::raft::run_end::{STILL_WAITS, left_waiting};
+
+    /// Node 3's last configuration: its index and its term.
+    fn the_entry(run: &CutOffLeader) -> (u64, u64) {
+        let own = run.records[..run.cut].iter().rev();
+        own.filter_map(|record| match record.event {
+            TraceEvent::RaftAppend {
+                server: OUTGOING,
+                range: FIRST_RANGE,
+                index,
+                entry_term,
+                ..
+            } => Some((index, entry_term)),
+            _ => None,
+        })
+        .next()
+        .expect("node 3 appended it")
+    }
+
+    /// The first record from the cut on whose event `is`.
+    fn first(run: &CutOffLeader, is: impl Fn(&TraceEvent) -> bool) -> usize {
+        let after = run.records[run.cut..].iter();
+        let at = after.map(|record| &record.event).position(is);
+        run.cut + at.expect("the run has one")
+    }
+
+    /// Seed 0's correct run passes, and fails with one more thing wrong in its records that only
+    /// one half of the verdict sees: a descriptor that still waits at the run's end, and a second
+    /// leader of a term.
+    #[test]
+    fn a_cut_off_leaders_check_asks_both_layers_to_the_runs_end() {
+        let mut run = cut_off_leader(0, RangeVariants::correct());
+        assert_eq!(run.check(), Ok(()));
+        assert!(run.replaced().is_ok_and(|replaced| replaced.by_the_first));
+        assert!(matches!(run.removed(), Ok(Gone::AfterTheHeal(_))));
+
+        let records = run.records.clone();
+        run.records = left_waiting(&records);
+        let why = run.check().expect_err("a descriptor still waits");
+        assert!(why.contains(STILL_WAITS), "{why}");
+
+        run.records = records;
+        let led = first(&run, |event| {
+            matches!(
+                event,
+                TraceEvent::RaftLeader {
+                    range: FIRST_RANGE,
+                    ..
+                }
+            )
+        });
+        let mut second = run.records[led].clone();
+        if let TraceEvent::RaftLeader { server, .. } = &mut second.event {
+            *server = if *server == 1 { 2 } else { 1 };
+        }
+        run.records.push(second);
+        let why = run.check().expect_err("one term has two leaders");
+        assert!(why.starts_with("seed 0: election safety: "), "{why}");
+    }
+
+    /// The leader whose entry commits in the place of node 3's need not be the first after it.
+    #[test]
+    fn a_second_leaders_entry_replaces_node_3s_too() {
+        let mut run = cut_off_leader(0, RangeVariants::correct());
+        let (_, before) = the_entry(&run);
+        // Every later term of X is one higher, and a leader that nobody followed had the first.
+        let led = first(&run, |event| {
+            matches!(
+                event,
+                TraceEvent::RaftLeader {
+                    range: FIRST_RANGE,
+                    ..
+                }
+            )
+        });
+        let deposed = run.records[led].clone();
+        for record in &mut run.records {
+            match &mut record.event {
+                TraceEvent::RaftLeader {
+                    range: FIRST_RANGE,
+                    term,
+                    ..
+                }
+                | TraceEvent::RaftAppend {
+                    range: FIRST_RANGE,
+                    entry_term: term,
+                    ..
+                } if *term > before => {
+                    *term += 1;
+                }
+                _ => {}
+            }
+        }
+        run.records.insert(led, deposed);
+        assert!(run.replaced().is_ok_and(|replaced| !replaced.by_the_first));
+    }
+
+    /// Each thing that a run states of its shape is read off the trace, and the run says which one
+    /// its records lack.
+    #[test]
+    fn a_cut_that_lacks_a_part_says_which() {
+        type Doctor = fn(&mut CutOffLeader);
+        let lacks: [(Doctor, &str); 6] = [
+            (
+                |run| {
+                    let joint = run.records[..run.appended].iter().rposition(|record| {
+                        matches!(
+                            record.event,
+                            TraceEvent::RaftConfig {
+                                server: OUTGOING,
+                                range: FIRST_RANGE,
+                                joint: true,
+                                ..
+                            }
+                        )
+                    });
+                    run.appended = joint.expect("a joint entry");
+                },
+                "node 3's last entry before the cut was no removal of its own",
+            ),
+            (
+                |run| {
+                    run.records.remove(run.cut);
+                },
+                "node 3 was not cut off as it appended the last configuration",
+            ),
+            (
+                |run| {
+                    let (index, term) = the_entry(run);
+                    let theirs = first(run, |event| {
+                        matches!(
+                            event,
+                            TraceEvent::RaftAppend {
+                                range: FIRST_RANGE,
+                                ..
+                            }
+                        )
+                    });
+                    let TraceEvent::RaftAppend {
+                        index: at,
+                        entry_term,
+                        server,
+                        ..
+                    } = &mut run.records[theirs].event
+                    else {
+                        unreachable!("found by its event");
+                    };
+                    (*at, *entry_term, *server) = (index, term, 1);
+                },
+                "node 1 had node 3's last configuration too",
+            ),
+            (
+                |run| {
+                    let (entry, _) = the_entry(run);
+                    let commit = first(run, |event| {
+                        matches!(event, TraceEvent::RaftCommit { range: FIRST_RANGE, index, .. }
+                            if *index >= entry)
+                    });
+                    if let TraceEvent::RaftCommit { server, .. } = &mut run.records[commit].event {
+                        *server = OUTGOING;
+                    }
+                },
+                "node 3 committed its last configuration",
+            ),
+            (
+                |run| {
+                    run.records.retain(|record| {
+                        !matches!(
+                            record.event,
+                            TraceEvent::RaftCommit {
+                                range: FIRST_RANGE,
+                                ..
+                            }
+                        )
+                    });
+                    run.healed = run.healed.min(run.records.len());
+                },
+                "no entry committed in its place",
+            ),
+            (
+                |run| {
+                    for record in &mut run.records {
+                        if let TraceEvent::RaftLeader { server, .. } = &mut record.event {
+                            *server = OUTGOING;
+                        }
+                    }
+                },
+                "the entry in its place is of term",
+            ),
+        ];
+        for (doctor, what) in lacks {
+            let mut run = cut_off_leader(0, RangeVariants::correct());
+            doctor(&mut run);
+            let why = run.replaced().map(|_| ()).expect_err(what);
+            assert!(why.starts_with(&format!("seed 0: {what}")), "{why}");
+        }
+    }
+
+    /// The one deletion of a run is node 3's, of X, and it falls in the cut before any descriptor
+    /// that leaves node 3 out, or after the heal and after one.
+    #[test]
+    fn a_deletion_is_the_one_and_on_its_side_of_the_proof() {
+        let mut run = cut_off_leader(0, RangeVariants::correct());
+        let gone = first(&run, |event| {
+            matches!(event, TraceEvent::RangeRemoved { .. })
+        });
+        let records = run.records.clone();
+
+        run.records.push(records[gone].clone());
+        let why = run.removed().expect_err("two deletions");
+        assert!(why.ends_with("2 replicas were deleted, not one"), "{why}");
+
+        run.records.clone_from(&records);
+        run.records.remove(gone);
+        let why = run.removed().expect_err("no deletion");
+        assert!(why.ends_with("0 replicas were deleted, not one"), "{why}");
+
+        run.records.clone_from(&records);
+        run.records[gone].node = run.records[gone].node.map(|_| ananke_env::NodeId::new(1));
+        let why = run.removed().expect_err("node 1's deletion");
+        assert!(why.contains("the one deletion was"), "{why}");
+
+        run.records.clone_from(&records);
+        run.healed = run.records.len() - 1;
+        let why = run
+            .removed()
+            .expect_err("in the cut, and after the descriptor");
+        assert!(why.contains("in the cut: true"), "{why}");
     }
 }
