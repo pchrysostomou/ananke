@@ -27,9 +27,8 @@
 //! thousand seeds. [`NodeVariant::SweepReadsTheRecordFirst`] is another (D-217).
 //! [`NodeVariant::UnheldLocalDropped`] has a deterministic check too,
 //! and `sim/split.rs`'s late copy and directed clients catch it on every seed (D-195).
-//! D-180's two, [`NodeVariant::PlaceholderRefusalDropped`] and
-//! [`NodeVariant::UnanswerableStreamTakesASlot`], have one each as well, and
-//! `sim/ranges/placeholder.rs`'s directed runs catch both on every seed.
+//! D-180's [`NodeVariant::PlaceholderRefusalDropped`] has one as well, and
+//! `sim/ranges/placeholder.rs`'s directed runs catch it on every seed.
 //! The `snapshot` task's own are [`NodeVariant::SNAPSHOT`], each a way
 //! to get a snapshot keyed by range and follower wrong; they are caught the same way,
 //! by deterministic checks in [`mod@crate::snapshot`].
@@ -550,16 +549,6 @@ pub enum NodeVariant {
     /// every seed, by `sim/ranges/placeholder.rs`'s five-node cut and its lost voter.
     // D-180
     PlaceholderRefusalDropped,
-    /// A stream whose sender this node holds no route to takes a slot under the receive
-    /// cap, as it did before D-180. No answer to it ever leaves, so its sender starts it
-    /// again and again and it never ends here, and the slot is held for as long as that
-    /// sender leads. Under D-180 every placeholder without a route draws such a stream, so
-    /// two of them starve the routable streams to a node with a cap of two. Caught by a
-    /// deterministic check in this crate
-    /// (`streams_without_a_route_leave_both_receive_slots_to_one_with`) and, on every seed,
-    /// by `sim/ranges/placeholder.rs`'s three streams.
-    // D-180
-    UnanswerableStreamTakesASlot,
     /// The clean-up of a range's old snapshot versions as it was before D-217. It reads the
     /// range's snapshot record first and lists the directories after, and it empties every
     /// version that the record, a stream and an overlap refusal's wait do not name.
@@ -689,7 +678,6 @@ impl NodeVariant {
         NodeVariant::SilentWhileInstalling,
         NodeVariant::UnheldLocalDropped,
         NodeVariant::PlaceholderRefusalDropped,
-        NodeVariant::UnanswerableStreamTakesASlot,
         NodeVariant::SweepReadsTheRecordFirst,
         NodeVariant::UnfinishedReseedOpened,
         NodeVariant::JobsRunInsideTheSwitch,
@@ -934,15 +922,15 @@ impl NodeVariant {
             NodeVariant::UnheldLocalDropped => 1 << 56,
             // D-180: a placeholder's rejection dropped where it has no route.
             NodeVariant::PlaceholderRefusalDropped => 1 << 57,
-            // D-180: a slot taken by a stream the node has no route to answer.
-            NodeVariant::UnanswerableStreamTakesASlot => 1 << 58,
+            // Bit 58 was `UnanswerableStreamTakesASlot`, whose rule went with D-NNN: every
+            // stream can be answered now.
             // D-212: a re-seed that ends with no marker and is opened without one.
             NodeVariant::UnfinishedReseedOpened => 1 << 59,
             // D-217: a clean-up of old versions that reads the record before the listing.
             NodeVariant::SweepReadsTheRecordFirst => 1 << 60,
             // D-220: the jobs of a range run inside its install's switch.
             NodeVariant::JobsRunInsideTheSwitch => 1 << 61,
-            // D-226: a stream is known by its take as well. One bit is left.
+            // D-226: a stream is known by its take as well. Bits 49 and 58 are left.
             NodeVariant::StreamOfNoTake => 1 << 62,
         }
     }
@@ -1009,7 +997,6 @@ impl NodeVariant {
             NodeVariant::SilentWhileInstalling => "SilentWhileInstalling",
             NodeVariant::UnheldLocalDropped => "UnheldLocalDropped",
             NodeVariant::PlaceholderRefusalDropped => "PlaceholderRefusalDropped",
-            NodeVariant::UnanswerableStreamTakesASlot => "UnanswerableStreamTakesASlot",
             NodeVariant::SweepReadsTheRecordFirst => "SweepReadsTheRecordFirst",
             NodeVariant::UnfinishedReseedOpened => "UnfinishedReseedOpened",
             NodeVariant::JobsRunInsideTheSwitch => "JobsRunInsideTheSwitch",
@@ -1139,7 +1126,8 @@ mod tests {
         // D-212
         // D-220
         // D-226
-        assert_eq!(NodeVariant::BUGS.len(), 63);
+        // D-NNN: D-180's second one went with its rule.
+        assert_eq!(NodeVariant::BUGS.len(), 62);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)

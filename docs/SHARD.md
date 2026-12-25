@@ -857,21 +857,33 @@ D-129). A placeholder on a node whose P
 still covers its span has its install refused by the overlap rule until P moves on, so
 such an answer can start streams that are refused; that cost is accepted with Q22.
 
-**Where the rejection goes (D-180).** A placeholder's rejection goes to the leader the
-way every message does: to the address that the node's own file names, or the one that a
+**Where an answer goes (D-180, D-NNN).** An answer goes to the server that asked, the way
+every message does: to the address that the node's own file names, or the one that a
 configuration of a range on this node carries (§7, D-223), or the one range 0 registered
-for the leader's node (§2, Q8; D-159). But a node can be reachable by a leader it holds
-no route to. It may have restarted or lost its store while range 0 had no leader to
-answer its lookup, or it may be cut off from every replica of range 0. Its placeholder
-would then be silent, which asks for nothing, and the leader would count it able to
-confirm reads it never can (D-129). So where the node has no route to the leader, the
-rejection goes to the transport sender of the frame that carried the AppendEntries: the
-address `recv` gave that frame (D-015) or, once Phase 6 authenticates peers, that peer.
-It leaves from the round that takes the append, in a frame of such rejections to that
-sender alone, and is never kept or sent again. Nothing is learned from it. No other Raft
-message goes that way except D-127's `Waiting`, because an acknowledgement or a chunk
-answer would let the leader count as able a replica it cannot hear from. A snapshot
-stream the node cannot answer takes no receive slot.
+for that server (§2, Q8; D-159). But a server that this node holds no route to can ask it
+something. The node may have been away while that server joined the range, it may hold only
+a placeholder of the range, or it may be cut off from every replica of range 0. If it then
+kept the answer back, a voter's grant would never reach the candidate, and with range 0
+silent nobody would be elected (#320). A placeholder would be silent, and the leader would
+count it able to confirm reads it never can (D-129). So where the node has no route to the
+server that asked, the answer to a pre-vote, a vote, an AppendEntries or a snapshot chunk
+goes to the transport sender of the frame that carried the request: the address `recv` gave
+that frame (D-015) or, once Phase 6 authenticates peers, that peer.
+
+A route is preferred where there is one, and looking for it has range 0 asked, so later
+answers take the route. The sender's address goes with the one answer and with nothing
+else: no request of this node's own goes there, and nothing is learned from it. An answer
+that waits for the disk (D-026) or for an install goes back to the sender of its own
+request, whatever came meanwhile. A snapshot stream from a server without a route is
+answered chunk by chunk like any other, and takes and gives back a receive slot like any
+other. The `Waiting` that the `net` task gives a chunk while an install is made (D-127)
+always goes to the sender of the chunk, in an ordinary frame. At another server it ends
+no stream and moves none.
+
+Every other frame that goes back says which server it is for, and a server drops one
+that is for another. A route is one server's address, and a sender's address has no such
+promise: another server may have it by now. If two candidates of one term both counted
+one vote, one of them could lead without an entry that is committed.
 
 R can still elect: R's voters are P's, P's leader keeps bringing P's replicas up to date,
 and each of them applies `s`. There are four exceptions. The first is a
@@ -1751,11 +1763,13 @@ only when its consequence lands.
     range named it later than that, or if no entry of another range on that node has named it
     since. Otherwise it is that range's: a replica that its log brought back after a lost
     store is held to no span. Asked at the run's end. Cheap.
-25. **A request to a voter has a route** (D-223). Fold `RaftConfig` and `FrameUnrouted`.
-    A node that drops a request because it has no address of the server that it is for,
-    where its latest configuration of the range names that server a voter, in either set
-    while it is joint, is a violation. A request to a server that is catching up, and an
-    answer, are counted and not judged. Cheap.
+25. **A request to a voter has a route, and no answer is dropped for want of one**
+    (D-223, D-NNN). Fold `RaftConfig` and `FrameUnrouted`. A node that drops a request
+    because it has no address of the server that it is for, where its latest configuration
+    of the range names that server a voter, in either set while it is joint, is a violation.
+    So is an answer that is dropped for that reason, whoever it is for: it could have gone
+    back to its request's sender (§5). A request to a server that is catching up is counted
+    and not judged. Cheap.
 
 **The re-add window: a named sweep assertion, the "wrong if" of Q26.** A replica is
 (range, node) and `ServerId` stays the node (Q26), so a range collected from a node and
@@ -3102,8 +3116,8 @@ shipped (Q38). Check 19's variant as question 2 settles it.
 - The operator's `AddNode` and `RemoveNode`, writes to range 0 carrying the node's id and
   address, traced `NodeAdded` and `NodeRemoved` (Q8); a leader reaches a non-bootstrap
   node through its record, and the configurations of its ranges carry the address from
-  there (§7, D-223). A placeholder's rejection reaches a leader its node has no address
-  of through the frame it answers (§5, D-180).
+  there (§7, D-223). An answer reaches a server that its node has no address of through
+  the frame of its request (§5, D-180, D-NNN).
 - A move (§7, steps 1 to 6): one `Change { voters: old − {s} ∪ {d} }`, never a removal and
   then an addition; `d`'s placeholder fed a snapshot through its hint of 1 (Q22), under
   the overlap rule; catch-up by D-029's round as built, a snapshot-fed learner counting

@@ -49,6 +49,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::ranges::addresses::{self, Outage, Restarted, TheTwo};
 use ananke_sim::ranges::held::{self, Beside, Case, Found};
+use ananke_sim::ranges::lags;
 use ananke_sim::ranges::left::{self, Back};
 use ananke_sim::ranges::placeholder::{self, Arm, Third, Traffic};
 use ananke_sim::ranges::queued;
@@ -1260,35 +1261,51 @@ fn cut_off(seeds: u64, arm: Arm) {
     let of = |figure: fn(&Traffic) -> usize| spread(&traffic, |t| figure(t) as u64);
     println!(
         "ranges: node 5 cut off from range 0, {arm:?}, on {seeds} seeds, least and most a seed: \
-         appends {:?}, rejections {:?}, received {:?}, streams {:?}, chunks {:?}; of the \
-         replica it held, appends {:?} and answers {:?}; lookups {:?}",
+         appends {:?}, rejections {:?}, received {:?}, streams {:?}, chunks {:?} and {:?} of \
+         their answers sent back; of the replica it held, appends {:?}, acknowledgements {:?} \
+         and answers sent back {:?}; lookups {:?}",
         of(|t| t.appends),
         of(|t| t.rejections),
         of(|t| t.received),
         of(|t| t.streams),
         of(|t| t.chunks),
+        of(|t| t.chunks_returned),
         of(|t| t.held_appends),
         of(|t| t.held_answers),
+        of(|t| t.held_returned),
         of(|t| t.lookups),
     );
 }
 
 /// A node cut off from every replica of range 0, with no address for the leader that takes
-/// it into a range (`placeholder::cut`): its placeholder's rejections reach that leader,
-/// each answering one append, and draw a snapshot stream inside the cut. Nothing else of the
-/// node's goes there: no answer to a chunk, and no acknowledgement by the replica it holds of
-/// another range the same leader leads. The snapshot installs only after range 0 has
-/// answered: the node learned the address from nobody else. On every seed.
+/// it into a range (`placeholder::cut`). Each answer of the node's goes back to where the
+/// request came from: its placeholder's rejections, and the answers of the replica that it holds
+/// of another range the same leader leads. So it is fed inside the cut. Before something brings
+/// it a route it sends that leader nothing but such answers, each to one request, and after that
+/// nothing goes back: it learns the address from no sender. On every seed.
 // D-180
+// D-NNN
 #[test]
-fn a_placeholder_without_a_route_is_heard_and_its_node_learns_none() {
+fn a_node_without_a_route_answers_its_leader_and_is_fed_without_range_zero() {
     cut_off(seeds(), Arm::Correct);
+}
+
+/// The pair, `UnroutedAnswerDropped`, the node before D-NNN, in the same cut. Its
+/// placeholder's rejections reach the leader, each answering one append, and draw a snapshot
+/// stream inside the cut. Nothing else of the node's goes there: no answer to a chunk, and no
+/// acknowledgement by the replica it holds. The snapshot installs only after range 0 has
+/// answered. Check 25 is the first to say so. On every seed.
+// D-180
+// D-NNN
+#[test]
+fn a_placeholder_that_only_rejects_without_a_route_is_not_fed_before_range_zero_answers() {
+    cut_off(share(), Arm::Before);
 }
 
 /// The same cut with the leader's address in the node's configuration, the control: every
 /// answer has a route, so nothing goes back to a sender, the replica acknowledges, and the
-/// range is fed inside the cut. Without it the test above could not tell a node that learns
-/// nothing from a cut too short to feed any node.
+/// range is fed inside the cut. Without it the test above could not tell a node that has no
+/// route from a cut too short to feed any node.
 // D-180
 #[test]
 fn a_placeholder_with_a_configured_route_is_fed_without_range_zero() {
@@ -1305,10 +1322,11 @@ fn a_placeholder_whose_leader_another_range_names_is_fed_without_range_zero() {
     cut_off(share(), Arm::Named);
 }
 
-/// The pair, `PlaceholderRefusalDropped`, the node before D-180, in the same cut: the
-/// leader's appends reach it, it sends its leader nothing, and no stream is opened. On every
-/// seed.
+/// `UnroutedAnswerDropped` and `PlaceholderRefusalDropped`, the node before D-180, in the same
+/// cut: the leader's appends reach it, it sends its leader nothing, and no stream is opened.
+/// Check 25 catches it too. On every seed.
 // D-180
+// D-NNN
 #[test]
 fn a_node_that_drops_a_placeholders_rejection_leaves_its_leader_deaf() {
     cut_off(share(), Arm::Dropped);
@@ -1321,12 +1339,16 @@ fn reads(what: &str, reads: &[placeholder::Reads]) {
     println!(
         "ranges: a voter lost while range 0 has no leader, {what}, on {} seeds, least and \
          most a seed: heard after {:?} ms, {:?} reads dropped and {:?} refused, at most {:?} \
-         registered at once",
+         registered at once, fed after {:?} ms and its loss settled after {:?} ms, counted able \
+         to confirm for {:?} us",
         reads.len(),
         spread(reads, |r| r.heard_after.as_millis() as u64),
         spread(reads, |r| r.dropped),
         spread(reads, |r| r.refused as u64),
         spread(reads, |r| r.outstanding),
+        spread(reads, |r| r.fed_after.as_millis() as u64),
+        spread(reads, |r| r.settled_after.as_millis() as u64),
+        spread(reads, |r| r.able_for.as_micros() as u64),
     );
 }
 
@@ -1334,19 +1356,34 @@ fn reads(what: &str, reads: &[placeholder::Reads]) {
 /// joined (`placeholder::lost_voter`). The placeholder's first frame of rejections tells the
 /// leader what no silence could. At the instant it arrives the leader forgets the store it
 /// knew (D-042), traces `RaftReadsConfirmable { confirmable: false }` (D-129) and drops the
-/// reads that wait. It refuses every later one, and goes on committing. The node sends its
-/// leader nothing but such rejections. On every seed.
+/// reads that wait. It refuses every later one, and goes on committing. The node's answers to
+/// the snapshot's chunks go back too, so it is fed and its loss is settled (D-212) while range 0
+/// is silent. On every seed.
 // D-180
+// D-NNN
 #[test]
 fn a_lost_voters_leader_is_told_that_it_can_confirm_no_read() {
     let asked = Asked::default();
     let held = each(seeds(), |seed| {
-        let run = placeholder::lost_voter(seed, NodeVariants::correct())?;
+        let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
+        let run = placeholder::lost_voter(seed, node, ranges)?;
         asked.add(&run.records);
         run.check()
     });
     asked.print("a voter lost while range 0 has no leader, the correct node");
     reads("the correct node", &held);
+}
+
+/// The pair, `UnroutedAnswerDropped`, the node before D-NNN: the leader is told all the same, by a
+/// node that sends it nothing but rejections, and that is never fed. On every seed.
+// D-NNN
+#[test]
+fn a_lost_voter_that_only_rejects_is_told_of_and_stays_empty() {
+    let dropped = RangeVariants::of(&[RangeVariant::UnroutedAnswerDropped]);
+    let held = each(share(), |seed| {
+        placeholder::lost_voter(seed, NodeVariants::correct(), dropped)?.check()
+    });
+    reads("UnroutedAnswerDropped", &held);
 }
 
 /// The pair, `PlaceholderRefusalDropped`: the leader hears nothing from the voter, counts it
@@ -1357,21 +1394,22 @@ fn a_lost_voters_leader_is_told_that_it_can_confirm_no_read() {
 fn a_lost_voters_leader_that_is_told_nothing_keeps_every_read() {
     let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
     let caught = each(share(), |seed| {
-        placeholder::lost_voter(seed, node)?.caught()
+        placeholder::lost_voter(seed, node, RangeVariants::correct())?.caught()
     });
     reads("PlaceholderRefusalDropped", &caught);
 }
 
-/// Prints what a node with two receive slots did with two streams it cannot answer and one
-/// it can.
+/// Prints what a node with two receive slots did with two streams from a leader that it has no
+/// route to and one from a leader that it has a route to.
 // D-180
 fn slots(what: &str, slots: &[placeholder::Slots]) {
     println!(
-        "ranges: two streams no answer leaves for and one with a route, at two receive slots, \
-         {what}, on {} seeds, least and most a seed: {:?} chunks unanswered, {:?} waits, fed \
-         after {:?} ms",
+        "ranges: two streams without a route and one with, {what}, on {} \
+         seeds, least and most a seed: {:?} chunks of the two and {:?} answers to them sent back, \
+         {:?} waits of the third, fed after {:?} ms",
         slots.len(),
-        spread(slots, |s| s.unanswerable as u64),
+        spread(slots, |s| s.unrouted as u64),
+        spread(slots, |s| s.returned as u64),
         spread(slots, |s| s.waits as u64),
         spread(slots, |s| s
             .fed_after
@@ -1379,26 +1417,55 @@ fn slots(what: &str, slots: &[placeholder::Slots]) {
     );
 }
 
-/// A node at a receive cap of two with two streams it has no route to answer, and then one
-/// it has (`placeholder::three_streams`): the third is fed whole and never told to wait for
-/// a slot, since the first two take none. On every seed.
+/// A node at a receive cap of two with two streams from a leader that it has no route to, and then
+/// one from a leader that it has a route to (`placeholder::three_streams`). Its answers to the
+/// two go back to where the chunks came from. So all three are fed, and no stream keeps a slot
+/// from the next. On every seed.
 // D-180
+// D-NNN
 #[test]
-fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
+fn streams_without_a_route_are_answered_and_leave_their_receive_slots() {
     let asked = Asked::default();
     let held = each(seeds(), |seed| {
-        let run = placeholder::three_streams(seed, NodeVariants::correct(), Third::NamesAnother)?;
+        let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
+        let run = placeholder::three_streams(seed, node, ranges, Third::NamesAnother)?;
         asked.add(&run.records);
         run.check()
     });
-    asked.print("two streams no answer leaves for and one with a route, the correct node");
+    asked.print("two streams without a route and one with, the correct node");
     slots("the correct node", &held);
 }
 
+/// The same at a receive cap of one. A stream without a route holds the only slot first, and
+/// another waits for it. All three are fed, so it gives the slot back when it ends. On every seed.
+// D-NNN
+#[test]
+fn a_stream_without_a_route_gives_its_receive_slot_back_when_it_ends() {
+    let held = each(share(), |seed| {
+        placeholder::three_streams_at_one_slot(seed)?.one_after_the_other()
+    });
+    slots("the correct node at one slot", &held);
+}
+
+/// The pair, `UnroutedAnswerDropped`, the node before D-NNN: no answer to a chunk of the two leaves,
+/// and neither is ever fed. The third is fed whole and never told to wait for a slot, since the
+/// first two take none. On every seed.
+// D-180
+// D-NNN
+#[test]
+fn streams_that_a_node_does_not_answer_are_never_fed() {
+    let dropped = RangeVariants::of(&[RangeVariant::UnroutedAnswerDropped]);
+    let caught = each(share(), |seed| {
+        let node = NodeVariants::correct();
+        placeholder::three_streams(seed, node, dropped, Third::NamesAnother)?.unfed()
+    });
+    slots("UnroutedAnswerDropped", &caught);
+}
+
 /// The same three streams, with the leader of the first two a voter of the third range. The
-/// snapshot of the third brings its address (D-223), and no entry past the snapshot does. So the
-/// node can answer the first two from there on and is fed them too, while range 0 has no
-/// leader. On every seed.
+/// snapshot of the third brings its address (D-223), and no entry past the snapshot does. So even
+/// a node that sends no answer to a chunk back, under `UnroutedAnswerDropped`, can answer the first
+/// two from there on and is fed them too, while range 0 has no leader. On every seed.
 ///
 /// The third's leader may compact its log again while it sends that snapshot, and send a second
 /// one. The node answers the first two before the second is there, so its route is from the
@@ -1408,21 +1475,10 @@ fn streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can() {
 fn a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges() {
     let fed = each(share(), |seed| {
         let node = NodeVariants::correct();
-        placeholder::three_streams(seed, node, Third::NamesTheLeader)?.told_by_a_snapshot()
+        let ranges = RangeVariants::of(&[RangeVariant::UnroutedAnswerDropped]);
+        placeholder::three_streams(seed, node, ranges, Third::NamesTheLeader)?.told_by_a_snapshot()
     });
     slots("the third names the leader of the two", &fed);
-}
-
-/// The pair, `UnanswerableStreamTakesASlot`: the two hold both slots, and the third waits
-/// for as long as the run lasts. On every seed.
-// D-180
-#[test]
-fn streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots() {
-    let node = NodeVariants::of(&[NodeVariant::UnanswerableStreamTakesASlot]);
-    let caught = each(share(), |seed| {
-        placeholder::three_streams(seed, node, Third::NamesAnother)?.starved()
-    });
-    slots("UnanswerableStreamTakesASlot", &caught);
 }
 
 /// Runs two voters that start again while range 0 has no leader, and prints how soon each range
@@ -1504,6 +1560,38 @@ fn no_route_between_them(variant: RangeVariant) {
     }
 }
 
+/// A voter that was away while node 4 joined the range answers node 4, though it has no address
+/// of it and range 0 has no leader to ask. So node 4 is elected.
+// D-NNN
+#[test]
+fn a_voter_that_lags_answers_a_voter_that_it_has_no_address_of() {
+    let elected = each(share(), |seed| {
+        lags::lagging(seed, RangeVariants::correct())?.check()
+    });
+    println!(
+        "ranges: a voter that lags: on {} seeds a leader after {:?} to {:?}",
+        elected.len(),
+        elected.iter().min().expect("a seed"),
+        elected.iter().max().expect("a seed")
+    );
+}
+
+/// The pair, `UnroutedAnswerDropped`, the node before D-NNN: its answers are dropped, and nobody
+/// is elected. On every seed.
+// D-NNN
+#[test]
+fn a_voter_that_lags_elects_nobody_where_its_answers_are_dropped() {
+    let words = each(share(), |seed| {
+        let dropped = RangeVariants::of(&[RangeVariant::UnroutedAnswerDropped]);
+        lags::lagging(seed, dropped)?.caught()
+    });
+    println!(
+        "ranges: UnroutedAnswerDropped, a voter that lags: on {} seeds: {}",
+        words.len(),
+        words[0]
+    );
+}
+
 /// The pair, `EntryLeavesOutAddresses`, the server before D-223. On every seed.
 // D-223
 #[test]
@@ -1547,16 +1635,42 @@ fn a_voter_that_was_fed_while_it_ran_starts_again_with_what_the_install_wrote() 
 }
 
 /// The pair, `EntryLeavesOutAddresses`: the snapshot's configuration has no address either, so
-/// the voter that was fed drops its requests to node 4. On every seed.
+/// the voter that was fed can ask node 4 for nothing. Node 4 looked its address up before range 0
+/// fell silent. So node 4 asks, is answered where its requests came from, and is elected. On every
+/// seed. Check 25 catches the variant where the other voter stood too.
+// D-223
+// D-NNN
+#[test]
+fn a_voter_that_knows_the_address_of_one_that_was_fed_is_elected_without_an_address_in_the_entry() {
+    let words = each(share(), |seed| {
+        let leaves_out = RangeVariants::of(&[RangeVariant::EntryLeavesOutAddresses]);
+        addresses::fed_a_live_install(seed, TheTwo::RunOn, leaves_out)?.led_by_the_one_that_knows()
+    });
+    let caught: Vec<&String> = words.iter().flatten().collect();
+    println!(
+        "ranges: EntryLeavesOutAddresses, a live install: a leader on {} seeds, and check 25 on {}: \
+         {:?}",
+        words.len(),
+        caught.len(),
+        caught.first()
+    );
+}
+
+/// The same with `UnroutedAnswerDropped`, so without D-223 and without D-NNN: the voter that was fed
+/// drops its requests to node 4 and its answers to it, and nobody is elected. On every seed.
 // D-223
 #[test]
 fn a_voter_that_was_fed_while_it_ran_elects_nobody_where_the_entry_leaves_addresses_out() {
     let words = each(share(), |seed| {
-        let leaves_out = RangeVariants::of(&[RangeVariant::EntryLeavesOutAddresses]);
-        addresses::fed_a_live_install(seed, TheTwo::RunOn, leaves_out)?.caught()
+        let neither = RangeVariants::of(&[
+            RangeVariant::EntryLeavesOutAddresses,
+            RangeVariant::UnroutedAnswerDropped,
+        ]);
+        addresses::fed_a_live_install(seed, TheTwo::RunOn, neither)?.caught()
     });
     println!(
-        "ranges: EntryLeavesOutAddresses, a live install: on {} seeds: {}",
+        "ranges: EntryLeavesOutAddresses and UnroutedAnswerDropped, a live install: on {} \
+         seeds: {}",
         words.len(),
         words[0]
     );

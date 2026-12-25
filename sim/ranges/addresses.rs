@@ -253,6 +253,33 @@ impl Restarted {
         elected.collect()
     }
 
+    /// The verdict on a variant's run in which one of the two has the other's address from
+    /// range 0, and the other has none: every range has a leader all the same. The one that has the
+    /// address asks, and is answered where its requests came from (D-NNN). The words of check 25
+    /// where the other asked too, since it dropped those requests; `None` where it had no time
+    /// to ask and the run is sound.
+    ///
+    /// # Errors
+    ///
+    /// What else the run did, with the seed.
+    // D-NNN
+    pub fn led_by_the_one_that_knows(&self) -> Result<Option<String>, String> {
+        let seed = self.seed;
+        self.range_0_has_no_leader()?;
+        for &range in &self.ranges {
+            if self.elected(range).is_none() {
+                return Err(format!(
+                    "seed {seed}: range {range} elected nobody in {HOLD:?}"
+                ));
+            }
+        }
+        match sound(seed, &self.records, self.taken_on) {
+            Ok(()) => Ok(None),
+            Err(why) if why.contains(", a voter of range ") => Ok(Some(why)),
+            Err(why) => Err(format!("{why}, and check 25 did not come first")),
+        }
+    }
+
     /// The verdict on a variant's run, `Ok` where it is caught: neither of the two is elected
     /// in any of the ranges, each dropped a request to the other and asked range 0 in vain,
     /// and check 25 is the first check to fail. Its words. A bootstrap node is in every node's

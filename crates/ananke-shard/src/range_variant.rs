@@ -432,6 +432,12 @@ pub enum RangeVariant {
     /// replica that no configuration names. Its bit is the one that was kept for it.
     // D-228
     SplitCreatesRightOnNonVoter,
+    /// A node drops an answer that it has no route for, as before D-NNN, but for a placeholder's
+    /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
+    /// arrives, and with range 0 silent nobody is elected (issue #320). It drops the chunks of a
+    /// stream that it cannot answer too, as D-180 had it. An instrument outside §10's count.
+    // D-NNN
+    UnroutedAnswerDropped,
 }
 
 impl RangeVariant {
@@ -472,6 +478,7 @@ impl RangeVariant {
         RangeVariant::LeaderTrustsItsFile,
         RangeVariant::SplitNotAtomicWithDescriptor,
         RangeVariant::SplitCreatesRightOnNonVoter,
+        RangeVariant::UnroutedAnswerDropped,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -543,7 +550,7 @@ impl RangeVariant {
             RangeVariant::EntryLeavesOutAddresses => 1 << 31,
             RangeVariant::StartIgnoresAddresses => 1 << 32,
             RangeVariant::LeaderTrustsItsFile => 1 << 33,
-            // Bit 34 is left to a branch that this tree does not carry.
+            RangeVariant::UnroutedAnswerDropped => 1 << 34,
             // D-181: a split's apply in two batches.
             RangeVariant::SplitNotAtomicWithDescriptor => 1 << 35,
             // D-228
@@ -591,7 +598,8 @@ impl RangeVariant {
             | RangeVariant::RefillTurnMovesTwice
             | RangeVariant::EntryLeavesOutAddresses
             | RangeVariant::StartIgnoresAddresses
-            | RangeVariant::LeaderTrustsItsFile => false,
+            | RangeVariant::LeaderTrustsItsFile
+            | RangeVariant::UnroutedAnswerDropped => false,
         }
     }
 
@@ -634,6 +642,7 @@ impl RangeVariant {
             RangeVariant::LeaderTrustsItsFile => "LeaderTrustsItsFile",
             RangeVariant::SplitNotAtomicWithDescriptor => "SplitNotAtomicWithDescriptor",
             RangeVariant::SplitCreatesRightOnNonVoter => "SplitCreatesRightOnNonVoter",
+            RangeVariant::UnroutedAnswerDropped => "UnroutedAnswerDropped",
         }
     }
 }
@@ -771,16 +780,16 @@ mod tests {
         // one for its learner, D-170's second one for placeholders, D-166's one for a
         // leader's answer to a collector, D-211's three, for what that answer rests on
         // and for how the node comes back, D-167's one for the deletion itself, D-181's one
-        // for a split's batch, and D-229's one for a deletion on an entry that has not
-        // committed, all of them §10's; and the two instruments
+        // for a split's batch, D-228's one for a split on a learner, and D-229's one for a
+        // deletion on an entry that has not committed, all of them §10's; and the two instruments
         // PROPOSED D-108 moved here from the node's set, D-113's one for D-092's refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
-        // task and its commands as they were, and D-223's three for a voter's address,
-        // none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 34);
+        // task and its commands as they were, D-223's three for a voter's address, and
+        // D-NNN's one for an answer without a route, none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 36);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -793,15 +802,15 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 18, "§10's eighteen built so far");
+        assert_eq!(counted, 19, "§10's nineteen built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's
         // (D-092's retry), D-140's (check 19's, the owner's ruling on D-093) and D-141's
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
         // client as built and K3 as first ruled, D-214's split as built, D-210's and
-        // D-209's, which keep the `meta` task and its commands as they were, and D-223's
-        // three for a voter's address.
+        // D-209's, which keep the `meta` task and its commands as they were, D-223's
+        // three for a voter's address, and D-NNN's one for an answer without a route.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -825,7 +834,8 @@ mod tests {
                 "RefillTurnMovesTwice",
                 "EntryLeavesOutAddresses",
                 "StartIgnoresAddresses",
-                "LeaderTrustsItsFile"
+                "LeaderTrustsItsFile",
+                "UnroutedAnswerDropped"
             ],
             "the range layer's instruments outside §10's count"
         );

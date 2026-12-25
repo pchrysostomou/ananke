@@ -176,11 +176,11 @@ fn a_seed_of_a_node_scenario_inside_the_driver_gives_the_sequential_trace() {
         format!("{:?}", run.records)
     });
     same_inside_the_driver("a voter lost while range 0 has no leader", |seed| {
-        let run = placeholder::lost_voter(seed, node).expect("the voter is lost");
+        let run = placeholder::lost_voter(seed, node, range).expect("the voter is lost");
         format!("{:?}", run.records)
     });
     same_inside_the_driver("three streams at two receive slots", |seed| {
-        let run = placeholder::three_streams(seed, node, Third::NamesAnother)
+        let run = placeholder::three_streams(seed, node, range, Third::NamesAnother)
             .expect("the streams are opened");
         format!("{:?}", run.records)
     });

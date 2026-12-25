@@ -4831,6 +4831,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 let Ok(decoded) = decode(&bytes) else {
                     continue;
                 };
+                // D-NNN: answers that went back to where a request came from. Another server can
+                // be at that address, and they are not for it.
+                if decoded.to.is_some_and(|to| to != id) {
+                    continue;
+                }
                 // D-050: when the frame reached the node, a stamp that reads the time
                 // and nothing else (D-047), so it moves no schedule. It rides the
                 // inbox entry of every message of the frame, and the step that takes
@@ -4887,11 +4892,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         {
                             let _ = sock.send(from, answer).await;
                         }
+                        let sender = from;
                         let from = tagged.frame.from;
                         snaps.push(match tagged.frame.message {
                             message @ Message::InstallSnapshot { .. } => SnapJob::Chunk {
                                 range,
                                 from,
+                                sender,
                                 message,
                             },
                             message => SnapJob::Response {
@@ -4902,8 +4909,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         });
                         continue;
                     }
-                    // D-180: with the address `recv` gave the frame (D-015), which a
-                    // placeholder's rejection goes back to where the node has no route.
+                    // D-180: with the address `recv` gave the frame (D-015), which an answer
+                    // goes back to where the node has no route (D-NNN).
                     let admission = inbox.admit(Received::stamped(tagged, from, received));
                     for dropped in admission.dropped() {
                         env.trace(TraceEvent::RaftInboxDropped {
@@ -5508,6 +5515,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             tick: Duration::from_nanos(raft.tick_nanos),
             variants: node_variants,
             cores: variants,
+            ranges: range_variants,
         },
         cores,
         Outbox::new(),
@@ -7492,6 +7500,7 @@ mod tests {
                     let task = TaskConfig {
                         id: host.id,
                         tick: Duration::from_secs(2),
+                        ranges: RangeVariants::correct(),
                         variants: host.node,
                         cores: Variants::correct(),
                     };
@@ -7876,6 +7885,7 @@ mod tests {
                         tick: Duration::from_secs(2),
                         variants,
                         cores: Variants::correct(),
+                        ranges: RangeVariants::correct(),
                     };
                     let cores = Cores::new(variants);
                     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -7966,6 +7976,96 @@ mod tests {
         );
     }
 
+    /// A grant that went back to where a request came from counts for the server that its frame
+    /// names, and for no other (SHARD.md §5; D-NNN). Server 1 stands for election, and server 3
+    /// grants it each vote: in a frame for server 1, and then in a frame for server 2, as it comes
+    /// where an address leads to another server than the one that asked. The first elects it.
+    /// With the second it stands again and again and leads nothing. Server 3 grants the
+    /// pre-votes in ordinary frames, so that server 1 asks for votes in both.
+    // D-NNN: an answer without a route goes back to its request's sender.
+    #[test]
+    fn a_returned_grant_elects_only_the_server_that_its_frame_names() {
+        use ananke_env::sim::{Sim, SimConfig};
+        use ananke_raft::Frame;
+
+        use crate::frame::Builder;
+
+        let at = |id: u8| SocketAddr::from(([10, 0, 0, id], 7000));
+        let run_with_grants_for = |named: u64| {
+            let config = ServerConfig {
+                id: ServerId(1),
+                listen: at(1),
+                servers: [1, 2, 3].map(|id| (ServerId(id.into()), at(id))).to_vec(),
+                ranges: Vec::new(),
+                bootstrap: [1, 2, 3].map(ServerId).to_vec(),
+                raft: RaftConfig::default(),
+                engine: EngineConfig::new(PathBuf::from("/n1")),
+                inbox_bytes: 1 << 20,
+                snapshot_cap: 4,
+                id_block: 8,
+                refill_at: 2,
+                node: NodeVariants::correct(),
+                range_variants: RangeVariants::correct(),
+            };
+            let mut sim = Sim::new(SimConfig::new(7));
+            let (node, other) = (sim.add_node(), sim.add_node());
+            let env = sim.env(node);
+            env.clone().spawn("node", async move {
+                run(env, config).await.expect("the node runs");
+            });
+            let votes: Arc<Mutex<u32>> = Arc::default();
+            let env = sim.env(other);
+            env.clone().spawn("grants", {
+                let votes = votes.clone();
+                async move {
+                    let socket = env.net().bind(at(3)).await.expect("a bind");
+                    while let Ok((from, frame)) = socket.recv().await {
+                        // A question to range 0 is no batch frame.
+                        let frame = decode(&frame).unwrap_or_default();
+                        for asked in frame.messages {
+                            let cap = ananke_env::MAX_FRAME_LEN;
+                            let granted = true;
+                            let (mut answer, message) = match asked.frame.message {
+                                Message::PreVote { term, .. } => (
+                                    Builder::new(cap),
+                                    Message::PreVoteResponse { term, granted },
+                                ),
+                                Message::RequestVote { term, .. } => {
+                                    *lock(&votes) += 1;
+                                    (
+                                        Builder::for_one(cap, ServerId(named)),
+                                        Message::RequestVoteResponse { term, granted },
+                                    )
+                                }
+                                _ => continue,
+                            };
+                            let from_three = Frame {
+                                from: ServerId(3),
+                                message,
+                            };
+                            answer.push(asked.range, &from_three.encode());
+                            socket.send(from, answer.finish()).await.expect("a send");
+                        }
+                    }
+                }
+            });
+            sim.run_for(Duration::from_secs(5));
+            let trace = sim.trace();
+            let led = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
+            let led = trace.iter().filter(|record| led(&record.event)).count();
+            let votes = *lock(&votes);
+            (votes, led)
+        };
+
+        let (votes, led) = run_with_grants_for(1);
+        println!("grants for server 1: {votes} votes asked for, a leader {led} times");
+        assert!(votes > 0 && led > 0, "server 1 counts its own grants");
+        let (votes, led) = run_with_grants_for(2);
+        println!("grants for server 2: {votes} votes asked for, a leader {led} times");
+        assert!(votes > 2, "server 1 asks again and again: {votes}");
+        assert_eq!(led, 0, "a vote for server 2 elected server 1");
+    }
+
     /// A node that holds a placeholder of a range answers the range's leader (SHARD.md §5,
     /// Q22), and the placeholder changes nothing of what the node tells anybody else. A client
     /// and an operator ask the node for the range before the append that makes the placeholder,
@@ -7996,6 +8096,7 @@ mod tests {
                     tick: Duration::from_secs(2),
                     variants: host.node,
                     cores: Variants::correct(),
+                    ranges: RangeVariants::correct(),
                 };
                 let cores = Cores::new(host.node);
                 let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
