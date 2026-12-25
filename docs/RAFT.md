@@ -259,21 +259,23 @@ committed or not. A leader that is not in C_new steps down once `C_new` is commi
 and does not count itself for the majorities that commit it. Servers being added first
 catch up as non-voting learners (thesis §4.2.1): they receive entries and snapshots but
 count for nothing until a round of replication to them takes less than an election
-timeout, at which point the leader proposes the joint entry. On accepting a change that
-adds servers the leader appends a no-op of its term, and the learners' first round runs
-to it: only an answer to an append sent after the acceptance acknowledges it, so an
-answer sent before, such as one a removed server's old store sent and the wire held
-until the server was added back on a new store, ends no round; a later round runs to
-the leader's last index when it starts (D-196). Each round is judged on the match index
-of the answer itself. The no-op is the catch-up's one mark on the log, but for a learner
-that lost its store (below), and the catch-up is otherwise the leader's alone and volatile
-(D-032): the learners, their rounds and the target voters live in the core of the leader
-that accepted the change and reach neither the log nor the store, and a leader that steps
-down, or a new one taking office, starts with none.
-A leadership change before the joint entry exists therefore abandons the change, and
-the operator asks again, which a request for the same voters makes harmless (D-029);
-from the joint entry on, the change is in the log and drives itself on whichever
-leader holds it. One change is in flight at a time.
+timeout, at which point the leader proposes the joint entry. In a range the joint entry
+also waits until the leader knows where each server is that the change adds, or that
+nobody has a record of it. If it had to wait, each server that had caught up runs one
+round more (D-223). On accepting a change that adds servers the leader appends a no-op
+of its term, and the learners' first round runs to it: only an answer to an append sent
+after the acceptance acknowledges it, so an answer sent before, such as one a removed
+server's old store sent and the wire held until the server was added back on a new
+store, ends no round; a later round runs to the leader's last index when it starts
+(D-196). Each round is judged on the match index of the answer itself. The no-op is the
+catch-up's one mark on the log, but for a learner that lost its store (below), and the
+catch-up is otherwise the leader's alone and volatile (D-032): the learners, their
+rounds and the target voters live in the core of the leader that accepted the change and
+reach neither the log nor the store, and a leader that steps down, or a new one taking
+office, starts with none. A leadership change before the joint entry exists therefore
+abandons the change, and the operator asks again, which a request for the same voters
+makes harmless (D-029); from the joint entry on, the change is in the log and drives
+itself on whichever leader holds it. One change is in flight at a time.
 
 *A server that its configuration leaves out (D-213).* It stands for election all the
 same, until it knows that the group can do without it (thesis §4.2.2). After a change
@@ -983,8 +985,10 @@ kind 5, so no frame of a group without a re-seed changes (D-212). The wire form 
 bare, and a variable-length one, a file name or a chunk's data, after its `u32` length;
 entries are `count: u32 | (term: u64 | index: u64 | payload)*`, a payload a `u8` tag
 followed, for a command, by `len: u32 | bytes` and, for a configuration, by the voters,
-a `u8` flag with the new voters when joint, and the learners, each list `count: u32 |
-ids`. Everything is little-endian like the engine's records, under `MAX_FRAME_LEN`. A
+a `u8` flag with the new voters when joint, and the learners, each list
+`count: u32 | ids`. A configuration that carries addresses has a payload tag of its own,
+and after the lists `count: u32` and for each address `id: u64 | len: u32 | bytes`
+(D-223). Everything is little-endian like the engine's records, under `MAX_FRAME_LEN`. A
 `decode` that fails is a dropped message, not a panic. The moirae bridge takes a
 `Decoder`, and `ananke-raft` provides one, `message::studio`, that turns a frame into
 `{"type": "raft.append-entries", "from": …, "term": …, "prevIndex": …, "entries": n}`

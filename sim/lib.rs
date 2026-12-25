@@ -148,7 +148,7 @@ pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
 /// here. This is the one place: `sim/tests/node.rs` and `sim/tests/shard.rs` read it. A
 /// client's request for a range that the node holds no replica of has its own place, the test
 /// files' `as_found` (D-195).
-// D-212, D-217, D-220
+// D-212, D-217, D-220, D-225
 pub const NODE_AS_FOUND: &[NodeVariant] = &[
     // D-212
     NodeVariant::UnfinishedReseedOpened,
@@ -156,10 +156,12 @@ pub const NODE_AS_FOUND: &[NodeVariant] = &[
     NodeVariant::SweepReadsTheRecordFirst,
     // D-220
     NodeVariant::JobsRunInsideTheSwitch,
+    // D-225
+    NodeVariant::ReseedMakesUserRanges,
 ];
 
 /// The node set of a pin's run as its seed was found: `node` with [`NODE_AS_FOUND`] on as well.
-// D-212, D-217, D-220
+// D-212, D-217, D-220, D-225
 #[must_use]
 pub fn node_as_found(node: NodeVariants) -> NodeVariants {
     NODE_AS_FOUND
