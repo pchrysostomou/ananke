@@ -2051,11 +2051,14 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   `RaftApply` is traced only after the whole apply has returned (node.rs:1200-1223), so
   in `SplitNotAtomicWithDescriptor` it follows both batches and cannot aim the crash; the
   first `WalSynced` is the first batch in the variant and the only one in the correct
-  system. Writes to both halves resume once the victim restarts, so a restarted node
-  whose P still covers the right span can take one. Its test asserts on every seed that
-  the arm fired at that sync, and prints how often the restart shows the variant's state,
-  since whether the second batch is durable within one slice is the disk's draw (100 µs
-  to 2 ms, sim/raft.rs:2807-2808).
+  system. Once the victim is back it is given P's lead, and a client with the route from
+  before the split sends it a write to a right-half key, which a node whose P still covers
+  the right span takes. Then it is given R's lead too, if it came back with R: nodes 2
+  and 3 hold R in any case, and would serve it for a node 4 that lost it. A client with
+  the new routes reads that key, and writes and reads both halves (D-179). Its test
+  asserts on every seed that the arm fired at that sync. Whether the variant's second
+  batch is on the disk is the disk's draw (100 µs to 2 ms): it was missing on 990 of
+  1,000 seeds (D-181).
 - `sim/merge.rs`, directed, every seed, four nodes, two adjacent ranges L and R, both on
   nodes 1 to 3 as every range has three replicas (Q32), and a merge, in six shapes:
   (a) a move takes R's replica from node 3 to node 4 and the merge is proposed, which the
@@ -2158,7 +2161,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 
 | Variant | The rule it breaks | What catches it | Needs |
 |---|---|---|---|
-| `SplitNotAtomicWithDescriptor` | §5: a split's apply writes P's applied index, both descriptors and R's Raft state in one batch; the variant writes the applied index in P's usual batch and the descriptors and R's state in a second batch after it | check 7 at the restart after a crash between the two: the node restates P at an applied index past `s` with P's old span; check 8 at the same restart: the node holds no R; linearizability on the seeds where that node's P leads and accepts a right-half write R also accepts | `sim/split.rs` (iii), `Fault::CrashSplitting` |
+| `SplitNotAtomicWithDescriptor` | §5: a split's apply writes P's applied index, both descriptors and R's Raft state in one batch; the variant writes the applied index in P's usual batch and the descriptors and R's state in a second batch after it | check 7 at the restart after a crash between the two: the node restates P at an applied index past `s` with P's old span; check 8 at the same restart: the node holds no R; and, where that node's P leads then and takes a right-half write from a client with the old route, check 9 at its apply of the write, outside the span that the split left P, check 4 at the same entry, which P's other replicas refuse, and linearizability: R's readers never see the write (D-181) | `sim/split.rs` (iii), `Fault::CrashSplitting` |
 | `ApplyIgnoresSpan` | §3: the apply check is where a split takes effect for proposals in flight, and what makes a `RangeMismatch` at apply definite; the variant applies a command whatever its key | check 9 at the first applied write outside the span; check 10 when R has written the key first: a write by P at R's generation; linearizability: a write P acknowledged that R's readers never see | the sharded sweep's split under a pending right-half burst |
 | `ReadCheckAtReceiptOnly` | §3: a read is checked against the descriptor at the applied index it is served at; the variant checks it at receipt only, so a split applied between receipt and serving goes unseen | check 9 at the first `RaftRead` whose `applied` lies at or past the split, for a right-half key | the sharded sweep's split under a pending burst of right-half gets |
 | `TrustStaleDescriptor` | §3: a server checks a key against its own descriptor at receipt and at serving; the variant takes the range a request names as proof that the key is in it and checks neither, keeping the apply check. This is the owner's "client that trusts a stale descriptor", placed where trust can do harm: a client's cache is advisory by design and a stale one costs a round trip unless a server honours it (Q38) | check 9 at the first read served for a key outside the serving range's span; linearizability: a read through P after a split returns what R's writes have replaced | the sharded sweep's workload: a split while one client's cache still names the parent and another client writes the right half through R |
@@ -3123,7 +3126,8 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   `C_new`'s commit to its collection, against Q27's ten maximum election timeouts, which
   are unmeasured and open to change.
 - The equivalence test, each fold against the variant of this stage that trips it:
-  check 7, built in Stage C, against `SplitNotAtomicWithDescriptor`; check 8's non-voter
+  check 7, built in Stage C, against `SplitNotAtomicWithDescriptor`, which trips check 8's
+  right half's clause and check 9 too (D-181); check 8's non-voter
   clause against `SplitCreatesRightOnNonVoter`; check 13 against `JointBeforeCaughtUp`;
   check 14 against `GcBeforeRemovalCommitted`, and its clause on a leader's answer against
   `CollectionAnswersNamedAsker` (D-166); check 15 against `RemoveBeforeCaughtUp`;
@@ -3155,10 +3159,10 @@ hashes in Stage B and move none here.
   clause; the sharded sweep's move just after a split; *rate*. No learner replays `s`
   before this stage's moves.
 - `SplitNotAtomicWithDescriptor` — breaks §5's single apply batch; caught at the restart
-  by check 7 and check 8, and by linearizability on the seeds where that node's P leads
-  and accepts a right-half write R also accepts (§9); `sim/split.rs` (iii) with
-  `Fault::CrashSplitting`; *rate*, since whether the second batch is durable within one
-  slice is the disk's draw.
+  by check 7 and check 8, and by checks 4 and 9 and linearizability at the right-half
+  write that the node takes as P's leader (§9); `sim/split.rs` (iii) with
+  `Fault::CrashSplitting`; *rate*, 990 of 1,000 seeds by all five, since whether the
+  second batch is on the disk is the disk's draw (D-181).
 - `RemoveBeforeCaughtUp` — breaks §7's one change per move (D-029); caught by check 15, a
   rule fold that sees the variant's removal-first configuration on every seed the move
   runs, and by the hold check on the seeds where (a)'s crash leaves the range without a
