@@ -5964,24 +5964,36 @@ struct QuorumNodeFigures {
     /// node has no store-less state. It is not 0 now. Counted from the refusal on: the cut
     /// waits for the refused node's fences, and most of these answers come before it (D-212).
     refused_rejections: usize,
-    /// Answers from **no store at all**, stamped incarnation 0. D-077's node has
-    /// none, which is the half of PROPOSED D-085's finding that D-087 leaves
-    /// standing, and `NodeReport::check` fails the seed if it ever does.
+    /// Answers from **no store at all**, stamped incarnation 0, where only a store can
+    /// answer. D-077's node has none, which is the half of PROPOSED D-085's finding that
+    /// D-087 leaves standing, and `NodeReport::check` fails the seed if it ever does.
     store_less_answers: usize,
-    /// Marked rejections the victim **sent** after it had sent an answer of the same
-    /// range that fitted (send order, since delays reorder deliveries): the figure a
+    /// The answers of the victim's placeholders, which have no store: what a user range's
+    /// leader hears until an install makes the replica again. And those of them that
+    /// acknowledged something or lacked one of the two marks of the loss: 0, and
+    /// `NodeReport::check` fails the seed on it (D-NNN).
+    placeholder_answers: usize,
+    placeholder_without_a_mark: usize,
+    /// The victim's replicas that an install made: one for each user range of each seed.
+    made_by_an_install: usize,
+    /// The longest wait between the refused node's restart and the cut, and the seeds on which
+    /// a replica was not back when the wait ended: 0, and `NodeReport::check` fails the seed.
+    longest_wait_for_the_replicas: Duration,
+    seeds_a_replica_was_missing_at_the_cut: u64,
+    /// Marked rejections the victim **sent** once its replica of the same range held
+    /// something (send order, since delays reorder deliveries): the figure a
     /// mark read per node rather than per replica moves when it is set too **widely**,
     /// and `NodeReport::check` fails the seed on it.
-    marked_after_fitted: usize,
+    marked_after_filled: usize,
     /// Its dual: **unmarked** rejections the victim sent after that range's replica
-    /// was re-seeded and before it had sent anything of that range that fitted — what
+    /// was refused and before anything of that range had landed there — what
     /// the same per-node mark does when it is set too **narrowly**, which is what a
-    /// mark read off one replica and stamped on the other three looks like.
+    /// mark read off one replica and stamped on the others looks like.
     /// `refused_rejections` above is a sweep-wide total and sees only the mark's
-    /// complete disappearance; this sees three quarters of it go. Also 0, and
+    /// complete disappearance; this sees most of it go. Also 0, and
     /// `NodeReport::check` fails the seed on it, naming the range.
     // m1 of the review of this slice.
-    unmarked_before_fitted: usize,
+    unmarked_before_filled: usize,
     /// The node's other answers: rejections a caught-up re-seeded replica sends,
     /// carrying its store's own incarnation and no mark, and answers that fitted.
     store_rejections: usize,
@@ -6020,6 +6032,9 @@ impl QuorumNodeFigures {
     fn add(&mut self, report: &NodeReport) {
         self.seeds += 1;
         self.seeds_carrying_both_outcomes += u64::from(report.both_outcomes);
+        self.longest_wait_for_the_replicas =
+            self.longest_wait_for_the_replicas.max(report.settled);
+        self.seeds_a_replica_was_missing_at_the_cut += u64::from(!report.missing.is_empty());
         let (Some(cast), Some(holds)) = (report.cast.as_ref(), report.holds()) else {
             return;
         };
@@ -6033,8 +6048,11 @@ impl QuorumNodeFigures {
             self.ranges_reseeded += usize::from(hold.reseeded);
             self.refused_rejections += hold.refused_rejections + hold.refused_before_the_cut;
             self.store_less_answers += hold.store_less_answers;
-            self.marked_after_fitted += hold.marked_after_fitted;
-            self.unmarked_before_fitted += hold.unmarked_before_fitted;
+            self.placeholder_answers += hold.placeholder_answers;
+            self.placeholder_without_a_mark += hold.placeholder_without_a_mark;
+            self.made_by_an_install += hold.made_by_an_install;
+            self.marked_after_filled += hold.marked_after_filled;
+            self.unmarked_before_filled += hold.unmarked_before_filled;
             self.store_rejections += hold.store_rejections;
             self.fitted += hold.fitted;
             self.streams += hold.streams;
@@ -6136,6 +6154,17 @@ fn the_sharded_quorum_scenario_asks_every_ranges_leader_about_one_refused_node()
         "the one refusal did not fan out to every range on every seed"
     );
     assert_eq!(figures.ranges_reseeded as u64, figures.seeds * ranges);
+    // D-NNN: each user range came back by one install, and its placeholder was heard before.
+    let user_ranges = u64::try_from(Cluster::Node.ranges().len()).expect("small");
+    assert_eq!(
+        figures.made_by_an_install as u64,
+        figures.seeds * user_ranges,
+        "a user range of the refused node came back other than by one install"
+    );
+    assert!(
+        figures.placeholder_answers > 0,
+        "no placeholder of the refused node answered, so the clause on its marks asked nothing"
+    );
     // PROPOSED(D-136): the fan-out clause asked on its own is green on the correct node,
     // the pair's other half of `RefuseOneRangeOnly`'s every seed below.
     assert_eq!(
@@ -6773,53 +6802,43 @@ fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_th
 ///
 /// 1. **The refusal landed** — six replicas a seed, the root's and the meta range's with
 ///    the four user ranges' (D-119), or nothing below is evidence.
-/// 2. **The node sends the mark**: `refused_rejections` is no longer 0. This is the
+/// 2. **The node sends the mark**: `refused_rejections` is not 0. This is the
 ///    assertion that would fail if the key were reverted, if the mark stopped being
 ///    set where a re-seed builds the store, or if it stopped surviving the wire, and
 ///    it is the whole of what D-087 buys on this cluster. It is a **sweep-wide
 ///    total**, so on its own it sees the mark disappearing and nothing short of
 ///    that: a mark read once per node and stamped on its other three replicas only
-///    takes it from 282 to 72 at a thousand seeds. What sees *that* is
+///    took it from 282 to 72 at a thousand seeds. What sees *that* is
 ///    `NodeReport::check`'s pair of per-range clauses — no marked rejection sent
-///    after that range's replica answered something that fitted, and no **unmarked**
-///    one sent after its re-seed and before it did — which fail the seed naming the
-///    range, and which the figures `marked_after_fitted` and
-///    `unmarked_before_fitted` print at every tier. Both are 0 here.
-/// 3. **And the node still answers from no store nowhere**: `store_less_answers` is
-///    0. That half of D-085's finding stands, and `NodeReport::check` fails the seed
-///    that breaks it. The mark is a replacement for the stamp, not a re-creation of
-///    the store-less state D-077 decided against — which is the owner's ruling, in
-///    the one figure that can tell the two shapes apart.
-/// 4. **The pair is still caught on 0 seeds, for a narrower reason than before, and
-///    the rate is printed at every tier.** The rule has its site; what it does not
-///    yet have is a *window the site decides*. Under this scenario's own threshold
-///    nothing compacts — no core asks for a take — so a leader always feeds a
-///    re-seeded replica from index 1, the replica answers a refused rejection and
-///    then a success **inside the same check-quorum window**, and `active` settles
-///    the window whichever way the variant counts the rejection. Measured, and the
-///    figures say it: over a hundred seeds the node delivered 33 refused rejections
-///    and 25 010 answers that fitted, and **0** step-downs left anyone `uncounted`.
-///    A hundred seeds is not all of it: `step_downs_naming_anyone_uncounted` moved from
-///    45 to 126 at ten thousand seeds under D-119, the 126 being 34 on user
-///    ranges and 92 on ranges 0 and 1. "Elected 8 to 12 ms before the cut", which is
-///    D-119's account of the system ranges' step-downs, holds only for the five seeds at
-///    one thousand: seeds 2605 and 7195 are 1.1 s.
+///    once that range's replica held something, and no **unmarked** one sent after its
+///    refusal and before it did — which fail the seed naming the range, and which the
+///    figures `marked_after_filled` and `unmarked_before_filled` print at every tier.
+///    Both are 0 here.
+/// 3. **And the node answers from no store only as a placeholder** (D-NNN):
+///    `store_less_answers` is 0, which counts such answers of ranges 0 and 1, and of a user
+///    range once its replica has answered. That half of D-085's finding stands for the
+///    replicas that the re-seed builds. A user range has no replica until an install makes one,
+///    and its placeholder answers for it with both marks of the loss, which
+///    `NodeReport::check` asks of every such answer.
+/// 4. **The pair is still caught on 0 seeds, and the rate is printed at every tier.** The
+///    rule has its site; what it does not have here is a *window the site decides*. The leaders
+///    of ranges 0 and 1 fill the re-seeded replica from index 1, so it answers a refused
+///    rejection and then a success **inside the same check-quorum window**, and `active` settles
+///    the window whichever way the variant counts the rejection. A user range's placeholder
+///    answers nothing but refused rejections for as long as its stream runs, but the third
+///    server is there meanwhile: the cut waits until every replica is back (D-NNN).
 ///
 /// **Nothing is lowered.** §10's standard for this pair — caught on every seed at
 /// every tier — is asserted where the pair is caught, `sim/tests/raft.rs`'s four
 /// D-049 tests on the one-group server, whose every figure D-087 left unmoved. What
-/// this says is why it is not yet caught here, and the reason is now one thing and
-/// not two: **a compaction past the re-seeded replica, which this scenario's own
-/// `snapshot_threshold` keeps from happening** (`quorum::NODE_SNAPSHOT_THRESHOLD`,
-/// `1 << 30`; the wiring itself is in the tree, PR #107, and the raft-arms sweep
-/// runs its node at 12). A leader that can compact past a re-seeded replica
-/// can no longer feed it from its log, its refused rejections become the only answer
-/// in the window, and the rule decides. The bare core already does decide it —
+/// this says is why it is not caught here: **the cut falls into no stream**. Cut while a user
+/// range's stream runs, the third server would leave the leader with the refused rejections as
+/// the only answers in the window, and the rule would decide. The bare core does decide it —
 /// `crates/ananke-raft/tests/paper.rs` steps a leader down naming a follower that
-/// answers a refused rejection on a store of its own, which is the node's shape and
-/// which under the old key kept its office. This test fails the day the threshold is
-/// lowered and the node reaches it, and says so.
+/// answers a refused rejection on a store of its own. This test fails the day the scenario cuts
+/// there, and says so.
 // PROPOSED(D-087): D-049's rule keyed on a refused mark the answer carries.
+// D-NNN: the user ranges' streams, which the cut waits for.
 #[test]
 fn d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold() {
     // Every replica the node hosts, the system ranges' with the user ranges'
@@ -6850,12 +6869,16 @@ fn d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_ow
              site here after all: PROPOSED D-087's key is not reaching the leader, and \
              the entry's claim that it does is wrong"
         );
-        // And they say it on a store of their own, which is D-077's shape unchanged.
+        // Its replicas say it on a store of their own, and its placeholders have none (D-NNN).
         assert_eq!(
             figures.store_less_answers, 0,
-            "the node answered from no store, where D-077 rebuilds every range's store \
-             before any replica serves: the re-seed changed shape, which is the shape \
-             the owner ruled against changing"
+            "the node answered from no store where only a store can: D-077 rebuilds those of \
+             ranges 0 and 1 before any replica serves, and a user range has a placeholder only \
+             until its replica is made"
+        );
+        assert!(
+            figures.placeholder_answers > 0,
+            "no placeholder of the refused node answered, so nothing was read of its marks"
         );
         assert_decided(&outcomes);
         assert_eq!(
