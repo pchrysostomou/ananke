@@ -42958,12 +42958,17 @@ Each of them fails on a tree with that one rule broken (D-203). The pull request
 
 ### What is not covered
 
-- **Nothing writes the two states yet.** The checks of a frozen range at the apply of an entry and at the serving
-  of a read now ask `is_subsumed()`, and no test runs them on a frozen range. No range can be frozen. The pull
-  request that freezes one brings those runs (M4).
-- **Two builds in one cluster.** A build from before this one applies an entry that it cannot parse as nothing.
-  So a merge's entry may only be proposed where every node knows it. No build proposes one yet. M4 has to say how
-  that is known, or that all nodes are updated first, as for every command since the first release.
+- **Nothing writes the two states yet.** So no test has a merging or frozen range at seven places where the
+  state counts: the check at the apply of an entry and the one at the serving of a read; the refusal of a move,
+  of a split at its proposal and of a split at its apply; the apply of a change of voters, which has to keep the
+  state; and the record of a descriptor at a start and after such a change. The pull request that freezes a
+  range brings those runs (M4).
+- **Two builds in one cluster.** A node whose build has no code for a merge's entry applies it as nothing and
+  reports no error. That is so for a build from before this one, which cannot parse the entry, and for this one,
+  which can. Its replica then differs from the others for good. A build from before this one also leaves a
+  descriptor in one of the two states out of a meta update. So a merge's entry may be proposed only where every
+  node applies it. That every node parses it is not enough. No build proposes one yet. M4 has to say how that is
+  known, or that all nodes are updated first, as for every command since the first release.
 
 ### SHARD.md
 
