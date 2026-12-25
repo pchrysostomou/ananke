@@ -1,6 +1,6 @@
 //! `sim/split.rs` under the sweep (SHARD.md §10, §12): directed shapes about a split, on
 //! four nodes, nodes 1 to 3 the bootstrap nodes and node 4 a node that joins and holds
-//! nothing. Shapes (i), *overlap*, and (ii), *vote*, are built here; (iii) is Stage D's.
+//! nothing: (i), *overlap*, (ii), *vote*, and (iii), *crash*.
 //!
 //! Shape (i), at every tier (D-110): the correct system passes every seed, and on
 //! every seed the shape is built, its premise holds, and while the limit held a chunk of
@@ -33,9 +33,17 @@
 //! beside it the write takes effect on every seed at its own entry and again at each copy
 //! past the window. The copy after R merges back into P, which only the record stops, is
 //! Stage E's.
+//!
+//! Shape (iii), at every tier (D-179): node 4 crashes at the sync that makes its apply of a split
+//! durable, on every seed, comes back with both halves, and a client with the route from before
+//! the split and one with the new routes are served by both. Under
+//! `SplitNotAtomicWithDescriptor` (D-181) it comes back with P as it was before the split, and a
+//! write that the old route takes is lost.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
 // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
+// D-179: shape (iii).
+// D-181: shape (iii) under `SplitNotAtomicWithDescriptor`.
 
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
@@ -45,7 +53,10 @@ use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::{raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace};
+use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
+use ananke_sim::{
+    lin, r#move, raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace,
+};
 
 /// The right half's votes and pre-votes `x` granted before `x` created the right half:
 /// none on the correct system, which keeps a placeholder there and grants nothing.
@@ -2602,4 +2613,131 @@ fn a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looke
         outcomes.iter().filter(|outcome| outcome.is_ok()).count()
     );
     verdict(&outcomes).unwrap_or_else(|why| panic!("K4's exhaustion: {why}"));
+}
+
+/// What is asked of a run of shape (iii) whose node 4 came back with both halves: every check, the
+/// write by the old route proposed by the right half alone and read by the new one, both halves'
+/// values from before the crash and after it, and that node 4 itself serves the two.
+fn split_in_one(run: &SplitCrash, right: u64) -> Result<(), String> {
+    run.check()?;
+    run.both_halves_serve()?;
+    run.node_4_serves()?;
+    let took = run.took_the_stale_write();
+    if run.lost()? || took.is_empty() || took.iter().any(|(range, _)| *range != right) {
+        return Err(format!(
+            "seed {}: the write by the old route was proposed at {took:?} and the right half is \
+             range {right}",
+            run.seed
+        ));
+    }
+    Ok(())
+}
+
+/// Shape (iii) on the correct node, at every tier (SHARD.md §10, §12): on every seed node 4
+/// crashes within [`split::crash::LOOK`] of the sync of its apply of the split, and comes back
+/// with both halves, each with its own span. A client with the route from before the split, sent
+/// to node 4, is told of both and writes through the right half. Node 4 is given the lead of both
+/// halves, and a client with the new routes reads that write and what was written before the
+/// split, and writes to both.
+// D-179
+#[test]
+fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
+    let count = seeds();
+    let outcomes = sweep(count, |seed| -> Result<_, String> {
+        let run = crash_splitting(seed, RangeVariants::correct());
+        let window = run.window()?;
+        let back = run.recovered()?;
+        if back != Recovered::BothHalves {
+            return Err(format!("seed {seed}: node 4 came back with {back:?}"));
+        }
+        split_in_one(&run, window.right)?;
+        Ok((window.waited, window.lived, window.again))
+    });
+    let windows = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let windows = windows.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "split (iii): {count} crashes at the apply of a split, at most {:?} after the sync, which \
+         came at most {:?} after the commit; {} with a second sync before the crash",
+        windows.iter().map(|window| window.1).max(),
+        windows.iter().map(|window| window.0).max(),
+        windows.iter().filter(|window| window.2).count()
+    );
+}
+
+/// Shape (iii) where a split's apply is two batches. The crash falls after the first, the applied
+/// index. If the second is not on the disk by then, node 4 comes back with P past the split and
+/// with its old span, and with no right half. At that start check 7 says that P's descriptor is
+/// not the one of the other replicas, and check 8 that the right half is missing. Node 4 leads P
+/// then, and takes the write by the old route, which the right half's reader does not find: the
+/// clients' history has no order on that key. Raft's state machine safety, check 4, trips on the
+/// same write, which node 4 applies and the other replicas of P refuse. If the second batch is
+/// there, the run is the correct one's.
+///
+/// Whether it is there is the disk's draw. Over seeds 0 to 999 it was missing on 990, all of the
+/// first twenty and 98 of the first hundred among them. So nine seeds in ten are asked for, at
+/// every tier (D-061).
+// D-181
+#[test]
+fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
+    let two = RangeVariants::of(&[RangeVariant::SplitNotAtomicWithDescriptor]);
+    let count = seeds();
+    let outcomes = sweep(count, |seed| -> Result<bool, String> {
+        let run = crash_splitting(seed, two);
+        let window = run.window()?;
+        if run.recovered()? == Recovered::BothHalves {
+            return split_in_one(&run, window.right).map(|()| false);
+        }
+        let start = invariants::folded_for_moves(&run.records[..=run.back_at(&window)?]);
+        let (split, right) = (window.split, window.right);
+        for (fold, words) in [
+            (
+                Fold::DescriptorAgreement,
+                format!("replica of range 2 was restated at index {split}"),
+            ),
+            (
+                Fold::RightHalf,
+                format!("no replica of the right half {right}"),
+            ),
+        ] {
+            let said = start.verdict_of(fold).err().unwrap_or_default();
+            if !said.contains(&words) || !said.contains("ode Some(4)") && !said.contains("node 4") {
+                return Err(format!(
+                    "seed {seed}: at node 4's start {fold:?} says {said:?}"
+                ));
+            }
+        }
+        let mut raft = r#move::raft_checker();
+        raft.extend(ananke_sim::traced(&run.records));
+        let said = raft.verdict().err().unwrap_or_default();
+        let refused = "was applied to effect applied on one server and out_of_span on server";
+        if !said.starts_with("state machine safety: ") || !said.contains(refused) {
+            return Err(format!(
+                "seed {seed}: of the stale write Raft's checks say {said:?}"
+            ));
+        }
+        let took = run.took_the_stale_write();
+        let order = lin::check(&run.history());
+        let on_the_key = order.as_ref().is_err_and(|why| {
+            !why.exhausted && why.key.as_ref() == split::crash::STALE_KEY.as_bytes()
+        });
+        if took != [(split::PARENT, split::crash::VICTIM)] || !run.lost()? || !on_the_key {
+            return Err(format!(
+                "seed {seed}: the write by the old route was proposed at {took:?}, and the \
+                 history says {order:?}"
+            ));
+        }
+        Ok(true)
+    });
+    let caught = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let caught = caught.unwrap_or_else(|why| panic!("{why}"));
+    let caught = caught.into_iter().filter(|caught| *caught).count();
+    println!(
+        "split (iii): under SplitNotAtomicWithDescriptor node 4 came back with P as it was before \
+         the split, and a write was lost, on {caught}/{count} seeds"
+    );
+    let at_least = count * 9 / 10;
+    assert!(
+        caught as u64 >= at_least,
+        "{caught} of {count} crashes fell between the two batches, and {at_least} should (D-181)"
+    );
 }
