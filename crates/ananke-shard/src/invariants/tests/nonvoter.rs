@@ -161,18 +161,26 @@ fn a_right_half_waits_for_a_configuration_that_nobody_has_traced() {
     }
 }
 
+/// The move's two entries, both untraced when nodes 4 and 5 make the right half. The run ends
+/// before either is traced, and then after the first one is.
 #[test]
-fn a_right_half_that_still_waits_is_judged_where_the_run_ends() {
-    let joint = appended(8, 17, &[1, 2, 3], &[1, 2, 4]);
-    // A fault by what was traced when it began to wait.
-    let first = made_on(&[&three_voters()[..], &joint].concat(), 5);
-    // And one by what was traced since: the parent's own creation comes after it.
-    let since = [&made_on(&joint, 5)[..], &three_voters()].concat();
-    for records in [first, since] {
-        assert_eq!(says(&records), Ok(()));
-        names(ends(&records), 5, "[1, 2, 3]");
-        assert!(ends(&records).unwrap_err().ends_with(UNTRACED));
-    }
+fn a_right_half_that_still_waits_is_judged_by_what_is_traced_where_the_run_ends() {
+    let records = [
+        &three_voters()[..],
+        &appended(7, 17, &[1, 2, 3], &[1, 2, 4]),
+        &appended(8, 18, &[1, 2, 4], &[]),
+    ]
+    .concat();
+    let mut wrong = made_on(&records, 5);
+    assert_eq!(says(&wrong), Ok(()));
+    names(ends(&wrong), 5, "[1, 2, 3]");
+    assert!(ends(&wrong).unwrap_err().ends_with(UNTRACED));
+    wrong.push(entry(7, 17));
+    assert_eq!(says(&wrong), Ok(()));
+    names(ends(&wrong), 5, "[1, 2, 3] joint with [1, 2, 4]");
+    let mut right = made_on(&records, 4);
+    right.push(entry(7, 17));
+    assert_eq!(ends(&right), Ok(()));
 }
 
 #[test]

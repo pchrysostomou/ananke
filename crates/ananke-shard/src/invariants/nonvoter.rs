@@ -57,13 +57,12 @@ impl Made {
 /// A creation waits where a later configuration at or below the split was appended and no apply
 /// of it has been traced, as check 18's changes do, and where the trace has no configuration of
 /// P yet. It is judged with the record that brings the last of them. Where a run ends before
-/// that, it is a violation if it was one when it began to wait, or is one by what has been
-/// traced since ([`NonVoters::ended`]).
+/// that, it is judged by what has been traced by then ([`NonVoters::ended`]).
 // D-NNN
 #[derive(Clone, Debug, Default)]
 pub(super) struct NonVoters {
-    /// The creations that wait, each with the violation that it was when it began to.
-    waiting: Vec<(Made, Option<String>)>,
+    /// The creations that wait.
+    waiting: Vec<Made>,
     /// How many have waited.
     pub(super) waited: usize,
     violation: Option<String>,
@@ -78,23 +77,25 @@ impl NonVoters {
         let changed = match &record.event {
             TraceEvent::RangeCreated {
                 range,
-                cause: RangeCause::Split,
-                parent: Some(parent),
+                cause,
+                parent,
                 floor_index,
                 ..
             } => {
-                let node = record.node.map_or(0, |node| u64::from(node.get()));
-                let made = Made {
-                    node,
-                    right: *range,
-                    parent: *parent,
-                    index: *floor_index,
-                };
-                if made.parent_is_known(history) {
-                    self.violation = made.fault(history);
-                } else {
-                    self.waiting.push((made, made.fault(history)));
-                    self.waited += 1;
+                if let (RangeCause::Split, Some(parent), Some(node)) = (cause, parent, record.node)
+                {
+                    let made = Made {
+                        node: u64::from(node.get()),
+                        right: *range,
+                        parent: *parent,
+                        index: *floor_index,
+                    };
+                    if made.parent_is_known(history) {
+                        self.violation = made.fault(history);
+                    } else {
+                        self.waiting.push(made);
+                        self.waited += 1;
+                    }
                 }
                 *range
             }
@@ -106,21 +107,21 @@ impl NonVoters {
 
     /// Judges the creations at splits of `parent` that wait no longer.
     fn landed(&mut self, parent: u64, history: &Configurations) {
-        let (landed, waiting): (Vec<_>, _) = std::mem::take(&mut self.waiting)
+        let (landed, waiting): (Vec<Made>, _) = std::mem::take(&mut self.waiting)
             .into_iter()
-            .partition(|(made, _)| made.parent == parent && made.parent_is_known(history));
+            .partition(|made| made.parent == parent && made.parent_is_known(history));
         self.waiting = waiting;
-        for (made, _) in landed {
+        for made in landed {
             self.violation = self.violation.take().or_else(|| made.fault(history));
         }
     }
 
-    /// [`NonVoters::verdict`] on a whole run, and then what still waits. Never asked of a
-    /// prefix (D-192).
+    /// [`NonVoters::verdict`] on a whole run, and then what still waits, by the configurations as
+    /// they stand. Never asked of a prefix (D-192).
     pub(super) fn ended(&self, history: &Configurations) -> Result<(), String> {
         self.verdict()?;
         (self.waiting.iter())
-            .find_map(|(made, at_once)| at_once.clone().or_else(|| made.fault(history)))
+            .find_map(|made| made.fault(history))
             .map_or(Ok(()), |fault| Err(format!("{fault}; {UNTRACED}")))
     }
 

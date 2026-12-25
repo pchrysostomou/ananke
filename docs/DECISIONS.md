@@ -43914,4 +43914,117 @@ a_node_that_starts_again a_later_start a_second_loss` and `cargo test --profile 
 
 ---
 
+## D-NNN — Only a voter of the parent makes a split's right half: check 8's clause, `SplitCreatesRightOnNonVoter`, and a learner that replays a split (SHARD.md §5, §8, §10, §12; Stage D; decided under the owner's delegation)
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+The words first. A range is one Raft group that holds one span of the keys. A split at a key leaves
+the keys below it to the range, the parent, and gives the rest to a new range, the right half. The
+split is an entry in the parent's log, and every replica of the parent applies it at the same index.
+A learner is a server that a leader feeds the log before it gives it a vote. The simulator's checks
+read the trace of a run and not the servers' memory. A variant is a broken server that the
+simulator keeps, to show that a check names what it breaks.
+
+### What was missing
+
+The right half starts with the voters that the parent had at the split's index. So only they make a
+replica of it. A learner that applies the split makes none, and deletes the right half's keys (§5,
+Q23). A replica there would be in no configuration of its group, and its leader would not know of it.
+
+The server has done this since D-107. No check asked it. Check 8 said what a voter owes after a
+split, and nothing of a node that is no voter. SHARD.md §12 names the variant for it,
+`SplitCreatesRightOnNonVoter`, and it was only a name. And no run had a learner that applies a
+split. A move feeds the new node a checkpoint, and that was always one from after the split.
+
+### What was decided
+
+1. **The clause.** The node of each `RangeCreated { cause: split }` has to be a voter of the parent's
+   configuration in force at the split's index. If it is not, that is a violation of check 8.
+   `Checker::verdict` asks this in every run. A run without moves never trips it.
+2. **Whose word counts.** The configuration is the one that the range committed at or below the
+   index, and never a later one. An entry that another leader overwrote does not count. What the
+   creation says of its own voters does not either: a node that makes what it should not can name
+   itself.
+3. **One history.** Check 18 had that history already. It is a type of its own now,
+   `Configurations`, and both checks read it. Three things changed as it moved. It goes on after
+   check 18 has found a violation, because check 8 still reads it. It keeps both voter sets of a
+   joint configuration, the step between two sets in which both vote. It kept the old set alone
+   before, and a node of the new one would have been taken for no voter. The rest is the old code,
+   with the rule that an install ends the pairing of a replica's last append (#326).
+4. **When it waits.** A node traces an apply once it is durable, and a crash between the two loses
+   the trace. The node then goes on by a configuration that no apply in the trace has shown. So a
+   creation waits, as check 18's changes do (D-224), while a later configuration at or below the
+   split was appended and nobody has traced its apply. It also waits where the trace has no
+   configuration of the parent at all, because the split that made the parent is still untraced.
+   Where a whole run ends first, the creation is judged by what has been traced by then, and the
+   words end as D-224's do. D-224 also keeps the verdict from when a wait began. Here that would
+   only be the older of two readings of one history, and it would fail a right node whose change was
+   traced in part.
+
+   D-224 lets a change wait for one thing more: that its replica had stated a value which no apply
+   had traced. The clause does not need it. It reads configurations and no other value, and the
+   leader traces each configuration entry when it appends it, before any node can hold it.
+5. **The variant** takes bit 23, which was kept for it. Every replica that applies a split makes the
+   right half. Where the node has the right half already, or has left it, the variant does what the
+   correct node does. Those are the rules of D-214 and D-211, with variants of their own.
+6. **The run** is `sim/move/replaying.rs`. The first user range, X, takes a checkpoint, then splits,
+   and its left half moves at once from node 3 to node 4. The leader feeds node 4 the checkpoint,
+   which lies before the split and holds a key of the right half. Node 4 then applies the split from
+   the log, and the change that gives it a vote comes after that. The run asserts each of these from
+   the trace. It would fail if the checkpoint were later, or if node 4 were a voter by then.
+
+### What holds each rule
+
+- Eight tests in `invariants/tests/nonvoter.rs`, on traces by hand: a voter, a learner that makes
+  nothing and one that makes the right half; both sets of a joint configuration; a later
+  configuration, and what the creation claims; an overwritten entry; the wait, for a right node and
+  a wrong one; the run's end; the parent that nobody has traced; the history after a violation of
+  check 18.
+- `a_learner_that_replays_a_split_deletes_the_right_half_and_makes_none`: the correct node, with
+  every check of a run with moves.
+- `a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8`: the variant. The clause is
+  the first violation of the run and the only fold of the range layer that trips. Both tests also
+  compare the folds one by one with the same folds over the whole trace, at several prefixes. That
+  is the equivalence test of §12 for this clause.
+
+MEASURED
+
+### What was not chosen
+
+- **The clause inside check 8's own fold.** That fold takes the voters from the first creation of
+  the right half. If the first to make it is the learner, it would judge itself.
+- **The clause only in runs with moves.** It costs one look for each creation, and a run in which no
+  server moves is the place where a wrong creation is least expected.
+- **To say nothing where the configuration in force is joint**, as the first draft did. The split is
+  refused there, and check 18 says so if it is not. But a node in neither set is still no voter.
+- **To pass at the run's end what still waits.** It would hide a wrong creation in every run that
+  ends early.
+
+### What it does not cover
+
+1. Where the run ends before the trace has the configuration, the clause can be wrong both ways. A
+   right node fails if two crashes lost the traces of both entries of one change and no other
+   replica traced either (D-224, "What it does not do", 4). A wrong node passes if the change that
+   took its vote is the one that nobody traced.
+2. The sharded sweep draws no moves yet. When it does, it will reach this case at a rate.
+3. A node that has left the right half, and is no voter either, does what a learner does. Only D-211
+   has a run for it.
+
+### SHARD.md
+
+- §8, check 8. Old: "A node that is not a voter there traces no `RangeCreated { cause: split }` of
+  R." New: the same, and then "P's configuration at `s` is the committed one that check 18 reads.
+  Where a later one at or below `s` was appended and no apply of it has been traced, the creation is
+  judged once one has, and else at the run's end, as in check 18."
+- §10, the variant's row. Old: "the sharded sweep's move just after a split". New: "`sim/move.rs`,
+  the replayed split; the sharded sweep's move just after a split".
+- §10, `sim/move.rs`: new, the replayed split. §12, the stage's list: "and the replayed split".
+- §12, the variant. Old: "the sharded sweep's move just after a split; *rate*". New: "`sim/move.rs`,
+  the replayed split, *every seed*; the sharded sweep's move just after a split, *rate*".
+
+Replay: `cargo test --profile sweep -p ananke-sim --test node a_learner_that -- --nocapture`
+
+---
+
 _Next entry: D-226. Add one before implementing anything not covered above._
