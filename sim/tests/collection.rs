@@ -31,6 +31,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{
     self, Abandoned, Back, Collection, Dropped, JOINER, Mark, Moved, Report, Shape, SplitBorn,
 };
+use ananke_sim::r#move::{departed, departures};
 use ananke_sim::raft::Judged;
 use ananke_sim::{
     VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, tally, verdict, write_trace,
@@ -63,8 +64,10 @@ fn correct<T: Send>(
 
 /// [`correct`] with `check` for the run's checks. The timer check and the majority rule are asked
 /// of every run after them. What they had to judge in the shape is printed, and what the other
-/// checks had that can have nothing to judge: check 13, and the range layer's.
+/// checks had that can have nothing to judge: check 13, and the range layer's. So is how long the
+/// nodes that a change left out kept their replicas.
 // D-216
+// D-NNN: how long.
 fn correct_by<T: Send>(
     shape: Shape,
     holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
@@ -72,11 +75,13 @@ fn correct_by<T: Send>(
 ) -> Vec<T> {
     let incoming = std::sync::Mutex::new(IncomingJudged::default());
     let ranges = std::sync::Mutex::new(invariants::Judged::default());
+    let all_departed = std::sync::Mutex::new(Vec::new());
     let (judged, held): (Vec<Judged>, Vec<T>) = swept(shape, RangeVariants::correct(), |report| {
         report.built()?;
         let (voters, folds) = (check(report)?, invariants::judged(&report.records));
         *tally(&incoming) += voters;
         *tally(&ranges) += folds;
+        tally(&all_departed).extend(departed(&report.records));
         Ok((report.judged()?, holds(report)?))
     })
     .into_iter()
@@ -85,6 +90,8 @@ fn correct_by<T: Send>(
     println!("{name}: {}", judged.into_iter().sum::<Judged>());
     println!("{name}: {}", ranges.into_inner().unwrap());
     println!("{name}: {}", incoming.into_inner().unwrap());
+    let departed = all_departed.into_inner().unwrap();
+    println!("{}", departures(name, departed.iter()));
     held
 }
 
@@ -1264,6 +1271,67 @@ fn a_success_of_a_collected_replica_ends_no_round_of_the_new_one() {
         "collection-held-success: {} seeds, the re-add window's violation on every one and no \
          round ended by it",
         rounds.len()
+    );
+}
+
+/// A node of a finished run states its range one generation later over a span that nobody
+/// committed, and serves a read by it. Check 9 waits for that generation until the run's end, so
+/// the verdict that leaves the re-add window out has to ask check 9 there.
+// D-224
+#[test]
+fn a_verdict_beside_the_readd_window_asks_what_waits_at_the_runs_end() {
+    let caught = sweep(seeds(), |seed| {
+        let mut report = collection::run(seed, Shape::HeldSuccess, RangeVariants::correct());
+        let before = report.check_beside_the_readd_window().map(|_| ());
+        assert_eq!(before, Ok(()), "seed {seed}");
+        let range = report.range;
+        let folded = invariants::folded(&report.records);
+        let last = folded.descriptors().at(range, u64::MAX).expect("a value");
+        let node = last.voters[0];
+        let of = |record: &&ananke_env::sim::TraceRecord| {
+            record.node.is_some_and(|id| u64::from(id.get()) == node)
+        };
+        let applied = (report.records.iter().filter(of))
+            .filter_map(|record| match record.event {
+                TraceEvent::RaftApply {
+                    range: of, index, ..
+                } => (of == range).then_some(index),
+                _ => None,
+            })
+            .max()
+            .expect("an apply");
+        let mut wrong = (report.records.iter().rfind(of)).expect("a record").clone();
+        wrong.event = TraceEvent::RangeDescriptor {
+            range,
+            index: applied,
+            applied,
+            start: ananke_raft::apply::user_key(b"zzz"),
+            end: ananke_raft::apply::user_key(b"zzzzz"),
+            generation: last.generation + 1,
+            voters: last.voters.clone(),
+            state: last.state,
+        };
+        let mut read = wrong.clone();
+        read.event = TraceEvent::RaftRead {
+            server: node,
+            range,
+            index: applied,
+            lease: false,
+            key: bytes::Bytes::from_static(b"zzzz"),
+            applied,
+        };
+        report.records.extend([wrong, read]);
+        let after = report
+            .check_beside_the_readd_window()
+            .expect_err("a wrong read");
+        assert!(
+            after.contains("serving within span: server") && after.contains("where the run ends"),
+            "seed {seed}: {after}"
+        );
+    });
+    println!(
+        "collection-held-success: a read by a descriptor that nobody committed is caught on {} seeds",
+        caught.len()
     );
 }
 
