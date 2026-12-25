@@ -4845,6 +4845,7 @@ struct QuorumFigures {
     /// commit.
     // D-222
     by_installs: BTreeMap<usize, u64>,
+    late_commits: quorum::LateCommits,
     chunk_acks: usize,
     refused_rejections: usize,
     oversized: usize,
@@ -4872,6 +4873,7 @@ impl QuorumFigures {
             self.commits_after_install += 1;
             self.slowest_commit_windows = self.slowest_commit_windows.max(windows(at));
         }
+        self.late_commits.add(cut, &hold);
         *self.by_installs.entry(hold.installs.len()).or_default() += 1;
         self.chunk_acks += hold.chunk_acks;
         self.refused_rejections += hold.refused_rejections;
@@ -4884,8 +4886,10 @@ impl QuorumFigures {
 /// the correct leader steps down within two check-quorum windows of its re-seed
 /// stream being blocked, naming the refused follower as the answer it did not
 /// count; and with the stream open it keeps its office through the install and
-/// commits through the re-seeded follower after it, which needs at most
-/// [`quorum::MOST_INSTALLS`] snapshots (D-222).
+/// commits through the re-seeded follower after it. The follower needs at most
+/// [`quorum::MOST_INSTALLS`] snapshots. The commit comes within
+/// [`quorum::COMMIT_AFTER_INSTALL`] of the last, and in the time that so many take
+/// ([`quorum::COMMIT_AFTER_CUT`], D-222).
 #[test]
 fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one() {
     for half in [Half::Blocked, Half::Open] {
@@ -4901,7 +4905,12 @@ fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open
         assert_decided(&outcomes);
         match half {
             Half::Blocked => assert_eq!(figures.step_downs_naming_the_refused, figures.seeds),
-            Half::Open => assert_eq!(figures.commits_after_install, figures.seeds),
+            Half::Open => {
+                assert_eq!(figures.commits_after_install, figures.seeds);
+                // D-222: 124 of the first 140,000 seeds, and at most 15 of ten thousand in a row. A
+                // fault that makes more runs late is seen here, whatever each looks like.
+                assert_eq!(figures.late_commits.check(), Ok(()));
+            }
             Half::Early => unreachable!("the early cut has its own tests below"),
         }
     }
@@ -5034,8 +5043,8 @@ fn a_leader_that_counts_a_reseeded_follower_at_once_stays_through_the_early_cut(
 /// says so. The correct leader's figures are printed beside it: it loses
 /// office on the same kind of seed, and a step-down naming the refused follower is
 /// one where the stream itself stalled for a window on the disk. A failure with no
-/// step-down is a seed whose re-seed did not finish within the hold on that disk,
-/// printed with its seed.
+/// step-down is a seed whose re-seed did not finish within the hold on that disk, or whose
+/// commit came too late after it (D-222), printed with its seed.
 #[test]
 fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count() {
     for variant in [Variant::RefusedCountsForQuorum, Variant::Correct] {
@@ -5059,8 +5068,8 @@ fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count(
             .iter()
             .filter(|(_, _, l)| l.as_ref().is_some_and(|u| !u.is_empty()))
             .count();
-        // A failure with no step-down: the leader kept its office and the re-seed
-        // did not finish within the hold.
+        // A failure with no step-down: the leader kept its office, and the re-seed did not
+        // finish within the hold or the commit after it came too late.
         let unfinished: Vec<u64> = failed
             .iter()
             .filter(|(_, _, l)| l.is_none())
