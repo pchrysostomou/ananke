@@ -726,11 +726,12 @@ install's decision and closes on the restored replica's restatement — and of t
 alone, the node's other ranges keeping their timers and being measured (PROPOSED D-091,
 seeds 272 and 516). A node also holds a replica of its own that it is about to delete
 (SHARD.md §7, step 5), and the bound is not asked of that one from its
-`RangeCollectionHeld` on, if the hold lasts no longer than three minimum election timeouts of
-the node's clock. Where nothing was deleted, its `RangeCollectionReleased` ends the hold and
-its clock starts there. A longer hold excuses nothing: the replica is silent for all of its
-time, and its release starts no clock. Neither does a second hold excuse it before it has
-campaigned, voted or heard its leader. A hold of this kind that neither the deletion nor the
+`RangeCollectionHeld` on, if the node ends the hold within three minimum election timeouts of
+its clock. Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its
+clock goes on from where the hold stopped it, as the core's timer does. A longer hold excuses
+nothing, nor does one that a crash cuts: the replica is silent for all of its time. A second
+hold before the replica has campaigned, voted or heard its leader excuses nothing either, and
+takes the excuse of the first back. A hold of this kind that neither the deletion nor the
 release ends fails the check itself too, once it has lasted longer than the bound (D-166). One
 check is
 pre-vote's own property (thesis §9.6), asked of each of the isolated node's replicas
