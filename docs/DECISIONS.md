@@ -42008,4 +42008,183 @@ the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_on
 
 ---
 
+## D-NNN — A node that lost its store gets every user range back by a snapshot, and never by its log (SHARD.md §5, §11, §12; #372, #248; amends D-077, D-128, D-138, D-160 and D-214; decided under the owner's delegation)
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)), in
+[this ruling](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-8065122337).
+
+### The fault
+
+A node holds many ranges in one store. Each range is a Raft group of its own with its own keys. When the
+store has lost something, the node refuses it whole and starts a new, empty one (Q15). The ranges come
+back into it from their leaders.
+
+They came back in two ways. A range that configuration names was made in the new store at once, with an
+empty log. If its leader still had the log from the first entry, that log was sent and applied again: a
+replay. Every other range came back by a snapshot.
+
+A replayed range did not know at first which keys were its own. A range's *descriptor* says that: its
+keys, its voters and a generation that each change raises. The first descriptor is written when the
+cluster starts, and no log entry holds it. So a replay began without one.
+
+That goes wrong once the range has been split. Say that range P had the keys from `a` to `z`, and that a
+split gave those from `m` on to a new range R. R comes back by a snapshot, and it can be there before P's
+log has reached the split. P's log is then still in the time when `m` to `z` were P's:
+
+- Its old writes to those keys go over R's newer ones, or leave keys on the disk that no range holds
+  (#248, windows 2 and 3).
+- An earlier split in that log, or a change of voters, gives P a descriptor over R's keys. Two ranges of
+  one node then claim the same keys (#372).
+- A snapshot of P that comes after that replaces everything P claims. R's keys are gone, and R's replica
+  does not know it. It has lost writes that it had acknowledged.
+
+D-214 had made one more case harmless, a split that finds its right half on the node. These were open.
+On the old node each of them happens on 40 of 40 seeds that build it
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51777777644), which counts what goes wrong
+and is green). Of 1,600 random runs with splits, lost stores and changes of voters, 334 had two ranges
+with one claim, and in 21 an install removed another range's keys
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51775084381)).
+
+### The rule
+
+1. A node that lost its store makes only ranges 0 and 1 from configuration. They hold the cluster's own
+   records. They never split, and their first state is known without a log entry.
+2. Every user range comes back through a *placeholder*. That is an entry in the node's table that holds
+   no state and tells its leader so. The leader sends a snapshot, and the snapshot brings the range's
+   descriptor. Ranges that configuration does not name have come back this way since D-109.
+3. A later start on the new store does the same. It opens what the store holds and makes no user range
+   from configuration. Otherwise a range that is not back yet would start as one that never ran. It
+   could then vote a second time in a term in which it had voted before the loss.
+
+So every replica of a user range has a descriptor from the moment it is made. The node already refuses a
+snapshot whose keys another of its ranges claims (SHARD.md §5). That refusal now sees every claim, and
+none of the cases above can begin. A prototype of the rule had none on the same 40 seeds and in the same
+1,600 runs ([directed](https://github.com/pchrysostomou/ananke/actions/runs/51778238723),
+[random](https://github.com/pchrysostomou/ananke/actions/runs/51775102419)).
+
+### Why this and not another rule
+
+- **Keep the replay, and write configuration's descriptor first.** That ends every case too
+  ([directed](https://github.com/pchrysostomou/ananke/actions/runs/51778255210),
+  [random](https://github.com/pchrysostomou/ananke/actions/runs/51777344107)). But P then claims its
+  first keys until its log has reached the split, and R has to wait for P. While P's leader was away, R
+  was kept out on 200 of 200 seeds.
+- **Hold P's old keys while an entry gives P a descriptor.** The two claims and the old writes stay.
+- **Let no snapshot remove another range's key.** That ends the lost keys alone.
+
+The replay saved little. Only a range whose leader had never cut its log could come back by it, so a
+snapshot of that range is about as small as its log.
+
+### What it costs
+
+How long a range was without its third replica after a loss, in the sharded sweep at 1,000 seeds, median
+and 99th percentile:
+
+| Range | The old node | This rule | The replay with a descriptor |
+|---|---|---|---|
+| named by configuration | 692 and 2,505 ms | 563 and 2,515 ms | 473 and 2,404 ms |
+| a right half | 762 and 2,708 ms | 799 and 2,764 ms | 1,226 and 3,132 ms |
+
+([old](https://github.com/pchrysostomou/ananke/actions/runs/51777579372),
+[this rule](https://github.com/pchrysostomou/ananke/actions/runs/51777595285),
+[the other](https://github.com/pchrysostomou/ananke/actions/runs/51777609649).)
+
+- **On an idle cluster a range is back later:** after 429 ms and not 45, at the median of the directed
+  runs above. A snapshot has to be taken and installed where a short log was sent.
+- **The first commit through a returned replica comes later.** A node takes a limited number of snapshots
+  at once, and idle ranges use those places now too. A leader may have cut its log past a snapshot by the
+  time it is installed. The follower then needs the next one, and that one waits for a place. In the
+  scenario in which two of three stores are lost one after the other, the leader's first commit after the
+  follower's log matches comes 927 ms later at the median of 40 seeds. On the old node it came after
+  189 ms ([run](https://github.com/pchrysostomou/ananke/actions/runs/51806113861)).
+- **A second loss can leave a range on one node.** If a second of three stores is lost before the first
+  has the range back, the range stays on its last node in 17 of 40 runs. A replay brought it back in all
+  but one. A right half always had this limit (19 of 40,
+  [run](https://github.com/pchrysostomou/ananke/actions/runs/51779132313)). The range takes no write in
+  either case, since a store that was lost gives no vote.
+  [#384](https://github.com/pchrysostomou/ananke/issues/384) asks how its leader could still feed the
+  others.
+- **In the sweep at 10,000 seeds** 756 ranges were not back when their run ended, more than 5 s after the
+  loss, against 699 on the old node. In 692 of them, against 630, a second of the three stores was lost
+  too. No range that had a leader at the end was left out, on either node
+  ([old](https://github.com/pchrysostomou/ananke/actions/runs/51795641560),
+  [now](https://github.com/pchrysostomou/ananke/actions/runs/51795662380)).
+
+### What holds it
+
+Two broken nodes stay in the code. `ReseedMakesUserRanges` is the node before this entry.
+`LaterStartMakesUserRanges` breaks the third part of the rule alone.
+
+| What is asked | Where | What fails it |
+|---|---|---|
+| R beside a returned P: its values, its keys, no key that no range holds, no two claims | `a_range_comes_back_to_a_lost_store_beside_nothing_of_its_right_half`, every seed | the old node, on each of the four cases and every seed, by that case's own words: `a_range_that_comes_back_by_its_log_harms_its_right_half` |
+| no vote after a loss, over two later starts | the same test's fifth case | the later start that makes the ranges, on every seed: `a_later_start_that_makes_the_user_ranges_votes_on_a_lost_store` |
+| no install removes another range's keys (check 8) | the old node's fourth case, checked entry by entry and all at once | the old node: `..._check_8_trips_under_reseed_makes_user_ranges` |
+| each range is made once, by an install, and every snapshot arrives whole | the re-seed shape, (a) and (b) | a store whose disk forgets that the new store is whole: `a_replica_that_an_install_made_and_that_is_lost_again_is_caught` |
+| before a range is back, its placeholder only rejects, and says that the store was lost | the re-seed shape, (c), and the sharded quorum scenario | a placeholder without either of its two marks, and a replica without them |
+| the mark that an install wrote is on the disk | the re-seed shape, (d): a second crash falls on the first such mark | an install that keeps the mark in memory, on 20 of 20 seeds |
+| a split whose right half has left the node makes none | `a_split_makes_no_right_half_that_its_node_left_since_it_started`, on this node and on the old one | a split that does not ask, by check 23 on both |
+
+The plants with no name in this table were tried once and are not kept
+([quorum](https://github.com/pchrysostomou/ananke/actions/runs/51797897945),
+[marks](https://github.com/pchrysostomou/ananke/actions/runs/51802097293),
+[install](https://github.com/pchrysostomou/ananke/actions/runs/51809256427)).
+
+**Two plants have gone.**
+
+- `ReplayedRangeRefusesItsSplit` broke D-138's rule: a range without a descriptor applies its split from
+  the one that configuration names. The correct node has no such range now. The old node still does, and
+  pinned seeds run on it, so `a_range_that_only_its_log_brought_back_takes_its_split` asks for the rule
+  there. The old plant's effect, one entry with two outcomes, is still what state machine safety asks of
+  every run.
+- `InstallReplacesHostedSpan` differed from `InstallReplacesCopiedSpan` only on a replica without a
+  descriptor. The second does all that the first did.
+
+**One rule cannot be reached any more.** D-214 has a split look for its right half on the node, and keeps
+an install away meanwhile. On this node P's own claim keeps R out until the split. The rule stays, with
+its plant `SplitIgnoresHeldRightHalf`, and both run on the old node. A merge will widen P's claim by an
+entry of its log, and could bring the case back. Whoever builds merges has to read this again.
+
+### What moved
+
+**Runs in which no store is lost have the trace that they had**, record for record. At 1,000 seeds that is
+every run of the node scenario, of the membership scenario on the node and of the split with a follower
+cut off, and all 559 runs of the sharded sweep that lose no store
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51782046593),
+[now](https://github.com/pchrysostomou/ananke/actions/runs/51782306877)). On the broken node
+`ReseedMakesUserRanges` the sharded sweep has the old traces on all 1,000 seeds, those with a loss too. So
+that variant is the node before this entry.
+
+**Pinned seeds.** Six seeds of the sharded sweep are pinned for a situation that needs a lost store. Four
+have moved to a seed that has the same situation on this node: 1068 to 657, 329 to 313, 68 to 300 and 992
+to 156. Two stay as they were found, on the old node. The first 17,000 seeds were searched for both, on
+two schedules each:
+
+- Seed 2147 has an install decided inside an isolation and traced after it. No other seed has one
+  ([first 5,000](https://github.com/pchrysostomou/ananke/actions/runs/51805921695),
+  [the rest](https://github.com/pchrysostomou/ananke/actions/runs/51808735074)).
+- Seed 1137 has a right half that the cluster's own records never name, because no voter of it can be
+  elected. 27 runs have a right half in that state, and in each it had been named before
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51814950202)). Seed 1252 looked right and
+  was tried: that one test is what is red in
+  [this run](https://github.com/pchrysostomou/ananke/actions/runs/51814269733).
+
+**Scenarios that waited for a replay.** None asks for less than before.
+
+- The sharded quorum scenario cuts a node off once every returned range is back.
+- The scenario with two lost stores crashes the second node only once the first one's replica has
+  committed. It used to wait 300 ms after the logs matched, and took that for "caught up".
+- The runs that cut a re-seed short do it between 4 and 32 ms. A re-seed takes 34 to 53 ms now, since it
+  makes two ranges and not six. A crash can fall into the write that marks the new store whole. The next
+  start refuses the store by that mark, and a pin on seed 0 holds it.
+- `RecordNeverQueued`, a node that never cuts its log, was caught on 79 of 100 seeds of the re-seed
+  shape. The shape asks now whether the two nodes that keep their stores have cut theirs, and catches it
+  on every seed.
+
+Replay with `cargo test --profile sweep -p ananke-sim --all-features --test ranges lost_store` and
+`cargo test --profile sweep -p ananke-sim --all-features --test reseed`.
+
+---
+
 _Next entry: D-223. Add one before implementing anything not covered above._
