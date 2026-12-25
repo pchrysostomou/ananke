@@ -6,6 +6,12 @@
 //! stood still takes away the round: its lease may say that a node is out. Check 23 reads the
 //! same traces (SHARD.md §8), and has to name the cause wherever one of Raft's checks breaks.
 //!
+//! Every schedule asks check 13 as well (D-216): a leader names a new voter only once a store of
+//! that server has taken its log since the change began. Servers that leave, lose their replica
+//! and come back are what the check is for. Two more tests are for it. In one, leaders stand still
+//! on a learner's answer and name it long after they were deposed. In the other the leader is the
+//! one from before D-196, whom an answer from before the change satisfies.
+//!
 //! The walks count for the tier: [`WALKS`] of them for each seed. The directed schedules have one
 //! outcome that a seed moves by a few entries and timers, so they run the same seeds at every
 //! tier.
@@ -32,11 +38,24 @@ const BY_LEASE: Rules = Rules {
     ..Rules::CORRECT
 };
 
+/// D-211's rules, and a leader from before D-196: the first round of a new voter runs to the entry
+/// before the change's no-op, which the server may have held before.
+// D-216
+const BEFORE_THE_NOOP: Rules = Rules {
+    noop: false,
+    ..Rules::CORRECT
+};
+
 /// The walks of this tier under `rules`, each with its seed.
 fn walks(rules: Rules) -> (Counted, Vec<(u64, Ended)>) {
+    walks_of(|walk| returning::walk(walk, rules))
+}
+
+/// [`WALKS`] of `walk` for each seed of this tier, each with its own seed.
+fn walks_of(walk: impl Fn(u64) -> Ended + Sync + Send) -> (Counted, Vec<(u64, Ended)>) {
     let ended = sweep(seeds(), |seed| {
         let of_this_seed = seed * WALKS..(seed + 1) * WALKS;
-        let walked = of_this_seed.map(|walk| (walk, returning::walk(walk, rules)));
+        let walked = of_this_seed.map(|at| (at, walk(at)));
         walked.collect::<Vec<_>>()
     });
     let ended: Vec<(u64, Ended)> = ended.into_iter().flatten().collect();
@@ -58,8 +77,8 @@ fn kinds<'a>(broken: impl Iterator<Item = &'a String>) -> BTreeMap<&'a str, usiz
     kinds
 }
 
-/// No walk of D-211's rules breaks one of Raft's checks or check 23, and every healed group comes
-/// back.
+/// No walk of D-211's rules breaks one of Raft's checks, check 13 with them, or check 23, and
+/// every healed group comes back.
 #[test]
 fn a_server_that_comes_back_breaks_nothing_on_random_schedules() {
     let (counted, ended) = walks(Rules::CORRECT);
@@ -68,7 +87,20 @@ fn a_server_that_comes_back_breaks_nothing_on_random_schedules() {
         ended.len(),
         returning::STEPS
     );
-    for (seed, walk) in &ended {
+    println!("returning: under D-211's rules, {}", counted.judged);
+    break_nothing(&ended);
+    // What the walks are for: servers come back, after a removal that an old checkpoint is below.
+    assert!(counted.returned > 0 && counted.refused > 0, "{counted:?}");
+    assert!(counted.between > 0 && counted.healed > 0, "{counted:?}");
+    assert_eq!(counted.older, 0, "{counted:?}");
+    // D-216: and leaders take them on, so check 13 had their logs to compare.
+    assert!(counted.judged.voters > 0, "{counted:?}");
+}
+
+/// No walk of `ended` breaks a check, and every group that was healed came back.
+#[track_caller]
+fn break_nothing(ended: &[(u64, Ended)]) {
+    for (seed, walk) in ended {
         assert_eq!(walk.broken, None, "walk {seed}");
         assert_eq!(walk.returned_wrongly, None, "walk {seed}");
         assert_eq!(
@@ -76,10 +108,85 @@ fn a_server_that_comes_back_breaks_nothing_on_random_schedules() {
             "walk {seed}: the group does not come back"
         );
     }
-    // What the walks are for: servers come back, after a removal that an old checkpoint is below.
-    assert!(counted.returned > 0 && counted.refused > 0, "{counted:?}");
-    assert!(counted.between > 0 && counted.healed > 0, "{counted:?}");
-    assert_eq!(counted.older, 0, "{counted:?}");
+}
+
+/// Leaders that stand still are right too. Each does so with a true answer of a learner on its way,
+/// and hears it when it goes on. By then the others may have elected the next leader. The learner
+/// may be at that one's term, or its node may have deleted the replica and made another one. The
+/// joint entry rests on the answer all the same, so no check fails, and check 13 is the one that
+/// could.
+///
+/// A leader stands still in about one walk of seven. A voter that has gone on to a later term by the
+/// time it is named is in one of 900, so a tier under 1 000 seeds may see none.
+// D-216
+#[test]
+fn leaders_that_stand_still_break_nothing_on_random_schedules() {
+    let (counted, ended) =
+        walks_of(|walk| returning::walk_with_leaders_that_stand_still(walk, Rules::CORRECT));
+    println!(
+        "returning: {} walks whose leaders stand still, under D-211's rules: {counted:?}",
+        ended.len()
+    );
+    println!(
+        "returning: where leaders stand still, {}, in {} walks",
+        counted.judged,
+        ended
+            .iter()
+            .filter(|(_, walk)| walk.counted.judged.gone_on > 0)
+            .count()
+    );
+    break_nothing(&ended);
+    assert!(counted.stood_still > 0, "{counted:?}");
+    assert!(counted.judged.voters > 0, "{counted:?}");
+    if seeds() >= 1000 {
+        assert!(counted.judged.gone_on > 0, "{counted:?}");
+    }
+}
+
+/// The leader from before D-196 names a server on an answer that a store sent before the change
+/// began. The store may be gone since, and the leader then has a voter with an empty log. Check 13
+/// names that joint entry, and no other check fails: the walks find no harm that it did.
+///
+/// In every second walk the leaders stand still. Of 100 000 walks 35 fail where they do not, and 13
+/// where they do. That is one seed of about 400 here, so the nightly's 10 000 find some 24 and a
+/// thousand may find none. Every tier prints what it finds.
+// D-216
+#[test]
+fn a_leader_from_before_the_noop_is_caught_by_check_13_on_random_schedules() {
+    let stands_still = |walk: u64| !walk.is_multiple_of(2);
+    let (counted, ended) = walks_of(|walk| {
+        if stands_still(walk) {
+            returning::walk_with_leaders_that_stand_still(walk, BEFORE_THE_NOOP)
+        } else {
+            returning::walk(walk, BEFORE_THE_NOOP)
+        }
+    });
+    let (still, steady): (Vec<u64>, Vec<u64>) = ended
+        .iter()
+        .filter(|(_, walk)| walk.broken.is_some())
+        .map(|(seed, _)| *seed)
+        .partition(|seed| stands_still(*seed));
+    println!(
+        "returning: {} walks of a leader from before D-196: check 13 fails {}, walks {steady:?}, \
+         and {} of the half whose leaders stand still, walks {still:?}; {counted:?}",
+        ended.len(),
+        steady.len(),
+        still.len(),
+    );
+    for (seed, walk) in &ended {
+        let by_13 = |why: &String| why.starts_with("incoming voters: ");
+        assert!(
+            walk.broken.as_ref().is_none_or(by_13),
+            "walk {seed}: {:?}",
+            walk.broken
+        );
+        assert_eq!(walk.returned_wrongly, None, "walk {seed}");
+    }
+    assert!(counted.stood_still > 0, "{counted:?}");
+    assert!(counted.judged.voters > 0, "{counted:?}");
+    if seeds() >= 10_000 {
+        assert!(steady.len() + still.len() > 0, "check 13 caught no walk");
+    }
 }
 
 /// Without the generation a node comes back below its removal in most walks, and check 23 names
