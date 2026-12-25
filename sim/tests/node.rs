@@ -11314,11 +11314,12 @@ struct HeldArms {
 /// collects its replica on the leader's answer (D-166). `RemoveBeforeCaughtUp` removes
 /// node 3 first: check 15 sees the two voters it leaves, and the same write waits for the
 /// stayer. `JointBeforeCaughtUp` takes node 4 on with no learner's round: check 13 sees that
-/// at the joint entry, check 25 sees that the entry has no address of it, and the write waits for the stayer again, since the hold keeps X's
-/// snapshot from node 4. `PlaceholderAcknowledges` has node 4 acknowledge what it does not
-/// hold: the write is answered, and checks 3 and 13 see why it should not have been. On the
-/// seeds the tier compares, every arm compares every fold of the range layer at eight
-/// prefixes, and every arm but the removal-first one the Raft checks too.
+/// at the joint entry, check 25 sees that the entry has no address of node 4, and the write
+/// waits for the stayer again, since the hold keeps X's snapshot from node 4.
+/// `PlaceholderAcknowledges` has node 4 acknowledge what it does not hold: the write is
+/// answered, and checks 3 and 13 see why it should not have been. On the seeds the tier
+/// compares, every arm compares every fold of the range layer at eight prefixes, and every
+/// arm but the removal-first one the Raft checks too.
 // D-168
 // D-169: the arm of `JointBeforeCaughtUp`.
 // D-170: the arm of `PlaceholderAcknowledges`.
@@ -11382,8 +11383,9 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         both_ways(arms.iter().map(|arm| arm.removal_first))
     );
     println!(
-        "move (a): JointBeforeCaughtUp: checks 13 and 25, an unanswered write, and both a snapshot frame of \
-         X dropped and an append of X delivered toward node 4 in the hold on {seeds} seeds"
+        "move (a): JointBeforeCaughtUp: checks 13 and 25, an unanswered write, and both a \
+         snapshot frame of X dropped and an append of X delivered toward node 4 in the hold on \
+         {seeds} seeds"
     );
     println!(
         "move (a): PlaceholderAcknowledges: checks 3 and 13 and an answered write on {seeds} \
