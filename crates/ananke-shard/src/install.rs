@@ -8764,7 +8764,7 @@ pub(crate) mod tests {
     /// What a placeholder's install writes of the range's configuration: the snapshot's, with
     /// its voters' addresses (SHARD.md §7). The core that the install hands the node reads the
     /// snapshot itself, so only a node that starts again reads what was written, and it is read
-    /// here as a start reads it. Every range of a node that lost its store is made so (D-225).
+    /// here as a start reads it. Every user range of a node that lost its store is made so (D-225).
     // D-223: a configuration carries its voters' addresses.
     #[test]
     fn a_filled_placeholder_is_opened_with_its_voters_addresses() {

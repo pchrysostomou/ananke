@@ -43294,7 +43294,7 @@ which is red for another test, that of seed 4088).
 | a question asked again is still one | each goes out under a new number, so the asking task's memory grows while a change waits | | `a_question_about_a_joining_server_goes_out_again_under_its_number` |
 
 One more place was found by the final review of the joined tree: the install into a placeholder.
-Every range of a node that lost its store comes back that way (D-225).
+Every user range of a node that lost its store comes back that way (D-225).
 `a_filled_placeholder_is_opened_with_its_voters_addresses` holds what that install writes to the
 disk. Without the addresses there it is the one test of the crate that fails ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837386551)).
 
@@ -44161,7 +44161,7 @@ leaves the take out of its list of running streams. Only the comparison of rule 
 the take out itself.
 
 The final review of the joined tree found a gap in rule 5: no test held it for a range that comes back through a
-placeholder, as every range of a node that lost its store does (D-225).
+placeholder, as every user range of a node that lost its store does (D-225).
 `a_late_chunk_between_two_restarts_costs_a_placeholders_install_no_key` holds it now. If nothing is emptied
 there, the install loses the key `k06` in 5 of 168 orders, and the leader gives the stream up in 2 more ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837386551)).
 
