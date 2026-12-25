@@ -98,6 +98,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::EngineConfig;
+use ananke_storage::engine::Variant as EngineVariant;
 use bytes::Bytes;
 use moirae_sched::Policy;
 
@@ -432,21 +433,36 @@ impl Cluster {
         node: NodeVariants,
         range: RangeVariants,
     ) {
+        self.spawn_on(EngineVariant::Correct, sim, id, variants, node, range);
+    }
+
+    /// [`Cluster::spawn`], with the server's storage engine under `engine` ([`run_on_engine`]).
+    // D-NNN
+    fn spawn_on(
+        self,
+        engine: EngineVariant,
+        sim: &Sim,
+        id: u64,
+        variants: Variants,
+        node: NodeVariants,
+        range: RangeVariants,
+    ) {
         let env = sim.env(node_of_server(id));
         let inner = env.clone();
         match self {
             Self::OneGroup => {
                 env.spawn("raft", async move {
-                    let _ = run_server(inner, node_config(id, variants)).await;
+                    let mut config = node_config(id, variants);
+                    config.engine.variant = engine;
+                    let _ = run_server(inner, config).await;
                 });
             }
             Self::Node => {
                 env.spawn("node", async move {
-                    let _ = ananke_shard::server::run(
-                        inner,
-                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD),
-                    )
-                    .await;
+                    let mut config =
+                        node_server_config(id, variants, node, range, NODE_SNAPSHOT_THRESHOLD);
+                    config.engine.variant = engine;
+                    let _ = ananke_shard::server::run(inner, config).await;
                 });
             }
         }
@@ -5208,6 +5224,28 @@ impl Report {
     ///
     /// The violation, naming the range and the bound.
     // PROPOSED(D-121): `liveness`'s per-range arms, readable on their own.
+    pub fn zz_ranges(&self) -> String {
+        let live = self.ranges_with_a_majority_up();
+        let splits = self.splits_taken();
+        let cut: BTreeSet<u64> = splits
+            .iter()
+            .flat_map(|(parent, right, _, _)| [*parent, *right])
+            .collect();
+        let halves: Vec<(u64, Result<(), String>)> = cut
+            .iter()
+            .map(|one| {
+                let asked = self.recovery_from_the_first_call(&live, &splits, |r| r == *one);
+                (*one, asked.map(|_| ()))
+            })
+            .collect();
+        format!(
+            "majority up {live:?}; from the heal {:?}; the halves {halves:?}; by key {:?}",
+            self.recovery_from_the_heal(&live),
+            self.writes_after_heal_by_key()
+        )
+    }
+
+    /// See above.
     pub fn liveness_of_the_ranges(&self) -> Result<(), String> {
         let live = self.ranges_with_a_majority_up();
         if live.is_empty() {
@@ -10942,6 +10980,36 @@ pub fn run_on(
     node_variants: NodeVariants,
     range_variants: RangeVariants,
 ) -> Report {
+    run_on_engine(
+        |_| EngineVariant::Correct,
+        cluster,
+        seed,
+        schedule,
+        variants,
+        node_variants,
+        range_variants,
+    )
+}
+
+/// [`run_on`], with the storage engine of server `id` under `engines(id)`. It is for a pin of a
+/// broken server whose fault reached a store before the engine compared each table with its
+/// entry in the manifest: with [`EngineVariant::OpenIgnoresEntry`] beside the server's own
+/// variant the wrong table is installed as it was. No sweep draws it from a seed, and
+/// [`run_on`] runs the correct engine.
+///
+/// On one group this is the engine alone. The end of a snapshot's stream compares there
+/// whatever the engine does (`Assembler::verify`).
+// D-NNN
+#[must_use]
+pub fn run_on_engine(
+    engines: impl Fn(u64) -> EngineVariant,
+    cluster: Cluster,
+    seed: u64,
+    schedule: Schedule,
+    variants: impl Into<Variants>,
+    node_variants: NodeVariants,
+    range_variants: RangeVariants,
+) -> Report {
     let variants = variants.into();
     let mut sim = Sim::with_panic_decoder(config_on(cluster, seed, &schedule), cluster.decoder());
     let servers: Vec<NodeId> = (0..SERVERS as usize)
@@ -10951,7 +11019,14 @@ pub fn run_on(
     let admin = sim.add_node();
     let stats: Vec<SharedStats> = (0..CLIENTS).map(|_| SharedStats::default()).collect();
     for id in 1..=SERVERS {
-        cluster.spawn(&sim, id, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(id),
+            &sim,
+            id,
+            variants,
+            node_variants,
+            range_variants,
+        );
     }
     for (i, &node) in clients.iter().enumerate() {
         let env = sim.env(node);
@@ -10988,7 +11063,14 @@ pub fn run_on(
     advance(&mut sim, schedule.warmup, &mut watch);
     let restart = |sim: &mut Sim, server: u64| {
         sim.restart(node_of_server(server));
-        cluster.spawn(sim, server, variants, node_variants, range_variants);
+        cluster.spawn_on(
+            engines(server),
+            sim,
+            server,
+            variants,
+            node_variants,
+            range_variants,
+        );
     };
     // The lease trials: the operator hands leadership to the slowest clock, which
     // leads for a while and is then cut off with client 1; twice, so the variant's
