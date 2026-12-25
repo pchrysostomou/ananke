@@ -43934,8 +43934,10 @@ Q23). A replica there would be in no configuration of its group, and its leader 
 
 The server has done this since D-107. No check asked it. Check 8 said what a voter owes after a
 split, and nothing of a node that is no voter. SHARD.md §12 names the variant for it,
-`SplitCreatesRightOnNonVoter`, and it was only a name. And no run had a learner that applies a
-split. A move feeds the new node a checkpoint, and that was always one from after the split.
+`SplitCreatesRightOnNonVoter`, and it was only a name. D-214 has runs in which a node that is no
+voter applies a split (`sim/ranges/held.rs`). There the node holds the right half already, or a range
+that came of it, and the rule is to leave it alone. No directed run was about the node that has none
+and must delete the keys.
 
 ### What was decided
 
@@ -44005,7 +44007,9 @@ split. A move feeds the new node a checkpoint, and that was always one from afte
   violation. In the run: a learner that is a voter by the split, and a checkpoint from after it. In
   the server: a correct node that deletes nothing, and a variant that does what the correct node
   does.
-- No schedule moves. The server's one new line asks for the variant, and draws and awaits nothing.
+- Not measured: the trace hashes of the correct sweeps against the base. The server's one new term asks
+  for the variant, and draws and awaits nothing, so no schedule should move. Nor was it counted
+  whether a sweep reaches a wait. The waits are held by the tests on traces by hand.
 - The two rows of `scripts/nightly-shards.txt` weigh 1336.7 and 151.8 CPU seconds. Each test ran alone
   at 1,000 seeds beside the reference test, on two machines: 131.44, 14.92 and 101.01 seconds (run
   51833579416). The first would have made the lightest shard the heaviest of all, so all rows are
