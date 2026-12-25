@@ -1129,11 +1129,13 @@ async fn stream(env: &SimEnv, dir: &Path, assembler: &mut Assembler<SimEnv>) -> 
             term,
             last_index,
             last_term,
+            take,
             file,
             offset,
             total,
             done,
             data,
+            number: _,
         } = chunk
         else {
             panic!("a chunk")
@@ -1144,6 +1146,7 @@ async fn stream(env: &SimEnv, dir: &Path, assembler: &mut Assembler<SimEnv>) -> 
                 term,
                 last_index,
                 last_term,
+                take,
                 file,
                 offset,
                 total,
@@ -1577,11 +1580,13 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                     term,
                     last_index,
                     last_term,
+                    take,
                     file,
                     offset,
                     total,
                     done,
                     data,
+                    number: _,
                 } = chunk
                 else {
                     panic!("a chunk")
@@ -1592,6 +1597,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                         term,
                         last_index,
                         last_term,
+                        take,
                         file,
                         offset,
                         total,
@@ -1641,11 +1647,13 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                         term,
                         last_index,
                         last_term,
+                        take,
                         file,
                         offset,
                         total,
                         done,
                         data,
+                        number: _,
                     } = chunk
                     else {
                         panic!("a chunk")
@@ -1686,6 +1694,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                             term,
                             last_index,
                             last_term,
+                            take,
                             file,
                             offset,
                             total,
