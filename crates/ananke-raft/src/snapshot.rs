@@ -1238,6 +1238,15 @@ pub struct Staged {
     manifest: Manifest,
 }
 
+impl Staged {
+    /// What an answer to this stream echoes of it.
+    // D-NNN: a stream is known by its take as well.
+    #[must_use]
+    pub const fn echoed(&self) -> Echoed {
+        (self.last_index, self.last_term, self.take)
+    }
+}
+
 /// What feeding one chunk to the [`Assembler`] asks the caller to send back.
 pub enum Feed {
     /// Acknowledge with [`SnapshotStatus::More`] naming the next byte wanted.

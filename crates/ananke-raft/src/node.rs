@@ -2023,13 +2023,15 @@ async fn snapshot_task<E: Environment>(
                         data,
                     },
             } => {
+                // D-NNN: every answer names the stream of its chunk, the take included.
+                let echoed = (last_index, last_term, take);
                 if term < store.term() {
                     // A stale leader's stream: let it time out.
                     continue;
                 }
                 if store.applied() >= last_index {
                     // Everything the snapshot carries is already here: say so.
-                    let message = snapshot::installed(store.term(), (last_index, last_term, take));
+                    let message = snapshot::installed(store.term(), echoed);
                     send_message(&env, &sock, &addrs, id, from, message, store.incarnation()).await;
                     continue;
                 }
@@ -2044,18 +2046,12 @@ async fn snapshot_task<E: Environment>(
                     .await;
                 match fed {
                     Ok(Feed::Ack { file, offset }) => {
-                        let message = snapshot::ack(
-                            store.term(),
-                            (last_index, last_term, take),
-                            file,
-                            offset,
-                        );
+                        let message = snapshot::ack(store.term(), echoed, file, offset);
                         send_message(&env, &sock, &addrs, id, from, message, store.incarnation())
                             .await;
                     }
                     Ok(Feed::Restart) => {
-                        let message =
-                            snapshot::start_over(store.term(), (last_index, last_term, take));
+                        let message = snapshot::start_over(store.term(), echoed);
                         send_message(&env, &sock, &addrs, id, from, message, store.incarnation())
                             .await;
                     }
@@ -2068,8 +2064,7 @@ async fn snapshot_task<E: Environment>(
                     }
                     Err(_) => {
                         assembler.abandon().await;
-                        let message =
-                            snapshot::start_over(store.term(), (last_index, last_term, take));
+                        let message = snapshot::start_over(store.term(), echoed);
                         send_message(&env, &sock, &addrs, id, from, message, store.incarnation())
                             .await;
                     }
@@ -2081,7 +2076,7 @@ async fn snapshot_task<E: Environment>(
                 // are durable when it is traced.
                 let installing = env.decision();
                 let Some(ready) = staged.take() else { continue };
-                let identity = (ready.last_index, ready.last_term, ready.take);
+                let identity = ready.echoed();
                 let to = ready.from;
                 match assembler.finish(&ready, &repair).await {
                     Ok(()) => {
@@ -2133,10 +2128,7 @@ async fn snapshot_task<E: Environment>(
             }
             Snap::Skip => {
                 let Some(ready) = staged.take() else { continue };
-                let message = snapshot::installed(
-                    store.term(),
-                    (ready.last_index, ready.last_term, ready.take),
-                );
+                let message = snapshot::installed(store.term(), ready.echoed());
                 send_message(
                     &env,
                     &sock,
@@ -2448,6 +2440,8 @@ async fn reseed<E: Environment>(
                 done,
                 data,
             } => {
+                // D-NNN: every answer names the stream of its chunk, the take included.
+                let echoed = (last_index, last_term, take);
                 let fed = assembler
                     .on_chunk(
                         from, term, last_index, last_term, take, file, offset, total, done, data,
@@ -2455,12 +2449,11 @@ async fn reseed<E: Environment>(
                     .await;
                 match fed {
                     Ok(Feed::Ack { file, offset }) => {
-                        let message =
-                            snapshot::ack(term, (last_index, last_term, take), file, offset);
+                        let message = snapshot::ack(term, echoed, file, offset);
                         send_message(env, sock, addrs, id, from, message, 0).await;
                     }
                     Ok(Feed::Restart) => {
-                        let message = snapshot::start_over(term, (last_index, last_term, take));
+                        let message = snapshot::start_over(term, echoed);
                         send_message(env, sock, addrs, id, from, message, 0).await;
                     }
                     Ok(Feed::Staged(ready)) => {
@@ -2489,7 +2482,7 @@ async fn reseed<E: Environment>(
                             settled: false,
                             incarnation,
                         };
-                        let identity = (ready.last_index, ready.last_term, ready.take);
+                        let identity = ready.echoed();
                         let sender = ready.from;
                         match assembler.finish(&ready, &repair).await {
                             Ok(()) => {
@@ -2520,7 +2513,7 @@ async fn reseed<E: Environment>(
                     }
                     Err(_) => {
                         assembler.abandon().await;
-                        let message = snapshot::start_over(term, (last_index, last_term, take));
+                        let message = snapshot::start_over(term, echoed);
                         send_message(env, sock, addrs, id, from, message, 0).await;
                     }
                 }

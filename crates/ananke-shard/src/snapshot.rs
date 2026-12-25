@@ -253,6 +253,15 @@ pub struct Identity {
     pub take: u32,
 }
 
+impl Identity {
+    /// What an answer to this stream echoes of it.
+    // D-NNN: a stream is known by its take as well.
+    #[must_use]
+    pub const fn echoed(&self) -> (Index, Term, u32) {
+        (self.last_index, self.last_term, self.take)
+    }
+}
+
 impl fmt::Display for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

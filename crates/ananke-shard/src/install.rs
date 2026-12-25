@@ -1690,6 +1690,8 @@ impl<E: Environment> Task<E> {
         else {
             return;
         };
+        // D-NNN: every answer names the stream of its chunk, the take included.
+        let echoed = (last_index, last_term, take);
         let store = lock(&self.stores).get(&range).cloned();
         // A placeholder's stream (SHARD.md §5, Q22): the node holds no replica of the
         // range, and its placeholder asked for the snapshot with a refused server's
@@ -1739,7 +1741,7 @@ impl<E: Environment> Task<E> {
             .is_some_and(|store| store.applied() >= last_index)
         {
             // Everything the snapshot carries is already here: say so.
-            let answer = snapshot::installed(held_term(), (last_index, last_term, take));
+            let answer = snapshot::installed(held_term(), echoed);
             return self.answer(range, from, answer, incarnation()).await;
         }
         if self
@@ -1754,13 +1756,7 @@ impl<E: Environment> Task<E> {
             // and counts against `CHUNK_RESENDS` (#120).
             // PROPOSED(D-127): a stream whose install is pending is answered `Waiting`.
             return self
-                .held(
-                    range,
-                    from,
-                    held_term(),
-                    (last_index, last_term, take),
-                    incarnation(),
-                )
+                .held(range, from, held_term(), echoed, incarnation())
                 .await;
         }
         let at = Identity {
@@ -1792,7 +1788,7 @@ impl<E: Environment> Task<E> {
                     cap_status(self.variants),
                     StartOver::Cap,
                     held_term(),
-                    (last_index, last_term, take),
+                    echoed,
                 )
                 .await;
             }
@@ -1805,52 +1801,33 @@ impl<E: Environment> Task<E> {
                 // The sender starts over and finds the range where it now lives
                 // (D-075). The reason is its own, so a run refusing unhosted ranges
                 // does not read in the trace as one starved of slots.
-                self.start_over(
-                    range,
-                    from,
-                    StartOver::NotHosted,
-                    held_term(),
-                    (last_index, last_term, take),
-                )
-                .await;
+                self.start_over(range, from, StartOver::NotHosted, held_term(), echoed)
+                    .await;
             }
             Landing::Installed { .. } => {
                 // This stream's last chunk again, at the identity this assembly has
                 // already completed: its answer was lost, so the node answers the
                 // resend what it answered the first — installed — and installs
                 // nothing a second time (D-075).
-                let answer = snapshot::installed(held_term(), (last_index, last_term, take));
+                let answer = snapshot::installed(held_term(), echoed);
                 self.answer(range, from, answer, incarnation()).await;
             }
             Landing::Restarted { dir, .. } => {
                 self.clear(&dir).await;
                 self.receiving.insert((range, from), Inbound::default());
-                self.start_over(
-                    range,
-                    from,
-                    StartOver::Identity,
-                    held_term(),
-                    (last_index, last_term, take),
-                )
-                .await;
+                self.start_over(range, from, StartOver::Identity, held_term(), echoed)
+                    .await;
             }
             Landing::Staged { dir, .. } => {
                 if self.stage(&dir, &file, offset, &data).await.is_err() {
                     return self
-                        .start_over(
-                            range,
-                            from,
-                            StartOver::Unusable,
-                            held_term(),
-                            (last_index, last_term, take),
-                        )
+                        .start_over(range, from, StartOver::Unusable, held_term(), echoed)
                         .await;
                 }
                 let inbound = self.receiving.entry((range, from)).or_default();
                 advance(inbound, &file, offset, total, data.len());
                 let (want, at_offset) = wanted(inbound);
-                let answer =
-                    snapshot::ack(held_term(), (last_index, last_term, take), want, at_offset);
+                let answer = snapshot::ack(held_term(), echoed, want, at_offset);
                 self.answer(range, from, answer, incarnation()).await;
             }
             Landing::Complete(install) => {
@@ -1860,13 +1837,7 @@ impl<E: Environment> Task<E> {
                     .is_err()
                 {
                     return self
-                        .start_over(
-                            range,
-                            from,
-                            StartOver::Unusable,
-                            held_term(),
-                            (last_index, last_term, take),
-                        )
+                        .start_over(range, from, StartOver::Unusable, held_term(), echoed)
                         .await;
                 }
                 if placeholder {
@@ -2115,7 +2086,7 @@ impl<E: Environment> Task<E> {
                 SnapshotStatus::Overlaps,
                 StartOver::Overlaps,
                 repair.term,
-                (install.at.last_index, install.at.last_term, install.at.take),
+                install.at.echoed(),
             )
             .await;
             return self.release(range, installing);
@@ -2441,10 +2412,7 @@ impl<E: Environment> Task<E> {
             self.env
                 .trace_decided(installing, TraceEvent::RaftAdopted { server: self.id.0 });
         }
-        let answer = snapshot::installed(
-            repair.term,
-            (install.at.last_index, install.at.last_term, install.at.take),
-        );
+        let answer = snapshot::installed(repair.term, install.at.echoed());
         self.answer(range, from, answer, store.incarnation()).await;
         self.local
             .push(crate::server::Local::Snapshot(SnapAnswer::Switched {
@@ -2472,10 +2440,7 @@ impl<E: Environment> Task<E> {
         self.clear(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
-        let answer = snapshot::installed(
-            term,
-            (install.at.last_index, install.at.last_term, install.at.take),
-        );
+        let answer = snapshot::installed(term, install.at.echoed());
         self.answer(range, from, answer, store.incarnation()).await;
         self.release(range, decided);
     }
@@ -2778,7 +2743,7 @@ impl<E: Environment> Task<E> {
         self.receiving.remove(&(range, from));
         self.as_placeholder.remove(&range);
         self.plan.host(range, spans);
-        let answer = snapshot::installed(at.term, (at.last_index, at.last_term, at.take));
+        let answer = snapshot::installed(at.term, at.echoed());
         self.answer(range, from, answer, store.incarnation()).await;
         self.local
             .push(crate::server::Local::Snapshot(SnapAnswer::Switched {
@@ -2820,7 +2785,7 @@ impl<E: Environment> Task<E> {
             status,
             reason,
             install.at.term,
-            (install.at.last_index, install.at.last_term, install.at.take),
+            install.at.echoed(),
         )
         .await;
     }
@@ -2844,7 +2809,7 @@ impl<E: Environment> Task<E> {
             from,
             StartOver::Unusable,
             store.term(),
-            (install.at.last_index, install.at.last_term, install.at.take),
+            install.at.echoed(),
         )
         .await;
         self.local
