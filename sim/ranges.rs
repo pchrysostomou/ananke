@@ -1586,6 +1586,8 @@ mod deposed;
 mod meta_task;
 #[cfg(test)]
 mod registration;
+#[cfg(test)]
+mod untraced;
 
 #[cfg(test)]
 mod tests {

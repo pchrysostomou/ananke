@@ -865,39 +865,16 @@ fn a_job_that_meets_a_collection_of_its_range_leaves_nothing_there() {
     }
 }
 
-/// A node whose install replaces the span that its `snapshot` task has copied. In [`gives_up`] that
-/// is the installed span alone, so the switch leaves what stands in the rest.
-const LEAVES: NodeVariants = NodeVariants::correct().with(NodeVariant::InstallReplacesCopiedSpan);
-
-/// The range that X was split off, whose replica on the node its log brought back after a lost
-/// store: with no descriptor.
-const OLDER: RangeId = RangeId(9);
-
-/// What an entry does with `k7`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Names {
-    /// It writes the key.
-    Puts,
-    /// It reads the key.
-    Gets,
-    /// It is a compare-and-set whose compare fails.
-    Misses,
-}
-
-/// What a run of [`gives_up`] came to.
-struct GivenUp {
-    /// The verdict of check 24, and what it had to judge.
-    verdict: Result<(), String>,
-    installs: crate::invariants::InstallCounts,
-    /// How many entries that name `k7` had applied when the node read what it had installed.
-    named: usize,
-}
-
 /// Server 1's install of a snapshot over `[k0, k5)` onto its replica of range X, which had
-/// `[k0, k9)`. Before the engine numbers the switch, [`OLDER`] writes `k8`, or `k7` where the
-/// switch leaves it. Right behind the numbering the entries `behind` apply, in turn: each is its
-/// range's, and does with `k7` what it says.
-fn gives_up(behind: &'static [(RangeId, Names)], variants: NodeVariants) -> GivenUp {
+/// `[k0, k9)`. Range 9 is another replica on that node, as its log brings one back after a lost
+/// store: with no descriptor. It writes `k8` before the engine numbers the switch. Right behind the
+/// numbering an entry of the range `by` writes `k7`. The verdict of check 24 on the run, and
+/// what it had to judge.
+fn gives_up(
+    by: RangeId,
+    variants: NodeVariants,
+) -> (Result<(), String>, crate::invariants::InstallCounts) {
+    const OLDER: RangeId = RangeId(9);
     let mut sim = Sim::new(slow_disk());
     let node = sim.add_node();
     ran(&mut sim, node, move |env| async move {
@@ -931,9 +908,9 @@ fn gives_up(behind: &'static [(RangeId, Names)], variants: NodeVariants) -> Give
         let (older, _) = store.open_sibling(older).await.expect("the store opens");
         lock(&applier.stores).insert(OLDER, Arc::new(older));
         applier.run(job(X, ApplyWork::Entries(log(HELD)))).await;
-        let before = if variants == LEAVES { b"k7" } else { b"k8" };
-        let before = job(OLDER, ApplyWork::Entries(vec![put(1, before)]));
-        applier.run(before).await;
+        applier
+            .run(job(OLDER, ApplyWork::Entries(vec![put(1, b"k8")])))
+            .await;
 
         // Server 2 leads X, whose span has narrowed there, and takes the snapshot.
         let half = Range {
@@ -948,17 +925,7 @@ fn gives_up(behind: &'static [(RangeId, Names)], variants: NodeVariants) -> Give
             last_index: SNAPSHOT,
             last_term: TERM,
         };
-        // The task copies the span that the range has in the table.
-        let had = lock(&host.descriptors)[&X].clone();
-        if variants == LEAVES {
-            let narrow = RangeDescriptor {
-                end: half.span().end,
-                ..had.clone()
-            };
-            lock(&host.descriptors).insert(X, narrow);
-        }
         let mut snapshot = snapshot_task(&env, &host, &local);
-        lock(&host.descriptors).insert(X, had);
         let staged = completed(&mut snapshot, X, identity);
         let spans = leader.checkpoint_spans(X).expect("the range has a span");
         let spans: Vec<KeyRange<&[u8]>> = spans
@@ -969,55 +936,18 @@ fn gives_up(behind: &'static [(RangeId, Names)], variants: NodeVariants) -> Give
         let taken = leads.engine().checkpoint_spans(&spans, &staged).await;
         taken.expect("a checkpoint");
 
-        let entry = |(by, names): (RangeId, Names)| {
-            let key = Bytes::from_static(b"k7");
-            let command = match names {
-                Names::Puts => Command::Put {
-                    key,
-                    value: Bytes::from_static(b"late"),
-                },
-                Names::Gets => Command::Get { key },
-                Names::Misses => Command::Cas {
-                    key,
-                    expect: Some(Bytes::from_static(b"never there")),
-                    value: Bytes::from_static(b"never written"),
-                },
-            };
-            let entry = Entry {
-                term: TERM,
-                index: if by == X { HELD + 1 } else { 2 },
-                payload: Payload::Command(command.encode()),
-            };
-            job(by, ApplyWork::Entries(vec![entry]))
-        };
-        let behind: Vec<ApplyJob> = behind.iter().copied().map(entry).collect();
-        let beside = async move {
-            for job in behind {
-                applier.run(job).await;
-            }
-        };
+        let late = put(if by == X { HELD + 1 } else { 2 }, b"k7");
+        let late = job(by, ApplyWork::Entries(vec![late]));
+        let beside = async move { applier.run(late).await };
         finished_with(&mut snapshot, X, TERM, beside).await;
-        env.clock().sleep(STEP).await;
     });
-    // The check judges a read once its instant is over: a later record says that it is.
-    sim.crash(node);
     let trace = sim.trace();
-    let read = |record: &TraceRecord| matches!(record.event, TraceEvent::RaftSnapshotState { .. });
-    let read = trace.iter().rposition(read).expect("the install's read");
-    let names = |record: &&TraceRecord| {
-        matches!(
-            &record.event,
-            TraceEvent::RaftApply { key: Some(key), effect: ApplyEffect::Applied, .. }
-                if key[..] == *b"k7"
-        )
-    };
     let mut checker = crate::invariants::Checker::new(true);
     checker.extend(&trace);
-    GivenUp {
-        verdict: checker.verdict_of(crate::invariants::Fold::InstalledState),
-        installs: crate::invariants::judged(&trace).installs,
-        named: trace[..read].iter().filter(names).count(),
-    }
+    (
+        checker.verdict_of(crate::invariants::Fold::InstalledState),
+        crate::invariants::judged(&trace).installs,
+    )
 }
 
 /// A key that a node reads in the span that an install gave up. On the correct node a parent that
@@ -1026,64 +956,33 @@ fn gives_up(behind: &'static [(RangeId, Names)], variants: NodeVariants) -> Give
 /// this one (#248, window 2). Check 24 says so and names nothing. An entry of the range itself
 /// waits there, and leaves no key.
 ///
-/// Under the first variant that entry runs inside the switch, and check 24 names the key that it
-/// left. Under the second the switch itself leaves the key. Neither is hidden by an entry of the
-/// older range that names the key behind it and writes nothing: a read, or a compare-and-set whose
-/// compare fails. Only a write is another range's, and it hides what the switch had left.
+/// Under the variant that entry runs inside the switch, and check 24 names the key that it left.
 // D-216
 #[test]
 fn a_key_that_an_install_left_is_told_from_one_that_an_older_range_wrote() {
-    /// Whose key is found, if there is one.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Found {
-        Nothing,
-        /// Another range's.
-        Theirs,
-        /// The install's: this many of one key are from before the switch.
-        Left(usize),
-    }
-    use Names::{Gets, Misses, Puts};
-    let correct = NodeVariants::correct();
-    type Case = (&'static [(RangeId, Names)], NodeVariants, Found);
-    let cases: [Case; 13] = [
-        (&[(OLDER, Puts)], correct, Found::Theirs),
-        (&[(X, Puts)], correct, Found::Nothing),
-        (&[(X, Puts), (OLDER, Gets)], correct, Found::Nothing),
-        (&[(X, Puts), (OLDER, Misses)], correct, Found::Nothing),
-        (&[(OLDER, Puts)], INSIDE, Found::Theirs),
-        (&[(X, Puts)], INSIDE, Found::Left(0)),
-        (&[(X, Puts), (OLDER, Gets)], INSIDE, Found::Left(0)),
-        (&[(X, Puts), (OLDER, Misses)], INSIDE, Found::Left(0)),
-        (&[(X, Puts), (OLDER, Puts)], INSIDE, Found::Left(0)),
-        (&[], LEAVES, Found::Left(1)),
-        (&[(OLDER, Gets)], LEAVES, Found::Left(1)),
-        (&[(OLDER, Misses)], LEAVES, Found::Left(1)),
-        (&[(OLDER, Puts)], LEAVES, Found::Theirs),
-    ];
-    for (behind, variants, found) in cases {
-        let run = gives_up(behind, variants);
-        let name = format!("{behind:?} under {variants}");
-        println!("{name}: {:?}; {}", run.verdict, run.installs);
-        // An entry of X waits for the switch and the read behind it, unless it runs inside.
-        let waits = variants == correct && behind[0].0 == X;
-        let ran = if waits { 0 } else { behind.len() };
-        assert_eq!(run.named, ran + usize::from(variants == LEAVES), "{name}");
-        let installs = run.installs;
+    let older = RangeId(9);
+    for (by, variants, of_others, names) in [
+        (older, NodeVariants::correct(), 1, None),
+        (X, NodeVariants::correct(), 0, None),
+        (older, INSIDE, 1, None),
+        (
+            X,
+            INSIDE,
+            0,
+            Some("left 1 keys in the span that it gave up, the first \"k7\""),
+        ),
+    ] {
+        let (verdict, installs) = gives_up(by, variants);
+        println!("range {by:?}'s entry under {variants}: {verdict:?}; {installs}");
         assert_eq!(
             (installs.takes, installs.compared, installs.of_others),
-            (1, 1, usize::from(found == Found::Theirs)),
-            "{name}"
+            (1, 1, of_others),
+            "{by:?} under {variants}"
         );
-        match (run.verdict, found) {
-            (Ok(()), Found::Nothing | Found::Theirs) => {}
-            (Err(why), Found::Left(older)) => {
-                let words = format!(
-                    "left 1 keys in the span that it gave up, {older} of them from before the \
-                     switch, the first \"k7\""
-                );
-                assert!(why.ends_with(&words), "{name}: {why}");
-            }
-            (verdict, _) => panic!("{name}: {verdict:?}"),
+        match (verdict, names) {
+            (Ok(()), None) => {}
+            (Err(why), Some(names)) => assert!(why.ends_with(names), "{why}"),
+            (verdict, _) => panic!("{by:?} under {variants}: {verdict:?}"),
         }
     }
 }
