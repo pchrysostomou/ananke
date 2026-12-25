@@ -734,8 +734,7 @@ crash cuts: the replica is silent for all of its time. A second hold before the 
 campaigned, voted or heard its leader excuses nothing either, and takes the excuse of the first
 back. A term that the node states of a follower in the hold is none of these, and no start of
 the replica. A hold of this kind that neither the deletion nor the release ends fails the check
-itself too, once it has lasted longer than the bound (D-166). One
-check is
+itself too, once it has lasted longer than the bound (D-166). One check is
 pre-vote's own property (thesis §9.6), asked of each of the isolated node's replicas
 (PROPOSED D-071): a replica on a server the schedule isolated has, at the heal,
 the term it had when the isolation began — a term is a range's, and one range's

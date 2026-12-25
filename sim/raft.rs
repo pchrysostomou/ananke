@@ -14921,13 +14921,11 @@ mod tests {
         }
     }
 
-    #[allow(clippy::all, clippy::pedantic, missing_docs, dead_code)]
-    mod oracle {
-    use super::*;
-    // ---- Trial only (D-166's oracle), never merged: every record that the timer replay reads.
+
+    // ---- Trial only (MARK-last3), never merged: every record that the timer replay reads.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum K { Fol, Pre, Lead, LeadRec, Vote, App, Chunk, Created, CfgIn, CfgOut, Commit, Restated, Place, Gone, Recov, Switch, Half, Staged, Aband, Held, LetGo, Crash, Reseed, Other, Quiet }
-    use K::{Fol, Pre, Lead, LeadRec, Vote, App, Chunk, Created, CfgIn, CfgOut, Commit, Restated, Place, Gone, Recov, Switch, Half, Staged, Aband, Held, LetGo, Crash, Reseed, Other, Quiet};
+    use K::*;
     const ALL_K: [K; 25] = [Fol, Pre, Lead, LeadRec, Vote, App, Chunk, Created, CfgIn, CfgOut, Commit, Restated, Place, Gone, Recov, Switch, Half, Staged, Aband, Held, LetGo, Crash, Reseed, Other, Quiet];
     type Step = (K, u64, u64); // kind, at, decided
     const G: u64 = SINGLE_GROUP;
@@ -14973,6 +14971,66 @@ mod tests {
         }
         out
     }
+    fn with(run: &mut Report, steps: &[Step]) { run.records = recs(steps); }
+    fn asked(run: &Report, resets: TimerResets, i: usize) -> Option<(bool, Instant)> {
+        let s = run.replay_timers(resets, RecordTime::Decided, |_| ControlFlow::Continue(()), Some((i, G, 1))).probed?;
+        let since = s.since?;
+        let past = s.up && !s.leader && !s.reseeded && s.may_campaign && run.records[i].decided.duration_since(since) > Duration::from_millis(400);
+        Some((past, since))
+    }
+    // The holds of deletions: from when each was taken to when its end was traced, and whether it can excuse.
+    fn holds(run: &Report) -> Vec<(usize, Instant, Instant, bool)> {
+        let rs = &run.records;
+        rs.iter().enumerate().filter(|(_, r)| matches!(r.event, TraceEvent::RangeCollectionHeld { .. })).map(|(i, r)| {
+            let end = rs[i + 1..].iter().find_map(|e| match e.event {
+                TraceEvent::RangeRemoved { .. } | TraceEvent::RangeCollectionReleased { .. } => Some((e.at, true)),
+                TraceEvent::RangeCollectionHeld { .. } | TraceEvent::NodeCrashed { .. } => Some((e.at, false)),
+                _ => None,
+            });
+            let (until, ends) = end.unwrap_or((ms(1_000_000), false));
+            (i, r.decided, until, ends && until.duration_since(r.decided) <= Duration::from_millis(300))
+        }).collect()
+    }
+    // The run's verdict: main names it and the check passes it, and no single hold excuses that; or the other way.
+    fn verdict(run: &Report) -> Option<&'static str> {
+        let bound = Duration::from_millis(400);
+        let (main, check) = (run.timer_gaps(TimerResets::WITHOUT_COLLECTION_HOLD), run.timer_gaps(TimerResets::ALL));
+        if main.is_empty() { return check.iter().any(|g| !g.held).then_some("stricter"); }
+        if !check.is_empty() { return None; }
+        let hs = holds(run);
+        let mut first = None;
+        for i in 0..run.records.len() {
+            let Some(m) = asked(run, TimerResets::WITHOUT_COLLECTION_HOLD, i) else { continue };
+            if !m.0 { continue; }
+            let (t, s) = (run.records[i].decided, m.1);
+            if hs.iter().any(|h| h.0 == i && h.3) { first = first.or(Some("missed: the hold is the first record past the bound")); continue; }
+            let over: Vec<_> = hs.iter().filter(|x| (x.1, x.0) <= (t, i) && x.2 > s).collect();
+            if over.len() != 1 {
+                let rs = &run.records;
+                let end = |x: &(usize, Instant, Instant, bool)| rs[x.0 + 1..].iter().find(|e| matches!(e.event, TraceEvent::RangeRemoved { .. } | TraceEvent::RangeCollectionReleased { .. } | TraceEvent::RangeCollectionHeld { .. } | TraceEvent::NodeCrashed { .. })).map(|e| e.decided);
+                let still = over.iter().filter(|x| end(x).is_none_or(|e| e > s)).count();
+                let at_it = over.iter().filter(|x| end(x) == Some(s) && x.1 == s).count();
+                if still == 1 { return Some(if at_it + 1 == over.len() { "SPLIT: the others have no length and lie at the sign of life" } else { "SPLIT: another was over by decision as the silence began" }); }
+            }
+            let [one] = over[..] else { return Some("missed: not one hold") };
+            if !one.3 { return Some("missed: the hold cannot excuse") }
+            if one.1 > s && one.1.duration_since(s) > bound { return Some("missed: past the bound before the hold") }
+            let cut = one.2.min(t).duration_since(one.1.max(s));
+            if one.2 <= t && t.duration_since(s) - cut > bound { return Some("missed: more than the hold") }
+        }
+        first
+    }
+    fn removal(run: &Report) -> Option<&'static str> {
+        if !run.timer_gaps(TimerResets::ALL).is_empty() { return None; }
+        for gap in run.timer_gaps_by(TimerResets::ALL, RecordTime::Durable) {
+            if gap.held { continue; }
+            let state = run.replay_timers(TimerResets::ALL, RecordTime::Decided, |_| ControlFlow::Continue(()), Some((gap.record, G, 1))).probed;
+            if state.is_some_and(|s| !s.flagged) && let Err(why) = run.timer_removal(&gap) {
+                return Some(if why.contains("neither") { "no reason: neither moved" } else if why.contains("is not a reset decided before") { "no reason: not such a reset" } else if why.contains("no record of its status") { "no reason: no status record" } else { "no reason: other" });
+            }
+        }
+        None
+    }
     fn draw(x: &mut u64, n: u64) -> u64 { *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17; (*x >> 11) % n }
     fn trace(x: &mut u64, late: u64) -> Vec<Step> {
         let deltas = [5, 10, 40, 90, 110, 150, 200, 240, 290, 310, 390, 410];
@@ -14994,91 +15052,7 @@ mod tests {
         }
         steps
     }
-
-    fn with(run: &mut Report, steps: &[Step]) { run.records = recs(steps); }
-    /// A hold, by a reading of the trace of its own: from, until, and how long if something ended it.
-    fn mine(run: &Report) -> Vec<(Instant, Option<Instant>, Option<Duration>)> {
-        let rs = &run.records;
-        let mut out = Vec::new();
-        for (i, r) in rs.iter().enumerate() {
-            if !matches!(r.event, TraceEvent::RangeCollectionHeld { .. }) { continue; }
-            let mut hold = (r.decided, None, None);
-            for e in &rs[i + 1..] {
-                let ends = match e.event {
-                    TraceEvent::RangeRemoved { .. } | TraceEvent::RangeCollectionReleased { .. } => true,
-                    TraceEvent::RangeCollectionHeld { .. } | TraceEvent::NodeCrashed { .. } => false,
-                    _ => continue,
-                };
-                hold.1 = Some(e.decided);
-                if ends { hold.2 = Some(e.at.duration_since(r.decided)); }
-                break;
-            }
-            out.push(hold);
-        }
-        out
-    }
-    const MS400: Duration = Duration::from_millis(400);
-    const MS300: Duration = Duration::from_millis(300);
-    /// How much of a silence one short hold explains: none if two were in it, or if its one was long or cut.
-    fn explained(holds: &[(Instant, Option<Instant>, Option<Duration>)], since: Instant, at: Instant) -> Duration {
-        let inside: Vec<_> = holds.iter().filter(|h| h.0 <= at && h.1.is_none_or(|until| until > since)).collect();
-        match inside[..] {
-            [&(from, Some(until), Some(lasts))] if lasts <= MS300 => {
-                let (a, b) = (if from > since { from } else { since }, if until < at { until } else { at });
-                if b > a { b.duration_since(a) } else { Duration::ZERO }
-            }
-            _ => Duration::ZERO,
-        }
-    }
-    #[derive(Default, Clone, Debug)]
-    struct Seen { traces: u64, records: u64, main_names: u64, check_names: u64, explained: u64, ended_gaps: u64, wrong: u64 }
-    /// Record by record, against main's form.
-    fn judge(run: &Report, time: RecordTime, seen: &mut Seen) -> Option<&'static str> {
-        let holds = mine(run);
-        seen.traces += 1;
-        let probe = |resets, i| run.replay_timers(resets, time, |_| ControlFlow::Continue(()), Some((i, G, 1))).probed.expect("replayed");
-        let main: Vec<(Instant, Instant, usize)> = run.timer_gaps_by(TimerResets::WITHOUT_COLLECTION_HOLD, time).iter().inspect(|g| assert!(!g.held)).map(|g| (g.since, g.at, g.record)).collect();
-        let all = run.timer_gaps_by(TimerResets::ALL, time);
-        let check: Vec<(Instant, Instant, usize)> = all.iter().filter(|g| !g.held).map(|g| (g.since, g.at, g.record)).collect();
-        seen.main_names += u64::from(!main.is_empty());
-        seen.check_names += u64::from(!check.is_empty());
-        // Every silence that the check names, main's form names, from the same sign of life and no later.
-        for c in &check {
-            if !main.iter().any(|m| m.0 == c.0 && m.1 <= c.1) { return Some("the check names a silence that main does not"); }
-        }
-        // The order that the replay goes in.
-        let mut order: Vec<usize> = (0..run.records.len()).collect();
-        order.sort_by_key(|&i| time.of(&run.records[i]));
-        let mut expect_main = Vec::new(); let mut expect = Vec::new();
-        for &i in &order {
-            seen.records += 1;
-            let (m, c) = (probe(TimerResets::WITHOUT_COLLECTION_HOLD, i), probe(TimerResets::ALL, i));
-            if (m.up, m.leader, m.reseeded, m.may_campaign, m.since, m.since_record) != (c.up, c.leader, c.reseeded, c.may_campaign, c.since, c.since_record) { return Some("the two know different things"); }
-            if !m.up || m.leader || m.reseeded || !m.may_campaign { continue; }
-            let at = time.of(&run.records[i]);
-            let since = m.since.unwrap_or(at);
-            let silent = at.duration_since(since);
-            if silent > MS400 && !expect_main.iter().any(|&(s, _, _)| s == since) { expect_main.push((since, at, i)); }
-            let less = explained(&holds, since, at);
-            if silent > MS400 && silent - less > MS400 { if !expect.iter().any(|&(s, _, _)| s == since) { expect.push((since, at, i)); } }
-            else if silent > MS400 { seen.explained += 1; }
-        }
-        if main != expect_main { return Some("main's gaps are not the silences past the bound"); }
-        if check != expect { return Some("the check's gaps are not main's less one short hold"); }
-        // The holds that nothing ends.
-        let mut kept = Vec::new();
-        for &(from, until, lasts) in &holds {
-            if lasts.is_some() { continue; }
-            if let Some(&i) = order.iter().find(|&&i| { let t = time.of(&run.records[i]); t > from + MS400 && until.is_none_or(|u| u >= t) }) { kept.push((from, time.of(&run.records[i]), i)); }
-        }
-        kept.sort_by_key(|k| order.iter().position(|&i| i == k.2)); 
-        let mut said: Vec<_> = all.iter().filter(|g| g.held).map(|g| (g.since, g.at, g.record)).collect();
-        said.sort(); kept.sort(); kept.dedup();
-        seen.ended_gaps += said.len() as u64;
-        if said != kept { return Some("the gaps of the holds that nothing ends"); }
-        None
-    }
-    fn shrink(run: &mut Report, steps: &mut Vec<Step>, time: RecordTime, what: &'static str) {
+    fn shrink(run: &mut Report, steps: &mut Vec<Step>, judge: &dyn Fn(&Report) -> Option<&'static str>, what: &'static str) {
         let mut again = true;
         while again {
             again = false;
@@ -15086,54 +15060,76 @@ mod tests {
                 let mut less = steps.clone();
                 less.remove(i);
                 with(run, &less);
-                if judge(run, time, &mut Seen::default()) == Some(what) { *steps = less; again = true; }
+                if judge(run) == Some(what) { *steps = less; again = true; }
             }
         }
     }
     #[test]
-    fn oracle_explore() {
-        for (name, late, time) in [("each record in its time", 0, RecordTime::Decided), ("records late, holds in time", 1, RecordTime::Decided), ("holds late too", 2, RecordTime::Decided), ("records late, by the trace's time", 1, RecordTime::Durable), ("holds late too, by the trace's time", 2, RecordTime::Durable)] {
+    fn last3_explore() {
+        for (name, late, removals) in [("each record in its time", 0, false), ("records late, holds in time", 1, false), ("holds late too", 2, false), ("reasons, holds in time", 1, true)] {
             let found = std::sync::Mutex::new(BTreeMap::<(&'static str, Vec<K>), (u64, Vec<Step>)>::new());
-            let total = std::sync::Mutex::new(Seen::default());
+            let hits = std::sync::atomic::AtomicU64::new(0);
             std::thread::scope(|scope| {
                 for lane in 0..4u64 {
-                    let (found, total) = (&found, &total);
+                    let (found, hits) = (&found, &hits);
                     scope.spawn(move || {
-                        let mut x = 0xA5A5_1F3C_9E37_79B9u64 ^ (lane + 1).wrapping_mul(0xD1B5_4A32_D192_ED03) ^ late << 40 ^ (time as u64) << 50;
+                        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (lane + 1).wrapping_mul(0xD1B5_4A32_D192_ED03) ^ late << 40 ^ u64::from(removals) << 50;
                         let mut run = report(Vec::new(), Vec::new());
-                        let mut seen = Seen::default();
-                        for _ in 0..1_500_000u64 {
+                        for _ in 0..std::env::var("LAST3_N").map_or(2_500_000, |n| n.parse::<u64>().unwrap()) {
                             let mut steps = trace(&mut x, late);
                             with(&mut run, &steps);
-                            let Some(what) = judge(&run, time, &mut seen) else { continue };
-                            seen.wrong += 1;
-                            if seen.wrong > 3000 { continue; }
-                            shrink(&mut run, &mut steps, time, what);
+                            let judge: &dyn Fn(&Report) -> Option<&'static str> = if removals { &removal } else { &verdict };
+                            if !removals && run.timer_gaps(TimerResets::WITHOUT_COLLECTION_HOLD).is_empty() && run.timer_gaps(TimerResets::ALL).iter().all(|g| g.held) { continue; }
+                            let Some(what) = judge(&run) else { continue };
+                            hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            shrink(&mut run, &mut steps, judge, what);
                             let key = (what, steps.iter().map(|s| s.0).collect());
                             let mut f = found.lock().unwrap();
                             let e = f.entry(key).or_insert((0, steps));
                             e.0 += 1;
                         }
-                        let mut t = total.lock().unwrap();
-                        t.traces += seen.traces; t.records += seen.records; t.main_names += seen.main_names; t.check_names += seen.check_names;
-                        t.explained += seen.explained; t.ended_gaps += seen.ended_gaps; t.wrong += seen.wrong;
                     });
                 }
             });
             let found = found.into_inner().unwrap();
-            println!("OR|{name}|{:?}|{} shapes", total.into_inner().unwrap(), found.len());
+            println!("L3|{name}|{} hits, {} shapes", hits.into_inner(), found.len());
             let mut rows: Vec<_> = found.iter().collect();
             rows.sort_by_key(|(k, v)| (k.0, k.1.len(), std::cmp::Reverse(v.0)));
             let mut per = BTreeMap::new();
             for ((what, _), (n, steps)) in rows {
                 let c: &mut u32 = per.entry(*what).or_default();
                 *c += 1;
-                if *c <= 9 { println!("OR|{name}|{what}|{n}|{steps:?}"); }
+                if *c <= 9 { println!("L3|{name}|{what}|{n}|{steps:?}"); }
             }
         }
     }
+    #[test]
+    fn last3_by_hand() {
+        let cases: Vec<(&str, Vec<Step>)> = vec![
+            ("the hold says when it was taken, 1 s before its record, and ends in the deletion", vec![(Fol, 0, 0), (Quiet, 450, 450), (Quiet, 1000, 1000), (Held, 1100, 100), (Gone, 1101, 1101)]),
+            ("the same hold, traced as it is taken", vec![(Fol, 0, 0), (Held, 100, 100), (Quiet, 450, 450), (Quiet, 1000, 1000), (Gone, 1101, 1101)]),
+            ("the release is decided before the hold", vec![(Fol, 0, 0), (Held, 100, 100), (LetGo, 200, 90), (Quiet, 3000, 3000)]),
+            ("a leader is held, an install switches in the hold, and it never campaigns", vec![(Fol, 0, 0), (Lead, 10, 10), (Held, 100, 100), (Switch, 200, 150), (LetGo, 210, 210), (Quiet, 3000, 3000)]),
+            ("the hold is the first record past the bound", vec![(Fol, 0, 0), (Held, 650, 650), (Gone, 700, 700)]),
+            ("an install begins in the hold and outlasts its release", vec![(Fol, 0, 0), (Held, 100, 100), (LetGo, 200, 200), (Quiet, 590, 590), (Aband, 600, 150)]),
+        ];
+        let mut run = report(Vec::new(), Vec::new());
+        for (name, steps) in cases {
+            with(&mut run, &steps);
+            let of = |r| run.timer_gaps(r).iter().map(|g| (g.since, g.at, g.held)).collect::<Vec<_>>();
+            println!("L3|by hand|{name}|main {:?}|check {:?}|{:?}", of(TimerResets::WITHOUT_COLLECTION_HOLD), of(TimerResets::ALL), run.timers_fire());
+        }
+        // A vote decided before the hold and traced after the flag record.
+        for (name, steps) in [
+            ("a vote decided at 50 and traced at 510, a hold from 100 to 200", vec![(Fol, 0, 0), (Held, 100, 100), (LetGo, 200, 200), (Other, 501, 501), (Vote, 510, 50)]),
+            ("the same without the hold, the flag at 401", vec![(Fol, 0, 0), (Other, 401, 401), (Vote, 510, 50)]),
+        ] {
+            with(&mut run, &steps);
+            for gap in run.timer_gaps_by(TimerResets::ALL, RecordTime::Durable) {
+                println!("L3|reason|{name}|since {:?} at {:?}|{:?}", gap.since, gap.at, run.timer_removal(&gap));
+            }
+        }
     }
-
     fn range_removed(range: u64) -> TraceEvent {
         TraceEvent::RangeRemoved {
             range,
