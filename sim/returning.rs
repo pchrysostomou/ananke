@@ -2092,4 +2092,45 @@ mod tests {
             assert!(adds || record.node != Some(NodeId::new(2)), "{record:?}");
         }
     }
+
+    #[test]
+    fn zz_tell_885718() {
+        let rules = Rules { generation: false, ..Rules::CORRECT };
+        let group = played(885_718, rules, false);
+        println!("Z|{:?}|broken {:?}|counted {:?}", group.thirteen(), group.broken(), group.counted);
+        println!("Z|first {:?}|{} records", group.first, group.trace.len());
+        let mut strict = Checker::for_membership(group.first.len(), group.config.election_ticks.0);
+        let mut joint = None;
+        for (at, one) in crate::traced(&group.trace).enumerate() {
+            strict.push(one);
+            if strict.incoming_voters().is_err() {
+                joint = Some(at);
+                break;
+            }
+        }
+        let joint = joint.unwrap();
+        println!("Z|named at {joint}: {:?}", strict.incoming_voters());
+        for (at, record) in group.trace.iter().enumerate().take(joint + 12) {
+            let node = record.node.map_or(0, |id| id.get());
+            let said: String = format!("{:?}", record.event).chars().take(330).collect();
+            println!("Z|{at}|{}|{node}|{said}", record.at.as_nanos());
+        }
+        let mut both = Checker::for_membership(group.first.len(), group.config.election_ticks.0);
+        both.extend(crate::traced(&group.trace));
+        println!("Z|strict over the whole trace {:?}", both.incoming_voters());
+        let mut fresh = Checker::for_membership(group.first.len(), group.config.election_ticks.0).learners_can_lose_their_logs();
+        fresh.extend(crate::traced(&group.trace));
+        println!("Z|new over the whole trace {:?}", fresh.incoming_voters());
+        println!("Z|log matching over the whole trace {:?}", invariants::log_matching(crate::traced(&group.trace)));
+        println!("Z|all over the whole trace {:?}", invariants::all(crate::traced(&group.trace)));
+        let ended = walk(885_718, rules);
+        println!("Z|ended {ended:?}");
+        // Where the group itself first breaks another check.
+        for upto in 1..=group.trace.len() {
+            if let Err(violation) = invariants::all(crate::traced(&group.trace[..upto])) {
+                println!("Z|other check at {}: {violation}", upto - 1);
+                break;
+            }
+        }
+    }
 }
