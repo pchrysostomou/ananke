@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn a_thousand_ranges_with_moves_that_all_go_well() {
         let mut run = Run::new(as_splits_leave_it(10, 1000), Settings::default(), IDEAL, 0);
-        let mut phase = |run: &mut Run, what: &str| {
+        let phase = |run: &mut Run, what: &str| {
             let before = run.begun;
             let ticks = run.rest();
             let cost = (run.begun.0 - before.0, run.begun.1 - before.1);
