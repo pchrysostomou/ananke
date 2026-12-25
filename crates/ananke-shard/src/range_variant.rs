@@ -758,7 +758,7 @@ mod tests {
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address, and
         // D-NNN's one for an answer without a route, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 33);
+        assert_eq!(RangeVariant::BUGS.len(), 34);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
