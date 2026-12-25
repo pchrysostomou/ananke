@@ -43953,7 +43953,8 @@ its place on the node.
 - A *variant* is a known fault behind a switch. `StreamOfNoTake` is the server from before this decision: its
   chunks and answers name no take. "Before" in the numbers below is this variant.
 - A *plant* is a fault that is put into the code for one run, to see which test turns red.
-- The *final code* is the code as this decision leaves it.
+- The *final code* is the code as this decision leaves it, but for rule 6. That came last, with the merge of
+  main, and the runs of it are named with it.
 
 ### How a key was lost
 
@@ -44189,6 +44190,13 @@ in which the leader drops an answer as on one group. In 24 of the node's and in 
 starts over, where it went on before. In two sharded runs, 235 and 525, it is another record. The sweeps of 1,000 seeds are green with the
 rule (below).
 
+Rule 6 came after this table. It moves none of the 16,000 runs of these 16 kinds, so its test alone holds it. And with
+`StreamOfNoTake` each of them is still the run of main, byte for byte
+([51826378651](https://github.com/pchrysostomou/ananke/actions/runs/51826378651) and
+[51831061371](https://github.com/pchrysostomou/ananke/actions/runs/51831061371), against main in
+[51826391275](https://github.com/pchrysostomou/ananke/actions/runs/51826391275) and the branch without rule 6 in
+[51826408163](https://github.com/pchrysostomou/ananke/actions/runs/51826408163)).
+
 The pinned hash of the studio's seed 42 is another one, because the studio now shows the take. No record of
 that run moved.
 
@@ -44220,12 +44228,20 @@ the runs of before.
 
 ### The gate, and the runs that are red
 
-On the final code the gate at 20 seeds is green: 2,996 tests, with clippy, the documentation and the list of the
-nightly's shards ([51811431385](https://github.com/pchrysostomou/ananke/actions/runs/51811431385)). The premerge at 1,000 seeds is
-green too, 25 of 25 jobs, and no other pinned seed moved ([51811453754](https://github.com/pchrysostomou/ananke/actions/runs/51811453754)).
+With rule 6, and with main merged, the gate at 20 seeds is green: 1,517 tests, with clippy, the documentation and
+the list of the nightly's shards ([51824142641](https://github.com/pchrysostomou/ananke/actions/runs/51824142641)). The
+premerge at 1,000 seeds is green too, 25 of 25 jobs, and no other pinned seed moved
+([51826319324](https://github.com/pchrysostomou/ananke/actions/runs/51826319324)). Both were green before rule 6 as well
+([51811431385](https://github.com/pchrysostomou/ananke/actions/runs/51811431385),
+[51811453754](https://github.com/pchrysostomou/ananke/actions/runs/51811453754)).
 
-Five of the linked runs are red on GitHub, and none for a fault of the final code:
+Seven of the linked runs are red on GitHub. Only the first of them shows a fault of the code as it stood then:
 
+- [51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766) is the second review's. Its three red
+  cases are what the review found: rule 6, and the two lines that had no test.
+- [51823854914](https://github.com/pchrysostomou/ananke/actions/runs/51823854914) has the plants of rule 6 and the earlier
+  ones beside it. Two of its 34 jobs are red: the plant that shows nowhere, and one that was put at a wrong place and
+  did not compile. That one is caught in [51826364440](https://github.com/pchrysostomou/ananke/actions/runs/51826364440).
 - [51811887697](https://github.com/pchrysostomou/ananke/actions/runs/51811887697) has the plants of rules 1 to 4. Two of its 29 jobs are
   red. One is the plant that shows nowhere. The other one did not compile. It was written anew and is caught in
   [51814110289](https://github.com/pchrysostomou/ananke/actions/runs/51814110289).
