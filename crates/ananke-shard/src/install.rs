@@ -7494,7 +7494,7 @@ pub(crate) mod tests {
                     end: part.end.clone(),
                     generation: part.generation,
                     voters: vec![1, 2, 3],
-                    state: part.state,
+                    state: part.state.clone(),
                 });
                 let last_contact = env.clock().now();
                 let quiet = QuietRanges::silent_since(R12, last_contact);
@@ -8078,7 +8078,7 @@ pub(crate) mod tests {
                 end: of.end.clone(),
                 generation: of.generation,
                 voters: of.voters.iter().map(|voter| voter.0).collect(),
-                state: of.state,
+                state: of.state.clone(),
             });
         };
         let run = |variants: NodeVariants| {
