@@ -2402,7 +2402,7 @@ fn while_joint_each_voter_set_must_be_able_to_confirm() {
         let membership = Configuration {
             voters: vec![s(1), s(2), s(3)],
             new_voters: Some(new.iter().map(|&n| s(n)).collect()),
-            learners: Vec::new(),
+            ..Configuration::default()
         };
         for &id in &members {
             cluster.cores.insert(
