@@ -35629,36 +35629,42 @@ but nothing said that a node let one go. So there are two new records, each trac
 `RangeCollectionHeld`, and `RangeCollectionReleased` where the core goes on with nothing deleted. One record
 with both ends, as D-134 has for an install, would say nothing of a hold that a crash or the run's end cuts.
 
-From its `RangeCollectionHeld` on, that one replica owes no election, if the node ends the hold within 300 ms.
-`RangeRemoved` ends that for good, as before. A `RangeCollectionReleased` puts the replica back, and its clock goes
-on without the time of the hold. A correct core needs no longer than that. It counts the hold: as the hold ends, it
-steps all the ticks that it missed, and campaigns at once if its timeout ran out meanwhile
-(`Cores::release_install`). The node's other ranges are measured all through, and a silence that was past the bound
-before the hold is still a gap. In 10,000 membership seeds no run of a correct node needs the excuse. With clocks
-that run 20 % fast or slow, one of 1,000 does (seed 392). The sweep's clocks are at most 333 parts per million off,
-so in the suite only traces written by hand hold the excuse. There is one for each part of it, and one has a real
-gap that it must not hide.
+The check measures a silence without the hold in it: from its `RangeCollectionHeld` to its `RangeRemoved` or
+its `RangeCollectionReleased`, if one of the two comes within 300 ms and no other hold is in that silence. A
+silence begins where the replica last campaigned, voted or heard its leader. A correct core needs no more than
+that. It counts the hold: as the hold ends, it steps all the ticks that it missed, and campaigns at once if
+its timeout ran out meanwhile (`Cores::release_install`). In 10,000 membership seeds no run of a correct node
+needs the excuse. With clocks that run 20 % fast or slow, one of 1,000 does (seed 392). The sweep's clocks are
+at most 333 parts per million off, so in the suite only traces written by hand hold the excuse. There is one
+for each part of it, and one has a real gap that it must not hide.
 
 **Any other hold excuses nothing:** a longer one, one that a crash or the end of the run cuts, and two in one
-silence. The replica is then asked as one that its node never held. Its silence counts from when it last campaigned,
-voted or heard its leader, so from before the first of its holds. The bound is three minimum election timeouts by the
-clock of the node (`COLLECTION_HOLD_WINDOWS`). A leader checks its quorum once in each. So a node cannot put the check
-off by letting the core go and holding it again, nor by a crash in each hold. A correct node asks for a proof once in
-two seconds, and by then its replica has campaigned, voted or heard its leader.
+silence. The bound is three minimum election timeouts by the clock of the node (`COLLECTION_HOLD_WINDOWS`). A
+leader checks its quorum once in each. So a node cannot put the check off by letting the core go and holding
+it again, nor by a crash in each hold: every silence is longer by one short hold at the most. A correct node
+asks for a proof once in two seconds, and by then its replica has campaigned, voted or heard its leader.
 
-A term that the node states of a follower while it holds it is none of these signs. It is no start of the replica
-either, which would give it a new clock. A node would state one that builds the core again before it gives it back,
-or that makes the core a follower as it holds it. A correct node does neither, and none of the 39,579 holds of its
-uniform runs has a term in it ([51802394771](https://github.com/pchrysostomou/ananke/actions/runs/51802394771); the run is red, because a third broken node in it, whose held core
-takes messages, stops at an assertion of its own).
+**One place leaves the hold out.** The check replays the trace, and no step of that replay knows of these
+holds. A term, a vote, an append, an install or a crash means in a hold what it means outside. The hold is
+taken off where a silence is measured, and nowhere else (`CollectionHolds::left_out`). So what the check names
+without the excuse and not with it, one short hold explains. A hold is read as the node took it and ended it,
+also if the node wrote either down later (D-047), and it was as long as up to where its end was durable.
+Random traces agree, 30 million of four to ten records of every kind that the replay reads ([51813548976](https://github.com/pchrysostomou/ananke/actions/runs/51813548976)).
 
-Three reviews found the check looser than this. At first a hold that ended excused its replica however long it
-lasted ([51781068201](https://github.com/pchrysostomou/ananke/actions/runs/51781068201)). So of the 500 membership runs whose deletions ended one second late, 209 passed, and the
-check without the excuse names all 500 ([51786743182](https://github.com/pchrysostomou/ananke/actions/runs/51786743182)). Then the bound was there, but a release started the clock
-anew, and a hold that a crash cut was excused. A node that let its core go after 250 ms and held it again, for 0.2 s
-longer than the deletion took, passed in all 500 ([51795825731](https://github.com/pchrysostomou/ananke/actions/runs/51795825731)). Last, a term stated in a hold was taken for a
-start. A node that let its core go after 250 ms, stated its term as it did, and held it again until the deletion
-passed in all 500, and the check without the excuse names 457 of them ([51802394771](https://github.com/pchrysostomou/ananke/actions/runs/51802394771)).
+At first the replay took a held replica out at the one record and put it back at the other. So each kind of
+record had to be right in a hold too, and four reviews found one that was not. Each time a node that the check
+names without the excuse passed, in many of 500 uniform membership runs or in all:
+
+| what counted as an excuse | the node | passed | named without the excuse |
+|---|---|---|---|
+| a hold of any length that ended | ends its hold 1 s late ([51781068201](https://github.com/pchrysostomou/ananke/actions/runs/51781068201)) | 209 | 500 ([51786743182](https://github.com/pchrysostomou/ananke/actions/runs/51786743182)) |
+| the release, as a sign of life, and a hold that a crash cut | lets the core go after 0.25 s and holds it again, for 0.2 s longer than the deletion takes ([51795825731](https://github.com/pchrysostomou/ananke/actions/runs/51795825731)) | 500 | 500 |
+| a term stated in the hold, as a new start | lets the core go after 0.25 s, states its term as it does, and holds it again until the deletion ([51802394771](https://github.com/pchrysostomou/ananke/actions/runs/51802394771)) | 500 | 457 |
+| a long hold that was written down late, as a short one | ends its hold 1 s late, and writes only then that it took it ([51808623610](https://github.com/pchrysostomou/ananke/actions/runs/51808623610)) | 214 | 500 |
+
+The node as built does none of the four. It traces a hold as it takes it, and none of the 39,579 holds of its
+uniform runs has a term in it (the third of these runs, which is red because another broken node in it, whose
+held core takes messages, stops at an assertion of its own).
 
 *How the bound was measured.* It has to be above every correct hold, and as low as that allows. The longest correct
 hold of any run is 206 ms (below), so 300 ms is about one and a half times that. On this tree the longest are:
@@ -35672,8 +35678,7 @@ The check without any excuse names no run of the first row. The excuse is there 
 can be silent for one election timeout, up to 200 ms, and be held after that.
 
 *What it sees of a node that is late.* The runs that the check names, in 1,000 membership seeds of each kind, of which
-500 are uniform ([51799636770](https://github.com/pchrysostomou/ananke/actions/runs/51799636770), and
-[51805792038](https://github.com/pchrysostomou/ananke/actions/runs/51805792038) for the rows with a stated term):
+500 are uniform ([51813528783](https://github.com/pchrysostomou/ananke/actions/runs/51813528783)):
 
 | the node | the check without the excuse | the check |
 |---|---|---|
@@ -35700,6 +35705,9 @@ can be silent for one election timeout, up to 200 ms, and be held after that.
 | the same, five times after 0.1 s each, and the last hold ends 0.1 s late | 499 | 499 |
 | the same, twenty times after 0.25 s each, and deletes at once | 496 | 496 |
 | the same, two hundred times, so that its run ends before it deletes | 496 | 496 |
+| ends its hold 0.275 s late, and writes only then that it took it | 484 | 484 |
+| the same, 0.4 s late | 499 | 499 |
+| the same, 1 s late | 500 | 500 |
 | ends no hold, and is started again 0.15 s after each begins | 0 | 0 |
 | the same, 0.25 s after | 136 | 136 |
 | the same, 0.28 s after | 302 | 302 |
@@ -36193,21 +36201,17 @@ fails [51593581846](https://github.com/pchrysostomou/ananke/actions/runs/5159358
 | a question goes to the configured addresses alone | `a_dropped_node_collects_on_the_read_of_a_leader_that_only_range_0_knows`. All of the suite passed with this before |
 | the node traces no hold | `a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go`, and 13 tests of `collection` |
 | it does not trace that it let one go, or traces it after a deletion too | the first of these, each |
-| the timer check knows no hold, or does not end one | `a_core_held_for_its_deletion_owes_no_election_until_the_hold_ends`, each, with 3 and 2 more |
-| the hold exempts the node's other ranges, or any release ends any hold | `the_hold_of_a_collection_exempts_one_replica_and_nothing_before_it`, each |
-| the end of a hold is no decision that can move a verdict | `a_timer_catch_removed_by_the_hold_of_a_collection_at_the_flags_decision` |
-| a hold that nothing ends is exempt; every hold is asked for its length, also one that ends; the gap has the words of a silent core | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound` and `a_removed_voter_is_no_violation_and_is_counted`, each |
-| a crash ends a hold, or the end of the next hold counts for it; the end of another replica's hold does, four plants; a replica with no vote is excused; an append puts the gap off; the gap outlives a crash | the first of these two, each |
-| a hold is ended by the end of the replica's next one; the next one leaves the first counting, or does not start a count of its own; the hold of another range or another server cuts it | `a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold`, each |
-| a hold that nothing ends is measured by a true clock, or by another server's; it is excused on a replica that leads, that was re-seeded, or that has no term in the trace | the same, each |
-| a crash of another node cuts a hold, or forgets one that nothing ends | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound`, each |
-| a hold has no bound, or one that is a window longer, that goes by a true clock or that is past itself; a message that comes in a hold counts from its beginning ([51800105750](https://github.com/pchrysostomou/ananke/actions/runs/51800105750)) | `a_hold_excuses_its_replica_up_to_its_bound_and_not_at_all_past_it`, each |
-| a hold that nothing ends is excused; the release starts the clock anew, or leaves the hold in the silence (the same run) | that one and `a_core_held_for_its_deletion_owes_no_election_until_the_hold_ends`, each |
-| a second hold in one silence is excused too, or leaves the first one its excuse; a release is a sign of life, or a campaign is none (the same run) | `a_second_hold_in_one_silence_excuses_nothing`, each |
-| a hold with no excuse is forgotten when the next one comes (the same run) | `a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold` |
-| a term that is stated in a hold is a start ([51805957748](https://github.com/pchrysostomou/ananke/actions/runs/51805957748)) | `a_term_that_is_stated_in_a_hold_is_no_start` |
-| the release of a collection ends the hold of an install too (the same run) | `the_release_of_a_collection_ends_no_hold_of_an_install` |
-| a clock that is later only by a hold that was left out counts as one that was reset later (the same run) | `a_timer_catch_removed_by_the_flag_record_alone_where_a_hold_moves_the_clock` |
+| the timer check knows no hold, or does not take it off the silence; the release ends none, nor does the deletion ([51813633834](https://github.com/pchrysostomou/ananke/actions/runs/51813633834) and [51813731218](https://github.com/pchrysostomou/ananke/actions/runs/51813731218), as all rows to the lost catch) | `a_core_held_for_its_deletion_owes_no_election_until_the_hold_ends`, each |
+| the hold excuses the node's other ranges, or another node's replica, or what came before it; a second release counts and not the first | `the_hold_of_a_collection_exempts_one_replica_and_nothing_before_it`, each |
+| the end of another range's hold, or of another node's, counts; a crash cuts no hold, or ends it, or cuts those of other nodes; a hold that nothing ends is not asked, or outlives its crash; every hold is asked, also one that ends; an append puts the gap off; a learner is excused; the gap has the words of a silent core | `a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound`, each |
+| the next hold cuts none, or counts as an end; a hold that nothing ends goes by a true clock, or by another server's; it is excused on a replica that leads, that was re-seeded, or that has no term in the trace | `a_hold_without_an_end_is_a_gap_on_any_replica_and_until_its_next_hold`, each |
+| a hold has no bound, or one that is a window longer, that goes by a true clock or that is past itself; a message that comes in a hold counts from its beginning | `a_hold_excuses_its_replica_up_to_its_bound_and_not_at_all_past_it`, each |
+| the first of two holds excuses; one that was over as the replica campaigned counts, or one that still ran then does not; the second one's own record is not asked | `a_second_hold_in_one_silence_excuses_nothing`, each |
+| a hold begins, or is over, only where its record was traced; it is as long as up to where its end was decided | `a_hold_is_as_long_as_the_node_held_whenever_it_wrote_that_down`, each |
+| a hold counts to its end as soon as it begins; a replica that leads is asked | `a_hold_hides_no_silence_that_was_past_the_bound_and_none_after_leading`, each |
+| the replay takes a held replica out, or starts its clock at the release | `a_hold_for_a_deletion_changes_nothing_that_the_timer_replay_knows`, each |
+| a term that is stated in a hold is a start | `a_term_that_is_stated_in_a_hold_is_no_start` |
+| the reason of a lost catch is measured with the hold in the silence | `a_timer_catch_is_given_its_reason_where_a_hold_is_left_out` |
 | a deletion that the engine refuses counts as done; one whose switch fails gives the core back | `a_deletion_that_the_engine_refuses_or_fails_never_counts_as_done`, each |
 | the host lets a core go on after an error of its deletion | `a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go` |
 | the snapshot task does not say that it deleted nothing, so the core stays held for good | `a_collection_that_deletes_nothing_says_so`. In 1,000 membership seeds the timer check finds it on the two that reach it, 80 and 289 |
