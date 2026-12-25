@@ -646,6 +646,9 @@ is not a stop either, and needs no head to justify it: the order segments are cr
 is what proves the earlier copies stale. Monotone segment numbers, decided here so the
 oracle could tell two files apart, are what make that argument available to the reader.
 
+**Amended by D-233.** A start compares each table with its entry in the manifest as well, and drops
+one that differs as it drops a corrupt one.
+
 ---
 
 ## D-023 — Versions in the memtable and the tables, snapshots, one merge for reads and compaction, and leveled compaction
@@ -44345,6 +44348,9 @@ answer sends back in one place, where it did so in several.
 - Two builds in one cluster, and a file of 2^40 bytes, are by reading. The crash while a directory is emptied is
   a test that deletes the first files itself.
 
+**Amended by D-233.** An install refuses a staged table that is not the one its manifest names. So
+where a stream does not say its take, the older table is refused, and no key is lost by it.
+
 ---
 
 ## D-227 — What D-166 says of its longest hold, of a hold written down late and of its second reading is put right, and four parts of its excuse have tests (`sim/raft.rs`; #390; amends D-166; decided under the owner's delegation)
@@ -45230,11 +45236,9 @@ entries from the same six values, so a store of theirs opens as before.
 
 **2. What it costs.** No read. `SstReader::verify` already read every block of every table at a start
 (D-022). It now returns what it read. That is a look at the last eight bytes of each key, and for each
-table two keys decoded and six comparisons. The storage sweeps' runs are the same, byte for byte, with the comparison and without it: 9,000 runs of 1,000 seeds,
-of the correct engine on five schedules and of four broken ones
-([before](https://github.com/pchrysostomou/ananke/actions/runs/51838433182),
-[now](https://github.com/pchrysostomou/ananke/actions/runs/51838445816)). In none of them was a table dropped for
-its entry.
+table two keys decoded and six comparisons. The storage sweeps' runs are the same, byte for byte, with the
+comparison and without it: 9,000 runs of 1,000 seeds, of the correct engine on five schedules and of four
+broken ones ([before](https://github.com/pchrysostomou/ananke/actions/runs/51838433182), [now](https://github.com/pchrysostomou/ananke/actions/runs/51838445816)). In none of them was a table dropped for its entry.
 
 **3. Each place that takes a table for an entry.**
 
@@ -45274,6 +45278,11 @@ In the first two the test itself compares the staged files with the leader's two
 that an older table is there. `raft::run_on_engine` gives the servers of a simulated cluster their engine's
 variant. No seed draws it, and every other run has the correct engine.
 
+D-226's test of a node that has only a placeholder runs the correct node over the engine of before as well. Over
+the engine as it stands a staged older table would be refused, the stream would start again, and the test would
+pass without the rule that it holds. With that rule broken, in either of its two places, it fails
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51853034389)).
+
 **The sweeps of the two broken servers**, 1,000 seeds each,
 [before](https://github.com/pchrysostomou/ananke/actions/runs/51843367516) and
 [now](https://github.com/pchrysostomou/ananke/actions/runs/51843384719). With one group nothing moves: under
@@ -45305,12 +45314,13 @@ broken by hand. Each one fails the tests that the table names for it.
 manifest's format, and the six fields are there already. An open that refuses the store at once would be a second
 way to treat the same loss: whether a store with lost writes may run is the caller's choice (D-044).
 
-**Not covered.** Two intact tables that agree in all six fields and differ in a value between are not told apart.
-The level is not compared, since the file does not say it. A file that is exchanged while the engine runs is found
-at the next open. A wrong table is found and not repaired. No storage sweep shows the broken engine, because no
-run of theirs was seen to put one table in another's place. A refused install says only that the stream was
-unusable, as for a torn one, and a server with one group traces nothing. So a sweep in which a node stages a wrong
-table passes. Only the tests of `install/tests/takes.rs` ask that the correct node stages none.
+**Not covered.** Two intact tables that agree in all six fields and differ in a value between are not told
+apart. The level is not compared, since the file does not say it. A file that is exchanged while the engine runs
+is found at the next open. A wrong table is found and not repaired. No storage sweep shows the broken engine,
+because no run of theirs was seen to put one table in another's place. A refused install says only that the
+stream was unusable, as for a torn one, and a server with one group traces nothing. So a sweep in which a node
+stages a wrong table passes (#398). Only the tests of `install/tests/takes.rs` ask that the correct node stages
+none.
 
 **Sentences that changed.** docs/SPEC.md §2.4 said nothing of a start; its last point is new. docs/RAFT.md §1 said
 that the receiver "verifies every staged table with the engine's own checks and the staged snapshot record against the
