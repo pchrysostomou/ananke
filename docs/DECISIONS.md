@@ -1242,6 +1242,8 @@ the next open adopts the staged store. A refused server binds in re-seed mode,
 answers every AppendEntries with a rejection asking from index 1, and is
 quarantined for good on the store the install builds (D-035).
 
+**Amended by D-226.** The number of the take is part of the stream's identity too.
+
 The invariants fold `RaftSnapshot` as a per-server floor standing in for the
 committed prefix: log matching compares at the boundary only what both sides
 still show and requires two snapshots ending at one index to agree in term;
@@ -2279,6 +2281,9 @@ cost is one more install where the leader compacted past the pinned index while
 the stream ran: the follower installs the older snapshot, is found below the
 prefix, and is fed the newer one.
 
+**Amended by D-226.** It can now: the identity names the take. A new stream of a new take met the danger that
+is described here for a change of versions within a stream.
+
 *Deletion.* `snapshot::sweep_versions` deletes every version that is neither the
 record's nor read by a stream; the `snapshot` task keeps a reader count per
 directory (`Streams::readers`), incremented when a stream opens and released
@@ -2365,6 +2370,9 @@ leave the core to D-042's Progress reset; the server-side gate sees the same
 events. Round-robin over one stream at a time: a stream that never ends still
 starves the rest, and RAFT.md §3 gives the task no reason to hold one back.
 Directory removal in the filesystem model: D-024's decision, out of scope.
+
+**Amended by D-226.** The take's number is carried now, for another reason than the one weighed here. A stream
+still stays with its take.
 
 **Consequences.** Three trace events (`RaftSnapshotDeleted`,
 `RaftSnapshotReused`, `RaftSnapshotStreams`) and their moirae lines; the snapshot
@@ -36313,6 +36321,10 @@ that the timer check reads servers 1 to 3 alone, and that its bound is 314 ms; t
 test, which seven had not; and that D-214 had added steps to the test of check 8. And a hold that nothing ended was
 exempt to the end of the run, one that ended however long it lasted, and a release started the clock anew.
 
+**Amended by D-227.** The longest correct hold that was seen is 246 ms and not 206. A hold that its
+node writes down only at its end can pass. The second reading takes from the check whether a replica
+runs, leads or may stand.
+
 ---
 
 ## D-214 — A split's apply leaves what its node already holds of the right half, and an install into a placeholder asks the overlap rule once more before its switch (SHARD.md §5, §8; #248, window 1; amends D-107, D-109, D-116, D-138, D-141 and D-142; decided under the owner's delegation)
@@ -39046,6 +39058,10 @@ The node was searched for a list or a record that is older than what it decides 
   D-216 needs it.
 
 The last two are not repaired here. They are points 1 and 2 of [#373](https://github.com/pchrysostomou/ananke/issues/373).
+
+**Amended by D-226.** The second of them is repaired: a node empties the staging directory before an assembly
+begins in it. Under `SharedSnapshotDir` a stream without its table is refused now, where it installed the older
+table that a crash had left. Seed 1684 of D-216 shows that, and runs as it was found.
 
 ### With D-211
 
@@ -42835,7 +42851,9 @@ to be settled before the first line of code, because later pull requests fix byt
 > re to afino pano s thelw to kalitero database thelw na to xrisimopioisi polli kosmos kane to kalitero
 
 Two reviews of this entry, on 2026-12-25, led to a little more, decided the same way. It stands in points 2, 3
-and 5 to 7, and in the part on what Stage D has decided since.
+and 5 to 7, and in the part on what Stage D has decided since. After the reviews M2's model found two more orders
+of events, and point 6 has a rule for each: the last part of the second proof, and the server that joins after a
+merge.
 
 L, R, `h`, `f`, `m` and *the coordinator* are as in D-191. *The gate* is both halves of point 2's rule. These are
 the pull requests that this entry names, by their names in the plan:
@@ -42913,7 +42931,7 @@ learns of such a range, since meta never gets that state and a node answers with
   read of meta, and every split would have to move the abort records.
 - `RangeState` then holds a key and is no longer `Copy`. Four places copy it today.
 
-M2 proposes the rest of section 6's additions, with its model. Six things must be in them:
+M2 proposes the rest of section 6's additions, with its model. Seven things must be in them:
 
 - *How the coordinator reads R.* R's leader looks at the freeze first and at a change in flight after it. Last
   it reads R's descriptor, by a linearizable read. The coordinator goes on only if that is still the frozen
@@ -42936,10 +42954,24 @@ M2 proposes the rest of section 6's additions, with its model. Six things must b
   range's leader gave it, its voters leave the node out, and it covers the replica's start key at a higher
   generation than the replica's own. Without the last part a descriptor of any other range would do. And no
   replica of L on the same node may still need it: one that has data and has not applied `h` yet, or is still
-  `Merging` in that attempt. M2's model found this fourth part. L is split at `k` after the merge, and the new
-  right half moves off a node whose L has not come to `m` yet. Its leader's answer has the first three parts.
-  If the node then deleted R, its L would come to `m`, find no R and stand still, though no disk was lost.
-  With two such nodes L could be left without a leader for good.
+  `Merging` in that attempt. An R that is not frozen names no L and no `h`, and L's apply could not use it as it
+  stands, so there the first three parts are the proof. M2's model found this fourth part. L is split at `k`
+  after the merge, and the new right half moves off a node whose L has not come to `m` yet. Its leader's answer
+  has the first three parts. If the node then deleted R, its L would come to `m`, find no R and stand still,
+  though no disk was lost. If one more of L's voters then failed for good, L would have no leader any more.
+- *A server that joins after a merge.* It counts as caught up only once it has applied the last merge that L's
+  leader has applied, or has installed a snapshot from at or above it. The merge's batch keeps that merge's
+  index in L's table, since a leader can restart, and a snapshot of L takes it along with that table. The leader
+  learns what the server has applied as the coordinator learns it of R's replicas. M2's model found the order
+  that needs this. A change of L begins to feed node 4 and comes to nothing, because the leader loses office.
+  Node 4 keeps its replica of L, and it has none of R. L merges R, and nobody asks node 4, which is no voter.
+  Then the same change is asked for again. Node 4 gets the rest of the log, and D-029's round counts the log
+  that a server has and not what it has applied. So node 4 becomes a voter. But without R it stops at the merge,
+  and it grants no vote until it gets a snapshot. If one of the other two voters then fails for good, nobody can
+  lead L any more, and so nobody can send that snapshot, though no disk was lost. *Not chosen:* to take a change
+  only once the new server has said that it holds no replica of L. That would put a question in front of every
+  change of every range. This rule changes nothing for a range that has never merged. *What holds it:* the model
+  with the rule and without it. Check 13 asks it on every run (M3b), and M8b brings the rule.
 - *An R that the merge left behind.* L can be split again after the merge, at `k` or below it. A node that was
   cut off meanwhile keeps its frozen R, which overlaps the new right half, and would refuse that range's
   snapshots for good. So a snapshot of any other range that holds R's start key at a higher generation
@@ -42948,7 +42980,7 @@ M2 proposes the rest of section 6's additions, with its model. Six things must b
   new range out for good. Without the second an L that ended as well would keep out the range that took it in,
   as long as that range's leader lives. M8a brings a run of each order.
 
-M2's model runs without each of the six as well, and has to show the harm that is named here.
+M2's model runs without each of the seven as well, and has to show the harm that is named here.
 
 **7. Numbers.** The merge's commands take the tags 16 to 22, in this order: `MergeBegin`, `Subsume`, `Merge`,
 `MergeAbort`, `Unfreeze`, the operator's request `RequestMerge`, and `MergeStatus`. The last is a read. By it
@@ -43005,11 +43037,13 @@ majority has answered.
   R), in check 8 (the spans of that install), in check 23 (a mark of *never*, which is no leader's answer) and
   in check 7 (a crash between a freeze and its trace). M3b puts them right.
 - **A re-seeded node's answers** (D-212). A placeholder on such a node says so in its answers. The replica that
-  cannot apply a merge answers as a placeholder does, and it is on a re-seeded node. It says so too, until it has
-  been told that the loss is settled, by D-212's own rule (M8b).
-- **A replica with no descriptor on disk** (D-138). A re-seeded replica of a range that the configuration
-  names has none until an entry writes one. It replays its log from the first entry, and a split starts from
-  the configured descriptor there. Each of the merge's entries must do the same (M4).
+  cannot apply a merge answers as a placeholder does. If it is on a re-seeded node, it says so too, until it has
+  been told that the loss is settled, by D-212's own rule (M8b). If its node lost nothing, it does not: that is a
+  server which joins after a merge (point 6).
+- **A replica with no descriptor on disk** (D-138). The correct node has none any more (D-225): a re-seeded node
+  gets every user range by a snapshot, and that brings the descriptor. Only the node before that entry, on which
+  some pinned seeds run, replays a user range without one. So the merge's entries need no rule for it (M4). But
+  a merge widens L's claim by an entry of its log, and D-225 asks that D-214 be read again for that (M2, M7).
 - **What a node answers as a range ends there** (D-195). A node that has a range's descriptor or its store and
   no core for it answers that there is no leader, and the client asks it again. So where R ends, both leave
   the node's tables before its core or with it (M7).
@@ -43042,6 +43076,8 @@ holds no wait, and D-191 says what a node does then.
   now it says when. It was "R's leader answers the coordinator with R's descriptor at `f` and whether its core
   has a change in flight". It answers with the descriptor as it stands, and the text says in which order it
   looks. That the coordinator goes on only with the R that was frozen is new, and check 11 (§8) asks it too.
+- **§6, a replica that cannot apply the merge.** It was "with one exception: a node whose replicas are re-seeded".
+  They are two, since a node that is no voter is not asked. The batch of step 3 keeps `m` for the rule in §7.
 - **§6, the overlap rule.** It was "the one exception to the overlap rule is made here". They are two, and the
   paragraph on the second, "A replica of R that the merge left behind", is new. §5, which states the rule,
   names them.
@@ -43062,7 +43098,10 @@ holds no wait, and D-191 says what a node does then.
   what it does if an answer shows that R was merged.
 - **§6, identical sets.** It was "Here the rebalancer does that, not the coordinator (Q24)." The operator or the
   scenario does it now, and the reason stands there.
-- **§7.** A paragraph on ranges that are merging or frozen is new, before "At most four moves".
+- **§7.** A paragraph on ranges that are merging or frozen is new, before "At most four moves". Of the catch-up
+  stood that "a move adds no applied-index or install gate to it". A range that has merged another one has such a
+  gate now, for that merge alone. Q28 says so too, and check 13 (§8) asks it from Stage E on. Step 1 says now
+  that a change which came to nothing can have left a replica, and step 5 and Q27 name the second proof.
 - **§11 and §12.** `sim/scale.rs` stands with the new scenarios, in what the stage builds and in the table of the
   stages. The assertion on the gate stands with the folds. The operator's request and the read have their
   names in §11.
@@ -43077,10 +43116,11 @@ holds no wait, and D-191 says what a node does then.
 - **§12, every stage's exit.** It was "One scenario is excepted by name". They are two.
 - **§12, Stage E.** The entry criterion was "Stage D's exit. Question 1 approved." Point 1's exception stands there
   now. Question 1 was "If the node cannot set it, (e) cannot be built as written". It is answered. What the
-  stage builds has the gate now, R's leader that asks after every bound, the second exception to the overlap
-  rule, and the mark raised to *never* before each of the four switches. The exit line of (e) was "node 1
-  appended `MergeAbort` above `m` and applied `m` as a merge". It has the three runs. Of the re-add window
-  stood "this reading of Q26 is put to the owner with the plan". It is settled.
+  stage builds has the gate now, the server that joins after a merge with check 13's question about it, R's
+  leader that asks after every bound, the second exception to the overlap rule, and the mark raised to *never*
+  before each of the four switches. The exit line of (e) was "node 1 appended `MergeAbort` above `m` and applied
+  `m` as a merge". It has the three runs. Of the re-add window stood "this reading of Q26 is put to the owner
+  with the plan". It is settled.
 - **§13, Q24.** It was "the rebalancer makes replica sets equal before a merge". It is "the operator or the
   scenario", and the gate is there too. "Shape (e)'s wait bound stays Stage E's question 1" now says that
   D-191 and this entry answer it. Q24 and Q27 also have the rules of point 6 on how R is read, on who asks
@@ -43253,6 +43293,11 @@ which is red for another test, that of seed 4088).
 | no split in the wait | it is let in | | the same, and `a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id` |
 | a question asked again is still one | each goes out under a new number, so the asking task's memory grows while a change waits | | `a_question_about_a_joining_server_goes_out_again_under_its_number` |
 
+One more place was found by the final review of the joined tree: the install into a placeholder.
+Every user range of a node that lost its store comes back that way (D-225).
+`a_filled_placeholder_is_opened_with_its_voters_addresses` holds what that install writes to the
+disk. Without the addresses there it is the one test of the crate that fails ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837386551)).
+
 **How a run shows which snapshot brought the address.** In the simulation for a new replica, node 5
 is to get three ranges. Node 4 leads the first two, and node 5 cannot answer it. The snapshot of the
 third range names node 4, and from then on node 5 is fed the other two as well. The leader of the
@@ -43324,11 +43369,11 @@ one, so a difference between the two says little.
 shows something rare. D-222 pins seed 4088 of the third sweep, where the network lost the only write
 that range 2 was asked for after the heal. That run has moved with the others. Now the range is
 asked for 13 writes after the heal, and each reaches a server
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51806245220)). No other seed was found
-that shows the case: in 100,000 runs, all the uniform ones of seeds 0 to 199,999, each range that
-was asked for a write after the heal completed one
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51827137276)). On `main` before this
-entry the same search finds seed 4088
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51806245220), a gate that is red for
+this test alone and was then stopped). No other seed was found that shows the case: in 100,000 runs,
+all the uniform ones of seeds 0 to 199,999, each range that was asked for a write after the heal
+completed one ([run](https://github.com/pchrysostomou/ananke/actions/runs/51827137276)). On `main`
+before this entry the same search finds seed 4088
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51828277664)). So the test
 `seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal` runs the seed with
 `EntryLeavesOutAddresses`, which is the server before this entry, and asks what it asked before. The
@@ -43495,7 +43540,7 @@ judged at once. So each of them could fail a correct run:
 Three other checks are safe as built. Check 22 reads only records of the server that accepted the
 change, in its own term. Check 14 reads the configuration and the descriptor that a start states,
 and check 21 the incarnation. Neither asks check 7's map for a value that nobody has traced. Checks
-8, 15, 17, 20, 23 and 24 are not given that map at all. Check
+8, 15, 17, 20 and 23 to 25 are not given that map at all. Check
 11 is not built yet. It will read the first traces of three events, and it needs the same wait.
 
 ### The rule
@@ -43572,10 +43617,10 @@ writes of one range. Raft's check 4 asks the order of each server's applies, and
 2. **Check 18's id clause.** Range 0 hands out the new ids in blocks, and each apply that grants one
    traces `RangeIdsLeased`, which the clause reads. A leader of range 0 can crash between that apply
    and its trace, and then answer the retry from its table of answers. A split can then use the
-   block before any record names it. This has the same root, and its own issue.
+   block before any record names it. This has the same root, and its own issue ([#391](https://github.com/pchrysostomou/ananke/issues/391)).
 3. **Check 19 and two splits.** A node can crash with two splits of one range untraced. If the
    second right half splits before another node traces the first, check 19 still fails a correct
-   run. No seed has shown it, and it has its own issue.
+   run. No seed has shown it, and it has its own issue ([#392](https://github.com/pchrysostomou/ananke/issues/392)).
 4. A true statement that no apply traces by the run's end is a violation there, as in D-192. That
    holds too where only the first of two such changes lands.
 5. **A wrong statement that nothing follows from.** If its generation never comes and its replica
@@ -43822,6 +43867,11 @@ and 99th percentile:
   either case, since a store that was lost gives no vote.
   [#384](https://github.com/pchrysostomou/ananke/issues/384) asks how its leader could still feed the
   others.
+- **A receive slot can stay taken.** A stream can hold one when its leader gives it up, and the range
+  can then leave the node. No leader streams that range to it again, and the collector asks only about
+  ranges that have a replica. So nothing frees the slot. Two such ranges fill a cap of two, and the node
+  gets no other range until it starts again: on 31 of 40 seeds of a run made for it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51835180275)). A right
+  half had this limit before. [#395](https://github.com/pchrysostomou/ananke/issues/395) asks for the repair.
 - **In the sweep at 10,000 seeds** 756 ranges were not back when their run ended, more than 5 s after the
   loss, against 699 on the old node. In 692 of them, against 630, a second of the three stores was lost
   too. No range that had a leader at the end was left out, on either node
@@ -43911,6 +43961,419 @@ two schedules each:
 Replay with `cargo test --profile sweep -p ananke-sim --all-features --test ranges -- a_range_that_comes_back
 a_node_that_starts_again a_later_start a_second_loss` and `cargo test --profile sweep -p ananke-sim
 --all-features --test reseed`.
+
+---
+
+## D-226 — A snapshot stream is known by its take as well, and a node begins every assembly in an empty directory (RAFT.md §1; SHARD.md §11; #381; amends D-030, D-043 and D-217; decided under the owner's delegation)
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**In short.** A leader can copy its store twice at one index and term, to send it to a follower. The two
+copies hold the same keys, but their files can differ. A follower could not tell the copies apart. It could
+put files of both into one store, and install a store that has lost keys. No check saw it. Now every chunk of a
+snapshot and every answer names the copy that it is of. And a node puts a snapshot together only in an
+empty directory. When that makes a stream begin again, and its leader is gone, the range's next leader gets
+its place on the node.
+
+**Words.**
+
+- A *take* is one such copy: a directory with the engine's table files, and a *manifest* that lists them. A
+  table holds keys in their order.
+- A *stream* sends the files of a take to a follower in chunks. The follower collects them in its *staging
+  directory*. That is an *assembly*. It installs them when the last chunk is there.
+- The *one-group server* runs one Raft group. A *node* runs many *ranges*, and each range is a Raft group.
+- One number, the *seed*, decides all of a simulated run. A *sweep* runs many seeds.
+- A *variant* is a known fault behind a switch. `StreamOfNoTake` is the server from before this decision: its
+  chunks and answers name no take. "Before" in the numbers below is this variant.
+- A *plant* is a fault that is put into the code for one run, to see which test turns red.
+- The *final code* is the code as this decision leaves it, but for rule 6. That came last, with the merge of
+  main, and the runs of it are named with it.
+
+### How a key was lost
+
+A leader takes its snapshot anew when a follower has refused a stream three times. If nothing was applied
+since, the new take has the index and the term of the old one. A stream was known by four things: its
+sender, the leader's term, the snapshot's last index, and that entry's term (D-030). All four are the same for
+both takes. So a follower that held a part of the first take went on with the files of the second. D-043 names
+this danger, but only for a leader that changes its take within a stream.
+
+**On a node.** This example is from the tests. Take 9 and take 10 of a range hold the same keys. A table is
+cut when it has reached its size. The first table has a record in front of the keys that names the take, and
+10 is one character longer than 9. So the first table of take 10 is full one key earlier.
+
+| | Table 1 ends with | Table 2 begins with |
+|---|---|---|
+| take 9 | `k06` | `k07` |
+| take 10 | `k05` | `k06` |
+
+The follower has table 1 of take 10. Then a late copy of table 2 of take 9 comes out of the network. Its name
+and its index are the right ones, so it goes in as table 2 of take 10. Now `k06` is in neither table. The store
+opens. It says that it is at the snapshot's index, and it does not have `k06`.
+
+**On one group** more is lost. A take is a copy of the whole engine there, and keeps the engine's table
+numbers. What was still in memory becomes a table too, and gets the next free number. A compaction right
+behind the take can give the same number to its own output. Then one file name stands for two contents. A
+follower that has the first one keeps it for the second.
+
+**Why nothing noticed.** Every table is whole, and its checksums are right. The manifest says of each table
+how long it is and which keys it begins and ends with. The engine does not compare a table with that (#383).
+
+**How much, and how likely.**
+
+- *One group.* A test puts a follower at every place of the first take and feeds it the second. Before, 18 of
+  266 cases installed a store without any of its eight keys, 179 never ended, and 69 were right. Now all
+  266 are right ([51811887697](https://github.com/pchrysostomou/ananke/actions/runs/51811887697), case `retaken control`). A real server that
+  a test feeds loses the eight keys as well.
+- *A node.* A test sends a late message of take 9 into every place of take 10's stream. Before, 3 of 210
+  cases installed a store without `k06`. Now none does
+  ([51811380035](https://github.com/pchrysostomou/ananke/actions/runs/51811380035), case `shard control`).
+- *In service* both are very unlikely. On one group the take has to come between a flush and the compaction
+  that follows it at once. The simulator lets nothing in there. Real threads could, but 14,185 takes in 300
+  seconds did not meet it ([51778392437](https://github.com/pchrysostomou/ananke/actions/runs/51778392437)). On a node it needs, by reading, a take
+  of three tables or more, which is more than 128 MiB at the default. It needs a number with a new digit, a
+  table that ends at just that byte, and a late copy of a whole table.
+- No sweep has met a loss. It is repaired because it is silent.
+
+### A stream could also go on for ever
+
+The second take can lack a file that the first one had. A follower that holds a part of that file asks for the
+rest of it, again and again. The leader takes each answer for a sign of life. So neither bound on a stream
+is reached, and the follower stays behind for as long as the leader stays.
+
+This is how the fault was found. In seed 21 of the one-group sweep servers stand still for up to 400 ms at a
+time. That was 1 of 1,000 such seeds ([51765903578](https://github.com/pchrysostomou/ananke/actions/runs/51765903578)). Where no server
+stands still, none of 10,000 seeds meets it
+([51766392130](https://github.com/pchrysostomou/ananke/actions/runs/51766392130)). In seed 21 another server had lost its store, so the
+group needed this follower, and nothing was committed any more
+([51784980298](https://github.com/pchrysostomou/ananke/actions/runs/51784980298)):
+
+| Seed 21 | Before | With the rule |
+|---|---|---|
+| as the sweep runs it | fails: one write took 2.43 s | passes |
+| nothing in the way after the last heal: writes done | 0 of 57 | 75 of 75 |
+| the same, and 30 s longer: writes done | 0 of 620 | 987 of 987 |
+
+### The rule
+
+1. **Every chunk names its take, and every answer sends that back.**
+2. **A chunk of another take is a chunk of another stream.** The follower lets go of what it holds, and the
+   stream begins anew.
+3. **The leader takes nothing from an answer that names another take**: no place in a file, and no sign of
+   life. `Installed` is the exception. It is true whichever take brought the state.
+4. **A node starts no second stream because there is a newer take.** A stream stays with the take that it
+   opened (D-043).
+5. **A node begins an assembly with the start of a file and in an empty directory.** If something can lie
+   there, it empties the directory in front of the first chunk. If that fails, it stages nothing and has the
+   leader start over.
+6. **A slot on a node remembers the term of its leader**, also while nothing is staged in it. A leader of a
+   later term that finds every slot taken gets the slot of an earlier leader of its range.
+
+The one-group server had the first half of rule 5 already. Its first chunk always sweeps the staging directory
+(`Assembler::on_chunk`), and so does its start, unless an install was finished there. It has not the second
+half: where a deletion fails, it stages the chunk all the same (`Assembler::abandon`). Rule 6 is nothing to it.
+It holds one stream, and a chunk of any other one takes its place.
+
+### Why rule 5: a follower that restarts
+
+A follower keeps in memory which stream its staged files are of. A restart loses that, and the files stay. A
+node then staged whichever chunk came first among them. So with rules 1 to 4 alone this order still loses a key:
+take 10's stream begins; the follower restarts; a late chunk brings the whole table 2 of take 9; the follower
+restarts again; take 10's stream goes on to its end.
+
+- **The node looks only where something can lie.** It notes for each staging directory whether it has
+  written there since it last emptied it. For the time before its start it takes the names that the engine
+  lists as it opens. Where nobody listed them, something may lie there. Where nothing can lie, no file
+  operation is added. Else it costs one listing, one deletion for each file, and one sync.
+- **Not at the node's start.** Files are also left behind while a node runs: a newer leader's stream can take
+  the place of an older assembly. Only the first chunk sees every case.
+- **A crash between two deletions** leaves files that no assembly holds. The next first chunk empties the
+  directory again.
+- **What it costs.** A stream used to go on after a restart of its follower, because the files were there. Now
+  it begins again, and what was sent is sent twice. That counts as one of the two restarts that a stream has.
+  So a follower on a node that restarts more often than a whole stream takes does not catch up. Before, it went
+  on from its files, and did.
+- **What the node cannot see.** The first chunk after a restart can be the start of a later file. Then the
+  assembly lacks the files before it, and the stream is refused at its end. Two checks do that, and each is
+  enough. The install reads the range's own record out of the staged tables, and stops if a table is not there
+  (`staged_record_and_next`). Then the engine opens the directory, and refuses it if the manifest names a table
+  that is not there (`open_span_source`).
+- **What a late chunk of an older take costs**, by reading: the follower lets go of its assembly, and the
+  leader drops the answer, which names the older take. The newer stream then has to begin again. So each
+  late copy costs at most one pass, and copies are finite.
+
+### Why rule 6: a leader that is gone
+
+A node takes in only so many streams at once. Each has a *slot*, and a stream that finds none free is told to
+wait. A leader that crashes never gives its slot back. So a leader of a later term takes the slot of an earlier
+leader of the same range (D-075). To find the earlier leader's term the node asked what was staged.
+
+After rule 2 or rule 5 has made a stream begin again, nothing is staged. The leader still has the slot, but the
+node knew no term for it, and the slot gave way to nobody. This order held both slots of a node for good:
+
+1. Leader A streams two ranges to a node with two slots, and the node restarts.
+2. A's next chunk of each stream arrives. It gets a slot. It is from the middle of a file, so rule 5 refuses it.
+3. A crashes. Leader B is elected for both ranges, and streams them.
+4. B is told to wait, each time it asks. The node gets no snapshot of any range until it starts anew.
+
+The second review of this decision found that by a test ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766)). No sweep has failed by it. A part of it
+is older: a chunk of a snapshot at another index made a stream begin again before this decision as well, and the
+slot was lost in the same way. Now the slot keeps the term of the last chunk that came for it, whatever becomes
+of the chunk.
+
+B takes A's slot only where every slot is taken. If another one is free, or if B has nothing to stream, because
+the follower can go on from B's log, A's slot stays taken. RAFT.md §1 says that the node ends such an assembly
+when it learns of the new leader. No code does that, neither before this decision nor now.
+
+### What holds each rule
+
+Each line of the rules was taken out alone, on the final code. The plants of rules 1 to 4 are in [51811887697](https://github.com/pchrysostomou/ananke/actions/runs/51811887697),
+those of rule 5 in [51811380035](https://github.com/pchrysostomou/ananke/actions/runs/51811380035). Those of rule 6, and the two lines that the second review found without a
+test, are in [51823854914](https://github.com/pchrysostomou/ananke/actions/runs/51823854914): `Overlaps` in rule 3, and a last chunk in rule 5. That run has all earlier plants in
+the files that rule 6 touches once more. Three more, which the third review asked for, are in [51835766950](https://github.com/pchrysostomou/ananke/actions/runs/51835766950).
+
+| Taken out | A test that turns red |
+|---|---|
+| **1.** one group: the chunks name no take | `a_real_leader_takes_no_place_from_an_answer_to_another_takes_stream` |
+| one group: an answer names no take, at eight places, each alone | `a_real_server_names_the_take_in_every_answer` or `every_answer_echoes_its_streams_identity` |
+| the frame loses the mark, of a chunk or of an answer | `a_takes_mark_goes_round_in_the_three_bytes_above_a_size` |
+| node: the chunks name no take | `a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key` |
+| node: an answer names no take, at three places and at all of them | the same; `an_install_is_marked_while_it_is_made_and_a_chunk_meanwhile_is_answered_waiting`; `a_range_comes_back_to_a_node_only_at_or_above_its_removal` |
+| **2.** one group: the follower does not compare the take | `a_table_of_an_older_take_is_never_installed_for_the_newer_takes_table_of_its_name` |
+| node: the same | `a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key` |
+| **3.** the leader takes any answer | one group: `a_real_leader_takes_no_place_from_an_answer_to_another_takes_stream`; node: `a_late_message_...` |
+| an answer to another take is a sign of life | one group: `an_answer_to_another_take_does_not_keep_a_real_servers_stream_alive`; node: `an_answer_to_another_take_does_not_keep_a_stream_alive` |
+| only `Overlaps` counts, whichever take it names (on a node; no one-group server sends it) | `no_refusal_of_another_take_moves_or_ends_a_stream` |
+| `Installed` is dropped too | one group: `a_real_leader_takes_no_place_...`; node: `an_installed_answer_ends_the_stream_whichever_take_it_names` |
+| **4.** a second stream starts for a newer take | `a_leader_feeds_every_designated_follower_at_once` |
+| **5.** nothing is emptied in front of the first chunk | `a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key` |
+| nothing is emptied where a stream's last chunk begins the assembly | `no_assembly_begins_beside_a_file_of_an_older_stream` |
+| the node forgets what may lie there, at four places, each alone | `no_assembly_begins_beside_a_file_of_an_older_stream` |
+| an assembly begins in the middle of a file: with any chunk, or with a stream's last one alone | `a_chunk_from_the_middle_of_a_file_begins_no_assembly` |
+| the node looks where nothing can lie, or a start-over empties nothing | `an_assembly_looks_only_where_something_can_lie` |
+| **6.** the slot forgets its leader's term: always, where another stream's chunk comes, or where rule 5 refuses one | `a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader` |
+| `StreamOfNoTake` remembers it too, so it is not the node of before | the same |
+| the slot keeps the term of its first chunk, or of the last one that was staged | `a_slot_has_the_term_of_the_last_chunk_that_came_for_it` |
+| **The size:** 2^40 is cut, or such a file is not refused | `a_size_of_two_to_the_fortieth_is_not_encoded`; `a_checkpoint_with_a_table_that_no_frame_can_name_is_not_streamed` |
+
+That is 46 plants, with the one of both checks below, and 45 are caught. One shows nowhere: the node's leader
+leaves the take out of its list of running streams. Only the comparison of rule 4 reads that list, and it leaves
+the take out itself.
+
+The final review of the joined tree found a gap in rule 5: no test held it for a range that comes back through a
+placeholder, as every user range of a node that lost its store does (D-225).
+`a_late_chunk_between_two_restarts_costs_a_placeholders_install_no_key` holds it now. If nothing is emptied
+there, the install loses the key `k06` in 5 of 168 orders, and the leader gives the stream up in 2 more ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837386551)).
+
+The tests of the repair are in `crates/ananke-raft/tests/retaken.rs` and `tests/node.rs`, and in
+`crates/ananke-shard/src/install/tests/takes.rs`. What they try, with the counts of the final code:
+
+| What a follower meets | Cases | Now | Before |
+|---|---|---|---|
+| one group: any part of an older take, then the newer one | 1,445 | all whole | 18 without keys, 278 without an end |
+| node: a late chunk or answer of the older stream, at every place of the newer one | 2,286 | all whole | 3 without a key, 97 given up |
+| node: the same among one or two restarts, also with a crash while the directory is emptied | 5,012 | all whole | a node that empties nothing: 10 without a key |
+| node: orders drawn from a seed, with several late messages, restarts and losses | 7,000 | no key lost | 172 without a key; a node that empties nothing: 13 of the first 6,000 |
+| node: an answer from before the restart, late or twice | 5,684 | no key lost, 741 given up at the bound of two restarts | with both checks at the end taken out, 113 without keys |
+
+With one of the two checks at the end taken out no test turns red, since the other one refuses. That was
+tried for the first ([51808986238](https://github.com/pchrysostomou/ananke/actions/runs/51808986238), case `an install does not see a missing
+table in staged_value`) and for the second
+([51805042975](https://github.com/pchrysostomou/ananke/actions/runs/51805042975), case `a source with a table missing opens`).
+
+### On the wire
+
+- **No frame is longer.** A chunk names the size of its file in 64 bits, and an answer names a place in it in
+  64 bits. The upper 24 bits of each now carry the last 24 bits of the take's number. The simulator writes a
+  frame at a modelled rate. So a longer frame would have moved every run that has a stream.
+- **A file of 2^40 bytes or more is not streamed**, since no chunk can name its size. The leader refuses it when
+  it opens the stream. It never sends a size that was cut. Nobody is told why: the leader has the snapshot
+  taken again, for as long as the file is that long. A table is cut near 64 MiB, so this is far away.
+- Two takes have the same mark only if 16,777,216 takes, or a multiple of that, lie between them.
+- No byte on the disk changes, so the store's format number stays (D-059).
+
+**An old server beside a new one.** By reading. No test runs two builds.
+
+| Leader | Follower | What happens |
+|---|---|---|
+| old | new | The chunks name take 0, and so do the answers. All is as it was, and so is the fault. |
+| new | old | The follower reads the mark as a part of the size. So its first file is never whole, and it installs nothing. The leader drops its answers. It gives the stream up at its bound of resends, 8 on one group and 4 on a node, and tries again later. |
+
+So a follower of the old build that needs a snapshot gets none from a new leader until it is upgraded. It
+installs nothing wrong meanwhile. A follower that needs none notices nothing. Put the new build on every server
+before one of them has to be fed.
+
+### What moved
+
+Each seed ran on the final code twice, with the rule and with `StreamOfNoTake`. The two runs were compared
+record by record, with the mark left out ([51810562707](https://github.com/pchrysostomou/ananke/actions/runs/51810562707)). The runs with
+the variant are those of the tree before this decision, byte for byte, on every seed
+([51796112377](https://github.com/pchrysostomou/ananke/actions/runs/51796112377)).
+
+| Runs | Seeds | The same | Moved |
+|---|---|---|---|
+| one group | 1,000 | 996 | 4: 589, 753, 787, 907 |
+| node | 1,000 | 464 | 536 |
+| sharded | 1,000 | 785 | 215 |
+| membership, on one group and on the node | 2,000 | 2,000 | 0 |
+| install, and ranges | 2,000 | 2,000 | 0 |
+| re-seed of a store, once and twice | 2,000 | 1,539 | 461 |
+| re-seed behind a split, in front of one, and on a node that replays its log | 3,000 | 3,000 | 0 |
+| quorum: blocked, open, early, and on the node | 4,000 | 4,000 | 0 |
+
+The four of one group move behind a new take within a stream: the leader drops an answer to its older stream,
+which it took for one to the newer. In the other kinds rule 5 moves most, since nodes restart there. The first
+record that differs shows it. In 512 of the node's 536, in 209 of the 215 sharded runs and in all 461 of the
+re-seed it is a step that comes later with the rule. By reading, a directory is emptied first, but for a few in
+which the leader drops an answer as on one group. In 24 of the node's and in 4 of the sharded the follower
+starts over, where it went on before. In two sharded runs, 235 and 525, it is another record. The sweeps of
+1,000 seeds are green with the rule (below).
+
+Rule 6 came after this table. It moves none of the 16,000 runs of these 16 kinds, so its test alone holds it.
+And with `StreamOfNoTake` each of them is still the run of main, byte for byte ([51826378651](https://github.com/pchrysostomou/ananke/actions/runs/51826378651) and [51831061371](https://github.com/pchrysostomou/ananke/actions/runs/51831061371),
+against main in [51826391275](https://github.com/pchrysostomou/ananke/actions/runs/51826391275) and the branch without rule 6 in [51826408163](https://github.com/pchrysostomou/ananke/actions/runs/51826408163)).
+
+The pinned hash of the studio's seed 42 is another one, because the studio now shows the take. No record of
+that run moved.
+
+### Six pinned seeds moved, all in one way
+
+A pinned seed is a run that a test holds to a mechanism (CLAUDE.md). Six of them lost it, and the cause is
+the same: rule 5. A node has restarted, and the staging directory of a stream from before is on its disk,
+mostly empty. The node empties it in front of the next stream's first chunk. So it answers that chunk a
+little later, and the rest of the run is another one. With `StreamOfNoTake` alone each old seed has its shape
+back ([51808986238](https://github.com/pchrysostomou/ananke/actions/runs/51808986238), case `why the five old seeds moved`).
+
+| Test | Seed before | What the node empties | Seed now |
+|---|---|---|---|
+| a half that was idle after the heal (`seed_32_...`) | 468 | node 1, range 3, one file | 612 |
+| a hold for a live install (`seed_89_...`) | 394 | node 2, range 2, no file | 604 |
+| a wedged half beside a live sibling, under `SharedSnapshotDir` (`seeds_204_and_8_...`) | 204 | node 2, range 5, no file | 52 |
+| an install refused for overlap before the split's apply (`seed_522_...`) | 8 | node 3, range 4, no file | 47 |
+| a first write after the bound, under `ClientIgnoresMismatch` (`a_client_that_ignores_a_mismatch_trips_...`) | 257 | node 2, range 2, no file | 925 |
+| an older table installed, under `SharedSnapshotDir` (`seed_1684_...`) | 1684 | the older table itself | none: rule 5 ends it |
+
+The new seeds are out of seeds 0 to 2999 of each kind of run
+([51808388523](https://github.com/pchrysostomou/ananke/actions/runs/51808388523)). Each test asserts the mechanism on the new seed, and on
+the old one that it is gone. Seed 8 still has the refusal, but behind the split's apply, and the test says so.
+Seed 1684 runs as it was found.
+
+A run "as it was found" has the variants of all decisions on that came after the pin (D-221). So
+`StreamOfNoTake` is in `NODE_AS_FOUND` and `RAFT_AS_FOUND` (`sim/lib.rs`), and the other pins that run so are
+the runs of before.
+
+### The gate, and the runs that are red
+
+With rule 6, and with main merged, the gate at 20 seeds is green: 1,517 tests, with clippy, the documentation
+and the list of the nightly's shards ([51824142641](https://github.com/pchrysostomou/ananke/actions/runs/51824142641)). The premerge at 1,000 seeds is green too, 25 of 25 jobs,
+and no other pinned seed moved ([51826319324](https://github.com/pchrysostomou/ananke/actions/runs/51826319324)). Both were green before rule 6 as well ([51811431385](https://github.com/pchrysostomou/ananke/actions/runs/51811431385),
+[51811453754](https://github.com/pchrysostomou/ananke/actions/runs/51811453754)).
+
+Seven of the linked runs are red on GitHub. Only the first of them shows a fault of the code as it stood then:
+
+- [51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766) is the second review's. It shows the fault that rule 6 repairs in a green case, `probes on the
+  final code`, which prints what the next leader hears. Its three red cases are the two lines that had no test,
+  and a shorter form of the repair, with which a variant was no longer caught.
+- [51823854914](https://github.com/pchrysostomou/ananke/actions/runs/51823854914) has the plants of rule 6 and the earlier ones beside it. Two of its 34 jobs are red: the plant
+  that shows nowhere, and one that was put at a wrong place and did not compile. That one is caught in
+  [51826364440](https://github.com/pchrysostomou/ananke/actions/runs/51826364440).
+- [51811887697](https://github.com/pchrysostomou/ananke/actions/runs/51811887697) has the plants of rules 1 to 4. Two of its 29 jobs are
+  red. One is the plant that shows nowhere. The other one did not compile. It was written anew and is caught in
+  [51814110289](https://github.com/pchrysostomou/ananke/actions/runs/51814110289).
+- [51765903578](https://github.com/pchrysostomou/ananke/actions/runs/51765903578) has the sweep in which seed 21 was found, from
+  before the rule. That case is green. Two others are red, since they were started with more seeds than the
+  script takes. They ran again in [51766392130](https://github.com/pchrysostomou/ananke/actions/runs/51766392130), which is green.
+- [51778392437](https://github.com/pchrysostomou/ananke/actions/runs/51778392437) counted the takes on real threads, before the rule. The
+  process was aborted as its runtime shut down, after the last count.
+- [51805042975](https://github.com/pchrysostomou/ananke/actions/runs/51805042975) has the plant that no test sees, the engine's check
+  alone. Its job is red because the plant was not caught. The reason stands above.
+- [51805925709](https://github.com/pchrysostomou/ananke/actions/runs/51805925709) is the gate at 20 seeds before the five pins were settled. The
+  five tests of the table above are red in it, and no other. Seed 1684 had been settled before.
+
+Seed 21's table is from an older head. Its tree has a simulator that can hold a server still, which this change
+does not bring, and lines that print. Since then the one-group server has changed in one way: it builds what an
+answer sends back in one place, where it did so in several.
+
+### Not chosen
+
+- **To drop a late chunk of an older take**, instead of starting over. That needs an order between marks, and
+  marks wrap. Copies are finite, so starting over ends.
+- **A field of its own in the frame.** It is simpler to read. But every run with a stream would move, and
+  every pinned seed with it.
+- **To let the follower give up after some chunks that do not fit.** It ends the endless stream of seed 21, but
+  files of two takes would still go into one store. It would also let go of a stream that a slow network
+  repeats.
+- **The engine's check alone** (#383). It would refuse the mixed store, by reading. The endless stream would
+  stay.
+
+### What stays open
+
+- The engine opens a table without comparing it with its entry in the manifest (#383).
+- A take on one group does not reserve the number that it gives to what was in memory. With rule 2 that does
+  no harm to a stream.
+- Points 1 and 3 of #373: a node asks for one more take while one is in flight, and the one-group server can
+  empty the version that has just ended.
+- The slot of a leader that is gone, on a range whose next leader streams nothing, or finds another slot free
+  (above; [#394](https://github.com/pchrysostomou/ananke/issues/394)). And the slot of a stream whose range has left the node (D-225; [#395](https://github.com/pchrysostomou/ananke/issues/395)).
+- If the last chunk of a stream cannot be written, the follower has the leader start over. But it answers the
+  next chunk `Installed`, and nothing is installed. That is older than this decision, and the second review
+  found it ([51818752766](https://github.com/pchrysostomou/ananke/actions/runs/51818752766); [#393](https://github.com/pchrysostomou/ananke/issues/393)).
+- Two builds in one cluster, and a file of 2^40 bytes, are by reading. The crash while a directory is emptied is
+  a test that deletes the first files itself.
+
+---
+
+## D-227 — What D-166 says of its longest hold, of a hold written down late and of its second reading is put right, and four parts of its excuse have tests (`sim/raft.rs`; #390; amends D-166; decided under the owner's delegation)
+
+The timer check names a replica that was silent for longer than its election timeout allows and did not
+stand for election. A node that deletes a replica holds the replica's Raft core meanwhile, and a held core
+cannot stand. So D-166 takes that hold off the silence, if it ended within 300 ms and is the only one in it.
+The last review of D-166 found that the rule is right and that three sentences about it are not. It also
+broke four parts of the rule with every test green.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**1. The longest correct hold that was seen is 246 ms, and not 206.** It is in a uniform run of the correct
+node, seed 33,864 of the membership scenario on the tree of D-222
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51825073640)). Server 5 starts to delete its
+replica of range 2 while it takes in snapshots of ranges 5 and 3. One task of the node does all these jobs,
+one after the other, so the deletion waits for both installs, which take 114 and 131 ms. Then it asks once
+more whether the leader of range 2 is still silent. The leader has written to the replica in between, so
+the node keeps the replica and lets its core go.
+
+So a hold is as long as the jobs before it, and 300 ms is 1.2 times the longest hold that was seen, where
+D-166 says one and a half times. Three installs before a deletion would take longer than 300 ms. Such a hold
+excuses nothing, and the check could then name a correct node. It has not: of 35,000 correct seeds it names
+none, with the excuse or without it. The bound stays as it is, because a higher one lets more broken nodes
+pass (D-166 has the table). Before nodes collect in a scenario with more installs, their holds have to be
+measured, as D-166 says of a slower disk.
+
+**2. A hold that a node writes down late.** D-166 says that a hold is read as the node took it and ended it,
+also if the node wrote either down later. That holds if the record says when it was decided. A broken node
+that ends its hold 0.275 s late, and writes only then that it took it, as if it took it then, looks like a
+correct one in the trace. The check before D-166 names it on 479 of 500 runs, and this one on 270
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51815435202)). No reading of the trace can do
+better there. The node's own test `a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go`
+catches such a node.
+
+**3. The second reading.** D-166 says that a second reading of the trace, written apart from the check, agrees
+with it at every record of 30 million random traces. That reading finds the holds and the silences by itself.
+Whether a replica runs, leads or may stand it takes from the check. So it is a second reading of the holds.
+
+**4. Four parts of the excuse have a test now.** Each change below passed every test. Now one fails for each
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51818416111)):
+
+| The change | What the check would then do | The test that fails now |
+|---|---|---|
+| A hold that begins only after the silence counts as a second one in it | name a correct node | `a_second_hold_in_one_silence_excuses_nothing` |
+| The release of an install ends the hold | take a hold that is too long for a short one, and excuse it | `a_hold_for_a_deletion_changes_nothing_that_the_timer_replay_knows` |
+| The creation of the replica ends the hold | the same | the same test |
+| The reason `FlagMovedBack` is measured from the later of two resets | give a reason that is not the right one | `a_timer_catch_is_given_its_reason_where_a_hold_is_left_out` |
+
+No server and no check changes.
+
+Replay with `cargo test -p ananke-sim --all-features --lib raft::`.
 
 ---
 
@@ -44017,4 +44480,4 @@ No older entry changes.
 
 ---
 
-_Next entry: D-226. Add one before implementing anything not covered above._
+_Next entry: D-228. Add one before implementing anything not covered above._

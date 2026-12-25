@@ -2411,6 +2411,7 @@ mod tests {
             term: 1,
             last_index,
             last_term: 1,
+            take: 0,
             file: bytes::Bytes::from_static(b"by hand"),
             offset: number,
             status: SnapshotStatus::More,
