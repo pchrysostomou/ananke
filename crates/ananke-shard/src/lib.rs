@@ -94,6 +94,9 @@ mod returned;
 pub mod round;
 pub mod server;
 pub mod snapshot;
+#[cfg(test)]
+#[allow(unused, missing_docs, unreachable_pub)]
+mod snapshot_of_main;
 pub mod system;
 pub mod variant;
 

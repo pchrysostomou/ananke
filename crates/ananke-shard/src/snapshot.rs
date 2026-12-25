@@ -247,6 +247,19 @@ pub struct Identity {
     pub last_index: Index,
     /// That entry's term.
     pub last_term: Term,
+    /// The mark of the take that the stream is of
+    /// ([`take_mark`](ananke_raft::message::take_mark)), or 0 where nothing says it.
+    // D-NNN: a stream is known by its take as well.
+    pub take: u32,
+}
+
+impl Identity {
+    /// What an answer to this stream echoes of it.
+    // D-NNN: a stream is known by its take as well.
+    #[must_use]
+    pub const fn echoed(&self) -> (Index, Term, u32) {
+        (self.last_index, self.last_term, self.take)
+    }
 }
 
 impl fmt::Display for Identity {
@@ -310,7 +323,8 @@ pub enum Landing {
     // because nothing here carries the chunk's offset and so nothing can tell a chunk
     // that starts the new stream from one in the middle of it (snapshot.rs:1018-1027).
     Restarted {
-        /// The staging directory, started over and holding nothing.
+        /// The staging directory, which the node empties: here, or where the next assembly in
+        /// it begins, if that fails ([`Snapshots::begins`]).
         dir: PathBuf,
         /// What the assembly has staged now: none of it. The sender's next chunk is
         /// the new stream's first byte.
@@ -456,6 +470,22 @@ pub struct Streams {
     pub adoptions: usize,
 }
 
+impl Landing {
+    /// The directory that the chunk is to be staged into, where it is to be staged at all.
+    // D-NNN: an assembly begins with an empty directory.
+    #[must_use]
+    pub fn stages_into(&self) -> Option<&Path> {
+        match self {
+            Self::Staged { dir, .. } => Some(dir),
+            Self::Complete(install) => Some(&install.source),
+            Self::Restarted { .. }
+            | Self::Waiting { .. }
+            | Self::NotHosted
+            | Self::Installed { .. } => None,
+        }
+    }
+}
+
 /// One assembly: one (range, sender)'s staging directory and what it holds.
 ///
 /// `from` and `at` are `None` until the first chunk lands, so that chunk is a stream
@@ -468,11 +498,25 @@ pub struct Streams {
 struct Assembly {
     from: Option<ServerId>,
     at: Option<Identity>,
+    /// The term of the last chunk that came for this slot: the term of the leader that holds
+    /// it. It outlives a start-over, since the leader keeps the slot then with nothing staged.
+    // D-NNN: a slot remembers the term of its leader.
+    term: Option<Term>,
     staged: usize,
     /// The identity this assembly has already completed an install for, until the
     /// node [`finish`](Snapshots::finish)es it. A last chunk whose answer was lost is
     /// resent (RAFT.md:200-202), and the resend must not install a second time.
     complete: Option<Identity>,
+}
+
+impl Assembly {
+    /// Back to where no chunk has landed, in the slot of the same leader.
+    fn start_over(&mut self) {
+        *self = Self {
+            term: self.term,
+            ..Self::default()
+        };
+    }
 }
 
 /// One stream being sent to one follower of one range.
@@ -765,10 +809,15 @@ impl Snapshots {
         staging_name(range, self.me)
     }
 
-    /// Whether a stream to this (range, follower) is running, at this identity.
+    /// Whether a stream to this (range, follower) is running at this identity, of this
+    /// take or of another: a stream stays with the take it opened (D-043), and a newer take
+    /// at its index is no reason for a second stream beside it (PROPOSED D-086, D-NNN).
     #[must_use]
     pub fn is_streaming(&self, range: RangeId, to: ServerId, at: Identity) -> bool {
-        self.sending.get(&(range, to)).is_some_and(|s| s.at == at)
+        self.sending.get(&(range, to)).is_some_and(|running| {
+            let take = at.take;
+            Identity { take, ..running.at } == at
+        })
     }
 
     /// Ends the stream to this (range, follower).
@@ -881,6 +930,7 @@ impl Snapshots {
             .variants
             .contains(NodeVariant::InstallsADuplicateLastChunk);
         let assembly = self.receiving.get_mut(&key).expect("admitted");
+        assembly.term = Some(at.term);
         let fresh = assembly.at.is_none();
         let restarted = !fresh && (assembly.from != Some(from) || assembly.at != Some(at));
         if !restarted && assembly.complete == Some(at) && !installs_duplicates {
@@ -905,7 +955,7 @@ impl Snapshots {
             // included: the sender is asked for the stream from its first byte, and
             // the assembly is as it was before any chunk landed. Keeping the chunk
             // would need its offset, which nothing here carries.
-            *assembly = Assembly::default();
+            assembly.start_over();
         } else {
             assembly.staged = if restarted {
                 bytes
@@ -961,6 +1011,36 @@ impl Snapshots {
             }));
         }
         Landing::Staged { dir, staged }
+    }
+
+    /// Whether the next chunk of (range, `from`) begins an assembly: this task has staged
+    /// nothing of the stream. What lies in [`staging`](Self::staging) then is of a stream that
+    /// the task no longer holds, and nobody can say of which: a restart of the node forgets the
+    /// streams and leaves their files. So the node empties the directory before it stages the
+    /// chunk, unless it knows that nothing lies there.
+    // D-NNN: an assembly begins with an empty directory.
+    #[must_use]
+    pub fn begins(&self, range: RangeId, from: ServerId) -> bool {
+        self.receiving
+            .get(&self.key(range, from))
+            .is_none_or(|assembly| assembly.at.is_none())
+    }
+
+    /// What the assembly of (range, `from`) is of.
+    #[cfg(test)]
+    pub(crate) fn assembling(&self, range: RangeId, from: ServerId) -> Option<Identity> {
+        let held = self.receiving.get(&self.key(range, from));
+        held.and_then(|assembly| assembly.at)
+    }
+
+    /// Puts the assembly of (range, `from`) back to where no chunk has landed, in the slot
+    /// that it has: the chunk that was to begin it was not staged.
+    // D-NNN: an assembly begins with an empty directory.
+    pub(crate) fn not_begun(&mut self, range: RangeId, from: ServerId) {
+        let key = self.key(range, from);
+        if let Some(assembly) = self.receiving.get_mut(&key) {
+            assembly.start_over();
+        }
     }
 
     /// Ends the assembly for this (range, sender) — its install switched, or its
@@ -1095,13 +1175,22 @@ impl Snapshots {
     /// The assembly of `key`'s range whose identity a chunk at `at` supersedes: one
     /// held by another sender at a strictly lower term. `None` when there is no such
     /// assembly, which is every case where the cap is doing its job.
+    ///
+    /// An assembly that started over has nothing staged and holds its slot all the same, so
+    /// the term is the slot's. The node of before asked what was staged: such a slot gave way
+    /// to nobody, and a leader that was gone held it for good.
+    // D-NNN: a slot remembers the term of its leader.
     fn superseded(&self, key: (RangeId, ServerId), at: Identity) -> Option<(RangeId, ServerId)> {
+        let as_before = self.variants.contains(NodeVariant::StreamOfNoTake);
         self.receiving
             .iter()
             .find(|((range, from), assembly)| {
-                *range == key.0
-                    && *from != key.1
-                    && assembly.at.is_some_and(|held| held.term < at.term)
+                let term = if as_before {
+                    assembly.at.map(|staged| staged.term)
+                } else {
+                    assembly.term
+                };
+                *range == key.0 && *from != key.1 && term.is_some_and(|held| held < at.term)
             })
             .map(|(held, _)| *held)
     }
@@ -1136,16 +1225,333 @@ mod tests {
         term: 4,
         last_index: 9,
         last_term: 3,
+        take: 0,
     };
     const LATER: Identity = Identity {
         term: 5,
         last_index: 12,
         last_term: 5,
+        take: 0,
     };
 
     /// The node these checks run on: not one of the peers it streams to or from, so a
     /// name built from the node's own id is never a follower's by accident.
     const ME: ServerId = ServerId(9);
+
+    /// The third review's walk: every state that the slots can come to, for two ranges, three
+    /// terms, two takes and a cap of 1 or 2, by any order of chunks, refusals, ends, collections
+    /// and restarts. The chunks go through what `Task::chunk` does around the planner.
+    #[test]
+    fn probe_every_state_of_the_slots() {
+        /// Who leads the range at the term. The leader of the first term leads again at the
+        /// third. At the fourth one leads of whom the walk itself hears nothing.
+        fn leader(range: RangeId, term: Term) -> ServerId {
+            match (range.get(), term) {
+                (1, 1 | 3) | (2, 2) => S1,
+                (1, 2) | (2, 1 | 3) => S2,
+                _ => S3,
+            }
+        }
+        fn copy(p: &Snapshots) -> Snapshots {
+            Snapshots {
+                engine_dir: p.engine_dir.clone(),
+                me: p.me,
+                cap: p.cap,
+                variants: p.variants,
+                cores: p.cores,
+                hosted: p.hosted.clone(),
+                sending: p.sending.clone(),
+                receiving: p.receiving.clone(),
+                waiting: p.waiting.clone(),
+                installed: BTreeMap::new(),
+                meters: Streams::default(),
+            }
+        }
+        /// The term of the last chunk that got each slot, kept by the walk and not by the planner.
+        type Terms = BTreeMap<(RangeId, ServerId), Term>;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Kind {
+            First,
+            FirstNotEmptied,
+            Middle,
+            Whole,
+            LastFromTheMiddle,
+            Last,
+        }
+        /// As `Task::chunk` has it: what refuses the beginning puts the assembly back.
+        fn chunk(p: &mut Snapshots, range: RangeId, at: Identity, kind: Kind) -> (Landing, bool) {
+            let from = leader(range, at.term);
+            let begins = p.begins(range, from);
+            let done = matches!(kind, Kind::Whole | Kind::LastFromTheMiddle | Kind::Last);
+            let landing = p.on_chunk(range, from, at, 0, done);
+            let whole = matches!(kind, Kind::First | Kind::Whole | Kind::Last);
+            let refused = begins && landing.stages_into().is_some() && !whole;
+            if refused {
+                p.not_begun(range, from);
+            }
+            (landing, refused)
+        }
+        fn heard(p: &Snapshots, was: &Terms, now: Option<((RangeId, ServerId), Term)>) -> Terms {
+            let mut terms = was.clone();
+            terms.extend(now);
+            terms.retain(|key, _| p.receiving.contains_key(key));
+            terms
+        }
+        fn state(p: &Snapshots, terms: &Terms) -> String {
+            format!("{:?} {:?} {terms:?}", p.receiving, p.waiting)
+        }
+        let ranges = [R1, R2];
+        let anew = |cap| {
+            let mut p = Snapshots::new("/n1", ME, cap, NodeVariants::correct());
+            for range in ranges {
+                p.host(range, spans(range));
+            }
+            p
+        };
+        let named = |term, take| Identity {
+            term,
+            take,
+            last_index: 9,
+            last_term: 1,
+        };
+        for cap in [1, 2] {
+            let mut known = std::collections::BTreeSet::new();
+            let mut next = VecDeque::from([(anew(cap), Terms::new())]);
+            known.insert(state(&next[0].0, &next[0].1));
+            let (mut steps, mut asked, mut displaced, mut bare) = (0u64, 0u64, 0u64, 0u64);
+            let (mut wrong, mut ends) = (Vec::new(), [0usize; 3]);
+            while let Some((p, terms)) = next.pop_front() {
+                let here = state(&p, &terms);
+                // What each slot says of itself.
+                for (key, assembly) in &p.receiving {
+                    let staged = assembly.at.map(|at| at.term);
+                    if assembly.term != terms.get(key).copied()
+                        || staged.is_some_and(|term| Some(term) != assembly.term)
+                    {
+                        wrong.push(format!(
+                            "{key:?} has not the term of its last chunk: {here}"
+                        ));
+                    }
+                }
+                // Whoever leads a range at a term: which slot does the first chunk get?
+                for range in ranges {
+                    for term in 1..=4 {
+                        let from = leader(range, term);
+                        let mut q = copy(&p);
+                        let had = q.receiving.contains_key(&(range, from));
+                        let (landing, _) = chunk(&mut q, range, named(term, 1), Kind::First);
+                        let waits = matches!(landing, Landing::Waiting { .. });
+                        let older: Vec<_> = terms
+                            .iter()
+                            .filter(|((r, s), held)| *r == range && *s != from && **held < term)
+                            .map(|(key, _)| *key)
+                            .collect();
+                        let gone: Vec<_> = p
+                            .receiving
+                            .keys()
+                            .filter(|k| !q.receiving.contains_key(*k))
+                            .collect();
+                        let full = p.receiving.len() == cap;
+                        asked += 1;
+                        if gone.len() == 1 {
+                            displaced += 1;
+                            bare += u64::from(p.receiving[gone[0]].at.is_none());
+                        }
+                        let right = if had || !full {
+                            !waits && gone.is_empty()
+                        } else if older.is_empty() {
+                            waits && gone.is_empty()
+                        } else {
+                            !waits && gone.len() == 1 && older.contains(gone[0])
+                        };
+                        if !right {
+                            wrong.push(format!(
+                                "{range} at term {term}: {landing:?}, gone {gone:?}, in {here}"
+                            ));
+                        }
+                    }
+                }
+                // Only the newest leaders send from now on, of both ranges or of one.
+                let streams = [&ranges[..], &ranges[..1], &ranges[1..]];
+                for (which, streamed) in streams.into_iter().enumerate() {
+                    let mut q = copy(&p);
+                    let mut open: Vec<(RangeId, bool)> =
+                        streamed.iter().map(|range| (*range, false)).collect();
+                    for _ in 0..8 {
+                        for (range, begun) in &mut open {
+                            let kind = if *begun { Kind::Last } else { Kind::First };
+                            match chunk(&mut q, *range, named(4, 1), kind).0 {
+                                Landing::Staged { .. } => *begun = true,
+                                Landing::Complete(_) => {
+                                    q.finish(*range, S3);
+                                    *range = RangeId(0);
+                                }
+                                _ => *begun = false,
+                            }
+                        }
+                        open.retain(|(range, _)| *range != RangeId(0));
+                    }
+                    if open.is_empty() {
+                        ends[which] += 1;
+                    } else if streamed.len() == 2 {
+                        wrong.push(format!(
+                            "both newest leaders stream, and {open:?} stay: {here}"
+                        ));
+                    }
+                }
+                if wrong.len() > 20 {
+                    break;
+                }
+                let mut reached = Vec::new();
+                for range in ranges {
+                    for (term, take) in [(1, 1), (1, 2), (2, 1), (2, 2), (3, 1), (3, 2)] {
+                        for kind in [
+                            Kind::First,
+                            Kind::FirstNotEmptied,
+                            Kind::Middle,
+                            Kind::Whole,
+                            Kind::LastFromTheMiddle,
+                            Kind::Last,
+                        ] {
+                            let mut q = copy(&p);
+                            let (landing, _) = chunk(&mut q, range, named(term, take), kind);
+                            let waits = matches!(landing, Landing::Waiting { .. });
+                            let key = (range, leader(range, term));
+                            let now = (!waits).then_some((key, term));
+                            let terms = heard(&q, &terms, now);
+                            reached.push((q, terms));
+                        }
+                    }
+                    let mut q = copy(&p);
+                    q.forget(range);
+                    q.host(range, spans(range));
+                    let after = heard(&q, &terms, None);
+                    reached.push((q, after));
+                    for from in [S1, S2] {
+                        let mut q = copy(&p);
+                        q.finish(range, from);
+                        let after = heard(&q, &terms, None);
+                        reached.push((q, after));
+                    }
+                }
+                reached.push((anew(cap), Terms::new()));
+                steps += reached.len() as u64;
+                for (q, terms) in reached {
+                    if known.insert(state(&q, &terms)) {
+                        next.push_back((q, terms));
+                    }
+                }
+            }
+            println!(
+                "PROBE| cap {cap}: {} states, {steps} steps, {asked} first chunks asked, {displaced} \
+                 took a slot ({bare} of one with nothing staged); both newest leaders came to the \
+                 end from {} states, r1's alone from {}, r2's alone from {}; {} wrong",
+                known.len(),
+                ends[0],
+                ends[1],
+                ends[2],
+                wrong.len()
+            );
+            for what in wrong.iter().take(4) {
+                println!("PROBE| wrong: {what}");
+            }
+            assert!(wrong.is_empty(), "a slot is not as the rule says");
+            assert!(bare > 0, "no slot with nothing staged was asked for");
+        }
+    }
+
+    /// The planner as found is main's planner: the same drawn calls, the same answers. The one as
+    /// it stands is not, so the comparison can see the rule.
+    #[test]
+    fn probe_the_planner_as_found_is_mains() {
+        use crate::snapshot_of_main as main;
+        let as_found = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
+        for (which, variants) in [
+            ("as found", as_found),
+            ("as it stands", NodeVariants::correct()),
+        ] {
+            let started = std::time::Instant::now();
+            let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut below = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 11) % n
+            };
+            let (mut cases, mut steps, mut differ, mut said) = (0u64, 0u64, 0u64, Vec::new());
+            let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+            while started.elapsed() < std::time::Duration::from_secs(60) {
+                cases += 1;
+                let cap = 1 + usize::try_from(below(3)).expect("small");
+                let mut new = Snapshots::new("/n1", ME, cap, variants);
+                let mut old = main::Snapshots::new("/n1", ME, cap, NodeVariants::correct());
+                for range in 1..=3 {
+                    new.host(RangeId(range), spans(RangeId(range)));
+                    old.host(RangeId(range), spans(RangeId(range)));
+                }
+                for step in 0..80 {
+                    steps += 1;
+                    let (range, from) = (RangeId(1 + below(3)), ServerId(1 + below(3)));
+                    let (ours, theirs) = match below(20) {
+                        0..=16 => {
+                            let (term, last_index) = (1 + below(4), 9 + below(2));
+                            let bytes = usize::try_from(below(3)).expect("small");
+                            let done = below(6) == 0;
+                            let at = Identity {
+                                term,
+                                last_index,
+                                last_term: 1,
+                                take: 0,
+                            };
+                            let was = main::Identity {
+                                term,
+                                last_index,
+                                last_term: 1,
+                            };
+                            let ours = new.on_chunk(range, from, at, bytes, done);
+                            let theirs = old.on_chunk(range, from, was, bytes, done);
+                            let ours = format!("{ours:?}").replace(", take: 0", "");
+                            (ours, format!("{theirs:?}"))
+                        }
+                        17 | 18 => {
+                            let ours = new.finish(range, from);
+                            (
+                                format!("{ours:?}"),
+                                format!("{:?}", old.finish(range, from)),
+                            )
+                        }
+                        _ => {
+                            new.forget(range);
+                            old.forget(range);
+                            new.host(range, spans(range));
+                            old.host(range, spans(range));
+                            (String::new(), String::new())
+                        }
+                    };
+                    let kind = ours.split([' ', '(', '{']).next().unwrap_or_default();
+                    *kinds.entry(kind.to_owned()).or_default() += 1;
+                    let same = ours == theirs
+                        && format!("{:?}", new.meters()) == format!("{:?}", old.meters())
+                        && format!("{new:?}").replace(&format!("{:?}", new.variants), "")
+                            == format!("{old:?}")
+                                .replace(&format!("{:?}", NodeVariants::correct()), "");
+                    if !same {
+                        differ += 1;
+                        if said.len() < 3 {
+                            said.push(format!(
+                                "case {cases}, step {step}: {ours}, and on main {theirs}"
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+            println!(
+                "PROBE| {which}: {cases} cases, {steps} steps, {differ} cases differ; {kinds:?}; {said:?}"
+            );
+            assert_eq!(differ == 0, which == "as found", "{which}");
+        }
+    }
 
     fn task(variants: NodeVariants) -> Snapshots {
         let mut task = Snapshots::new("/n1", ME, 4, variants);
@@ -1534,6 +1940,13 @@ mod tests {
         // And it is only running where one is: not at another identity, not to a
         // follower nothing was started to, and not after the stream ends.
         assert!(!correct.is_streaming(R1, S3, LATER), "another identity");
+        // D-NNN: a stream stays with the take it opened, and a newer take of its snapshot is
+        // no reason for a second stream beside it.
+        let anew = Identity { take: 1, ..AT };
+        assert!(
+            correct.is_streaming(R1, S3, anew),
+            "the snapshot taken anew"
+        );
         assert!(!correct.is_streaming(R2, S3, AT), "no stream to R2's S3");
         correct.sent(R1, S3);
         assert!(!correct.is_streaming(R1, S3, AT), "the stream ended");

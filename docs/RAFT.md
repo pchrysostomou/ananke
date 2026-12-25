@@ -345,15 +345,20 @@ that take, once it has led for two minimum election timeouts (D-030); a follower
 needs a snapshot before one exists gets one taken on demand.
 
 `InstallSnapshot` streams the checkpoint's files in order, in chunks of
-`snapshot_chunk` bytes, each chunk naming the file, its offset and the total, with one
-chunk outstanding per stream (D-030). The receiver's acknowledgement names the next
+`snapshot_chunk` bytes, each chunk naming the take, the file, its offset and the total,
+with one chunk outstanding per stream (D-030, D-NNN). The receiver's acknowledgement names the next
 byte it wants, and a chunk unanswered for half a minimum election timeout is resent
 from there, so a resend after loss resumes from the last acknowledged offset of the
 last file rather than from zero. Eight resends give the stream up; a receiver that asks
 to start over has the stream restarted from its first byte, twice, and at the third
 such ask the leader counts the checkpoint as unusable. A stream's identity is its
-sender, the leader's term and the snapshot's last index and term, and a change of any
-of them, a new leader's stream included, starts the receiver's staging over (D-030). The
+sender, the leader's term, the snapshot's last index and term, and the number of the
+take. A change of any of them, a new leader's stream included, starts the receiver's
+staging over (D-030, D-NNN). The take belongs to it because two takes at one index and
+term can hold different files, and one name can stand for two contents. Each answer names
+the take of its chunk. The leader takes nothing from an answer to another take, but for
+`Installed`, which is true whichever take brought the state. A file of 2^40 bytes or more
+is not streamed, since no chunk can name its size (D-NNN). The
 one-group receiver holds one stream and abandons it for a chunk of another identity; the
 node holds one assembly per (range, sender), under a per-node cap on what is assembled at
 once, so a chunk that is not an assembly's own never disturbs it and the streams over the
@@ -435,7 +440,9 @@ staged bytes.
 live install into the running engine (D-066), because ending an incarnation and
 reopening the engine would restart every range on it: the completed stream's staged
 directory is opened as a span source — which is also the check that it is whole, so one
-left short by a crash is refused there and the stream restarts — and the range's two key
+left short by a crash is refused there and the stream restarts (an assembly begins
+in an empty directory: the node empties it in front of the first chunk, since a restart
+forgets whose files lie there, D-NNN) — and the range's two key
 intervals and its repair go into the engine in **one** manifest switch, with the engine
 left open and the node's other ranges untouched. The repair is the same list, built by
 the same function, with no log tombstones because no log key was streamed. The node
@@ -1204,7 +1211,7 @@ a hundred seeds, that the sweep reached the state its wedge is built on (D-042).
 test prints its catch rate. A variant the sweep does not catch is a hole in the sweep,
 not a variant to delete.
 
-The table's thirty-three rows are `Variant::BUGS` (D-053). Two rules have no variant of their
+The table's thirty-four rows are `Variant::BUGS` (D-053). Two rules have no variant of their
 own. The term and the vote durable before a vote is answered is `SendBeforePersist`'s
 rule, since that variant sends every message of a step, a vote's answer included, before
 the step's persist. The applied index written in the batch of its entry's writes (§3) has
@@ -1247,6 +1254,7 @@ no known-buggy variant: its crash test,
 | `SilentServerKeepsItsLeader` | §1: a server that may not stand forgets its leader when its timer runs out (D-213); the variant keeps the name and refuses its vote for one more minimum timeout, which is the core as built before | the worlds: a server names a leader that it has not heard for two maximum election timeouts, on every seed. The election that waits for its vote is late: a live world without a leader in ten of them, in 14 worlds on 14 of 1 000 seeds, which is asserted from the thousand-seed tier (D-061) | an election that needs the votes of servers that may not stand, after the leader that they heard is gone |
 | `LateTicksAfterMessages` | §1: an append of the core's own term or of a later one waits for the ticks of a late loop (D-215); the variant's loop draws by lot which goes first, both servers as built before. It is a rule of the two loops, and the core ignores the variant | promises are kept (§2), and linearizability: a follower votes within a promise that counted old ticks, and a read by the old leader's lease misses a write. Where the follower stood still, 420 and 347 of 1 000 seeds on one group, and 502 and 334 on the node. Where its disk was slow, 404 and 187 on one group. The node's loop does not wait for its disk | a follower that is late for 80 to 90 ms while a heartbeat waits for it, and the leader cut off with a reading client once it has the answer: `lease::late_voter` |
 | `AnswerToAnEarlierTermCounts` | §1: a leader takes nothing from an answer to an append of an earlier term (D-215); the variant takes it for an answer to its present office, the core as built before | linearizability: the lease lasts about as long as the leader's last process was up, and a read by it misses a write, on 866 of 1 000 seeds on one group and on 876 on the node; and a new group commits nothing, on every seed of both | a leader whose process and clock start again while a heartbeat is under way, and which is cut off with a reading client once it has that heartbeat's answer: `lease::earlier_office`. A new group with one server down, whose first append comes when its leader leads for the second time: `lease::late_first_append` |
+| `StreamOfNoTake` | §1: a snapshot stream is known by its take as well (D-NNN); the variant's chunks and answers name no take, both servers as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: a follower that holds a part of an older take installs a store without its user keys, or asks for a file that is gone for ever. The sweeps do not see it: 0 of 10,000 seeds of the one-group sweep met the endless stream, and seed 21 does where servers stand still for up to 400 ms | two takes at one index and term with a flush or a compaction between them, and a follower that holds a part of the first |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's
