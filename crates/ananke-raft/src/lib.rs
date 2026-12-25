@@ -13,7 +13,8 @@
 //! share the servers' socket. [`invariants`] are the four log properties of Figure 3
 //! and three folds of the rules behind them, over trace events. [`node`] runs a core
 //! under the `Environment` as the `raft`, `net` and `apply` tasks, joined by
-//! [`queue`]s; the sweep and the linearizability checker live in `sim/`.
+//! [`queue`]s, and [`ticker`] says when such a server steps its ticks; the sweep and the
+//! linearizability checker live in `sim/`.
 //!
 //! # Fault-model tests
 //!
@@ -31,6 +32,7 @@ pub mod node;
 pub mod queue;
 pub mod snapshot;
 pub mod store;
+pub mod ticker;
 pub mod types;
 
 pub use apply::{Command, Outcome};
@@ -39,3 +41,14 @@ pub use message::{Frame, Message};
 pub use node::{NodeConfig, run};
 pub use store::{LostState, RaftStore};
 pub use types::{Configuration, Entry, Index, Payload, ServerId, Term};
+
+/// Trial only.
+pub mod revs {
+    /// The plant.
+    pub static PLANT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Which.
+    #[must_use]
+    pub fn plant() -> u64 {
+        PLANT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
