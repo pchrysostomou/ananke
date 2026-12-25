@@ -1615,9 +1615,11 @@ when its consequence lands.
     install of the range, says nothing. An install read back at an applied index past the
     snapshot may differ. Such an install, and one whose take was never read back, is counted
     and not judged. A key that the node reads in the part of the range's span that the
-    install gave up is a violation as well, unless the last entry of that node that names it is
-    another range's and was applied since the switch was numbered: a replica that its log
-    brought back after a lost store is held to no span. Asked at the run's end. Cheap.
+    install gave up is a violation as well if the switch left it, which the number of its
+    write says. One written since the switch was numbered is a violation if an entry of the
+    range named it later than that, or if no entry of another range on that node has named it
+    since. Otherwise it is that range's: a replica that its log brought back after a lost
+    store is held to no span. Asked at the run's end. Cheap.
 
 **The re-add window: a named sweep assertion, the "wrong if" of Q26.** A replica is
 (range, node) and `ServerId` stays the node (Q26), so a range collected from a node and

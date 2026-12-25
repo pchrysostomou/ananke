@@ -1619,6 +1619,132 @@ fn asked_through_a_collection(
     (answers, told)
 }
 
+/// The files in server 1's checkpoints of X, by their paths under its directory.
+async fn checkpoints_of_x(env: SimEnv) -> Vec<PathBuf> {
+    let (fs, base) = (env.fs(), Path::new("/n1"));
+    let mut files = Vec::new();
+    for name in fs.read_dir(base).await.expect("the node's directory") {
+        let version = name.to_str().and_then(crate::snapshot::parse_version);
+        if version.is_some_and(|(range, _, _)| range == X) {
+            let held = fs.read_dir(&base.join(&name)).await.expect("a checkpoint");
+            files.extend(held.iter().map(|file| name.join(file)));
+        }
+    }
+    files
+}
+
+/// A crash right behind the switch that deletes a collected replica leaves the checkpoint of the
+/// replica's last take, a copy of all that the range held, on a node that has left the range. The
+/// next start empties it. Nothing else would: a range empties its old checkpoints behind a take of
+/// its own, and it takes none on a node that has no replica of it.
+///
+/// The first run is the whole node's, which makes the replicas. In the second the replica takes a
+/// checkpoint and is collected, by the node's own tasks. The third is the whole node's again.
+// D-166
+#[test]
+fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
+    let config = || ServerConfig {
+        id: ServerId(1),
+        listen: at(1),
+        servers: [1, 2, 3].map(|id| (ServerId(id), at(id))).to_vec(),
+        ranges: [(X, "k0", "k9"), (RangeId(X.get() + 1), "k9", "m0")]
+            .map(|(id, start, end)| Range {
+                id,
+                start: Bytes::from_static(start.as_bytes()),
+                end: Bytes::from_static(end.as_bytes()),
+            })
+            .to_vec(),
+        bootstrap: servers(&[1, 2, 3]),
+        raft: RaftConfig::default(),
+        engine: EngineConfig::new(PathBuf::from("/n1")),
+        inbox_bytes: 1 << 20,
+        snapshot_cap: 4,
+        id_block: 8,
+        refill_at: 2,
+        node: NodeVariants::correct(),
+        range_variants: RangeVariants::correct(),
+    };
+    let mut sim_config = SimConfig::new(7);
+    sim_config.fs.latency_min = Duration::from_millis(1);
+    sim_config.fs.latency_max = Duration::from_millis(2);
+    let mut sim = Sim::new(sim_config);
+    let node = sim.add_node();
+    let runs = |sim: &mut Sim| {
+        let env = sim.env(node);
+        env.clone().spawn("node", async move {
+            run(env, config()).await.expect("the node runs");
+        });
+        sim.run_for(Duration::from_secs(5));
+    };
+    let held = |sim: &mut Sim| {
+        let (env, found) = (sim.env(node), Arc::new(Mutex::new(None)));
+        env.clone().spawn("lists", {
+            let found = found.clone();
+            async move { *lock(&found) = Some(checkpoints_of_x(env).await) }
+        });
+        sim.run_for(Duration::from_secs(1));
+        let files = lock(&found).take();
+        files.expect("the directory is read")
+    };
+    runs(&mut sim);
+    sim.crash(node);
+    sim.restart(node);
+
+    let env = sim.env(node);
+    env.clone().spawn("collects", async move {
+        let prefix = KeyPrefix::group(X.get());
+        let opened = EngineConfig::new(PathBuf::from("/n1"));
+        let opened = RaftStore::open_dir(env.clone(), opened, prefix.clone()).await;
+        let (store, _) = opened.expect("the store opens");
+        let own = store.engine().get(&prefix.descriptor_key()).await;
+        let own = own.expect("a read").expect("X's replica is there");
+        let own = RangeDescriptor::decode(own).expect("a descriptor");
+        let put = Command::Put {
+            key: Bytes::from_static(b"k1"),
+            value: Bytes::from_static(b"1"),
+        };
+        let entry = Entry {
+            term: 1,
+            index: store.applied() + 1,
+            payload: Payload::Command(put.encode()),
+        };
+        let local = Queue::new();
+        let (mut host, applier) = server_over(&env, 1, &own, store, &local).await;
+        for work in [ApplyWork::Entries(vec![entry]), ApplyWork::Take] {
+            applier.run(ApplyJob { range: X, work }).await;
+        }
+        let proof = silent(&env, &mut host);
+        host.snaps.push(SnapJob::Collect(proof));
+        snapshot_task(&env, &host, &local).run().await;
+    });
+    let removed = |record: &TraceRecord| matches!(record.event, TraceEvent::RangeRemoved { .. });
+    for _ in 0..20_000 {
+        if sim.trace().iter().any(removed) {
+            break;
+        }
+        sim.run_for(Duration::from_micros(50));
+    }
+    assert!(sim.trace().iter().any(removed), "a collection");
+    sim.crash(node);
+    sim.restart(node);
+
+    let left = held(&mut sim);
+    assert!(!left.is_empty(), "the crash leaves the checkpoint's files");
+    let started = sim.trace().len();
+    runs(&mut sim);
+    let departed = |record: &TraceRecord| {
+        matches!(&record.event, TraceEvent::RangesRestated { departed, .. }
+            if departed.iter().any(|(range, _)| *range == X.get()))
+    };
+    let trace = sim.trace();
+    assert!(
+        trace[started..].iter().any(departed),
+        "a node that left X starts"
+    );
+    println!("the crash left {left:?}");
+    assert_eq!(held(&mut sim), Vec::<PathBuf>::new());
+}
+
 /// A run's collection reads are numbered from the nonce the run drew, which its start states:
 /// the first carries the number after it. So a leader's answer says which run of its asker it
 /// was given to. Servers 2 and 3 never start, so X's replica hears no leader in either run and
