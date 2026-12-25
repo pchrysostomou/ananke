@@ -1177,10 +1177,11 @@ const NO_WRITE_COMPLETED: &str = "no client write completed";
 const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client write";
 
 /// A seed for each arm of the write bound under `ClientIgnoresMismatch`: on the first no write
-/// completes after the heal, and on the second the first one completes 2.15 s after it.
+/// completes after the heal, and on the second the first one completes 2.11 s after it.
 // D-221
+// D-NNN: the second was seed 257.
 const UNWRITTEN_PINNED: u64 = 868;
-const LATE_PINNED: u64 = 257;
+const LATE_PINNED: u64 = 925;
 
 /// §10's second catch of `ClientIgnoresMismatch`, "the liveness bound a client that never
 /// converges": the write bound read on the uniform seeds, each run taken to its end since check
@@ -1190,12 +1191,16 @@ const LATE_PINNED: u64 = 257;
 /// the heal, which the arm from each range's first call passes and only the reading from the heal
 /// says (D-113 §5).
 ///
-/// **Both are rarer now** (D-221). The first thousand seeds have 1 with no write and 5 late, and
-/// seeds 0 to 2999 have 5 and 10 of 1,500 uniform ones. D-195 is what made them rarer. With its
+/// **Both are rarer now** (D-221). The first thousand seeds have 3 with no write and 4 late, and
+/// seeds 0 to 2999 have 7 and 9 of 1,500 uniform ones (D-NNN; 1 and 5, and 5 and 10 before it). D-195 is what made them rarer. With its
 /// answers and all that came after taken out, the first thousand have 17 and 6, and with the answers
 /// back they have 3 and 1. At these rates a thousand seeds miss the first arm about one time in
-/// five, and both about one time in 150. So one seed is pinned for each arm at every tier
+/// ten, and both about one time in 200. So one seed is pinned for each arm at every tier
 /// ([`UNWRITTEN_PINNED`], [`LATE_PINNED`]), and over the thousand the two are asserted together.
+///
+/// **D-NNN moved seed 257**, the second pin before 925: a node that restarts empties the staging directory that it
+/// finds before the next stream begins in it, so it answers that stream's first chunk later.
+/// It trips the bound no longer, which is asserted.
 // D-113: §10's second catch, and the reading from the heal on a variant.
 // D-221: a pin for each arm, and the two together over the thousand.
 #[test]
@@ -1234,6 +1239,12 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
         );
         println!("shard: ClientIgnoresMismatch on seed {seed}: {why:?}");
     }
+    // D-NNN: the pin of the second arm before seed 925.
+    assert_eq!(
+        bound(257),
+        (true, None),
+        "seed 257 trips the write bound again: re-audit the pin (CLAUDE.md)"
+    );
     let found = sweep(run, bound);
     let uniform = found.iter().filter(|f| f.0).count();
     let caught: Vec<&String> = found.iter().filter_map(|f| f.1.as_ref()).collect();
@@ -2362,7 +2373,7 @@ fn pinned_of(
 /// absent from the correct node's run ([`moved_by_d195`]). What later decisions changed is off
 /// as well: [`node_as_found`] for the node, [`raft_as_found`] for the cores that such a run
 /// takes, and [`ranges_as_found`] for its range set.
-// D-195, D-212, D-213, D-215, D-217, D-219, D-220
+// D-195, D-212, D-213, D-215, D-217, D-219, D-220, D-NNN
 fn as_found(node: NodeVariants) -> NodeVariants {
     node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }

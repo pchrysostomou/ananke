@@ -2375,8 +2375,9 @@ and its Phase 2 variants, and never names a descriptor or a span.
     (snapshot.rs:193-228). With one engine per node, two ranges' takes at one index
     collide, one range's sweep deletes other ranges' checkpoints, and §4's re-seeds
     toward one node restart each other. Staging, versions and the sweep need keying by
-    range; the receiver needs one assembly per (range, sender), under a cap (Q14); and
-    §5's `Overlaps` answer is new.
+    range; the receiver needs one assembly per (range, sender), under a cap (Q14); a
+    stream is known by its take as well, since two takes of a range at one index can cut
+    their tables at different keys (D-NNN); and §5's `Overlaps` answer is new.
 15. *A read served at one version.* The core traces `RaftRead` when it confirms a read
     (core.rs:1175, 1202), holding neither the key, which stays in the server's `reads`,
     nor the applied index the read is served at; the server then serves from the

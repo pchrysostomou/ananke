@@ -7091,6 +7091,7 @@ mod tests {
                         term: 2,
                         last_index: 30,
                         last_term: 2,
+                        take: 0,
                     };
                     let switched = host.installed(
                         R2,
@@ -7156,6 +7157,7 @@ mod tests {
                             term: 2,
                             last_index: 30,
                             last_term: 2,
+                            take: 0,
                         },
                         config: Box::new(config.clone()),
                         descriptor: descriptor.clone(),
@@ -7330,6 +7332,7 @@ mod tests {
                                 term: 2,
                                 last_index: 30,
                                 last_term: 2,
+                                take: 0,
                             },
                             config: Box::new(Configuration::of(&host.initial)),
                             descriptor: Some(Box::new(narrow.clone())),
@@ -7386,6 +7389,7 @@ mod tests {
             term: 2,
             last_index: 30,
             last_term: 2,
+            take: 0,
         };
         for finish in [Finish::Restored, Finish::NoSpan, Finish::Abandoned] {
             let mut sim = Sim::new(SimConfig::new(7));
@@ -7663,6 +7667,7 @@ mod tests {
                     term: 2,
                     last_index: 30,
                     last_term: 2,
+                    take: 0,
                 };
                 for told in [false, true] {
                     let mut core = Raft::restore_compacted(

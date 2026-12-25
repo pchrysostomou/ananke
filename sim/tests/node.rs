@@ -114,7 +114,7 @@ fn buggy(seed: u64, variants: impl Into<Variants>) -> raft::Report {
 /// absent from the run on the node as it stands ([`moved_by_d195`]). What later decisions
 /// changed is off as well: [`node_as_found`] for the node, [`raft_as_found`] for the cores that
 /// such a run takes, and [`ranges_as_found`] for its range set.
-// D-195, D-212, D-213, D-215, D-217, D-219, D-220
+// D-195, D-212, D-213, D-215, D-217, D-219, D-220, D-NNN
 fn as_found(node: NodeVariants) -> NodeVariants {
     node_as_found(node).with(NodeVariant::UnheldLocalDropped)
 }
@@ -5125,14 +5125,20 @@ fn gets_its_right_half_through_its_placeholder(
 /// **D-209, D-210 and D-215 moved the correct half off the shape** (D-221). With either quiet no
 /// install is refused there beside a split's apply, which is asserted. So the correct half runs
 /// seed 522 as it was found, and two seeds as they are drawn, on the node as it stands, one for each
-/// order: on seed 8 node 3 refuses range 54's install before its split's apply makes the range, and
-/// on seed 568 node 2 refuses range 6's after it.
+/// order: seed 8 for a refusal before the split's apply, and seed 568, where node 2 refuses range 6's
+/// install after it.
+///
+/// **D-NNN turned the order on seed 8**: a node that restarts empties the staging directory that it
+/// finds before the next stream begins in it, so it answers that stream's first chunk later.
+/// Node 3 refuses range 54's install behind its split's apply now, which is asserted. On seed 47 node 2
+/// refuses range 46's install before its split's apply makes the range, the lowest of seeds 0 to 2999.
 // D-116
 // PROPOSED(D-127): re-pinned from seed 219, whose schedule D-127 moved.
 // D-195: run as found, until D-166.
 // D-166: on the node as it stands, with one quiet of the schedule cut short.
 // D-214: with the split's apply as built under the variant.
-// D-221: the correct half as found, and seeds 8 and 568 on the node as it stands.
+// D-221: the correct half as found, and a seed for each order on the node as it stands.
+// D-NNN: seeds 47 and 568, and seed 8 with its order turned.
 #[test]
 fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second() {
     let (seed, node, index, right) = (522u64, 1u32, 50u64, 14u64);
@@ -5351,7 +5357,7 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         );
     }
     // D-221: each order on the node as it stands, on the drawn schedule.
-    for (seed, node, right, after) in [(8, 3, 54, false), (568, 2, 6, true)] {
+    for (seed, node, right, after) in [(47, 2, 46, false), (8, 3, 54, true), (568, 2, 6, true)] {
         let (refused, at) = made_once_beside_a_refusal(&correct(seed), node, right, after);
         println!(
             "seed {seed}: the correct node {node} created {right} once, by the split at {at}, and \
@@ -7872,15 +7878,20 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 /// writes to `k3`, the liveness clause first. The pin is upgraded back to seed 8.
 ///
 /// **D-209, D-210 and D-215 moved both, and D-217 and D-219 one of them** (D-221). The pin runs both
-/// as they were found. On the node as it stands seed 204 has the second shape: range 4 split at
-/// `k5`, its left half wedged on `k4` while the right half completes writes to `k5`. Seed 20 has the
-/// first: range 5's `k6` and `k7`, which no split cut, and the read bound first. They are the lowest
-/// seeds with each. Seed 8 is wedged there too, on ranges that no split cut, so its shape is
-/// asserted absent, as are 12's and 76's.
+/// as they were found. On the node as it stands seed 20 has the first shape: range 5's `k6` and `k7`,
+/// which no split cut, and the read bound first. Seed 8's shape is asserted absent there, as are 12's
+/// and 76's. Seed 204 had the second.
+///
+/// **D-NNN moved seed 204**: a node that restarts empties the staging directory that it
+/// finds before the next stream begins in it, so it answers that stream's first chunk later.
+/// Its range 2 is wedged on `k0` and `k1` now, which no split cut, and that is asserted. Seed 52 has
+/// the second shape: range 3 split at `k3`, its left half wedged on `k2` while the right half completes
+/// writes to `k3`. It is the lowest of seeds 0 to 2999 with it, of 58.
 // PROPOSED(D-102): the exemption keeps the wedges the true end alone would excuse.
 // D-109: the split range's shape moved from seed 8 to seed 76.
 // PROPOSED(D-127): re-pinned from seeds 12 and 76, whose schedules D-127 moved.
-// D-221: seeds 204 and 8 as found, and seeds 20 and 204 on the node as it stands.
+// D-221: seeds 204 and 8 as found, and one seed for each shape on the node as it stands.
+// D-NNN: seeds 20 and 52, where the second was seed 204.
 #[test]
 fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse() {
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
@@ -7890,12 +7901,12 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
     };
     // Each shape as it was found, and on the node as it stands.
     let twelve = [as_found(204), buggy(20, Variant::SharedSnapshotDir)];
-    let seventy_six = [as_found(8), buggy(204, Variant::SharedSnapshotDir)];
+    let seventy_six = [as_found(8), buggy(52, Variant::SharedSnapshotDir)];
     for (report, keys, range) in [
         (&twelve[0], &["k0", "k1"][..], 2u64),
         (&twelve[1], &["k6", "k7"][..], 5),
         (&seventy_six[0], &["k2"][..], 3),
-        (&seventy_six[1], &["k4"][..], 4),
+        (&seventy_six[1], &["k2"][..], 3),
     ] {
         let seed = report.seed;
         assert!(report.uniform(), "seed {seed} is a uniform schedule");
@@ -7947,7 +7958,7 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
         );
     }
     // The second: the split, and the sibling that the starting map would have counted.
-    for (report, (range, at)) in seventy_six.iter().zip([(3u64, "k3"), (4, "k5")]) {
+    for (report, (range, at)) in seventy_six.iter().zip([(3u64, "k3"), (3, "k3")]) {
         let seed = report.seed;
         assert_eq!(
             splits_of(report, range),
@@ -7968,16 +7979,18 @@ fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_wo
             "seed {seed} fails first on something else: {violation}"
         );
     }
-    // D-221: seed 8 on the node as it stands: what is wedged there no split cut.
-    let eight = buggy(8, Variant::SharedSnapshotDir);
-    for key in keys_with_only_a_tail(&eight) {
-        let range = (eight.key_range)(&bytes::Bytes::from(key.clone().into_bytes()));
-        assert_eq!(
-            splits_of(&eight, range),
-            Vec::<String>::new(),
-            "seed 8 leaves {key} pending on a range that a split cut again: its shape may be back, \
-             so re-audit the pin (CLAUDE.md)"
-        );
+    // D-221, D-NNN: seeds 8 and 204 on the node as it stands: what is wedged there no split cut.
+    for seed in [8, 204] {
+        let now = buggy(seed, Variant::SharedSnapshotDir);
+        for key in keys_with_only_a_tail(&now) {
+            let range = (now.key_range)(&bytes::Bytes::from(key.clone().into_bytes()));
+            assert_eq!(
+                splits_of(&now, range),
+                Vec::<String>::new(),
+                "seed {seed} leaves {key} pending on a range that a split cut again: its shape may \
+                 be back, so re-audit the pin (CLAUDE.md)"
+            );
+        }
     }
     // Seeds 12 and 76 carried the two shapes until PROPOSED D-127 moved their schedules: on
     // neither does the variant leave a wedge the true end alone would excuse now.
@@ -8382,16 +8395,27 @@ fn older_table(report: &raft::Report) -> Option<OlderTable> {
 /// that has ended and the one that the record names. Under the variant both count on, 127 and 128
 /// here, and the directory's own number stays 0. So the clean-up takes it for an old version.
 ///
+/// **D-NNN closed this way.** A node that starts anew empties the staging directory in front of the
+/// first chunk that it stages there, so the table of step 1 no longer waits for the stream of
+/// step 3. The pin runs its seed as it was found, on the node before D-NNN (`StreamOfNoTake`), and
+/// on the node as it stands no install of the run holds an older table, which is asserted.
+///
 /// **The pin was seed 3478** until D-221. There no other check failed the run. That run cannot be
 /// made any more: a node that holds a silent replica asks the range's leader about it since D-166,
 /// which moved the seed, and no variant takes the question out. On the node as it stands check 24
 /// compares installs on that seed and names none, which is asserted.
 // D-216
-// D-221: from seed 3478, on the node as it stands.
+// D-221: from seed 3478, on the node as it stood.
+// D-NNN: run as found; the situation asserted absent from the node as it stands.
 #[test]
 fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it() {
     const SEED: u64 = 1684;
-    let mut report = buggy(SEED, Variant::SharedSnapshotDir);
+    let mut report = raft::run_on_the_node(
+        SEED,
+        Variant::SharedSnapshotDir,
+        NodeVariants::of(&[NodeVariant::StreamOfNoTake]),
+        RangeVariants::correct(),
+    );
     let shape = older_table(&report)
         .unwrap_or_else(|| panic!("seed {SEED}: no install holds an older snapshot's table"));
     assert_eq!(
@@ -8438,12 +8462,16 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
         .check()
         .unwrap_or_else(|violation| panic!("the correct node fails seed {SEED}: {violation}"));
 
-    // The seed that was the pin: installs to compare, and none that check 24 names.
-    let moved = buggy(3478, Variant::SharedSnapshotDir);
-    assert!(!invariants::installs_compared(&moved.records).is_empty());
-    invariants::folded(&moved.records)
-        .verdict_of(Fold::InstalledState)
-        .unwrap_or_else(|violation| panic!("seed 3478 has such an install again: {violation}"));
+    // On the node as it stands, this seed, and the one that was the pin before it: installs to
+    // compare, and none that check 24 names.
+    for seed in [SEED, 3478] {
+        let moved = buggy(seed, Variant::SharedSnapshotDir);
+        assert!(!invariants::installs_compared(&moved.records).is_empty());
+        assert!(older_table(&moved).is_none(), "seed {seed} has the shape");
+        invariants::folded(&moved.records)
+            .verdict_of(Fold::InstalledState)
+            .unwrap_or_else(|violation| panic!("seed {seed} has such an install: {violation}"));
+    }
 }
 
 /// Seed 32 of the correct node (seed 105 until the Stage C integration): **a half is read
@@ -8473,11 +8501,17 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
 ///
 /// **D-209, D-210, D-217 and D-219 moved seed 32 off the shape** (D-221): its range 3 answers a
 /// write 0.7 s after the heal. The pin runs the seed as it was found, and asserts on the node as it
-/// stands that neither 32 nor 300 has a half past the bound of the heal. Beside it stands seed 468,
-/// on the node as it stands: range 5, asked for no write until late, answers inside the bound of its
-/// first. Seeds 560, 612 and 832 have the shape too.
+/// stands that neither 32 nor 300 has a half past the bound of the heal. Beside it stood seed 468, on
+/// the node as it stands.
+///
+/// **D-NNN moved seed 468**: a node that restarts empties the staging directory that it
+/// finds before the next stream begins in it, so it answers that stream's first chunk later. Its
+/// range 5 answers a write 1.04 s after the heal now, which is asserted. Seed 612 stands there: range
+/// 30, asked for no write until late, answers 2.14 s after the heal and 60 ms after its first. It is
+/// the lowest of seeds 0 to 2999 with the shape. Without a lost write 1289 is the next.
 // PROPOSED(D-121): a half's recovery is read from its first post-heal write.
-// D-221: seed 32 as found, and seed 468 on the node as it stands.
+// D-221: seed 32 as found, and one seed on the node as it stands.
+// D-NNN: that one is seed 612, which was seed 468.
 #[test]
 fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is() {
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
@@ -8488,7 +8522,7 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
     );
     for (range, lost, report) in [
         (3, 0usize, found_after_d195(32, cores, node, ranges)),
-        (5, 0, correct(468)),
+        (30, 0, correct(612)),
     ] {
         let seed = report.seed;
         assert!(report.uniform(), "seed {seed} is a uniform schedule");
@@ -8597,9 +8631,9 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
             );
         }
     }
-    // Seed 300's shape, and seed 105's, absent from seeds 32 and 300 now: no range a split cut serves one
+    // Seed 300's shape, and seed 105's, absent from seeds 32, 300 and 468 now: no range a split cut serves one
     // key written after the heal and returns its first post-heal write past the bound of the heal.
-    for report in [correct(32), correct(300)] {
+    for report in [correct(32), correct(300), correct(468)] {
         let seed = report.seed;
         report
             .check()
@@ -10118,12 +10152,17 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
 /// are, and the sweep's counter names the next.
 ///
 /// **D-209 and D-215 moved seed 89 off the hold** (D-221): no stretch there is held by a live
-/// install now, which is asserted, and the pin runs the seed as it was found. Beside it stands seed
-/// 394, on the node as it stands, the first that the sweep's counter names now: server 3's replica
-/// of range 2. Seed 604 holds too.
+/// install now, which is asserted, and the pin runs the seed as it was found. Beside it stood seed
+/// 394, on the node as it stands.
+///
+/// **D-NNN moved seed 394 off the hold**: a node that restarts empties the staging directory that it
+/// finds before the next stream begins in it, so it answers that stream's first chunk later.
+/// That no stretch is held there is asserted. Seed 604 stands there, server 2's replica of range 1. It
+/// is the only one of seeds 0 to 1999 with one hold; 2050 and 2562 are the next.
 // D-100: the hold reached, on the seed the sweep's counter named.
 // PROPOSED(D-127): moved from seed 633, whose schedule D-127 moved off the hold.
-// D-221: seed 89 as found, and seed 394 on the node as it stands.
+// D-221: seed 89 as found, and one seed on the node as it stands.
+// D-NNN: that one is seed 604, which was seed 394.
 #[test]
 fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
     let (cores, node, ranges) = (
@@ -10132,13 +10171,19 @@ fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
         RangeVariants::correct(),
     );
     is_a_live_installs_hold(&found_after_d195(89, cores, node, ranges));
-    is_a_live_installs_hold(&correct(394));
-    let now = correct(89);
-    now.check()
-        .unwrap_or_else(|violation| panic!("seed 89 no longer passes: {violation}"));
-    assert_eq!(now.timer_gaps_held_by_a_live_install(), []);
-    assert_eq!(now.timer_gaps(raft::TimerResets::WITHOUT_LIVE_INSTALL), []);
-    live_installs_at_one_instant(89, &now);
+    is_a_live_installs_hold(&correct(604));
+    for seed in [89, 394] {
+        let now = correct(seed);
+        now.check()
+            .unwrap_or_else(|violation| panic!("seed {seed} no longer passes: {violation}"));
+        assert_eq!(now.timer_gaps_held_by_a_live_install(), [], "seed {seed}");
+        assert_eq!(
+            now.timer_gaps(raft::TimerResets::WITHOUT_LIVE_INSTALL),
+            [],
+            "seed {seed}"
+        );
+        live_installs_at_one_instant(seed, &now);
+    }
 }
 
 /// The mechanism of seed 89's pin: one stretch held by a live install, which the fourth arm answers

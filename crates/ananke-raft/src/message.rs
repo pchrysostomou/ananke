@@ -155,9 +155,9 @@ pub enum Message {
     /// One chunk of a snapshot's checkpoint (RAFT.md §1): the files are streamed in
     /// order, each chunk naming its file, the offset the data starts at and the
     /// file's total size, so the receiver can assemble them in a staging directory
-    /// and acknowledge what it has. The snapshot's identity is its last index and
-    /// term together with the leader's term: a chunk of a different identity starts
-    /// the staging directory over.
+    /// and acknowledge what it has. The stream's identity is the snapshot's last index
+    /// and term, the leader's term and the take that the files are of: a chunk of a
+    /// different identity starts the staging directory over.
     InstallSnapshot {
         /// The leader's term.
         term: Term,
@@ -165,11 +165,16 @@ pub enum Message {
         last_index: Index,
         /// That entry's term.
         last_term: Term,
+        /// The take that the files are of, as [`take_mark`] gives its number; 0 from a
+        /// leader that does not say it. Two takes at one index and term can hold other
+        /// files, and other contents under one name.
+        // D-NNN: a stream is known by its take as well.
+        take: u32,
         /// The name of the file this chunk belongs to.
         file: Bytes,
         /// Where in the file the data starts.
         offset: u64,
-        /// The file's total size in bytes.
+        /// The file's total size in bytes, below [`SIZE_LIMIT`].
         total: u64,
         /// Whether this is the last chunk of the last file: the receiver installs
         /// once it has it.
@@ -186,9 +191,12 @@ pub enum Message {
         last_index: Index,
         /// The snapshot's last term, echoed.
         last_term: Term,
+        /// The stream's take, echoed.
+        // D-NNN: a stream is known by its take as well.
+        take: u32,
         /// The file the receiver expects data for next.
         file: Bytes,
-        /// How many bytes of it the receiver has.
+        /// How many bytes of it the receiver has, below [`SIZE_LIMIT`].
         offset: u64,
         /// Whether the receiver wants more, has installed, or wants the stream to
         /// start over.
@@ -615,6 +623,7 @@ impl Frame {
             Message::InstallSnapshot {
                 last_index,
                 last_term,
+                take,
                 file,
                 offset,
                 total,
@@ -627,7 +636,7 @@ impl Frame {
                 out.put_u32_le(u32::try_from(file.len()).expect("file name fits u32"));
                 out.put_slice(file);
                 out.put_u64_le(*offset);
-                out.put_u64_le(*total);
+                out.put_u64_le(marked(*total, *take));
                 out.put_u8(u8::from(*done));
                 out.put_u32_le(u32::try_from(data.len()).expect("chunk fits u32"));
                 out.put_slice(data);
@@ -635,6 +644,7 @@ impl Frame {
             Message::InstallSnapshotResponse {
                 last_index,
                 last_term,
+                take,
                 file,
                 offset,
                 status,
@@ -645,7 +655,7 @@ impl Frame {
                 out.put_u64_le(*last_term);
                 out.put_u32_le(u32::try_from(file.len()).expect("file name fits u32"));
                 out.put_slice(file);
-                out.put_u64_le(*offset);
+                out.put_u64_le(marked(*offset, *take));
                 out.put_u8(status.tag());
                 out.put_u64_le(*incarnation);
             }
@@ -769,7 +779,7 @@ impl Frame {
                 let last_term = u64_field(&mut bytes)?;
                 let file = bytes_field(&mut bytes)?;
                 let offset = u64_field(&mut bytes)?;
-                let total = u64_field(&mut bytes)?;
+                let (total, take) = unmarked(u64_field(&mut bytes)?);
                 if bytes.is_empty() {
                     return Err(bad("frame torn"));
                 }
@@ -783,6 +793,7 @@ impl Frame {
                     term,
                     last_index,
                     last_term,
+                    take,
                     file,
                     offset,
                     total,
@@ -794,7 +805,7 @@ impl Frame {
                 let last_index = u64_field(&mut bytes)?;
                 let last_term = u64_field(&mut bytes)?;
                 let file = bytes_field(&mut bytes)?;
-                let offset = u64_field(&mut bytes)?;
+                let (offset, take) = unmarked(u64_field(&mut bytes)?);
                 if bytes.is_empty() {
                     return Err(bad("frame torn"));
                 }
@@ -804,6 +815,7 @@ impl Frame {
                     term,
                     last_index,
                     last_term,
+                    take,
                     file,
                     offset,
                     status,
@@ -817,6 +829,48 @@ impl Frame {
         }
         Ok(Self { from, message })
     }
+}
+
+/// How many of the 64 bits that name a size in a frame of a snapshot's stream carry the
+/// size. The 24 bits above them carry the mark of the take, so no frame is longer than it
+/// was without it: the simulator writes a frame at a modelled rate, and a longer one would
+/// move the schedule of every run with a stream.
+// D-NNN: a stream is known by its take as well.
+const SIZE_BITS: u32 = 40;
+
+/// A file of a snapshot's stream is shorter than this, 2^40 bytes: no frame can name a
+/// longer one, and [`Sender::open`](crate::snapshot::Sender::open) refuses it.
+pub const SIZE_LIMIT: u64 = 1 << SIZE_BITS;
+
+/// What the frames of a stream say of the take numbered `take`: its last 24 bits. Two
+/// takes at one index and term have the same mark only where 16,777,216 takes, or a
+/// multiple of that, lie between them.
+// D-NNN: a stream is known by its take as well.
+#[must_use]
+pub fn take_mark(take: u64) -> u32 {
+    unmarked(take << SIZE_BITS).1
+}
+
+/// A size with the mark of a take above it.
+///
+/// # Panics
+///
+/// If one of the two does not fit. A sender opens no stream with such a file, and a
+/// receiver answers with no size above the one that it was told.
+fn marked(size: u64, take: u32) -> u64 {
+    assert!(size < SIZE_LIMIT, "a size of 2^40 bytes or more in a frame");
+    let mark = u64::from(take) << SIZE_BITS;
+    assert!(
+        mark >> SIZE_BITS == u64::from(take),
+        "a mark of more than 24 bits"
+    );
+    mark | size
+}
+
+/// The size and the mark that [`marked`] put together.
+fn unmarked(both: u64) -> (u64, u32) {
+    let mark = u32::try_from(both >> SIZE_BITS).expect("24 bits fit 32");
+    (both % SIZE_LIMIT, mark)
 }
 
 fn int(v: u64) -> Json {
@@ -942,6 +996,7 @@ pub fn studio(payload: &[u8]) -> Json {
         Message::InstallSnapshot {
             last_index,
             last_term,
+            take,
             file,
             offset,
             total,
@@ -956,10 +1011,14 @@ pub fn studio(payload: &[u8]) -> Json {
             fields.push(("total", int(*total)));
             fields.push(("len", int(data.len() as u64)));
             fields.push(("done", Json::Bool(*done)));
+            if *take != 0 {
+                fields.push(("take", int(u64::from(*take))));
+            }
         }
         Message::InstallSnapshotResponse {
             last_index,
             last_term,
+            take,
             file,
             offset,
             status,
@@ -972,6 +1031,9 @@ pub fn studio(payload: &[u8]) -> Json {
             fields.push(("offset", int(*offset)));
             fields.push(("status", Json::str(status.name())));
             fields.push(("incarnation", int(*incarnation)));
+            if *take != 0 {
+                fields.push(("take", int(u64::from(*take))));
+            }
         }
     }
     Json::obj(fields)
@@ -1065,6 +1127,7 @@ mod tests {
                 term: 3,
                 last_index: 40,
                 last_term: 2,
+                take: 0,
                 file: Bytes::from_static(b"000001.sst"),
                 offset: 4096,
                 total: 9000,
@@ -1075,6 +1138,7 @@ mod tests {
                 term: 3,
                 last_index: 40,
                 last_term: 2,
+                take: 0,
                 file: Bytes::from_static(b"000001.sst"),
                 offset: 4112,
                 status: SnapshotStatus::More,
@@ -1087,6 +1151,7 @@ mod tests {
                 term: 3,
                 last_index: 40,
                 last_term: 2,
+                take: 0,
                 file: Bytes::new(),
                 offset: 0,
                 status: SnapshotStatus::Waiting,
@@ -1335,6 +1400,114 @@ mod tests {
                 bytes_of_answers.contains(&byte),
                 "an answer's byte of {byte}"
             );
+        }
+    }
+
+    /// A chunk and an answer of a stream of the take marked `take`, with the largest size
+    /// and the largest place that a frame can name.
+    fn of_a_take(take: u32) -> [Message; 2] {
+        let file = Bytes::from_static(b"000001.sst");
+        [
+            Message::InstallSnapshot {
+                term: 3,
+                last_index: 40,
+                last_term: 2,
+                take,
+                file: file.clone(),
+                offset: 4096,
+                total: SIZE_LIMIT - 1,
+                done: true,
+                data: Bytes::from_static(b"sixteen bytes!!!"),
+            },
+            Message::InstallSnapshotResponse {
+                term: 3,
+                last_index: 40,
+                last_term: 2,
+                take,
+                file,
+                offset: SIZE_LIMIT - 1,
+                status: SnapshotStatus::More,
+                incarnation: 7,
+            },
+        ]
+    }
+
+    /// The take's mark goes round beside the largest size, in a frame as long as one that
+    /// says no take, and the two frames differ in three bytes alone: the upper ones of the
+    /// size. A frame of a build before D-NNN has zeros there, so it is read as one that says
+    /// no take, and a frame that says none is that build's, byte for byte.
+    // D-NNN: a stream is known by its take as well.
+    #[test]
+    fn a_takes_mark_goes_round_in_the_three_bytes_above_a_size() {
+        for (kind, none) in of_a_take(0).into_iter().enumerate() {
+            let before = encoded(none.clone());
+            assert_eq!(
+                Frame::decode(before.clone()).expect("a frame").message,
+                none
+            );
+            for mark in [1, 0x01_0203, 0xFF_FFFF] {
+                let message = of_a_take(mark)[kind].clone();
+                let frame = encoded(message.clone());
+                assert_eq!(
+                    Frame::decode(frame.clone()).expect("a frame").message,
+                    message
+                );
+                assert_eq!(frame.len(), before.len(), "no frame is longer");
+                let differ: Vec<(usize, u8)> = frame
+                    .iter()
+                    .zip(&before)
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(at, (a, _))| (at, *a))
+                    .collect();
+                let bytes = mark.to_le_bytes();
+                assert!(differ.iter().all(|(_, byte)| bytes[..3].contains(byte)));
+                assert_eq!(differ.len(), bytes.iter().filter(|b| **b != 0).count());
+                assert!(differ.windows(2).all(|two| two[0].0 + 1 == two[1].0));
+            }
+        }
+    }
+
+    /// The mark is the number's last 24 bits: two takes that follow each other never share
+    /// it, and the count goes round behind 16,777,215.
+    #[test]
+    fn two_takes_that_follow_each_other_have_two_marks() {
+        for take in [0, 1, 9, 0xFF_FFFE, 0xFF_FFFF, 0x100_0000, u64::MAX - 1] {
+            assert_ne!(take_mark(take), take_mark(take + 1), "take {take}");
+            assert_eq!(u64::from(take_mark(take)), take % 0x100_0000);
+        }
+    }
+
+    /// A size that no frame can name is never cut: nothing encodes it.
+    #[test]
+    #[should_panic(expected = "a size of 2^40 bytes or more in a frame")]
+    fn a_size_of_two_to_the_fortieth_is_not_encoded() {
+        let _ = marked(SIZE_LIMIT, 1);
+    }
+
+    /// Nor is a mark that does not fit: it would be read as another take's.
+    #[test]
+    #[should_panic(expected = "a mark of more than 24 bits")]
+    fn a_mark_of_twenty_five_bits_is_not_encoded() {
+        let _ = marked(1, 0x100_0000);
+    }
+
+    /// The studio names the take where a frame says one, and the size without it.
+    #[test]
+    fn the_studio_names_the_take_of_a_stream_that_says_one() {
+        for (take, named) in [(0, None), (12, Some(Json::Int(12)))] {
+            for message in of_a_take(take) {
+                let Json::Object(fields) = studio(&encoded(message)) else {
+                    panic!("an object")
+                };
+                let field = |name: &str| {
+                    let found = fields.iter().find(|(key, _)| key == name);
+                    found.map(|(_, value)| value.clone())
+                };
+                assert_eq!(field("take"), named);
+                let size = field("total").or_else(|| field("offset"));
+                assert_eq!(size, Some(int(SIZE_LIMIT - 1)));
+            }
         }
     }
 
