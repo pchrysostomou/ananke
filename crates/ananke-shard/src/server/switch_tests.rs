@@ -998,6 +998,8 @@ fn gives_up(behind: &'static [(RangeId, Names)], variants: NodeVariants) -> Give
         };
         finished_with(&mut snapshot, X, TERM, beside).await;
     });
+    // The check judges a read once its instant is over: a later record says that it is.
+    sim.crash(node);
     let trace = sim.trace();
     let read = |record: &TraceRecord| matches!(record.event, TraceEvent::RaftSnapshotState { .. });
     let read = trace.iter().rposition(read).expect("the install's read");
