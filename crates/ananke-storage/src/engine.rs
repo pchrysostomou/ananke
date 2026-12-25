@@ -26,7 +26,9 @@
 //! Recovery reads `CURRENT` and the manifest it names, opens and fully verifies
 //! every table listed, dropping one it cannot read and reporting the writes lost
 //! with it, removes orphans, and replays the log from one past the manifest's
-//! `flushed_seq`. If `CURRENT` or that manifest cannot be read the open fails,
+//! `flushed_seq`. A table that is intact and is not the one the manifest describes
+//! under its number, by its size, its number of writes, its first and last key and its
+//! range of sequence numbers, is dropped in the same way (D-NNN). If `CURRENT` or that manifest cannot be read the open fails,
 //! unless `allow_manifest_fallback` is set: then the newest older manifest whose
 //! every table is intact is used and `CURRENT` rewritten to say so. A log whose
 //! first record is past the manifest's head is missing its head: the open fails
@@ -71,9 +73,12 @@
 //! numbers; [`Variant::InstallSwitchPerSpan`], whose install of several spans
 //! switches them one at a time; [`Variant::RepairAfterSwitch`], whose install puts
 //! the repair in with a switch after its own; [`Variant::RepairBeforeSwitch`], whose
-//! install puts the repair in with a switch before its own; and
+//! install puts the repair in with a switch before its own;
 //! [`Variant::CheckpointVersionPerSpan`], whose checkpoint of several spans copies
-//! each at its own version.
+//! each at its own version; and [`Variant::OpenIgnoresEntry`], which takes any intact
+//! table for the one the manifest lists. The last one is caught by the crate's own tests
+//! and by no storage sweep: no run of those was seen to put one table in another's place.
+//! A broken server's snapshot stream does, and the tests of such servers run it beside them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -168,6 +173,11 @@ pub enum Variant {
     /// spans' copies is in the later span's copy and not in the earlier's.
     // PROPOSED(D-068): the checkpoint of several spans, at one version.
     CheckpointVersionPerSpan,
+    /// An open checks each table against itself and never against its entry in the
+    /// manifest. An intact table that is not the one listed under its number goes into
+    /// service, and the keys that the entry promises are gone without a word.
+    // D-NNN: a table is compared with its entry in the manifest.
+    OpenIgnoresEntry,
 }
 
 /// How to open an [`Engine`].
@@ -610,6 +620,8 @@ struct Flusher {
 pub(crate) struct Shared<E: Environment> {
     pub(crate) env: E,
     pub(crate) config: EngineConfig,
+    /// What the open found in the directory ([`Engine::found`]).
+    found: Vec<PathBuf>,
     wal: Wal<E>,
     pub(crate) tables: Mutex<Tables<E>>,
     flusher: Mutex<Flusher>,
@@ -714,7 +726,8 @@ pub enum Rejected {
     Unreadable,
     /// A table it lists is not on disk.
     TableMissing(u64),
-    /// A table it lists does not open or fails its checks.
+    /// A table it lists does not open, fails its checks or is not the table that the
+    /// manifest describes.
     TableDamaged(u64),
 }
 
@@ -737,7 +750,8 @@ pub struct EngineRecovery {
     /// Every table the manifest lists, dropped ones included: what the file on disk
     /// says, whether or not the trace saw it written.
     pub tables: Vec<SstMeta>,
-    /// Tables the manifest lists that could not be read; their writes are lost.
+    /// Tables the manifest lists that could not be read, or in whose place another
+    /// table was found (D-NNN); their writes are lost.
     pub dropped: Vec<SstMeta>,
     /// Files no manifest referred to, removed.
     pub orphans: usize,
@@ -749,8 +763,8 @@ pub struct EngineRecovery {
 
 impl EngineRecovery {
     /// Whether the recovery lost writes in the middle of the state (D-022): a
-    /// table the manifest listed that could not be read, a fallback onto an
-    /// older manifest, a discarded log head, a log stopped short at a bad
+    /// table the manifest listed that could not be read or was not the one it
+    /// describes, a fallback onto an older manifest, a discarded log head, a log stopped short at a bad
     /// checksum or a gap, or a corrupt record skipped in a segment the tables
     /// cover. Each is a hole with acknowledged writes on both sides of it, as
     /// against a torn record at the end of the log, which was in flight at the
@@ -899,13 +913,17 @@ async fn read_manifest<E: Environment>(
         .and_then(|bytes| Manifest::decode(&bytes).ok()))
 }
 
-/// Opens and checks whole every table `manifest` lists: the readers of those that
-/// are on disk and intact, and the rest with what was wrong, reported as dropped
-/// when `report` is set.
+/// Opens and checks whole every table `manifest` lists, and compares it with its entry
+/// there: the readers of those that are on disk, intact and the ones listed, and the
+/// rest, reported as dropped with what was wrong when `report` is set.
+///
+/// Every manifest whose tables a store takes into service or installs from goes through
+/// here: the one in force, one a fallback considers and a span's source.
 async fn open_tables<E: Environment>(
     env: &E,
     dir: &Path,
     manifest: &Manifest,
+    variant: Variant,
     report: bool,
 ) -> io::Result<(Vec<(SstMeta, Arc<SstReader<FileOf<E>>>)>, Vec<SstMeta>)> {
     let fs = env.fs();
@@ -924,7 +942,10 @@ async fn open_tables<E: Environment>(
                 Err(_) => Err("unreadable"),
                 Ok(reader) => match reader.verify().await {
                     Err(_) => Err("corrupt"),
-                    Ok(()) => Ok(reader),
+                    // The bug: an intact table is taken for the one listed.
+                    Ok(_) if variant == Variant::OpenIgnoresEntry => Ok(reader),
+                    // D-NNN: intact, and in service only if it is the one listed.
+                    Ok(found) => meta.differs_from(&found).map_or(Ok(reader), Err),
                 },
             },
         };
@@ -1024,7 +1045,8 @@ impl<E: Environment> Engine<E> {
             match named {
                 Some(m) => {
                     manifest = m;
-                    (ssts, dropped) = open_tables(&env, &dir, &manifest, true).await?;
+                    (ssts, dropped) =
+                        open_tables(&env, &dir, &manifest, config.variant, true).await?;
                 }
                 None => {
                     let refused = match current {
@@ -1048,8 +1070,9 @@ impl<E: Environment> Engine<E> {
                             rejected.push((number, Rejected::Unreadable));
                             continue;
                         };
-                        // Every table it lists on disk and intact.
-                        let (opened, missing) = open_tables(&env, &dir, &candidate, false).await?;
+                        // Every table it lists on disk, intact and the one listed.
+                        let (opened, missing) =
+                            open_tables(&env, &dir, &candidate, config.variant, false).await?;
                         if let Some(meta) = missing.first() {
                             let on_disk = sst_files.contains(&meta.number);
                             rejected.push((
@@ -1140,6 +1163,7 @@ impl<E: Environment> Engine<E> {
         let shared = Arc::new(Shared {
             env: env.clone(),
             config,
+            found: names,
             wal,
             tables: Mutex::new(Tables {
                 active: Arc::new(Memtable::new(1)),
@@ -1600,13 +1624,14 @@ impl<E: Environment> Engine<E> {
     }
 
     /// Reads the store in `dir` to install over a span: `CURRENT`, the manifest it
-    /// names and every table that lists, each opened and checked whole. Nothing is
-    /// written, here or in `dir`.
+    /// names and every table that lists, each opened, checked whole and compared with
+    /// its entry there. Nothing is written, here or in `dir`.
     ///
     /// # Errors
     ///
     /// `InvalidData` carrying [`InstallRefused::SourceDamaged`] when `CURRENT`, its
-    /// manifest or a table is missing or damaged; else the filesystem's.
+    /// manifest or a table is missing or damaged, or a table is not the one the manifest
+    /// describes; else the filesystem's.
     // PROPOSED(D-054): the live install of a span, in one manifest switch.
     pub async fn open_span_source(&self, dir: &Path) -> io::Result<SpanSource<E>> {
         let env = &self.shared.env;
@@ -1626,10 +1651,11 @@ impl<E: Environment> Engine<E> {
                 dir.display()
             )));
         };
-        let (tables, missing) = open_tables(env, dir, &manifest, false).await?;
+        let (tables, missing) =
+            open_tables(env, dir, &manifest, self.shared.config.variant, false).await?;
         if let Some(meta) = missing.first() {
             return Err(damaged(format!(
-                "{}'s table {} is missing or damaged",
+                "{}'s table {} is missing, damaged or not the one its manifest describes",
                 dir.display(),
                 meta.number
             )));
@@ -1965,6 +1991,16 @@ impl<E: Environment> Engine<E> {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.shared.config.dir
+    }
+
+    /// The names that the open found in the engine's directory, before it wrote or removed
+    /// anything: the engine's own files, and what its caller keeps beside them. The open lists
+    /// the directory in any case, so a caller that asks what a crash left there needs no
+    /// listing of its own.
+    // D-226: an assembly begins with an empty directory.
+    #[must_use]
+    pub fn found(&self) -> &[PathBuf] {
+        &self.shared.found
     }
 
     /// The log's segments on disk, oldest first.
