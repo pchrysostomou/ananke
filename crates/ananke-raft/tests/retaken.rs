@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use ananke_env::real::RealEnv;
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
-use ananke_env::{Clock, Either, Environment, FileSystem, Network, NodeId, Socket, race};
+use ananke_env::{
+    Clock, Either, Environment, File, FileSystem, Network, NodeId, OpenOptions, Socket, race,
+};
 use ananke_raft::apply::{Command, apply_command, user_key};
 use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::format::{Verdict, check_format, record_format};
@@ -769,11 +771,13 @@ fn a_real_server_names_the_take_in_every_answer() {
 #[test]
 fn a_checkpoint_with_a_table_that_no_frame_can_name_is_not_streamed() {
     let tmp = tempfile::tempdir().unwrap();
-    let table = std::fs::File::create(tmp.path().join("000001.sst")).unwrap();
     for (size, streams) in [(SIZE_LIMIT - 1, true), (SIZE_LIMIT, false)] {
-        table.set_len(size).unwrap();
         let dir = tmp.path().to_path_buf();
         let opened = RealEnv::run(|env| async move {
+            let options = OpenOptions::new().write(true).create(true);
+            let path = dir.join("000001.sst");
+            let table = env.fs().open(&path, options).await.unwrap();
+            table.set_size(size).await.unwrap();
             let to = ServerId(2);
             Sender::open(&env, &dir, to, AT.0, AT.1, TERM).await.err()
         });
