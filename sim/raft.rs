@@ -2577,7 +2577,9 @@ pub(crate) struct Heard {
 /// a read) was over before the run ended.
 ///
 /// A request that was dropped says nothing of the servers: the network lost it, cut the link or
-/// let no frame of that length through, or the client's own send queue was full. All this is
+/// let no frame of that length through, or the client's own send queue was full. One that was
+/// dropped because no server had a socket there does say something. The membership scenario
+/// fails such a run by itself (`gone_after_heal`). Here it counts as not heard. All this is
 /// read off the clients' own records and not off the history, which leaves out an operation
 /// that returned nothing and was never proposed (D-103).
 // D-222
@@ -5423,11 +5425,13 @@ impl Report {
     ///
     /// The clients draw their keys, and a range of two keys of eight can go without a write
     /// for two seconds while it answers every read. Then the time from the heal is the
-    /// clients' and says nothing of the range. So two things are asked instead:
+    /// clients' and says nothing of the range. So three things are asked instead:
     ///
-    /// - The write completed within the bound of the first write of the range that a server
-    ///   heard ([`heard`]). One that the network lost says nothing of the range (D-222). One
-    ///   that a server heard and did not answer starts the clock like any other.
+    /// - No server heard a write of the range in the first three quarters of the bound
+    ///   ([`heard`]). One that the network lost says nothing of the range (D-222). One that a
+    ///   server heard and did not answer counts like any other, so a range that had a write
+    ///   early is judged from the heal.
+    /// - The write completed within the bound of the first one that a server heard.
     /// - Until then the range was not silent for longer than the bound, from the heal on:
     ///   between two of its answers there is never more. So it did come back in time. A
     ///   range that comes back too late is silent for longer, whatever it was asked for.
@@ -5441,12 +5445,12 @@ impl Report {
         let heard = heard(&self.records, self.cluster, self.last_heal, |key| {
             (self.key_range)(key) == range
         });
-        let in_time = heard
-            .iter()
-            .filter(|it| it.write)
-            .map(|it| it.asked)
-            .min()
-            .and_then(|first| completed.checked_duration_since(first))
+        let first = heard.iter().filter(|it| it.write).map(|it| it.asked).min();
+        let within = |from: Instant, to: Instant| to.checked_duration_since(from);
+        let late = first.and_then(|first| within(self.last_heal, first));
+        let asked_late = late.is_some_and(|late| late >= bound * 3 / 4);
+        let in_time = first
+            .and_then(|first| within(first, completed))
             .is_some_and(|took| took <= bound);
         let mut answers: Vec<Instant> = heard
             .iter()
@@ -5461,7 +5465,7 @@ impl Report {
             last = at;
             silent <= bound
         });
-        in_time && never_silent
+        asked_late && in_time && never_silent
     }
 
     /// The live ranges that took longer than the bound from the last heal to complete a
@@ -18406,6 +18410,8 @@ mod tests {
             vec![read(100), read(1500)],
             vec![(60, WRITE, LOST, None), read(100), read(1500)],
             vec![read(100), (300, READ, HEARD, None), read(1500)],
+            // The first one that a server hears comes in the last quarter of the bound.
+            vec![read(100), read(1200), (1500, WRITE, HEARD, None)],
         ] {
             let asked_late = run(&before, 2100, 2140);
             assert_eq!(asked_late.liveness(), Ok(()), "{before:?}");
@@ -18418,8 +18424,11 @@ mod tests {
         }
         // Each of these is the range's own delay, and fails as it did.
         let own = [
-            // A server heard a write, and nobody answered it.
+            // A server heard a write, and nobody answered it: over the bound from there, and
+            // twice within the bound of it, but asked for in good time.
             vec![(60, WRITE, HEARD, None), read(100), read(1500)],
+            vec![(200, WRITE, HEARD, None), read(100), read(1500)],
+            vec![(1499, WRITE, HEARD, None), read(100), read(1500)],
             // The range answers nothing until the write.
             vec![(100, READ, HEARD, None), (1500, READ, HEARD, None)],
             // It answers once, right after the heal, by a lease that outlives it.
