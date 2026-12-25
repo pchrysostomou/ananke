@@ -1785,6 +1785,7 @@ fn a_configuration_carries_the_addresses_that_its_leader_was_told() {
 #[test]
 fn a_learner_that_fell_behind_in_the_wait_for_its_address_catches_up_again() {
     let mut group = group_that_is_told();
+    let before = group.membership(s(1)).clone();
     let tell = |group: &mut Group, n: u64| {
         let leader = group.cores.get_mut(&s(1)).expect("the leader");
         leader.tell_address(s(n), addresses(&[n]).remove(&s(n)));
@@ -1810,14 +1811,15 @@ fn a_learner_that_fell_behind_in_the_wait_for_its_address_catches_up_again() {
     assert_eq!(last, noop + 8);
     group.tick(s(1), 4);
     group.settle_where(without_4);
+    // The whole configuration: 1, 2, 3 and 5 could take the change to its end without 4.
+    assert_eq!(group.membership(s(1)), &before, "4 has not answered");
     assert_eq!(group.rounds(5), [(0, noop, true), (noop, last, true)]);
-    assert!(group.membership(s(1)).new_voters.is_none(), "4 is behind");
 
     let first = std::cell::Cell::new(true);
     group.settle_where(|from, to, _| from == s(4) || to == s(4) && first.replace(false));
     assert_eq!(group.cores[&s(4)].last_index(), noop + 1, "one write of 8");
+    assert_eq!(group.membership(s(1)), &before, "4 is seven writes behind");
     assert_eq!(group.rounds(4), [(0, noop, true)], "its round goes on");
-    assert!(group.membership(s(1)).new_voters.is_none(), "4 is behind");
 
     group.settle();
     group.tick(s(1), 4);
