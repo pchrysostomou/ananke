@@ -4175,6 +4175,24 @@ impl Checker {
         ]
     }
 
+    /// A trial's reader.
+    #[must_use]
+    pub fn f319_waited(&self) -> [usize; 4] {
+        [self.serving.waited, self.generations.waited, self.lineage.waited, self.tiling.waited]
+    }
+
+    /// A trial's reader.
+    #[must_use]
+    pub fn f319_ends(&self) -> [Option<String>; 4] {
+        let over = |verdict: Result<(), String>, end: Result<(), String>| verdict.ok().and(end.err());
+        [
+            over(self.serving.verdict(), self.serving.ended(&self.descriptors)),
+            over(self.generations.verdict(), self.generations.ended()),
+            over(self.lineage.verdict(), self.lineage.ended(&self.descriptors)),
+            over(self.tiling.verdict(), self.tiling.ended()),
+        ]
+    }
+
     /// The verdict of a whole run: [`Checker::verdict`], then what checks 9 and 10 still have
     /// waiting (D-NNN), check 16's clause for a run's end ([`MetaNeverGoesBack::ended`]), and
     /// what checks 18 and 19 still have waiting (D-NNN). Asked of a run that ended, never of a
