@@ -44629,7 +44629,9 @@ from the start:
 
 Every rule above has a test that fails without it, in `merge/model/runs.rs`. What the model does not reach
 has tests in `merge/tests.rs`: why a request is refused, a configuration that is not plain, both halves of
-the gate, the waits, and the order of the looks.
+the gate, the waits, and the order of the looks. One break or more was planted in each function of
+`merge.rs`, 42 in all, and each fails a test
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51847181658)).
 
 ### SHARD.md
 
