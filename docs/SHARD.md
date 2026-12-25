@@ -89,12 +89,15 @@ RangeDescriptor {
     state:      Live
               | Merging { right: RangeId, right_generation: u64,
                           begun: Index }                                 (§6)
-              | Subsumed { into: RangeId, begun: Index, index: Index }   (§6)
+              | Subsumed { into: RangeId, into_start: Key,
+                           begun: Index, index: Index }                  (§6)
 }
 ```
 
 `begun` is the index of the `MergeBegin` entry in the left range's log, which names one
 merge attempt; `index` is the index of the `Subsume` entry in the right range's log.
+`into_start` is the left range's start key, by which the right range's leader finds the
+left range in meta (§6, D-208).
 
 Generations carry the rule the rest of the design rests on: **along the ownership of any
 key, generations strictly rise.** A split gives both halves the parent's generation plus
@@ -200,7 +203,9 @@ new cluster (Q7).
 **A node that joins.** It starts with no ranges and knows range 0's addresses. It is
 added by an operator's `AddNode`, a write to range 0 (Q8); the rebalancer then moves
 replicas to it (§7). It creates a replica when a leader's message first names a range it
-does not host, uninitialised until a split or a snapshot gives it state (§5).
+does not host, uninitialised until a split or a snapshot gives it state (§5). A server
+that joins without a record in range 0, and that only configuration files name, has to
+be in the file of every node (D-223).
 
 **A client's first request.** A cache miss reads range 1's descriptor from range 0 and
 then the record for the key from range 1, each a read served by that range's leader by
@@ -776,8 +781,8 @@ The quarantine is not copied (Q26), except where P's replica is quarantined (D-1
 replica is quarantined because its store may have lost a vote in some term of its group
 (D-035). R is a new group whose terms start at 1 at the split's apply, and no store held a
 vote of R's before that apply, so a re-seed of P's replica before the split lost nothing
-of R's. A re-seed after it can have: P's replica goes back to a checkpoint below `s`,
-replays `s` and makes R a second time, and the replica of R the node lost may have voted.
+of R's. A re-seed after it can have: P's replica comes back by a snapshot from below `s`,
+applies `s` and makes R a second time, and the replica of R the node lost may have voted.
 The apply cannot tell that replay from a first apply, since what would tell them apart was
 in the engine the node lost, so a replica of R made by the apply of `s` on a quarantined
 replica of P takes the quarantine, in the same batch, and is stated quarantined at its
@@ -853,19 +858,20 @@ still covers its span has its install refused by the overlap rule until P moves 
 such an answer can start streams that are refused; that cost is accepted with Q22.
 
 **Where the rejection goes (D-180).** A placeholder's rejection goes to the leader the
-way every message does: to the address configuration names, or the one range 0
-registered for the leader's node (§2, Q8; D-159). But a node can be reachable by a
-leader it holds no route to. It may have restarted or lost its store while range 0 had
-no leader to answer its lookup, or it may be cut off from every replica of range 0. Its
-placeholder would then be silent, which asks for nothing, and the leader would count it
-able to confirm reads it never can (D-129). So where the node has no route to the
-leader, the rejection goes to the transport sender of the frame that carried the
-AppendEntries: the address `recv` gave that frame (D-015) or, once Phase 6 authenticates
-peers, that peer. It leaves from the round that takes the append, in a frame of such
-rejections to that sender alone, and is never kept or sent again. Nothing is learned
-from it. No other Raft message goes that way except D-127's `Waiting`, because an
-acknowledgement or a chunk answer would let the leader count as able a replica it cannot
-hear from. A snapshot stream the node cannot answer takes no receive slot.
+way every message does: to the address that the node's own file names, or the one that a
+configuration of a range on this node carries (§7, D-223), or the one range 0 registered
+for the leader's node (§2, Q8; D-159). But a node can be reachable by a leader it holds
+no route to. It may have restarted or lost its store while range 0 had no leader to
+answer its lookup, or it may be cut off from every replica of range 0. Its placeholder
+would then be silent, which asks for nothing, and the leader would count it able to
+confirm reads it never can (D-129). So where the node has no route to the leader, the
+rejection goes to the transport sender of the frame that carried the AppendEntries: the
+address `recv` gave that frame (D-015) or, once Phase 6 authenticates peers, that peer.
+It leaves from the round that takes the append, in a frame of such rejections to that
+sender alone, and is never kept or sent again. Nothing is learned from it. No other Raft
+message goes that way except D-127's `Waiting`, because an acknowledgement or a chunk
+answer would let the leader count as able a replica it cannot hear from. A snapshot
+stream the node cannot answer takes no receive slot.
 
 R can still elect: R's voters are P's, P's leader keeps bringing P's replicas up to date,
 and each of them applies `s`. There are four exceptions. The first is a
@@ -882,13 +888,16 @@ bound's exception and nothing else counts a voter holding a replica of R quarant
 D-130, one a split's apply made on a quarantined replica of P, as one that cannot vote, as it
 counts such a placeholder, where the voters able to vote and the placeholders are a majority.
 The third is a replica of P that applies `s` on a node which holds a range that R has split
-into, and no R (D-214). That apply makes no R, so there too only R's leader can bring one. Where
+into, and no R (D-214). That apply makes no R, so there too only R's leader can bring one. Since
+D-225 no node comes to that: its P has a descriptor from the start, which keeps such a range out,
+and only a merge could bring the case back. Where
 that replica of P is quarantined, the exception counts the voter as it counts one that holds an
 R quarantined under D-130. The fourth is a replica of P that applies `s` on a node which has left
 R since (D-211, below). It makes no R either, and the exception counts its voter in the same way.
 
 **The overlap rule (Q27).** A snapshot is installed on a node only if its span overlaps
 no other initialised replica there; otherwise it is refused and asked for again later.
+After a merge there are two exceptions (§6).
 It keeps one owner per key per node (check 8 of §8). Without it, a lagging replica of P
 that still covers `[key, end)` applies P's entries below `s`, which write right-half
 keys over the newer state R's snapshot put there (§10, `SnapshotOverlapsReplica`). The
@@ -914,28 +923,22 @@ between the engine's numbering of the switch and the switch: what it wrote there
 over the snapshot (D-133, D-220). After a wait the task asks the applied index again. So an
 entry that the snapshot covers is not applied, and one past it is applied once. The removal of
 a collected replica (§7) is such a switch too. From the switch on the host's descriptor is the
-one installed (D-220). A replica with no descriptor, a re-seeded user range for instance, is not
-initialised, so the rule lets a right half in beside it: its install replaces its Raft
-interval and the snapshot's span, as a placeholder's does, and no key configuration
-names for it beyond that (D-128). A node's replica of P that already applied past a
-snapshot answers it installed without switching ([RAFT.md:288–290][raft-installed-without-switching]), asked at the switch as well
+one installed (D-220). Every replica of a user range has a descriptor from the moment it is
+made: a bootstrap, a split's batch or an install writes one, and a node that lost its store
+makes no user range from configuration (D-225). So the table names every span that a range of
+the node claims, and the rule keeps R out until P has applied `s`. A node's replica of P that
+already applied past a snapshot answers it installed without switching
+([RAFT.md:288–290][raft-installed-without-switching]), asked at the switch as well
 as when the stream completes (D-132), so a replica of P that applied `s` is never set
-back below it. The same rule makes the apply's "R already initialised here" unreachable for
-a replica of P whose descriptor was in the host's table when R's install asked the rule for
-the last time, right before its switch: R could have been installed on the node only if that
-descriptor did not cover its span. P can still get a descriptor over that span after the
-question, from an earlier split or from a change of its voters. Then both hold the span until
-the apply of `s`, which finds R there and leaves it (D-214, the fourth window). An install of
-P's own gives it none so late. Its descriptor is in the table from its switch on, so the rule
-refuses R there (D-220). A replica with no
-descriptor that replays to `s` is a re-seeded replica of a range configuration names, whose
-log brought it back from the first entry; it applies `s` from the descriptor configuration
-names, which is the one its replay implies, as every other replica of P applies it (D-138,
-#199). R's install can land beside that one before it reaches `s`, or the install of a range
-that R has split into since. The apply of `s` then leaves what is there as it is (D-214). It
-looks in R's span for a range of a later generation than P's (§1), and holds that span
-meanwhile against an install into a placeholder and against the collection of a range in it
-(§7, D-167). Such an install asks the overlap rule once more under the same hold, right
+back below it. The same rule makes the apply's "R already initialised here" unreachable: R could
+have been installed on the node only if P's descriptor did not cover its span, and P's log
+narrows that span and never widens it, until a merge does (§6). An install of P gives it no
+wider one either, since the rule refuses P a span that R has. The apply asks all the same
+(D-214), and a merge will have to be read against this again. Before it makes R, it looks in
+R's span for a range of a later generation than P's (§1), and leaves what it finds there as it
+is. It holds that span meanwhile against an install into a placeholder and against the
+collection of a range in it (§7, D-167). Such an install asks the overlap rule once more under
+the same hold, right
 before its switch. So a node makes R once, and over no range that R has split into. Check 8
 asserts it, of the
 trace and whatever made either creation: a `RangeCreated` of a range on a node that holds it
@@ -987,39 +990,60 @@ configuration each range has committed, and no joint configuration or learner on
 SPEC's "two-phase with a subsume command" leaves the phases to this document, which uses
 three entries and an abort (Q24).
 
-**The coordinator.** L's leader, asked by the rebalancer or an operator's
-`Command::Merge { right }` (Q24, Q25). It reads R's descriptor from R's leader, not from
-meta, which may lag.
+**The coordinator.** L's leader, asked by an operator's
+`Command::RequestMerge { right }` or by the sweep's driver (Q24, Q25). It reads R's
+descriptor from R's leader, not from meta, which may lag. Where the two voter sets
+differ it refuses the merge, and its answer names both sets, so that the operator knows
+which replica to move (D-208).
 
-**1. `MergeBegin { right: R, right_generation: g_R, voters }` in L's log.** Each replica
-of L re-checks at its apply, at index `h`, that L is `Live` and that its configuration in
-force is plain with exactly `voters`, and sets L's state to `Merging { right: R,
+**1. `MergeBegin { right: R, right_generation: g_R, boundary: k, voters }` in L's log.**
+Each replica of L re-checks at its apply, at index `h`, that L is `Live`, that it still
+ends at `boundary`, and that its configuration at `h`, the latest at or below `h` in its
+log, is plain with exactly `voters`, and sets L's state to `Merging { right: R,
 right_generation: g_R, begun: h }`. `h` names the attempt, and every later entry of the
-merge carries it. A merging L refuses splits, and its node refuses `Change` for it;
+merge carries it. If L was split after the coordinator looked, it ends before `boundary`
+and the entry applies as nothing. Without the key, R would be frozen for an attempt that
+must abort (D-208). A merging L refuses splits, and its node refuses `Change` for it;
 writes to L go on. The coordinator accepts no `Change` from the moment it proposes
-`MergeBegin`, and checks again that its core has no change in flight before it proposes
-step 3; a joint entry that reaches L's log after `MergeBegin` anyway is caught at step 3's
-apply. A copy of `MergeBegin` that applies after an attempt has ended begins a new
-attempt, which a leader of L carries on or aborts like any other it finds.
+`MergeBegin` until that entry applies as nothing, the attempt ends or it leaves office,
+and checks again that its core has no change in flight before it proposes step 3; a
+joint entry that reaches L's log after `MergeBegin` anyway is caught at step 3's apply.
+A copy of `MergeBegin` that applies after an attempt has ended begins a new attempt,
+which a leader of L carries on or aborts like any other it finds.
 
-**2. `Subsume { into: L, begun: h, right_generation: g_R, voters }` in R's log.**
-Proposed to R's leader by the coordinator. Each replica of R re-checks at its apply, at
-index `f`, that R is `Live` at generation `right_generation` and that its configuration in
-force is plain with exactly `voters`, and sets R's state to `Subsumed { into: L, begun: h,
+**2. `Subsume { into: L, into_start: a, begun: h, right_generation: g_R, voters }` in R's
+log.** Proposed to R's leader by the coordinator, and only once `h` has applied on the
+coordinator's own node and L is `Merging` there. Before that the attempt may still come
+to nothing: `h` can be overwritten, or apply as nothing after a split. R would then stay
+frozen for it, and no abort record of it would ever be written. Each replica of R
+re-checks at its apply, at index `f`, that R is `Live` at generation `right_generation`
+and that its configuration at `f`, the latest at or below `f` in its log, is plain with
+exactly `voters`, and sets R's state to `Subsumed { into: L, into_start: a, begun: h,
 index: f }` in the apply batch. From `f` on, R applies every command as nothing, serves
 no read, refuses splits and changes, and answers requests `RangeMismatch` (§3). R's Raft
-group keeps running, so its lagging replicas still reach `f`. R's leader answers the
-coordinator with R's descriptor at `f` and whether its core has a change in flight.
+group keeps running, so its lagging replicas still reach `f`. The coordinator then asks
+R's leader how R stands. It goes by that answer and not by the answer to its `Subsume`,
+since a copy of `Subsume` applies as nothing where the first took effect. R's leader
+looks first at whether R is frozen for this attempt and whether its core has a change in
+flight. After that it reads R's descriptor as it stands, by a linearizable read, and
+answers with all three.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
-change R's leader accepted before `f` could still append a joint entry after `f`. The
-coordinator therefore proceeds only on an answer from a leader of R that has applied `f`
-and has no change in flight. From then on the node refuses `Change` for the subsumed R; a
-later leader starts with no catch-up (D-032) and, by a rule this design adds to every
-range, accepts no `Change` before it has applied its own term's first entry, which lies
-above `f`, so it sees R subsumed before it could accept one. R's configuration no longer
-changes. L is held the same way from `MergeBegin` on.
+change R's leader accepted before `f` could still append a joint entry after `f`. It
+could also end there: R has other voters then, and a higher generation than at `f`, and
+nothing is in flight. The coordinator therefore proceeds only on an answer from a leader
+of R that has applied `f` and has no change in flight, and only if the descriptor in the
+answer is still `Subsumed { into: L, into_start: a, begun: h, index: f
+}` at generation g_R with `voters`. If R has another generation or other voters, it
+aborts. Otherwise the merged range could get a generation that R has already, and meta
+and the clients keep the first of two equal ones (§1). The read is linearizable because
+a leader that has applied no entry of its own term cannot tell whether a joint entry
+that its predecessor left above `f` will commit. From then on the node refuses `Change`
+for the subsumed R; a later leader starts with no catch-up (D-032) and, by a rule this
+design adds to every range, accepts no `Change` before it has applied its own term's
+first entry, which lies above `f`, so it sees R subsumed before it could accept one. R's
+configuration no longer changes. L is held the same way from `MergeBegin` on.
 
 No read of R is served stale after `f`. A read R's leader serves from applied state at or
 above `f` is refused (§3, check at serving). A read it serves from applied state below `f`
@@ -1041,20 +1065,24 @@ check is repeated at step 3's apply on each node, against that node's replica of
 **3. `Merge { right: R's descriptor at f, begun: h, f }` in L's log.** Each replica of L
 applies it at index `m`. If L is not `Merging` with `begun: h`, the attempt has already
 ended, by a merge or an abort, and the entry applies as nothing. Otherwise it re-checks:
-the carried descriptor is R's, `Subsumed { into: L, begun: h, index: f }` at generation
-g_R; L's end is R's start; L's configuration in force at `m` is plain with R's voters.
-These checks read only state every replica of L shares, and if any fails the entry
-applies as an abort, as `MergeAbort` does below. The last check is this node's own: its
-replica of R is initialised, subsumed at `f`, and has applied at least `f`. Otherwise one
-synced batch holds:
+the carried descriptor is R's, `Subsumed { into: L, into_start: a, begun: h, index: f }`
+at generation g_R; L's end is R's start; L's configuration at `m`, the latest at or
+below `m` in its log, is plain with R's voters. These checks read only state every
+replica of L shares, and if any fails the entry applies as an abort, as `MergeAbort`
+does below. The last check is this node's own: its replica of R is initialised, subsumed
+at `f`, and has applied at least `f`. Otherwise one synced batch holds:
 
 - L's applied index, `m`;
+- `m` once more, as the index of L's last merge, for a server that joins L later (§7,
+  step 2);
 - L's descriptor, `[a, b)` at generation max(g_L', g_R) + 1, where g_L' is L's
   generation at `m`, `Live`;
 - the deletion of R's descriptor and Raft state on this node: its hard state, applied
   index, log keys, configuration key, snapshot record, incarnation and quarantine flag
   (Q26), which is the one key interval of R's table under tenant 0 (Q5), a range delete
   the engine lacks (§11);
+- every abort record that R's table holds, also those that R took over from a range
+  which it had merged itself, written under L's keys (below);
 - no user key: R's data is already where L now serves it (Q2).
 
 R ends for good, so before the batch the node's mark of R (§5) is raised, durably, to a
@@ -1064,11 +1092,13 @@ The node stops R's core and traces, in this order, `RangeMerged`, `RangeRemoved 
 merged }` for R and `RangeDescriptor` for L at `m`, then the entry's `RaftApply` (§8).
 
 **A replica that fails only its own node's check.** The coordinator's wait excludes it,
-with one exception: a node whose replicas are re-seeded between the wait and its apply of
-`m`, as Q15 re-seeds every replica of a node that lost a table, can replay `m`
-from L's log with its R uninitialised or below `f`. Such a replica of L does not apply
-`m`: it stops applying L at `m − 1`, traces `RangeMergeStalled`, and waits for a snapshot
-of L at or above `m` (Q24). This is not RAFT.md §3's refusal and borrows none of it:
+with two exceptions. A node whose replicas are re-seeded between the wait and its apply
+of `m`, as Q15 re-seeds every replica of a node that lost a table, can replay `m` from
+L's log with its R uninitialised or below `f`. And a node that is no voter is not asked.
+One that has kept a replica of L from an earlier change can get the log with `m` in it,
+when a later change adds the node (§7, step 2). Such a replica of L does not apply `m`:
+it stops applying L at `m − 1`, traces `RangeMergeStalled`, and waits for a snapshot of
+L at or above `m` (Q24). This is not RAFT.md §3's refusal and borrows none of it:
 nothing was lost, so no marker is written (D-044), no engine is quiesced and the node's
 other replicas run on, and no quarantine follows, since D-035's reason, a vote the store
 may have lost, does not arise. Its log and hard state stay, and it keeps nothing
@@ -1076,39 +1106,85 @@ volatile that a restart needs: restarted, it re-applies up to `m − 1` and stal
 To be fed, it answers L's AppendEntries as a placeholder does (§5), with a rejection
 hinting index 1, an echo of zero and incarnation 0, and grants no vote while it waits.
 The snapshot's span `[a, b)` overlaps this node's replica of R where that replica is
-initialised below `f`; the one exception to the overlap rule is made here: a snapshot
-of L at or above `m` replaces the replica of R that L's log merged at `m` (Q27), and the
-node's mark of R becomes *never* before that switch too (D-211). The
-stall is chosen over refusing the whole node as RAFT.md §3 refuses a store, which with
-one engine per node would quarantine every replica on it (D-035) although nothing was
-lost (Q24).
+initialised below `f`. The overlap rule has an exception for it: a snapshot of L at or
+above `m` replaces the replica of R that L's log merged at `m` (Q27). There is a second
+one, below. The node's mark of R becomes *never* before the switch of either (D-211).
+The stall is chosen over refusing the whole node as RAFT.md §3 refuses a store, which
+with one engine per node would quarantine every replica on it (D-035) although nothing
+was lost (Q24).
 
-**Abort and unfreeze.** The coordinator proposes `MergeAbort { right: R, begun: h }` to L
-when `Subsume` applied as nothing (R's generation or voters had changed), or when the
-wait for R's replicas passes its bound (Q24). It applies only while L is `Merging` with
-`begun: h`: then L returns to `Live`, the batch writes an abort record of `h` under L's
-tenant-0 keys, kept until L's own state is deleted, and the node traces
-`RangeMergeAborted`. Otherwise the attempt has already ended and it applies as nothing.
-The same holds for a `Merge` whose shared checks fail.
+**A replica of R that the merge left behind.** L can be split again after the merge, at
+`k` or below it. A node that was cut off all the while has a frozen R, and the snapshot
+of L that it gets now ends before R begins, so it leaves R there. The new right half
+would overlap that R, and the overlap rule would refuse each of its snapshots. No
+collector could help either: the node is a voter of the new range. So there is a second
+exception. A snapshot of any other range that holds R's start key, at a generation above
+that of the node's R, replaces that R too. A range holds its start key as long as it
+lives, so R has ended by then. It does not replace a frozen R that the node's own
+initialised replica of L may still need, which is one below `h` or `Merging` with it,
+unless the same snapshot replaces that replica too. That replica applies the merge
+itself, gets a snapshot of L first, or is collected (Q27, D-208).
+
+**Abort and unfreeze.** The coordinator proposes `MergeAbort { right: R, begun: h }` to
+L when it has read that R's generation or voters are not those of the attempt, or when
+the wait for R's replicas passes its bound (Q24). The bound is a setting of the node, in
+ticks. It is counted from the coordinator's first ask to R for this attempt, `Subsume`
+included, answered or not. For a leader that finds the attempt and resumes it, it is
+counted from its taking office, or from its own apply of `MergeBegin` where that comes
+later. A node that was given no bound refuses to merge, and gives up at once an attempt
+that it finds (D-191). It applies only while L is `Merging` with `begun: h`: then L
+returns to `Live`, the batch writes an abort record under L's tenant-0 keys, and the
+node traces `RangeMergeAborted`. The record names the attempt by L's id and `h`. It
+needs both: `h` is an index of L's log, and an heir of L has attempts of its own in a
+log of its own. The record is kept while L lives. It follows L's start key when L is
+merged into another range, and when the range that holds it splits. How it does is
+settled with the merge's model (D-208). Otherwise the attempt has already ended and it
+applies as nothing. The same holds for a `Merge` whose shared checks fail.
+
+**When a coordinator may propose.** It proposes `Merge` or `MergeAbort` only once it has
+applied an entry of its own term, as a leader accepts a `Change` (D-158). And one that has
+proposed `Merge` proposes no abort of the same attempt in that term (D-208). This costs
+next to nothing, since nothing that a new leader appends commits before the first entry of
+its term. A leader that takes office with a `Merge` in its log has then applied it before
+it proposes anything, so no abort stands above a merge of the same attempt in L's log.
+Every run asserts both rules from its trace. No record says today which command a
+proposal is: `RaftProposed` names the client, the request and the entry's place, and
+`RaftAppend` has only a hash of the entry. So the coordinator's pull request adds one.
+The checks at apply do not rest on them: they are the first line, and this is the
+second.
 
 The coordinator proposes `Unfreeze { from: L, begun: h, index: f }` to R only once it has
 seen the abort take effect: its own node's apply moved L from `Merging` with `begun: h`
 to `Live` and wrote the abort record. That the abort committed, or that an entry named
-`MergeAbort` applied, is not enough. Suppose leader W proposes `Merge` at `m` and loses
-office; a new leader X takes office with `m` in its log and not yet applied, sees L
-`Merging`, finds one of R's replicas down, and proposes `MergeAbort` at `i > m`. `m`
-applies as a merge and `i` as nothing; an unfreeze proposed on reading `i` applied would
-leave R and the merged L both owning `[k, b)`. `Unfreeze` applies in R only while R is
-`Subsumed { into: L, begun: h, index: f }`, and otherwise as nothing; applied, R returns
-to `Live`. Since no `Merge` of `h` can take effect once L holds the abort record of `h`,
-anyone who has read that record from a replica of L's applied state may propose the
-unfreeze. Check 12 of §8 folds the order.
+`MergeAbort` applied, is not enough. Take a coordinator without the rule above. Leader W
+proposes `Merge` at `m` and loses office; a new leader X takes office with `m` in its log
+and not yet applied, sees L `Merging`, finds one of R's replicas down, and proposes
+`MergeAbort` at `i > m`. `m` applies as a merge and `i` as nothing; an unfreeze proposed
+on reading `i` applied would leave R and the merged L both owning `[k, b)`. `Unfreeze`
+applies in R only while R is `Subsumed { into: L, into_start: a, begun: h, index: f }`,
+and otherwise as nothing; applied, R returns to `Live`. Since no `Merge` of `h` can take
+effect once the abort record of L and `h` is written, anyone who has read that record
+from a replica's applied state may propose the unfreeze. Check 12 of §8 folds the order.
 
-A new leader of L that takes office with L `Merging` resumes: it asks R's leader, and
-completes or aborts. A leader of R whose range has stayed subsumed longer than a bound
-asks L's leader whether L holds an abort record of `h`, and proposes `Unfreeze` on one;
-this is what unfreezes R after a coordinator that saw its abort take effect lost office
-before its unfreeze committed (Q24).
+A new leader of L resumes an attempt that it finds, whether L is `Merging` when it takes
+office or `MergeBegin` applies only later. It asks R's leader, and completes or aborts
+once it may propose. A leader of R whose range has stayed subsumed longer than a bound
+asks L's leader whether there is an abort record of L and `h`, which any replica of L
+may answer from its applied state. It asks again after every such bound, as long as R is
+frozen: at the first ask the attempt can still be open, and it can end in an abort whose
+coordinator fails before its unfreeze. It finds L's leader through meta, which answers
+by key and not by range id, with the key `into_start`. L's start never changes while L
+lives, and after a merge of L into another range the same key finds its heir (D-208). On
+such a record R's leader proposes `Unfreeze`; this is what unfreezes R after a
+coordinator that saw its abort take effect lost office before its unfreeze committed
+(Q24). It asks with R's own start key too, as a collector does, since after the merge L
+can be split at `k` or below it. That answer can show that R was merged: another range
+covers R's start key at a generation above R's. R's leader may not know that. Two nodes
+can leave L's voters before they have applied `m`. Their replicas of R still elect a
+leader, so neither falls silent, and no collector asks. A replica of R that gets this
+answer takes it as a collector takes its own (§7), by the second proof of D-208. It is
+no proof while a replica of L on the same node has data and may still come to `m`: that
+one needs this R.
 
 **Resending range commands.** Every entry of the merge names its attempt and re-checks it
 at apply, so a copy applies as nothing, and the coordinator resends a command whose
@@ -1131,6 +1207,7 @@ until R's leader's bounded ask unfreezes it, which costs availability, not safet
 | proposals remembered | L's | dropped; a request naming R finds no replica and is answered `RangeMismatch` (§3) |
 | pending reads | L's | refused at the freeze |
 | incarnation (D-042), quarantine (D-035) | L's replica's; R's quarantine is not taken (Q26) | deleted with R's other keys (Q26) |
+| abort records | L's, and R's under L's keys | moved in the same batch |
 | meta record | L's leader sends `[a, b)` at the new generation, which overrides R's record (§1) | overridden |
 
 **What is atomic with what.** Atomic, on each replica: `MergeBegin` in L's apply batch;
@@ -1147,9 +1224,11 @@ range has no data for `[k, b)`: it answers reads there from an empty span, and l
 writes build on nothing. On a node with a replica of R and none of L, the frozen data
 has no successor and the replica is never collected. Moves (§7) make replica sets
 differ, so ranges are first brought to the same replicas by moves; CockroachDB's merge
-queue relocates the right-hand range's replicas before it merges. Here the rebalancer
-does that, not the coordinator (Q24). §10's `MergeDivergentReplicas` is the
-merge that skips the voter-set checks.
+queue relocates the right-hand range's replicas before it merges. Here the operator or the
+scenario does that before it asks for the merge, and neither the coordinator nor the
+rebalancer does (Q24, D-208). A merge comes only from them (Q25), so the rebalancer never
+learns which two ranges to bring together. §10's `MergeDivergentReplicas` is the merge
+that skips the voter-set checks.
 
 ## 7. Rebalancing
 
@@ -1184,6 +1263,13 @@ One step:
 - A node being removed (Q8) has every replica moved off, and a quarantined replica is
   moved off its node (Q33), before any other move.
 
+The rebalancer touches no range that is merging or frozen: it moves no replica of it and
+asks for no transfer of its leadership. It goes on with the other ranges meanwhile. How it
+learns of such a range is open, since meta never gets that state and a node answers with
+counts (Q31, D-208). Before `MergeBegin` it may still move a replica of either range. The
+merge is then refused and the operator asks again, which costs an attempt and never safety
+(D-208).
+
 At most four moves are in flight across the cluster and one per range (Q30). The
 rebalancer learns replica sets from meta, which lags by one update, and each node's
 replica, leader and quarantined counts by asking the node, answered from its memory, not
@@ -1196,27 +1282,38 @@ change that only removes goes to its joint entry with no catch-up gate
 (core.rs:1920-1928), and between the two changes the range runs on one voter fewer,
 where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The steps:
 
-1. X's leader adds `d` as a learner (D-029). `d` has no replica of X: its node creates
-   an uninitialised one on first contact (§5). A learner starts at `next = last + 1`
-   (core.rs:1930-1937), where the no-op that the leader appends for the change then stands
-   (D-196), so nothing in the leader feeds it a snapshot by itself; the
+1. X's leader adds `d` as a learner (D-029). `d` has no replica of X, unless an earlier
+   change that came to nothing left one there (step 2): its node creates an
+   uninitialised one on first contact (§5). A learner starts at `next = last + 1`
+   (core.rs:1930-1937), where the no-op that the leader appends for the change then
+   stands (D-196), so nothing in the leader feeds it a snapshot by itself; the
    placeholder's rejection hinting index 1 does (§5, Q22), and for a range born of a
    split the snapshot is needed from the range's first entry, since its floor is the
    parent's split index. The overlap rule of §5 applies to the install. A node that
    still holds a removed replica of X is not chosen as `d` until it has collected it, so
    a replica's identity in the trace is never reused while its old state exists (Q26). A
    node that has collected one refuses a checkpoint of X from before its removal (§5,
-   D-211). X's leader waits and takes a new one, so `d`'s first round is too long and its
-   second ends the catch-up.
+   D-211). X's leader waits and takes a new one, so `d`'s first round is too long and
+   its second ends the catch-up.
 2. Catch-up in rounds: a round of replication to `d` that ends within a minimum election
    timeout marks `d` caught up (`note_learner_round`, core.rs:2002-2026; RAFT.md §1).
    Caught up means a matched log index, not an applied one; a learner fed a snapshot
    counts once an append after its install succeeds within a round (core.rs:1766-1796,
    2600-2620), and on an engine that a re-seed built not before `d` has the word of X's
    leader that the loss is settled (RAFT.md §1, D-212). That is D-029's round as built
-   (RAFT.md:153-156), and a move adds no applied-index or install gate to it (Q28).
+   (RAFT.md:153-156), and a move adds no applied-index or install gate to it (Q28), but
+   for a range that has merged another one. There `d` counts only once it has applied the
+   last merge that X's leader has applied. An earlier change that came to nothing can
+   have left a replica of X from before that merge on `d`. It gets the rest of the log,
+   and it stops at the merge if `d` has no replica of the range that was merged (§6). It
+   would become a voter that grants no vote (D-208).
 3. The joint entry, and once it commits, `C_new` (`after_commit`, core.rs:2033-2058).
-   While joint, commits and elections need majorities of both voter sets
+   The joint entry waits until range 0 has said where `d` is, or that it has no record
+   of it, unless `d` is a bootstrap node or X's leader has been told its address before.
+   If it had to wait, `d` runs one round more. Both entries carry the address of every
+   voter that is no bootstrap node and that range 0 had a record of when it joined. So
+   whoever has the configuration reaches those voters without range 0, after a restart
+   too (D-223). While joint, commits and elections need majorities of both voter sets
    (`Configuration::has_majority`, types.rs:121-127). A leader outside `C_new` steps
    down once it commits (RAFT.md:152-153).
 4. At the apply of `C_new`, each replica of X raises its descriptor's generation and
@@ -1225,31 +1322,32 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    excludes `s`: one at a higher generation than `s`'s own, or `s`'s own where that already
    excludes it, because it applied its removal itself or was a learner whose change was given
    up after its install (D-166). Applied means committed, so that is proof `C_new`
-   committed. Until then its state stays: `s` can be the one server that is able to finish
-   the change (RAFT.md §1, D-213), and a truncation that reverts `C_new` makes it a voter
-   again. A replica emptied early is a placeholder
-   on its node, which a leader of X re-seeds (§5), and what it had promised would be gone:
-   the entries it had acknowledged, which may have committed on its word, and its vote in
-   a term. After ten maximum election timeouts with no message from a leader of X, `s`'s
-   replica asks the voters that meta names for X for X's descriptor, and collects itself on
-   such proof; CockroachDB's replica GC consults a newer descriptor the same way. Meta names
-   no leader, and only X's leader answers. It refuses `s` while its configuration in force,
-   on either side of a joint one, or its change in flight names `s`: its own applied
-   descriptor still leaves out a node that it is adding. A change asked of it first takes
-   back every such question that waits there (D-166). Otherwise the
-   leader answers once a majority has acknowledged a round that it sent at or after the
-   question. Its lease does not answer: a leader whose machine was suspended can wake with
-   a lease that is good by its own clock, long after another leader took `s` back, and a
-   deletion cannot be undone (D-211). Before it deletes anything `s` makes its mark of X
-   durable: the generation of that descriptor, and its replica's last term and vote. X
-   comes back to `s` only at or above that (§5). Then X's Raft state and X's span go in one
-   switch of the engine's manifest. `s` traces `RangeRemoved` as soon as that switch is
-   durable, and cleans up behind it after that. A crash inside the switch can keep the
-   deletion and leave no such record, and then the mark alone says at the next start that X
-   has left (D-167). From before the mark until X is out of the node's tables `s` holds X's
-   span, so that a split's apply there comes before all of this or after it (§5). The ten
-   timeouts are unmeasured and open to change (Q27). §10's `GcBeforeRemovalCommitted`
-   collects it early.
+   committed. For a range that was merged into another one there is a second proof, from
+   that range's descriptor (§6, D-208). Until then its state stays: `s` can be the one
+   server that is able to finish the change (RAFT.md §1, D-213), and a truncation that
+   reverts `C_new` makes it a voter again. A replica emptied early is a placeholder on
+   its node, which a leader of X re-seeds (§5), and what it had promised would be gone:
+   the entries it had acknowledged, which may have committed on its word, and its vote
+   in a term. After ten maximum election timeouts with no message from a leader of X,
+   `s`'s replica asks the voters that meta names for X for X's descriptor, and collects
+   itself on such proof; CockroachDB's replica GC consults a newer descriptor the same
+   way. Meta names no leader, and only X's leader answers. It refuses `s` while its
+   configuration in force, on either side of a joint one, or its change in flight names
+   `s`: its own applied descriptor still leaves out a node that it is adding. A change
+   asked of it first takes back every such question that waits there (D-166). Otherwise
+   the leader answers once a majority has acknowledged a round that it sent at or after
+   the question. Its lease does not answer: a leader whose machine was suspended can
+   wake with a lease that is good by its own clock, long after another leader took `s`
+   back, and a deletion cannot be undone (D-211). Before it deletes anything `s` makes
+   its mark of X durable: the generation of that descriptor, and its replica's last term
+   and vote. X comes back to `s` only at or above that (§5). Then X's Raft state and X's
+   span go in one switch of the engine's manifest. `s` traces `RangeRemoved` as soon as
+   that switch is durable, and cleans up behind it after that. A crash inside the switch
+   can keep the deletion and leave no such record, and then the mark alone says at the
+   next start that X has left (D-167). From before the mark until X is out of the node's
+   tables `s` holds X's span, so that a split's apply there comes before all of this or
+   after it (§5). The ten timeouts are unmeasured and open to change (Q27). §10's
+   `GcBeforeRemovalCommitted` collects it early.
 6. The rebalancer learns completion by reading X's descriptor from X's leader. `Change`
    is answered `Done` on accept and its completion shows only as configuration entries
    (node.rs:848-856, 902-915; D-029). A leadership change before the joint entry
@@ -1323,7 +1421,7 @@ replica's floors in checks 2 to 4. A re-seeded system replica is the exception: 
 writes its descriptor and index-0 state and its start restates it, so it is initialised,
 and its install, as any install onto an initialised replica, creates nothing and restarts
 the floors by the installed snapshot (D-116). A refused node re-seeds into a fresh engine in a new
-directory, opened at once, each range installed live as its stream completes (Q15; §11,
+directory, opened at once, each user range installed live as its stream completes (Q15; §11,
 storage 8).
 
 New events:
@@ -1334,6 +1432,7 @@ New events:
 | `RangeDescriptor` | a replica's descriptor changes at an apply; an install onto an initialised replica changes it (with `applied` the snapshot's last index); or it is restated at its node's start | `range`, `index`, `applied`, `start`, `end`, `generation`, `voters`, `state` |
 | `RangesRestated` | a node has restated every replica it holds | `ranges`; `run`, the run nonce this start drew (§5; D-137); and `departed`, each range the node has a mark of, with the mark's generation (§5, D-211) |
 | `RangeReplicaCreated` | a node made a placeholder for a range it does not hold (§5) | `range` |
+| `FrameUnrouted` | a node dropped a Raft message because it has no address of the server that it is for: once for each range, server and kind of message while the range's configuration stays the same (D-223) | `range`, `to`, and `answer`: whether it answers a message of that server |
 | `RangeSplit` | a replica applied a split that took effect | `range`, `right`, `key`, `index` |
 | `RangeSubsumed` | a replica of R applied a `Subsume` that took effect | `range`, `into`, `begun`, `index`, `generation`, `voters` |
 | `RangeMerged` | a replica of L applied a `Merge` that took effect | `range`, `right`, `begun`, `index`, `right_index`, `right_generation`, `right_applied` |
@@ -1372,7 +1471,7 @@ The checks run where RAFT.md §2's do: the folds in one incremental checker, fed
 records since its last look every ten slices of fifty milliseconds and stopping the run
 at its first violation, and re-run over the whole trace at the end (D-046); the rest in
 `sim/` at the end. Checks 1 to 4 live in `ananke-raft`, over a generic group key, and
-checks 7 to 24 in `ananke-shard` (Q40). RAFT.md §2's checks carry over
+checks 7 to 25 in `ananke-shard` (Q40). RAFT.md §2's checks carry over
 with their state keyed by range first:
 
 1. **Election safety**, from a map of (range, term) to server. Today the key is the term
@@ -1402,9 +1501,9 @@ with their state keyed by range first:
    that a lease rests on have a check of their own, which the sweeps of the correct system
    ask on every seed (RAFT.md §2, `sim/lease.rs`; D-215).
 
-The new checks. Checks 7 to 12, 16, 18, 19 and 24 are properties; 13, 14, 15, 17 and 20 to
-23 are rule folds, which see a broken rule the first time it is exercised and not only
-when its consequence lands.
+The new checks. Checks 7 to 12, 16, 18, 19 and 24 are properties; 13, 14, 15, 17, 20 to
+23 and 25 are rule folds, which see a broken rule the first time it is exercised and not
+only when its consequence lands.
 
 7. **Descriptor agreement.** Fold `RangeCreated` of a bootstrap or a split, as the value
    at (range, `floor_index`), and `RangeDescriptor` at an apply, as the value at (range,
@@ -1452,7 +1551,14 @@ when its consequence lands.
    range's descriptor in force before its index, or whose descriptor is subsumed, is a
    violation; so is one whose effect is `out_of_span` for a key inside it. A `RaftRead`
    whose key lies outside the span of the descriptor at its `applied`, or on a subsumed
-   one, is a violation. Cheap, exact.
+   one, is a violation. Where the replica had stated a later generation of its range
+   than any value traced at or below that index — a restatement or an install, after a
+   crash between a durable apply and its trace — what it did must agree with its own
+   statement. It is then judged by check 7's map once a value of that generation, or of
+   a later one, is traced at or below the statement's index, and again at each later
+   value of the range. If none is when the whole run ends, it is a violation there if
+   the map made it one at once, or if the map as it stands does. The statement only
+   defers the verdict and is never the value, as in check 16 (D-224). Cheap, exact.
 10. **Owners' generations rise.** Fold the first `RaftApply` of each (range, index) with
     effect `applied` and a key, with the generation of its range's descriptor in force
     before that index from check 7: a map from key to the (generation, range) that last
@@ -1461,7 +1567,15 @@ when its consequence lands.
     `g + 1`, so without the range a left half writing a key its right sibling had written
     would pass. Reads are not folded: a read whose read index lies below a split may be
     served after the right half has written, and still linearizes before that write
-    (§9). Cheap. It is §1's rule, which meta and the client cache merge by.
+    (§9). A write by a replica that had stated a later generation than any traced counts
+    at the stated generation, and waits as in check 9 where the map alone does not show
+    it to be right. It is then judged by the generations that the map gives to it and to
+    the write before it, once a value of the stated generation, or of a later one, is
+    traced, and again at each later value of either range. Where the run ends, it is
+    judged as in check 9. Within one range the log orders the writes, not the trace: a
+    crash can put the first trace of an index behind that of a later one. Raft's check 4
+    asks the order of each server's applies (D-224). Cheap. It is §1's rule, which meta
+    and the client cache merge by.
 11. **A merge applies only where its preconditions hold.** Fold `RangeMerged` with
     `RangeSubsumed`, check 7's map, a history per (range, index) of the configuration in
     force, built from each `RaftConfig`'s `index` (check 3 keeps only the latest per
@@ -1469,12 +1583,13 @@ when its consequence lands.
     each `RangeMerged { range: L, right: R, begun: h, index: m, right_index: f }` on node
     `n`: some replica of R traced `RangeSubsumed { range: R, into: L, begun: h, index: f
     }` at the merge's right generation; L's end at `m − 1` is R's start at `f`; L's
-    configuration in force at `m − 1` and R's at `f` are the same plain voter set; and
-    `n`'s replica of R has applied at least `f`, which `right_applied` must also say. A
-    violation otherwise. Learners are not checked here: configuration entries carry none
-    (core.rs:1985-1988, 2044-2047), so a `RaftConfig`'s `learners` is always empty; a
-    replica of L on a node that lacks R, a learner or not, is caught by the last clause
-    if it merges at all.
+    configuration in force at `m − 1` and R's at `f` are the same plain voter set; no
+    replica of R ever traces a descriptor of a higher generation than that one, as a
+    change that was in flight at `f` would give it; and `n`'s replica of R has applied
+    at least `f`, which `right_applied` must also say. A violation otherwise. Learners
+    are not checked here: configuration entries carry none (core.rs:1985-1988,
+    2044-2047), so a `RaftConfig`'s `learners` is always empty; a replica of L on a node
+    that lacks R, a learner or not, is caught by the last clause if it merges at all.
     Cheap, exact.
 12. **A freeze ends only by its merge or an abort that took effect.** Fold
     `RangeSubsumed`, `RangeMerged`, `RangeMergeAborted` and `RangeUnfrozen`, in record
@@ -1503,7 +1618,9 @@ when its consequence lands.
     `RaftConfig` is traced, `d`'s replayed log, entries or floor, still reaches that
     `to_index`. A scenario in which a correct `d` can have lost its log by then leaves this out
     by name (D-216).
-    A violation otherwise. Cheap.
+    A violation otherwise. Stage E adds one question for a range that has merged another
+    one: before that `RaftConfig`, `d` has applied the last merge that the leader had
+    applied, or has installed a snapshot from at or above it (§7, D-208). Cheap.
 14. **A replica is collected only after its removal committed** (a rule fold, D-033, D-213).
     Fold `RangeRemoved` and `RangeCollectionAnswered` with check 7's map and each leader's
     configuration. A leader's answer to a node that its configuration in force or its open
@@ -1560,13 +1677,21 @@ when its consequence lands.
     block a `RangeIdsLeased` traced before it granted to the node that led P in the
     split entry's term, carrying the run that node's last `RangesRestated` before it
     took office in that term stated (D-137: the run, not only the node, §5's second
-    rule). Cheap, exact.
+    rule). The clauses on values and on configurations wait, as in check 9, where the
+    replica had stated a value below the change that no apply has traced, or where no
+    apply has traced the latest configuration below it. A node can have a range before
+    the split that makes it is traced, by an install or as the parent of a split. That
+    split then lies at or below the replica's index, and the map comes to the replica's
+    generation. If not, the id was taken twice (D-224). Cheap, exact.
 19. **The ranges tile the keyspace.** Fold check 7's map, in record order by first apply:
     the latest value of every range, with a range dropped at the first `RangeMerged` that
     names it as `right` until a later new value of it is traced. After every event no two
     of those spans overlap, and after every `RaftApply` of a range command they cover the
-    addressable keyspace with no gap. Where check 8 is one node, this is the cluster.
-    Incremental: an interval map.
+    addressable keyspace with no gap. Where check 8 is one node, this is the cluster. A
+    gap that descriptors stated past the latest values hold wholly waits, and so does an
+    overlap with a range that was stated clear of it. Either is over once the spans are
+    right and what was stated is traced, and is a violation where the whole run ends
+    before that (D-224). Incremental: an interval map.
 20. **A placeholder grants nothing** (a rule fold, Q22). Fold `RangeReplicaCreated`,
     `RangeCreated`, `RangesRestated`, `RangeRemoved`, `RaftRefused` and `RaftVote`. A
     `RaftVote` with `granted`, vote or pre-vote, of range R on node `n` when `n` has traced
@@ -1623,6 +1748,11 @@ when its consequence lands.
     range named it later than that, or if no entry of another range on that node has named it
     since. Otherwise it is that range's: a replica that its log brought back after a lost
     store is held to no span. Asked at the run's end. Cheap.
+25. **A request to a voter has a route** (D-223). Fold `RaftConfig` and `FrameUnrouted`.
+    A node that drops a request because it has no address of the server that it is for,
+    where its latest configuration of the range names that server a voter, in either set
+    while it is joint, is a violation. A request to a server that is catching up, and an
+    answer, are counted and not judged. Cheap.
 
 **The re-add window: a named sweep assertion, the "wrong if" of Q26.** A replica is
 (range, node) and `ServerId` stays the node (Q26), so a range collected from a node and
@@ -1743,11 +1873,11 @@ of its `RangeCreated` as the term the isolation began with.
 Decision time and durability time (D-047) divide as in RAFT.md §2. Checks 7 to 16, 18,
 19, 21, 23 and 24 are about what was durable and read durability time or record order: every
 event they fold is traced once its apply batch is durable. Check 20 folds `RaftVote`,
-traced once the vote is durable, as today. Check 17, check 22's `RaftChangeAccepted`
-and the rebalancer's `RebalanceMove` are traced as they happen, so their two times are
-equal. `RaftMatchStarted` is traced by the leader's step that raised `matched`, as
-`RaftProgressReset` is, and the re-add window assertion reads record order. The timer
-check and pre-vote's property read decision time, as today.
+traced once the vote is durable, as today. Check 17, check 22's `RaftChangeAccepted`,
+check 25's `FrameUnrouted` and the rebalancer's `RebalanceMove` are traced as they
+happen, so their two times are equal. `RaftMatchStarted` is traced by the leader's step
+that raised `matched`, as `RaftProgressReset` is, and the re-add window assertion reads
+record order. The timer check and pre-vote's property read decision time, as today.
 
 The pair rule holds for each: a variant in §10 fails each check, the balance, move,
 subsume and hold bounds included, and the correct system passes every seed; the re-add
@@ -1839,7 +1969,7 @@ are the sweep's to choose within Q39's budget, with seed shares sized so premerg
 near fifteen minutes (Q39).
 
 **What is asserted.** Every key linearizable, for the correct system on every seed,
-across the splits, merges and moves each scenario makes under its faults. Checks 7 to 24
+across the splits, merges and moves each scenario makes under its faults. Checks 7 to 25
 are the earlier and cheaper catch of every variant in §10; linearizability is the
 property SPEC names, so each variant whose named scenario can make it serve or write a
 key wrongly — `TrustStaleDescriptor`, `ApplyIgnoresSpan`, `ServeAfterSubsume`,
@@ -1955,11 +2085,14 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   `RaftApply` is traced only after the whole apply has returned (node.rs:1200-1223), so
   in `SplitNotAtomicWithDescriptor` it follows both batches and cannot aim the crash; the
   first `WalSynced` is the first batch in the variant and the only one in the correct
-  system. Writes to both halves resume once the victim restarts, so a restarted node
-  whose P still covers the right span can take one. Its test asserts on every seed that
-  the arm fired at that sync, and prints how often the restart shows the variant's state,
-  since whether the second batch is durable within one slice is the disk's draw (100 µs
-  to 2 ms, sim/raft.rs:2807-2808).
+  system. Once the victim is back it is given P's lead, and a client with the route from
+  before the split sends it a write to a right-half key, which a node whose P still covers
+  the right span takes. Then it is given R's lead too, if it came back with R: nodes 2
+  and 3 hold R in any case, and would serve it for a node 4 that lost it. A client with
+  the new routes reads that key, and writes and reads both halves (D-179). Its test
+  asserts on every seed that the arm fired at that sync. Whether the variant's second
+  batch is on the disk is the disk's draw (100 µs to 2 ms): it was missing on 990 of
+  1,000 seeds (D-181).
 - `sim/merge.rs`, directed, every seed, four nodes, two adjacent ranges L and R, both on
   nodes 1 to 3 as every range has three replicas (Q32), and a merge, in six shapes:
   (a) a move takes R's replica from node 3 to node 4 and the merge is proposed, which the
@@ -1989,25 +2122,36 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   node 3's vote and commits the abort. After a hold every cut heals. The scenario
   asserts per seed that node 1 appended `MergeAbort` while it led L and that no abort
   of the attempt took effect before its office ended;
-  (e) `Merge` before an abort in L's log, run with the coordinator's wait bound set below
-  a minimum election timeout, so that a leader of L that hears from no other replica
-  still leads when its wait passes the bound ([RAFT.md:375–378][raft-step-down]): R's leader on node 2
-  and the coordinator on node 3. Once the coordinator's wait has ended, node 3's link to
-  node 2 is blocked one way, and the coordinator appends `Merge` at `m` on nodes 1 and 3
-  and crashes before node 1 learns that `m` committed. Node 1, whose log holds `m` where
-  node 2's does not, is the only node that can be elected L's leader, and is, with
+  (e) a new leader of L with an unapplied `Merge` in its log, which proves the rule on
+  when a coordinator may propose (§6, D-208). It is one schedule in three runs. Node 1's
+  wait is set to five ticks, below a minimum election timeout, and every other node's is
+  the ordinary one (D-191), so that a leader of L that hears from no other replica still
+  leads when its wait passes the bound ([RAFT.md:375–378][raft-step-down]): R's leader on
+  node 2 and the coordinator on node 3. Once the coordinator's wait has ended, node 3's
+  link to node 2 is blocked one way, and the coordinator appends `Merge` at `m` on nodes 1
+  and 3 and crashes before node 1 learns that `m` committed. Node 1, whose log holds `m`
+  where node 2's does not, is the only node that can be elected L's leader, and is, with
   node 2's vote; at once node 2's link to node 1 is blocked one way, so node 1's no-op
-  cannot commit and `m` stays unapplied on it, and node 3 restarts with its links to
-  node 1 cut both ways and its block toward node 2 healed. Node 1's wait hears from no
-  replica of R but its own and passes its bound, and node 1 appends `MergeAbort` at
-  `i > m`; R, led from node 2 with node 3, still commits. After a hold the cuts between
-  nodes 1 and 3 heal, and node 2's block toward node 1 heals only once node 1 has
-  applied `m`: `m` was committed, so every later leader of L holds it and commits it,
-  and node 1's replica of R, cut off from R's leader since node 1 took office, is still
-  subsumed at `f` when node 1 applies it, so node 1's own check passes. `i` applies as
-  nothing or is truncated. The scenario asserts per seed that node 1 appended
-  `MergeAbort` above `m` and applied `m` as a merge, and the correct run that no
-  `RangeUnfrozen` of the attempt was traced;
+  cannot commit and `m` stays unapplied on it, and node 3 restarts with its links to node
+  1 cut both ways and its block toward node 2 healed. Node 1's wait hears from no replica
+  of R but its own and passes its bound. It has applied no entry of its own term, so on
+  the correct system it appends neither `Merge` nor `MergeAbort`. With the rule lifted, by
+  a test instrument, it appends `MergeAbort` at `i > m`. R, led from node 2 with node 3,
+  still commits. After a hold the cuts between nodes 1 and 3 heal, and node 2's block
+  toward node 1 heals only once node 1 has applied `m`: `m` was committed, so every later
+  leader of L holds it and commits it, and node 1's replica of R, cut off from R's leader
+  since node 1 took office, is still subsumed at `f` when node 1 applies it, so node 1's
+  own check passes. `i`, where there is one, applies as nothing or is truncated. Every run
+  asserts per seed that node 1 took office with `m` unapplied. The three runs:
+  *the correct system*: node 1's wait passes its bound while it leads, and it appends
+  neither `Merge` nor `MergeAbort` before it has applied an entry of its own term. `m`
+  applies as a merge, and no `RangeUnfrozen` of the attempt is traced;
+  *with the rule lifted*: node 1 appends `MergeAbort` above `m`, on every seed, and the
+  assertion on the rule fails there, which is what this run is for. The checks at apply
+  hold all the same: `m` applies as a merge, no abort of the attempt takes effect, and no
+  `RangeUnfrozen` of it is traced;
+  *with the rule lifted, under `UnfreezeBeforeAbortCommitted`*: check 12 trips on every
+  seed at a `RangeUnfrozen` of the attempt on node 2 or 3 while node 1 leads L (D-191);
   (f) a new leader of L finds an attempt it did not begin: the coordinator, L's leader,
   on node 1 and R's leader on node 2; from before `Subsume` commits node 3 is cut off
   from node 2, so node 3's replica of R stays below `f` and the coordinator can propose
@@ -2046,11 +2190,12 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   every crash restarted, at most four moves across the cluster and one per range at
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
-  checks 7 to 24 and linearizability, but not the timer check (Q39).
+  checks 7 to 25, linearizability and the re-add window assertion (D-208), but not the
+  timer check (Q39).
 
 | Variant | The rule it breaks | What catches it | Needs |
 |---|---|---|---|
-| `SplitNotAtomicWithDescriptor` | §5: a split's apply writes P's applied index, both descriptors and R's Raft state in one batch; the variant writes the applied index in P's usual batch and the descriptors and R's state in a second batch after it | check 7 at the restart after a crash between the two: the node restates P at an applied index past `s` with P's old span; check 8 at the same restart: the node holds no R; linearizability on the seeds where that node's P leads and accepts a right-half write R also accepts | `sim/split.rs` (iii), `Fault::CrashSplitting` |
+| `SplitNotAtomicWithDescriptor` | §5: a split's apply writes P's applied index, both descriptors and R's Raft state in one batch; the variant writes the applied index in P's usual batch and the descriptors and R's state in a second batch after it | check 7 at the restart after a crash between the two: the node restates P at an applied index past `s` with P's old span; check 8 at the same restart: the node holds no R; and, where that node's P leads then and takes a right-half write from a client with the old route, check 9 at its apply of the write, outside the span that the split left P, check 4 at the same entry, which P's other replicas refuse, and linearizability: R's readers never see the write (D-181) | `sim/split.rs` (iii), `Fault::CrashSplitting` |
 | `ApplyIgnoresSpan` | §3: the apply check is where a split takes effect for proposals in flight, and what makes a `RangeMismatch` at apply definite; the variant applies a command whatever its key | check 9 at the first applied write outside the span; check 10 when R has written the key first: a write by P at R's generation; linearizability: a write P acknowledged that R's readers never see | the sharded sweep's split under a pending right-half burst |
 | `ReadCheckAtReceiptOnly` | §3: a read is checked against the descriptor at the applied index it is served at; the variant checks it at receipt only, so a split applied between receipt and serving goes unseen | check 9 at the first `RaftRead` whose `applied` lies at or past the split, for a right-half key | the sharded sweep's split under a pending burst of right-half gets |
 | `TrustStaleDescriptor` | §3: a server checks a key against its own descriptor at receipt and at serving; the variant takes the range a request names as proof that the key is in it and checks neither, keeping the apply check. This is the owner's "client that trusts a stale descriptor", placed where trust can do harm: a client's cache is advisory by design and a stale one costs a round trip unless a server honours it (Q38) | check 9 at the first read served for a key outside the serving range's span; linearizability: a read through P after a split returns what R's writes have replaced | the sharded sweep's workload: a split while one client's cache still names the parent and another client writes the right half through R |
@@ -2064,8 +2209,8 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `MergeBeforeRightApplied` | §6: the coordinator waits for every replica of R to apply `Subsume`, and `Merge`'s apply checks its own node's; the variant keeps every voter-set check, waits for a majority and checks nothing on the node | check 11: `right_applied` below `f`; linearizability: that node's L lacks writes R committed below `f` and serves reads without them once it leads | `sim/merge.rs` (b) |
 | `MergeTakesLeftGeneration` | §1 and §6: a merged range's generation is max(g_L', g_R) + 1; the variant gives it g_L' + 1 | check 18 at the merge's apply; check 10 at the merged range's first write to a right-span key R wrote at a higher generation; meta's convergence bound, since meta keeps R's record over the merged one | `sim/merge.rs` (a) |
 | `ServeAfterSubsume` | §6: a subsumed range serves nothing and applies nothing from `f`; the variant's R keeps serving reads and applying writes | check 9 at the first read or write on a subsumed descriptor; linearizability: a read through R returns a value L has overwritten | `sim/merge.rs` (c) |
-| `UnfreezeBeforeAbortCommitted` | §6: `Unfreeze` is proposed only once the abort has taken effect on the proposer's node, or its record has been read; the variant proposes `Unfreeze` in the round it appends `MergeAbort` | in `sim/merge.rs` (d), check 12's first clause, at the unfreeze's apply, before any abort of the attempt took effect; in (e), where the merge wins, check 12's second clause at node 1's apply of `m`, and on the seeds where both R, unfrozen on nodes 2 and 3, and the merged L then take writes to the right span, check 10 and linearizability. Check 19 sees (e) only if R traces a value after the merge, since R's unfreeze is traced before the merge that drops R from its fold | `sim/merge.rs` (d) and (e) |
-| `MergeNotResumed` | §6: a new leader of L that takes office with L `Merging` asks R and completes or aborts; the variant's new leader does nothing | the bound of §8 on a subsumed range being merged or unfrozen: no entry of the attempt follows `MergeBegin` in L's log, so R's leader's ask after its bound finds no abort record in L and nothing ends the freeze | `sim/merge.rs` (f) |
+| `UnfreezeBeforeAbortCommitted` | §6: `Unfreeze` is proposed only once the abort has taken effect on the proposer's node, or its record has been read; the variant proposes `Unfreeze` in the round it appends `MergeAbort` | in `sim/merge.rs` (d), check 12's first clause, at the unfreeze's apply, before any abort of the attempt took effect; in (e)'s third run, where the merge wins, the same clause at an unfreeze on node 2 or 3 while node 1 leads L. Check 12's second clause at node 1's apply of `m` is measured there, and asserted only if it holds on every seed (D-191); so is what follows on the seeds where both R, unfrozen on nodes 2 and 3, and the merged L then take writes to the right span: check 10 and linearizability. Check 19 sees (e) only if R traces a value after the merge, since R's unfreeze is traced before the merge that drops R from its fold | `sim/merge.rs` (d) and (e) |
+| `MergeNotResumed` | §6: a new leader of L that finds an attempt asks R and completes or aborts; the variant's new leader does nothing | the bound of §8 on a subsumed range being merged or unfrozen: no entry of the attempt follows `MergeBegin` in L's log, so no ask of R's leader finds an abort record in L, and nothing ends the freeze | `sim/merge.rs` (f) |
 | `ChangeWhileFrozen` | §6: a node refuses `Change` for a range that is merging or subsumed, and a leader accepts none before it has applied its term's first entry; the variant accepts one whenever its core has none in flight, as today | check 22 at the acceptance | the sharded sweep's `Change` to a range it is merging |
 | `RemoveBeforeCaughtUp` | §7 and D-029: a move is one change whose joint entry waits for the incoming replica's catch-up; the variant's rebalancer removes the outgoing replica and then adds the incoming one | check 15 at the removal's configuration; the hold check of §8: the correct move commits through the other stayer and the caught-up node 4, and the variant, on nodes 1 and 2 with one crashed, commits nothing until the crashed one restarts | `sim/move.rs` (a) |
 | `JointBeforeCaughtUp` | D-029, RAFT.md §1: learners first, the joint entry once a round to each is shorter than a minimum election timeout; the variant proposes the joint entry at once | check 13; the hold check of §8: node 4 holds nothing when the stayer crashes and its snapshot is held, so the range commits nothing where the correct move's node 4 already holds the log | `sim/move.rs` (a) |
@@ -2148,20 +2293,22 @@ tree stands. A node has one engine (Q2).
    can install into that engine. The node re-seeds into a fresh engine in a new
    directory beside the refused one, which stays marked lost and quiesced, so D-041's
    rule that a directory that held a store never opens fresh holds; the fresh engine is
-   opened at once, each range installed live (item 5) as its stream completes, and a
-   durable per-replica refused mark is written into the new engine before it serves
-   (Q15). None of these exists today: not the new directory beside a refused one, not
-   the live install, not the mark. Since D-212 the new directory is marked whole once the
-   last of those marks is durable. A start looks at the newest directory alone, and opens
-   one that a re-seed built only if it is marked so. Otherwise the node is refused again
-   and re-seeds into the next one, whatever is left beside it.
+   opened at once. Ranges 0 and 1 are made in it, each with a durable refused mark before
+   it serves (Q15). Every other range comes back through a placeholder (§5), by a snapshot
+   that brings its descriptor, installed live (item 5) with the same mark in its batch, and
+   never by its log alone. A later start on that directory makes no user range from
+   configuration either (D-225). None of these exists today: not the new directory beside a
+   refused one, not the live install, not the mark. Since D-212 the new directory is marked
+   whole once the marks of ranges 0 and 1 are durable. A start looks at the newest directory
+   alone, and opens one that a re-seed built only if it is marked so. Otherwise the node is
+   refused again and re-seeds into the next one, whatever is left beside it.
    Issue #45 records when whole-node refusal is to be
    revisited: if losses in a shared engine turn out to be mostly attributable table
    drops. §6's stalled replica is not a refusal and needs none of this.
 
 **Raft (`ananke-raft`) and the range layer (`ananke-shard`).** Q40 divides them:
 `ananke-shard` holds §4's node (tasks, round, batch frames, inbox), descriptors, split
-and merge, the meta state machine, the rebalancer, the range client, checks 7 to 24 and
+and merge, the meta state machine, the rebalancer, the range client, checks 7 to 25 and
 the range variants; `ananke-raft` keeps the core, the codec, the store, parameterised by
 a key prefix, snapshots, refusal and adoption, checks 1 to 4 over a generic group key,
 and its Phase 2 variants, and never names a descriptor or a span.
@@ -2182,10 +2329,10 @@ and its Phase 2 variants, and never names a descriptor or a span.
    leaves snapshot chunks in frames of their own (Q41).
 3. *Commands for ranges.* `Command` is `Put`, `Delete`, `Cas`, `Get`, `Transfer`,
    `Change` (apply.rs:35-77); §5 to §7 add `Split`, `MergeBegin`, `Subsume`, `Merge`,
-   `MergeAbort`, `Unfreeze`, `MetaUpdate`, `AddNode`, `RemoveNode`, a refill of a node's
-   block of range ids carrying the node and its run nonce, whose apply traces
-   `RangeIdsLeased` (§5, Q17), and the lookups
-   `Descriptor`, `Applied` and `Summary`, which are reads.
+   `MergeAbort`, `Unfreeze`, an operator's `RequestMerge`, `MetaUpdate`, `AddNode`,
+   `RemoveNode`, a refill of a node's block of range ids carrying the node and its run
+   nonce, whose apply traces `RangeIdsLeased` (§5, Q17), and the lookups `Descriptor`,
+   `Applied`, `MergeStatus` (§6, D-208) and `Summary`, which are reads.
 4. *Descriptors in apply.* `apply_command` writes the command and the applied index in
    one batch and checks no key against anything (apply.rs:244-274). §3's apply check,
    the `effect` it traces, and §5's and §6's batches go there.
@@ -2222,7 +2369,7 @@ and its Phase 2 variants, and never names a descriptor or a span.
 12. *The checker keyed by range.* `invariants::Checker` keys every map by server, term
     or index (invariants.rs:253-282) and takes `1..=servers` as the first configuration
     (invariants.rs:289-295); §8's checks 1 to 4 need a group key and `RangeCreated`, and
-    checks 7 to 24 and the re-add window assertion are new, each under the incremental
+    checks 7 to 25 and the re-add window assertion are new, each under the incremental
     checker's equivalence test with a variant that trips it (sim/tests/raft.rs:2105-2189).
     The assertion needs `RaftMatchStarted` from the core and `incarnation` on
     `RangeRemoved` and `RangeCreated` (§8); today the core traces a changed incarnation
@@ -2241,8 +2388,9 @@ and its Phase 2 variants, and never names a descriptor or a span.
     (snapshot.rs:193-228). With one engine per node, two ranges' takes at one index
     collide, one range's sweep deletes other ranges' checkpoints, and §4's re-seeds
     toward one node restart each other. Staging, versions and the sweep need keying by
-    range; the receiver needs one assembly per (range, sender), under a cap (Q14); and
-    §5's `Overlaps` answer is new.
+    range; the receiver needs one assembly per (range, sender), under a cap (Q14); a
+    stream is known by its take as well, since two takes of a range at one index can cut
+    their tables at different keys (D-226); and §5's `Overlaps` answer is new.
 15. *A read served at one version.* The core traces `RaftRead` when it confirms a read
     (core.rs:1175, 1202), holding neither the key, which stays in the server's `reads`,
     nor the applied index the read is served at; the server then serves from the
@@ -2298,7 +2446,7 @@ and its Phase 2 variants, and never names a descriptor or a span.
    message, what the checks read — range, kind, term, and for an AppendEntries or a chunk
    whether it resets a timer — in place of the frame's bytes, and a cap other than
    400 000 (sim/raft.rs:136). `sim/balance.rs` records without payloads or polls and
-   raises its record cap, and runs the balance check, checks 7 to 24 and linearizability,
+   raises its record cap, and runs the balance check, checks 7 to 25 and linearizability,
    which fold events, but not the timer check (Q39). Dropping payloads outright elsewhere
    is not open: the timer replay and other sweep checks decode `MessageSent` payloads
    with `Frame::decode` (sim/raft.rs:1264-1299, 1846-1853, 2237-2246, 2470-2482,
@@ -2325,7 +2473,8 @@ and its Phase 2 variants, and never names a descriptor or a span.
    `ClientSend`'s `invoked` (Q10).
 10. *The new scenarios' arms.* `Fault::CrashSplitting`, `Fault::MetaReorder` and
     `Fault::CrashCollecting` (§10) are new, each on its own stream (D-031), with
-    `sim/shard.rs`, `sim/split.rs`, `sim/merge.rs`, `sim/move.rs` and `sim/balance.rs`.
+    `sim/shard.rs`, `sim/split.rs`, `sim/merge.rs`, `sim/move.rs`, `sim/balance.rs` and
+    `sim/scale.rs`.
 
 ## 12. Stages
 
@@ -2357,13 +2506,16 @@ the stage that first pins Phase 3 seeds (Q13).
   runs, at the gate's 20, CI's 100 and the premerge's 1 000 before the stage's merge is
   asked, and at the nightly's 10 000 (D-040, DECISIONS.md:1735-1739) before a later stage
   relies on a bound the stage asserts, since a bound is chosen so that the correct system
-  never trips it over ten thousand seeds (§10). One scenario is excepted by name:
-  `sim/balance.rs`, whose tiers are set by its measured cost (Q30) and stated under
-  Stage E.
+  never trips it over ten thousand seeds (§10). Two scenarios are excepted by name.
+  `sim/balance.rs` has its tiers set by its measured cost (Q30), stated under Stage E.
+  `sim/scale.rs`, Stage E's run of the node with many ranges that do not move, has two
+  forms (D-208): the one with a hundred ranges runs at every tier as this rule asks, and
+  the one with a thousand on counts set by its measured cost, which in CI is never none.
 - Before a stage is tagged, the nightly at ten thousand seeds runs on the stage's branch
   and is green: every sweep and directed scenario the stage runs, the correct system on
-  every seed and every variant to its standard, `sim/balance.rs` at the count its
-  measured cost sets. This is the owner's addition of 2026-09-15, and it applies to every
+  every seed and every variant to its standard, `sim/balance.rs` and the
+  larger form of `sim/scale.rs` at the counts that their measured cost sets. This is the
+  owner's addition of 2026-09-15, and it applies to every
   stage whether or not a later stage relies on the stage's bounds: Phase 2's
   thousand-seed tier was green on trees where ten thousand then found the adoption and
   stream bugs of seeds 6325 and 5909 (docs/devlog/02-phase-2.md; D-041, D-043), so a
@@ -2581,9 +2733,10 @@ the membership scenario's extension, with what it found (Q34).
   routes: a client takes its key's range from the scenario's fixed map.
 - A loss in the shared engine (Q15; §11, storage 8): the whole node refused; its re-seed
   into a fresh engine in a new directory beside the refused one, which stays marked lost
-  and quiesced, opened at once, each range installed live as its stream completes, and a
-  durable per-replica refused mark written into the new engine before it serves; and, since
-  D-212, the new directory marked whole after the last of those marks, without which no
+  and quiesced, opened at once, ranges 0 and 1 made in it and each user range installed live
+  as its stream completes (D-225), and a durable per-replica refused mark written into the new
+  engine before it serves; and, since D-212, the new directory marked whole after the marks of
+  ranges 0 and 1, without which no
   start opens it.
   Incarnation and quarantine are per replica (Q26), the incarnation drawn at each creation
   of a replica from the node's generator (SHARD.md:1372-1379), and `RaftRecovered`,
@@ -2596,7 +2749,8 @@ the membership scenario's extension, with what it found (Q34).
   one another; and a crash arm on a stream of its own, `reseed-crash` (D-031), that
   crashes the refused node after one replica's refused mark is written into the new
   engine and before that replica answers anything other than its re-seed stream, then
-  restarts it.
+  restarts it. Since D-225 that replica is range 1's, and a second crash falls on the first
+  mark that an install writes.
 - Leader-relative fault arms choose their range from their own stream (§11, env 8).
 
 **Entry criterion.** Stage A's exit, which puts Q16's queue under the batch frames and
@@ -2622,10 +2776,12 @@ Q13's method under the cores' seeds; and questions 1 to 3 approved.
   stream, none abandoned for a chunk of another identity, which today restart each other
   (SHARD.md:573-576); (c) traces each replica's refused mark durable before that replica's
   first answer other than its re-seed stream, the event that records the mark named in the
-  node's entry; (d) after the arm's crash, restarts the replica whose mark was written as
-  refused, and re-seeds it; and (e) ends the run with the refused directory still marked
-  lost and no file in it changed after the refusal, so it never opened fresh (D-041). The
-  arm's firing is asserted on every seed. The variant approved under question 3 is caught
+  node's entry, and has a user range's placeholder answer nothing before that mark but
+  rejections that carry the refused and the re-seeded mark (D-225); (d) after the arm's
+  crash, restarts the replica whose mark was written as refused, and re-seeds it; and (e)
+  ends the run with the refused directory still marked lost and no file in it changed after
+  the refusal, so it never opened fresh (D-041). The arm's firing is asserted on every seed.
+  The variant approved under question 3 is caught
   at the tier its measured rate supports, *rate*, since what a crash keeps of an unsynced
   write is the disk's draw, as for `RemovalNotDurable` (§10).
 - Follower compaction: the largest in-memory log of any follower replica, in entries,
@@ -2933,8 +3089,9 @@ shipped (Q38). Check 19's variant as question 2 settles it.
 
 - The operator's `AddNode` and `RemoveNode`, writes to range 0 carrying the node's id and
   address, traced `NodeAdded` and `NodeRemoved` (Q8); a leader reaches a non-bootstrap
-  node through its record, and a placeholder's rejection reaches a leader its node holds
-  no record of through the frame it answers (§5, D-180).
+  node through its record, and the configurations of its ranges carry the address from
+  there (§7, D-223). A placeholder's rejection reaches a leader its node has no address
+  of through the frame it answers (§5, D-180).
 - A move (§7, steps 1 to 6): one `Change { voters: old − {s} ∪ {d} }`, never a removal and
   then an addition; `d`'s placeholder fed a snapshot through its hint of 1 (Q22), under
   the overlap rule; catch-up by D-029's round as built, a snapshot-fed learner counting
@@ -2962,11 +3119,11 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   the guard (§11, raft 8).
 - The re-add window (§8; Q26): the named sweep assertion, over `RaftMatchStarted`
   (Stage B) and the incarnations `RangeRemoved` and `RangeCreated` carry.
-- The folds: checks 13, 14, 15, 21 and 23; check 22's clause on a leader's first entry; check
-  18's clause for a configuration change; check 8's clause that a node that is not a voter
-  of P at `s` traces no `RangeCreated { cause: split }` of R; the hold check and the move
-  bound; the timer check's skips for a replica that knows that it is out, for one that its
-  node holds to delete it (D-166) and for a removed one (§8).
+- The folds: checks 13, 14, 15, 21, 23 and 25; check 22's clause on a leader's first
+  entry; check 18's clause for a configuration change; check 8's clause that a node that
+  is not a voter of P at `s` traces no `RangeCreated { cause: split }` of R; the hold
+  check and the move bound; the timer check's skips for a replica that knows that it is
+  out, for one that its node holds to delete it (D-166) and for a removed one (§8).
 - `sim/shard.rs` draws moves, among them a move onto a range just after a split, before
   its log is compacted, so the incoming learner replays `s`, and a crash of a range's
   leader while a move's learner catches up (§10). This plan adds two draws to §10's
@@ -2986,8 +3143,8 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
 
 - `sim/shard.rs` with splits and moves: the correct system passes every seed at every
   tier; every key linearizable across the splits and moves it makes under faults, on
-  which SPEC's "rebalance" rests (§9); checks 1 to 4, 6 to 10, 13 to 21, 23 and 24, and check
-  22's first-entry clause, hold.
+  which SPEC's "rebalance" rests (§9); checks 1 to 4, 6 to 10, 13 to 21 and 23 to 25,
+  and check 22's first-entry clause, hold.
 - `sim/shard.rs`'s coverage, counted per run and printed at every tier, and each asserted
   non-zero over CI's hundred seeds and above: splits refused at proposal while a change
   catches up; splits applied as `refused` because the configuration at or below `s` was
@@ -3010,7 +3167,8 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   `C_new`'s commit to its collection, against Q27's ten maximum election timeouts, which
   are unmeasured and open to change.
 - The equivalence test, each fold against the variant of this stage that trips it:
-  check 7, built in Stage C, against `SplitNotAtomicWithDescriptor`; check 8's non-voter
+  check 7, built in Stage C, against `SplitNotAtomicWithDescriptor`, which trips check 8's
+  right half's clause and check 9 too (D-181); check 8's non-voter
   clause against `SplitCreatesRightOnNonVoter`; check 13 against `JointBeforeCaughtUp`;
   check 14 against `GcBeforeRemovalCommitted`, and its clause on a leader's answer against
   `CollectionAnswersNamedAsker` (D-166); check 15 against `RemoveBeforeCaughtUp`;
@@ -3042,10 +3200,10 @@ hashes in Stage B and move none here.
   clause; the sharded sweep's move just after a split; *rate*. No learner replays `s`
   before this stage's moves.
 - `SplitNotAtomicWithDescriptor` — breaks §5's single apply batch; caught at the restart
-  by check 7 and check 8, and by linearizability on the seeds where that node's P leads
-  and accepts a right-half write R also accepts (§9); `sim/split.rs` (iii) with
-  `Fault::CrashSplitting`; *rate*, since whether the second batch is durable within one
-  slice is the disk's draw.
+  by check 7 and check 8, and by checks 4 and 9 and linearizability at the right-half
+  write that the node takes as P's leader (§9); `sim/split.rs` (iii) with
+  `Fault::CrashSplitting`; *rate*, 990 of 1,000 seeds by all five, since whether the
+  second batch is on the disk is the disk's draw (D-181).
 - `RemoveBeforeCaughtUp` — breaks §7's one change per move (D-029); caught by check 15, a
   rule fold that sees the variant's removal-first configuration on every seed the move
   runs, and by the hold check on the seeds where (a)'s crash leaves the range without a
@@ -3094,11 +3252,12 @@ workload.
 
 **Questions proposed before code.**
 
-1. *Shape (e)'s wait bound.* `sim/merge.rs` (e) needs the coordinator's wait bound set
-   below a minimum election timeout (SHARD.md:1674-1676). If the node cannot set it, (e)
-   cannot be built as written, and `UnfreezeBeforeAbortCommitted`, whose approved need is
-   (d) and (e) (SHARD.md:1738), would rest on (d) alone. That is returned to the owner
-   before the merge's code, not recorded in the merge's entry after it.
+1. *Shape (e)'s wait bound.* Answered. `sim/merge.rs` (e) needs a coordinator's wait set
+   below a minimum election timeout, and the wait is a setting of the node, so (e) can set
+   it (D-191). Since D-208 no correct coordinator appends an abort above a merge, and (e)
+   is the proof of that rule, in three runs. `UnfreezeBeforeAbortCommitted` keeps both of
+   its shapes,
+   (d) and (e).
 2. Check 19's variant, if Stage C's question 2 chose `UnfreezeBeforeAbortCommitted` in
    (e): the rate at which R traces a value after the merge, measured on (e)'s seeds.
 
@@ -3106,17 +3265,24 @@ workload.
 
 - Merge (§6; Q24, Q25): `MergeBegin`, `Subsume`, `Merge`, `MergeAbort` and `Unfreeze`,
   each naming the attempt by `MergeBegin`'s index `h` and re-checked at apply; the
-  coordinator's wait for every replica of R at `f`; the abort, and `Unfreeze` proposed
-  only on the abort's effect or on reading its durable record; a new leader of L that
-  resumes, and R's leader asking after a bound; range commands resent; a replica that
-  lacks R at `f` stalling, traced `RangeMergeStalled`, without refusing its node, and a
-  snapshot of L at or above `m` replacing that R (Q27); L's pre-merge snapshot not
+  coordinator's wait for every replica of R at `f`; no `Merge` or `MergeAbort` proposed
+  before the leader has applied an entry of its own term, and no abort after its own
+  `Merge` in that term (D-208); the abort, and `Unfreeze` proposed only on the abort's
+  effect or on reading its durable record; a new leader of L that resumes, and R's
+  leader asking after every bound as long as R is frozen; range commands resent; a
+  replica that lacks R at `f` stalling, traced `RangeMergeStalled`, without refusing its
+  node, and a snapshot of L at or above `m` replacing that R, as one of any other range
+  does that holds R's start key at a higher generation (Q27); L's pre-merge snapshot not
   streamed after the merge; the merged generation max(g_L', g_R) + 1 (Q6); R's table
-  range-deleted (Stage A) and R's quarantine not taken (Q26); and Q23's rules for a merge,
-  no `Change` from the proposal of `MergeBegin` and none for a range merging or subsumed.
-  R's mark raised to *never* before each of the two switches that end R on a node (§6,
-  D-211). And a second proof for a collector: a node that left R before the merge can be fed
-  a late checkpoint of R, and no leader of R is left to tell it that it is out.
+  range-deleted (Stage A) and R's quarantine not taken (Q26); and Q23's rules for a
+  merge, no `Change` from the proposal of `MergeBegin` and none for a range merging or
+  subsumed. R's mark raised to *never* before each of the four switches that can end R
+  on a node: the merge's apply, the two installs, and a collection on the second proof
+  (§6, D-208, D-211). And a second proof for a collector: a node that left R before the
+  merge can be fed a late checkpoint of R, and no leader of R is left to tell it that it
+  is out. It is no proof while the node's own L still needs that R. A server that joins
+  a range which has merged another one counts as caught up only once it has applied that
+  merge (§7, D-208).
 - The rebalancer (§7): on the node whose replica of range 0 leads, reading descriptors
   when it takes over (Q29); the goal of Q30; replica sets from meta and counts from each
   node's memory (Q31); quarantined replicas moved off first, one per range (Q33); a
@@ -3129,14 +3295,28 @@ workload.
   length of the frame it came from, which env 4 does not list and Q12's byte figures need
   (SHARD.md:1957-1965); a run-length hint that counts work; nodes added to and removed
   from a running simulation.
-- The folds: checks 11 and 12; check 18's merge clause; check 22's clause for a merging or
-  subsumed range; the subsume bound; the balance check; the timer check's skip for a
-  stalled replica (§8).
+- The folds: checks 11 and 12; check 18's merge clause; check 22's clause for a merging
+  or subsumed range; check 13's question for a range that has merged another one (§8);
+  the subsume bound; the balance check; the timer check's skip for a stalled replica
+  (§8); and the assertion on when a coordinator may propose, both halves of it (§6,
+  D-208).
 - `sim/merge.rs` (a) to (f) (§10); `sim/shard.rs` draws merges and a `Change` sent to a
-  range it is merging (§10); `sim/balance.rs` (§10; Q30, Q39).
+  range it is merging (§10); `sim/balance.rs` (§10; Q30, Q39); `sim/scale.rs`, a node with
+  many ranges that do not move, in its two forms (§12's rule on seeds, D-208).
 - The devlog.
 
-**Entry criterion.** Stage D's exit. Question 1 approved.
+**Entry criterion.** Stage D's exit, with one exception (D-208). A pull request may land
+before it that meets four conditions:
+
+- it changes nothing that a scenario of Stages A to D does or decides: its code is new and
+  unused there, or off by default, or a speed-up with the same verdicts;
+- it moves no pinned trace hash;
+- it conflicts with no open Stage D branch where `main` does not already, apart from the
+  three files that are resolved by hand (AGENTS.md §6.6);
+- nothing measured with it before Stage D's exit counts as evidence for Stage E's exit.
+
+Stage D goes first wherever the two want the same review, the same place on GitHub, the
+laptop or the same merge. Question 1 is answered (D-191, D-208).
 
 **Exit criteria.**
 
@@ -3144,10 +3324,13 @@ workload.
   coordinator refuses the first merge and completes the second; (b) traces
   `RangeMergeAborted` and a later `RangeUnfrozen`; (c) a request naming R reached node 2
   while its R was subsumed; (d) node 1 appended `MergeAbort` while it led L and no abort of
-  the attempt took effect before its office ended; (e) node 1 appended `MergeAbort` above
-  `m` and applied `m` as a merge, with no `RangeUnfrozen` of the attempt in the correct
-  run; (f) a new leader of L took office with L `Merging` and no entry of the attempt
-  after `MergeBegin` in L's log (§10). Shape (e) is built as question 1 is answered.
+  the attempt took effect before its office ended; (e) in all three runs node 1 took
+  office with `m` unapplied; the correct system appended neither `Merge` nor `MergeAbort`
+  there before it had applied an entry of its own term; with the rule lifted node 1
+  appended `MergeAbort` above `m` and the assertion on the rule failed; and in both `m`
+  applied as a merge, with no `RangeUnfrozen` of the attempt; (f) a new leader of L took
+  office with L `Merging` and no entry of the attempt after `MergeBegin` in L's log (§10).
+  Shape (e)'s third run is under `UnfreezeBeforeAbortCommitted`, below.
 - Shape (f)'s timing, measured, not argued: the per-seed assertion above holds on every
   seed of every tier that runs `sim/merge.rs`. If it does not, shape (d) is reworked to
   catch `MergeNotResumed` and (f) is dropped, with the reason in the merge's entry.
@@ -3155,17 +3338,18 @@ workload.
   under faults" (SPEC.md:307): every key linearizable on every seed of `sim/shard.rs` with
   splits, merges and moves, of `sim/balance.rs` at its tiers, and of `sim/split.rs`,
   `sim/merge.rs` and `sim/move.rs`; on each, every check it runs holds. `sim/shard.rs`,
-  `sim/split.rs`, `sim/merge.rs` and `sim/move.rs` run checks 1 to 4 and 6 to 24 and the
-  re-add window assertion. `sim/balance.rs` runs what Q39 lists — the balance check,
-  checks 7 to 24 and linearizability, not the timer check — and two things more:
+  `sim/split.rs`, `sim/merge.rs` and `sim/move.rs` run checks 1 to 4 and 6 to 25 and the
+  re-add window assertion. `sim/balance.rs` runs what Q39 listed — the balance check,
+  checks 7 to 25 and linearizability, not the timer check — and two things more:
   - the state of checks 1 to 4 that checks 11, 13 and 18 fold — check 1's map, check 2's
     replayed logs, check 3's configurations and check 4's applied index
     (SHARD.md:1248-1250, 1271-1272, 1312-1313) — which is those checks' own folds, so
     checks 1 to 4 are asserted with them. This follows from checks 11, 13 and 18 as §8
     defines them, not a widening of Q39's list, which excludes only the timer check;
-  - the re-add window assertion, which Q26 asks on every sweep seed and Q39's list does
-    not name. `sim/balance.rs` moves replicas off and back onto nodes, and so can draw a
-    re-add; this reading of Q26 is put to the owner with the plan.
+  - the re-add window assertion, which Q26 asks on every sweep seed, and which Q39's list
+    names since D-208. `sim/balance.rs` moves replicas off and back onto nodes, and so can
+    draw a re-add, and there the assertion has something to find. This reading of Q26 is
+    settled (D-208).
 - SPEC §4's second, a 1 000-range cluster in simulation balanced within 10 % after node add
   and remove (SPEC.md:308): `sim/balance.rs`, a thousand ranges made by driver splits
   (Q18) on ten nodes, an eleventh added and a non-bootstrap node removed (Q9), under
@@ -3219,10 +3403,11 @@ says so and re-audits theirs.
   from `f`; caught by check 9, and by linearizability on some seed where a read through R
   returns a value L overwrote (§9); `sim/merge.rs` (c); *every seed*.
 - `UnfreezeBeforeAbortCommitted` — breaks §6's rule that `Unfreeze` is proposed only once
-  the abort has taken effect or its record has been read (Q24); caught in (d) by check
-  12's first clause, and in (e) by check 12's second clause at node 1's apply of `m`, with
-  check 10 and linearizability on the seeds where both R and the merged L then take
-  right-span writes; `sim/merge.rs` (d) and (e); *every seed*.
+  the abort has taken effect or its record has been read (Q24); caught by check 12's first
+  clause in (d), and in (e)'s third run, where the unfreeze lands on node 2 or 3 while
+  node 1 leads L. Check 12's second clause at node 1's apply of `m`, and check 10 and
+  linearizability on the seeds where both R and the merged L then take right-span writes,
+  are measured there (D-191); `sim/merge.rs` (d) and (e); *every seed*.
 - `MergeNotResumed` — breaks §6's rule that a new leader of L finding L `Merging` completes
   or aborts; caught by the subsume bound (§8); `sim/merge.rs` (f); *every seed*.
 - `ChangeWhileFrozen` — breaks §6's and Q23's refusal of `Change` for a range merging or
@@ -3244,10 +3429,11 @@ once the owner tags and publishes it; the release notes of that release record 0
 format break (Q5, condition 3).
 
 **DECISIONS.md entries.** Merge (Q24, Q25; Q27's exception for a merged L's snapshot;
-Q26's R quarantine not taken), with the subsume bound as measured and shape (e) as
-question 1 is answered. The rebalancer (Q29 to Q33, Q42 with its parameters as measured,
-Q8's drain, Q9), with `sim/balance.rs`'s tiers and cost per seed. SPEC §4's exit criteria
-as measured, with Q30's balance bound and Q12's figures at 1 000 ranges.
+Q26's R quarantine not taken), with the subsume bound as measured and shape (e)'s figures
+under its own setting of the wait (D-191). The rebalancer (Q29 to Q33, Q42 with its
+parameters as measured, Q8's drain, Q9), with `sim/balance.rs`'s tiers and cost per seed.
+SPEC §4's exit criteria as measured, with Q30's balance bound and Q12's figures at 1 000
+ranges.
 
 **Every variant of §10, placed once.** The twenty-eight of §10's table are placed eight in
 Stage C, twelve in Stage D and eight in Stage E, each in the stage where its catching
@@ -3268,7 +3454,7 @@ Each stage stops for review.
 | B | §4's node in `ananke-shard` with four static ranges per node (Q14, Q40, Q41); trace and checks 1–4 keyed by range; live installs; follower compaction; Q15's refusal and re-seed | `sim/raft.rs`, `sim/membership.rs`, sharded `sim/quorum.rs`; the re-seed shape; step cost, apply lag and follower log measured | 0 (Phase 2's 16 re-asserted; re-seed variant proposed) |
 | C | descriptors, routing and `RangeMismatch` (Q10); bootstrap (Q7); root and meta (Q3, Q4); id blocks (Q17); split, placeholders, overlap rule (Q18–Q23, Q27) | `sim/shard.rs` with splits and `Fault::MetaReorder`; `sim/split.rs` (i), (ii) | 8 |
 | D | node records (Q8); moves by joint consensus (§7); collection (Q27); the change guard (Q23); re-add window (Q26) | `sim/shard.rs` with moves, joint-configuration splits and re-adds; `sim/move.rs` (a)–(c); `sim/split.rs` (iii); `sim/collection.rs` | 12 (re-add variant proposed) |
-| E | merge (Q24); the rebalancer (Q29–Q33, Q42); large runs (env 4–6); SPEC §4's exit criteria; devlog | `sim/merge.rs` (a)–(f); `sim/shard.rs` with merges; `sim/balance.rs` at its measured tiers | 8 |
+| E | merge (Q24); the rebalancer (Q29–Q33, Q42); large runs (env 4–6); SPEC §4's exit criteria; devlog | `sim/merge.rs` (a)–(f); `sim/shard.rs` with merges; `sim/balance.rs` at its measured tiers; `sim/scale.rs` | 8 |
 
 ## 13. Decisions
 
@@ -3433,10 +3619,11 @@ item 11), and D-043 streams to every designated follower at once.
 
 **Q15. A loss in a shared engine.** _Load-bearing._ Refuse the whole node on a loss in
 its shared engine. Re-seed into a fresh engine in a new directory beside the refused one
-(which stays marked lost and quiesced), opened at once, each range installed live as its
-stream completes, with a durable per-replica refused mark written into the new engine
-before it serves, and the new directory marked whole after the last of them, without which
-no start opens it (#99, D-212).
+(which stays marked lost and quiesced), opened at once. Ranges 0 and 1 are made in it, and
+every user range comes back by a snapshot that brings its descriptor, installed live as its
+stream completes (D-225). Each replica has a durable refused mark in the new engine before it
+serves, and the new directory is marked whole after those of ranges 0 and 1, without which no
+start opens it (#99, D-212).
 Issue #45 records the "wrong if": revisit whole-node refusal if losses
 in a shared engine turn out to be mostly attributable table drops. Reason: lost log
 records cannot be attributed to ranges, so refusal per range is not safe in general
@@ -3506,13 +3693,17 @@ voter set, which can be loosened later but not easily tightened.
 **Q24. The merge protocol.** _Load-bearing._ The draft's merge protocol: L's leader
 coordinates; waits for every replica of R at `f`; abort and unfreeze; attempts named by
 `MergeBegin`'s index `h`, re-checked at apply; `Unfreeze` proposed only on the abort's
-effect or on reading its durable record; both a new leader of L and R's leader after a
-bound may unfreeze; range commands resent; a replica lacking R at `f` stalls without
-refusing its node; L's pre-merge snapshot not streamed after the merge; the rebalancer
-makes replica sets equal before a merge. Reason: SPEC says "two-phase with a subsume
-command" and no more; each rule closes a case §6 works through, among them a `Merge`
-earlier in L's log than an abort, which an unfreeze on the abort's mere commit would
-defeat.
+effect or on reading its durable record; no `Merge` or `MergeAbort` proposed before the
+leader has applied an entry of its own term, and no abort after its own `Merge` in that
+term (D-208); both a new leader of L and R's leader after a bound may unfreeze, and R's
+leader asks again as long as R is frozen; the merge goes on only with the R that was
+frozen, read as it stands after the freeze (D-208); range commands resent; a replica
+lacking R at `f` stalls without refusing its node; L's pre-merge snapshot not streamed
+after the merge; the operator or the scenario makes replica sets equal before a merge
+(D-208). Reason: SPEC says "two-phase with a subsume command" and no more; each rule
+closes a case §6 works through, among them a `Merge` earlier in L's log than an abort,
+which an unfreeze on the abort's mere commit would defeat, and which the rule on when a
+coordinator may propose keeps from arising.
 
 **Q25. What merges.** _Tunable._ Merges by operator command and the sweep's driver only.
 Reason: SPEC is silent and the balance criterion needs no merge.
@@ -3536,29 +3727,32 @@ tell, so a replica of R made on a quarantined replica of P takes its quarantine 
 owner's ruling of 2026-11-09 on #175).
 
 **Q27. Collecting removed replicas, and the overlap rule.** _Load-bearing._ A replica
-collects itself only on a descriptor at a higher generation that excludes its node, or on
-its own where that already excludes it (D-166); an
-install overlapping an initialised replica is refused with a new `Overlaps` answer; the
-leader streams again after a minimum election timeout, from a fresh take only if its
-checkpoint predates the range's last split or merge; a snapshot of a merged L at or above
-`m` replaces the R it merged. The leader answers a collector after a round and never by its
-lease, and the node keeps a mark of the range for good, below which it takes no state of it
-(§5, §7; D-211): a late message has no bound on its age. Trigger: after ten maximum
-election timeouts with no
-message from a leader of its range, the replica asks the voters that meta names for the range
-(unmeasured, open to change). Meta names no leader, and of those voters only the range's
-leader answers (D-166); a replica silent that long finds its range's leader only through
-meta. Reason: D-029
-leaves removed servers "never told to shut down" (DECISIONS.md:1157-1159), a replica
-emptied before its removal commits forgets what it had promised (§7), and without the overlap rule a
-lagging replica of P writes right-half keys over the newer state R's snapshot put there
-(§5).
+collects itself only on a descriptor at a higher generation that excludes its node, or
+on its own where that already excludes it (D-166), or, where its range was merged, on
+the second proof of D-208 (§6); an install overlapping an initialised replica is refused
+with a new `Overlaps` answer; the leader streams again after a minimum election timeout,
+from a fresh take only if its checkpoint predates the range's last split or merge; a
+snapshot of a merged L at or above `m` replaces the R it merged, and so does one of any
+other range that holds R's start key at a higher generation, unless R is frozen, the
+node's own initialised L is below `h` or `Merging` with it, and the same snapshot does
+not replace that L too (§6, D-208). The leader answers a collector after a round and
+never by its lease, and the node keeps a mark of the range for good, below which it
+takes no state of it (§5, §7; D-211): a late message has no bound on its age. Trigger:
+after ten maximum election timeouts with no message from a leader of its range, the
+replica asks the voters that meta names for the range (unmeasured, open to change). Meta
+names no leader, and of those voters only the range's leader answers (D-166); a replica
+silent that long finds its range's leader only through meta. Reason: D-029 leaves
+removed servers "never told to shut down" (DECISIONS.md:1157-1159), a replica emptied
+before its removal commits forgets what it had promised (§7), and without the overlap
+rule a lagging replica of P writes right-half keys over the newer state R's snapshot put
+there (§5).
 
 **Q28. "Caught up" for a move.** _Answered by precedent._ "Caught up" for a move is
 D-029's round as built (RAFT.md:153-156): a snapshot-fed learner counts once an append
-after its install succeeds within a round; no applied-index or install gate. On an engine
-that a re-seed built it does not count before it has its leader's word that the loss is
-settled (RAFT.md §1, D-212).
+after its install succeeds within a round; no applied-index or install gate. In a range
+that has merged another one the learner has applied the last merge first (§7, D-208). On
+an engine that a re-seed built it does not count before it has its leader's word that
+the loss is settled (RAFT.md §1, D-212).
 
 **Q29. Where the rebalancer runs.** _Tunable._ The rebalancer runs on the node whose
 replica of range 0 leads, for as long as it leads; a new leader's rebalancer reads
@@ -3626,13 +3820,13 @@ linearizability is the server's and the owner's named case is the client's (§10
 three of them bootstrap nodes; directed scenarios take the fault subsets they need; every
 bound and hold measured on the correct system before it is asserted; Phase 2 variants
 re-asserted at the tier each uses today; `sim/balance.rs` records without payloads or
-polls, raises its record cap, runs the balance check, checks 7-24 and linearizability but
-not the timer check; the `GcBeforeRemovalCommitted`-to-a-client shape filed as an issue
-rather than built — issue #47; seed shares sized so premerge stays near fifteen minutes.
-Reason: premerge is meant to take about a quarter of an hour (D-040,
-DECISIONS.md:1735-1738), and cost is a constraint the owner has enforced: the adoption
-storm was cut to one seed in four when it took premerge from about thirteen minutes to
-forty (DECISIONS.md:1896-1913).
+polls, raises its record cap, runs the balance check, checks 7-24, linearizability and the
+re-add window assertion (D-208) but not the timer check; the
+`GcBeforeRemovalCommitted`-to-a-client shape filed as an issue rather than built — issue
+#47; seed shares sized so premerge stays near fifteen minutes. Reason: premerge is meant
+to take about a quarter of an hour (D-040, DECISIONS.md:1735-1738), and cost is a
+constraint the owner has enforced: the adoption storm was cut to one seed in four when it
+took premerge from about thirteen minutes to forty (DECISIONS.md:1896-1913).
 
 **Q40. Crate boundaries.** _Tunable._ `ananke-shard` holds §4's node (tasks, round, batch
 frames, inbox), descriptors, split and merge, the meta state machine, the rebalancer, the
@@ -3696,7 +3890,7 @@ states it.
   leader of L that takes office with L `Merging` and no entry of the attempt after
   `MergeBegin`, on every seed at its tier. If it does not, shape (d) is reworked to catch
   `MergeNotResumed` instead, and (f) is dropped. Shape (e)'s wait bound stays Stage E's
-  question 1.
+  question 1, which D-191 and D-208 answer.
 - **Missed ticks (§4), approved as built.** A core held on its own persist steps every
   tick it missed once the persist resolves, in order, none collapsed. Collapsing ticks
   would change the protocol's timing to save cost. Stage B measures the replay burst; if
