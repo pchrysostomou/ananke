@@ -93,6 +93,7 @@ use ananke_raft::store::LOST_STATE;
 use ananke_raft::{NodeConfig, ServerId, invariants, run as run_server};
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::invariants::ClientRefreshes;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
@@ -5425,7 +5426,7 @@ impl Report {
     ///
     /// The clients draw their keys, and a range of two keys of eight can go without a write
     /// for two seconds while it answers every read. Then the time from the heal is the
-    /// clients' and says nothing of the range. So three things are asked instead:
+    /// clients' and says nothing of the range. So four things are asked instead:
     ///
     /// - No server heard a write of the range that was asked for in the first three quarters
     ///   of the bound ([`heard`]). One that the network lost says nothing of the range
@@ -5435,6 +5436,9 @@ impl Report {
     /// - Until then the range was not silent for longer than the bound, from the heal on:
     ///   between two of its answers there is never more. So it did come back in time. A
     ///   range that comes back too late is silent for longer, whatever it was asked for.
+    /// - The clients did as they should: none sent an operation again as a range had refused it
+    ///   ([`ClientRefreshes`], check 17). One that does is busy with that operation and asks
+    ///   the other ranges for less, so this delay is its fault and stays a finding.
     ///
     /// A run without the clients' records, like a history written by hand, shows neither and
     /// is judged from the heal.
@@ -5465,7 +5469,11 @@ impl Report {
             last = at;
             silent <= bound
         });
-        asked_late && in_time && never_silent
+        let mut clients = ClientRefreshes::default();
+        for record in &self.records {
+            clients.push(record);
+        }
+        asked_late && in_time && never_silent && clients.verdict().is_ok()
     }
 
     /// The live ranges that took longer than the bound from the last heal to complete a
@@ -18289,6 +18297,41 @@ mod tests {
         );
     }
 
+    /// A read of `k1` by client 2, refused with a descriptor at generation 2 and sent again at
+    /// `generation`.
+    // D-NNN
+    fn sent_again_after_a_refusal(at: u64, generation: u64) -> Vec<TraceRecord> {
+        let (client, range) = (2, SINGLE_GROUP);
+        let send = |seq, generation| TraceEvent::ClientSend {
+            client,
+            seq,
+            range,
+            generation,
+            to: 1,
+            invoked: 1,
+        };
+        let key = Bytes::from_static(b"k1");
+        let everything = (range, 2, Bytes::new(), Bytes::from_static(&[0xff]));
+        let events = vec![
+            TraceEvent::ClientInvoke {
+                client,
+                seq: 1,
+                op: ClientOp::Get { key },
+            },
+            send(1, 1),
+            TraceEvent::ClientMismatch {
+                client,
+                seq: 1,
+                descriptors: vec![everything],
+            },
+            send(2, generation),
+        ];
+        let records = events
+            .into_iter()
+            .map(|event| record(ms(at), ms(at), None, event));
+        records.collect()
+    }
+
     /// One operation on `k0` as the clients' records tell it: its call at `at`, its request to
     /// server 1, the request's delivery unless the network lost it, and the answer if one came.
     fn asked_for(at: u64, write: bool, delivered: bool, returned: Option<u64>) -> Vec<TraceRecord> {
@@ -18449,15 +18492,30 @@ mod tests {
             vec![],
         ];
         let bound = election_max() * LIVENESS_TIMEOUTS;
+        let says = Err(format!(
+            "liveness: range {SINGLE_GROUP} took {took:?} after the last heal to complete a \
+             client write, over {bound:?}"
+        ));
         for before in own {
             let late = run(&before, 2100, 2140);
-            let says = Err(format!(
-                "liveness: range {SINGLE_GROUP} took {took:?} after the last heal to complete \
-                 a client write, over {bound:?}"
-            ));
             assert_eq!(late.liveness(), says, "{before:?}");
             assert_eq!(late.liveness_by_final_range(), says, "{before:?}");
             assert!(late.first_writes_asked_late().is_empty(), "{before:?}");
+        }
+        // Nobody asks for a write in time, and another client was refused an operation meanwhile.
+        // One that sends it again as it was is at fault for the delay. One that learned the
+        // descriptor of the refusal is not.
+        for (generation, verdict) in [(1, says), (2, Ok(()))] {
+            let mut busy = run(&[read(100), read(1500)], 2100, 2140);
+            busy.records
+                .extend(sent_again_after_a_refusal(HEAL + 50, generation));
+            busy.records.sort_by_key(|record| record.at);
+            assert_eq!(busy.liveness(), verdict, "generation {generation}");
+            assert_eq!(
+                busy.liveness_by_final_range(),
+                verdict,
+                "generation {generation}"
+            );
         }
         // And a write that takes over the bound by itself, on a range that answers its reads.
         let slow = run(&[read(100), read(1500), read(3000)], 2100, 4150);
