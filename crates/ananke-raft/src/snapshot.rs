@@ -896,6 +896,13 @@ pub struct Repair {
     /// then grants no vote, no pre-vote and no lease promise on it, for good.
     // D-035: re-seeded servers are quarantined from voting for good.
     pub quarantined: bool,
+    /// Whether a leader has told the receiver's store that its loss is settled. An install
+    /// into a live store keeps the word: it changes what the store holds of the log, and the
+    /// word speaks of a vote. The caller takes it from the live core together with `term`,
+    /// so the staged store never holds it without the term it came in. A re-seed starts
+    /// without it. It means nothing where `quarantined` is false.
+    // D-212: a re-seeded follower counts behind a fence.
+    pub settled: bool,
     /// The incarnation number the staged store carries (RAFT.md §3): the
     /// receiver's own on an install into a live store, and a fresh one on a
     /// re-seed, so a leader that recorded a match index against the lost store
@@ -1165,7 +1172,7 @@ pub fn repair_writes(
     if repair.quarantined {
         writes.insert(
             prefix.quarantine_key(),
-            Value::Live(Bytes::from_static(&[1])),
+            Value::Live(store::quarantine_value(repair.settled)),
         );
     } else {
         writes.insert(prefix.quarantine_key(), Value::Tombstone);
@@ -1652,11 +1659,13 @@ pub fn waiting(term: Term, staged: (Index, Term)) -> Message {
 
 /// The receiver's answer that the stream completed and its snapshot was not installed,
 /// because its span overlaps another initialised replica on the receiving node (the
-/// range layer's overlap rule, SHARD.md §5, Q27). Nothing is wrong with the checkpoint,
+/// range layer's overlap rule, SHARD.md §5, Q27), or because the node has left the range
+/// since the checkpoint (SHARD.md §7). Nothing is wrong with the checkpoint,
 /// so this is not a [`start_over`] and RAFT.md:210-212's restart bound does not count
 /// it (#177). Only a node's receiver sends it; the one-group server holds one group and
 /// never does.
 // D-110: the overlap rule's refusal is its own status.
+// D-211: the same answer to a node that comes back.
 #[must_use]
 pub fn overlaps(term: Term, staged: (Index, Term)) -> Message {
     Message::InstallSnapshotResponse {
