@@ -49,7 +49,8 @@ use crate::range::RangeId;
 /// anything else is refused rather than misread.
 pub const VERSION: u8 = 1;
 
-/// The first byte of a frame that names the server it is for ([`Builder::for_one`]).
+/// The first byte of a frame that names the server it is for, as an answer that went
+/// back to where its request came from does.
 // D-NNN: an answer without a route goes back to its request's sender.
 pub const VERSION_FOR_ONE: u8 = 2;
 

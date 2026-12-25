@@ -7882,8 +7882,8 @@ mod tests {
     /// A grant that went back to where a request came from counts for the server that its frame
     /// names, and for no other (SHARD.md §5; D-NNN). Server 1 stands for election, and server 3
     /// grants it each vote: in a frame for server 1, and then in a frame for server 2, as it comes
-    /// where an address leads to another server than the one that asked. The first elects server
-    /// 1. With the second it stands again and again and leads nothing. Server 3 grants the
+    /// where an address leads to another server than the one that asked. The first elects it.
+    /// With the second it stands again and again and leads nothing. Server 3 grants the
     /// pre-votes in ordinary frames, so that server 1 asks for votes in both.
     // D-NNN: an answer without a route goes back to its request's sender.
     #[test]
