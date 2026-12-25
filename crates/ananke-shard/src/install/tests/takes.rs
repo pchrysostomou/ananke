@@ -309,7 +309,9 @@ fn every_place(
     let mut wrong = Vec::new();
     let mut cases = 0;
     for i in 0..messages {
-        for place in 0..messages {
+        // Twice over: where the newer take's first table is the shorter one, the older one's
+        // tail stays behind it, the first install is refused, and the stream starts over.
+        for place in 0..2 * messages + 4 {
             for late in [Late::Answer(i), Late::AnswerAlone(i), Late::Chunk(i)] {
                 cases += 1;
                 let (_, end) = case(variants, layout, chunk, Some((late, place)));
