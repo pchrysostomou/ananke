@@ -1379,3 +1379,71 @@ fn check_21_takes_a_new_replica_at_a_generation_that_nobody_has_traced() {
         "removal durability: node 4 recovered range 6 at incarnation 9, which it had removed",
     );
 }
+
+/// Node 3 writes `b` twice by its statement of range 2, and the second write waits. It keeps no
+/// write behind it from being judged where that one's statement lands.
+#[test]
+fn a_write_of_another_range_hides_none_behind_it() {
+    let mut records = started(b"m", 2);
+    let mut without = split_traced().split_off(3);
+    if let TraceEvent::RaftApply { effect, .. } = &mut without[0].event {
+        *effect = ApplyEffect::None;
+    }
+    records.extend(without);
+    records.extend([
+        applied(1, 2, 6, b"x", ApplyEffect::Applied),
+        applied(3, 2, 7, b"b", ApplyEffect::Applied),
+        applied(3, 2, 8, b"b", ApplyEffect::Applied),
+        applied(3, 6, 6, b"x", ApplyEffect::Applied),
+    ]);
+    records.extend(split_records(2, 2, 5, 2, b"m", b"a", b"z", 1, 6));
+    let words =
+        "owners' generations: range 6 wrote b\"x\" at index 6 at generation 2, after range 2";
+    names(Fold::GenerationsRise, &records, words);
+}
+
+/// The same in check 9: a right refusal of range 2 waits before a wrong write of range 6.
+#[test]
+fn a_deed_of_another_range_hides_none_behind_it() {
+    let mut records = started(b"k", 2);
+    records.push(applied(3, 2, 6, b"x", ApplyEffect::OutOfSpan));
+    records.push(applied(3, 6, 6, b"l", ApplyEffect::Applied));
+    records.extend(split_traced());
+    let words = "serving within span: server 3 applied index 6 of range 6";
+    names(Fold::ServingWithinSpan, &records, words);
+}
+
+/// Node 3 states that range 2 gave up `x`, and serves a read of it. The map, which is behind, has
+/// nothing against that.
+#[test]
+fn a_read_is_held_to_the_statement_too() {
+    let records = [started(b"m", 2), vec![read(3, 2, b"x", 5)]].concat();
+    let words = "serving within span: server 3 served a read of b\"x\" from range 2";
+    names(Fold::ServingWithinSpan, &records, words);
+}
+
+/// Node 3 states a generation that never comes, and splits range 2 twice. The first split is right
+/// by the map, and the second is not. Where the run ends, both are asked.
+#[test]
+fn every_change_that_waits_is_asked_where_the_run_ends() {
+    let mut records = started(b"z", 9);
+    records.extend(split_records(3, 2, 8, 3, b"m", b"a", b"z", 1, 10));
+    records.extend(split_records(3, 2, 13, 3, b"f", b"a", b"k", 2, 11));
+    let checker = folded(&records);
+    assert_eq!(checker.verdict_of(Fold::SplitLineage), Ok(()));
+    let words = "descriptor lineage: right half 11's creation at index 13 is";
+    let ended = checker.ended_of(Fold::SplitLineage).expect_err(words);
+    assert!(ended.starts_with(words), "{ended}");
+}
+
+/// Two nodes install range 6 before its split at index 5 is traced, one of them below that index.
+/// The other one does not hide it, whichever came first.
+#[test]
+fn an_install_from_below_the_split_is_hidden_by_no_other() {
+    let on = |node, floor| installed_as_created(node, 6, floor, b"m", b"z", 2);
+    for two in [vec![on(9, 3), on(8, 5)], vec![on(9, 5), on(8, 3)]] {
+        let records = beside_range_3(&[two, split_traced()]);
+        let words = "descriptor lineage: range 2's split at index 5 names right half 6, which";
+        names(Fold::SplitLineage, &records, words);
+    }
+}
