@@ -1163,11 +1163,11 @@ impl Report {
     /// incoming voter to judge.
     // D-216: the count.
     fn invariants(&self) -> Result<IncomingJudged, String> {
-        let mut checker = Checker::for_membership(
+        let checker = Checker::for_membership(
             usize::try_from(INITIAL_VOTERS).expect("small"),
             RaftConfig::default().election_ticks.0,
         );
-        checker.extend(crate::traced(&self.records));
+        let checker = crate::answers::judged(checker, &self.records);
         checker
             .verdict()
             .map(|()| checker.incoming_judged())
