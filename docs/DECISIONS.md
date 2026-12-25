@@ -42511,6 +42511,10 @@ Replay with `cargo test --profile sweep -p ananke-sim --all-features --lib membe
 `ANANKE_SEEDS=10000 cargo test --profile sweep -p ananke-sim --all-features --test raft
 the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one`.
 
+**Amended by D-223.** Seed 4088 runs with `EntryLeavesOutAddresses`, the server on which it was found.
+
+---
+
 ## D-179 — A node crashes at the write that applies a split, and comes back with both halves (`sim/split.rs` (iii); SHARD.md §5, §10, §12; Stage D; decided under the owner's delegation)
 
 **Question.** Every range of keys is a Raft group of its own. A split is an entry of the group's log. A voter
@@ -42617,6 +42621,8 @@ the changes that go untold ([51826747408](https://github.com/pchrysostomou/anank
 
 **Not covered.** The crash is at the sync, so the write is always whole on the disk. A crash before the sync
 ends, where the node has to apply `s` again from its log, is left to the random crashes of the sweeps.
+
+---
 
 ## D-181 — A split applied in two batches brings the old span back and loses a write: `SplitNotAtomicWithDescriptor` (SHARD.md §5, §8, §10, §12; Stage D; decided under the owner's delegation)
 
@@ -43277,14 +43283,19 @@ one, so a difference between the two says little.
 | the longest time in which a range completed nothing | 1.42 s | 1.29 s |
 | `SingleMajorityInJointConsensus`, a variant of Raft, is caught on | 202 seeds | 186 seeds |
 
-**One pinned seed is red.** A pinned seed is one that a test names, because its run shows something
-rare. D-222 pins seed 4088 of the third sweep, where the network lost the only write that range 2
-was asked for after the heal. That run has moved with the others. Now the range is asked for 13
-writes after the heal, and each reaches a server
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51806245220)). So the test
-`seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal` fails: nothing is wrong in the
-run, but it no longer shows what the pin is for. The test belongs to D-222, and it gets a new seed
-where this change meets D-222's last form.
+**One pinned seed runs as it was found.** A pinned seed is one that a test names, because its run
+shows something rare. D-222 pins seed 4088 of the third sweep, where the network lost the only write
+that range 2 was asked for after the heal. That run has moved with the others. Now the range is
+asked for 13 writes after the heal, and each reaches a server
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51806245220)). No other seed was found
+that shows the case: in 100,000 runs, all the uniform ones of seeds 0 to 199,999, each range that
+was asked for a write after the heal completed one
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51827137276)). So the test
+`seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal` runs the seed with
+`EntryLeavesOutAddresses`, which is the server before this entry, and asks what it asked before. The
+five breaks that D-222 says it catches are caught
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51828554696)),
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51828715206)).
 
 **D-180's directed runs have new shapes.** They need a node that has no address of a leader. In the
 old shapes another range on that node named the leader, so by rule 5 the node now knows it. In
@@ -43402,5 +43413,7 @@ verdict that it had.
   a new replica. The third run is red for that simulation alone, whose test then took a `Waiting`
   for an answer over a route and so failed on the correct node. Only weights of tests that passed
   are from there.
+
+---
 
 _Next entry: D-224. Add one before implementing anything not covered above._
