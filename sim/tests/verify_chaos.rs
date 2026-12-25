@@ -40,14 +40,16 @@ fn told(seed: u64, records: &[TraceRecord], drifts: &[i64], checked: Result<(), 
     // Every check of the range layer by name, those that a run's own verdict leaves to others too,
     // check 13, and D-212's word.
     let folds = ananke_shard::invariants::folded_for_moves(records);
-    let every = folds.verdicts().into_iter().find_map(|(fold, verdict)| {
+    // The one-group server has no range layer, and says nothing of descriptors.
+    let ranged = records.iter().any(|r| matches!(r.event, TraceEvent::RangeCreated { .. }));
+    let every = folds.verdicts().into_iter().filter(|_| ranged).find_map(|(fold, verdict)| {
         verdict.err().map(|why| format!("every fold, check {}: {why}", fold.check()))
     });
     let mut thirteen = ananke_raft::invariants::Checker::for_membership(3, 10);
     thirteen.extend(ananke_sim::traced(records));
     let checked = checked
         .and(every.map_or(Ok(()), Err))
-        .and(folds.ended())
+        .and(if ranged { folds.ended() } else { Ok(()) })
         .and(thirteen.incoming_voters())
         .and(ananke_raft::invariants::settled_once(ananke_sim::traced(records)))
         .and(ananke_raft::invariants::no_vote_after_a_loss(ananke_sim::traced(records)));
