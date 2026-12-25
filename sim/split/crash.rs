@@ -58,11 +58,11 @@ const VOTERS: [u64; 3] = [2, 3, 4];
 /// How far apart the driver looks for the sync, and so how late the crash can be.
 pub const LOOK: Duration = Duration::from_micros(250);
 /// How long the driver waits for a step.
-const STEP: Duration = Duration::from_secs(3);
+pub(super) const STEP: Duration = Duration::from_secs(3);
 /// How long the cluster runs once node 4 is back, and again after each change of a lead.
-const SETTLE: Duration = Duration::from_secs(1);
+pub(super) const SETTLE: Duration = Duration::from_secs(1);
 /// The number under which the fixture's operator asks ([`Cluster::send_at`]).
-const OPERATOR: u64 = 80;
+pub(super) const OPERATOR: u64 = 80;
 /// The client that writes before the split.
 const EARLY: u64 = LATE_COPY_CLIENT;
 /// The client that keeps the route from before the split.
@@ -488,7 +488,7 @@ fn lookup(cluster: &mut Cluster, key: &'static str) -> RangeDescriptor {
 }
 
 /// Asks for `range`'s lead to go to `to`, and waits for it.
-fn give_the_lead(cluster: &mut Cluster, range: u64, to: u64) {
+pub(super) fn give_the_lead(cluster: &mut Cluster, range: u64, to: u64) {
     let seed = cluster.sim.seed();
     let answer = cluster.call(range, Command::Transfer { to });
     cluster.sim.run_for(SETTLE);
@@ -502,7 +502,7 @@ fn give_the_lead(cluster: &mut Cluster, range: u64, to: u64) {
 
 /// Nodes 1 to 4 with `variants`, and P moved from node 1 to node 4. P as the meta range has it
 /// then.
-fn moved_cluster(seed: u64, variants: RangeVariants) -> (Cluster, RangeDescriptor) {
+pub(super) fn moved_cluster(seed: u64, variants: RangeVariants) -> (Cluster, RangeDescriptor) {
     let mut simulation = SimConfig::new(seed);
     simulation.fs.latency_min = Duration::from_micros(100);
     simulation.fs.latency_max = Duration::from_millis(2);
