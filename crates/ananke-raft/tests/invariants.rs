@@ -2246,6 +2246,9 @@ struct Learner {
     store: u64,
     /// How many entries that store's snapshot stands for.
     floor: usize,
+    /// How far the floor goes that the trace shows: that of the last store which had one, until a
+    /// creation says another.
+    shown: usize,
     term: u64,
     log: Entries,
     /// How many of the entries at the front of the log the store took before the change was
@@ -2431,6 +2434,11 @@ impl Learner {
                     },
                     store: self.store + 1,
                     floor: log.len(),
+                    shown: if log.is_empty() && !matches!(word, Word::Creation) {
+                        self.shown
+                    } else {
+                        log.len()
+                    },
                     term: at,
                     log,
                     old: 0,
@@ -2473,7 +2481,7 @@ impl Learner {
 ///
 /// The strict question fails more of them: those whose log has no entry at the target, as the
 /// trace shows it at the end. The trace keeps the log of a store that has ended until it shows
-/// the next one.
+/// the next one, and its floor until it shows another.
 // D-216
 #[test]
 fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
@@ -2496,6 +2504,7 @@ fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
             let learner = Learner {
                 store: 1,
                 floor: 0,
+                shown: 0,
                 term,
                 log: vec![],
                 old: 0,
@@ -2521,10 +2530,10 @@ fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
         let events_of_all = [events.as_slice(), round.as_slice()].concat();
         let [both, without] = with_and_without_the_strict_question(&events_of_all);
         assert_eq!(without.is_ok(), passes, "{taken:?}: {without:?}");
-        let there = learner.log.len() >= 2;
+        let there = learner.log.len().max(learner.shown) >= 2;
         assert_eq!(both.is_ok(), passes && there, "{taken:?}: {both:?}");
 
-        let long = learner.ended.is_none() && there;
+        let long = learner.ended.is_none() && learner.log.len() >= 2;
         histories += 1;
         failed += usize::from(!passes);
         // Where the log that the learner has now would have answered otherwise.
