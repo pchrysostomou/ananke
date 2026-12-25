@@ -31,8 +31,8 @@ use ananke_raft::store::{
     mark_store_lost, marker_path, refuse_lost_store,
 };
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
-use ananke_storage::manifest;
-use ananke_storage::{Engine, EngineConfig};
+use ananke_storage::sst::{SstReader, SstWriter};
+use ananke_storage::{Engine, EngineConfig, ikey, manifest};
 use bytes::Bytes;
 
 fn s(n: u64) -> ServerId {
@@ -963,6 +963,81 @@ fn an_install_carries_the_receivers_identity_and_is_adopted_at_open() {
                     "the leader's state at the snapshot"
                 );
             }
+        })
+    });
+}
+
+/// A streamed table that is intact and is not the one its manifest lists is refused when the
+/// stream ends, before the install begins and while the old store is whole (D-233). Here it
+/// is the checkpoint's own table, written again without its last write.
+#[test]
+fn a_streamed_table_that_is_not_the_one_listed_is_refused_before_the_install() {
+    let mut sim = Sim::new(SimConfig::new(77));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (_leader, dir) = build_leader(&env).await;
+            record_fresh_format(&env, "/follower").await;
+            let path = manifest::sst_path(&dir, 1);
+            let file = env.fs().open(&path, OpenOptions::new().read(true)).await;
+            let table = Arc::new(SstReader::open(file.unwrap()).await.unwrap());
+            let mut walk = table.iter();
+            let mut writer = SstWriter::new();
+            for _ in 1..table.entries() {
+                let (key, value) = walk.next().await.unwrap().expect("a write");
+                let (user, seq) = ikey::decode(&key).unwrap();
+                writer.add(&user, seq, &value);
+            }
+            assert!(writer.entries() > 0, "the table has a write left");
+            let emptied = OpenOptions::new().write(true).truncate(true);
+            let file = env.fs().open(&path, emptied).await.unwrap();
+            file.write_at(0, writer.finish()).await.unwrap();
+            file.sync().await.unwrap();
+
+            let mut assembler = Assembler::new(
+                env.clone(),
+                Path::new("/follower"),
+                Variant::Correct,
+                prefix(),
+            );
+            let mut sender = Sender::open(&env, &dir, ServerId(2), 5, 1, 4)
+                .await
+                .unwrap();
+            let refused = loop {
+                let Message::InstallSnapshot {
+                    term,
+                    last_index,
+                    last_term,
+                    take,
+                    file,
+                    offset,
+                    total,
+                    done,
+                    data,
+                } = sender.chunk(&env, 64).await.unwrap()
+                else {
+                    panic!("a chunk")
+                };
+                let from = ServerId(1);
+                let feed = assembler
+                    .on_chunk(
+                        from, term, last_index, last_term, take, file, offset, total, done, data,
+                    )
+                    .await;
+                match feed {
+                    Ok(Feed::Ack { file, offset }) => {
+                        assert!(!done, "the last chunk ends the stream");
+                        assert!(!sender.on_more(&file, offset), "nothing was lost");
+                    }
+                    Ok(_) => panic!("the table was taken for the one listed"),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(refused.to_string(), "size differs from the manifest");
+            assert!(
+                !adopt_staged(&env, Path::new("/follower")).await.unwrap(),
+                "nothing was installed"
+            );
         })
     });
 }
