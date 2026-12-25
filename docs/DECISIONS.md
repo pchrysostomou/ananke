@@ -35640,8 +35640,8 @@ check reads its core as one that runs. One whose switch is traced and whose core
 exempt, until its node crashes or the run ends (D-091). That gap is older than this entry, which leaves it open
 (#376).
 
-In the membership sweep a correct node has room: the longest hold of 10,000 membership seeds is 206 ms, half the
-bound, and none was open when its run ended
+In the membership sweep a correct node has room: on this entry's own branch the longest hold of 10,000
+membership seeds is 206 ms, half the bound, and none was open when its run ended
 ([51467311718](https://github.com/pchrysostomou/ananke/actions/runs/51467311718),
 [51467517186](https://github.com/pchrysostomou/ananke/actions/runs/51467517186) and
 [51468216259](https://github.com/pchrysostomou/ananke/actions/runs/51468216259)).
@@ -36989,8 +36989,8 @@ terms the largest has 24,465,213 states. Without the rule it breaks in 15 steps 
 checkpoint, 14 for a replayed split and 16 for a leader that stood still. The model has no leases, no chunks
 and no merges.
 
-**What was run, modelled and read.** Everything in the tables above is run in this tree. The model, 800,000
-walks and the 1,505 seeds of R2 on the core were run before it, on drafts
+**What was run, modelled and read.** Everything in the tables above was run on this entry's own branch. The
+model, 800,000 walks and the 1,505 seeds of R2 on the core were run earlier still, on drafts
 ([51364094939](https://github.com/pchrysostomou/ananke/actions/runs/51364094939),
 [51367942193](https://github.com/pchrysostomou/ananke/actions/runs/51367942193),
 [51378120317](https://github.com/pchrysostomou/ananke/actions/runs/51378120317)). That a merge needs a mark
@@ -37225,9 +37225,9 @@ shape on the node that D-211 and D-214 leave.
 
 **What was wrong.** The record came late. The engine deletes in one switch of its manifest. Then it removes the
 tables and the log segments that the switch let go of, and only then does it answer. The node traced the
-removal after the answer. In 1,000 seeds of membership on the node that is 0.5 to 16.2 ms after the switch, and
-4.9 ms in the middle of 8,694 removals. A crash in that time left a replica gone, and no record of it. And a run
-that crashes a node at its `RangeRemoved` never crashed it there.
+removal after the answer. In 1,000 seeds of membership on the node, run on this entry's own branch, that is 0.5
+to 16.2 ms after the switch, and 4.9 ms in the middle of 8,694 removals. A crash in that time left a replica
+gone, and no record of it. And a run that crashes a node at its `RangeRemoved` never crashed it there.
 
 **Decided 2026-12-23** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
@@ -41601,7 +41601,8 @@ its own (`RaftSnapshotLeft`; D-216, section 4). Before, it counted the key with 
 an install against its take by that count and by a digest of the keys. A switch that replaces the installed span alone leaves such keys, and
 D-216's check names it on 770 of 1,500 runs. It names none of them if the read-back covers the installed span
 alone ([51588444086](https://github.com/pchrysostomou/ananke/actions/runs/51588444086), the review's run on
-D-216's branch).
+D-216's branch). On the tree that has both entries it names 762 of 1,500, which is every run in which a key was
+left ([51771752568](https://github.com/pchrysostomou/ananke/actions/runs/51771752568)).
 
 On the tree that has both entries, check 24 also names every run of `JobsRunInsideTheSwitch` on whole nodes in
 which the node leads its range on with a key gone. This entry was built without that check, and only a client's
@@ -42001,6 +42002,12 @@ membership scenario over more seeds, is in the second run,
 | a range that answers nothing passes | the reads that stay unanswered |
 | a write counts only if the history has it | the write that was heard and never proposed |
 | at most one snapshot, in place of three | the open half at 20 seeds |
+
+No row of `.github/nightly-shards.txt` moves. The three tests that run the open half were weighed twice each at
+10,000 seeds ([51771488823](https://github.com/pchrysostomou/ananke/actions/runs/51771488823)). The open
+half takes 2,004.8 and 1,929.2 CPU s, and its row says 2,026.1.
+`on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count` takes 668.0 and 660.0, against
+709.4. `a_leader_that_counts_nothing_from_a_refused_follower_is_caught` takes 936.9 and 905.7, against 1,008.1.
 
 Replay with `cargo test --profile sweep -p ananke-sim --all-features --lib membership::tests` and
 `ANANKE_SEEDS=10000 cargo test --profile sweep -p ananke-sim --all-features --test raft
