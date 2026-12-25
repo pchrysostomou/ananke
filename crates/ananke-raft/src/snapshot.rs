@@ -1443,8 +1443,9 @@ impl<E: Environment> Assembler<E> {
     }
 
     /// Verifies the completed stream: the streamed `CURRENT` names the manifest,
-    /// every table it lists opens and passes the engine's checks, and the staged
-    /// snapshot record matches the stream's identity (RAFT.md §1).
+    /// every table it lists opens, passes the engine's checks and is the one the
+    /// manifest describes, and the staged snapshot record matches the stream's identity
+    /// (RAFT.md §1).
     async fn verify(&self) -> io::Result<Staged> {
         // D-059: the stream's own format, before the manifest and before any
         // table is opened: a checkpoint of another format, or one carrying no
@@ -1468,7 +1469,16 @@ impl<E: Environment> Assembler<E> {
                 )
                 .await?;
             let reader = SstReader::open(file).await?;
-            reader.verify().await?;
+            // D-NNN: an intact table that is not the one listed is refused here, while
+            // the old store is whole; the engine's own open would find it after the
+            // adoption, with the old store gone.
+            let found = reader.verify().await?;
+            if let Some(differs) = meta.differs_from(&found)
+                && !(ananke_storage::zz(8) && meta.number != staged.ssts[0].number)
+                && !ananke_storage::zz(15)
+            {
+                return Err(bad(differs));
+            }
             if let Some((seq, value)) = reader.get(&self.prefix.snapshot_key(), u64::MAX).await?
                 && best.as_ref().is_none_or(|(s, _)| seq > *s)
             {
