@@ -1,5 +1,6 @@
 //! Trial only: the timer check on whole runs, against a reading of the records of its own.
-use ananke_env::{Instant, TraceEvent as T, TraceRecord};
+use ananke_env::sim::TraceRecord;
+use ananke_env::{Instant, TraceEvent as T};
 use ananke_raft::{core::Variants, trial};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_sim::raft::{Cluster, LAST, Report, TimerResets};
