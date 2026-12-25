@@ -3234,8 +3234,9 @@ const READS_GONE: Duration = Duration::from_secs(2);
 /// The longest the run waits for a re-seed to count: the leader's compaction, then the
 /// first rise of the follower's match under its new store.
 const READS_BUDGET: Duration = Duration::from_secs(8);
-/// How long the first follower is left after its re-seed before the second is crashed, so
-/// that it is caught up and can commit alone with the leader.
+/// How long the first follower goes on after its replica's own commit before the second is
+/// crashed. The commit says that it is caught up and can commit alone with the leader, and
+/// this time alone does not: see where the run waits for it.
 const READS_MARGIN: Duration = Duration::from_millis(300);
 /// How long the second follower is gone. Short on purpose. This is the transient: a
 /// follower silent since it last confirmed counts as able, the reads wait on it, and the
@@ -3689,12 +3690,12 @@ pub fn run_unconfirmable_reads_stalled(seed: u64) -> UnconfirmableReads {
 /// The one follower is lost as the re-seed shape loses one: crashed, left down until the
 /// leader has compacted past it, and started again on a store marked lost. It is refused,
 /// the leader streams its re-seed, and it comes back quarantined with the log in it, so it
-/// commits and counts for check quorum. Then the other. The leader keeps its office on the
-/// first through the second's absence, which is the state's way in: a read waits on the
-/// silent follower, as D-076's transient may, until its first answer says it never will.
-/// That is a refused server's, and then a quarantined one's after its install, and the
-/// leader stays there for [`READS_HOLD`]. It is seeds 128 and 643 of `sim/shard.rs` with
-/// nothing else going on.
+/// commits and counts for check quorum. Only when it has committed is the other lost. The
+/// leader keeps its office on the first through the second's absence, which is the state's
+/// way in: a read waits on the silent follower, as D-076's transient may, until its first
+/// answer says it never will. That is a refused server's, and then a quarantined one's after
+/// its install, and the leader stays there for [`READS_HOLD`]. It is seeds 128 and 643 of
+/// `sim/shard.rs` with nothing else going on.
 // D-129: a leader refuses a read it can never confirm.
 #[must_use]
 pub fn run_unconfirmable_reads(seed: u64, variants: impl Into<Variants>) -> UnconfirmableReads {
@@ -3782,6 +3783,23 @@ fn unconfirmable_reads(seed: u64, variants: Variants, stall: bool) -> Unconfirma
     };
     if !until_traced(&mut sim, READS_BUDGET, counted(first)) {
         let why = format!("node {first}'s re-seed never counted");
+        return unbuilt(report, &sim, why);
+    }
+    // Its match rises at the install, and that is not yet a replica with the log in it. While
+    // the stream came the leader may have compacted past the stream's end. Then the replica
+    // rejects every append and needs one more stream, which waits for a slot behind the node's
+    // other user ranges (D-075), and the replica says nothing for as long as that install is
+    // written. With the second follower gone, that silence takes the leader its office: on
+    // seeds 0, 4, 5, 6, 15 and 16 of the first twenty, when the run waited for a fixed time
+    // here. Its own commit says that its log goes on from the leader's. It comes 0.9 s after
+    // the match on the median of forty seeds, and 1.3 s after it at most.
+    // D-NNN
+    let commits = |record: &TraceRecord| {
+        matches!(record.event, TraceEvent::RaftCommit { server, range, .. }
+            if server == first && range == READS_RANGE)
+    };
+    if !until_traced(&mut sim, READS_BUDGET, commits) {
+        let why = format!("node {first}'s re-seeded replica never committed");
         return unbuilt(report, &sim, why);
     }
     sim.run_for(READS_MARGIN);
