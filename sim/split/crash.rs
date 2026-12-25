@@ -106,7 +106,7 @@ pub struct SplitCrash {
 }
 
 /// What a run's window held, once its shape is read off the trace.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Window {
     /// The split's index in P.
     pub split: u64,
