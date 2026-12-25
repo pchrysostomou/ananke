@@ -1244,19 +1244,32 @@ or until the move bound passes, when it traces the move abandoned (Q29).
 their means over live nodes, quarantined replicas counted apart, asserted after a bound
 from the last add or remove (Q30). How a step chooses its move is not settled by SPEC,
 which names only what is balanced (SPEC.md:301-302). Phase 3 starts with the policy
-below, each choice in it a parameter fixed once `sim/balance.rs` has measured move counts
-and convergence; any random tie-break draws from a named rebalancer stream (Q42, D-017).
-One step:
+below (D-NNN), each choice in it open until `sim/balance.rs` has measured move counts
+and convergence (Q42). It is a function of what the rebalancer knows, and draws nothing:
+among equals the lowest id comes first. It counts what is in flight as done. One step fills
+every free move slot, in this order:
 
-- Replicas: take the node holding the most and the node holding the fewest; choose the
-  range with the lowest id that has a replica on the first and none on the second, is
-  not range 0 or 1 (Q9), is `Live`, and has no change in flight; move that replica from
-  the first to the second.
-- Leaders: take the node leading the most and the node leading the fewest; choose the
-  lowest-id range the first leads with a follower on the second; ask its leader for a
-  transfer to it (`Command::Transfer`, apply.rs:64-69; `TimeoutNow`, D-028).
-- A node being removed (Q8) has every replica moved off, and a quarantined replica is
-  moved off its node (Q33), before any other move.
+- A quarantined replica is moved off its node (Q33): first for the ranges with two of
+  them, then for those with one.
+- A node being removed (Q8) has every replica moved off.
+- Replicas: take the node holding the most and the node holding the fewest, if they differ
+  by at least two; choose a range that has a replica on the first and nothing on the
+  second, one that the first does not lead before one that it leads, and then the lowest
+  id; move that replica from the first to the second. If there is no such range, the next
+  two nodes are asked.
+
+After that it asks for at most one leader transfer:
+
+- Leaders: take the node leading the most and the node leading the fewest, if they differ
+  by at least two; choose the lowest-id range the first leads with a follower on the
+  second; ask its leader for a transfer to it (`Command::Transfer`, apply.rs:64-69;
+  `TimeoutNow`, D-028). If there is none, the next two nodes are asked.
+
+A replica that leads its range is not moved. Its node hands the leadership over first, which
+is the step's one transfer, and a later step moves the replica. A node whose engine a re-seed
+built gets nothing, since every replica installed there is quarantined (D-035). The step
+touches no range that is 0 or 1 (Q9), is not `Live`, has something in flight, or has no
+known leader. Ranges 0 and 1 count towards their nodes' loads.
 
 The rebalancer touches no range that is merging or frozen: it moves no replica of it and
 asks for no transfer of its leadership. It goes on with the other ranges meanwhile. How it
@@ -3224,8 +3237,8 @@ workload.
 - The rebalancer (§7): on the node whose replica of range 0 leads, reading descriptors
   when it takes over (Q29); the goal of Q30; replica sets from meta and counts from each
   node's memory (Q31); quarantined replicas moved off first, one per range (Q33); a
-  removed node drained (Q8); ranges 0 and 1 never moved (Q9); Q42's starting policy, its
-  tie-breaks from a named rebalancer stream; at most four moves across the cluster and
+  removed node drained (Q8); ranges 0 and 1 never moved (Q9); Q42's starting policy, with
+  no random tie-break (D-NNN); at most four moves across the cluster and
   one per range (Q30).
 - The simulator's large runs (§11, env 4, 5, 6): records without payloads or polls and a
   raised record cap for `sim/balance.rs`, each record keeping, beside what §11's env 4
@@ -3787,11 +3800,11 @@ that follows a core's `Persist`, not only its sends: its `Apply`, `ReadReady` an
 as `execute` makes them wait today ([node.rs:2447–2559][single-group-outputs]), and the core's messages and
 ticks are held until then (§4).
 
-**Q42. How the rebalancer chooses a move.** _Tunable._ Start with the draft's policy
-(most-loaded to least-loaded node, lowest range id first, leader transfers in the same
-step, drains and quarantine moves first, a step always), each choice a parameter fixed
-once `sim/balance.rs` has measured move counts and convergence; any random tie-break
-from a named rebalancer stream (D-017). Reason: SPEC names what is balanced, range count
+**Q42. How the rebalancer chooses a move.** _Tunable._ Start with §7's policy
+(most-loaded to least-loaded node if they differ by at least two, lowest id first among
+equals, one leader transfer in the same step, quarantine moves and then drains first; no
+random tie-break, D-NNN), each choice open until `sim/balance.rs` has measured move counts
+and convergence. Reason: SPEC names what is balanced, range count
 and leader count (SPEC.md:301-302), and not how, and the greedy pairing is one policy
 among several whose move counts and convergence times nobody has measured (§7).
 

@@ -42872,6 +42872,76 @@ holds no wait, and D-191 says what a node does then.
 
 No older entry changes. RAFT.md, SPEC.md and README.md say nothing that the nine points make untrue.
 
+## D-NNN — The rebalancer's policy is a function of what it knows, and it rests when no two nodes differ by two (SHARD.md §7, §12, Q42; Stage E, R1; decided under the owner's delegation)
+
+**Question.** SPEC §4 asks for a rebalancer that evens out two things over the nodes: the replicas that each
+holds, and the ranges that each leads. A *range* is a part of the keys with a Raft group of its own. SHARD.md §7
+had a draft of how a step chooses what to move. Taken as it stood it would never have stopped: with one replica
+more on one node than on another it would have moved that replica back and forth. And it did not say what comes
+first, how many moves begin at once, or what happens when the replica that is to go leads its range.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). The policy is one
+function, `ananke_shard::rebalance::step`. It takes a view of the cluster and gives the moves and the leader
+transfers that begin now. It keeps nothing, reads no clock and draws nothing. Nothing calls it yet: R4 and R5
+bring the task that builds the view and carries the answer out.
+
+| Rule | Why | Test in `rebalance::tests` |
+|---|---|---|
+| Nothing goes between two nodes that differ by less than two | With one, the two change places for ever | `a_difference_of_one_is_rest`, and the model |
+| What is in flight counts as done. Every free slot of Q30's four is filled, one move a range | Four slots filled in turn would each see the old loads | `what_is_in_flight_counts_as_done_and_against_the_cap` |
+| One leader transfer a step | To begin with; it is a setting | the same, and the model |
+| Among equals the lowest node id, then the lowest range id | No random stream is needed, and one view has one answer | `a_step_fills_the_free_slots_from_the_fullest_node_to_the_emptiest` |
+| Order: ranges with two quarantined replicas, with one, nodes that are to go, balance | A range with two can lose its leader and then not be moved at all (#44) | `quarantined_replicas_go_first_then_drains_and_then_the_balance` |
+| A leader hands over before its own replica goes | It would stand down at the end of the move, and nobody would lead until an election | `a_leader_hands_over_before_its_own_replica_goes` |
+| Nothing goes to a node that has the range or something left of it, that is to go, or whose engine a re-seed built | A replica that is installed there never votes (D-035) | `no_replica_goes_where_the_range_is_or_where_it_cannot_stay` |
+| Ranges 0 and 1, and a range that is merging or frozen, that has something in flight or no known leader, are left alone. Ranges 0 and 1 count | Q9, D-208, and only a leader can carry out a move | `a_range_that_is_left_alone_holds_up_no_other` |
+
+A *quarantined* replica is one on an engine that was built anew after its node had lost its store. It never votes.
+
+**Two rules are more than the plan had.** Where the fullest and the emptiest node have no range that may move, the
+next two nodes are asked. Otherwise a few frozen ranges could hold up every other. And a node gives ranges that it
+does not lead before ranges that it leads. Two in three of its ranges are led elsewhere, so a hand-over, which is a
+moment without a leader's lease, is seldom needed. The draft took the lowest id whoever led it.
+
+**What holds it.** Beside the tests in the table there is a model of a cluster, in two forms. Each step in either is
+asked for every rule above.
+
+- *Every order of events on a small cluster* (`a_small_cluster_comes_to_rest_whatever_the_order_of_events`):
+  six clusters of four to six nodes and one to three user ranges, with a cap of two moves and one or two or
+  three events out of these: a node is added, one is to go, one crashes, one loses its store, a range freezes, a move or
+  a transfer fails. 241 691 states in all. No state comes back, so every run comes to rest, and at rest no single move or transfer that the rules
+  allow would help.
+- *The size of SPEC §4's second exit criterion*, ten nodes and a thousand ranges beside ranges 0 and 1. With moves
+  that all go well: the added node costs 273 moves and 100 transfers in 102 steps, the removed one 273 moves
+  and 146 transfers in 151. From the state that splits leave, everything on three nodes and led by one, the ten nodes
+  are even after 2 103 moves and 902 transfers. The plan's own model gave 273 moves and 107 transfers for the added node, and 273 and 78
+  for the removed one. The moves agree, and there can be no fewer.
+  The added node has seven transfers less here, since ranges that need no hand-over go first. The removed node has 68
+  more. It led about 91 ranges, and each of them needs a hand-over, so 78 cannot have counted those. The others even out
+  what the hand-overs left. With moves of up to twenty steps of which one in ten fails, and a node that crashes on
+  the way, the policy came to rest on every seed: four seeds, at most 776 steps after the add and
+  822 after the removal.
+
+**Shown to matter.** Twelve breaks, one at a time, and each failed the test beside its rule: a difference of one
+allowed; what is in flight left out of the cap, or out of the loads; a target that has a leftover, whose store was
+rebuilt, or that is to go; ranges 0 and 1, a frozen range, or a range with something in flight taken; a leader's own
+replica moved at once; drains put before quarantined replicas; and only the two nodes that are furthest apart asked. With
+a difference of one the model finds a state that comes back. The number of transfers a step has no break of its own: it
+is a setting, and the model asks for it at each step.
+
+**Not covered.** How the view is built, and that it is right: R3 and R4. When a move is given up: R5. The model takes a
+move that was given up as ended, and it deletes the learner that such a move can leave behind. Today that learner stays
+(#316), and its node cannot be chosen again for the range. A node that crashes and stays down is not noticed (Q8), so
+the policy may choose it. The broken policy `RebalancerIgnoresLeaders` is the setting `leaders: false` until R4 gives it
+its place among the range layer's variants.
+
+**SHARD.md.** §7's list of a step was "Replicas: take the node holding the most and the node holding the fewest; choose
+the range with the lowest id", then "Leaders", then "A node being removed (Q8) has every replica moved off, and a
+quarantined replica is moved off its node (Q33), before any other move". It is the list above now. "any random
+tie-break draws from a named rebalancer stream" is gone there, in Q42 and in §12, since there is none. Q42's "a step
+always" is "if they differ by at least two".
+
 ---
 
 _Next entry: D-223. Add one before implementing anything not covered above._
