@@ -30,6 +30,9 @@
 //!   with check 7's map at its floor (issue #172; D-107 §2, D-115);
 //! - the same run's right half keeps its keys, whichever of the node's two installs lands
 //!   first, off the node's disk (D-128); `ranges::ways` has the node that loses them (D-NNN);
+//! - a range that a node's log alone brought back takes its split, though no stream gave it a
+//!   descriptor (`reseed::run_split_of_a_replayed_range`, #199, D-138). Only
+//!   `ReseedMakesUserRanges` makes such a range now (D-NNN);
 //! - a leader with both followers re-seeded refuses the reads it can never confirm and goes
 //!   on committing, and the leader as it was is caught by the read bound
 //!   (`reseed::run_unconfirmable_reads`, D-129);
@@ -265,13 +268,14 @@ fn a_refused_mark_written_unsynced_is_caught() {
 /// compacts and — once it takes office over a range it had been following — never takes a
 /// snapshot, and the re-seed it owes that range's replica never streams.
 ///
-/// Caught on every seed, in one of two ways (D-NNN). On 79 of a hundred seeds the node that loses
-/// its store led one of the four ranges, so a follower takes office there, and (a) misses its
-/// stream. On the other 21 it led none. Every stream then comes from a leader that takes
-/// snapshots, and (a) and (b) hold: while they alone were asked, the variant passed there. What is
-/// wrong on those seeds as well is the log of each follower, which is never compacted, and the
-/// shape asks for that too. On the correct node the two nodes that keep their stores compact all
-/// four ranges on every seed.
+/// Caught on every seed (D-NNN). On 79 of a hundred seeds the node that loses its store led one of
+/// the four ranges, so a follower takes office there and has nothing to stream. (a) misses the
+/// stream on 78 of them. On the other one no install made a user range's replica in time, so the
+/// second crash fell on none, and `reached` says that. On the remaining 21 seeds the node led none
+/// of the four. Every stream then comes from a leader that takes snapshots, and (a) and (b) hold:
+/// while they alone were asked, the variant passed there. What is wrong on those seeds as well is
+/// the log of each follower, which is never compacted, and the shape asks for that too. On the
+/// correct node the two nodes that keep their stores compact all four ranges on every seed.
 #[test]
 fn a_node_that_queues_no_compaction_record_is_caught() {
     let whys = caught(NodeVariant::RecordNeverQueued, HIGH_RATE_SHARE);
@@ -808,8 +812,8 @@ fn a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first() {
 /// the `snapshot` task's, by the sweep that empties nothing (D-117 gives the table).
 ///
 /// It splits P's left half, which came back by a stream. A range the log rebuilt is
-/// `a_reseeded_node_takes_the_split_of_a_range_its_log_brought_back`'s, whose split failed
-/// state machine safety on the re-seeded node until D-138 (#199).
+/// `a_range_that_only_its_log_brought_back_takes_its_split`'s, whose split failed state machine
+/// safety on the re-seeded node until D-138 (#199).
 // D-117: the start's tasks run on the directory the re-seed built.
 // D-130: on a node that may lead a right half made after its re-seed, the variant's.
 #[test]
@@ -988,6 +992,54 @@ fn seed_26_a_node_restarted_over_the_replicas_its_installs_filled_holds_the_shap
         why.contains("which the core does not hold"),
         "seed {seed}: {variant} caught by something other than its gap: {why}"
     );
+}
+
+/// A replica that its log alone brought back takes the split of its range, though no stream gave
+/// it a descriptor (#199, D-138): `reseed::run_split_of_a_replayed_range`, on every seed of the
+/// tier.
+///
+/// The correct node makes no such replica any more (D-NNN). `ReseedMakesUserRanges`, the node
+/// before that, does, and the pins that run as their seeds were found run on it, so its rule for
+/// that split is held here. Its re-seed makes range 3 with no descriptor. No writer writes the
+/// range, so its leader never compacts, and the log brings it back to `x` from the first entry.
+/// On every seed the run reaches that (`replayed_reached`: `x` installed no snapshot of range 3
+/// after its refusal, and applied the entry of the split), every check of the trace passes, state
+/// machine safety among them, and `x` applies the split as the other replicas do
+/// (`replayed_split_taken`).
+///
+/// On the correct node the same run brings range 3 back by an install, so `replayed_reached` says
+/// that it was not the log alone. `x` applies the split there too, from the descriptor that the
+/// install wrote, and every check passes.
+// PROPOSED(D-138)
+// D-NNN: on the node that replays, and beside it the correct node, which does not.
+#[test]
+fn a_range_that_only_its_log_brought_back_takes_its_split() {
+    let run = shape_seeds();
+    let replays = NodeVariants::of(&[NodeVariant::ReseedMakesUserRanges]);
+    for node in [replays, NodeVariants::correct()] {
+        let what = format!("the split of a range that a lost store held, {node}");
+        tier_under(&what, run, "D-138");
+        // D-216: how often the checks that can have nothing to judge had something.
+        let judged = std::sync::Mutex::new(Judged::default());
+        let verdicts = sweep(run, |seed| {
+            let report = reseed::run_split_of_a_replayed_range(seed, node);
+            let had = invariants::judged(&report.records);
+            *tally(&judged) += had;
+            report.check()?;
+            let by_its_log = report.replayed_reached();
+            if node == replays {
+                by_its_log?;
+            } else {
+                let why = by_its_log.err().unwrap_or_default();
+                if !why.contains("did not come back by the log alone") {
+                    return Err(format!("seed {seed}: no install made range 3: {why:?}"));
+                }
+            }
+            report.replayed_split_taken()
+        });
+        println!("{what}: {}", judged.into_inner().unwrap());
+        verdict(&verdicts).expect("the split of a range that came back is taken on every seed");
+    }
 }
 
 /// The most runs of [`reseed_cut_short`]'s sweep of the correct node, at any tier. A run is
