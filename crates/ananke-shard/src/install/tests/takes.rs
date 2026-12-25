@@ -320,7 +320,7 @@ fn case_of(
             if matches!(now[0], Message::InstallSnapshot { done: true, .. }) {
                 break;
             }
-            receiver.chunk(R2, FOLLOWER, now[0].clone()).await;
+            receiver.chunk(R2, asker(FOLLOWER), now[0].clone()).await;
             let now = arriving(&env, &answered).await;
             assert_eq!(now.len(), 1, "one answer to a chunk");
             leader.response(R2, FOLLOWER, now[0].clone()).await;
@@ -357,7 +357,7 @@ fn case_of(
                     lost = true;
                 }
                 Some((Late::Chunk(i), place)) if place == round => {
-                    receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
+                    receiver.chunk(R2, asker(FOLLOWER), chunks[i].clone()).await;
                 }
                 Some((Late::Restarts { chunk, how, .. }, place)) if place == round => {
                     anew = how.chars().map(|step| (step, chunk)).collect();
@@ -375,7 +375,7 @@ fn case_of(
                             }
                             Event::OwnChunk if !own_chunks.is_empty() => {
                                 let chunk = own_chunks[draws.below(own_chunks.len())].clone();
-                                receiver.chunk(R2, FOLLOWER, chunk).await;
+                                receiver.chunk(R2, asker(FOLLOWER), chunk).await;
                             }
                             Event::OwnAnswer if !own.is_empty() => {
                                 let answer = own[draws.below(own.len())].clone();
@@ -393,7 +393,7 @@ fn case_of(
             }
             for (step, i) in anew {
                 if step == 'c' {
-                    receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
+                    receiver.chunk(R2, asker(FOLLOWER), chunks[i].clone()).await;
                 } else if step == 'x' {
                     let Some((Late::Restarts { gone, .. }, _)) = late else {
                         unreachable!("only a restart deletes files");
@@ -441,7 +441,7 @@ fn case_of(
                 if chunks_lost {
                     continue;
                 }
-                receiver.chunk(R2, FOLLOWER, chunk).await;
+                receiver.chunk(R2, asker(FOLLOWER), chunk).await;
                 // A placeholder's install is made in the task itself, with the last chunk.
                 if has == Has::Replica {
                     let waits = receiver.receiving.get(&(R2, FOLLOWER));
@@ -617,7 +617,7 @@ fn a_chunk_from_the_middle_of_a_file_begins_no_assembly() {
                 done,
                 data: Bytes::from(vec![b'x'; 700]),
             };
-            receiver.chunk(R2, FOLLOWER, chunk).await;
+            receiver.chunk(R2, asker(FOLLOWER), chunk).await;
             let staged = env.fs().read_dir(&dir).await.unwrap_or_default().len();
             for answer in arriving(&env, &answered).await {
                 if let Message::InstallSnapshotResponse { status, offset, .. } = answer {
@@ -677,11 +677,11 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
             receiver.addrs.insert(ServerId(2), at);
             let dir = receiver.plan.staging(R2, FOLLOWER);
             let older = first_of(2, TAKES[0], "000001.sst");
-            receiver.chunk(R2, FOLLOWER, older).await;
+            receiver.chunk(R2, asker(FOLLOWER), older).await;
             match way {
                 "displaced" => {
                     let next = first_of(3, 1, "000001.sst");
-                    receiver.chunk(R2, ServerId(2), next).await;
+                    receiver.chunk(R2, asker(ServerId(2)), next).await;
                     assert_eq!(receiver.plan.meters().displaced, 1);
                 }
                 "started anew" => {
@@ -694,7 +694,7 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
                     let stays = dir.join("stays");
                     env.fs().create_dir_all(&stays).await.expect("a directory");
                     let newer = first_of(2, TAKES[1], "000002.sst");
-                    receiver.chunk(R2, FOLLOWER, newer).await;
+                    receiver.chunk(R2, asker(FOLLOWER), newer).await;
                 }
                 _ => {
                     let decided = receiver.env.decision();
@@ -710,7 +710,7 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
             if let Message::InstallSnapshot { done, .. } = &mut newer {
                 *done = last;
             }
-            receiver.chunk(R2, FOLLOWER, newer).await;
+            receiver.chunk(R2, asker(FOLLOWER), newer).await;
             let more = arriving(&env, &answered).await.iter().any(|answer| {
                 matches!(
                     answer,
@@ -771,7 +771,7 @@ fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
                 for range in ranges {
                     let mut chunk = named(2, TAKES[0]);
                     if last != "the middle of a file" {
-                        receiver.chunk(range, FOLLOWER, chunk).await;
+                        receiver.chunk(range, asker(FOLLOWER), chunk).await;
                         chunk = named(2, TAKES[1]);
                     }
                     if let Message::InstallSnapshot {
@@ -784,7 +784,7 @@ fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
                             _ => {}
                         }
                     }
-                    receiver.chunk(range, FOLLOWER, chunk).await;
+                    receiver.chunk(range, asker(FOLLOWER), chunk).await;
                 }
                 let said = |all: Vec<Message>| -> Vec<SnapshotStatus> {
                     let status = |answer| match answer {
@@ -795,7 +795,7 @@ fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
                 };
                 let old = said(arriving(&env, &answered).await);
                 for range in ranges {
-                    receiver.chunk(range, ServerId(2), named(3, 1)).await;
+                    receiver.chunk(range, asker(ServerId(2)), named(3, 1)).await;
                 }
                 let new = said(arriving(&env, &answered).await);
                 (old, new, receiver.plan.meters())
@@ -845,7 +845,7 @@ fn an_assembly_looks_only_where_something_can_lie() {
         ] {
             let before = env.clock().now();
             let chunk = first_of(2, take, file);
-            receiver.chunk(R2, FOLLOWER, chunk).await;
+            receiver.chunk(R2, asker(FOLLOWER), chunk).await;
             took.push(env.clock().now().duration_since(before));
         }
         took
