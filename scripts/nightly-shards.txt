@@ -146,7 +146,7 @@
 8	node	561.4	a_server_whose_refusal_is_not_durable_is_not_re_asserted_on_the_node_yet	4
 8	node	235.5	a_placeholder_that_grants_votes_is_caught_by_check_20	5
 8	ranges	230.9	a_snapshots_configuration_is_a_route_to_the_leader_of_two_other_ranges	4
-8	ranges	207.8	streams_a_node_cannot_answer_starve_the_one_it_can_when_they_take_slots	2
+8	ranges	207.8	streams_that_a_node_does_not_answer_are_never_fed	2
 8	collection	165.0	a_replica_that_its_range_dropped_is_collected_whatever_it_applied	5
 8	collection	156.2	a_removal_that_a_crash_cut_from_the_trace_is_told_by_the_start_after_it	2
 8	lease	105.2	a_server_that_forgets_its_promise_at_a_start_is_caught	6
@@ -239,7 +239,7 @@
 13	ranges	0.1	no_batch_frame_of_the_node_parses_as_a_frame_of_the_one_group_server	2
 # shard 14: 6636.2 cpu s
 14	split	2580.9	a_node_that_installs_every_snapshot_is_caught_by_check_8_on_every_seed_of_the_overlap_shape	4
-14	ranges	1376.3	a_placeholder_without_a_route_is_heard_and_its_node_learns_none	4
+14	ranges	1376.3	a_node_without_a_route_answers_its_leader_and_is_fed_without_range_zero	4
 14	raft	1019.7	a_leader_that_counts_a_refused_followers_rejections_whatever_its_stream_does_is_caught	3
 14	reseed	690.9	a_crash_inside_a_reseed_leaves_no_replica_without_its_mark	2
 14	shard	355.7	a_node_that_does_not_resend_its_refill_leaves_the_askers_retries_unanswered	5
@@ -406,7 +406,7 @@
 23	raft	0.3	seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing	6
 23	ranges	0.2	a_seed_replays_to_the_same_trace	2
 # shard 24: 6858.9 cpu s
-24	ranges	2113.3	streams_a_node_cannot_answer_leave_its_receive_slots_to_one_it_can	5
+24	ranges	2113.3	streams_without_a_route_are_answered_and_leave_their_receive_slots	5
 24	raft	1989.3	a_server_without_pre_vote_is_caught_on_the_term_raise_schedule	4
 24	split	937.3	a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice	1
 24	split	432.9	a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect_once	4
