@@ -30705,6 +30705,11 @@ The forty membership traces for seeds 0 through 19 on both cluster types
 remain identical to D-160's. The collection path and retry after a learner
 has already installed a snapshot remain to be exercised.
 
+**Amended by D-234.** A refusal at the beginning says what helps. `Occupied` says that the
+destination still holds a replica, so ask later. `Changed` says that the descriptor is an old one,
+so read it again. `Ineligible` is left for a move that the range cannot make and for a destination
+that is draining.
+
 ---
 
 ## D-164 — Check learner catch-up against the replayed log (SHARD.md §8, check 13)
@@ -36341,6 +36346,10 @@ exempt to the end of the run, one that ended however long it lasted, and a relea
 **Amended by D-227.** The longest correct hold that was seen is 246 ms and not 206. A hold that its
 node writes down only at its end can pass. The second reading takes from the check whether a replica
 runs, leads or may stand.
+
+**Amended by D-234.** The ten maximum election timeouts are measured: more than half of 7,176
+replicas were deleted 2.04 s to 2.17 s after their range had left them. The timeouts stay as they
+are.
 
 ---
 
