@@ -339,7 +339,7 @@ fn main_and_new_on_the_same_histories() {
 /// Prints one history, from its seed and kind.
 #[test]
 fn one_history() {
-    let Ok(which) = std::env::var("F319B_ONE") else { return };
+    let which = std::env::var("F319B_ONE").unwrap_or("1041:x,1289:x,1819:8,1481:8,4445:8".into());
     for one in which.split(',') {
         let (seed, kind) = one.split_once(':').unwrap();
         let (bad, _) = gen_run(seed.parse().unwrap(), kind.parse().ok());
