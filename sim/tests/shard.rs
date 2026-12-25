@@ -43,6 +43,12 @@ use ananke_sim::{
 struct Seen {
     /// The seed (PROPOSED D-135: the reordered seeds are printed).
     seed: u64,
+    /// What the run's moves came to, and what their operators saw.
+    // D-NNN
+    moves: shard::moves::Figures,
+    fates: Vec<shard::moves::Fate>,
+    /// The ranges that the checks about time ask nothing of, with the reasons.
+    excused: BTreeMap<u64, BTreeMap<u64, &'static str>>,
     verdict: Result<(), String>,
     // D-216
     judged: Judged,
@@ -221,15 +227,26 @@ fn print_released<'a>(name: &str, runs: impl Iterator<Item = &'a Released>) {
 /// constant. It is about which keys are asked and not about when a reading's clock starts; the
 /// reading from the heal, kept beside the one from each range's first call, is what answers for
 /// that (D-113 §5).
+///
+/// It rests on every range having the first one's voters, as every range had until the sweep moved
+/// replicas. A range that moved, or was cut from one that did, can lack a majority where the first
+/// range has one. So a key is compared where the range that serves it has the first range's voters
+/// by both latest descriptors, and nothing else is let go.
+// D-NNN: the last paragraph.
 fn every_key_still_asked(report: &shard::Report) -> Result<(), String> {
     let checked = &report.checked;
     let live = checked.ranges_with_a_majority_up();
     if !live.contains(&ananke_sim::ranges::FIRST_RANGE) {
         return Ok(());
     }
+    let spans = report.spans();
+    let voters = |range: u64| -> Option<BTreeSet<u64>> {
+        let span = spans.latest().get(&range)?;
+        Some(span.voters.iter().copied().collect())
+    };
     for key in checked.writes_after_heal_by_key().into_keys() {
         let serving = checked.final_range_of(&key);
-        if !live.contains(&serving) {
+        if !live.contains(&serving) && voters(serving) == voters(ananke_sim::ranges::FIRST_RANGE) {
             return Err(format!(
                 "seed {}: the first range has a majority up and range {serving}, serving {:?} \
                  where the run stopped, does not: the final range's reading asks less than the \
@@ -446,8 +463,78 @@ fn seen_of(seed: u64) -> Seen {
         went_back: back.unwrap_or_default(),
         returns: Returns::of(&checked.records),
         waits: SwitchWaits::of(&checked.records),
+        moves: shard::moves::Figures::of(&checked.records),
+        fates: report.driver.moves.clone(),
+        excused: checked.ranges_excused(),
         seed,
         verdict,
+    }
+}
+
+/// Prints what the sweep's moves came to, a line for each seed that moved and then the totals, and
+/// asks that a sweep of a hundred seeds saw a move done.
+// D-NNN
+fn print_moves(seen: &[Seen]) {
+    let mut to_done: Vec<Duration> = Vec::new();
+    let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+    let mut refusals: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    for s in seen {
+        to_done.extend(&s.moves.to_done);
+        for fate in &s.fates {
+            *ends.entry(format!("{:?}", fate.last)).or_default() += 1;
+            for (refusal, n) in &fate.refused {
+                *refusals.entry(*refusal).or_default() += n;
+            }
+        }
+        for why in s.excused.values() {
+            let mut why: Vec<&str> = why.values().copied().collect();
+            why.sort_unstable();
+            *reasons.entry(why.join(" and ")).or_default() += 1;
+        }
+        if s.moves.begun > 0 {
+            println!(
+                "shard moves: seed {}: {:?}, ended {:?}, excused {:?}",
+                s.seed,
+                s.moves,
+                s.fates.iter().map(|fate| &fate.last).collect::<Vec<_>>(),
+                s.excused
+            );
+        }
+    }
+    to_done.sort_unstable();
+    let at = |part: usize| to_done.get((to_done.len() * part / 100).min(to_done.len().max(1) - 1));
+    let sum = |of: fn(&shard::moves::Figures) -> usize| -> usize {
+        seen.iter().map(|s| of(&s.moves)).sum()
+    };
+    let (begun, done, abandoned, again): (usize, usize, usize, usize) = (
+        sum(|m| m.begun),
+        sum(|m| m.done),
+        sum(|m| m.abandoned),
+        sum(|m| m.again),
+    );
+    let (installed, split, collected, returned): (usize, usize, usize, usize) = (
+        sum(|m| m.joiners_installed),
+        sum(|m| m.joiners_split),
+        sum(|m| m.collected),
+        sum(|m| m.returned),
+    );
+    println!(
+        "shard moves: {begun} begun over {} seeds, {done} done, {abandoned} given up, {again} of \
+         the {begun} begun again; from begun to done: median {:?}, 95 of 100 {:?}, longest {:?}; \
+         the operators' ends {ends:?}, the refusals they met {refusals:?}",
+        seen.len(),
+        at(50),
+        at(95),
+        to_done.last()
+    );
+    println!(
+        "shard moves: {installed} replicas of nodes 4 and 5 made by a snapshot and {split} by a \
+         split, {collected} replicas removed, {returned} answers sent back for want of a route; \
+         ranges without a majority up, by the reasons of their voters: {reasons:?}"
+    );
+    if seen.len() >= 100 {
+        assert!(done > 0, "no move of the sweep was seen done");
     }
 }
 
@@ -463,6 +550,7 @@ fn seen_of(seed: u64) -> Seen {
 #[test]
 fn every_seed_passes_on_the_correct_sharded_sweep() {
     let seen = sweep(seeds(), seen_of);
+    print_moves(&seen);
     let count = seen.len();
     let splits: usize = seen.iter().map(|s| s.splits).sum();
     let halves: usize = seen.iter().map(|s| s.splits_of_halves).sum();
@@ -2168,7 +2256,7 @@ fn absent_from_the_sweep(
     what: &str,
     reaches: impl Fn(&shard::Report) -> bool,
 ) {
-    absent_from_the_sweep_of(pinned, &shard::run(pinned.seed), what, reaches);
+    absent_from_the_sweep_of(pinned, &sweep_without_moves(pinned.seed), what, reaches);
 }
 
 /// [`absent_from_the_sweep`] for a pin whose run carries variants: `sweep` is the same seed and the
@@ -2214,7 +2302,10 @@ fn absent_from_both(seed: u64, what: &str, reaches: impl Fn(&shard::Report) -> b
             "the shaped schedule",
             shaped_of(seed, NodeVariants::correct()),
         ),
-        ("the sweep's schedule", shard::run(seed)),
+        (
+            "the sweep's schedule without moves",
+            sweep_without_moves(seed),
+        ),
     ] {
         report.check().unwrap();
         assert!(
@@ -2411,12 +2502,24 @@ fn pinned_of_as_found(
     )
 }
 
-/// [`shard::run`], the sweep's schedule, as its seed was found ([`as_found`]).
+/// The correct system on the schedule that the sweep ran before it moved replicas, which every
+/// seed pinned until then runs ([`shard::Schedule::without_moves`]).
+// D-NNN
+fn sweep_without_moves(seed: u64) -> shard::Report {
+    shard::run_without_moves(
+        seed,
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    )
+}
+
+/// [`sweep_without_moves`] as its seed was found ([`as_found`]).
 // D-195
 fn run_as_found(seed: u64) -> shard::Report {
     shard::run_with(
         seed,
-        shard::Schedule::draw(seed),
+        shard::Schedule::without_moves(seed),
         raft_as_found(Variants::default()),
         as_found(NodeVariants::correct()),
         ranges_as_found(RangeVariants::correct()),
@@ -4133,7 +4236,8 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 // a replica quarantined under D-130 counts as a voter that cannot vote: one D-130's rule
 // quarantined, made by a split's apply on a quarantined replica of its parent.
 
-/// Seed 1137 on the sweep's own schedule (`Schedule::draw`, which draws `Fault::MetaReorder` on it),
+/// Seed 1137 on the sweep's schedule without moves (`Schedule::without_moves`, which draws
+/// `Fault::MetaReorder` on it),
 /// which the Stage C integration found failing the correct system on the meta convergence bound
 /// (PROPOSED D-135 §5): "meta does not name range 51 at generation 3 where the run stopped, owed
 /// since 8.157s". Range 51 is the right half of range 2's split at 215. Node 2 alone holds it able
@@ -4496,7 +4600,7 @@ fn seed_707_a_reseed_below_a_compacted_tail_leaves_nothing_of_the_lost_store_in_
 /// schedule off the shape, and on seed 1314 from then, on `shard::Schedule::shaped`, with its
 /// situation asserted absent from the sweep's schedule (PROPOSED D-135).
 ///
-/// **Re-pinned by D-143** on seed 448, on the sweep's own schedule. D-143's asker waits
+/// **Re-pinned by D-143** on seed 448, on the sweep's schedule without moves. D-143's asker waits
 /// `SPLIT_RETRY` for an answer once refused, where it waited `SPLIT_WAIT`'s 600 ms, so on seed 1314
 /// it asked anew 450 ms sooner and ended on `KeyOutsideSpan` before the last fault's heal, an asker
 /// D-092's check no longer asks of. A search of seeds 0 to 9 999 on both schedules for the
@@ -4521,14 +4625,14 @@ fn seed_707_a_reseed_below_a_compacted_tail_leaves_nothing_of_the_lost_store_in_
 /// (CLAUDE.md).
 // PROPOSED(D-131)
 // PROPOSED(D-127): re-pinned from seed 992, whose schedule D-127 moved.
-// D-143: re-pinned from seed 1314, on the sweep's own schedule.
+// D-143: re-pinned from seed 1314, on the sweep's schedule, which moved nothing then.
 // D-195: run as found; the situation asserted absent from the correct node's run.
 #[test]
 fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_bound() {
     let seed = 448;
     let report = run_as_found(seed);
     // D-195: the situation, absent from the correct node's run.
-    let now = shard::run(seed);
+    let now = sweep_without_moves(seed);
     now.check().unwrap();
     moved_by_d195(
         &report,
@@ -4656,14 +4760,15 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
 /// was answered.
 ///
 /// Until D-225 it was seed 992, on the schedule before `Fault::MetaReorder` and, since D-195, as it
-/// was found. Seed 156 is the lowest with it on the sweep's own schedule, so both halves run what
+/// was found. Seed 156 is the lowest with it on the sweep's schedule without moves, so both halves run what
 /// the sweep runs.
 // PROPOSED(D-137)
-// D-225: re-pinned from seed 992, on the sweep's schedule and the correct node.
+// D-225: re-pinned from seed 992, on the sweep's schedule without moves and the correct node.
 #[test]
 fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
     let seed = 156;
-    let on = |range| shard::run_of(seed, Variants::default(), NodeVariants::correct(), range);
+    let on =
+        |range| shard::run_without_moves(seed, Variants::default(), NodeVariants::correct(), range);
     let report = on(RangeVariants::of(&[RangeVariant::RefusedAfterRefill]));
     let asked = report.retries_asked();
     let retried = asked
@@ -4878,9 +4983,9 @@ fn seed_5620_an_install_a_split_overtook_switches_nothing_and_leaves_the_right_h
             shaped_of(5620, buggy),
         ),
         (
-            "the sweep's schedule",
-            shard::run(5620),
-            shard::run_of(5620, Variants::default(), buggy, RangeVariants::correct()),
+            "the sweep's schedule without moves",
+            sweep_without_moves(5620),
+            shard::run_without_moves(5620, Variants::default(), buggy, RangeVariants::correct()),
         ),
     ] {
         report.check().unwrap();
@@ -4937,9 +5042,9 @@ fn seed_13283_a_split_inside_an_install_waits_for_switched_and_nothing_is_applie
             shaped_of(13283, buggy),
         ),
         (
-            "the sweep's schedule",
-            shard::run(13283),
-            shard::run_of(13283, Variants::default(), buggy, RangeVariants::correct()),
+            "the sweep's schedule without moves",
+            sweep_without_moves(13283),
+            shard::run_without_moves(13283, Variants::default(), buggy, RangeVariants::correct()),
         ),
     ] {
         correct.check().unwrap();
@@ -5207,18 +5312,18 @@ fn seed_18925_an_asker_whose_tries_went_on_bounces_still_retries_after_its_first
 /// Seed 833, where Stage D's driver of replica moves found D-180: a voter lost its store while
 /// range 0 had no leader, and its placeholder held no address for the node that led its range.
 /// The placeholder was silent, and the leader kept reads no round could confirm until its node
-/// stopped. That driver is not on main. This sweep moves no replica, so nodes 4 and 5 hold
+/// stopped. The schedule here moves no replica, so nodes 4 and 5 hold
 /// nothing, and every node has every other's address in its configuration. So no placeholder
 /// is without a route, and none sends its rejection back to an append's sender. The situation
 /// is absent, asserted, with that reason.
 ///
-/// The PR that brings the driver brings the situation, and this fails there. The test is then
-/// upgraded to the pin the ruling asks for. D-180 lists what that pin asserts, under "For the PR
-/// that brings the moves".
+/// The sweep moves replicas now, and this seed runs the schedule without moves, on which its claim
+/// was made (D-NNN). D-180 lists what a pin of the situation asserts, under "For the PR that
+/// brings the moves".
 // D-180
 #[test]
 fn seed_833_reaches_no_placeholder_without_a_route_until_the_driver_moves_replicas() {
-    let report = shard::run(833);
+    let report = sweep_without_moves(833);
     report.check().unwrap();
     let returned = report
         .records()
