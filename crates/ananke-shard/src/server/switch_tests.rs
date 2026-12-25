@@ -278,6 +278,7 @@ async fn meeting(
         term: TERM,
         last_index: SNAPSHOT,
         last_term: TERM,
+        take: 0,
     };
     let staged = completed(&mut snapshot, id, identity);
     let leads = lock(&leader.stores)[&id].clone();
@@ -924,6 +925,7 @@ fn gives_up(
             term: TERM,
             last_index: SNAPSHOT,
             last_term: TERM,
+            take: 0,
         };
         let mut snapshot = snapshot_task(&env, &host, &local);
         let staged = completed(&mut snapshot, X, identity);

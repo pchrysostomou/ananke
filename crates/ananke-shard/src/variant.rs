@@ -621,6 +621,11 @@ pub enum NodeVariant {
     /// variant on, a run is the run of the node before D-220.
     // D-220
     JobsRunInsideTheSwitch,
+    /// A snapshot stream does not say which take it is of, in its chunks or in the answers
+    /// to them: the node before D-NNN. A chunk or an answer of an older take at the same
+    /// index and term, late from the network, counts as one of the stream that runs.
+    // D-NNN: a stream is known by its take as well.
+    StreamOfNoTake,
 }
 
 impl NodeVariant {
@@ -688,6 +693,7 @@ impl NodeVariant {
         NodeVariant::SweepReadsTheRecordFirst,
         NodeVariant::UnfinishedReseedOpened,
         NodeVariant::JobsRunInsideTheSwitch,
+        NodeVariant::StreamOfNoTake,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -939,6 +945,7 @@ impl NodeVariant {
             NodeVariant::SweepReadsTheRecordFirst => 1 << 60,
             // D-220: the jobs of a range run inside its install's switch. Two bits are left.
             NodeVariant::JobsRunInsideTheSwitch => 1 << 61,
+            NodeVariant::StreamOfNoTake => 1 << 62,
         }
     }
 
@@ -1008,6 +1015,7 @@ impl NodeVariant {
             NodeVariant::SweepReadsTheRecordFirst => "SweepReadsTheRecordFirst",
             NodeVariant::UnfinishedReseedOpened => "UnfinishedReseedOpened",
             NodeVariant::JobsRunInsideTheSwitch => "JobsRunInsideTheSwitch",
+            NodeVariant::StreamOfNoTake => "StreamOfNoTake",
         }
     }
 }
@@ -1131,7 +1139,8 @@ mod tests {
         // D-217
         // D-212
         // D-220
-        assert_eq!(NodeVariant::BUGS.len(), 62);
+        // D-NNN
+        assert_eq!(NodeVariant::BUGS.len(), 63);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
