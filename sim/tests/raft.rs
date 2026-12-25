@@ -4907,8 +4907,8 @@ fn the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open
             Half::Blocked => assert_eq!(figures.step_downs_naming_the_refused, figures.seeds),
             Half::Open => {
                 assert_eq!(figures.commits_after_install, figures.seeds);
-                // D-222: 124 of the first 140,000 seeds, and at most 15 of ten thousand in a row. A
-                // fault that makes more runs late is seen here, whatever each looks like.
+                // D-222: 124 of the first 140,000 seeds, and at most 15 in each ten thousand of them.
+                // A fault that makes more runs late is seen here, whatever each looks like.
                 assert_eq!(figures.late_commits.check(), Ok(()));
             }
             Half::Early => unreachable!("the early cut has its own tests below"),

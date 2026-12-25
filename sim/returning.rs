@@ -39,9 +39,9 @@
 //! crash, all that a start states, and what an install states of the replica that it fills. These
 //! are records and no steps. No schedule goes another way for them.
 //!
-//! Check 13 asks for the voter's own log too, which is its strict question. The walks whose
-//! leaders stand still leave that one out ([`walk_with_leaders_that_stand_still`]), because a
-//! correct learner can lose its log there. Every other schedule asks it.
+//! Check 13 asks for the voter's own log too, which is its strict question. A walk in which a
+//! leader was made to stand still leaves that one out ([`walk_with_leaders_that_stand_still`]),
+//! because a correct learner can lose its log there. Every other schedule asks it.
 // D-211
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -271,10 +271,10 @@ struct Group {
     numbers: u64,
     /// A server whose replica was just made again.
     back: Option<ServerId>,
-    /// Whether leaders stand still in this schedule on a learner's answer. Check 13 then leaves
-    /// out its strict question.
+    /// Whether a leader was made to stand still in this schedule with a learner's answer on its
+    /// way. Check 13 then leaves out its strict question.
     // D-216
-    leaders_stand_still: bool,
+    stood_still: bool,
     /// The leader that stands still, where one does.
     still: Option<Still>,
     trace: Vec<TraceRecord>,
@@ -304,7 +304,7 @@ impl Group {
             slept: BTreeMap::new(),
             numbers: 1,
             back: None,
-            leaders_stand_still: false,
+            stood_still: false,
             still: None,
             trace: Vec::new(),
             counted: Counted::default(),
@@ -1050,13 +1050,13 @@ impl Group {
     // D-216
     fn thirteen(&self) -> (Option<String>, IncomingJudged) {
         let mut checker = Checker::for_membership(self.first.len(), self.config.election_ticks.0);
-        if self.leaders_stand_still {
+        if self.stood_still {
             // The true answer of a learner is on its way while its leader stands still. A later
             // leader leads meanwhile. The learner's node hears that it is out and removes the
             // replica, and that leader's checkpoint makes it another one, whose log begins below
             // the target. The first leader goes on, hears the answer and names the learner. That
-            // is right, and the strict question fails it: 6 of 450,000 such walks, of which the
-            // tests below have one.
+            // is right, and the strict question fails it: 6 of 91,964 such walks, of which the tests
+            // below have one.
             checker = checker.learners_can_lose_their_logs();
         }
         checker.extend(crate::traced(&self.trace));
@@ -1245,6 +1245,7 @@ impl Group {
         let (learner, leader, answer) = self.wire.remove(at);
         let left = [40, 150, 400][self.draw.below(3) as usize];
         self.awake.remove(&leader);
+        self.stood_still = true;
         self.still = Some(Still {
             leader,
             left,
@@ -1493,7 +1494,8 @@ pub fn walk(seed: u64, rules: Rules) -> Ended {
 
 /// The same, where a leader stands still now and then as a learner's answer is on its way to it.
 /// It hears the answer first when it goes on, and may have been deposed for long by then. The
-/// learner can have lost its log since, so check 13 leaves out its strict question here.
+/// learner can have lost its log since, so check 13 leaves out its strict question where that
+/// happened.
 // D-216
 #[must_use]
 pub fn walk_with_leaders_that_stand_still(seed: u64, rules: Rules) -> Ended {
@@ -1517,7 +1519,6 @@ fn played(seed: u64, rules: Rules, stand_still: bool) -> Group {
     let upto = [8, 80][draw.below(2) as usize];
     let threshold = 2 + draw.below(upto);
     let mut group = Group::new(draw, rules, SERVERS, first, threshold);
-    group.leaders_stand_still = stand_still;
     for _ in 0..STEPS {
         if stand_still && group.stands_still() {
             continue;
@@ -1871,9 +1872,10 @@ mod tests {
         assert_eq!(own.broken, None);
         assert_eq!(own.returned_wrongly, None);
 
-        // The same trace, judged as a walk whose leaders do not stand still.
+        // The same trace, judged as a walk in which no leader was made to stand still.
         let mut group = played(WALK, Rules::CORRECT, true);
-        group.leaders_stand_still = false;
+        assert!(group.stood_still);
+        group.stood_still = false;
         let named = "incoming voters: leader 5 added 3 to group 2 in term 16 when the learner's \
                      own log no longer held its round target 51";
         assert_eq!(group.thirteen().0.as_deref(), Some(named));
@@ -1952,7 +1954,7 @@ mod tests {
             };
             (node, *index, *joint) == (5, 52, true) && !old.contains(&3) && new.contains(&3)
         });
-        // Leader 5 stood still all the while.
+        // Leader 5 left no record in between: it was made to stand still in that time.
         let by_5 = |record: &TraceRecord| record.node == Some(NodeId::new(5));
         assert!(!trace[took..=made].iter().any(by_5));
     }
@@ -1977,8 +1979,12 @@ mod tests {
         let named = "incoming voters: leader 1 added 3 to group 2 in term 4 when the learner's \
                      own log no longer held its round target 17";
         assert_eq!(group.thirteen().0.as_deref(), Some(named));
+        // The verdict on the whole walk says it too.
+        let whole = walk(WALK, any_checkpoint);
+        assert_eq!(whole.broken.as_deref(), Some(named));
         // The new question passes the same trace, and so do Raft's other checks.
-        group.leaders_stand_still = true;
+        assert!(!group.stood_still);
+        group.stood_still = true;
         assert_eq!(group.thirteen().0, None);
         assert_eq!(group.broken(), None);
 

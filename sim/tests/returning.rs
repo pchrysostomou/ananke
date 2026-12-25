@@ -12,9 +12,9 @@
 //! on a learner's answer and name it long after they were deposed. In the other the leader is the
 //! one from before D-196, whom an answer from before the change satisfies.
 //!
-//! The walks whose leaders stand still leave out the check's strict question, which a correct one
-//! can fail. `sim/returning.rs` says how. It has the test of a walk that does, and one that the
-//! other walks ask the question.
+//! A walk in which a leader was made to stand still leaves out the check's strict question, which
+//! a correct one can fail. `sim/returning.rs` says how. It has the test of a walk that does, and
+//! one that the other walks ask the question.
 //!
 //! The walks count for the tier: [`WALKS`] of them for each seed. The directed schedules have one
 //! outcome that a seed moves by a few entries and timers, so they run the same seeds at every
@@ -153,9 +153,9 @@ fn leaders_that_stand_still_break_nothing_on_random_schedules() {
 /// began. The store may be gone since, and the leader then has a voter with an empty log. Check 13
 /// names that joint entry, and no other check fails: the walks find no harm that it did.
 ///
-/// In every second walk the leaders stand still. Of 100 000 walks 34 fail where they do not, and 13
-/// where they do. The nightly's 10 000 seeds are 100 000 walks here, and 26 of them fail. That is
-/// one seed of about 400, so a thousand may find none. Every tier prints what it finds.
+/// In every second walk leaders are made to stand still. The nightly's 10 000 seeds are 100 000
+/// walks here, and 26 of them fail. That is one seed of about 400, so a thousand may find
+/// none. Every tier prints what it finds.
 // D-216
 #[test]
 fn a_leader_from_before_the_noop_is_caught_by_check_13_on_random_schedules() {
