@@ -124,10 +124,12 @@ elected somebody (D-212).
 checked by the linearizability checker, never assumed.
 
 *Read-index* is the baseline. A leader records its commit index as the read index,
-confirms it is still leader by receiving heartbeat acknowledgements from a majority
-sent after the read arrived, waits until its applied index reaches the read index, and
-serves the read from the engine at that state. If it has not yet committed an entry of
-its term, it waits for the no-op.
+confirms it is still leader by receiving answers from a majority to appends that it sent
+after the read arrived, waits until its applied index reaches the read index, and serves
+the read from the engine at that state. A rejection is such an answer as much as a success
+is, and a read that it confirms is served on it (D-231): a follower that is being fed a
+snapshot rejects every heartbeat until its install has ended. If the leader has not yet
+committed an entry of its term, it waits for the no-op.
 
 A leader refuses a read it can never confirm (the owner's ruling, 2026-11-06;
 D-129). It keeps, per follower, whether the follower's latest AppendEntries answer echoed
@@ -259,11 +261,12 @@ committed or not. A leader that is not in C_new steps down once `C_new` is commi
 and does not count itself for the majorities that commit it. Servers being added first
 catch up as non-voting learners (thesis §4.2.1): they receive entries and snapshots but
 count for nothing until a round of replication to them takes less than an election
-timeout, at which point the leader proposes the joint entry. In a range the joint entry
-also waits until the leader knows where each server is that the change adds, or that
-nobody has a record of it. If it had to wait, each server that had caught up runs one
-round more (D-223). On accepting a change that adds servers the leader appends a no-op
-of its term, and the learners' first round runs to it: only an answer to an append sent
+timeout, at which point the leader proposes the joint entry, if every fence that it raised
+(above) is committed. In a range the joint entry also waits until the leader knows where
+each server is that the change adds, or that nobody has a record of it. If it had to wait
+for that, each server that had caught up runs one round more (D-223). On accepting a
+change that adds servers the leader appends a no-op of its term, and the learners' first
+round runs to it: only an answer to an append sent
 after the acceptance acknowledges it, so an answer sent before, such as one a removed
 server's old store sent and the wire held until the server was added back on a new
 store, ends no round; a later round runs to the leader's last index when it starts
@@ -298,22 +301,34 @@ completes both ways, and no gap between completed client operations, partition w
 taken out, is longer than ten maximum election timeouts (D-029). The worst gap at 10 000
 seeds was 549.359683 ms before D-058.
 
-A learner that lost its store holds the joint entry back until its fence (above) is committed
-and it has the leader's word of that (D-212). With the joint entry in the log the fence would
-need a majority of the new voters too, and the learner is in none of those. Where a voter
-that stays is away, or behind a fence of its own, there may be none, and the range would
-stop. So the voters in force commit the fence before it. The commit alone is not enough: a
-later leader knows of no fence, and would put one behind a learner that still gives the mark,
-with the new voters in force. So an answer with the mark ends no round, and it takes back what
-the learner's catch-up came to. The first answer without the mark comes once the learner has
-the word. But it may be late, from a store that is lost by then. So the leader appends another
-no-op on it, and the catch-up starts over with a round from 0 to that no-op. An answer that
-acknowledges it was sent after the last mark had arrived. A learner that had caught up and
-then answers from another store starts over in the same way, whether it gives the mark or not.
-One that is still catching up, and whose next store gives no mark, keeps its round, and a late
-answer of the lost store can end it. That is open (D-212, "A round that is still open"). If an
-arriving server loses its store only after the joint entry, the range does wait for a voter that
-stays and is away.
+*A change beside a fence.* The joint entry waits until every fence (above) of its leader is
+committed, whether it stands behind a learner or behind a voter that stays, and a change that
+brings nobody in waits as well (D-212, D-231). With the joint entry in the log an open fence
+would need a majority of the new voters too. Too few of those may count: a learner behind a
+fence is in no majority, a voter that stays can be away, and a change can leave fewer voters.
+The range would stop, with every server up in some of these cases. So the voters in force
+commit the fence before it. That holds nothing up that could have gone on, since the joint
+entry needs a majority of the same voters for its own commit. The commit that passes the last
+open fence brings the joint entry in, unless something else holds it back.
+
+For a learner that lost its store the commit alone is not enough: a later leader knows of no
+fence, and would put one behind a learner that still gives the mark, with the new voters in
+force. So the joint entry waits until the learner has the leader's word as well (D-212). An
+answer with the mark ends no round, and it takes back what the learner's catch-up came to. The
+first answer without the mark comes once the learner has the word. But it may be late, from a
+store that is lost by then. So the leader appends another no-op on it, and the catch-up starts
+over with a round from 0 to that no-op. An answer that acknowledges it was sent after the last
+mark had arrived. If an arriving server loses its store only after the joint entry, the range
+does wait for a voter that stays and is away.
+
+The leader does not hear the mark of every store that is lost. So an answer from another store
+than the one that it heard before starts the learner's catch-up over in the same way, whether
+its round had ended or not (D-231). Store numbers have no order, so the leader cannot tell
+which of the two stores is the later one. A late answer of the lost store can be the one that
+starts the catch-up over, but it ends no round. An answer with store number 0 says that the
+server has no store. A store that the leader hears for the first time after a 0 takes nothing
+back, and one that it has heard before does. One order is left open (D-231, "Which form of
+rule 3").
 
 **Snapshots (thesis §5, SPEC §3).** A snapshot is an `Engine::checkpoint` of the state
 machine's store at an applied index, with the index, term and configuration at that
@@ -410,8 +425,8 @@ The receiver assembles a stream under `install/` in its data directory. It holds
 streamed `CURRENT` aside in memory, so the staging directory is never a store while
 the stream runs, and syncs each completed file with its directory entry (D-030,
 D-038). On the final chunk it verifies
-every staged table with the engine's own checks and the staged snapshot record against
-the stream's identity. The `raft` task then quiesces the `apply` task, so the applied
+every staged table with the engine's own checks and against its entry in the staged
+manifest (D-233), and the staged snapshot record against the stream's identity. The `raft` task then quiesces the `apply` task, so the applied
 index is final, and either answers installed without switching, when the store already
 holds everything the snapshot carries, or hands the receiver's identity to the
 `snapshot` task, which writes it into the staged store as one repair table and a
@@ -731,9 +746,14 @@ ends no incarnation — a live install replaces the range's replica in place and
 manifest switch, and that range's core takes no input and no tick across it (D-066;
 PROPOSED D-083). A held core has no election timer to fire, so the bound is not asked of
 that replica across the hold either, fenced at both ends by named events — it opens on the
-install's decision and closes on the restored replica's restatement — and of that replica
-alone, the node's other ranges keeping their timers and being measured (PROPOSED D-091,
-seeds 272 and 516). A node also holds a replica of its own that it is about to delete
+install's decision, where the node traces `RaftSnapshotHeld`, and closes on the restored
+replica's restatement or, where nothing was switched, on its `RaftSnapshotReleased` — and of
+that replica alone, the node's other ranges keeping their timers and being measured (PROPOSED
+D-091, seeds 272 and 516; D-134). A crash inside the hold is no gap. The hold itself is asked for
+its length instead: one that lasts longer than ten maximum election timeouts of its node's
+clock fails the check, whether the switch, a release, a crash or the end of the run ends it.
+Holds of one replica that follow each other, each released and the next one taken less than
+a minimum election timeout later, count as one (D-NNN). A node also holds a replica of its own that it is about to delete
 (SHARD.md §7, step 5), and the bound is not asked of that one from its
 `RangeCollectionHeld` on, if the node ends the hold within three minimum election timeouts of
 its clock. Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its
