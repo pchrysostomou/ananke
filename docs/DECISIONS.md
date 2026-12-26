@@ -46863,6 +46863,11 @@ nothing that shows here. The runs before:
 after:
 [1](https://github.com/pchrysostomou/ananke/actions/runs/51944899536), [2](https://github.com/pchrysostomou/ananke/actions/runs/51945682359), [3](https://github.com/pchrysostomou/ananke/actions/runs/51945704482), [4](https://github.com/pchrysostomou/ananke/actions/runs/51946302711).
 
+**The sweeps that must catch a broken server** catch it as often as before. A night of 1,000 seeds on this tree and one on
+the base with its later commits print 149 rates under the same names ([here](https://github.com/pchrysostomou/ananke/actions/runs/51950072431),
+[there](https://github.com/pchrysostomou/ananke/actions/runs/51944503378)). The largest fall is from 46 to 31 of 1,000, which is 1.7 standard errors, and among 149 rates
+chance gives that. No broken server that was caught there is missed here.
+
 **What stays open.**
 - *A server that restarts* between the split and the copy has lost its record. It refuses the copy, and W takes effect
   twice (10 events, which a test of the model holds). A record of the clients' writes that is part of the range's own
