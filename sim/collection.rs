@@ -2329,6 +2329,8 @@ impl Bench {
                     .any(|message| matches!(message, Message::AppendEntriesResponse { .. }))
                     .then_some(())
             })?;
+            // By the next look its last byte is written, and it cannot have arrived yet.
+            self.sim.run_for(SLICE);
             if self.sim.hold_frames(self.node(n), self.node(l)) == 0 {
                 return Err("node 4's first answer is not under way".to_owned());
             }
