@@ -1027,7 +1027,9 @@ R's leader how R stands, by the read `MergeStatus { left: L, begun: h }`. It goe
 that answer and not by the answer to its `Subsume`, since a copy of `Subsume` applies as
 nothing where the first took effect. R's leader looks first at whether R is frozen for
 this attempt and whether its core has a change in flight. After that it reads R's
-descriptor as it stands, by a linearizable read, and answers with all three.
+descriptor as it stands, by a linearizable read, and answers with all three. It takes
+all three looks in one term of its office. One that lost its office in between begins
+again.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
