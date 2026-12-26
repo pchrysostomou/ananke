@@ -534,7 +534,7 @@ fn one_merge_and_a_split() {
 
 #[test]
 fn one_merge_copies_and_a_split() {
-    holds_at_night(one_merge([1, 0, 0, 1, 1]), Rules::ALL, (0, 1012));
+    holds_at_night(one_merge([1, 0, 0, 1, 1]), Rules::ALL, (76_691, 2_873));
 }
 
 #[test]
@@ -542,7 +542,7 @@ fn one_merge_copies_and_a_split_without_the_gate() {
     holds_at_night(
         one_merge([1, 0, 0, 1, 1]),
         Rules::without(Rule::Gate),
-        (0, 1013),
+        (149_228, 6_370),
     );
 }
 
@@ -553,22 +553,22 @@ fn a_change_of_voters_is_right() {
 
 #[test]
 fn a_change_of_voters_with_forks_is_right() {
-    holds_at_night(voters_change(true), Rules::ALL, (0, 1015));
+    holds_at_night(voters_change(true), Rules::ALL, (152_485, 4_124));
 }
 
 #[test]
 fn a_node_left_behind_is_right() {
-    holds_at_night(left_behind(0, 1), Rules::ALL, (0, 1016));
+    holds_at_night(left_behind(0, 1), Rules::ALL, (160_743, 234));
 }
 
 #[test]
 fn a_node_left_behind_that_lost_its_store_is_right() {
-    holds_at_night(left_behind(1, 1), Rules::ALL, (0, 1017));
+    holds_at_night(left_behind(1, 1), Rules::ALL, (230_893, 471));
 }
 
 #[test]
 fn three_ranges_is_right() {
-    holds_at_night(records(), Rules::ALL, (0, 1018));
+    holds_at_night(records(), Rules::ALL, (407_084, 7_875));
 }
 
 #[test]
@@ -693,7 +693,7 @@ fn a_node_that_dies_after_the_merge_is_right() {
 #[test]
 fn a_node_that_lost_its_store_takes_no_merge_without_r() {
     holds(both_come_back_from_below(1, 1), Rules::ALL, (8_627, 93));
-    holds_at_night(both_come_back_from_below(1, 2), Rules::ALL, (0, 1022));
+    holds_at_night(both_come_back_from_below(1, 2), Rules::ALL, (10_701, 121));
     let rule = Rule::EveryRightApplied;
     shows(both_come_back_from_below(1, 1), rule, Harm::TwoOnOneNode);
     shows(both_come_back_from_below(1, 1), rule, Harm::SplitFindsHalf);
@@ -742,7 +742,7 @@ fn an_abort_record_names_l() {
     shows(setting, Rule::RecordNamesLeft, Harm::TwoOwners);
     holds(setting, Rules::ALL, (4_068, 6));
     let more = an_heir_with_a_record_of_its_own([0, 0, 1, 0, 0]);
-    holds_at_night(more, Rules::ALL, (0, 1029));
+    holds_at_night(more, Rules::ALL, (22_832, 24));
 }
 
 #[test]
@@ -755,7 +755,7 @@ fn the_leader_of_r_asks_by_its_own_start_key_too() {
     let any = &[(L, 3), (L, 4), (L, 5)];
     holds(a_majority_of_r_is_left(any, none), Rules::ALL, (1_314, 10));
     let more = a_majority_of_r_is_left(any, [0, 1, 1, 1, 0]);
-    holds_at_night(more, Rules::ALL, (0, 1031));
+    holds_at_night(more, Rules::ALL, (282_508, 784));
 }
 
 #[test]
@@ -764,14 +764,14 @@ fn an_l_that_the_same_snapshot_ends_needs_no_r() {
     shows(none, Rule::NeedyEndsToo, Harm::MoveNeverEnds);
     holds(none, Rules::ALL, (816, 12));
     let more = an_heir_moves_onto_the_node([1, 1, 0, 0, 0]);
-    holds_at_night(more, Rules::ALL, (0, 1033));
+    holds_at_night(more, Rules::ALL, (184_279, 1_651));
 }
 
 #[test]
 fn the_record_of_l_goes_with_its_start_key() {
     holds(the_record_moves(0, 1), Rules::ALL, (7_953, 136));
     holds(the_record_moves(1, 0), Rules::ALL, (2_307, 62));
-    holds_at_night(the_record_moves(1, 1), Rules::ALL, (0, 1036));
+    holds_at_night(the_record_moves(1, 1), Rules::ALL, (81_657, 368));
 }
 
 #[test]
