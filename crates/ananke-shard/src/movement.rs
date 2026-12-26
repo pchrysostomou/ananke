@@ -25,7 +25,7 @@ use crate::system::{META_RANGE, ROOT_RANGE};
 /// still finds the old voters they say that it came to nothing. SHARD.md §8's bound on a move is
 /// this and the time that a range may take to have a leader again
 /// ([`MOVE_BOUND`](crate::invariants::MOVE_BOUND)).
-// D-NNN
+// D-234
 pub const PATIENCE: Duration = Duration::from_secs(2);
 
 /// The result of checking eligibility and sending the change.
@@ -33,7 +33,7 @@ pub const PATIENCE: Duration = Duration::from_secs(2);
 /// A refusal says what the operator can do about it: [`Occupied`](Self::Occupied) and
 /// [`Unavailable`](Self::Unavailable) are worth asking again, [`Changed`](Self::Changed) with a
 /// descriptor that was read anew, and [`Ineligible`](Self::Ineligible) not at all.
-// D-NNN: `Occupied` and `Changed`.
+// D-234: `Occupied` and `Changed`.
 #[derive(Debug)]
 pub enum MoveStart {
     /// The move is none that this range can make, or the destination is draining. Waiting changes
@@ -42,12 +42,12 @@ pub enum MoveStart {
     /// The destination still holds a replica of the range, which the range does not name. Waiting
     /// helps: the node deletes such a replica by itself once the range's leader has told it that it
     /// is out (SHARD.md §7, step 5).
-    // D-NNN
+    // D-234
     Occupied,
     /// The range's leader has another descriptor than the one given. Waiting does not help, and
     /// reading the descriptor again does. An earlier move that the operator gave up may have
     /// completed since, and then the new one says so.
-    // D-NNN
+    // D-234
     Changed,
     /// Discovery or the authoritative read did not return usable evidence.
     Unavailable,
@@ -131,7 +131,7 @@ impl<E: Environment> MoveDriver<E> {
     /// [`RangeVariant::RemoveBeforeCaughtUp`] and [`RangeVariant::MoveNeverRetried`], the
     /// rebalancer's own.
     // D-168
-    // D-NNN: the second.
+    // D-234: the second.
     #[must_use]
     pub fn with_variants(mut self, variants: RangeVariants) -> Self {
         self.variants = variants;
@@ -344,7 +344,7 @@ impl<E: Environment> MoveDriver<E> {
         if descriptor != *initial {
             return Ok(MoveStart::Changed);
         }
-        // D-NNN: only now does the replica say that waiting helps. Before the leader's word it can
+        // D-234: only now does the replica say that waiting helps. Before the leader's word it can
         // be a voter's, of a move that completed after all.
         if held.is_some() {
             return Ok(MoveStart::Occupied);
@@ -421,7 +421,7 @@ impl<E: Environment> MoveDriver<E> {
                 && self.env.clock().now() >= attempt.deadline
                 && !self.variants.contains(RangeVariant::MoveNeverRetried)
             {
-                // D-NNN: the variant waits on, and says nothing.
+                // D-234: the variant waits on, and says nothing.
                 attempt.record(&self.env, RebalancePhase::Abandoned);
             }
         }

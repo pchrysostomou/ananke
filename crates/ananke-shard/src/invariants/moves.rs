@@ -6,7 +6,11 @@
 //! while it could reach none. Whether it could is read off the simulator's records of crashes,
 //! pauses and links, and never off a node's word that it leads. A node that said so wrongly would
 //! excuse the operator, or blame it. Who can vote is read off the nodes' records of a refused store,
-//! of a replica in quarantine and of one removed, as the other checks about time read it.
+//! of a replica in quarantine and of one removed, as the other checks about time read it. In one
+//! thing this check differs from them: a voter has to hold a replica. One that has made only a
+//! placeholder of the range votes for nobody (check 20). They count it as able all the same (D-113,
+//! D-186), and where two of three voters are like that, the range has no leader and no operator is
+//! ever told how its move ended (#220).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -22,7 +26,7 @@ const LEADER_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long an operator may take to say how its move ended, once nothing keeps the range's leader
 /// from it: its own patience, and the time that the range may take to have a leader.
-// D-NNN
+// D-234
 pub const MOVE_BOUND: Duration = PATIENCE.saturating_add(LEADER_AGAIN);
 
 /// A move that was begun, and that its operator has not said the end of.
@@ -57,10 +61,15 @@ pub(super) struct MoveBound {
     refused: BTreeSet<u64>,
     /// The replicas in quarantine, by range and node.
     quarantined: BTreeSet<(u64, u64)>,
-    /// The replicas that their nodes made since their store was last refused, and did not remove.
-    made: BTreeSet<(u64, u64)>,
+    /// The replicas that their nodes hold: from the record that one was made, or was recovered where
+    /// a crash cut the first (D-187), until its node removes it or its store is refused.
+    // D-NNN
+    replicas: BTreeSet<(u64, u64)>,
     /// The replicas that their nodes removed and do not hold again.
     removed: BTreeSet<(u64, u64)>,
+    /// Whether a voter counts that holds no replica, for [`move_bound_counting_placeholders`].
+    // D-NNN
+    counts_placeholders: bool,
     open: Vec<Open>,
     /// The longest that a move took of its bound, and how many ended.
     pub(super) ended: (Duration, usize),
@@ -70,6 +79,23 @@ pub(super) struct MoveBound {
 
 fn id(node: NodeId) -> u64 {
     u64::from(node.get())
+}
+
+/// What the bound would say of `records` if a voter that holds no replica of its range counted as
+/// one that votes. The sweep asks how many moves the bound lets go for that reason alone. No verdict
+/// rests on it.
+///
+/// # Errors
+///
+/// The first move that would be late then.
+// D-NNN
+pub fn move_bound_counting_placeholders(records: &[TraceRecord]) -> Result<(), String> {
+    let mut bound = MoveBound {
+        counts_placeholders: true,
+        ..MoveBound::default()
+    };
+    records.iter().for_each(|record| bound.push(record));
+    bound.error.map_or(Ok(()), Err)
 }
 
 impl MoveBound {
@@ -129,21 +155,23 @@ impl MoveBound {
         match &record.event {
             TraceEvent::RaftRefused { server, .. } => {
                 self.refused.insert(*server);
-                self.made.retain(|(_, node)| node != server);
+                self.replicas.retain(|(_, node)| node != server);
             }
             TraceEvent::RaftReseeded { server, range } => {
                 self.quarantined.insert((*range, *server));
             }
             TraceEvent::RangeCreated { range, .. } => {
-                self.made.extend(here(range));
+                self.replicas.extend(here(range));
                 self.removed.retain(|replica| here(range) != Some(*replica));
             }
             // The node holds it, whatever became of its `RangeCreated`: a crash can cut that record.
             TraceEvent::RaftRecovered { server, range, .. } => {
+                self.replicas.insert((*range, *server));
                 self.removed.remove(&(*range, *server));
             }
             TraceEvent::RangeRemoved { range, .. } => {
-                self.made.retain(|replica| here(range) != Some(*replica));
+                self.replicas
+                    .retain(|replica| here(range) != Some(*replica));
                 self.quarantined
                     .retain(|replica| here(range) != Some(*replica));
                 self.removed.extend(here(range));
@@ -280,16 +308,27 @@ impl MoveBound {
         !self.crashed.contains(&node) && !self.paused.contains(&node)
     }
 
-    /// Whether `node` is up and helps to elect a leader of `range`. A replica in quarantine votes
-    /// for nobody as long as it exists (D-042, D-130). On a node whose store was refused that is
-    /// every replica, and until it is made anew there is none. Nor is there one that the node has
-    /// removed. `Report::electorates` in `sim/raft.rs` reads the same at a run's end, for the other
-    /// checks about time.
+    /// Whether `node`, a voter of `range`, is up and helps to elect a leader of it. It has to hold a
+    /// replica: a node with a placeholder of the range, or with nothing of it, votes for nobody until
+    /// a split's apply or a snapshot gives it one (check 20, Q22). `Report::electorates_in` in
+    /// `sim/raft.rs` reads the same at a run's end, for the rule on a move without an end.
+    // D-NNN
     fn votes(&self, range: u64, node: u64) -> bool {
+        self.could_vote(range, node)
+            && (self.counts_placeholders || self.replicas.contains(&(range, node)))
+    }
+
+    /// Whether `node` is up and nothing keeps a replica of `range` there from voting. A replica in
+    /// quarantine votes for nobody as long as it exists (D-042, D-130). On a node whose store was
+    /// refused that is every replica, and until it is made anew there is none. Nor is there one that
+    /// the node has removed. The node that a move brings the range to is asked no more than this: it
+    /// is a voter only once it has caught up, and until then the voters that the range has are
+    /// enough to answer the operator.
+    fn could_vote(&self, range: u64, node: u64) -> bool {
         self.up(node)
             && !self.quarantined.contains(&(range, node))
             && !self.removed.contains(&(range, node))
-            && (!self.refused.contains(&node) || self.made.contains(&(range, node)))
+            && (!self.refused.contains(&node) || self.replicas.contains(&(range, node)))
     }
 
     /// Whether a leader that answers the operator has to come: the operator is up, a majority of the
@@ -301,6 +340,7 @@ impl MoveBound {
     /// nobody, and the operator has to say that the move came to nothing (#317).
     fn reaches(&self, open: &Open) -> bool {
         let able = |node: &u64| self.votes(open.range, *node);
+        let comes = self.could_vote(open.range, open.to);
         let voters: BTreeSet<u64> = open.voters.iter().copied().filter(able).collect();
         let stay = voters.iter().filter(|node| **node != open.from).count();
         let whole = |core: &BTreeSet<u64>| {
@@ -312,11 +352,11 @@ impl MoveBound {
         let with_the_new = |core: &BTreeSet<u64>| {
             let mut more = core.clone();
             more.insert(open.to);
-            usize::from(able(&open.to) && whole(&more))
+            usize::from(comes && whole(&more))
         };
         let pair = |a: u64, b: u64| whole(&BTreeSet::from([a, b]));
         let follows = |node: &u64| *node != open.from && pair(*node, open.to);
-        let may_lead = able(&open.to) && voters.iter().any(follows);
+        let may_lead = comes && voters.iter().any(follows);
         let mut core = voters.clone();
         core.extend(open.operator);
         open.operator.is_none_or(|node| self.up(node))

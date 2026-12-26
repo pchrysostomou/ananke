@@ -106,7 +106,7 @@
 //! **The bound on a move** (§8, which gives it no number) asks that a move traced `begun` is traced
 //! `done` or `abandoned` in time, once a majority of the range's voters and the operator have been
 //! up and in contact for that long, and that an operator which begins a move of a range has said how
-//! its last one there ended (D-NNN).
+//! its last one there ended (D-234).
 //!
 //! **Check 22** requires a membership change to follow a recorded apply in the leader's
 //! term, on that replica, at or before the index recorded on the acceptance.
@@ -143,7 +143,7 @@
 // D-216: check 21 by the incarnation, and check 24.
 // D-218: check 8's right halves, owed until their node removes them.
 // D-228: check 8's clause on a node that is no voter at a split.
-// D-NNN: the bound on a move.
+// D-234: the bound on a move.
 
 mod configurations;
 use configurations::{Candidate, Configurations};
@@ -152,7 +152,7 @@ mod factor;
 mod installed;
 mod judged;
 mod moves;
-pub use moves::MOVE_BOUND;
+pub use moves::{MOVE_BOUND, move_bound_counting_placeholders};
 mod nonvoter;
 use nonvoter::NonVoters;
 mod readd;
@@ -3930,7 +3930,7 @@ pub enum Fold {
     /// §8's bound on a move: one that is traced `begun` is traced `done` or `abandoned` in time, and
     /// before its operator begins another of the range. It is one of §8's checks about time, which
     /// have no number.
-    // D-NNN
+    // D-234
     MoveBound,
     /// Check 24: an install puts down what its take held. It is asked at a run's end
     /// ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
@@ -4121,7 +4121,7 @@ pub struct Checker {
     /// Check 15's fold, where the scenario asks it ([`Checker::for_moves`]).
     // D-168
     factor: Option<factor::ReplicationFactor>,
-    // D-NNN
+    // D-234
     moves: moves::MoveBound,
     readd: ReaddWindow,
     // D-223
@@ -4197,7 +4197,7 @@ impl Checker {
 
     /// The longest that an operator took of the bound on a move ([`Fold::MoveBound`]) before it
     /// said how one had ended, and how many it said that of. What the bound was measured with.
-    // D-NNN
+    // D-234
     #[must_use]
     pub const fn moves_ended(&self) -> (Duration, usize) {
         self.moves.ended

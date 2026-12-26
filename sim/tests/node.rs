@@ -11564,7 +11564,7 @@ fn the_acknowledging_placeholder_is_caught(
 struct HeldArms {
     latency: Duration,
     collected: Duration,
-    // D-NNN
+    // D-234
     departed: Vec<Departed>,
     returns: collection::Returns,
     judged: (Judged, IncomingJudged),
@@ -11822,7 +11822,7 @@ fn a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_
 }
 
 /// What one seed of a move that is begun again leaves to print.
-// D-NNN
+// D-234
 struct Again {
     stage: Stage,
     built: retried::Built,
@@ -11841,7 +11841,7 @@ struct Again {
 /// A move whose leader crashes while it feeds the incoming node, on one seed and the correct
 /// operator. It says that the move came to nothing, begins it again, and the second one is done.
 /// Every check passed to the run's end, and with `compare` the folds are compared too.
-// D-NNN
+// D-234
 fn a_lost_move_is_begun_again(seed: u64, compare: bool) -> Result<Again, String> {
     use ananke_env::RebalancePhase::{Abandoned, Began, Done};
     let system = "the correct operator";
@@ -11852,10 +11852,10 @@ fn a_lost_move_is_begun_again(seed: u64, compare: bool) -> Result<Again, String>
         return Err(format!("seed {seed}: the operator said {phases:?}"));
     }
     let (occupied, made) = (run.occupied(), run.made_by_the_first());
-    if occupied.is_some() && !made {
+    if occupied.is_some() != made {
         return Err(format!(
-            "seed {seed}: node 4 made no replica of X from the first move, and was occupied: \
-             {occupied:?}"
+            "seed {seed}: that the first move left node 4 a replica of X is {made}, and that it was \
+             occupied is {occupied:?}"
         ));
     }
     let incoming = run.checked()?;
@@ -11884,7 +11884,7 @@ fn a_lost_move_is_begun_again(seed: u64, compare: bool) -> Result<Again, String>
 
 /// The same under `MoveNeverRetried`: the operator begins once and says no more, and the bound on a
 /// move is the verdict. No other fold says a word, and no Raft check.
-// D-NNN
+// D-234
 fn a_move_that_nobody_ends_is_caught(seed: u64, compare: bool) -> Result<(), String> {
     let system = "MoveNeverRetried";
     let variants = RangeVariants::of(&[RangeVariant::MoveNeverRetried]);
@@ -11929,7 +11929,7 @@ fn a_move_that_nobody_ends_is_caught(seed: u64, compare: bool) -> Result<(), Str
 /// instant of the feeding of node 4. The operator traces the move `abandoned`, begins it again as
 /// soon as node 4 is free, and the second one is done. `MoveNeverRetried` says nothing: the bound of
 /// §8 on a move, on every seed. So the variant runs [`high_rate_share`] of the seeds.
-// D-NNN
+// D-234
 #[test]
 fn a_move_whose_leader_crashed_is_given_up_and_begun_again() {
     let (seeds, share) = (seeds(), high_rate_share());
@@ -12002,7 +12002,7 @@ type Stays = (Window, (Judged, IncomingJudged), Vec<Departed>);
 /// last. With `compare` the folds are compared too, and none is in violation.
 // D-167
 // D-216: what the checks had to judge.
-// D-NNN: and how long after the removal had committed node 3 deleted its replica.
+// D-234: and how long after the removal had committed node 3 deleted its replica.
 fn a_durable_removal_stays(seed: u64, leaves: Leaves, compare: bool) -> Result<Stays, String> {
     let system = "the correct collection";
     let run = collecting::crash_collecting(seed, leaves, RangeVariants::correct());

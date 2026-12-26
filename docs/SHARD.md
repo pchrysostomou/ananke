@@ -1369,7 +1369,7 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    that goes on leading, and can complete later (#317). To begin again is an ordinary begin.
    `d` may hold a replica of X from the first attempt. Then the move is refused until `d` has
    deleted it by step 5, and the operator is told that waiting helps. If X's leader has
-   another descriptor by then, the operator is told to read it again (D-NNN). And a
+   another descriptor by then, the operator is told to read it again (D-234). And a
    request for the voters already under way or in force is answered `Done` and proposes
    nothing (DECISIONS.md:1099-1104).
 
@@ -1851,10 +1851,11 @@ done or abandoned within a bound: the operator's patience and ten maximum electi
 timeouts. It runs from the last fault that came or went at a voter, at `d` or at the
 operator, and only while the operator is in contact with a majority of the voters, each
 of them up and able to vote, and with `d` where `d` may lead them. A replica in
-quarantine, on a refused store or removed by its node is not able to vote. An operator
-that begins a move of a range has said how its last one there ended (D-NNN); a subsumed
-range is merged or unfrozen within a bound (each bound measured on the correct system
-before it is asserted, Q39).
+quarantine, on a refused store or removed by its node is not able to vote. Nor is a voter
+that holds no replica yet, with a placeholder or without one, and this bound alone asks
+that of a voter (#220, D-NNN). An operator that begins a move of a range has said how its
+last one there ended (D-234); a subsumed range is merged or unfrozen within a bound (each
+bound measured on the correct system before it is asserted, Q39).
 
 In the balance scenario, after the last `NodeAdded` or `NodeRemoved` plus a bound set
 from the worst gap measured on the correct system plus margin (Q30), every node's
@@ -2213,7 +2214,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   checkpoint, X splits, and the left half moves from node 3 to node 4 at once. Node 4
   installs the checkpoint from before the split, with a key of the right half in it, and
   applies the split, at whose index it is no voter yet. The correct node deletes the right
-  half's keys and makes no replica of it. And the move begun again (D-NNN): X's leader
+  half's keys and makes no replica of it. And the move begun again (D-234): X's leader
   crashes while it feeds node 4, before a joint entry of X is in any log. The seed picks the
   part of the feeding, before the first chunk of the snapshot, between the first and the
   install, or after the install, and stream `move-retried` the instant in it. The scenario
@@ -3173,6 +3174,10 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   configuration is in force, between the joint entry's append and `C_new`'s, so that
   Q23's refusal at apply is reached; and a move back onto a node whose replica of the
   range was collected, so that the re-add window's shape is drawn rather than hoped for.
+  Before these comes the ordinary move (D-NNN): on each seed that draws a shape, a voter of
+  one user range gives its place to a node that has none, at an instant in the faults' span.
+  Such a run goes on until the move's operator has finished. Nodes 4 and 5 hold only what a
+  move brought, and a move that has no end when the run is over needs a reason for that.
 - `sim/move.rs` (a), (b) and (c), with `Fault::CrashCollecting` on stream `collect-crash`,
   the replayed split, and the move begun again (§10).
 - `sim/split.rs` (iii), with `Fault::CrashSplitting` on stream `split-crash`, which first
@@ -3212,7 +3217,7 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   printed (§10).
 - Measured before asserted (Q39): (a)'s hold, the move bound, and the time from a
   `C_new`'s commit to its collection, against Q27's ten maximum election timeouts. All
-  three are measured, and the ten timeouts stay as they are (D-NNN).
+  three are measured, and the ten timeouts stay as they are (D-234).
 - The equivalence test, each fold against the variant of this stage that trips it:
   check 7, built in Stage C, against `SplitNotAtomicWithDescriptor`, which trips check 8's
   right half's clause and check 9 too (D-181); check 8's non-voter
@@ -3280,7 +3285,7 @@ hashes in Stage B and move none here.
   old replica had stood alone; *every seed*.
 - `MoveNeverRetried` — breaks §7 step 6's rule that a move still at the old voters after a
   bound is traced abandoned and may be begun again; caught by the move bound (§8);
-  `sim/move.rs`, the move begun again, *every seed* (D-NNN); the sharded sweep's leader
+  `sim/move.rs`, the move begun again, *every seed* (D-234); the sharded sweep's leader
   crash during a learner's catch-up; *rate*. It is placed here because step 6 and that
   crash are built here.
 

@@ -3898,6 +3898,18 @@ impl Voters {
     }
 }
 
+/// Whether a voter that holds no replica of its range counts as able to help elect
+/// ([`Report::electorates_in`]). It has a placeholder at most and votes for nobody (Q22).
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unheld {
+    /// It does, as the majority rule has it, by which the checks about time ask a range or let it
+    /// be ([`Report::ranges_with_a_majority_up`]).
+    Counts,
+    /// It does not. This is asked for a move alone, whose operator only a leader can answer.
+    DoesNot,
+}
+
 /// What the majority rule finds of one range ([`Report::ranges_with_a_majority_up`]).
 // D-186: the majority is the configuration in force's, as an election counts it.
 struct Electorate {
@@ -4174,7 +4186,11 @@ impl Report {
     // PROPOSED(D-071): the checks about time are asked per range.
     #[must_use]
     pub fn ranges(&self) -> BTreeSet<u64> {
-        self.records
+        Self::ranges_in(&self.records)
+    }
+
+    fn ranges_in(records: &[TraceRecord]) -> BTreeSet<u64> {
+        records
             .iter()
             .filter_map(|record| match &record.event {
                 TraceEvent::RangeCreated { range, .. } | TraceEvent::RangeRemoved { range, .. } => {
@@ -4352,10 +4368,95 @@ impl Report {
             .collect()
     }
 
+    /// The ranges that can elect nobody when the run is over, for an operator that waits to hear
+    /// from a leader how its move ended. No other check reads it.
+    // D-NNN
+    pub(crate) fn ranges_without_a_leader(&self, unheld: Unheld) -> BTreeSet<u64> {
+        Self::electorates_in(&self.records, unheld)
+            .into_iter()
+            .filter(|(_, electorate)| !electorate.live)
+            .map(|(range, _)| range)
+            .collect()
+    }
+
+    /// When `range`, which has a majority up at the run's end, last got one back that it lacked at
+    /// `from` or later. Each instant is judged as [`Report::ranges_without_a_leader`] judges a run
+    /// that was over there. `None` where it had one from `from` on.
+    // D-NNN
+    pub(crate) fn majority_back_since(
+        &self,
+        range: u64,
+        from: Instant,
+        unheld: Unheld,
+    ) -> Option<Instant> {
+        let up = |records: &[TraceRecord]| {
+            (Self::electorates_in(records, unheld).get(&range))
+                .is_some_and(|electorate| electorate.live)
+        };
+        let until = self.records.iter().rposition(|record| record.at <= from);
+        let after = until.map_or(0, |at| at + 1);
+        let mut before = up(&self.records[..after]);
+        let mut back = None;
+        for (at, record) in self.records.iter().enumerate().skip(after) {
+            // What a node says of who can vote in a range, and of who its voters are.
+            let of = match &record.event {
+                TraceEvent::RaftReplicaRefused { range, .. }
+                | TraceEvent::RaftRecovered { range, .. }
+                | TraceEvent::RaftReseeded { range, .. }
+                | TraceEvent::RaftConfig { range, .. }
+                | TraceEvent::RangeCreated { range, .. }
+                | TraceEvent::RangeRemoved { range, .. } => *range,
+                // It is every replica's of its node.
+                TraceEvent::RaftRefused { .. } => range,
+                _ => continue,
+            };
+            if of == range {
+                let now = up(&self.records[..=at]);
+                if now && !before {
+                    back = Some(record.at);
+                }
+                before = now;
+            }
+        }
+        back
+    }
+
     /// Per range of the run, the majority rule's answer ([`Report::ranges_with_a_majority_up`],
     /// which argues it) and the voters it found unable ([`Report::impaired_voters`]).
     fn electorates(&self) -> BTreeMap<u64, Electorate> {
-        let ranges = self.ranges();
+        Self::electorates_in(&self.records, Unheld::Counts)
+    }
+
+    /// The replicas that their nodes hold after `records`, by range and node: from the record that
+    /// one was made, or was recovered where a crash cut the first (D-187), until its node removes
+    /// it or its store is refused.
+    // D-NNN
+    fn replicas_held(records: &[TraceRecord]) -> BTreeSet<(u64, u64)> {
+        let mut held = BTreeSet::new();
+        for record in records {
+            let on = record.node.map_or(0, |node| u64::from(node.get()));
+            match &record.event {
+                TraceEvent::RangeCreated { range, .. } => {
+                    held.insert((*range, on));
+                }
+                TraceEvent::RaftRecovered { server, range, .. } => {
+                    held.insert((*range, *server));
+                }
+                TraceEvent::RangeRemoved { range, .. } => {
+                    held.remove(&(*range, on));
+                }
+                TraceEvent::RaftRefused { server, .. } => held.retain(|(_, node)| node != server),
+                _ => {}
+            }
+        }
+        held
+    }
+
+    /// [`Report::electorates`] of a run that was over after `records`, and of `unheld`.
+    fn electorates_in(records: &[TraceRecord], unheld: Unheld) -> BTreeMap<u64, Electorate> {
+        // D-NNN: read for a move alone.
+        let holders = (unheld == Unheld::DoesNot).then(|| Self::replicas_held(records));
+        let ranges = Self::ranges_in(records);
         let mut down: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut quarantined: BTreeSet<(u64, u64)> = BTreeSet::new();
         // D-187: by range and node, since a move places a range configuration made on
@@ -4374,7 +4475,7 @@ impl Report {
                 *latest = (generation, named.to_vec());
             }
         };
-        for record in &self.records {
+        for record in records {
             match &record.event {
                 TraceEvent::RaftReplicaRefused { server, range } => {
                     down.insert((*range, *server));
@@ -4472,7 +4573,8 @@ impl Report {
             !(never_to_vote
                 || down.contains(&replica)
                 || quarantined.contains(&replica)
-                || removed.contains(&replica))
+                || removed.contains(&replica)
+                || (holders.as_ref()).is_some_and(|holders| !holders.contains(&replica)))
         };
         // The first reason that holds, for a figure and for no verdict.
         // D-NNN
@@ -4484,8 +4586,10 @@ impl Report {
                 "quarantined"
             } else if removed.contains(&replica) {
                 "removed"
-            } else {
+            } else if on_a_reseed.contains(&server) {
                 "nothing of it on a re-seeded engine"
+            } else {
+                "a placeholder at most"
             }
         };
         // The voters a server that has stated none is read under: the latest descriptor's,
@@ -4528,7 +4632,7 @@ impl Report {
             .filter(|(_, servers)| servers.windows(2).any(|pair| pair[0].1 != pair[1].1))
             .map(|(&range, _)| range)
             .collect();
-        let ends = self.log_ends(&disputed);
+        let ends = Self::log_ends(records, &disputed);
         standing
             .into_iter()
             .map(|(range, servers)| {
@@ -4570,13 +4674,16 @@ impl Report {
     /// itself always finds. The restatement after an install, as at a start, says where the
     /// log ends. A compaction drops a prefix and moves no end.
     // D-186: the majority is the configuration in force's, as an election counts it.
-    fn log_ends(&self, ranges: &BTreeSet<u64>) -> BTreeMap<(u64, u64), (u64, u64)> {
+    fn log_ends(
+        records: &[TraceRecord],
+        ranges: &BTreeSet<u64>,
+    ) -> BTreeMap<(u64, u64), (u64, u64)> {
         if ranges.is_empty() {
             return BTreeMap::new();
         }
         // Each replica's entries: their terms, by index.
         let mut logs: BTreeMap<(u64, u64), BTreeMap<u64, u64>> = BTreeMap::new();
-        for record in &self.records {
+        for record in records {
             match &record.event {
                 TraceEvent::RaftAppend {
                     server,
@@ -17737,7 +17844,7 @@ mod tests {
         for (step, (event, end)) in steps.into_iter().enumerate() {
             events.push((server, event));
             let run = report(traced_by(events.clone()), Vec::new());
-            let ends = run.log_ends(&BTreeSet::from([range]));
+            let ends = Report::log_ends(&run.records, &BTreeSet::from([range]));
             assert_eq!(ends.get(&(range, server)).copied(), end, "step {step}");
         }
     }

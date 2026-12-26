@@ -36,7 +36,7 @@
 // D-167: shape (c).
 // D-228: the replayed split.
 // D-229: shape (b).
-// D-NNN: the move that is begun again, and how long a dropped replica stays.
+// D-234: the move that is begun again, and how long a dropped replica stays.
 
 pub mod collecting;
 pub mod replaying;
@@ -394,7 +394,7 @@ pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<IncomingJudg
 }
 
 /// A replica that a node deleted after the range had left the node out.
-// D-NNN
+// D-234
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Departed {
     /// How long after the configuration without the node had committed on the range's leader.
@@ -408,7 +408,7 @@ pub struct Departed {
 
 /// How long after the end of the change that left it out each node deleted its replica (Q39). A
 /// deletion with no such change before it in the records is not among them.
-// D-NNN
+// D-234
 #[must_use]
 pub fn departed(records: &[TraceRecord]) -> Vec<Departed> {
     type Replica = (u64, u64); // (range, node)
@@ -492,7 +492,7 @@ pub fn departed(records: &[TraceRecord]) -> Vec<Departed> {
 }
 
 /// The median, the 95th of a hundred and the longest of `times`, which are in order, as text.
-// D-NNN
+// D-234
 #[must_use]
 pub fn percentiles(times: &[Duration]) -> String {
     let Some(last) = times.len().checked_sub(1) else {
@@ -510,7 +510,7 @@ pub fn percentiles(times: &[Duration]) -> String {
 /// What `departed` comes to, as two lines for `run`: how long the replicas stayed, and why leaders
 /// refused the questions about them before they went (Q39; Q27's ten maximum election timeouts are
 /// 2 s).
-// D-NNN
+// D-234
 #[must_use]
 pub fn departures<'a>(run: &str, departed: impl Iterator<Item = &'a Departed>) -> String {
     let (later, own): (Vec<&Departed>, Vec<&Departed>) = departed.partition(|one| one.later);
@@ -552,7 +552,7 @@ fn ready_cluster(seed: u64, variants: RangeVariants) -> Cluster {
 }
 
 /// [`ready_cluster`], with a snapshot sent in chunks of at most `chunk` bytes.
-// D-NNN
+// D-234
 fn ready_cluster_in_chunks(seed: u64, variants: RangeVariants, chunk: usize) -> Cluster {
     let mut simulation = SimConfig::new(seed);
     simulation.fs.latency_min = Duration::from_micros(100);

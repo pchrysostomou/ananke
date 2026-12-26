@@ -2740,7 +2740,9 @@ fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, Str
 
 /// Whether node 4, onto which P has moved, makes R's placeholder before any record says that R was
 /// created. Node 3 asks for its vote in R, and has only restated what it holds. The sharded
-/// sweep's rule on what a node that joins may hold has to read R's place off that statement.
+/// sweep's rule on what a node that joins may hold has to read R's place off that statement. A
+/// creation comes later in the run, and the rule would take the place from it too. So it is asked
+/// of the records before the first one as well.
 ///
 /// # Errors
 ///
@@ -2748,10 +2750,15 @@ fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, Str
 // D-NNN
 fn a_joiners_placeholder_comes_first(run: &Restated, order: &Order) -> Result<bool, String> {
     let right = order.right;
-    placements(&run.records).map_err(|why| format!("seed {}: {why}", run.seed))?;
+    let asked = |records: &[TraceRecord]| {
+        placements(records).map_err(|why| format!("seed {}: {why}", run.seed))
+    };
+    asked(&run.records)?;
     let created = |record: &TraceRecord| matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == right);
-    let mut before = run.records.iter().take_while(|record| !created(record));
-    Ok(before.any(|record| {
+    let first = run.records.iter().position(created);
+    let before = &run.records[..first.unwrap_or(run.records.len())];
+    asked(before)?;
+    Ok(before.iter().any(|record| {
         record.node.map(|node| u64::from(node.get())) == Some(restated::FOLLOWER)
             && matches!(record.event, TraceEvent::RangeReplicaCreated { range } if range == right)
     }))
@@ -2790,6 +2797,11 @@ fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_
          right half's placeholder before any record said that it was created",
         waited().sum::<usize>(),
         waited().filter(|times| *times > 1).count()
+    );
+    // It was so on 1,000 of 1,000 seeds (D-NNN).
+    assert!(
+        first * 100 >= outcomes.len() * 99,
+        "node 4 made the right half's placeholder first on {first} of {count} seeds"
     );
 }
 

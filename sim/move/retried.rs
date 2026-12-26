@@ -18,9 +18,9 @@
 //! accepted as it crashed, that nobody had a joint entry of X, and how far node 4 had come.
 //! [`Retried::phases`] are the operator's words. [`Retried::check`] is the verdict, every check of
 //! the whole run as for shape (a), the bound on a move among them.
-// D-NNN
+// D-234
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -223,6 +223,8 @@ struct Fed {
     accepted: Option<(Instant, u64)>,
     /// When each chunk of X's snapshot reached node 4.
     chunks: Vec<Instant>,
+    /// How many of them go on with a file that an earlier one began.
+    within: usize,
     /// When node 4 had made its replica of X.
     installed: Option<Instant>,
     /// When the first joint entry of X was in a log.
@@ -231,7 +233,7 @@ struct Fed {
 
 /// Reads [`Fed`] off `records`, which begin before the move.
 fn fed(records: &[TraceRecord]) -> Fed {
-    let (mut fed, mut under_way) = (Fed::default(), BTreeSet::new());
+    let (mut fed, mut under_way) = (Fed::default(), BTreeMap::new());
     for record in records {
         match &record.event {
             TraceEvent::RaftChangeAccepted {
@@ -244,15 +246,19 @@ fn fed(records: &[TraceRecord]) -> Fed {
             TraceEvent::MessageSent {
                 id, to, payload, ..
             } if *to == server_addr(INCOMING) => {
-                let chunk = |(range, message): (u64, Message)| {
-                    range == FIRST_RANGE && matches!(message, Message::InstallSnapshot { .. })
+                let chunk = |(range, message): (u64, Message)| match message {
+                    Message::InstallSnapshot { offset, .. } if range == FIRST_RANGE => Some(offset),
+                    _ => None,
                 };
-                if messages_of(payload).into_iter().any(chunk) {
-                    under_way.insert(*id);
+                if let Some(offset) = messages_of(payload).into_iter().find_map(chunk) {
+                    under_way.insert(*id, offset);
                 }
             }
-            TraceEvent::MessageDelivered { id, .. } if under_way.remove(id) => {
-                fed.chunks.push(record.at);
+            TraceEvent::MessageDelivered { id, .. } => {
+                if let Some(offset) = under_way.remove(id) {
+                    fed.chunks.push(record.at);
+                    fed.within += usize::from(offset > 0);
+                }
             }
             TraceEvent::RangeCreated {
                 range: FIRST_RANGE, ..
@@ -366,6 +372,10 @@ fn drawn(seed: u64, variants: RangeVariants) -> (Stage, Instant) {
             break fed;
         }
     };
+    assert!(
+        fed.within > 0,
+        "seed {seed}: each file of X's snapshot came in one chunk, and there is no middle"
+    );
     let at = |what: Option<Instant>| {
         what.expect("node 4 was fed before the joint entry")
             .as_nanos()
