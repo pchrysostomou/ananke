@@ -458,7 +458,7 @@ fn settings() -> Vec<Setting> {
         .is_ok_and(|seeds| seeds.parse().is_ok_and(|seeds: u64| seeds >= 10_000));
     let mut all = vec![(3, 3, 2, 0), (3, 2, 2, 1), (4, 2, 2, 0)];
     if night {
-        all.extend([(3, 3, 2, 1), (4, 2, 2, 1), (4, 3, 2, 0)]);
+        all.extend([(3, 3, 2, 1), (4, 2, 2, 1), (4, 3, 2, 0), (3, 4, 3, 0)]);
     }
     all.into_iter().map(of).collect()
 }
