@@ -4828,12 +4828,6 @@ struct MembershipCoverage {
     seeds_with_a_match_start: u64,
     seeds_with_a_learner_round: u64,
     seeds_with_a_change_accepted: u64,
-    // D-236: the seeds whose grow completed without a learner's round, or without a follower's
-    // compaction that swallowed the configuration in force. And those whose grow did not complete,
-    // each with the joiners that the leader's log was outrunning at its end.
-    grown_without_a_round: Vec<u64>,
-    grown_without_a_swallowed_config: Vec<u64>,
-    unfinished_grows: Vec<(u64, Vec<u64>)>,
     compactions: usize,
     seeds_with_a_compaction_fallback: u64,
     longest_compaction_wait: Duration,
@@ -4890,17 +4884,6 @@ impl MembershipCoverage {
         self.seeds_with_a_match_start += u64::from(match_starts > 0);
         self.seeds_with_a_learner_round += u64::from(learner_rounds > 0);
         self.seeds_with_a_change_accepted += u64::from(changes > 0);
-        if !report.grow_completed {
-            let outrun = report.outrun_joiners();
-            self.unfinished_grows.push((report.seed, outrun));
-        } else {
-            if learner_rounds == 0 {
-                self.grown_without_a_round.push(report.seed);
-            }
-            if swallowed == 0 {
-                self.grown_without_a_swallowed_config.push(report.seed);
-            }
-        }
         self.learner_rounds_caught_up += report.count(|e| {
             matches!(
                 e,
@@ -5092,39 +5075,21 @@ impl MembershipCoverage {
                 "a leader's match rise under a follower's incarnation",
                 self.seeds_with_a_match_start,
             ),
+            (
+                "a learner's catch-up round",
+                self.seeds_with_a_learner_round,
+            ),
             ("an accepted change", self.seeds_with_a_change_accepted),
         ] {
             assert_eq!(seen, seeds, "a membership run saw no {what}: {self:?}");
         }
-        // D-236: the third, a learner's catch-up round, is on every seed whose grow completed.
-        // A grow that the scheduler may starve can stay unfinished, where the leader's log
-        // outran a joiner from one snapshot to the next until the driver stopped (#382): three
-        // of 50,000 seeds, 9678 alone among the first ten thousand. The run's own check fails
-        // one on a uniformly scheduled seed. Unfinished for anything else is a failure here.
-        assert!(
-            self.grown_without_a_round.is_empty(),
-            "a membership run completed its grow and saw no learner's catch-up round: {self:?}"
-        );
-        assert!(
-            self.unfinished_grows
-                .iter()
-                .all(|(_, outrun)| !outrun.is_empty()),
-            "a membership run left its grow unfinished, and the leader's log was outrunning no \
-             joiner: {self:?}"
-        );
-        assert!(
-            self.unfinished_grows.len() as u64 <= 1 + seeds / 2_500,
-            "{} membership runs of {seeds} left their grow unfinished: {self:?}",
-            self.unfinished_grows.len()
-        );
         // PROPOSED(D-078): D-029's revert floor on a follower, which is what D-065
         // said this change would make routine, observed on this scenario rather than
         // argued. A follower compacts to its own applied index; when the
         // configuration entry in force sits inside the prefix that compaction drops,
         // the floor — the configuration held at the new prefix's end — is what that
         // replica reverts to. Before this change the floor was reached on 3 of 10 000
-        // seeds (issue #56); here it is reached on every seed whose grow completed. A seed
-        // that left it unfinished (D-236, above) has no entry of it that could be swallowed.
+        // seeds (issue #56); here it is reached on every seed of the scenario.
         //
         // The rate, measured before it is asserted (D-061): D-078 records the sweep.
         // At 100 % of seeds the gate's twenty support it, so it is asked at every
@@ -5132,10 +5097,10 @@ impl MembershipCoverage {
         // gone structural passes, and a measure that reads the whole population is
         // exactly the failure the review of this slice found in the first build of
         // this counter.
-        assert!(
-            self.grown_without_a_swallowed_config.is_empty(),
-            "a membership run completed its grow and saw no follower compaction swallow the \
-             configuration in force, which is D-029's revert floor on a follower: {self:?}"
+        assert_eq!(
+            self.seeds_with_a_swallowed_config, seeds,
+            "a membership run saw no follower compaction swallow the configuration in \
+             force, which is D-029's revert floor on a follower: {self:?}"
         );
         assert!(
             self.follower_compactions_swallowing_the_config < self.follower_compactions,

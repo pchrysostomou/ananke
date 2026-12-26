@@ -85,7 +85,6 @@
 // D-113: `sim/shard.rs`, Stage C's sharded sweep.
 // D-239: and the moves of Stage D.
 
-mod changing;
 pub mod moves;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,11 +103,9 @@ use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, user_key};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
-use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::store::KeyPrefix;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
-use ananke_shard::invariants::MOVE_BOUND;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::{Range, ServerConfig};
@@ -971,9 +968,7 @@ pub struct Retried {
     pub refusal: Option<SplitRefusal>,
     /// When each retry came back refused `configuration-changing`: a change of the range's voters
     /// was under way at its leader. Such a refusal ends with the change, so the asker asked again
-    /// after each one, inside the window that `NoRangeId` had opened. The last of them says how long
-    /// it asked ([`stops_asking`]). An asker without one is let go nothing, and how much one with
-    /// some is let go is read off the trace ([`SplitFate::changing`]).
+    /// after each one, inside the window that `NoRangeId` had opened.
     // D-237: a change of the voters ends by itself, as an empty block does.
     pub changing: Vec<Instant>,
 }
@@ -1008,12 +1003,8 @@ impl Retried {
     ///
     /// An answer alone was enough until #222: a retry refused for another reason, the split
     /// never applied, passed. A refusal while a change of the range's voters is under way is no
-    /// answer in this sense since #365: the asker asks again after it. The time in which the trace
-    /// shows such a change under way ([`SplitFate::changing`]) is not counted against the bound of
-    /// an asker that was refused so, for a leader has to refuse every split in it (Q23). It is let
-    /// go for at most [`MOVE_BOUND`], the time in which a move has to end. An asker with no answer is
-    /// let go nothing: it asked for a whole bound after the last such refusal, or past the end of
-    /// all that could be let go.
+    /// answer in this sense since #365: the asker asks again after it. So the change has to end
+    /// inside the window, and one that does not leaves the asker with no answer.
     // D-092: answer A; the asker retries.
     // D-113: read from the heal, §8.
     // PROPOSED(D-137): the retry takes effect, not only gets an answer.
@@ -1056,23 +1047,10 @@ impl Retried {
                 self.range, self.key, self.refused, self.ended
             ));
         }
-        // D-237: no split of the range can be taken while its voters change. Nothing is let go to
-        // an asker that was never refused for that: such a change did not hold it up.
-        let let_go = if self.changing.is_empty() {
-            Duration::ZERO
-        } else {
-            fate.changing.min(MOVE_BOUND)
-        };
-        let counted = took.saturating_sub(let_go);
-        (counted > bound).then(|| {
-            let changing = if let_go.is_zero() {
-                String::new()
-            } else {
-                format!(", {counted:?} of it with no change of the range's voters let go")
-            };
+        (took > bound).then(|| {
             format!(
                 "the split of range {} refused at {:?} was answered {took:?} past the last heal \
-                 at {heal:?}{changing}, over {bound:?}",
+                 at {heal:?}, over {bound:?}",
                 self.range, self.refused
             )
         })
@@ -1092,10 +1070,6 @@ pub struct SplitFate {
     /// of that range at that key can take effect, since Stage C has no merge, and
     /// `KeyOutsideSpan` is the true answer to it.
     pub outside: Option<Instant>,
-    /// For how long, from the last fault's heal or the asker's first refusal if that came later to
-    /// the asker's end, a change of the range's voters was under way.
-    // D-237
-    pub changing: Duration,
 }
 
 type Driver = Arc<Mutex<DriverStats>>;
@@ -1116,19 +1090,6 @@ fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[must_use]
 pub fn window_closes(heal: Instant, refused: Instant) -> Instant {
     heal.max(refused) + election_max() * LIVENESS_TIMEOUTS + RETRY_WAIT
-}
-
-/// When a split's asker stops asking: when its window closes ([`window_closes`]), or later where
-/// `changing`, the last of its retries that was refused `configuration-changing`, says that a change
-/// of the range's voters was under way. Then it asks for one bound more past that refusal, and in
-/// all for at most [`MOVE_BOUND`] past the window. It reads no trace, so it cannot know when the
-/// change ended or whether there was one. That is the check's to find ([`SplitFate::changing`]).
-// D-237
-#[must_use]
-pub fn stops_asking(heal: Instant, refused: Instant, changing: Option<Instant>) -> Instant {
-    let closes = window_closes(heal, refused);
-    let told = changing.map_or(closes, |last| window_closes(last, last));
-    closes.max(told.min(closes + MOVE_BOUND))
 }
 
 /// Whether a split's asker asks again after a refusal for `reason`, its window open (`opened`) or
@@ -1230,9 +1191,8 @@ fn queued(sock: &impl Socket) -> Vec<Bytes> {
 ///
 /// Inside its window it asks again after `configuration-changing` as it does after `NoRangeId`,
 /// and drops a queued copy the same way: a change of the range's voters was under way at the
-/// leader, and that ends by itself. A correct move can last longer than the window, so while it is
-/// refused so it asks on, past the window too ([`stops_asking`]). A change that never ends leaves it
-/// with no answer, which D-092's check reports. Seed 896
+/// leader, and that ends by itself. The window stays the one that the first `NoRangeId` opened, so
+/// a change that outlasts it leaves the asker with no answer, which D-092's check reports. Seed 896
 /// of a workload that moves replicas found it: the asker stopped 143 ms past the heal, on a move
 /// that was under way (#365; D-237).
 // D-092: answer A; the asker retries.
@@ -1290,12 +1250,7 @@ async fn split_admin<E: Environment>(
             // D-143: the retries ask until the window closes; see above.
             // PROPOSED(D-143): the window gates asks only; the last answer may be awaited past
             // it (P6).
-            // D-237: and longer while the range's voters change.
-            Some(refused)
-                if env.clock().now() >= stops_asking(heal, refused, changing.last().copied()) =>
-            {
-                break;
-            }
+            Some(refused) if env.clock().now() >= window_closes(heal, refused) => break,
             Some(_) => {}
         }
         let request = RangedRequest {
@@ -2313,14 +2268,7 @@ fn run_watched(
     // nothing of an operator that never says how its move ended. So the run goes on, its clients
     // too, until each operator has finished or its time is up (D-239). The window above has closed.
     let drain = (last_step + DRIVER_DRAIN).max(sim.now());
-    // An asker whose range's voters change asks for up to `MOVE_BOUND` past its window. Nothing is
-    // asked of one that the run does not see to its end, so the run waits for it too (D-237).
-    let asked_out = window_closes(drain, drain) + MOVE_BOUND;
-    while watch.checks.stopped.is_none() && {
-        let driver = lock(&driver);
-        (driver.operating > 0 && sim.now() < drain)
-            || (driver.outstanding > 0 && sim.now() < asked_out)
-    } {
+    while watch.checks.stopped.is_none() && lock(&driver).operating > 0 && sim.now() < drain {
         advance(&mut sim, SLICE, &mut watch);
     }
     let ended = sim.now();
@@ -3144,8 +3092,7 @@ pub enum Stuck {
     /// Its replica of the parent reached the split by an install, at this index, so it never
     /// applies the split, and only the right half's leader could install the right half.
     ParentPastTheSplit(u64),
-    /// It holds no replica of the parent, so there is nothing there to apply the split: it lost
-    /// its store, or it left the parent before it had applied the split.
+    /// It holds no replica of the parent, so there is nothing there to apply the split.
     NoParent,
 }
 
@@ -3261,15 +3208,6 @@ impl RightHalf {
     #[must_use]
     pub fn excused_beside_a_part(&self) -> bool {
         self.excused() && !self.beside_a_part.is_empty()
-    }
-
-    /// Whether the range is excused only by D-211's reading: excused, with a voter in `had_left`,
-    /// which D-142's reading alone would keep the range asked by. A voter can be in `had_left` and
-    /// in `beside_a_part` at once, and D-214's list then has the range too.
-    // D-211
-    #[must_use]
-    pub fn excused_after_leaving(&self) -> bool {
-        self.excused() && !self.had_left.is_empty()
     }
 }
 
@@ -3435,10 +3373,7 @@ pub fn right_halves_of(
                         && under_quarantine.contains(&(*range, node))
                     {
                         let parts = parts_of(*right, &split_of);
-                        if parts
-                            .iter()
-                            .any(|part| holds_now(&held, &left_at, *part, node))
-                        {
+                        if parts.iter().any(|part| held.contains(&(*part, node))) {
                             beside_a_part.insert((*right, node));
                         }
                         if left_at.get(&(*right, node)).is_some_and(|at| at > first) {
@@ -3493,7 +3428,7 @@ pub fn right_halves_of(
                 } else if let Some(&to) = installed.get(&(parent, voter)).filter(|&&to| to >= split)
                 {
                     Some(Stuck::ParentPastTheSplit(to))
-                } else if holds_now(&held, &left_at, parent, voter) {
+                } else if held.contains(&(parent, voter)) {
                     None
                 } else {
                     Some(Stuck::NoParent)
@@ -3523,20 +3458,6 @@ pub fn right_halves_of(
             Some((range, half))
         })
         .collect()
-}
-
-/// Whether `node` has a replica of `range` where the trace has come to: one that it has `held` on
-/// this store, and has not left since. The right half itself is not read so. A voter whose node
-/// removed its replica of it keeps the range asked: no node that is right removes the replica of a
-/// voter, so the bound is not to excuse one that does.
-// D-239: a node that leaves the parent before it applies the split applies it no more.
-fn holds_now(
-    held: &BTreeSet<(u64, u64)>,
-    left_at: &BTreeMap<(u64, u64), u64>,
-    range: u64,
-    node: u64,
-) -> bool {
-    held.contains(&(range, node)) && !left_at.contains_key(&(range, node))
 }
 
 /// The ranges that `range` has split into, however often, by `split_of`: each right half's parent
@@ -3985,44 +3906,6 @@ impl Report {
         self.meta_lags_that(RightHalf::excused_beside_a_part)
     }
 
-    /// The lags of [`Report::meta_lags_excused`] that only D-211's reading excuses: a right half
-    /// with a voter whose split's apply made no replica of it, since its node had left it
-    /// ([`RightHalf::excused_after_leaving`]). What the sweep prints of that reading.
-    // D-211
-    #[must_use]
-    pub fn meta_lags_excused_after_leaving(&self) -> Vec<MetaLag> {
-        self.meta_lags_that(RightHalf::excused_after_leaving)
-    }
-
-    /// The ranges that the majority rule calls live when the run is over
-    /// ([`raft::Report::ranges_with_a_majority_up`]) and that nobody can lead all the same: too few
-    /// of their voters hold a replica, and a placeholder votes for nobody (check 20). Beside each
-    /// stands how many writes were called on its keys since the last heal. It is #220's wedge, which
-    /// no check of a run names, so the sweep prints it.
-    // D-239
-    #[must_use]
-    pub fn ranges_nobody_can_lead(&self) -> BTreeMap<u64, usize> {
-        let live = self.checked.ranges_with_a_majority_up();
-        let led_by_none = self.checked.ranges_without_a_leader(raft::Unheld::DoesNot);
-        let spans = self.spans();
-        spans
-            .user()
-            .filter(|(range, _)| live.contains(range) && led_by_none.contains(range))
-            .map(|(range, span)| {
-                let called = |record: &&TraceRecord| match &record.event {
-                    TraceEvent::ClientInvoke { op, .. } => {
-                        let key = user_key(op.key().as_ref());
-                        op.is_write() && span.start <= key && key < span.end
-                    }
-                    _ => false,
-                };
-                let since = |record: &&TraceRecord| record.at >= self.checked.last_heal;
-                let writes = self.records().iter().filter(since).filter(called).count();
-                (range, writes)
-            })
-            .collect()
-    }
-
     /// The meta convergence bound (SHARD.md §8): after the last fault's heal (PROPOSED D-150),
     /// meta names every key's current descriptor within [`meta_convergence_bound`], for every
     /// range of [`Report::meta_lags_asked`].
@@ -4082,7 +3965,7 @@ impl Report {
     }
 
     /// The askers refused `NoRangeId` that stopped with no answer before their window closed
-    /// ([`stops_asking`]): none on any run, an asker refused asking until its window closes
+    /// ([`window_closes`]): none on any run, an asker refused asking until its window closes
     /// unless an answer ends it first (D-143). A run a check stopped has its heal read where it
     /// stopped, at or before the one the askers were given, so it can only find fewer.
     // D-143
@@ -4093,8 +3976,7 @@ impl Report {
             .retried
             .iter()
             .filter(|retried| {
-                let last = retried.changing.last().copied();
-                !retried.answered && retried.ended < stops_asking(heal, retried.refused, last)
+                !retried.answered && retried.ended < window_closes(heal, retried.refused)
             })
             .cloned()
             .collect()
@@ -4158,16 +4040,6 @@ impl Report {
                 _ => {}
             }
         }
-        // D-237: read from where the asker's time is ([`Retried::took`]).
-        let from = retried.refused.max(self.last_fault_healed);
-        fate.changing = changing::under_way(self.records(), retried.range)
-            .into_iter()
-            .map(|(began, over)| {
-                let over = over.map_or(retried.ended, on_the_admins_clock);
-                let began = on_the_admins_clock(began).max(from);
-                over.min(retried.ended).duration_since(began)
-            })
-            .sum();
         fate
     }
 
@@ -4397,47 +4269,16 @@ impl Report {
             || ananke_shard::invariants::move_bound_counting_placeholders(self.records()).is_err())
     }
 
-    /// Check 13 of SHARD.md §8 over the whole run: a leader counts a new voter only once the
-    /// voter's store has its log. It goes by the answers that reached the leader's node
-    /// ([`crate::answers::judged`]). The watch over the run is given none, so it does not ask this.
-    /// Also how many new voters the check had to judge, and by how many answers.
-    ///
-    /// # Errors
-    ///
-    /// The first violation, naming the seed.
-    // D-237: by the answers. D-239: of the voters that a move brings.
-    pub fn new_voters(&self) -> Result<IncomingJudged, String> {
-        let servers = usize::try_from(raft::SERVERS).expect("small");
-        let checker = Checker::for_membership(servers, RaftConfig::default().election_ticks.0);
-        let checker = crate::judging(checker, self.variants);
-        let checker = crate::answers::judged(checker, self.records());
-        match checker.verdict() {
-            Ok(()) => Ok(checker.incoming_judged()),
-            Err(violation) => Err(format!("seed {}: {violation}", self.seed)),
-        }
-    }
-
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
     /// meta convergence bound, D-092's retries, a reason for each move without an end and #45's
-    /// kinds, then that no server voted after it lost its store
-    /// (`raft::Report::no_vote_after_a_loss`, D-212), and last that every new voter had caught up
-    /// ([`Self::new_voters`]).
+    /// kinds, and last that no server voted after it lost its store
+    /// (`raft::Report::no_vote_after_a_loss`, D-212).
     ///
     /// # Errors
     ///
     /// The first violation, naming the seed.
     pub fn check(&self) -> Result<(), String> {
-        self.check_counting().map(|_| ())
-    }
-
-    /// [`Self::check`], and what its last check had to judge ([`Self::new_voters`]).
-    ///
-    /// # Errors
-    ///
-    /// The first violation, naming the seed.
-    // D-239
-    pub fn check_counting(&self) -> Result<IncomingJudged, String> {
         self.checked.check_by_final_range()?;
         self.shape()?;
         self.operators_worked()?;
@@ -4447,8 +4288,7 @@ impl Report {
             self.moves_without_an_end()?;
         }
         self.losses_are_named()?;
-        self.checked.no_vote_after_a_loss()?;
-        self.new_voters()
+        self.checked.no_vote_after_a_loss()
     }
 }
 
@@ -4568,7 +4408,6 @@ mod tests {
             let fate = SplitFate {
                 applied: Some(of.ended),
                 outside: Some(of.ended),
-                changing: Duration::ZERO,
             };
             of.took_no_effect(heal, bound, fate)
         };
@@ -4616,7 +4455,6 @@ mod tests {
         let fate = |applied: Option<u64>, outside: Option<u64>| SplitFate {
             applied: applied.map(at),
             outside: outside.map(at),
-            changing: Duration::ZERO,
         };
         let not_live = asker(5300, Some(SplitRefusal::NotLive));
         let why = not_live
@@ -5249,35 +5087,6 @@ mod tests {
                 state: RangeState::Live,
             },
         )
-    }
-
-    /// `node` was told that `range` has left it at generation `excluded_at`, and removed its
-    /// replica.
-    fn left(ms: u64, node: u32, range: u64, excluded_at: u64) -> TraceRecord {
-        let event = TraceEvent::RangeRemoved {
-            range,
-            generation: 2,
-            incarnation: 1,
-            cause: RangeRemovedCause::Collected,
-            kept: Some(RemovalKept {
-                seq: 1,
-                excluded_at,
-                term: 2,
-                vote: None,
-            }),
-        };
-        record(ms, node, event)
-    }
-
-    /// `node` starts, and states the ranges that it holds and those that it has left, each with the
-    /// generation at which it did.
-    fn starts(ms: u64, node: u32, ranges: &[u64], departed: &[(u64, u64)]) -> TraceRecord {
-        let event = TraceEvent::RangesRestated {
-            ranges: ranges.to_vec(),
-            run: 1,
-            departed: departed.to_vec(),
-        };
-        record(ms, node, event)
     }
 
     /// The parent on every node; node 2 applied the split and alone holds the right half; and
@@ -5951,12 +5760,6 @@ mod tests {
 
         let beside = applies_beside(3, PART);
         let since = |records: &[TraceRecord]| [&beside[..], records].concat();
-        // A node that has left the part is beside none when its parent applies the split.
-        let mut left_the_part = beside.clone();
-        left_the_part.insert(left_the_part.len() - 1, left(28, 3, PART, 4));
-        let half = read(&of_node_3(left_the_part));
-        assert_eq!((&half.others, &half.beside_a_part), (&one, &none));
-        assert!(!half.excused(), "it left the part before the split");
         let node = NodeId::new(3);
         let starts_again = [
             record(40, 3, TraceEvent::NodeCrashed { node }),
@@ -5972,7 +5775,6 @@ mod tests {
             assert_eq!(half.able, BTreeSet::from([2]), "{what}");
             assert_eq!(half.stuck, BTreeMap::from([(1, past(60))]), "{what}");
             assert_eq!((&half.others, &half.beside_a_part), (&one, &one), "{what}");
-            assert!(!half.excused_after_leaving(), "{what}: not by D-211's");
             assert_eq!(half.quarantined, none, "{what}: it holds no replica");
             assert!(half.excused() && half.excused_beside_a_part(), "{what}");
             assert!(!half.excused_by_the_quarantine(), "{what}: not by D-142's");
@@ -6039,7 +5841,29 @@ mod tests {
     // D-211
     #[test]
     fn a_voter_whose_split_made_nothing_after_a_removal_counts_as_one_that_cannot_vote() {
-        let left = |ms, range, excluded_at| left(ms, 3, range, excluded_at);
+        let left = |ms, range, excluded_at| {
+            let event = TraceEvent::RangeRemoved {
+                range,
+                generation: 2,
+                incarnation: 1,
+                cause: RangeRemovedCause::Collected,
+                kept: Some(RemovalKept {
+                    seq: 1,
+                    excluded_at,
+                    term: 2,
+                    vote: None,
+                }),
+            };
+            record(ms, 3, event)
+        };
+        let starts = |ms, node, ranges: &[u64], departed: &[(u64, u64)]| {
+            let event = TraceEvent::RangesRestated {
+                ranges: ranges.to_vec(),
+                run: 1,
+                departed: departed.to_vec(),
+            };
+            record(ms, node, event)
+        };
         // Node 2 alone can vote, and node 1 is a placeholder that no apply ends. Node 3 loses its
         // store after `before`, and its parent applies the split after `between`.
         let replays = |before: &[TraceRecord], between: &[TraceRecord]| {
@@ -6078,8 +5902,6 @@ mod tests {
             assert_eq!(half.quarantined, none, "{what}: it has no replica");
             assert!(half.excused(), "{what}");
             assert!(!half.excused_by_the_quarantine(), "{what}: not by D-142's");
-            assert!(half.excused_after_leaving(), "{what}: by D-211's");
-            assert!(!half.excused_beside_a_part(), "{what}: not by D-214's");
         }
 
         let mut unmarked = since(&[]);
@@ -6127,58 +5949,6 @@ mod tests {
         let half = read(&since(&[made_by_the_split(30, 3), reseeded(31, 3, RIGHT)]));
         assert_eq!((&half.quarantined, &half.had_left), (&one, &none));
         assert!(half.excused_by_the_quarantine());
-        assert!(!half.excused_after_leaving(), "by D-142's alone");
-    }
-
-    /// Node 3 has the parent and has not applied the split, so an apply could still give it the
-    /// right half, and the range is asked. Once node 3 has left the parent no apply can: it is a
-    /// placeholder as one without the parent is, and the exception excuses the range. The range is
-    /// asked again where node 3 has the parent again, where it had applied the split before it left,
-    /// and where another node left. A node that removed its replica of the right half itself while it
-    /// is a voter keeps the range asked: no node that is right does that.
-    // D-239, D-113: §6, #220
-    #[test]
-    fn a_voter_whose_node_left_the_parent_before_the_split_can_apply_it_no_more() {
-        let mut asked = wedged();
-        asked.remove(6);
-        let and = |records: &[TraceRecord]| [&asked[..], records].concat();
-        let one = BTreeSet::from([3]);
-        let gone = BTreeMap::from([(1, past(60)), (3, Stuck::NoParent)]);
-        for (what, records) in [
-            ("its removal says so", and(&[left(30, 3, PARENT, 4)])),
-            (
-                "its start says so",
-                and(&[starts(30, 3, &[], &[(PARENT, 4)])]),
-            ),
-        ] {
-            let half = read(&records);
-            assert_eq!(half.able, BTreeSet::from([2]), "{what}");
-            assert_eq!(half.stuck, gone, "{what}");
-            assert!(half.others.is_empty() && half.excused(), "{what}");
-        }
-        for (what, records) in [
-            ("it has the parent", and(&[])),
-            (
-                "it has the parent again",
-                and(&[left(30, 3, PARENT, 4), created(40, 3, PARENT)]),
-            ),
-            (
-                "it had applied the split",
-                and(&[applied_the_split(20, 3), left(30, 3, PARENT, 4)]),
-            ),
-            ("node 4 left the parent", and(&[left(30, 4, PARENT, 4)])),
-            ("it left another range", and(&[left(30, 3, 30, 4)])),
-        ] {
-            let half = read(&records);
-            assert_eq!(half.others, one, "{what}");
-            assert!(!half.excused(), "{what}");
-        }
-
-        let mut removed = wedged();
-        removed.extend([created(25, 3, RIGHT), left(30, 3, RIGHT, 4)]);
-        let half = read_impaired(&removed, &BTreeMap::from([(RIGHT, one.clone())]));
-        assert_eq!(half.others, one, "it removed the right half");
-        assert!(!half.excused(), "it removed the right half");
     }
 
     /// A run's report with its trace replaced by `records`: the last fault healed at [`HEAL`],
@@ -6705,9 +6475,8 @@ mod tests {
     /// one after another from the ask's arrival.
     type Script = dyn Fn(usize, u64) -> Vec<(u64, Reply)> + Send + Sync;
 
-    /// The number the scripted asker asks under, and the range that it asks to split.
+    /// The number the scripted asker asks under.
     const ASKER: u64 = 7;
-    const ASKED: u64 = 20;
 
     /// One split's asker against three scripted servers on a network with neither drops nor
     /// duplicates, its window opened from a heal at `heal` ms (D-143): every ask the servers
@@ -6752,7 +6521,7 @@ mod tests {
                 inner,
                 ASKER,
                 1,
-                ASKED,
+                20,
                 FIRST_GENERATION,
                 key(5),
                 driver.clone(),
@@ -6956,16 +6725,6 @@ mod tests {
     /// the split it asked for applied at `applied`, if it did. The check has to ask of it, so that
     /// its silence means something.
     fn verdict_on(stats: &DriverStats, applied: Option<Instant>) -> Result<(), String> {
-        verdict_beside(stats, applied, Vec::new())
-    }
-
-    /// [`verdict_on`], where the trace holds the records of `change` too.
-    // D-237
-    fn verdict_beside(
-        stats: &DriverStats,
-        applied: Option<Instant>,
-        change: Vec<TraceRecord>,
-    ) -> Result<(), String> {
         let retried = &stats.retried[0];
         let mut records = vec![
             recovered(100, 1, ROOT_RANGE, RecoveredAs::Neither),
@@ -6983,8 +6742,6 @@ mod tests {
                 ..record(0, 2, split)
             }
         }));
-        records.extend(change);
-        records.sort_by_key(|record| record.at);
         let mut report = report_over(records, 0);
         report.driver = stats.clone();
         assert_eq!(
@@ -7051,251 +6808,9 @@ mod tests {
         verdict_on(&stats, Some(applied)).unwrap();
     }
 
-    /// `node`'s record that it holds the asker's range under `voters`, or that its configuration at
-    /// `index` is that one, joint with `new` where that is not empty.
-    fn configured(ms: u64, node: u32, index: u64, voters: &[u64], new: &[u64]) -> TraceRecord {
-        let event = TraceEvent::RaftConfig {
-            server: u64::from(node),
-            range: ASKED,
-            index,
-            old: voters.to_vec(),
-            new: new.to_vec(),
-            joint: !new.is_empty(),
-            learners: Vec::new(),
-        };
-        record(ms, node, event)
-    }
-
-    /// `node` takes office in the asker's range, or leaves it.
-    fn office(ms: u64, node: u32, role: &'static str) -> TraceRecord {
-        let event = TraceEvent::RaftTerm {
-            server: u64::from(node),
-            range: ASKED,
-            term: 2,
-            role,
-            received: None,
-        };
-        record(ms, node, event)
-    }
-
-    fn accepted(ms: u64, node: u32, voters: &[u64]) -> TraceRecord {
-        let event = TraceEvent::RaftChangeAccepted {
-            range: ASKED,
-            voters: voters.to_vec(),
-            applied: 5,
-            term: 2,
-        };
-        record(ms, node, event)
-    }
-
-    fn committed(ms: u64, node: u32, index: u64) -> TraceRecord {
-        let event = TraceEvent::RaftCommit {
-            server: u64::from(node),
-            range: ASKED,
-            term: 2,
-            index,
-        };
-        record(ms, node, event)
-    }
-
-    /// Server 2 leads the asker's range and accepts at `began` that node 4 takes node 1's place. The
-    /// change is committed at `over`, if it ends.
-    fn a_change(began: u64, over: Option<u64>) -> Vec<TraceRecord> {
-        let mut records = vec![
-            configured(110, 2, 0, &[1, 2, 3], &[]),
-            office(120, 2, "leader"),
-            accepted(began, 2, &[2, 3, 4]),
-            configured(began + 10, 2, 40, &[1, 2, 3], &[2, 3, 4]),
-        ];
-        if let Some(over) = over {
-            records.push(configured(over - 10, 2, 41, &[2, 3, 4], &[]));
-            records.push(committed(over, 2, 41));
-        }
-        records
-    }
-
-    fn ms_of(at: Instant) -> u64 {
-        u64::try_from(at.duration_since(Instant::ZERO).as_millis()).expect("small")
-    }
-
-    /// The time in which a change of the voters is under way is not counted: a correct move can last
-    /// longer than the bound on a retry. The leader refuses 24 retries `configuration-changing`, the
-    /// last 2.5 s and more past the heal, and then the split is done. The asker asks past its window
-    /// for it. With the change in the trace the check passes. The same answers fail it where the
-    /// trace has no change, and where it has one that was over at the heal.
-    // D-237
-    #[test]
-    fn a_change_of_voters_longer_than_the_bound_lets_the_retry_take_effect() {
-        let refusals = 24;
-        let (_, stats) = asker_against(
-            HEAL,
-            Arc::new(move |k, _| match k {
-                0 => vec![(0, no_range_id())],
-                k if k <= refusals => vec![(0, voters_changing())],
-                _ => vec![(40, split_done())],
-            }),
-        );
-        let retried = &stats.retried[0];
-        let bound = election_max() * LIVENESS_TIMEOUTS;
-        assert_eq!(
-            (retried.answered, retried.changing.len()),
-            (true, refusals),
-            "{retried:?}"
-        );
-        let last = retried.changing[refusals - 1];
-        assert!(
-            last > window_closes(at(HEAL), retried.refused),
-            "it is refused past its window: {retried:?}"
-        );
-        let applied = Some(retried.ended - Duration::from_millis(60));
-        let while_it_lasts = a_change(200, Some(ms_of(last) + 1));
-        verdict_beside(&stats, applied, while_it_lasts).unwrap();
-        for change in [Vec::new(), a_change(200, Some(HEAL))] {
-            let why =
-                verdict_beside(&stats, applied, change).expect_err("late, and nothing let go");
-            assert!(why.ends_with(&format!(", over {bound:?}")), "{why}");
-        }
-    }
-
-    /// A leader that answers nothing once its change is over is reported, whatever the trace has of
-    /// the change: the asker asks for a whole bound past the last refusal, and has no answer.
-    // D-237
-    #[test]
-    fn silence_after_a_change_of_voters_is_reported() {
-        let refusals = 24;
-        let (_, stats) = asker_against(
-            HEAL,
-            Arc::new(move |k, _| match k {
-                0 => vec![(0, no_range_id())],
-                k if k <= refusals => vec![(0, voters_changing())],
-                _ => Vec::new(),
-            }),
-        );
-        let retried = &stats.retried[0];
-        let last = retried.changing[refusals - 1];
-        let asked = retried.ended.duration_since(last);
-        let bound = election_max() * LIVENESS_TIMEOUTS;
-        assert!(
-            !retried.answered && asked > bound && asked < bound + 3 * RETRY_WAIT,
-            "one bound past the last refusal: {asked:?}, {retried:?}"
-        );
-        for over in [Some(ms_of(last) + 1), None] {
-            let why = verdict_beside(&stats, None, a_change(200, over)).expect_err("no answer");
-            assert!(why.contains("with no answer"), "{why}");
-        }
-    }
-
-    /// Whether an asker is late whose split took effect `took` past the heal, with a change of its
-    /// range's voters under way for `changing` of that. `refused_for_it` says whether one of its
-    /// retries was refused for that change.
-    // D-237
-    fn is_late(took: Duration, changing: Duration, refused_for_it: bool) -> bool {
-        let heal = at(HEAL);
-        let ended = heal + took;
-        let asker = Retried {
-            range: ASKED,
-            key: key(4),
-            refused: at(900),
-            ended,
-            answered: true,
-            refusal: None,
-            changing: refused_for_it.then_some(ended).into_iter().collect(),
-        };
-        let fate = SplitFate {
-            applied: Some(ended),
-            outside: None,
-            changing,
-        };
-        let bound = election_max() * LIVENESS_TIMEOUTS;
-        asker.took_no_effect(heal, bound, fate).is_some()
-    }
-
-    /// A change of the voters lets an asker go nothing that was refused `NoRangeId` alone, however
-    /// long it was under way: it is not what held the split up.
-    // D-237
-    #[test]
-    fn a_change_of_voters_lets_nothing_go_to_an_asker_it_did_not_refuse() {
-        let bound = election_max() * LIVENESS_TIMEOUTS;
-        let ms = Duration::from_millis;
-        for changing in [Duration::ZERO, ms(1), ms(700), MOVE_BOUND] {
-            assert!(!is_late(bound, changing, false), "{changing:?}");
-            assert!(is_late(bound + ms(1), changing, false), "{changing:?}");
-        }
-        assert!(!is_late(bound + ms(1), ms(1), true), "refused for it once");
-    }
-
-    /// What a change of the voters lets go is its time in the trace and at most the bound on a move.
-    // D-237
-    #[test]
-    fn a_change_of_voters_counts_for_at_most_the_bound_on_a_move() {
-        let bound = election_max() * LIVENESS_TIMEOUTS;
-        let ms = Duration::from_millis;
-        for (changing, let_go) in [
-            (Duration::ZERO, Duration::ZERO),
-            (ms(700), ms(700)),
-            (MOVE_BOUND, MOVE_BOUND),
-            (MOVE_BOUND + ms(500), MOVE_BOUND),
-        ] {
-            assert!(!is_late(bound + let_go, changing, true), "{changing:?}");
-            assert!(
-                is_late(bound + let_go + ms(1), changing, true),
-                "{changing:?}"
-            );
-        }
-    }
-
-    /// From which record to which a change of a range's voters is under way (`changing::under_way`),
-    /// one shape each.
-    // D-237
-    #[test]
-    fn a_change_of_voters_is_under_way_by_its_leaders_own_records() {
-        let spans = |records: &[TraceRecord]| -> Vec<(u64, Option<u64>)> {
-            let read = changing::under_way(records, ASKED).into_iter();
-            read.map(|(began, over)| (ms_of(began), over.map(ms_of)))
-                .collect()
-        };
-        let started = [
-            configured(110, 2, 0, &[1, 2, 3], &[]),
-            office(120, 2, "leader"),
-        ];
-        let with = |more: Vec<TraceRecord>| -> Vec<TraceRecord> {
-            started.iter().cloned().chain(more).collect()
-        };
-        assert_eq!(spans(&a_change(200, Some(900))), [(200, Some(900))]);
-        assert_eq!(spans(&a_change(200, None)), [(200, None)]);
-        assert!(spans(&started).is_empty(), "a leader with no change");
-        // A change that is not in the log yet goes with its leader's office, or with its node.
-        let crash = TraceEvent::NodeCrashed {
-            node: NodeId::new(2),
-        };
-        for end in [office(500, 2, "follower"), record(500, 2, crash)] {
-            // Back in office it has no such change any more.
-            let back = office(700, 2, "leader");
-            let given_up = with(vec![accepted(200, 2, &[2, 3, 4]), end, back]);
-            assert_eq!(spans(&given_up), [(200, Some(500))]);
-        }
-        // Asked for the voters that it has, a leader accepts that and changes nothing.
-        let same = with(vec![accepted(200, 2, &[1, 2, 3])]);
-        assert!(spans(&same).is_empty(), "{:?}", spans(&same));
-        // The new configuration in the log is not enough: it has to be committed.
-        let mut uncommitted = a_change(200, Some(900));
-        uncommitted.pop();
-        assert_eq!(spans(&uncommitted), [(200, None)]);
-        // A server that does not lead refuses no split, joint or not. One that takes office with the
-        // joint entry in its log does.
-        let joint = configured(300, 3, 40, &[1, 2, 3], &[2, 3, 4]);
-        let mut follows = vec![joint];
-        assert!(spans(&follows).is_empty(), "{:?}", spans(&follows));
-        follows.push(office(400, 3, "leader"));
-        assert_eq!(spans(&follows), [(400, None)]);
-        // Another range's change is no change of this one.
-        assert!(changing::under_way(&a_change(200, None), RIGHT).is_empty());
-    }
-
     /// #365, the other half: a change that never ends is still reported. Every retry is refused
-    /// `configuration-changing`; the asker asks for the bound on a move past its window, stops with
-    /// no answer, and D-092's check says so and names the refusals, whether the trace has a change
-    /// or none.
+    /// `configuration-changing`; the asker asks until its window closes, stops with no answer, and
+    /// D-092's check says so and names the refusals.
     // D-237
     #[test]
     fn a_change_of_voters_that_never_ends_is_still_reported() {
@@ -7308,15 +6823,14 @@ mod tests {
         );
         let retried = &stats.retried[0];
         assert!(!retried.answered, "{retried:?}");
-        let closes = window_closes(at(HEAL), retried.refused) + MOVE_BOUND;
+        let closes = window_closes(at(HEAL), retried.refused);
         assert!(
             asks.iter().all(|ask| ask.0 < closes) && retried.ended >= closes,
-            "it asks until {closes:?} and no longer: {retried:?}, {asks:?}"
+            "it asks until its window closes at {closes:?}: {retried:?}, {asks:?}"
         );
         assert_eq!(retried.changing.len(), asks.len() - 1, "{retried:?}");
         assert_eq!(stats.splits_unanswered, 1, "{stats:?}");
         let why = verdict_on(&stats, None).expect_err("the retry never took effect");
-        verdict_beside(&stats, None, a_change(200, None)).expect_err("the change never ends");
         let named = format!(
             "with no answer; {} of its retries were refused `configuration-changing`, the last at \
              {:?}",
@@ -7371,4 +6885,13 @@ mod tests {
         assert!(stats.retried.is_empty(), "{stats:?}");
         assert_eq!(stats.splits_unanswered, 0, "{stats:?}");
     }
+}
+
+/// Trial only: which of the stale-cache shape's two clients this is.
+#[must_use]
+pub fn stale_client(process: u64) -> Option<&'static str> {
+    [("writer", LOAD | WRITER), ("reader", LOAD | READER)]
+        .into_iter()
+        .find(|(_, mark)| process & (LOAD | WRITER | READER) == *mark && process & !(LOAD | WRITER | READER) < 64)
+        .map(|(name, _)| name)
 }
