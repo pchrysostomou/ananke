@@ -32,6 +32,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
+use ananke_sim::shard::reached::{Phase, Reached};
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
@@ -47,6 +48,11 @@ struct Seen {
     // D-239
     moves: shard::moves::Figures,
     fates: Vec<shard::moves::Fate>,
+    /// What the run reached of the harder situations of SHARD.md §12, and how the change stood for
+    /// each split that was refused for one.
+    reached: (Reached, Vec<Phase>),
+    /// The first answer of a collected replica to a leader that had the node back (§8, Q26).
+    delayed: Option<ananke_shard::invariants::DelayedAnswer>,
     /// Why the moves without an end have none.
     unended: Vec<shard::moves::Unended>,
     /// Whether a move passes only because a voter without a replica votes for nobody.
@@ -502,6 +508,8 @@ fn seen_of(seed: u64) -> Seen {
         waits: SwitchWaits::of(&checked.records),
         moves: shard::moves::Figures::of(&checked.records),
         fates: report.driver.moves.clone(),
+        reached: report.reached(),
+        delayed: folded.readd_window().first_delayed(),
         unended: report.moves_without_an_end().unwrap_or_default(),
         let_go: verdict.is_ok() && report.moves_let_go() == Ok(true),
         excused: checked.ranges_excused(),
@@ -648,6 +656,81 @@ fn print_moves(seen: &[Seen]) {
     }
 }
 
+/// Prints which of the harder situations of SHARD.md §12 the sweep reached, and on how many seeds.
+fn print_reached(seen: &[Seen]) {
+    for s in seen {
+        let (reached, refused) = &s.reached;
+        if !(reached.on_non_voters.is_empty()
+            && reached.leaders_lost.is_empty()
+            && reached.refused_under_joint.is_empty()
+            && reached.readds.is_empty()
+            && refused.is_empty())
+        {
+            println!(
+                "shard reached: seed {}: applied by non-voters {:?}, leaders lost {:?}, refused \
+                 under a joint configuration {:?}, given back {:?}, delayed {:?}, refused while {refused:?}",
+                s.seed,
+                reached.on_non_voters,
+                reached.leaders_lost,
+                reached.refused_under_joint,
+                reached.readds,
+                s.delayed
+            );
+        }
+    }
+    let count = |what: &str, of: &dyn Fn(&Seen) -> usize| {
+        let on: Vec<u64> = seen.iter().filter(|s| of(s) > 0).map(|s| s.seed).collect();
+        let below = [20, 100, 1000].map(|tier| on.iter().filter(|s| **s < tier).count());
+        println!(
+            "shard reached: {what}: {} on {} of {} seeds, below seeds 20, 100, 1000: {below:?}",
+            seen.iter().map(of).sum::<usize>(),
+            on.len(),
+            seen.len()
+        );
+    };
+    count("a split applied by a non-voter", &|s| {
+        s.reached.0.on_non_voters.len()
+    });
+    count("a leader lost while its learner caught up", &|s| {
+        s.reached.0.leaders_lost.len()
+    });
+    count("of those, the move begun again", &|s| {
+        s.reached.0.leaders_lost.iter().filter(|l| l.again).count()
+    });
+    for phase in [Phase::CatchingUp, Phase::Joint, Phase::Left, Phase::Unknown] {
+        count(&format!("a split refused, {phase:?}"), &|s| {
+            s.reached.1.iter().filter(|p| **p == phase).count()
+        });
+    }
+    count(
+        "a split applied as nothing under a joint configuration",
+        &|s| s.reached.0.refused_under_joint.len(),
+    );
+    count("a collected replica's node given the range again", &|s| {
+        s.reached.0.readds.len()
+    });
+    count("a collected replica's answer after that", &|s| {
+        usize::from(s.delayed.is_some())
+    });
+    for (what, of) in [
+        (
+            "a catch-up",
+            (|r: &Reached| r.catch_ups.clone()) as fn(&Reached) -> Vec<Duration>,
+        ),
+        ("a joint configuration", |r| r.joints.clone()),
+    ] {
+        let mut all: Vec<Duration> = seen.iter().flat_map(|s| of(&s.reached.0)).collect();
+        all.sort_unstable();
+        let at = |part: usize| all.get(all.len() * part / 100);
+        println!(
+            "shard reached: {what} takes {:?} at the median, {:?} on 90 of 100, {} of them",
+            at(50),
+            at(90),
+            all.len()
+        );
+    }
+}
+
 /// Prints the ranges that nobody can lead when their run is over, though the majority rule calls
 /// them live: #220's wedge, which no check of a run names. A later repair of #220 is measured
 /// against this figure, so it is printed and not asserted.
@@ -691,6 +774,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         }
     }
     print_moves(&seen);
+    print_reached(&seen);
     let count = seen.len();
     let splits: usize = seen.iter().map(|s| s.splits).sum();
     let halves: usize = seen.iter().map(|s| s.splits_of_halves).sum();

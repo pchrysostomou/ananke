@@ -87,6 +87,7 @@
 
 mod changing;
 pub mod moves;
+pub mod reached;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -907,6 +908,9 @@ pub struct DriverStats {
     pub refused: BTreeMap<&'static str, u64>,
     /// Every `NoRangeId` answer, as (the node that answered, when).
     pub no_range_id: Vec<(u64, Instant)>,
+    /// Every `configuration-changing` answer, as the range, the node asked and the time on the
+    /// asker's clock.
+    pub while_changing: Vec<(u64, u64, Instant)>,
     /// Every split a `NoRangeId` answered at least once: what its asker's retries came to
     /// (D-092's per-seed assertion).
     pub retried: Vec<Retried>,
@@ -1331,6 +1335,10 @@ async fn split_admin<E: Environment>(
         let Some(reply) = reply_to(n, bytes) else {
             continue;
         };
+        if let Reply::Outcome(Outcome::Refused(SplitRefusal::ConfigurationChanging)) = &reply {
+            let answer = (range, target, env.clock().now());
+            lock(&stats).while_changing.push(answer);
+        }
         match reply {
             Reply::Outcome(Outcome::Refused(reason))
                 if asks_again(reason, first_refused.is_some()) =>
@@ -4372,6 +4380,20 @@ impl Report {
     // D-239
     pub fn moves_without_an_end(&self) -> Result<Vec<moves::Unended>, String> {
         moves::unended(self).map_err(|why| format!("seed {}: {why}", self.seed))
+    }
+
+    /// What the run reached of the harder situations of SHARD.md §12 ([`reached::Reached`]), and
+    /// how the change of its range's voters stood for each split that was refused for one.
+    #[must_use]
+    pub fn reached(&self) -> (reached::Reached, Vec<reached::Phase>) {
+        let reached = reached::Reached::of(self.records());
+        let clock = |at: Instant| {
+            (self.checked.header.node_time(self.admin, at)).expect("the admins' node is the run's")
+        };
+        let refused = (self.driver.while_changing.iter())
+            .map(|(range, node, at)| reached.phase_at(*range, *node, *at, clock))
+            .collect();
+        (reached, refused)
     }
 
     /// Whether a move of this run passes only because a voter that holds no replica of the range
