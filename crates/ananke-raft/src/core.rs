@@ -1567,6 +1567,16 @@ impl Raft {
             || self.membership_index > self.commit
     }
 
+    /// Whether this server leads and was asked to hand over in this term (RAFT.md §1): it waits
+    /// for the voter that is to lead to have the whole log, or `TimeoutNow` has left. It is off
+    /// once this server leads no more. A hand-over that came to nothing leaves it on for the
+    /// rest of the term, since nothing tells the leader so.
+    // D-NNN
+    #[must_use]
+    pub fn handing_over(&self) -> bool {
+        self.role == Role::Leader && (self.transferee.is_some() || self.handed_over)
+    }
+
     /// The change this leader has accepted and not proposed yet (RAFT.md §1): the voters
     /// it was asked for and the learners among them. `None` on a server that leads no such
     /// change: before one is accepted, on a follower, after a step-down, which abandons
