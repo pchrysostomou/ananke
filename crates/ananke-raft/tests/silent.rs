@@ -61,7 +61,11 @@ struct Led {
 impl Led {
     /// Server 1 leads `voters` with `config`, and its first entry is applied.
     fn new(voters: &[u64], config: RaftConfig) -> Self {
-        let members = Configuration::of(&ids(voters));
+        Self::of(Configuration::of(&ids(voters)), config)
+    }
+
+    /// The same with `members`.
+    fn of(members: Configuration, config: RaftConfig) -> Self {
         let mut led = Self {
             core: Raft::new(ServerId(1), members, config, 7),
             outputs: Vec::new(),
@@ -351,24 +355,45 @@ fn a_server_that_takes_chunks_is_never_cut_off() {
     assert_eq!(led.given_up(), []);
 }
 
-/// Of two new servers one is silent. The change ends for that one, and the leader forgets both.
+/// Of two new servers one is silent, whichever it is. The change ends for that one, and the
+/// leader forgets both.
 #[test]
 fn each_new_server_has_a_silence_of_its_own() {
-    let mut led = Led::new(&[1, 2, 3], config(Variant::Correct));
-    assert!(led.change(&[1, 2, 4, 5]));
-    for _ in 0..BOUND / 10 {
-        led.ticks(9);
-        led.hears(5, REFUSES);
-        led.ticks(1);
+    for (silent, speaks) in [(4, 5), (5, 4)] {
+        let mut led = Led::new(&[1, 2, 3], config(Variant::Correct));
+        assert!(led.change(&[1, 2, 4, 5]));
+        for _ in 0..BOUND / 10 {
+            led.ticks(9);
+            led.hears(speaks, REFUSES);
+            led.ticks(1);
+        }
+        assert_eq!(led.given_up(), [(vec![1, 2, 4, 5], silent)], "{silent}");
+        led.outputs.clear();
+        led.events.clear();
+        led.hears(speaks, REFUSES);
+        let to = ServerId(speaks);
+        led.step(Input::SnapshotAcked { to });
+        led.ticks(10);
+        assert_eq!((led.sent_to(4), led.sent_to(5)), (0, 0), "neither is fed");
+        assert_eq!(led.events, [], "and a late answer is nobody's");
     }
-    assert_eq!(led.given_up(), [(vec![1, 2, 4, 5], 4)]);
+}
+
+/// A server that the configuration names as a learner is a member with and without the change
+/// that was to make it a voter. The leader feeds it on.
+#[test]
+fn a_member_is_fed_on_after_the_change_that_named_it() {
+    let members = Configuration {
+        learners: ids(&[4]),
+        ..Configuration::of(&ids(&[1, 2, 3]))
+    };
+    let mut led = Led::of(members, config(Variant::Correct));
+    assert!(led.change(&[1, 2, 4, 5]));
+    led.ends_at_the_bound("two silent servers");
     led.outputs.clear();
-    led.events.clear();
-    led.hears(5, REFUSES);
-    led.step(Input::SnapshotAcked { to: ServerId(5) });
     led.ticks(10);
-    assert_eq!((led.sent_to(4), led.sent_to(5)), (0, 0), "neither is fed");
-    assert_eq!(led.events, [], "and a late answer is nobody's");
+    assert!(led.sent_to(4) > 0, "the member is fed on");
+    assert_eq!(led.sent_to(5), 0, "the stranger is not");
 }
 
 /// Silence of a voter in force ends nothing, and neither does a new server that answers and
