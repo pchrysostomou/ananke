@@ -107,6 +107,11 @@ pub const PURPOSE_SNAPSHOT: u64 = 3;
 /// other state so the whole of a replica is one key interval.
 // D-096: the descriptor beside the replica's Raft state.
 pub const PURPOSE_DESCRIPTOR: u64 = 4;
+/// The purpose the records of merges that were given up live under (SHARD.md §6): one key for
+/// each, written in the batch of the entry that gave the merge up. As with the descriptor, the
+/// range layer says what they hold.
+// D-NNN
+pub const PURPOSE_ABORTS: u64 = 5;
 const NO_VOTE: u64 = u64::MAX;
 
 /// A key under `tenant` and `table`, SPEC §2.6's encoding.
