@@ -46962,7 +46962,14 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
 - **The variants**, at 1,000 seeds with the plain move and with these
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51958723401)): of the thirteen that print a rate none is
   caught clearly less often. `RefuseOneRangeOnly` lost the most, from 314 to 306, and `RefillNotResent` gained the
-  most, from 291 to 432. One test of the 22 is red, see below.
+  most, from 291 to 432. One test of the 22 was red, see the next point.
+- **A leader that stopped at a wrong answer.** `IdBlockResumed` hands out range ids that an earlier run of the node had
+  given. On its seed 129, which draws (d), range 2 splits twice, at entries 61 and 139 of its log, and both right halves
+  get the id 19 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51960508466)). Then a follower of the first
+  one acknowledges more than the second one's leader has. `last - progress.matched` in `crates/ananke-raft/src/core.rs`
+  went below zero, and the run ended in a panic before check 18 could read it. Such a follower is not behind, so the
+  difference stops at zero now. No correct node gives an id twice, and none goes through this. The seed is caught by
+  check 18 like the others (RUN129), and `an_answer_that_says_more_than_the_log_holds_stops_no_leader` holds the core.
 
 **Check 22.** A leader may take a change of voters only after it has applied the first entry of its own term. The first lines of
 `Raft::on_change` alone decide that. By reading, none of Stage D's twelve broken servers changes them, what the leader
@@ -46972,13 +46979,6 @@ counts as applied, or the records that the check reads. `ChangeWhileFrozen` brea
 
 ### Not covered
 
-- **One variant's test is red at 1,000 seeds, the nightly's share for a variant.** `IdBlockResumed` hands out range
-  ids that an earlier run of the node had given. On seed 129, which draws (d), range 2 splits twice, at entries 61 and
-  139 of its log, and both right halves get the id 19
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51960508466)). Then a follower of the first one
-  acknowledges more than the second one's leader has, `last - progress.matched` in `crates/ananke-raft/src/core.rs`
-  overflows, and the run ends in a panic before check 18 reads it. A correct node gives no id twice. Neither the
-  server nor the test is changed here.
 - No replica that was deleted answered after its node had the range again (Q26), on any of the 10,000 seeds.
 - A node that comes and stands still in the middle of its move (#378) is not drawn.
 - That no variant breaks check 22 is shown by reading, and by no run.
