@@ -11354,12 +11354,16 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     let judged = std::sync::Mutex::new(Judged::default());
     // D-237: how long the nodes hold a core for an install.
     let install_holds = std::sync::Mutex::new(Vec::new());
+    // D-247: and for a deletion.
+    let deletion_holds = std::sync::Mutex::new(Vec::new());
     let verdicts = sweep(seeds(), |seed| {
         let report = membership_node(seed, Variants::default());
         let had = invariants::judged(&report.records);
         *tally(&judged) += had;
         let of_the_run = raft::install_holds(&report.records);
         tally(&install_holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
+        let of_the_run = raft::deletion_holds(&report.records, &report.run);
+        tally(&deletion_holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
         let mut mine = NodeMembershipCoverage::default();
         mine.add(&report);
         // The timer check and the majority rule, which this scenario's report does not have.
@@ -11393,6 +11397,11 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     eprintln!(
         "{}",
         raft::holds_of_a_sweep("node membership", &install_holds)
+    );
+    let deletion_holds = deletion_holds.into_inner().unwrap();
+    eprintln!(
+        "{}",
+        raft::deletions_of_a_sweep("node membership", &deletion_holds)
     );
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
