@@ -69,7 +69,8 @@
 //! parent (D-100), under the run that node took office in, which each start
 //! states on its `RangesRestated` (PROPOSED D-137). The split clause reads P's configuration in force at the
 //! split's index from a history of the configurations each range committed, which a
-//! right half's creation seeds at its floor (D-106).
+//! right half's creation seeds at its floor (D-106). It also judges what new voters, a merge
+//! and any other entry leave of a range's descriptor (D-NNN).
 //!
 //! **Check 19**, [`Tiling`]: the latest value of every range in check 7's map, a range
 //! dropped at its merge; after every record no two of those spans overlap, and after
@@ -352,6 +353,12 @@ impl Descriptors {
             .range(..=index)
             .next_back()
             .map(|(_, held)| held)
+    }
+
+    /// Whether an entry at `index` itself left `range` a value.
+    // D-NNN
+    fn changed_at(&self, range: u64, index: u64) -> bool {
+        (self.by_range.get(&range)).is_some_and(|values| values.contains_key(&index))
     }
 
     /// Whether any descriptor of any range has been folded.
@@ -2778,9 +2785,21 @@ impl IdsUnique {
 /// history lacks the apply of a configuration below it. The second change is judged once a
 /// replica has traced the first. If none does, it is a violation at the run's end where it was
 /// one at once ([`SplitLineage::ended`]).
+///
+/// **A merge** of R into L (§6), at its first apply, leaves L live from its own start to R's end
+/// at the freeze, with L's voters, one generation above the higher of the two. L was in the attempt
+/// that the merge names. **Any other entry** that leaves its range a new value moves the state
+/// alone: from live to merging or frozen by that entry, or back to live.
+///
+/// These wait as well, and all of them wait for a change of the state too, which keeps the
+/// generation. An installed replica has stated no state, so it can lack one that nobody has
+/// traced. A split or new voters wait for that only where the map's value is not live, for only a
+/// live range takes them (`Change::of`). A merge waits until the map has R at the generation that
+/// its record names.
 // D-100
 // D-106: check 18's configuration history keyed on the configuration in force.
 // D-224: a change that waits for the one before it.
+// D-NNN: a merge, a change of the state alone, and the wait for one.
 #[derive(Clone, Debug, Default)]
 pub struct SplitLineage {
     /// The configurations of each range, which check 8's clause on a node that is no voter
@@ -2806,6 +2825,15 @@ pub struct SplitLineage {
     /// Splits whose values await the first `RaftApply` of (parent, index), which
     /// carries the split entry's term: (parent, index) to the right half.
     pending: Map<(u64, u64), u64>,
+    /// The first `RangeMerged` of each (left range, index).
+    // D-NNN
+    merges: Map<(u64, u64), Merged>,
+    /// Those of them whose first `RaftApply` is still to come.
+    // D-NNN
+    merging: Set<(u64, u64)>,
+    /// The entries that left their range a value and have been traced as applied: (range, index).
+    // D-NNN
+    changed: Set<(u64, u64)>,
     /// The right halves' creations seen: right to (parent, floor index, floor term).
     creations: Map<u64, (Option<u64>, u64, u64)>,
     /// The changes that wait for one before them, in trace order.
@@ -2823,20 +2851,80 @@ pub struct SplitLineage {
 struct Change {
     range: u64,
     index: u64,
-    /// The index and the generation that the replica had stated below `index`, where the map had
-    /// none as late.
-    stated: Option<(u64, u64)>,
+    /// What the replica had stated of itself below `index`, where the map had not come to it.
+    // D-224, D-NNN
+    stated: Option<Ahead>,
     what: ChangeOf,
     /// The violation that it was by the trace when it began to wait.
     at_once: Option<String>,
+}
+
+impl Change {
+    /// The change that the replica of `range` on `node` made at `index`.
+    ///
+    /// The record of a creation by an install does not say the range's state. Only a live range
+    /// takes a split or a change of voters, and neither moves the state. So above a live value
+    /// such a replica can have missed no change of the state that these two start from.
+    // D-NNN
+    fn of(
+        node: Option<u64>,
+        range: u64,
+        index: u64,
+        what: ChangeOf,
+        descriptors: &Descriptors,
+    ) -> Self {
+        let below = index.saturating_sub(1);
+        let of_a_live_range = matches!(what, ChangeOf::Split { .. } | ChangeOf::Configuration(_))
+            && (descriptors.at(range, below)).is_some_and(|value| value.state == RangeState::Live);
+        let stated = descriptors
+            .ahead_of_the_map(node, range, below)
+            .filter(|ahead| ahead.later || ahead.own.names_state || !of_a_live_range);
+        Self {
+            range,
+            index,
+            stated,
+            what,
+            at_once: None,
+        }
+    }
+
+    /// Whether it is judged by the values of `range`.
+    // D-NNN
+    fn reads(&self, range: u64) -> bool {
+        let right = match &self.what {
+            ChangeOf::Merge(merged) => Some(merged.right),
+            _ => None,
+        };
+        self.range == range || right == Some(range)
+    }
 }
 
 /// What a [`Change`] is.
 // D-224
 #[derive(Clone, Debug)]
 enum ChangeOf {
-    Split { right: u64, key: Bytes },
+    Split {
+        right: u64,
+        key: Bytes,
+    },
     Configuration(Candidate),
+    // D-NNN
+    Merge(Merged),
+    /// Any other entry that leaves the range a new value: a begin, a freeze, an abort or an
+    /// unfreeze.
+    // D-NNN
+    State,
+}
+
+/// What a `RangeMerged` says of the entry, the same on every replica: the range that the left one
+/// takes in, the index of the attempt's begin, and the index and the generation of the freeze.
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Merged {
+    right: u64,
+    begun: u64,
+    right_index: u64,
+    right_generation: u64,
 }
 
 /// A replica that a node had, by an install or as the parent of a split, before the trace had
@@ -2896,30 +2984,38 @@ impl SplitLineage {
             ChangeOf::Configuration(configuration) => {
                 self.check_configuration(range, index, configuration, descriptors);
             }
+            ChangeOf::Merge(merged) => self.check_merge(range, index, merged, descriptors),
+            ChangeOf::State => self.check_state(range, index, descriptors),
         }
     }
 
     /// Whether the trace says what `change` starts from: the map has caught up with what its
-    /// replica had stated, and the latest configuration below it has been applied somewhere.
-    // D-224
+    /// replica had stated, and the latest configuration below it has been applied somewhere. For
+    /// a merge the map also has the right range at the generation that the merge found it at.
+    // D-224, D-NNN
     fn known_below(&self, change: &Change, descriptors: &Descriptors) -> bool {
         let (range, below) = (change.range, change.index.saturating_sub(1));
-        let unlanded = |(at, generation)| !descriptors.reaches(range, at, generation);
-        if change.stated.is_some_and(unlanded) {
+        let unlanded = |ahead: &Ahead| !descriptors.has_landed(range, ahead);
+        if change.stated.as_ref().is_some_and(unlanded) {
+            return false;
+        }
+        if let ChangeOf::Merge(of) = &change.what
+            && !descriptors.reaches(of.right, of.right_index, of.right_generation)
+        {
             return false;
         }
         self.history.applied_to(range, below)
     }
 
-    /// Judges the changes of `range` that waited and wait no longer.
+    /// Judges the changes that waited for a value of `range` and wait no longer.
     // D-224
     fn landed(&mut self, range: u64, descriptors: &Descriptors) {
-        if !self.waiting.iter().any(|change| change.range == range) {
+        if !self.waiting.iter().any(|change| change.reads(range)) {
             return;
         }
         let (landed, waiting): (Vec<Change>, _) = std::mem::take(&mut self.waiting)
             .into_iter()
-            .partition(|change| change.range == range && self.known_below(change, descriptors));
+            .partition(|change| change.reads(range) && self.known_below(change, descriptors));
         self.waiting = waiting;
         for change in &landed {
             self.judge(change, descriptors);
@@ -3061,6 +3157,34 @@ impl SplitLineage {
                 self.splits.insert((*range, *index), (*right, key.clone()));
                 self.pending.insert((*range, *index), *right);
             }
+            // D-NNN
+            TraceEvent::RangeMerged {
+                range,
+                right,
+                begun,
+                index,
+                right_index,
+                right_generation,
+                ..
+            } => {
+                let merged = Merged {
+                    right: *right,
+                    begun: *begun,
+                    right_index: *right_index,
+                    right_generation: *right_generation,
+                };
+                match self.merges.get(&(*range, *index)).copied() {
+                    None => {
+                        self.merges.insert((*range, *index), merged);
+                        self.merging.insert((*range, *index));
+                    }
+                    Some(first) if first == merged => {}
+                    Some(first) => self.fail(format!(
+                        "node {node:?}'s replica of range {range} merged at index {index} as \
+                         {merged:?}, where the first apply of that merge was {first:?}"
+                    )),
+                }
+            }
             TraceEvent::RaftApply {
                 range,
                 index,
@@ -3068,26 +3192,36 @@ impl SplitLineage {
                 effect,
                 ..
             } => {
-                // D-224: the generation that only this replica has stated below the index.
-                let stated = descriptors
-                    .stated_ahead(node, *range, index.saturating_sub(1))
-                    .map(|(at, held)| (at, held.generation));
+                let (range, index) = (*range, *index);
+                // D-NNN: a value that the entry left, at the first apply of it.
+                let is_new =
+                    descriptors.changed_at(range, index) && self.changed.insert((range, index));
+                let is_configuration = configuration.is_some();
                 if let Some(configuration) = configuration {
                     let what = ChangeOf::Configuration(configuration);
-                    let (range, index) = (*range, *index);
-                    self.judge_or_wait(
-                        Change {
-                            range,
-                            index,
-                            stated,
-                            what,
-                            at_once: None,
-                        },
-                        descriptors,
-                    );
+                    let change = Change::of(node, range, index, what, descriptors);
+                    self.judge_or_wait(change, descriptors);
                 }
-                self.landed(*range, descriptors);
-                let Some(right) = self.pending.remove(&(*range, *index)) else {
+                self.landed(range, descriptors);
+                let Some(right) = self.pending.remove(&(range, index)) else {
+                    // D-NNN
+                    let what = if self.merging.remove(&(range, index)) {
+                        (self.merges.get(&(range, index)).copied()).map(ChangeOf::Merge)
+                    } else {
+                        (is_new && !is_configuration).then_some(ChangeOf::State)
+                    };
+                    let Some(what) = what else {
+                        return;
+                    };
+                    if matches!(what, ChangeOf::Merge(_)) && *effect != ApplyEffect::Took {
+                        self.fail(format!(
+                            "range {range}'s merge at index {index} was traced and its apply's \
+                             effect is {effect:?}, not `took`"
+                        ));
+                        return;
+                    }
+                    let change = Change::of(node, range, index, what, descriptors);
+                    self.judge_or_wait(change, descriptors);
                     return;
                 };
                 if *effect != ApplyEffect::Took {
@@ -3097,24 +3231,15 @@ impl SplitLineage {
                     ));
                     return;
                 }
-                let Some((_, key)) = self.splits.get(&(*range, *index)) else {
+                let Some((_, key)) = self.splits.get(&(range, index)) else {
                     return;
                 };
                 let what = ChangeOf::Split {
                     right,
                     key: key.clone(),
                 };
-                let (range, index) = (*range, *index);
-                self.judge_or_wait(
-                    Change {
-                        range,
-                        index,
-                        stated,
-                        what,
-                        at_once: None,
-                    },
-                    descriptors,
-                );
+                let change = Change::of(node, range, index, what, descriptors);
+                self.judge_or_wait(change, descriptors);
                 self.check_id(range, index, right, *entry_term, ids);
             }
             _ => {}
@@ -3203,6 +3328,71 @@ impl SplitLineage {
                      `RangeCreated`"
                 ));
             }
+        }
+    }
+
+    /// What a merge leaves: the left range over both spans, live, one generation above the higher
+    /// of the two, with its own voters. The attempt that the merge ends is the one that the left
+    /// range was in (SHARD.md §8, check 18).
+    // D-NNN
+    fn check_merge(&mut self, left: u64, index: u64, merged: &Merged, descriptors: &Descriptors) {
+        let (right, freeze) = (merged.right, merged.right_index);
+        let attempt = RangeState::Merging {
+            right,
+            right_generation: merged.right_generation,
+            begun: merged.begun,
+        };
+        let before = descriptors.before(left, index);
+        let Some(before) = before.filter(|before| before.state == attempt) else {
+            self.fail(format!(
+                "range {left} took range {right} in at index {index} by its attempt at {}, where \
+                 its descriptor before it was {before:?}",
+                merged.begun
+            ));
+            return;
+        };
+        let Some(taken) = descriptors.at(right, freeze) else {
+            self.fail(format!(
+                "range {left} took range {right} in at index {index}, and that range has no \
+                 descriptor at its freeze's index {freeze}"
+            ));
+            return;
+        };
+        let expected = Held {
+            start: before.start.clone(),
+            end: taken.end.clone(),
+            generation: before.generation.max(taken.generation) + 1,
+            voters: before.voters.clone(),
+            state: RangeState::Live,
+        };
+        let at = descriptors.at(left, index);
+        if at != Some(&expected) {
+            self.fail(format!(
+                "range {left}'s value at its merge's index {index} is {at:?}, where \
+                 {expected:?} is what the merge leaves (SHARD.md §6)"
+            ));
+        }
+    }
+
+    /// Any other change of a range's value: only the state moves, from live to merging or frozen
+    /// by this entry, or back to live (SHARD.md §8, check 18).
+    // D-NNN
+    fn check_state(&mut self, range: u64, index: u64, descriptors: &Descriptors) {
+        let before = descriptors.before(range, index);
+        let at = descriptors.at(range, index);
+        let moves = |before: &Held, at: &Held| match began(&at.state) {
+            Some(began) => before.state == RangeState::Live && began == index,
+            None => before.state != RangeState::Live,
+        };
+        let is_right = before
+            .zip(at)
+            .is_some_and(|(before, at)| at.is_but_for_its_state(before) && moves(before, at));
+        if !is_right {
+            self.fail(format!(
+                "range {range}'s value at index {index} is {at:?}, and before it {before:?}: an \
+                 entry that is no split, no merge and no final configuration moves the state \
+                 alone, from live and back to it (SHARD.md §6)"
+            ));
         }
     }
 
@@ -4935,6 +5125,7 @@ mod tests {
 
     mod durable;
     mod installed;
+    mod lineage;
     mod moves;
     mod nonvoter;
     mod removal;

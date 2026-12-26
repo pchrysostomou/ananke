@@ -7,7 +7,7 @@
 
 use super::*;
 
-fn merging(begun: u64) -> RangeState {
+pub(super) fn merging(begun: u64) -> RangeState {
     RangeState::Merging {
         right: 3,
         right_generation: 1,
@@ -15,7 +15,7 @@ fn merging(begun: u64) -> RangeState {
     }
 }
 
-fn frozen(index: u64) -> RangeState {
+pub(super) fn frozen(index: u64) -> RangeState {
     RangeState::Subsumed {
         into: 4,
         into_start: user_key(b"0"),
@@ -103,7 +103,7 @@ fn four_changes() -> [(RangeState, RangeState); 4] {
 
 /// What the checker says after each record is what the fold over the list up to there says, and
 /// only the last record gets a violation, if `words` has one.
-fn judged(records: &[TraceRecord], words: Option<&str>) {
+pub(super) fn judged(records: &[TraceRecord], words: Option<&str>) {
     let mut checker = Checker::new(true);
     for (at, record) in records.iter().enumerate() {
         checker.push(record);

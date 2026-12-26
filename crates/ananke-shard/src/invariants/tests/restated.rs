@@ -608,7 +608,8 @@ fn each_end_is_asked_of_a_whole_run() {
         restated(3, &[2]),
         applied(3, 2, 4, b"x", ApplyEffect::Applied),
     ]);
-    // The parent gives up `[m, z)`, and only node 3's statement holds it.
+    // The parent gives up `[m, z)`, and only node 3's statement holds it. Check 18 names the entry
+    // at once, for it is no split (D-NNN). Check 19 names the gap where the run ends.
     let mut gap = started(b"m", 2);
     gap.extend(split_traced().into_iter().filter(|record| {
         !matches!(
@@ -616,6 +617,20 @@ fn each_end_is_asked_of_a_whole_run() {
             TraceEvent::RangeSplit { .. } | TraceEvent::RangeCreated { .. }
         )
     }));
+    let checker = folded(&gap);
+    let named = checker.verdict();
+    let said = named.clone().expect_err("an entry that is no split took the span");
+    assert!(
+        said.starts_with("descriptor lineage: range 2's value at index 5"),
+        "{said}"
+    );
+    assert_eq!(checker.ended(), named);
+    assert_eq!(checker.ended_beside_the_readd_window(), named);
+    assert_eq!(checker.verdict_of(Fold::Tiling), Ok(()));
+    let said = checker.ended_of(Fold::Tiling).expect_err("the gap");
+    let words = "after node Some(1)'s apply of range 2's";
+    let begins = format!("{} {words}", Fold::Tiling.words());
+    assert!(said.starts_with(&begins), "{said}");
     let mut refused = started(b"k", 2);
     refused.push(applied(3, 2, 6, b"l", ApplyEffect::OutOfSpan));
     let mut second = started(b"m", 2);
@@ -631,7 +646,6 @@ fn each_end_is_asked_of_a_whole_run() {
             "range 2's split at index 5 names",
             beside_range_3(&[installed, split_traced()]),
         ),
-        (Fold::Tiling, "after node Some(1)'s apply of range 2's", gap),
         (
             Fold::Tiling,
             "range 3's latest span",
