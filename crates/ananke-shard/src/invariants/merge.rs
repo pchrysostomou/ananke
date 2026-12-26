@@ -772,8 +772,16 @@ mod tests {
         Instant::from_nanos(step * 1_000_000)
     }
 
+    const CLAUSES: [FreezeClause; 5] = [
+        AbortBeforeUnfreeze,
+        MergeOrUnfreeze,
+        MergeOrAbort,
+        NamesItsVoters,
+        NamesItsStart,
+    ];
+
     fn broken(merges: &Merges) -> Vec<FreezeClause> {
-        [AbortBeforeUnfreeze, MergeOrUnfreeze, MergeOrAbort]
+        CLAUSES
             .into_iter()
             .filter(|clause| merges.verdict_of(*clause).is_err())
             .collect()
@@ -797,14 +805,7 @@ mod tests {
         let healed = at(0);
         (
             merges.verdict(),
-            [
-                AbortBeforeUnfreeze,
-                MergeOrUnfreeze,
-                MergeOrAbort,
-                NamesItsVoters,
-                NamesItsStart,
-            ]
-            .map(|of| merges.verdict_of(of)),
+            CLAUSES.map(|of| merges.verdict_of(of)),
             merges.change_verdict(),
             merges.bound_verdict(ms(1), AfterHeal { healed, until }, |_| true),
             merges.freezes().copied().collect::<Vec<_>>(),

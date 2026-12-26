@@ -1794,7 +1794,10 @@ only when its consequence lands.
     it. An unfreeze whose L and `h` are not those of the freeze at `f`, where the trace has
     shown that freeze, is a violation too. A merge and an unfreeze of one freeze or of one
     attempt are a violation whichever comes first; so are a merge and an abort of one
-    attempt. Where a crash cut the record of a freeze, a merge or an unfreeze, the next
+    attempt. A `RangeSubsumed` that names other voters than R's descriptor at `f` is a
+    violation (D-NNN); no later descriptor is asked, since a frozen R can still finish a
+    change of its voters that it had accepted. So is a frozen R that names another start of
+    L than L's descriptor at `h` (D-NNN). Where a crash cut the record of a freeze, a merge or an unfreeze, the next
     descriptor that shows it counts (D-244). The first clause sees an unfreeze whose apply
     lands before any abort of its attempt took effect; the proposal itself is not traced, so
     an unfreeze proposed early whose apply happens to follow the abort is seen only if the
