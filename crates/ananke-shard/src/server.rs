@@ -2291,11 +2291,11 @@ impl<E: Environment> Host for ServerHost<E> {
                 {
                     return None;
                 }
-                if core.role() != Role::Leader {
-                    // Not this node's to propose: the core answers as it answers any
-                    // proposal a follower is handed, with the leader it knows, and no
-                    // id is taken for a split that will not be appended (SHARD.md §5;
-                    // D-100).
+                if core.role() != Role::Leader || core.hands_over_to().is_some() {
+                    // Not this node's to propose, or not while it hands over (D-250): the
+                    // core answers as it answers any proposal a follower is handed, with
+                    // the leader it knows, and no id is taken for a split that will not be
+                    // appended (SHARD.md §5; D-100).
                     state.in_flight = Some(InFlight::Propose {
                         from,
                         client: request.client,
@@ -9173,6 +9173,23 @@ mod tests {
         core.tell_address(ServerId(2), None);
         ack(&mut core, 1, 2, 2);
         assert!(core.membership().new_voters.is_some(), "the word was all");
+
+        // D-250
+        // (i) A leader that hands over takes no split either, with no change under way. The core
+        // gets the command without an id in it and turns it away, as a follower's does.
+        let mut core = elected(&[ServerId(1), ServerId(2)]);
+        core.step(Input::Transfer(ServerId(2)));
+        assert!(!core.changing());
+        let unnamed = Command::Split {
+            key: Bytes::from_static(b"k5"),
+            right: 0,
+        };
+        assert_eq!(
+            ask(&core, 11),
+            (Some(Input::Propose(unnamed.encode())), None, 8),
+            "a split asked while the leader hands over takes no id"
+        );
+        assert!(rejected(&core.step(Input::Propose(unnamed.encode()))));
     }
 
     /// What [`split_with_no_descriptor`] found once the split's apply was done: its effect

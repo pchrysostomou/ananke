@@ -223,7 +223,10 @@ bootstrap node is never removed (Q9).
 range the client routed to and the generation of the descriptor it routed by (Q10). A
 reply is `Outcome`, `NotLeader { leader }` or `RangeMismatch { descriptors }`.
 `NotLeader` names a node (client.rs:50-59); with the range in the request it is no
-longer ambiguous on a node that holds many ranges.
+longer ambiguous on a node that holds many ranges. A leader that hands its range over answers
+a write so too and names the node that is to lead (RAFT.md §1, D-250). Until that node leads,
+it names the old one, so a client can go to and fro between the two for as long as one minimum
+election timeout.
 
 **Where a server checks, and against what.** Always against its own descriptor, never
 the client's, in three places:
@@ -692,7 +695,7 @@ Phase 3 (Q12):
   that can vote, unable to elect a leader, and those with no leader unable to be moved
   (Q33, issue #44).
 - In-memory logs: about 594 MiB per node for its leader replicas at the snapshot
-  threshold, and its 2 000 follower replicas' logs unbounded under writes.
+  threshold (four times as much for each that streams its last snapshot meanwhile, D-250), and its 2 000 follower replicas' logs unbounded under writes.
 - The simulator: 2.7 GB of payload per run. SPEC asks the simulator for 1 000 ranges
   (SPEC.md:308); no scenario runs 10 000 (Q12).
 
@@ -1313,7 +1316,8 @@ After that it asks for at most one leader transfer:
 - Leaders: take the node leading the most and the node leading the fewest, if they differ
   by at least two; choose the lowest-id range the first leads with a follower on the
   second; ask its leader for a transfer to it (`Command::Transfer`, apply.rs:64-69;
-  `TimeoutNow`, D-028). If there is none, the next two nodes are asked.
+  `TimeoutNow`, D-028). If there is none, the next two nodes are asked. The range takes no
+  write until the other node leads, for one minimum election timeout at most (D-250).
 
 A replica that leads its range is not moved. Its node hands the leadership over first, which
 is the step's one transfer, and a later step moves the replica. A node whose engine a re-seed
