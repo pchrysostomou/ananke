@@ -802,11 +802,11 @@ impl Report {
     // D-211
     // D-216: the count.
     pub fn raft_checks_before(&self, end: usize) -> Result<IncomingJudged, String> {
-        let mut checker = invariants::Checker::for_membership(
+        let checker = invariants::Checker::for_membership(
             BOOTSTRAP as usize,
             RaftConfig::default().election_ticks.0,
         );
-        checker.extend(crate::traced(&self.records[..end]));
+        let checker = crate::answers::judged(checker, &self.records[..end]);
         checker.verdict().map(|()| checker.incoming_judged())
     }
 
