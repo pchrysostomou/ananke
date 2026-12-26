@@ -46817,8 +46817,83 @@ made again and done. #316 is closed by this.
 - *A second time for the change, longer than the replica's.* The refusal does not need it, as said above.
 - *To end the change in the log.* Nothing of it is there but a no-op.
 
-**Not covered.** With `joint_before_caught_up` (the mistake of D-169) a change has no learners and the rule does
-not touch it.
+### What the runs show
+
+- **#317's order** (`sim/tests/silent.rs`, two runs). Range X is to move to node 4, and node 4 crashes after
+  the leader has accepted the change and before the joint entry. The leader gives the change up and goes on
+  leading. The operator says `abandoned`, a split of X is accepted, and a move of X to node 5 is done, on
+  every seed. Under `SilentServerHoldsTheChange`, the leader as it was, neither happens on any.
+- **#399's order** (two runs). The first change completes after all and node 4 leads. The operator of the
+  second move hears nobody that it knows, learns from meta who has X now, and ends. One that cannot reach
+  the leader even then ends on meta's word alone.
+- **A server that is slow and not silent** (one run). The network loses the answers of node 4 to appends for
+  as long as it is fed, so that only its word on the chunks can keep the change. It is fed in 9.58 to 9.73 s
+  by 1,152 chunks, and for 9.22 to 9.36 s of that its leader hears no answer to an append, more than four
+  times the two seconds after which it gives a change up. It never waits more than 27 ms for a word on a
+  chunk, and admits the node on each of 20 seeds.
+- **#316** (`sim/tests/collection.rs`). On 100 runs of 100 the node whose change was given up is told that
+  it is out, deletes the replica that the move had left there, and the same move is made again and done.
+  Under the leader as it was the node asked 249 times on the 100 runs and was refused each time.
+- **The core alone** (`crates/ananke-raft/tests/silent.rs`): each clause of points 1 to 3 by itself, and
+  check 13 beside it. **The two servers that send a stream**: the one-group server and the node each end it
+  where it stands. The first also deletes the checkpoint that only this stream still read.
+
+### What was measured
+
+A thousand seeds of each sweep before this entry and with it (runs 51932101638 and 51932117503), compared
+record by record.
+
+- **One group.** Every trace of the sweep and of the membership scenario is what it was. The scenario's
+  leaders accept 3,181 changes and give none up.
+- **The node.** Every trace of the sweep and of its membership scenario is what it was. The scenario's
+  leaders accept 13,205 changes and give none up.
+- **The sharded sweep.** Of 918 changes that its leaders accept one is given up, on seed 933. 65 runs of the
+  thousand are not what they were: that one, from the record of the give-up on, and 64 by the operator's
+  question to meta. With this question taken out of the new code seed 933 alone differs (run 51935094653).
+  Its operators begin 929 moves and bring 738 to their end, where it was 931 and 739; 178 are given up after
+  a leader's word and 107 begun again, where it was 179 and 109.
+- **The broken variants.** `MoveNeverRetried` fails 153 of the thousand seeds, and it was 156. Every other
+  variant that a sweep counts is caught as often as before.
+- **The night.** Eight new tests of the simulation and the five whose runs were rebuilt were weighed alone at a
+  thousand seeds, on two machines and beside the reference test (D-206; run 51937468536). All rows are divided
+  again, and each of the 24 shards goes from 8,016 to 8,295 CPU seconds.
+
+### What holds it
+
+Each of these twenty mistakes was made by hand and turned a test red for the reason that the test is there
+for (runs 51936846579, 51937435052, 51937675216, 51938034955 and 51938453457). The same tests without a
+mistake are green:
+
+- in the core (10): an answer to an append, a chunk taken or an install that starts no silence over; nine
+  timeouts or eleven in place of ten; a stream that goes on; what the leader knew of the server kept; a
+  member forgotten; only the first of two new servers asked; and an address still to come that keeps the
+  change open;
+- in the servers (4): the order to stop a stream ignored by the node or by the one-group server, the node's
+  wait for the stream left behind, and the one-group server's checkpoint left behind;
+- in the operator (3): meta not asked again, its word that ends no move, and its voters not asked;
+- in the rebuilt runs of `sim/collection.rs` (3): the answer that is held back and never comes, and two of
+  the runs without the half of the time by which they bring the question forward. To bring it forward by the
+  whole of the time is no mistake: the question then meets the change just accepted, and nothing turned red.
+
+**No check over a trace holds the rule in the sweeps.** One was written: it asks of each leader whether it
+held a change for longer than the ten timeouts after the last word of the new server. It could judge 480 of
+the 887 changes that it saw in the sharded sweep, and under the leader as it was it could name one seed of a
+thousand, the one with the give-up. It also has to read each node's clock from the seed. On seed 95 the
+leader's clock runs at 0.29 of the true rate, so that its two seconds are 6.9 s. It is left out, and the
+directed runs above hold the rule. A new server that stands still in the middle of its move is a draw for
+the sweep, and belongs to the harder moves that are to come there.
+
+### What is not covered
+
+- With `joint_before_caught_up` (the mistake of D-169) a change has no learners and the rule does not touch
+  it.
+- **A leader that stood still.** A process that was stopped for a while steps the ticks that it owes in one
+  go, and they count as silence. Check quorum takes the office of a leader that owes more than about two of
+  its windows, so up to about 40 of the 200 ticks can be lost in this way. This was reasoned and not run. It
+  costs a move that is begun again.
+- **`SharedSnapshotDir`** sends one stream at a time and queues the rest. The one-group server takes a
+  server whose change was given up out of that queue. No run of the variant gives a change up, so none shows
+  that line.
 
 ---
 
