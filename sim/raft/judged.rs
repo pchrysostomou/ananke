@@ -33,8 +33,8 @@ pub struct Judged {
     /// that its node ends within [`INSTALL_HOLD_TIMEOUTS`](super::INSTALL_HOLD_TIMEOUTS) maximum
     /// election timeouts of its clock, if the next field is within its bound too.
     pub longest_hold: Duration,
-    /// The longest of them from the deletion's turn on, which is after the other deletions and the
-    /// installs that the node ended in the hold. The bound is
+    /// The longest of them from the deletion's turn on, which is after the installs that the node
+    /// ended in the hold, and after the take that it was at when the hold began. The bound is
     /// [`COLLECTION_HOLD_WINDOWS`](super::COLLECTION_HOLD_WINDOWS) minimum election timeouts.
     // D-NNN
     pub longest_from_its_turn: Duration,
@@ -294,8 +294,8 @@ impl Report {
     /// The holds of cores for deletions, in the order in which they began. The timer check reads
     /// the trace once and moves the turn of each open hold as it goes (`CollectionHolds`). This is a
     /// second reading, apart from it: from a hold forward to what ends it or cuts it, and from
-    /// there back to the last job that the node ended for another range. The two are compared over
-    /// random traces below.
+    /// there back to the last install that the node ended for another range, or to the take that
+    /// it was at when the hold began. The two are compared over random traces below.
     // D-NNN
     fn kept_for_deletions(&self) -> Vec<Kept> {
         let node_of = |record: &TraceRecord| record.node.map(|node| u64::from(node.get()));
@@ -324,23 +324,18 @@ impl Report {
             let after = &self.records[n + 1..];
             let end = after.iter().position(|next| ends(next).is_some());
             let inside = &after[..end.unwrap_or(after.len())];
-            // An install that is over is dated back to where it began. A snapshot that is only
-            // stated again is not.
-            let job_of_another = |done: &&TraceRecord| {
-                node_of(done) == Some(server)
-                    && match &done.event {
-                        TraceEvent::RaftSnapshot {
-                            range: of,
-                            taken: false,
-                            ..
-                        } => *of != range && done.decided != done.at,
-                        TraceEvent::RangeRemoved {
-                            range: of, cause, ..
-                        } => *of != range && *cause == RangeRemovedCause::Collected,
-                        _ => false,
-                    }
+            // An install or a take that is over is dated back to where it began. A snapshot that is
+            // only stated again is not.
+            let before_it = |done: &&TraceRecord| match done.event {
+                TraceEvent::RaftSnapshot {
+                    range: of, taken, ..
+                } => {
+                    let over = node_of(done) == Some(server) && done.decided != done.at;
+                    over && of != range && !(taken && done.decided >= record.at)
+                }
+                _ => false,
             };
-            let turn = inside.iter().rev().find(job_of_another);
+            let turn = inside.iter().rev().find(before_it);
             let until = end.map_or(self.ended, |end| after[end].at);
             found.push(Kept {
                 range,
@@ -439,8 +434,9 @@ mod tests {
 
     /// The timer check's reading of the holds for deletions and this file's find the same holds in
     /// 50,000 random traces, each as long in all and from its turn. Two nodes hold replicas of
-    /// three ranges, and delete them or let them go. Between that they end installs, state
-    /// snapshots that end no job, take snapshots, merge replicas away and crash.
+    /// three ranges, and delete them or let them go. Between that they end installs, and takes that
+    /// began before the hold or in it, state snapshots that end no job, merge replicas away and
+    /// crash.
     // D-NNN
     #[test]
     fn two_readings_of_the_holds_for_deletions_agree_over_random_traces() {
@@ -452,6 +448,7 @@ mod tests {
             (x >> 11) % n
         };
         let (mut holds, mut put_off, mut cut) = (0, 0, 0);
+        let (mut by_a_take, mut by_no_late_take) = (0, 0);
         for n in 0..50_000 {
             let (mut now, mut records) = (0, Vec::new());
             for _ in 0..4 + draw(14) {
@@ -479,7 +476,7 @@ mod tests {
                     6 => (removed(RangeRemovedCause::Merged), 0),
                     7 | 8 => (snapshot(false), 30),
                     9 => (snapshot(false), 0),
-                    10 => (snapshot(true), 30),
+                    10 => (snapshot(true), [20, 160, 500][draw(3) as usize]),
                     _ => (
                         TraceEvent::NodeCrashed {
                             node: NodeId::new(node),
@@ -514,13 +511,36 @@ mod tests {
                 .filter(|kept| kept.from_its_turn < kept.in_all)
                 .count();
             cut += here.iter().filter(|kept| !kept.ended).count();
+            // The holds that would have another turn if no take counted, and if every one did.
+            let other_turns = |each: fn(&mut TraceRecord)| {
+                let mut report = uniform(report.records.clone());
+                let takes = report.records.iter_mut().filter(|record| {
+                    matches!(record.event, TraceEvent::RaftSnapshot { taken: true, .. })
+                });
+                takes.filter(|take| take.decided < take.at).for_each(each);
+                let mut other = report.kept_for_deletions();
+                other.sort();
+                here.iter().zip(&other).filter(|(a, b)| a != b).count()
+            };
+            by_a_take += other_turns(|take| take.decided = take.at);
+            by_no_late_take += other_turns(|take| take.decided = Instant::from_nanos(0));
         }
-        // Without these the traces would show nothing.
-        assert!(
-            holds > 50_000 && put_off > 5_000 && cut > 5_000,
-            "{holds} {put_off} {cut}"
+        println!(
+            "{holds} holds, {cut} of them cut, {put_off} with a turn after their beginning; a take \
+             that had begun before the hold moved the turn of {by_a_take}, and one that began in it \
+             did not move the turn of {by_no_late_take}"
         );
-        assert!(holds - cut > 5_000, "{holds} {cut}");
+        // Without these the traces would show nothing.
+        for (what, least) in [
+            (holds, 50_000),
+            (put_off, 5_000),
+            (cut, 5_000),
+            (holds - cut, 5_000),
+            (by_a_take, 1_000),
+            (by_no_late_take, 1_000),
+        ] {
+            assert!(what > least, "{what} of {least}");
+        }
     }
 
     /// Node 1 leads the range alone after a change that node 3 never heard of: node 3 is a voter
