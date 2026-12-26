@@ -89,7 +89,7 @@ use bytes::{Bytes, BytesMut};
 
 use crate::core::{Variant, Variants};
 use crate::format;
-use crate::message::{Message, SIZE_LIMIT, SnapshotStatus, take_mark};
+use crate::message::{Message, SnapshotStatus};
 use crate::store::{self, Damage, KeyPrefix, LostState, RaftStore, SnapshotRecord};
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 
@@ -707,10 +707,6 @@ pub struct Sender {
     /// The leader's term when the stream began: part of the stream's identity,
     /// stamped on every chunk.
     pub term: Term,
-    /// The mark of the take that is streamed, part of the identity as well; 0 until
-    /// [`of_take`](Self::of_take) names one.
-    // D-226: a stream is known by its take as well.
-    pub take: u32,
     dir: PathBuf,
     /// The checkpoint's files in directory order, each with its size.
     files: Vec<(Bytes, u64)>,
@@ -727,8 +723,7 @@ impl Sender {
     ///
     /// The filesystem's, or `InvalidData` for an empty checkpoint directory: the
     /// checkpoint recorded was never completed, and the caller should take a
-    /// fresh one. `InvalidData` too for a file of [`SIZE_LIMIT`] bytes or more, whose
-    /// size no frame can name.
+    /// fresh one.
     pub async fn open<E: Environment>(
         env: &E,
         dir: &Path,
@@ -757,7 +752,7 @@ impl Sender {
             let file = fs
                 .open(&dir.join(&name), OpenOptions::new().read(true))
                 .await?;
-            let size = nameable(file.size().await?)?;
+            let size = file.size().await?;
             let text = name.to_str().ok_or_else(|| bad("checkpoint file name"))?;
             files.push((Bytes::copy_from_slice(text.as_bytes()), size));
         }
@@ -769,21 +764,11 @@ impl Sender {
             last_index,
             last_term,
             term,
-            take: 0,
             dir: dir.to_path_buf(),
             files,
             file: 0,
             offset: 0,
         })
-    }
-
-    /// The same stream, whose every chunk says that it is of the take numbered `take`: the
-    /// receiver then takes no file of another take at this index and term for one of this.
-    // D-226: a stream is known by its take as well.
-    #[must_use]
-    pub fn of_take(mut self, take: u64) -> Self {
-        self.take = take_mark(take);
-        self
     }
 
     /// The chunk to send now: at the current position, or the final chunk again
@@ -812,7 +797,6 @@ impl Sender {
             term: self.term,
             last_index: self.last_index,
             last_term: self.last_term,
-            take: self.take,
             file: name.clone(),
             offset,
             total: *total,
@@ -1230,21 +1214,10 @@ pub struct Staged {
     pub last_term: Term,
     /// The sender's term: the stream's, for the response.
     pub term: Term,
-    /// The mark of the stream's take, for the response.
-    pub take: u32,
     /// The configuration at the snapshot, from its record.
     pub config: Configuration,
     /// The staged store's manifest, as streamed.
     manifest: Manifest,
-}
-
-impl Staged {
-    /// What an answer to this stream echoes of it.
-    // D-226: a stream is known by its take as well.
-    #[must_use]
-    pub const fn echoed(&self) -> Echoed {
-        (self.last_index, self.last_term, self.take)
-    }
 }
 
 /// What feeding one chunk to the [`Assembler`] asks the caller to send back.
@@ -1269,7 +1242,6 @@ struct Stream {
     last_index: Index,
     last_term: Term,
     term: Term,
-    take: u32,
     /// Files fully received, with their sizes.
     done: BTreeMap<Bytes, u64>,
     /// The file arriving now: name, bytes received, total.
@@ -1317,12 +1289,8 @@ impl<E: Environment> Assembler<E> {
     }
 
     /// Feeds one chunk. The identity is (sender, leader term, last index, last
-    /// term, take): a chunk of a different identity starts the staging directory over
-    /// if it starts a stream (offset 0), and asks for a restart otherwise. The take is
-    /// part of it because two takes at one index and term can hold other files, and
-    /// other contents under one name: a receiver that took the second's chunks for the
-    /// first's would answer with a place that the second does not have, for ever, or
-    /// install a store of files that never stood together (D-226). A
+    /// term): a chunk of a different identity starts the staging directory over
+    /// if it starts a stream (offset 0), and asks for a restart otherwise. A
     /// duplicate or out-of-order chunk is answered with where the stream stands,
     /// which is what lets the sender resume after loss.
     ///
@@ -1338,7 +1306,6 @@ impl<E: Environment> Assembler<E> {
         term: Term,
         last_index: Index,
         last_term: Term,
-        take: u32,
         file: Bytes,
         offset: u64,
         total: u64,
@@ -1353,8 +1320,6 @@ impl<E: Environment> Assembler<E> {
                 && s.term == term
                 && s.last_index == last_index
                 && s.last_term == last_term
-                // D-226: a stream is known by its take as well.
-                && s.take == take
         });
         if !matches {
             self.abandon().await;
@@ -1367,7 +1332,6 @@ impl<E: Environment> Assembler<E> {
                 last_index,
                 last_term,
                 term,
-                take,
                 done: BTreeMap::new(),
                 current: None,
                 last_done: None,
@@ -1487,7 +1451,6 @@ impl<E: Environment> Assembler<E> {
             last_index: stream.last_index,
             last_term: stream.last_term,
             term: stream.term,
-            take: stream.take,
             config: record.config,
             manifest: staged,
         })
@@ -1631,30 +1594,13 @@ impl<E: Environment> Assembler<E> {
     }
 }
 
-/// The size of a checkpoint's file, where a frame can name it. A longer file is refused as
-/// the stream opens, and never sent under a size that was cut.
-// D-226: the bits above a size carry the take's mark.
-fn nameable(size: u64) -> io::Result<u64> {
-    if size < SIZE_LIMIT {
-        Ok(size)
-    } else {
-        Err(bad("a checkpoint file of 2^40 bytes or more"))
-    }
-}
-
-/// What an answer echoes of its stream's identity: the snapshot's last index, that
-/// entry's term, and the mark of the take. The sender knows by it which of its streams the
-/// answer is to (D-226).
-pub type Echoed = (Index, Term, u32);
-
 /// The receiver's acknowledgement of a chunk, ready to send.
 #[must_use]
-pub fn ack(term: Term, staged: Echoed, file: Bytes, offset: u64) -> Message {
+pub fn ack(term: Term, staged: (Index, Term), file: Bytes, offset: u64) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
-        take: staged.2,
         file,
         offset,
         status: SnapshotStatus::More,
@@ -1664,12 +1610,11 @@ pub fn ack(term: Term, staged: Echoed, file: Bytes, offset: u64) -> Message {
 
 /// The receiver's answer that the install is complete, or was already held.
 #[must_use]
-pub fn installed(term: Term, staged: Echoed) -> Message {
+pub fn installed(term: Term, staged: (Index, Term)) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
-        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Installed,
@@ -1679,12 +1624,11 @@ pub fn installed(term: Term, staged: Echoed) -> Message {
 
 /// The receiver's answer that the stream must start over.
 #[must_use]
-pub fn start_over(term: Term, staged: Echoed) -> Message {
+pub fn start_over(term: Term, staged: (Index, Term)) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
-        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Restart,
@@ -1701,12 +1645,11 @@ pub fn start_over(term: Term, staged: Echoed) -> Message {
 /// counts a start-over and not a stream waiting its turn (D-090).
 // PROPOSED(D-090): a cap-wait is answered as a wait, not as a start-over.
 #[must_use]
-pub fn waiting(term: Term, staged: Echoed) -> Message {
+pub fn waiting(term: Term, staged: (Index, Term)) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
-        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Waiting,
@@ -1724,12 +1667,11 @@ pub fn waiting(term: Term, staged: Echoed) -> Message {
 // D-110: the overlap rule's refusal is its own status.
 // D-211: the same answer to a node that comes back.
 #[must_use]
-pub fn overlaps(term: Term, staged: Echoed) -> Message {
+pub fn overlaps(term: Term, staged: (Index, Term)) -> Message {
     Message::InstallSnapshotResponse {
         term,
         last_index: staged.0,
         last_term: staged.1,
-        take: staged.2,
         file: Bytes::new(),
         offset: 0,
         status: SnapshotStatus::Overlaps,
@@ -1749,46 +1691,6 @@ mod tests {
 
     /// A table's entries, in key order: (user key, sequence number, value).
     type Table = Vec<(Bytes, u64, Value)>;
-
-    /// A file is refused from 2^40 bytes on, and one byte less is named whole.
-    // D-226: the bits above a size carry the take's mark.
-    #[test]
-    fn a_file_that_no_frame_can_name_is_refused() {
-        assert_eq!(nameable(SIZE_LIMIT - 1).expect("it fits"), SIZE_LIMIT - 1);
-        for size in [SIZE_LIMIT, SIZE_LIMIT + 1, u64::MAX] {
-            let refused = nameable(size).expect_err("it does not fit");
-            assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
-        }
-    }
-
-    /// Every answer to a chunk echoes the identity of the chunk's stream.
-    // D-226: a stream is known by its take as well.
-    #[test]
-    fn every_answer_echoes_its_streams_identity() {
-        let at: Echoed = (30, 2, 7);
-        let place = (Bytes::from_static(b"000001.sst"), 512);
-        for (answer, says) in [
-            (ack(4, at, place.0, place.1), SnapshotStatus::More),
-            (installed(4, at), SnapshotStatus::Installed),
-            (start_over(4, at), SnapshotStatus::Restart),
-            (waiting(4, at), SnapshotStatus::Waiting),
-            (overlaps(4, at), SnapshotStatus::Overlaps),
-        ] {
-            let Message::InstallSnapshotResponse {
-                term,
-                last_index,
-                last_term,
-                take,
-                status,
-                ..
-            } = answer
-            else {
-                unreachable!("an answer to a chunk")
-            };
-            assert_eq!((term, status), (4, says));
-            assert_eq!((last_index, last_term, take), at, "{says:?}");
-        }
-    }
 
     /// Writes `tables` into `dir` as a checkpoint directory: each a table of its own,
     /// numbered from 1, one manifest listing them oldest first, and `CURRENT` last.
