@@ -12,9 +12,9 @@
 //! on a learner's answer and name it long after they were deposed. In the other the leader is the
 //! one from before D-196, whom an answer from before the change satisfies.
 //!
-//! A walk in which a leader was made to stand still leaves out the check's strict question, which
-//! a correct one can fail. `sim/returning.rs` says how. It has the test of a walk that does, and
-//! one that the other walks ask the question.
+//! The check goes by the answers that reached each leader (D-237). By the voter's own log, which
+//! is its strict question, a correct walk can fail it. `sim/returning.rs` has the tests of two
+//! that do.
 //!
 //! The walks count for the tier: [`WALKS`] of them for each seed. The directed schedules have one
 //! outcome that a seed moves by a few entries and timers, so they run the same seeds at every
@@ -97,9 +97,10 @@ fn a_server_that_comes_back_breaks_nothing_on_random_schedules() {
     assert!(counted.returned > 0 && counted.refused > 0, "{counted:?}");
     assert!(counted.between > 0 && counted.healed > 0, "{counted:?}");
     assert_eq!(counted.older, 0, "{counted:?}");
-    // D-216: and leaders take them on, so check 13 had their logs to compare. No leader is made to
-    // stand still here, since the walks where one is leave out the check's strict question.
+    // D-216: and leaders take them on, so check 13 had their logs to compare. D-237: and it had
+    // the answers that their leaders went by. No leader is made to stand still here.
     assert!(counted.judged.voters > 0, "{counted:?}");
+    assert!(counted.judged.answers > 0, "{counted:?}");
     assert_eq!(counted.stood_still, 0, "{counted:?}");
 }
 
@@ -120,7 +121,8 @@ fn break_nothing(ended: &[(u64, Ended)]) {
 /// and hears it when it goes on. By then the others may have elected the next leader. The learner
 /// may be at that one's term, or its node may have deleted the replica and made another one. The
 /// joint entry rests on the answer all the same, so no check fails, and check 13 is the one that
-/// could. Its strict question does fail such a walk now and then, and is left out here.
+/// could. Its strict question does fail such a walk now and then. By the answers that the leader
+/// had, none fails.
 ///
 /// A leader stands still in about one walk of seven. A voter that has gone on to a later term by the
 /// time it is named is in one of 900, so a tier under 1 000 seeds may see none.
