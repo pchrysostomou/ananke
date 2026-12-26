@@ -2548,6 +2548,24 @@ mod tests {
         assert_eq!(asks(&mut task, 3, &after(513)), (true, Some(RangeId(2))));
     }
 
+    /// A complete stream that waits for a split of its range keeps its slot no longer than another
+    /// whose stream gets no further. While its install waits for the range alone, it keeps it.
+    // D-NNN
+    #[test]
+    fn a_stream_that_waits_for_a_split_keeps_its_slot_no_longer_than_another() {
+        let mut task = both_slots_taken(NodeVariants::correct());
+        for range in [1, 2] {
+            let landing = task.on_chunk(RangeId(range), S1, AT, 16, true, &after(20));
+            assert!(matches!(landing, Landing::Complete(_)), "{landing:?}");
+        }
+        task.split_first(RangeId(2), S1, true);
+        assert_eq!(asks(&mut task, 3, &after(510)), (false, None));
+        task.split_first(RangeId(2), S1, false);
+        assert_eq!(asks(&mut task, 3, &after(3_600_000)), (false, None));
+        task.split_first(RangeId(2), S1, true);
+        assert_eq!(asks(&mut task, 3, &after(511)), (true, Some(RangeId(2))));
+    }
+
     /// A chunk that waits in the node's own queue keeps the slot of its stream, and no other.
     // D-238: a slot whose stream stands still goes to one that asks.
     #[test]

@@ -197,6 +197,12 @@ impl OpenSplits {
 
 /// Leaves in `splits` those that this node does not know to be closed: it has not left the right
 /// half, and it holds no replica of it past the split's own entry.
+///
+/// What is read here need not be durable: the right half's applied index can go back in a crash.
+/// What it says stays true all the same, for the entry past the split's is in the logs of a
+/// majority of the right half's voters. An install writes the list that is left with its switch,
+/// so a start after it reads that list, and does not ask again of a split that is not in it. A
+/// record from before the split closed is asked about again at every start.
 pub(crate) fn retain_open<E: Environment>(
     splits: &mut Vec<OpenSplit>,
     stores: &Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>,
