@@ -217,10 +217,10 @@ fn a_split_takes_a_live_range_alone() {
     };
     let unchanged: Vec<_> = (5..=7).map(|index| nothing(2, 2, index)).collect();
     for state in [merging(4), frozen(4)] {
-        // The trace has the state, whatever the split leaves.
+        // The trace has the state. The split keeps it, or leaves the range live.
         for left in [&state, &LIVE] {
-            let records = [from_4(&state), split(2, 6, left)].concat();
-            lineage(&records, Some(NOT_LIVE));
+            let records = [from_4(&state), vec![leads(1, 4)], split(2, 6, left)];
+            lineage(&records.concat(), Some(NOT_LIVE));
         }
         // Behind an install it could have ended, and it did not.
         let records = [installed(&state), split(3, 20, &state), unchanged.clone()];
@@ -313,7 +313,7 @@ fn a_change_above_a_cut_state_starts_where_its_replica_stated_when_the_run_ends(
     let at = from_4(&merging(4)).len();
     both.splice(at..at, configuration);
     both.extend(split_records(1, 2, 8, 3, b"m", b"a", b"z", 1, 6));
-    ends(&both, Err(SPLIT));
+    ends(&both, Err(NOT_LIVE));
 }
 
 #[test]
