@@ -1,10 +1,10 @@
 //! The configurations of each range as the trace has them: what check 18's clauses and check 8's
 //! clause on a node that is no voter both read (SHARD.md §8).
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use ananke_env::{RangeCause, TraceEvent};
+use ananke_raft::steps::Map;
 
 /// One configuration a range may have had in force from an index, as [`Configurations`]
 /// holds it (SHARD.md §8, check 11's history, which check 18 folds).
@@ -57,13 +57,13 @@ impl Candidate {
 pub(super) struct Configurations {
     /// Each range's configurations by the index they are in force from, every one
     /// traced there, with the entry that carried it.
-    configs: BTreeMap<u64, BTreeMap<u64, Vec<Candidate>>>,
+    configs: Map<u64, Map<u64, Vec<Candidate>>>,
     /// The entry each (range, server)'s last `RaftAppend` traced, until its next
     /// record of that replica's log or configuration: index, term and hash.
-    appended: BTreeMap<(u64, u64), (u64, u64, u64)>,
+    appended: Map<(u64, u64), (u64, u64, u64)>,
     /// The entry each (range, index) holding a configuration was first applied as:
     /// its term and hash, the committed entry there (check 4).
-    committed: BTreeMap<(u64, u64), (u64, u64)>,
+    committed: Map<(u64, u64), (u64, u64)>,
 }
 
 impl Configurations {

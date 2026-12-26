@@ -117,7 +117,7 @@ pub fn raft_checks(
 /// its client: [`raft::run_as_found`] is that run. A decision that moves schedules, and whose old
 /// behaviour is a variant of the cores, adds that variant here. This is the one place:
 /// `sim/tests/node.rs` and `sim/tests/shard.rs` read it.
-// D-212, D-213, D-215, D-219, D-226, D-231
+// D-212, D-213, D-215, D-219, D-226, D-231, D-245, D-250
 pub const RAFT_AS_FOUND: &[Variant] = &[
     // D-212
     Variant::ReseededCountsAtOnce,
@@ -141,13 +141,16 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     Variant::LostStoreEndsTheOpenRound,
     // D-245
     Variant::SilentServerHoldsTheChange,
+    // D-250
+    Variant::TakesWhileItStreams,
+    Variant::WritesDuringAHandOver,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as
 /// well. The node set of such a run is the test files' own `as_found` (D-195). This set alone does
 /// not make a run of one group the one its seed was found on, for the client has a set of its own:
 /// such a pin calls [`raft::run_as_found`].
-// D-212, D-213, D-215, D-226, D-231, D-249
+// D-212, D-213, D-215, D-226, D-231, D-245, D-249, D-250
 #[must_use]
 pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
     RAFT_AS_FOUND
@@ -190,7 +193,7 @@ pub fn node_as_found(node: NodeVariants) -> NodeVariants {
 /// sweeps' schedules, for the tests whose seeds or rates were found before them
 /// ([`ranges_as_found`]). A decision that moves schedules, and whose old behaviour is a variant
 /// of the range layer, adds that variant here. This is the one place.
-// D-209, D-210, D-211, D-214, D-223
+// D-209, D-210, D-211, D-214, D-223, D-251
 pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     // D-210
     RangeVariant::AppliedCopyDropped,
@@ -208,6 +211,8 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     // D-249
     RangeVariant::ClientTakesAnyRefusal,
     RangeVariant::SpanBeforeRecord,
+    // D-251
+    RangeVariant::PlaceholderNeverVotes,
 ];
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on

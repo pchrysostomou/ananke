@@ -5,7 +5,7 @@
 //! timeouts of silence and not a tick before; every answer that the leader takes starts the
 //! silence over, a chunk of a snapshot among them, and nothing else does; each new server has a
 //! silence of its own, and a voter in force has none; and what the leader does once it has given
-//! the change up. A leader that never gives one up is shown beside it (CLAUDE.md, the pair rule).
+//! the change up. A leader that never gives one up is shown beside it.
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::{

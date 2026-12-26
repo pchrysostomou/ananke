@@ -6,9 +6,10 @@
 //! not from an answer. A change is under way while some server that leads the range by its own
 //! records
 //!
-//! - has accepted one: from its `RaftChangeAccepted` to its next `RaftConfig` or `RaftTerm` of the
-//!   range, as check 14 reads an open change (D-166). The first is the joint entry in its log. The
-//!   second is an office taken or left, which clears the change (D-032);
+//! - has accepted one: from its `RaftChangeAccepted` to its next `RaftConfig`, `RaftTerm` or
+//!   `RaftChangeGivenUp` of the range, as check 14 reads an open change (D-166). The first is the
+//!   joint entry in its log. The second is an office taken or left, which clears the change
+//!   (D-032). The third gives it up, because its new server is silent (D-245);
 //! - or has a joint configuration in force, by its latest `RaftConfig` (D-186);
 //! - or has one in force that is not committed: until a `RaftCommit` of the range reaches its index.
 //!
@@ -74,6 +75,10 @@ pub(super) fn under_way(records: &[TraceRecord], range: u64) -> Vec<(Instant, Op
                 let asked: BTreeSet<u64> = voters.iter().copied().collect();
                 server.accepted |=
                     !server.joint && server.voters.as_ref().is_some_and(|has| *has != asked);
+            }
+            // D-245: from here on a leader that refuses a split for a change is wrong.
+            TraceEvent::RaftChangeGivenUp { range: of, .. } if *of == range => {
+                servers.entry(on).or_default().accepted = false;
             }
             TraceEvent::RaftConfig {
                 server,
