@@ -1364,12 +1364,17 @@ const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client wri
 const UNWRITTEN_PINNED: u64 = 264;
 const LATE_PINNED: u64 = 309;
 
-/// Whether the seed's schedule is uniform, and what the write bound says of such a run under
+/// Whether `schedule` is uniform, and what the write bound says of such a run of the seed under
 /// `ClientIgnoresMismatch`, taken to its end.
 // D-113
-fn write_bound_under_a_client_that_ignores_a_mismatch(seed: u64) -> (bool, Option<String>) {
-    let report = shard::run_to_the_end(
+// D-239: the schedule is the caller's.
+fn write_bound_under_a_client_that_ignores_a_mismatch(
+    seed: u64,
+    schedule: shard::Schedule,
+) -> (bool, Option<String>) {
+    let report = shard::run_to_the_end_with(
         seed,
+        schedule,
         Variants::default(),
         NodeVariants::correct(),
         RangeVariants::of(&[RangeVariant::ClientIgnoresMismatch]),
@@ -1403,6 +1408,9 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(seed: u64) -> (bool, Optio
 /// chunk later. **D-231 moved seeds 868 and 925**, the pins before these: a leader serves a confirmed
 /// read after a rejection too, and each run parts at the first such read. None of the three trips the
 /// bound any more, which is asserted.
+///
+/// All five pins run the schedule without moves, as they were found, and so did the counts above.
+/// The sweep behind them moves replicas (D-239).
 // D-113: §10's second catch, and the reading from the heal on a variant.
 // D-221: a pin for each arm, and the two together over the thousand.
 #[test]
@@ -1413,12 +1421,14 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
         share()
     };
     let bound = write_bound_under_a_client_that_ignores_a_mismatch;
+    // D-239: a pin runs the schedule that it was found on.
+    let pinned = |seed| bound(seed, shard::Schedule::without_moves(seed));
     // D-221: each arm on its pin, at every tier.
     for (seed, words) in [
         (UNWRITTEN_PINNED, NO_WRITE_COMPLETED),
         (LATE_PINNED, LATER_THAN_THE_BOUND),
     ] {
-        let (_, why) = bound(seed);
+        let (_, why) = pinned(seed);
         assert!(
             why.as_ref()
                 .is_some_and(|why| why.starts_with("liveness: ") && why.contains(words)),
@@ -1430,12 +1440,12 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
     // D-226, D-231: the pins before these two.
     for seed in [257, 868, 925] {
         assert_eq!(
-            bound(seed),
+            pinned(seed),
             (true, None),
             "seed {seed} trips the write bound again: re-audit the pin (CLAUDE.md)"
         );
     }
-    let found = sweep(run, bound);
+    let found = sweep(run, |seed| bound(seed, shard::Schedule::draw(seed)));
     let uniform = found.iter().filter(|f| f.0).count();
     let caught: Vec<&String> = found.iter().filter_map(|f| f.1.as_ref()).collect();
     let by = |words: &str| caught.iter().filter(|why| why.contains(words)).count();
