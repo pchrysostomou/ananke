@@ -15472,6 +15472,48 @@ mod tests {
         assert_eq!(heard(791), [(ms(190), ms(791), false)]);
     }
 
+    /// Both lengths are by the node's own clock: 300 ms from the deletion's turn, and 2 s in all.
+    /// The replica is held at 250 ms, and an install of another range ends in the hold.
+    // D-247
+    #[test]
+    fn both_lengths_of_a_hold_for_a_deletion_are_by_the_nodes_clock() {
+        let (server, range) = (1, SINGLE_GROUP);
+        let on = |millis: u64, event: TraceEvent| record(ms(millis), ms(millis), Some(1), event);
+        let named = |ppm: i64, installed: u64, removed: u64| {
+            let install = TraceEvent::RaftSnapshot {
+                server,
+                range: 7,
+                last_index: 9,
+                last_term: 1,
+                taken: false,
+            };
+            let records = vec![
+                on(0, term(1, 1, "follower", None)),
+                on(250, TraceEvent::RangeCollectionHeld { server, range }),
+                record(ms(installed), ms(0), Some(server), install),
+                silence(ms(removed - 1)),
+                on(removed, range_removed(range)),
+            ];
+            let mut report = report(records, Vec::new());
+            report.schedule.drifts.fill(ppm);
+            !report.timer_gaps(TimerResets::ALL).is_empty()
+        };
+        // A clock that is right, one a quarter fast, one a fifth slow, and one that stands almost.
+        for (ppm, turn, whole) in [
+            (0, 300, 2000),
+            (250_000, 240, 1600),
+            (-200_000, 375, 2500),
+            (-750_000, 1200, 8000),
+        ] {
+            for (late, is_named) in [(0, false), (1, true)] {
+                let from_its_turn = named(ppm, 500, 500 + turn + late);
+                assert_eq!(from_its_turn, is_named, "{ppm}, from its turn, {late}");
+                let in_all = named(ppm, 240 + whole, 250 + whole + late);
+                assert_eq!(in_all, is_named, "{ppm}, in all, {late}");
+            }
+        }
+    }
+
     /// A hold is measured from the deletion's turn: from where the node last ended an install of
     /// another range in the hold, or a take of one that it had begun before the hold. The whole
     /// hold may be no longer than an install's.
