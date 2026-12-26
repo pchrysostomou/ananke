@@ -47125,4 +47125,66 @@ No older entry changes.
 
 ---
 
+## D-NNN — A node says which replicas it holds, from its memory and without a write to any log (SHARD.md §7, Q31; Stage E, R3; decided under the owner's delegation)
+
+**Question.** The rebalancer decides from a view of the cluster (D-241): which node has a replica of which range, who
+leads it, which replicas can never vote, and where something is under way. Meta knows the voters of each range and
+nothing else of this. The rest only the nodes know, and to ask them must cost no write to a Raft log (Q31).
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). There is one new command,
+`NodeSummary`, tag 23, which a node answers from memory.
+
+| Point | Why |
+|---|---|
+| It is asked of a node and not of a range. The range on the message is echoed and decides nothing | One question a node, whatever it holds |
+| It is answered where `ProbeReplica` is, before any core is stepped. Nothing is written or traced, and no range's disk is waited for | A range that waits for its disk would hold up the answer for all the others |
+| One record a replica: the range's id, the replica's term and one byte of flags, 17 bytes. 300 replicas take 5 105 bytes, ten thousand 170 kB | Ids and not counts, since the policy names the range that a node is to hand over or to give away |
+| The flags: it leads; it is quarantined; a change of voters is under way; a hand-over is under way; its applied descriptor is live | Each of them is something that the policy leaves a range alone for, or acts on first |
+| Beside the records one flag of the node: a re-seed built its engine | `NodeView::reseeded`. It outlives a restart, as the engine does |
+| "Leads" is the replica's own role, and not the leader that it last heard of | Every follower knows a leader |
+| "A change is under way" is `Raft::changing()` (D-208, point 6): one that the leader has accepted, a joint configuration, or one that is not committed yet | With the change alone, the time from the joint entry until `C_new` commits would look like rest |
+| "A hand-over is under way" is new, `Raft::handing_over()`: this leader was asked in its term and still leads | Nothing tells a leader that a hand-over came to nothing, so the flag stays on until its term ends. Whoever reads it needs a limit of his own, as Q29 has for a move |
+| A placeholder is not named. A replica that has applied no descriptor is, as not live. So is a learner | A placeholder has no state. That a learner is no voter is meta's word |
+| A replica whose state is deleted is not named, although its core goes a moment later | The deletion is what counts (D-167) |
+
+A replica that is being made is named once its core is there. Between the split's or the install's write and that
+moment the node does not name it, where a `ProbeReplica` would find it already.
+
+**It is a hint.** An answer can be old when it is read, and two nodes can say that they lead one range. The later term is
+the one to believe: no two servers lead in one term. What an old answer can cost is an attempt, or a replica in a poor
+place, and never safety, since every step is looked at again by the one who carries it out. A move names the generation it was
+decided at, and the range's leader refuses it at another one. The destination is asked again whether it holds a replica (D-163,
+D-234). A leader refuses a second change while one is under way (D-029). A hand-over is refused by a server that does not
+lead, and to one that is no voter. A node that loses its store after it has answered can be given a replica that never votes.
+It counts for commits behind a fence (D-212), and the next answer has it moved away again.
+
+**What is refused.** The decoder takes nothing that the encoder does not give: a cut anywhere, a byte too many, a flag
+that it does not know, and ranges that do not ascend, so also one that is named twice. An unknown flag is no reason to go on
+without it, since the reader would not know what he missed. One frame has room for 986 892 replicas, a hundred times the
+ten thousand of §4. A node with more says so: it answers with no value, where a node that holds nothing answers with
+an empty list.
+
+**A node of an older build** does not know tag 23. Its `net` task reads the packet as a request, as a collector's read
+and as an answer, and drops it as none of them. It counts nothing, traces nothing and answers nothing. The asker's time
+runs out, and the node stands in the view as one that did not answer. A one-group server of this build answers that it has no
+such range.
+
+**The view.** `View::of` puts meta's records and the answers together. The voters are meta's. A node that has a replica
+and is none of them has a leftover. What is under way, and whether the range is live, is the word of the leader with the
+latest term, because a follower can be behind: a re-seeded replica that waits for its install says that it is not live, and
+the range is to be moved off that very node. Where nobody says that he leads, or the one who does is no voter of meta's,
+the leader is not known and the range is left alone. Two words are new. `NodeView::silent` is a node that did not answer.
+The policy does not look at it yet: R4 takes such a node for no place to move to or from. `Pending::HandOver` is a
+hand-over whose target the rebalancer does not know.
+
+**SHARD.md.** Q31 was "Replica sets from meta; each node's replica, leader and quarantined counts asked of the node and
+answered from memory". It is now "The voters of each range from meta; which replicas each node holds, which of them lead
+and which are quarantined, asked of the node and answered from memory", with the sentence "A node answers with the ranges'
+ids and not with counts, since the policy has to name a range that a node leads". In §7 "How it learns of such a range is
+open, since meta never gets that state and a node answers with counts" is "Meta never gets that state. The node that
+leads the range says it".
+
+---
+
 _Next entry: D-245. Add one before implementing anything not covered above._
