@@ -48244,6 +48244,13 @@ the two.
 - *A candidate that asks again every heartbeat interval in its term.* That is Raft's own retry and as safe, and it mends a request
   that the network lost too. It moves every run, those where no placeholder votes among them.
 
+**Corrected later, on 26 December (#406).** "What was wrong" says that 43 of the 46 ranges that #220 counted came about without a
+lost store. #220 does not say so. It counted a replica on one node and two placeholders past the split, and a node that lost its
+store and came back has such a placeholder too. A new count, on a tree of 26 December without this entry's rules, followed every
+right half from its split on. On 1,000 seeds 3 of 4,759 had one copy at some moment, each because another holder had just lost
+its store ([run](https://github.com/pchrysostomou/ananke/actions/runs/51984512584)). It can come about without a lost store: a
+model finds the order, and no sweep has shown it. No rule of this entry rests on that number.
+
 ---
 
 ## D-252 — The pinned runs that D-249, D-250 and D-251 moved, looked at one by one (`sim/tests/raft.rs`, `sim/tests/node.rs`, `sim/tests/shard.rs`, `sim/membership.rs`; CLAUDE.md's pin rule; after D-236; decided under the owner's delegation)
