@@ -1,0 +1,237 @@
+//! Two neighbouring ranges, the right one frozen for a merge and freed again (`sim/merge.rs`;
+//! SHARD.md §6), on a whole cluster with clients on both.
+// D-NNN
+
+use std::time::Duration;
+
+use ananke_sim::merge::crash::{Entry, Moment, crash_at};
+use ananke_sim::merge::{LEFT, RIGHT, Report, doubled_write, frozen_and_freed_twice};
+use ananke_sim::{seeds, sweep};
+
+/// How long the driver keeps the range frozen, by the seed: not at all, for as long as a client
+/// waits after a refusal, for longer than a write is worth to its client, and for as long as
+/// every operation is.
+const HELD: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_millis(20),
+    Duration::from_millis(80),
+    Duration::from_millis(300),
+];
+
+/// The longest that a freeze may last over the time that the driver holds it. The most of 1,000 runs
+/// was 333 ms. The bound is three times that, since each of the three entries behind the hold waits
+/// 100 ms more for every proposal of it that the network loses.
+const FROZE: Duration = Duration::from_secs(1);
+/// The longest that a range may take to serve again after the last thaw. The most of 1,000 runs was
+/// 295 ms. The bound leaves room for two more gets that find no answer and are given up after 250 ms
+/// each.
+const SERVES: Duration = Duration::from_millis(800);
+
+/// What one run showed.
+struct Shown {
+    /// The longest time that a freeze lasted over the time that the driver held it.
+    froze: Duration,
+    /// How long after the last freeze an operation returned, on each range.
+    serves: [Option<Duration>; 2],
+    /// The refusals that clients got from a frozen range, and the commands that applied as nothing
+    /// because of one.
+    refused: (u64, usize),
+    /// The entries of a merge that came late, or a second time, and applied as nothing.
+    nothing: usize,
+}
+
+fn read(run: &Report, held: Duration) -> Result<Shown, String> {
+    run.check()?;
+    let merges = run.merges();
+    merges
+        .bound_verdict(held + FROZE, run.whole(), |_| true)
+        .map_err(|violation| format!("seed {}: {violation}", run.seed))?;
+    let freezes: Vec<_> = merges.freezes().copied().collect();
+    let ended: Vec<_> = freezes.iter().filter_map(|freeze| freeze.ended).collect();
+    if (freezes.len(), ended.len()) != (2, 2) {
+        return Err(format!(
+            "seed {}: not two freezes that ended: {freezes:?}",
+            run.seed
+        ));
+    }
+    let whole = run.whole();
+    let froze = freezes.iter().map(|freeze| freeze.lasted(whole)).max();
+    let last = ended[1];
+    Ok(Shown {
+        froze: froze.unwrap_or_default().saturating_sub(held),
+        serves: [LEFT, RIGHT].map(|range| run.serves_after(range, last)),
+        refused: (run.stats.refused_frozen, run.applied_frozen()),
+        nothing: run.applied_as_nothing(),
+    })
+}
+
+/// **A range is frozen and freed twice, and both serve again.** On every seed: each check of the
+/// split's directed runs, checks 12 and 22 on the merge, and one linearizability check over the
+/// clients of both ranges. No freeze lasts longer than [`FROZE`] over the time that it is held,
+/// each range serves again within [`SERVES`] of the last thaw, and entries that come late or a
+/// second time apply as nothing. A frozen range refuses clients in one run of ten at least.
+#[test]
+fn a_range_is_frozen_and_freed_twice_while_clients_write_to_both() {
+    let seeds = seeds();
+    let shown = sweep(seeds, |seed| {
+        let held = HELD[usize::try_from(seed).expect("small") % HELD.len()];
+        read(&frozen_and_freed_twice(seed, held), held)
+    });
+    let (held, failed): (Vec<_>, Vec<_>) = shown.into_iter().partition(Result::is_ok);
+    let failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {seeds} seeds:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    let held: Vec<Shown> = held.into_iter().filter_map(Result::ok).collect();
+    let froze = held.iter().map(|shown| shown.froze).max();
+    let serves = [0, 1].map(|range| held.iter().filter_map(|shown| shown.serves[range]).max());
+    let never = held
+        .iter()
+        .filter(|shown| shown.serves.contains(&None))
+        .count();
+    let refused = held.iter().fold((0, 0), |sum, shown| {
+        (sum.0 + shown.refused.0, sum.1 + shown.refused.1)
+    });
+    let refusing = held.iter().filter(|shown| shown.refused.0 > 0).count();
+    let nothing = held.iter().map(|shown| shown.nothing).min();
+    println!(
+        "{seeds} seeds: a freeze lasted {froze:?} longer than held, the ranges served \
+         {serves:?} after it, {never} runs without, refused {refused:?} in {refusing} runs, and at \
+         least {nothing:?} entries applied as nothing"
+    );
+    assert!(
+        refusing * 10 >= held.len(),
+        "a frozen range refused a client in {refusing} of {seeds} runs"
+    );
+    assert_eq!(never, 0, "runs in which a range never served again");
+    assert!(
+        serves.iter().flatten().all(|long| *long <= SERVES),
+        "a range served {serves:?} after the last thaw, and not within {SERVES:?}"
+    );
+    assert!(nothing > Some(0), "no entry came late in some run");
+}
+
+/// **A write that the network doubles around a freeze takes effect once** (SHARD.md §3; #327): its
+/// first copy is refused by the frozen range, and its second arrives after the thaw, when another
+/// client has read the write and overwritten it.
+#[test]
+fn a_write_that_the_network_doubles_around_a_freeze_takes_effect_once() {
+    let seeds = seeds();
+    let failed: Vec<String> = sweep(seeds, |seed| {
+        let doubled = doubled_write(seed);
+        let refused = doubled.run.stats.refused_frozen;
+        if (doubled.effects, doubled.copied, refused) != (1, true, 1) {
+            return Err(format!(
+                "seed {seed}: {} effects, the copy came: {}, refused as frozen {refused}, and the \
+                 checks say {:?}",
+                doubled.effects,
+                doubled.copied,
+                doubled.run.check()
+            ));
+        }
+        doubled.run.check()
+    })
+    .into_iter()
+    .filter_map(Result::err)
+    .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {seeds} seeds:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// What a run with a crash showed.
+struct Recovered {
+    moment: Moment,
+    /// How long the freeze lasted after the node was back.
+    froze: Duration,
+    /// How long after the thaw an operation returned, on each range.
+    serves: [Option<Duration>; 2],
+}
+
+fn recovered(seed: u64, entry: Entry) -> Result<Recovered, String> {
+    let crashed = crash_at(seed, entry);
+    // The checks first, since what they name can be why the node came back as it did.
+    crashed.run.check()?;
+    let again = crashed.came_back()?;
+    let run = &crashed.run;
+    let merges = run.merges();
+    let freezes: Vec<_> = merges.freezes().copied().collect();
+    let [freeze] = freezes[..] else {
+        return Err(format!("seed {seed}: not one freeze: {freezes:?}"));
+    };
+    let Some(ended) = freeze.ended else {
+        return Err(format!("seed {seed}: the freeze did not end: {freeze:?}"));
+    };
+    let mut after = run.whole();
+    after.healed = again;
+    Ok(Recovered {
+        moment: crashed.crash.moment,
+        froze: freeze.lasted(after),
+        serves: [LEFT, RIGHT].map(|range| run.serves_after(range, ended)),
+    })
+}
+
+/// A node crashes at `entry` on every seed, and both ranges serve again.
+fn a_crash_at(entry: Entry) {
+    let seeds = seeds();
+    let shown = sweep(seeds, |seed| recovered(seed, entry));
+    let failed: Vec<&String> = shown.iter().filter_map(|one| one.as_ref().err()).collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {seeds} seeds:\n{}",
+        failed.len(),
+        failed
+            .iter()
+            .map(|why| format!("{why}\n"))
+            .collect::<String>()
+    );
+    let shown: Vec<&Recovered> = shown.iter().filter_map(|one| one.as_ref().ok()).collect();
+    let froze = shown.iter().map(|one| one.froze).max();
+    let serves = [0, 1].map(|range| shown.iter().filter_map(|one| one.serves[range]).max());
+    let never = shown
+        .iter()
+        .filter(|one| one.serves.contains(&None))
+        .count();
+    let at = |moment| shown.iter().filter(|one| one.moment == moment).count();
+    let moments = [Moment::Committed, Moment::Synced, Moment::Traced].map(at);
+    println!(
+        "{seeds} seeds, a crash at {entry:?} {moments:?} times before the batch, before the record \
+         and after it: the freeze lasted {froze:?} after the node was back, the ranges served \
+         {serves:?} after the thaw, {never} runs without"
+    );
+    assert_eq!(never, 0, "runs in which a range never served again");
+    assert!(!moments.contains(&0), "a moment had no run: {moments:?}");
+}
+
+/// **A node crashes at `MergeBegin`**, on every seed: before the entry's batch is on its disk,
+/// between the batch and its record, or after that. It is the leader of either range, or the node
+/// that leads neither. It comes back with the state that its disk holds, the attempt goes on and is
+/// given up, and both ranges serve again. Every check of the case without a crash is asked.
+#[test]
+fn a_node_that_crashes_as_a_merge_begins_comes_back_with_what_it_wrote() {
+    a_crash_at(Entry::Begin);
+}
+
+/// **A node crashes at `Subsume`**, as at `MergeBegin`.
+#[test]
+fn a_node_that_crashes_as_a_range_is_frozen_comes_back_with_what_it_wrote() {
+    a_crash_at(Entry::Freeze);
+}
+
+/// **A node crashes at `MergeAbort`**, as at `MergeBegin`.
+#[test]
+fn a_node_that_crashes_as_a_merge_is_given_up_comes_back_with_what_it_wrote() {
+    a_crash_at(Entry::Abort);
+}
+
+/// **A node crashes at `Unfreeze`**, as at `MergeBegin`.
+#[test]
+fn a_node_that_crashes_as_a_range_is_freed_comes_back_with_what_it_wrote() {
+    a_crash_at(Entry::Unfreeze);
+}
