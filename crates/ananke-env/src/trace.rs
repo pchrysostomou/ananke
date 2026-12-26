@@ -1436,9 +1436,10 @@ pub enum TraceEvent {
         // PROPOSED(D-137): the run stated at the node's start.
         run: u64,
         /// Every range that the node has left, sorted, with the generation at which it was told
-        /// that it is out: the marks that the start read back (SHARD.md §7). No replica of the range is made on the node from a state below that. The
-        /// deletion that a mark was written for may not have happened, and the node may hold
-        /// the range again since. Then it is in `ranges` too. A range that has ended has its
+        /// that it is out: the marks that the start read back (SHARD.md §7). No replica of the
+        /// range is made on the node from a state below that. The deletion that a mark was
+        /// written for may not have happened, and the node may hold the range again since. Then
+        /// it is in `ranges` too. A range that has ended has its
         /// mark at `u64::MAX`, which stands for *never* ([`RemovalKept::excluded_at`]).
         // D-211
         departed: Vec<(u64, u64)>,

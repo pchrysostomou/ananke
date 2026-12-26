@@ -48385,11 +48385,12 @@ system show that nothing changed for what it does today.
 
 1. **A run may end while check 7 waits.** Nobody has to trace an entry if every replica that applied it was cut. Two
    changes may be missing in a row if each has an entry left: a node can crash twice before another replica traces
-   the first.
+   the first. Check 9 ends the same way. What a replica did by a state that it stated stands at the end if check 7
+   still lets the statement wait. What rests on a generation that nobody ever traced stays a violation there (D-224).
 2. **In check 18 the end of a run is stricter than that.** A change that still waits there for a cut state alone is
    judged by what its replica had stated. An installed replica stated no state, so it is given one that the change
    can start from. Had it passed whole, a wrong generation, span or voter set would have passed with it, which D-224
-   names today. `Checker::cut_states` counts what waits in both checks at the end.
+   names today. `Checker::cut_states` counts what waits in checks 7, 9 and 18 at the end.
 3. **A split of a merging or frozen range is a violation.** Only the merge's own entries take effect there (§6), and
    the node refuses it. Check 18 let it pass where it kept the state. Behind an install above a live value the split
    is judged at once, as before, and its state is asked again when the entries between have been traced.
@@ -48405,7 +48406,7 @@ system show that nothing changed for what it does today.
 8. **A replica beside its mark at never is right until its deletion,** since the mark goes first (D-211). Once the
    node has lost its engine it is a violation: a re-seed makes no range that has a mark.
 
-### Why no correct run fails them
+### Why no correct run fails them for a cut state
 
 - An entry that some replica has traced was told of with its change. So a right statement that differs in the state
   rests on an entry that nobody has traced, and while it does, one is left. Once all are traced, the value is there
@@ -48419,18 +48420,30 @@ system show that nothing changed for what it does today.
 
 ### What a broken node can still hide
 
-- A state that it invents or loses in the very crash that cut the entry at that index, if no replica ever traces that
-  entry or shows the old state later. If L then merges, check 12 names it. Else nothing does.
+- A state that it loses in the very crash that cut the entry at that index, if no replica ever traces that entry or
+  shows the old state there or later. The same for a state that it invents, but there it does not help that another
+  replica shows the range live later. What it then does by that state passes check 9. If L merges, check 12 names it.
+  Else nothing does.
 - A split of a merging range right behind an install above a live value, if the begin was cut on every replica that
   applied it. The run ends well, and `cut_states` counts it.
 - What only an install has told of a range. Its record says no state. So the three new proofs of check 14 pass there,
   and check 22 does. Check 14 does not ask either whether the installed range is the one over the first key. Check 8
   has the spans.
+- A mark at never of a range that has not ended, if the node has no replica of it, or collects it later by the first
+  proof. The range cannot come back there.
+- A stall that is wrong, or that no snapshot ends. The replica owes no election until its node crashes. M4 needs a
+  bound on it.
+- A wrong descriptor that only a start or an install states, and that overlaps nothing on its own node. Check 7 waits
+  while its index is untraced. If the run ends first, it passes, and it has served as a proof in check 14.
 - A merge as in choice 7, and a mark at never beside a replica that is never removed. As before, nobody asks when a
   replica last heard its leader, or holds an answer's voters against check 7's map (D-166).
 
 ### What is not covered
 
+- **A configuration at a start.** A start traces its log and then the one configuration in force. The history that
+  checks 8 and 18 read now pairs that with the entry at its index. It paired it with the last entry, so a right final
+  configuration below another entry failed check 18's new clause if a crash had cut each other append of it. The core
+  traces a configuration right after its append, so nothing else is paired otherwise than before.
 - **No run of the system has merged.** The first are M4's and M5's. M4's server has to trace a refusal as *frozen*
   for a key of a frozen range. Today it knows only *out of span*.
 - **Check 11 is not built,** and will need the same wait. Check 10 reads generations alone. Across a merge it should

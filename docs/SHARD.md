@@ -1618,9 +1618,10 @@ only when its consequence lands.
    statement that differs from the value in the state alone waits as long as an index is
    left for the change (D-NNN): one after the value, at or below the statement, whose
    apply no replica has traced, and for a begin or a freeze the one that the state
-   names. It is judged again at each index that is traced for the first time and at each
-   new value. It is a violation once no index is left, or once a replica has shown the
-   value's state above the statement's index, and a run may end while it waits. The
+   names. Where a replica has shown the value's state, the entry lies above the last
+   index that shows it. It is judged again at each index that is traced for the first time
+   and at each new value. It is a violation once no index is left, and a run may end while
+   it waits. The
    `RangeCreated` of an install says no state and is held to the rest. This is state
    machine safety for descriptors, and where the single batch of §5's split and §6's
    merge is proven: a node that restarts with a descriptor its applied index cannot hold
@@ -1678,7 +1679,9 @@ only when its consequence lands.
    statement's index, and again at each later value of the range. If none is when the
    whole run ends, it is a violation there if the map made it one at once, or if the map
    as it stands does. An install says no state, so what a replica does after one waits
-   too where the state alone is wrong with it. The statement only defers the verdict and
+   too where the state alone is wrong with it. If at the end the map lacks the state
+   alone, and check 7 lets the statement wait, what the replica did stands by what it had
+   stated (D-NNN). Elsewhere the statement only defers the verdict and
    is never the value, as in check 16 (D-224). Cheap, exact.
 10. **Owners' generations rise.** Fold the first `RaftApply` of each (range, index) with
     effect `applied` and a key, with the generation of its range's descriptor in force
