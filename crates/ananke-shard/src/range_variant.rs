@@ -829,9 +829,10 @@ mod tests {
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
-        // task and its commands as they were, D-223's three for a voter's address, and
-        // D-230's one for an answer without a route, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 37);
+        // task and its commands as they were, D-223's three for a voter's address,
+        // D-230's one for an answer without a route, and D-NNN's three for a placeholder's
+        // vote, none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 40);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -881,7 +882,7 @@ mod tests {
                 "UnroutedAnswerDropped",
                 "PlaceholderNeverVotes",
                 "PlaceholderVoteNotDurable",
-                "ReplicaForgetsPromise"
+                "ReplicaForgetsPromise",
             ],
             "the range layer's instruments outside §10's count"
         );
