@@ -922,7 +922,21 @@ mod tests {
             assert_eq!(report.moves_let_go(), Ok(true));
             assert!(report.checked.ranges_excused().is_empty());
             let second = 1 + u64::from(holder == 1);
-            let given = created(3_000, second, &[1, 2, 3]);
+            // Its creation says so, or where a crash cut that record its node's next start (D-187).
+            let recovered = TraceEvent::RaftRecovered {
+                server: second,
+                range: 2,
+                term: 1,
+                applied: 0,
+                last_index: 0,
+                incarnation: 1,
+                state: ananke_env::RecoveredAs::Neither,
+            };
+            let given = if holder == 2 {
+                record(3_000, second, recovered)
+            } else {
+                created(3_000, second, &[1, 2, 3])
+            };
             let back = given.at + MOVE_BOUND;
             report.checked.records.push(given);
             report.checked.ended = back;
