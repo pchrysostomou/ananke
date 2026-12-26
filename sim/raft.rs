@@ -6072,6 +6072,9 @@ impl Report {
                         // D-112: an install's restatement is read as the
                         // term its creation wrote ([`Report::installed_term`]).
                         | TraceEvent::RaftRecovered { .. }
+                        // D-NNN: the replica that is made starts in the term that its
+                        // node's placeholder promised ([`Report::promised_term_by`]).
+                        | TraceEvent::RangePromised { .. }
                 )
             })
             .collect()
@@ -6200,6 +6203,15 @@ impl Report {
     /// time its switch was decided, and a restatement of exactly that term, after a
     /// `RaftRecovered` of it, is read as the creation's.
     ///
+    /// Where the server's placeholder of the range had promised a later term before the
+    /// isolation, the window may end in that term too: the server had it on its disk, and
+    /// the replica made there starts in it, whatever term its creation names
+    /// ([`Report::promised_term_by`], D-NNN). It may also end in the term that it began
+    /// with, where the replica's core has not said its own yet. Any other term is a raise.
+    /// Sharded seed 441: node 1 promised term 2 for its range 14 at 6.713 s, its split made
+    /// the replica over a floor of term 1 at 6.716 s, the isolation began at 6.717 s, and the
+    /// core said term 2 at 6.718 s. Without this clause that read "raised its term from 1 to 2".
+    ///
     /// The violation names the server, the terms and the window and not the range,
     /// which forty-four pinned assertions take word for word and a run of this stage
     /// has one of; the stage that gives a node many ranges moves those pins and
@@ -6228,12 +6240,58 @@ impl Report {
             },
         };
         let after = Self::term_by(records, streams, range, server, time, until);
-        if after != before {
+        // D-NNN: what its disk had is no raise, and anything above it is one.
+        let promised = Self::promised_term_by(records, range, server, time, from);
+        if after != before && after != before.max(promised) {
             return Err(format!(
                 "pre-vote: server {server} raised its term from {before} to {after} while isolated from {from:?} to {until:?}"
             ));
         }
         Ok(())
+    }
+
+    /// The term that `server` had promised for `range` by `at`, read by `time`, where no
+    /// replica of the range has said its own term there since; 0 where there is none. From
+    /// `records`, the [`Report::pre_vote_records`].
+    ///
+    /// A placeholder that votes writes the term and the vote where a replica of the range has
+    /// them, and says so in `RangePromised` (SHARD.md §5, Q22). The replica that a split or an
+    /// install makes there starts in that term if it is later than its own, and the trace says
+    /// so only at the first statement of its core. Until then this is the term on the disk. From
+    /// then on the replica's own records have it, and a replica that says an earlier one has
+    /// forgotten the promise: what it does next is measured from what it said. A store that is
+    /// refused is lost with what it had promised.
+    ///
+    /// By [`RecordTime::Decided`] a promise is made at the step that took the request for the
+    /// vote, as the vote is. One that a step makes after `at` does not count, though its request
+    /// had reached the server before.
+    // D-NNN: a placeholder votes where its engine has never held the range.
+    fn promised_term_by(
+        records: &[&TraceRecord],
+        range: u64,
+        server: u64,
+        time: RecordTime,
+        at: Instant,
+    ) -> u64 {
+        let mut promised = 0;
+        for record in records.iter().filter(|record| time.of(record) <= at) {
+            match &record.event {
+                TraceEvent::RangePromised { range: g, term, .. }
+                    if *g == range
+                        && record.node.map(|node| u64::from(node.get())) == Some(server) =>
+                {
+                    promised = *term;
+                }
+                TraceEvent::RaftTerm {
+                    server: s,
+                    range: g,
+                    ..
+                } if (*g, *s) == (range, server) => promised = 0,
+                TraceEvent::RaftRefused { server: s, .. } if *s == server => promised = 0,
+                _ => {}
+            }
+        }
+        promised
     }
 
     /// Whether *any* replica on `server` was refused, re-seeded or finished
@@ -16481,6 +16539,155 @@ mod tests {
             report.isolation_keeps_the_term_by(RecordTime::Decided),
             Ok(())
         );
+    }
+
+    /// A placeholder of `range` on its node has promised `term` to node 3.
+    fn promised(range: u64, term: u64) -> TraceEvent {
+        TraceEvent::RangePromised {
+            range,
+            term,
+            vote: Some(3),
+        }
+    }
+
+    /// The split of the first range that makes a replica of the other one, over a floor of
+    /// `floor_term`.
+    fn split_off(floor_term: u64) -> TraceEvent {
+        let mut created = range_created(OTHER, floor_term);
+        if let TraceEvent::RangeCreated { cause, parent, .. } = &mut created {
+            *cause = ananke_env::RangeCause::Split;
+            *parent = Some(SINGLE_GROUP);
+        }
+        created
+    }
+
+    /// Node 1's records, each at one time, and with them `more`, in the order of the trace: what
+    /// the three readings of the pre-vote check say of node 1's isolation from 100 ms to 500 ms, by
+    /// decision time, by durability time and by cause.
+    fn read_a_promise(
+        node_1: Vec<(u64, TraceEvent)>,
+        more: Vec<TraceRecord>,
+    ) -> [Result<(), String>; 3] {
+        let mut records: Vec<TraceRecord> = node_1
+            .into_iter()
+            .map(|(at, event)| record(ms(at), ms(at), Some(1), event))
+            .chain(more)
+            .collect();
+        records.sort_by_key(|record| record.at);
+        let report = report(records, vec![(1, ms(100), ms(500))]);
+        [
+            report.isolation_keeps_the_term_by(RecordTime::Decided),
+            report.isolation_keeps_the_term_by(RecordTime::Durable),
+            report.isolation_keeps_the_term_by_cause(),
+        ]
+    }
+
+    /// The check's words for a raise of node 1's in that isolation.
+    fn raised(before: u64, after: u64) -> Result<(), String> {
+        Err(format!(
+            "pre-vote: server 1 raised its term from {before} to {after} while isolated from \
+             Instant(100ms) to Instant(500ms)"
+        ))
+    }
+
+    /// What a server's placeholder had promised before its isolation is no raise in it (D-NNN):
+    /// the server had that term on its disk, and the replica that is made there starts in it.
+    /// Sharded seed 441's order is the first one. The replica may be made inside the isolation as
+    /// well, and by an install. Where its core has said no term by the end, the window ends in the
+    /// term that the creation names, as it did before.
+    #[test]
+    fn a_term_promised_before_an_isolation_is_no_raise_in_it() {
+        let says = |at: u64| (at, term_of(1, OTHER, 2, "follower"));
+        for (made, creation) in [
+            (95, split_off(1)),
+            (150, split_off(1)),
+            (95, range_created(OTHER, 1)),
+            (150, range_created(OTHER, 1)),
+        ] {
+            for at in [160, 600] {
+                let run = vec![(90, promised(OTHER, 2)), (made, creation.clone()), says(at)];
+                assert_eq!(
+                    read_a_promise(run, Vec::new()),
+                    [Ok(()), Ok(()), Ok(())],
+                    "made at {made} ms, and the core speaks at {at} ms"
+                );
+            }
+        }
+    }
+
+    /// A term above the promise is a raise, and so is one between what the replica was made with
+    /// and the promise, which no replica that starts in the promised term has (D-NNN).
+    #[test]
+    fn any_other_term_than_the_promised_one_is_still_a_raise() {
+        let run = |promise: u64, says: Vec<(u64, TraceEvent)>| {
+            let mut run = vec![(90, promised(OTHER, promise)), (95, split_off(1))];
+            run.extend(says);
+            read_a_promise(run, Vec::new())
+        };
+        let above = vec![
+            (110, term_of(1, OTHER, 2, "follower")),
+            (200, term_of(1, OTHER, 3, "candidate")),
+        ];
+        let words = raised(1, 3);
+        assert_eq!(run(2, above), [words.clone(), words.clone(), words]);
+        let between = vec![(110, term_of(1, OTHER, 2, "follower"))];
+        let words = raised(1, 2);
+        assert_eq!(run(3, between), [words.clone(), words.clone(), words]);
+    }
+
+    /// A promise is made before the isolation or not by the reading's own clock, as every record of
+    /// this check is (D-NNN). By decision time that is the step that took the request for the vote:
+    /// one that was written across the isolation's start counts by it, and not by durability time.
+    #[test]
+    fn a_promise_counts_by_the_step_that_made_it() {
+        let run = |decided: u64| {
+            let written = record(ms(105), ms(decided), Some(1), promised(OTHER, 2));
+            let says = (120, term_of(1, OTHER, 2, "follower"));
+            read_a_promise(vec![(110, split_off(1)), says], vec![written])
+        };
+        assert_eq!(run(95), [Ok(()), raised(1, 2), Ok(())]);
+        let words = raised(1, 2);
+        assert_eq!(run(101), [words.clone(), words.clone(), words]);
+    }
+
+    /// A promise for another range, or of another node, or one made after the isolation began, is
+    /// none of the replica's (D-NNN).
+    #[test]
+    fn a_promise_of_another_range_or_node_or_a_later_one_does_not_count() {
+        let says = || (120, term_of(1, OTHER, 2, "follower"));
+        let of_node = |node: u64, at: u64, range: u64| {
+            let promise = record(ms(at), ms(at), Some(node), promised(range, 2));
+            read_a_promise(vec![(110, split_off(1)), says()], vec![promise])
+        };
+        let words = raised(1, 2);
+        let red = [words.clone(), words.clone(), words];
+        assert_eq!(of_node(1, 90, OTHER), [Ok(()), Ok(()), Ok(())]);
+        assert_eq!(of_node(1, 90, OTHER + 1), red, "another range");
+        assert_eq!(of_node(2, 90, OTHER), red, "another node");
+        assert_eq!(of_node(1, 105, OTHER), red, "after the isolation began");
+    }
+
+    /// A promise counts until a replica of the range has said its own term, and until the store it
+    /// was written in is lost (D-NNN). A replica that says an earlier term has forgotten it, and
+    /// what it raises after that it raises itself.
+    #[test]
+    fn a_promise_counts_until_its_replica_speaks_or_its_store_is_lost() {
+        let words = raised(1, 2);
+        let red = [words.clone(), words.clone(), words];
+        let forgotten = vec![
+            (80, promised(OTHER, 2)),
+            (85, split_off(1)),
+            (90, term_of(1, OTHER, 1, "follower")),
+            (200, term_of(1, OTHER, 2, "candidate")),
+        ];
+        assert_eq!(read_a_promise(forgotten, Vec::new()), red);
+        let lost = vec![
+            (80, promised(OTHER, 2)),
+            (85, refused(1)),
+            (90, split_off(1)),
+            (110, term_of(1, OTHER, 2, "follower")),
+        ];
+        assert_eq!(read_a_promise(lost, Vec::new()), red);
     }
 
     /// The checks about time are asked only of a range whose unimpaired replicas

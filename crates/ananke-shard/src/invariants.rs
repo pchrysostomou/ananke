@@ -156,6 +156,8 @@ mod moves;
 pub use moves::{MOVE_BOUND, move_bound_counting_placeholders};
 mod nonvoter;
 use nonvoter::NonVoters;
+mod placeholder;
+pub use placeholder::PlaceholderVotesOnce;
 mod readd;
 pub use installed::{InstallCounts, Installed, installs_compared};
 pub use judged::{Judged, judged};
@@ -3273,124 +3275,6 @@ impl ClientRefreshes {
     }
 }
 
-/// Check 20, a placeholder grants nothing (SHARD.md §8, Q22): a `RaftVote` granted,
-/// vote or pre-vote, of range R on node `n` when `n` has traced neither a `RangeCreated`
-/// of R nor a `RangesRestated` naming R since its last `RangeRemoved` of R or its last
-/// `RaftRefused`, whichever came later, is a violation. A replica outlives its node's
-/// crash, so a crash ends nothing here; a placeholder is what a node keeps for a range
-/// it holds no replica of, and the only thing on a node that could grant for such a
-/// range. `RangeReplicaCreated` is folded for the words: a grant that follows one is
-/// named a placeholder's.
-///
-/// A restatement is evidence of its own, because a creation can be durable and never
-/// traced. A node crashed with a split's batch durable and its `RangeSplit` and
-/// `RangeCreated` not yet traced restates the right half at its next start, a replica
-/// with a descriptor, a log and a core, and goes on to grant for it with no creation in
-/// the trace at all: seed 3291 of the sharded sweep, the window seed 88 showed the
-/// payload oracle (D-113 §5). `RangesRestated` names the initialised replicas
-/// only and no placeholder survives a restart, so the restatement itself names nothing a
-/// placeholder could grant for at the time it is traced.
-///
-/// A refusal ends every replica its node held, created or restated (RAFT.md §3, Q15):
-/// the node's state is lost, its replicas are re-seeded empty in a fresh engine, and
-/// a re-seeded user range has no descriptor until its install, which traces its
-/// `RangeCreated` anew. So a range held before the node's `RaftRefused` is not held
-/// after it. A refused node can host a placeholder of a range it restated or created
-/// before its loss, and until PROPOSED D-136 that placeholder's grants went unseen
-/// here: 1 064 of `UninitialisedReplicaVotes`'s 10 427 placeholders' grants over 1 000
-/// sharded seeds, every one on a refused node (issue #221). The re-seed's own start
-/// traces its `RangesRestated` after its `RaftRefused`, so the system ranges the re-seed
-/// writes a descriptor for are held again from there.
-///
-/// Since PROPOSED D-138, which landed beside D-136 at the Stage C integration, a re-seeded
-/// user range whose log brought it back can hold a descriptor with no install: its split's
-/// apply writes the parent's left half from the descriptor configuration names, and traces
-/// no `RangeCreated` of the parent. This fold leaves the parent unheld on that node. That is
-/// right only because such a replica is quarantined, and the quarantine refuses every vote it
-/// could grant (`quarantine_refuses_votes` in `ananke-raft`'s core). A change that lifts the
-/// quarantine has to revisit this check.
-// D-109
-// PROPOSED(D-136): a refusal ends what the node held.
-#[derive(Clone, Debug, Default)]
-pub struct PlaceholderGrantsNothing {
-    /// The replicas each node holds: (node, range), from its `RangeCreated` of the range
-    /// or a `RangesRestated` naming it, to its `RangeRemoved` of it or its node's
-    /// `RaftRefused`.
-    held: BTreeSet<(u64, u64)>,
-    /// The placeholders each node has made: (node, range), from its
-    /// `RangeReplicaCreated` to the range's creation there.
-    placeholders: BTreeSet<(u64, u64)>,
-    violation: Option<String>,
-}
-
-impl PlaceholderGrantsNothing {
-    /// Folds one record.
-    pub fn push(&mut self, record: &TraceRecord) {
-        if self.violation.is_some() {
-            return;
-        }
-        let Some(node) = record.node.map(|node| u64::from(node.get())) else {
-            return;
-        };
-        match &record.event {
-            TraceEvent::RangeCreated { range, .. } => {
-                self.held.insert((node, *range));
-                self.placeholders.remove(&(node, *range));
-            }
-            // D-113: a replica durable before its creation was traced.
-            TraceEvent::RangesRestated { ranges, .. } => {
-                for range in ranges {
-                    self.held.insert((node, *range));
-                    self.placeholders.remove(&(node, *range));
-                }
-            }
-            TraceEvent::RangeRemoved { range, .. } => {
-                self.held.remove(&(node, *range));
-            }
-            // PROPOSED(D-136): the node's loss is every replica's; what it holds after
-            // is what its re-seed restates or an install creates.
-            TraceEvent::RaftRefused { .. } => {
-                self.held.retain(|(of, _)| *of != node);
-            }
-            TraceEvent::RangeReplicaCreated { range } => {
-                self.placeholders.insert((node, *range));
-            }
-            TraceEvent::RaftVote {
-                range,
-                term,
-                candidate,
-                granted: true,
-                pre,
-                ..
-            } if !self.held.contains(&(node, *range)) => {
-                let what = if *pre { "pre-vote" } else { "vote" };
-                let whose = if self.placeholders.contains(&(node, *range)) {
-                    "its placeholder"
-                } else {
-                    "a node that holds no replica of it"
-                };
-                self.violation = Some(format!(
-                    "placeholder grants nothing: node {node} granted range {range}'s {what} \
-                     in term {term} to node {candidate} from {whose}, having traced no \
-                     `RangeCreated` of range {range} and no `RangesRestated` naming it since \
-                     its last `RangeRemoved` of it or its last `RaftRefused` \
-                     (SHARD.md §5, §8, check 20; Q22)"
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    /// The first violation, if one was folded.
-    ///
-    /// # Errors
-    ///
-    /// The violation, in words naming it.
-    pub fn verdict(&self) -> Result<(), String> {
-        self.violation.clone().map_or(Ok(()), Err)
-    }
-}
-
 /// Check 19, the ranges tile the keyspace (SHARD.md §8), over check 7's map: the latest
 /// value of every range — the value at the highest index the map holds for it — with a
 /// range dropped at the first `RangeMerged` that names it as `right` until a value of it
@@ -3905,7 +3789,7 @@ pub enum Fold {
     /// asked by [`Checker::verdict`] of every run, last of check 8's.
     // D-228
     NonVoterSplit,
-    /// Check 20, a placeholder grants nothing ([`PlaceholderGrantsNothing`]).
+    /// Check 20, a placeholder votes once ([`PlaceholderVotesOnce`]).
     // D-109
     PlaceholderGrants,
     /// Check 19, the ranges tile the keyspace ([`Tiling`]): asked by [`Checker::verdict`]
@@ -4051,7 +3935,7 @@ impl Fold {
             | Self::InstallSpan
             | Self::CreatedTwice
             | Self::NonVoterSplit => "one owner per key:",
-            Self::PlaceholderGrants => "placeholder grants nothing:",
+            Self::PlaceholderGrants => "placeholder votes once:",
             Self::Tiling => "ranges tile the keyspace:",
             Self::ChangeAfterFirstApply => "membership change before first apply:",
             Self::RemovalProof => "removal proof:",
@@ -4109,7 +3993,7 @@ pub struct Checker {
     // D-228
     nonvoters: NonVoters,
     // D-109
-    placeholders: PlaceholderGrantsNothing,
+    placeholders: PlaceholderVotesOnce,
     // PROPOSED(D-140)
     tiling: Tiling,
     changes: ChangeAfterFirstApply,
@@ -4456,6 +4340,7 @@ mod tests {
     mod installed;
     mod moves;
     mod nonvoter;
+    mod placeholder;
     mod removal;
     mod restated;
     mod returning;
@@ -9555,7 +9440,7 @@ mod tests {
 
     /// Check 20 over `records`, the fold alone.
     fn check_20(records: &[TraceRecord]) -> Result<(), String> {
-        let mut fold = PlaceholderGrantsNothing::default();
+        let mut fold = PlaceholderVotesOnce::default();
         for record in records {
             fold.push(record);
         }
