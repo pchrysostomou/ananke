@@ -151,6 +151,20 @@ impl ReaddWindow {
                     );
                 }
             }
+            // The leader follows the servers of its configuration alone from here on. That it
+            // takes no answer of the silent one is check 13's (`RaftChangeGivenUp`).
+            // D-NNN: a change whose new server is silent is given up.
+            TraceEvent::RaftChangeGivenUp { range, term, .. } => {
+                if let Some(server) = node
+                    && let Some(leader) = self.leaders.get_mut(&(*range, server))
+                    && leader.term == *term
+                {
+                    let named = self.configurations.get(&(*range, server));
+                    leader
+                        .admitted
+                        .retain(|peer| named.is_some_and(|named| named.contains(peer)));
+                }
+            }
             TraceEvent::RaftMatchStarted {
                 range,
                 follower,
