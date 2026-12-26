@@ -47178,7 +47178,9 @@ range meanwhile (#317), and a server that it had fed kept a replica that nobody 
    server). The checks that follow a change from its acceptance end it there, and each still sees what it
    saw. Check 13 names a leader that gives up a change it has not open, that brings in a joint entry of it
    without a new acceptance, or that counts an answer of the silent server later in its term. Check 14 names
-   one that gives up a change it has not open, and goes on to ask the configuration in force.
+   one that gives up a change it has not open, and goes on to ask the configuration in force. The sharded
+   sweep excuses a split that is refused while a change is under way (D-237). That excuse ends there too, so
+   a leader that goes on to refuse splits is named.
 5. **An operator that hears no leader within its patience** reads the range's descriptor again from meta and
    asks the voters that it names, beside those it had (#399). An earlier move that it gave up can complete
    after all, and then the range is led from a node that it does not know. If no leader answers then either
@@ -47251,9 +47253,9 @@ record by record.
 
 ### What holds it
 
-Each of these twenty-three mistakes was made by hand and turned a test red for the reason that the test is
-there for (runs 51936846579, 51937435052, 51937675216, 51938034955, 51938453457 and 51947868068). The same
-tests without a mistake are green:
+Each of these twenty-six mistakes was made by hand and turned a test red for the reason that the test is
+there for (runs 51936846579, 51937435052, 51937675216, 51938034955, 51938453457, 51947868068 and
+51963629864). The same tests without a mistake are green:
 
 - in the core (10): an answer to an append, a chunk taken or an install that starts no silence over; nine
   timeouts or eleven in place of ten; a stream that goes on; what the leader knew of the server kept; a
@@ -47265,6 +47267,9 @@ tests without a mistake are green:
   ends a move which is done, and its word that ends one although nothing has happened to the range since;
 - in the check on a replica that comes back (1): a leader that still follows the server of a change that it
   gave up;
+- in what follows a change through the trace (3): the sharded sweep's excuse that goes on after the give-up,
+  the same excuse ended by a give-up on another node, and answers from the change that was given up that count
+  for the next one;
 - in the rebuilt runs of `sim/collection.rs` (3): the answer that is held back and never comes, and two of
   the runs without the half of the time by which they bring the question forward. To bring it forward by the
   whole of the time is no mistake: the question then meets the change just accepted, and nothing turned red.
@@ -47350,15 +47355,16 @@ alone. Two words are new. `NodeView::silent` is a node that did not answer. The 
 such a node for no place to move to or from. `Pending::HandOver` is a hand-over whose target the rebalancer does not
 know.
 
-**The directed run** (`sim/move/asked.rs`, 20 seeds, no faults but the driver's) asks every node every 100 ms and puts each
-answer beside the trace. Each replica, its term and its flags have to be what the trace says at one instant between the
-question's coming and the answer's going. X splits and moves, range 0's leader hands over to a voter that is behind,
-node 3 loses its engine and starts twice on the one it built, and a leader restarts. All 11 540 answers agree, and so does
-the view that is made of the last ones. Asked every millisecond, 1 153 064 answers agree, with three windows that the design has: a
-removed replica is still named for up to 4.98 ms after `RangeRemoved`, while the engine ends the deletion, and the right half
-of a split is not named for up to 1.66 ms after `RangeCreated`, until its core is there. A replica that an install makes is
-not named until the node has read it back and opened its store. That took up to 79 ms on 200 seeds, and takes longer for a
-larger range. Whoever asks should know three things more.
+**The directed run** (`sim/move/asked.rs`, 20 seeds, no faults but the driver's) asks every node every 100 ms and puts
+each answer beside the trace. Each replica, its term and its flags have to be what the trace says at one instant between
+the question's coming and the answer's going. X's leader gives up a change whose new server is cut off (D-245), X splits
+and moves, range 0's leader hands over to a voter that is behind, node 3 loses its engine and starts twice on the one it
+built, and a leader restarts. All 13 462 answers agree, and so does the view that is made of the last ones. Asked every
+millisecond, 1 345 021 answers agree, with three windows that the design has: a removed replica is still named for up to
+4.98 ms after `RangeRemoved`, while the engine ends the deletion, and the right half of a split is not named for up to
+1.66 ms after `RangeCreated`, until its core is there. A replica that an install makes is not named until the node has
+read it back and opened its store. That took up to 79 ms on 200 seeds, and takes longer for a larger range. Whoever asks
+should know three things more.
 
 - A node that starts answers once it has opened its stores: a question waited up to 459 ms for that, with this run's disk. It
   waits for no peer. Node 3, cut off from every server as its start ends, answers each question at the instant it comes.

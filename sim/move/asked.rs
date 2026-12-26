@@ -1,11 +1,12 @@
 //! Every node is asked every 100 ms which replicas it holds, and each answer is put beside what
 //! the trace says of that node at that moment (SHARD.md §7, Q31).
 //!
-//! In one run X splits and moves from node 3 to node 4, range 0's leader hands over to a voter
-//! that is behind, node 3 loses its engine and builds another, and nodes restart. The driver
-//! draws each step out over several questions: it cuts links and heals them. So every flag of an
-//! answer is seen on and off on every seed, but for "live". Only a merge makes a range that is
-//! not live, so until there is one no node may say it of any replica.
+//! In one run X's leader gives up a change whose new server is cut off (D-245), X splits and moves
+//! from node 3 to node 4, range 0's leader hands over to a voter that is behind, node 3 loses its
+//! engine and builds another, and nodes restart. The driver draws each step out over several
+//! questions: it cuts links and heals them. So every flag of an answer is seen on and off on every
+//! seed, but for "live". Only a merge makes a range that is not live, so until there is one no node
+//! may say it of any replica.
 // D-246
 
 mod trace;
@@ -41,6 +42,10 @@ const SEEDS: u64 = 20;
 const EVERY: Duration = Duration::from_millis(100);
 /// How long a step is drawn out: several questions fall in it.
 const HELD: Duration = Duration::from_millis(400);
+/// How long the run waits for a leader to give a change up. It does so after ten of the longest
+/// election timeouts of its clock, 2 s, in which nothing came from the new server.
+// D-245
+const GIVES_UP_WITHIN: Duration = Duration::from_secs(4);
 /// The client that asks. The operator's own requests count from 1.
 const ASKER: u64 = 90;
 /// Where X is cut: behind its last key, so that the large value stays in X and a snapshot of X
@@ -114,11 +119,53 @@ fn restart(cluster: &mut Cluster, server: u64) {
     cluster.sim.run_for(Duration::from_secs(1));
 }
 
+/// X's leader is asked for a change that brings node 4 in, while node 4 is cut off from every server.
+/// So X is under change until the leader gives that up, and is not after it, though nobody has left
+/// office and no configuration has come.
+// D-245
+fn give_a_change_up(cluster: &mut Cluster) {
+    let seed = cluster.sim.seed();
+    let from = cluster.sim.trace_len();
+    cluster.isolate(cluster.node(INCOMING).0);
+    let voters = (1..=INCOMING).filter(|server| *server != OUTGOING);
+    let change = Command::Change {
+        voters: voters.collect(),
+    };
+    assert_eq!(
+        cluster.call(FIRST_RANGE, change),
+        Reply::Outcome(Outcome::Done),
+        "seed {seed}: X's leader did not take the change on"
+    );
+    let end = cluster.sim.now() + GIVES_UP_WITHIN;
+    let given_up = |cluster: &Cluster| {
+        cluster.sim.trace_from(from).iter().any(|record| {
+            matches!(
+                record.event,
+                TraceEvent::RaftChangeGivenUp {
+                    range: FIRST_RANGE,
+                    silent: INCOMING,
+                    ..
+                }
+            )
+        })
+    };
+    while !given_up(cluster) {
+        assert!(
+            cluster.sim.now() < end,
+            "seed {seed}: X's leader did not give the change up"
+        );
+        cluster.sim.run_for(Duration::from_millis(10));
+    }
+    cluster.sim.run_for(HELD);
+    cluster.sim.heal();
+}
+
 /// The run that the module's words tell, and what meta says at its end of X's two halves.
 fn busy(seed: u64, every: Duration) -> (Cluster, [RangeDescriptor; 2]) {
     let mut cluster = ready_cluster(seed, RangeVariants::correct());
     ask(&cluster, every);
     compact_first_range(&mut cluster);
+    give_a_change_up(&mut cluster);
     let split = Command::Split {
         key: Bytes::from_static(CUT),
         right: 0,

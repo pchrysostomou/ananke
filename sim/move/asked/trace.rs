@@ -226,6 +226,8 @@ impl Replica {
                 self.handing_over = false;
             }
             TraceEvent::RaftChangeAccepted { .. } => self.accepted = true,
+            // D-245
+            TraceEvent::RaftChangeGivenUp { .. } => self.accepted = false,
             TraceEvent::RaftConfig {
                 index, joint, old, ..
             } => {
@@ -342,6 +344,7 @@ fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftRecovered { range, .. }
         | TraceEvent::RaftTerm { range, .. }
         | TraceEvent::RaftChangeAccepted { range, .. }
+        | TraceEvent::RaftChangeGivenUp { range, .. }
         | TraceEvent::RaftConfig { range, .. }
         | TraceEvent::RaftCommit { range, .. }
         | TraceEvent::RaftSnapshot { range, .. }
@@ -410,6 +413,7 @@ impl Words {
                     let at = match event {
                         TraceEvent::RaftTerm { .. }
                         | TraceEvent::RaftChangeAccepted { .. }
+                        | TraceEvent::RaftChangeGivenUp { .. }
                         | TraceEvent::RaftConfig { .. }
                         | TraceEvent::RaftCommit { .. }
                         | TraceEvent::RaftTransfer { .. } => record.decided,
