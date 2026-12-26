@@ -246,6 +246,15 @@ impl<K: Ord, V> Map<K, V> {
     }
 }
 
+impl<K: Borrow<Q> + Ord, V, Q: Ord + ?Sized> std::ops::Index<&Q> for Map<K, V> {
+    type Output = V;
+
+    fn index(&self, key: &Q) -> &V {
+        step(1);
+        &self.0[key]
+    }
+}
+
 impl<K: Ord, V> Extend<(K, V)> for Map<K, V> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, entries: I) {
         for (key, value) in entries {
@@ -356,6 +365,18 @@ impl<K: Ord> Set<K> {
         self.0.remove(key)
     }
 
+    /// The lowest in it.
+    pub fn first(&self) -> Option<&K> {
+        step(1);
+        self.0.first()
+    }
+
+    /// Takes everything out, at a step for each.
+    pub fn clear(&mut self) {
+        step(self.0.len());
+        self.0.clear();
+    }
+
     /// What is in it within `range`, in order. To find the first one is a step too.
     pub fn range<Q: Ord + ?Sized, R: RangeBounds<Q>>(
         &self,
@@ -398,6 +419,18 @@ impl<K: Ord> Extend<K> for Set<K> {
         for key in keys {
             self.insert(key);
         }
+    }
+}
+
+impl<'a, K: Ord + Copy + 'a> Extend<&'a K> for Set<K> {
+    fn extend<I: IntoIterator<Item = &'a K>>(&mut self, keys: I) {
+        self.extend(keys.into_iter().copied());
+    }
+}
+
+impl<K: Ord, const N: usize> From<[K; N]> for Set<K> {
+    fn from(keys: [K; N]) -> Self {
+        keys.into_iter().collect()
     }
 }
 
