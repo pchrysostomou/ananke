@@ -1305,6 +1305,22 @@ pub enum TraceEvent {
         /// The leader's term.
         term: u64,
     },
+    /// A leader gave up a change that it had accepted and not proposed yet, because a server
+    /// that the change was to add had been silent for ten maximum election timeouts
+    /// (RAFT.md §1, thesis §4.2.1). The change is over: no joint entry follows for it, and
+    /// the leader takes another change. The configuration in force is what it was. The leader
+    /// is the record's node.
+    // D-245: a change whose new server is silent is given up.
+    RaftChangeGivenUp {
+        /// The range.
+        range: u64,
+        /// The voters that the change asked for.
+        voters: Vec<u64>,
+        /// The server that was silent, the first in order where several were.
+        silent: u64,
+        /// The leader's term.
+        term: u64,
+    },
     /// A replica of a range was initialised (SHARD.md §8): at bootstrap, at a
     /// split's apply, or at an install on a node that held no initialised replica
     /// of the range.
@@ -1516,6 +1532,28 @@ pub enum TraceEvent {
         right: u64,
         /// The index it stopped below.
         index: u64,
+    },
+    /// The coordinator of a merge, which is L's leader, proposed the end of an attempt: its core
+    /// has appended the entry (SHARD.md §6, "When a coordinator may propose"). Traced right after
+    /// the entry's [`TraceEvent::RaftProposed`], which does not say what the entry is.
+    // D-NNN
+    RangeMergeProposed {
+        /// The proposer.
+        server: u64,
+        /// The left range, in whose log the entry stands.
+        range: u64,
+        /// The right range.
+        right: u64,
+        /// The merge attempt's index.
+        begun: u64,
+        /// Which of the two entries it is.
+        end: MergeEnd,
+        /// The entry's index.
+        index: u64,
+        /// The term in which the proposer led.
+        term: u64,
+        /// Whether the proposer had applied an entry of that term by then.
+        own_term_applied: bool,
     },
     /// A replica of R applied an `Unfreeze` that took effect (SHARD.md §6).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
@@ -2172,6 +2210,28 @@ impl RebalancePhase {
             RebalancePhase::Began => "began",
             RebalancePhase::Done => "done",
             RebalancePhase::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// The entry that ends an attempt at a merge, one way or the other:
+/// [`TraceEvent::RangeMergeProposed`].
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MergeEnd {
+    /// `Merge`: the left range takes the right one in.
+    Merge,
+    /// `MergeAbort`: the attempt is given up.
+    Abort,
+}
+
+impl MergeEnd {
+    /// The name the moirae bridge writes.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MergeEnd::Merge => "merge",
+            MergeEnd::Abort => "abort",
         }
     }
 }
