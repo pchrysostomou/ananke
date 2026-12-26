@@ -6642,7 +6642,9 @@ impl Report {
     // D-047: every trace record carries its decision time and its durability time.
     fn timers_fire_by(&self, time: RecordTime) -> Result<(), String> {
         let live = self.ranges_with_a_majority_up();
-        self.timers_fire_in(&live, time).map(|_| ())
+        let said = self.timers_fire_in(&live, time);
+        println!("\nTIMERS {} {time:?} {said:?}", ananke_shard::invariants::name_of(&self.records));
+        said.map(|_| ())
     }
 
     /// [`Report::timers_fire_by`] of the ranges in `live`, and the replicas it asked for no
