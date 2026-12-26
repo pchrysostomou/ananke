@@ -16,8 +16,8 @@ use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_sim::raft::DRIFT_BOUND_PPM;
 use ananke_sim::raft::{self, Fault, Moved, RecordTime, TimerResets};
 use ananke_sim::{
-    VariantOutcome, assert_decided, lease, raft_as_found, released_seeds, seeds, sweep, tally,
-    traced, variant_violation, verdict, violations, write_trace,
+    VariantOutcome, assert_decided, lease, released_seeds, seeds, sweep, tally, traced,
+    variant_violation, verdict, violations, write_trace,
 };
 use moirae_trace::trace_hash;
 
@@ -73,7 +73,7 @@ fn the_seed_42_trace_is_written_for_the_studio() {
 
 /// The cores' set of a run with rule 1 of D-231 off: the leader lets a read that a rejection has
 /// confirmed wait for the next success. It is for the pins that were settled after the other
-/// decisions of [`raft_as_found`], which takes those out as well.
+/// decisions of [`ananke_sim::raft_as_found`], which takes those out as well.
 // D-231
 fn before_d_231(variants: impl Into<Variants>) -> Variants {
     variants.into().with(Variant::ConfirmedReadWaitsForSuccess)
@@ -795,7 +795,7 @@ fn most_open_at_once(ops: &[&ananke_sim::lin::Op]) -> usize {
 /// D-215 moved both runs off the window: a leader that cannot count on its lease takes a
 /// round for the read, and a server that has just started refuses its first pre-votes. No key
 /// of either run has even eight operations open at once now. So both seeds run as they were
-/// found ([`raft_as_found`]), where each window is asserted, and the window is asserted absent
+/// found ([`raft::run_as_found`]), where each window is asserted, and the window is asserted absent
 /// from the server as it stands. Beside them stands seed 594, whose run on the server as it
 /// stands has a window: 359 operations on `"k1"`, 178 of them gets, 15 open at once. It is the
 /// wider of the two of seeds 0..1000 that do, and seed 317's has 13. (Seed 954 stood there until
@@ -834,7 +834,7 @@ fn seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget() {
                 "seed {seed} reaches the window again on the server as it stands ({now:?}): run \
                  the pin there"
             );
-            report = raft::run(seed, raft_as_found(Variant::Correct));
+            report = raft::run_as_found(seed, Variant::Correct);
             report.check().unwrap();
         }
         let (ops, gets, open) = window(&report, key);
@@ -1295,7 +1295,7 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
 /// **D-219 moved the seed off both halves.** From 3.614 s on, where server 1 has just stepped
 /// down and no longer campaigns at its next tick, it is another run, and nothing refuses a
 /// store on it, correct or as built. So the pin runs the seed as it was found
-/// ([`raft_as_found`]) and asserts all of the above there, and asserts on the server as it
+/// ([`raft::run_as_found`]) and asserts all of the above there, and asserts on the server as it
 /// stands that no store is refused for lost state. What the fix does on the server as it
 /// stands is seed 5's pin, below.
 ///
@@ -1361,7 +1361,7 @@ fn seed_687_which_the_premerge_found_stays_green() {
 
     // The bug's half, absent with its reason: nothing is dropped, so no engine reports
     // lost state and there is no refusal for a flush to launder.
-    let built = raft::run(687, raft_as_found(Variant::RefusalNotDurable));
+    let built = raft::run_as_found(687, Variant::RefusalNotDurable);
     assert_eq!(
         built.check().err(),
         None,
@@ -1389,7 +1389,7 @@ fn seed_687_which_the_premerge_found_stays_green() {
     // Server 1 quiesces the damaged engine. After the restart its next open finds the
     // loss again and refuses the store. The engine does no work between the quiesce
     // and that refusal.
-    let correct = raft::run(687, raft_as_found(Variant::Correct));
+    let correct = raft::run_as_found(687, Variant::Correct);
     assert_eq!(
         correct.check().err(),
         None,
@@ -2760,8 +2760,8 @@ fn the_reseed_episode_record_is_identical_with_one_worker_and_four() {
     // both arrival orders through the same accumulator that prints its witness.
     // D-221: the seeds are here for their tie alone, which D-212 and D-215 undid. They run as
     // the nightly found them, so no later move of the schedules can undo it again.
-    let first = raft::run(514, raft_as_found(Variant::Correct));
-    let second = raft::run(7124, raft_as_found(Variant::Correct));
+    let first = raft::run_as_found(514, Variant::Correct);
+    let second = raft::run_as_found(7124, Variant::Correct);
     assert_eq!(first.largest_follower_log().0, 342);
     assert_eq!(second.largest_follower_log().0, 342);
     for reports in [[&first, &second], [&second, &first]] {
@@ -3045,7 +3045,7 @@ fn a_server_that_applies_before_commit_compacts_past_its_commit_index() {
 const FOLLOWER_LOG_SEED: u64 = 1596;
 
 /// The seed that held the pin before D-212 and D-219 moved its run: 878 entries as it was
-/// found ([`raft_as_found`]), and 172 on the server as it stands, inside the bound.
+/// found ([`raft::run_as_found`]), and 172 on the server as it stands, inside the bound.
 // D-221
 const FOLLOWER_LOG_SEED_AS_FOUND: u64 = 512;
 
@@ -3085,19 +3085,12 @@ fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
         "seed {FOLLOWER_LOG_SEED_AS_FOUND} outgrows the bound again on the server as it stands: \
          run the pin there"
     );
-    for (seed, broken, correct) in [
-        (
-            FOLLOWER_LOG_SEED,
-            Variants::from(Variant::FollowerNeverCompacts),
-            Variants::default(),
-        ),
-        (
-            FOLLOWER_LOG_SEED_AS_FOUND,
-            raft_as_found(Variant::FollowerNeverCompacts),
-            raft_as_found(Variant::Correct),
-        ),
-    ] {
-        let broken = raft::run(seed, broken);
+    let runs: [(u64, fn(u64, Variant) -> raft::Report); 2] = [
+        (FOLLOWER_LOG_SEED, raft::run),
+        (FOLLOWER_LOG_SEED_AS_FOUND, raft::run_as_found),
+    ];
+    for (seed, run) in runs {
+        let broken = run(seed, Variant::FollowerNeverCompacts);
         let (longest, server) = broken.largest_follower_log();
         let violation = broken.check().expect_err(&format!(
             "seed {seed} under FollowerNeverCompacts passed every check; its \
@@ -3118,7 +3111,7 @@ fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
              {server}, past the bound's {bound}"
         );
 
-        let correct = raft::run(seed, correct);
+        let correct = run(seed, Variant::Correct);
         let (longest, server) = correct.largest_follower_log();
         assert!(
             correct.check().is_ok(),
@@ -3312,7 +3305,7 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
 ///
 /// D-215 moved the run at 1.217 s, where a read takes a round that its lease served before, and
 /// D-212 and D-219 move it too: no store is refused on it now. So the seed runs as it was found
-/// ([`raft_as_found`]), and on the server as it stands the fold is asserted quiet, for that
+/// ([`raft::run_as_found`]), and on the server as it stands the fold is asserted quiet, for that
 /// reason.
 ///
 /// Since D-231 server 2 refuses its store on it again, twice, each time for a damaged log. No
@@ -3332,7 +3325,7 @@ fn seed_21_a_refused_followers_zero_opens_no_window() {
         "seed 21 refuses a store for lost state again on the server as it stands: run the pin there"
     );
     a_refused_followers_zero_opens_no_window(
-        &raft::run(21, raft_as_found(Variant::RefusalNotDurable)),
+        &raft::run_as_found(21, Variant::RefusalNotDurable),
         2,
         293,
     );

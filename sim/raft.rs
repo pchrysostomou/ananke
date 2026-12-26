@@ -11561,6 +11561,24 @@ pub fn run(seed: u64, variants: impl Into<Variants>) -> Report {
     run_with(seed, Schedule::draw(seed), variants)
 }
 
+/// [`run`] as `seed` was found: the cores carry `variants` with
+/// [`RAFT_AS_FOUND`](crate::RAFT_AS_FOUND) on as well, and the client carries
+/// [`RANGES_AS_FOUND`](crate::RANGES_AS_FOUND). The servers of one group have no range layer, but
+/// their client is the one that drives the node's ranges, so a decision that changes that client
+/// moves the runs of one group too.
+// D-NNN
+#[must_use]
+pub fn run_as_found(seed: u64, variants: impl Into<Variants>) -> Report {
+    run_on(
+        Cluster::OneGroup,
+        seed,
+        Schedule::draw(seed),
+        crate::raft_as_found(variants),
+        NodeVariants::correct(),
+        crate::ranges_as_found(RangeVariants::correct()),
+    )
+}
+
 /// Runs the scenario for `seed` with an explicit schedule.
 // D-045: a variant is a set.
 #[must_use]
