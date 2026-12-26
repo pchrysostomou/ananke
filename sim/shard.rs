@@ -291,7 +291,7 @@ pub enum Fault {
     /// The move's operator says which node it sent the change to, and `after` that this node
     /// crashes. It is down until the arm ends, for `down` at the least. Where the operator has sent
     /// no change within half a second, nothing crashes.
-    // PROPOSED(D-243): §12, Stage D's crash of the leader.
+    // PROPOSED(D-NNN): §12, Stage D's crash of the leader.
     CrashFeeding {
         /// From the operator's word to the crash.
         after: Duration,
@@ -952,7 +952,7 @@ pub struct DriverStats {
     // D-239
     pub moves: Vec<moves::Fate>,
     /// Where the drawn move's operator sent the change when it first began it: the range's leader.
-    // PROPOSED(D-243)
+    // PROPOSED(D-NNN)
     pub sent_to: Option<SocketAddr>,
     /// Admins still asking.
     pub outstanding: u64,
@@ -1732,7 +1732,7 @@ enum Feeding {
 
 /// Goes on to `at` as [`advance_to`] does, and crashes the node that took the drawn move's change
 /// when its time has come. Says which one, if it does.
-// PROPOSED(D-243)
+// PROPOSED(D-NNN)
 fn advance_feeding(
     sim: &mut Sim,
     at: Instant,
@@ -2216,7 +2216,7 @@ fn run_watched(
                         );
                         open = None;
                     }
-                    // PROPOSED(D-243): the move's operator starts at this same instant.
+                    // PROPOSED(D-NNN): the move's operator starts at this same instant.
                     Fault::CrashFeeding { after, .. } => {
                         feeding = Some((Feeding::Waits(sim.now() + moves::SENT_WITHIN), after));
                         open = None;
@@ -6698,7 +6698,7 @@ mod tests {
             let (kind, at) = match moved.kind {
                 moves::Kind::Replace => ("plain", was.at),
                 moves::Kind::Back(_) => ("back", was.at / 3),
-                moves::Kind::AfterSplit(_) => ("split", was.at),
+                moves::Kind::AfterSplit(_) => ("split", was.at / 2),
                 // The arm goes in as the other ones do, and its move fires as it begins.
                 moves::Kind::LeaderLost => {
                     let arm = |fault: &Fault| matches!(fault, Fault::CrashFeeding { .. });

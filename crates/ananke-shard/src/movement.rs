@@ -75,7 +75,7 @@ pub struct MoveAttempt {
 
 impl MoveAttempt {
     /// The address of the range's leader, which the change was sent to.
-    // PROPOSED(D-243)
+    // PROPOSED(D-NNN)
     #[must_use]
     pub fn leader(&self) -> SocketAddr {
         self.leader

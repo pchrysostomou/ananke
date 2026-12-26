@@ -3211,9 +3211,9 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   split asked for while a move is under way needs no draw: the driver's splits meet one
   on about one seed in ten, and the leader refuses them (Q23). It appends none while the
   voters change, so no replica applies a split with a joint configuration in force
-  (D-146, D-243). On half of the seeds that draw a shape, and on a few more, the move is
+  (D-146, D-NNN). On half of the seeds that draw a shape, and on a few more, the move is
   the ordinary one (D-239): a voter of one user range gives its place to a node that has
-  none, at an instant in the faults' span. The others draw one of the three (D-243).
+  none, at an instant in the faults' span. The others draw one of the three (D-NNN).
   Such a run goes on until the move's operator has finished. Nodes 4 and 5 hold only what a
   move brought, and a move that has no end when the run is over needs a reason for that.
 - `sim/move.rs` (a), (b) and (c), with `Fault::CrashCollecting` on stream `collect-crash`,
@@ -3240,7 +3240,7 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   count that a hundred seeds leave at zero is a hole in the driver's draw, fixed there,
   not a tier raised. Splits applied as `refused` because the configuration at or below
   `s` was joint are counted and asserted zero: the leader refuses such a split before it
-  appends it (D-146 section 3, D-243).
+  appends it (D-146 section 3, D-NNN).
 - The re-add window assertion holds on every seed of `sim/shard.rs`. The first seed on
   which a leader that re-admitted a node traces, in that term, a `RaftMatchStarted` or
   `RaftProgressReset` for it carrying a collected incarnation is pinned, whether or not
