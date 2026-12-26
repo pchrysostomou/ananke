@@ -56,8 +56,7 @@
 //! which the commit-by-current-term fold reports.
 //!
 //! Every fault-model test runs a known-buggy variant beside the correct one
-//! (CLAUDE.md): each [`Variant`](ananke_raft::core::Variant) of RAFT.md §5 that
-//! this stage ships must be caught
+//! (CLAUDE.md): each [`Variant`] of RAFT.md §5 that this stage ships must be caught
 //! by one of these checks on some seed, and the correct server must pass every seed.
 //!
 //! The disk honours `fsync` here (`p_durable = 1`): a disk that acknowledges a sync
@@ -10301,8 +10300,7 @@ pub fn config_on(cluster: Cluster, seed: u64, schedule: &Schedule) -> SimConfig 
 }
 
 /// The server configuration for `id` under `variants`: the set of known bugs
-/// this server carries, which a single [`Variant`](ananke_raft::core::Variant)
-/// converts into (D-045).
+/// this server carries, which a single [`Variant`] converts into (D-045).
 // D-045: a variant is a set.
 #[must_use]
 pub fn node_config(id: u64, variants: impl Into<Variants>) -> NodeConfig {
@@ -11784,9 +11782,7 @@ pub(crate) async fn spread_on<E: Environment>(
 }
 
 /// Runs the scenario for `seed` with the schedule drawn from it, under the set
-/// of bugs `variants` — a single [`Variant`](ananke_raft::core::Variant) or a
-/// [`Variants`] of several
-/// (D-045).
+/// of bugs `variants` — a single [`Variant`] or a [`Variants`] of several (D-045).
 // D-045: a variant is a set.
 #[must_use]
 pub fn run(seed: u64, variants: impl Into<Variants>) -> Report {
