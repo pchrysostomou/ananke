@@ -92,7 +92,7 @@ use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
-use crate::round::{Cores, Unheld};
+use crate::round::{Cores, HeldFor, Unheld};
 use crate::snapshot::{self, Identity, Snapshots};
 use crate::summary::NodeSummary;
 use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord, ROOT_RANGE};
@@ -1082,7 +1082,7 @@ impl<E: Environment> ServerHost<E> {
             server: self.id.0,
             range: range.get(),
         });
-        CoreWork::Hold
+        CoreWork::Hold(HeldFor::Removal)
     }
 
     /// What this node was asked for and does not do.
@@ -1701,7 +1701,7 @@ impl<E: Environment> ServerHost<E> {
                 range: range.get(),
             },
         );
-        CoreWork::Release
+        CoreWork::Release(HeldFor::Install)
     }
 
     /// The replica a placeholder's install created (SHARD.md §5, §8; Q22): the store
@@ -2558,7 +2558,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 server: self.id.0,
                 range: range.get(),
             });
-            return CoreWork::Release;
+            return CoreWork::Release(HeldFor::Removal);
         }
         if let Local::RemovalAppended { range } = local {
             let descriptor = lock(&self.descriptors).get(range).cloned();
@@ -2621,7 +2621,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     server: self.id.0,
                     range: range.get(),
                 });
-                CoreWork::Hold
+                CoreWork::Hold(HeldFor::Install)
             }
             // The switch is durable: this is the replica it built.
             SnapAnswer::Switched {
@@ -3426,6 +3426,7 @@ impl<E: Environment> ServerApplier<E> {
             .contains(RangeVariant::SplitIgnoresHeldRightHalf);
         let right_span = cut.clone()..parent.end.clone();
         let beside = if looks && right_id != range {
+            install::SwitchOrSplit::left_first(&parent.start, &right_span.start);
             let making = self
                 .switching
                 .enter_to_make(&self.env, right_id, right_span.clone());
@@ -7378,7 +7379,8 @@ mod tests {
             );
             restored.step(Input::Applied(store.applied()));
             assert_eq!((restored.commit(), restored.applied()), (0, 1));
-            assert!(matches!(host.local_core(&proof, &restored), CoreWork::Hold));
+            let work = host.local_core(&proof, &restored);
+            assert!(matches!(work, CoreWork::Hold(HeldFor::Removal)));
             assert_eq!(
                 host.jobs
                     .count(|job| matches!(job.work, ApplyWork::Collect(_))),

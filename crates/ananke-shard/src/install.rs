@@ -814,6 +814,13 @@ fn switched_spans(
 /// name it. So `enter_to_make` waits there until `Switched`. Before D-220 the table had the
 /// whole span until then, and the overlap rule refused such an install.
 ///
+/// **Two holds are taken in the order of the ranges' start keys, the left one first**, by
+/// whichever task takes them. So two tasks that each want two ranges never wait for each other.
+/// A split holds P and then R, whose span begins above P's start, and a merge holds L and then R.
+/// Where a second hold is taken the order is asserted ([`left_first`](Self::left_first)). Nobody
+/// waits for a range's core with a hold in hand. A core is asked for in the core's own queue of
+/// inputs, and the `raft` task, which steps that queue, waits for no hold.
+///
 /// Each side asks again every `INSTALL_RETRY` (`server.rs`, a millisecond) while the
 /// other holds the range, as a non-voter's split waits out another install
 /// (`apply_removing_unless_installed`). Nothing awaits where the range is free, so a run in
@@ -831,6 +838,7 @@ fn switched_spans(
 // D-214: the right half, held by its parent's split and by an install into a placeholder.
 // D-167: and a part of it, by its collection.
 // D-220: every job of the range.
+// D-NNN: the order of two holds.
 #[derive(Debug, Default)]
 pub struct SwitchOrSplit {
     state: std::sync::Mutex<Holds>,
@@ -860,6 +868,16 @@ struct Holds {
 }
 
 impl SwitchOrSplit {
+    /// Asserts, where one that holds the range starting at `left` is about to wait for the hold of
+    /// the one starting at `right`, that the second lies to the right of the first.
+    // D-NNN: the order of two holds.
+    pub(crate) fn left_first(left: &Bytes, right: &Bytes) {
+        debug_assert!(
+            left < right,
+            "the hold of the range at {right:?} is asked for behind that of the one at {left:?}"
+        );
+    }
+
     /// Holds `range` if no one does. A placeholder's vote is given and written under this hold:
     /// the `raft` task waits for nobody, so where another has the range it stays silent.
     // D-251
@@ -8087,6 +8105,21 @@ pub(crate) mod tests {
                 deletes || (both && of == R12),
                 "{name}: check 8's install clause: {removed:?}"
             );
+        }
+    }
+
+    /// A task that holds a range asks for the hold of one to its right, and never of one to its
+    /// left or of the same again.
+    // D-NNN: the order of two holds.
+    #[test]
+    fn the_second_hold_is_of_a_range_to_the_right_of_the_first() {
+        let asks = |left: &'static str, right: &'static str| {
+            std::panic::catch_unwind(move || SwitchOrSplit::left_first(&key(left), &key(right)))
+        };
+        assert!(asks("k3", "k5").is_ok());
+        if cfg!(debug_assertions) {
+            assert!(asks("k5", "k3").is_err());
+            assert!(asks("k5", "k5").is_err());
         }
     }
 

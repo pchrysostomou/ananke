@@ -1306,7 +1306,10 @@ fn a_dropped_replica_is_collected_with_its_removal_unapplied_in_its_log() {
             );
             let proof = Local::RemovalVerified(silent(&env, &mut host));
             assert!(
-                matches!(host.local_core(&proof, &core), CoreWork::Hold),
+                matches!(
+                    host.local_core(&proof, &core),
+                    CoreWork::Hold(HeldFor::Removal)
+                ),
                 "the configuration entry at {} is unapplied",
                 commit + 1
             );
@@ -1358,7 +1361,10 @@ fn a_proof_that_its_replica_has_moved_on_from_holds_no_core() {
                 Since::AnotherIncarnation => proof.candidate.incarnation += 1,
             }
             let proof = Local::RemovalVerified(proof);
-            let holds = matches!(host.local_core(&proof, &core), CoreWork::Hold);
+            let holds = matches!(
+                host.local_core(&proof, &core),
+                CoreWork::Hold(HeldFor::Removal)
+            );
             let told = host
                 .jobs
                 .remove_first(|job| matches!(job.work, ApplyWork::Collect(_)));
@@ -1443,7 +1449,10 @@ fn a_host_collects_on_a_durable_append_under_the_variant_alone() {
             let Some(asked) = asked else { return };
 
             let core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
-            assert!(matches!(host.local_core(&asked, &core), CoreWork::Hold));
+            assert!(matches!(
+                host.local_core(&asked, &core),
+                CoreWork::Hold(HeldFor::Removal)
+            ));
             let job = host.jobs.remove_first(|_| true).expect("a job");
             let incarnation = lock(&host.stores)[&X].incarnation();
             let order = Collection::Appended {
@@ -1477,10 +1486,13 @@ fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
         };
 
         let proof = Local::RemovalVerified(silent(&env, &mut host));
-        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        assert!(matches!(
+            host.local_core(&proof, &core),
+            CoreWork::Hold(HeldFor::Removal)
+        ));
         assert!(matches!(
             host.local_core(&finished(false), &core),
-            CoreWork::Release
+            CoreWork::Release(HeldFor::Removal)
         ));
 
         let later = env.clock().now().checked_add(Duration::from_millis(1));
@@ -1489,7 +1501,10 @@ fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
         assert!(matches!(host.local_core(&proof, &core), CoreWork::Step));
 
         let proof = Local::RemovalVerified(silent(&env, &mut host));
-        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        assert!(matches!(
+            host.local_core(&proof, &core),
+            CoreWork::Hold(HeldFor::Removal)
+        ));
         let failed = Local::CollectionFinished {
             range: X,
             result: Err(std::io::Error::other("the switch failed")),
@@ -1500,7 +1515,10 @@ fn a_node_traces_where_a_collection_holds_its_core_and_where_it_lets_it_go() {
         ));
 
         let proof = Local::RemovalVerified(silent(&env, &mut host));
-        assert!(matches!(host.local_core(&proof, &core), CoreWork::Hold));
+        assert!(matches!(
+            host.local_core(&proof, &core),
+            CoreWork::Hold(HeldFor::Removal)
+        ));
         assert!(matches!(
             host.local_core(&finished(true), &core),
             CoreWork::Remove
