@@ -172,6 +172,93 @@ pub enum Command {
         /// The right half's range id; zero until the leader takes one.
         right: u64,
     },
+    /// The first entry of a merge, in the log of the range on the left, L (SHARD.md §6): R,
+    /// the range to its right, is to end and L to take its keys. The entry's index names the
+    /// attempt, and every later command of it carries that index as `begun`. As the merge's
+    /// other entries, it is for the range layer to apply. This crate reads nothing of it, and
+    /// a one-group server refuses it.
+    // D-208, D-240
+    MergeBegin {
+        /// R's range id.
+        right: u64,
+        /// R's generation as the coordinator read it.
+        right_generation: u64,
+        /// Where L ends and R begins: the encoded key, as a descriptor holds it. An L that
+        /// was split since no longer ends there.
+        boundary: Bytes,
+        /// The voters of both ranges.
+        voters: Vec<u64>,
+    },
+    /// The entry in R's log that freezes R for the attempt (SHARD.md §6).
+    // D-208, D-240
+    Subsume {
+        /// L's range id.
+        into: u64,
+        /// L's start key, encoded, by which R's leader finds L in meta.
+        into_start: Bytes,
+        /// The index of the attempt's `MergeBegin` in L's log.
+        begun: u64,
+        /// The generation that R must still have.
+        right_generation: u64,
+        /// The voters that R must still have.
+        voters: Vec<u64>,
+    },
+    /// The entry in L's log by which L takes R's keys and R ends (SHARD.md §6).
+    // D-208, D-240
+    Merge {
+        /// R's descriptor as it was frozen, encoded by the range layer
+        /// (`ananke_shard::descriptor::RangeDescriptor`).
+        right: Bytes,
+        /// The index of the attempt's `MergeBegin` in L's log.
+        begun: u64,
+        /// The index of the attempt's `Subsume` in R's log, which each node's replica of R
+        /// must have applied.
+        right_index: u64,
+    },
+    /// The entry in L's log that gives the attempt up (SHARD.md §6).
+    // D-208, D-240
+    MergeAbort {
+        /// R's range id.
+        right: u64,
+        /// The index of the attempt's `MergeBegin` in L's log.
+        begun: u64,
+    },
+    /// The entry in R's log that ends the freeze of an attempt that was given up
+    /// (SHARD.md §6).
+    // D-208, D-240
+    Unfreeze {
+        /// L's range id.
+        from: u64,
+        /// The index of the attempt's `MergeBegin` in L's log.
+        begun: u64,
+        /// The index of the attempt's `Subsume` in R's log.
+        index: u64,
+    },
+    /// An operator's request to L's leader that it merge the range to L's right into L
+    /// (SHARD.md §6, Q25). Never an entry: the leader proposes the entries above.
+    // D-208, D-240
+    RequestMerge {
+        /// The range to the right.
+        right: u64,
+    },
+    /// How a range stands in the attempt that `left` and `begun` name (SHARD.md §6). A read,
+    /// and never an entry. L's leader asks it of R, to learn whether R is frozen for the
+    /// attempt. R's leader asks it of L, or of the range that took L in, to learn whether the
+    /// attempt was given up.
+    // D-208, D-240
+    MergeStatus {
+        /// L's range id. An index names an attempt only together with it, since a range that
+        /// took L in has attempts of its own.
+        left: u64,
+        /// The index of the attempt's `MergeBegin` in L's log.
+        begun: u64,
+    },
+    /// Ask this node which replicas it holds, which of them lead and which can not vote
+    /// (SHARD.md §7, Q31). It is asked of a node and not of a range: the range on the message
+    /// is echoed and decides nothing. Never an entry. The range layer answers it from memory
+    /// with an `ananke_shard::summary::NodeSummary`, and a one-group server refuses it.
+    // D-NNN
+    NodeSummary,
 }
 
 impl Command {
@@ -194,7 +281,15 @@ impl Command {
             | Command::LookupNode { .. }
             | Command::DescribeRange
             | Command::ProbeReplica
-            | Command::MoveReplica { .. } => None,
+            | Command::MoveReplica { .. }
+            | Command::MergeBegin { .. }
+            | Command::Subsume { .. }
+            | Command::Merge { .. }
+            | Command::MergeAbort { .. }
+            | Command::Unfreeze { .. }
+            | Command::RequestMerge { .. }
+            | Command::MergeStatus { .. }
+            | Command::NodeSummary => None,
         }
     }
 
@@ -208,6 +303,24 @@ impl Command {
                 | Command::Lookup { .. }
                 | Command::LookupNode { .. }
                 | Command::DescribeRange
+                | Command::MergeStatus { .. }
+        )
+    }
+
+    /// Whether the command is one of a merge's (SHARD.md §6): its five entries, the request
+    /// that starts one and the read that asks after one.
+    // D-240
+    #[must_use]
+    pub fn is_merge(&self) -> bool {
+        matches!(
+            self,
+            Command::MergeBegin { .. }
+                | Command::Subsume { .. }
+                | Command::Merge { .. }
+                | Command::MergeAbort { .. }
+                | Command::Unfreeze { .. }
+                | Command::RequestMerge { .. }
+                | Command::MergeStatus { .. }
         )
     }
 }
@@ -304,6 +417,31 @@ fn get_bytes(rest: &mut Bytes) -> io::Result<Bytes> {
     Ok(rest.split_to(len))
 }
 
+fn get_u64(rest: &mut Bytes) -> io::Result<u64> {
+    if rest.len() < 8 {
+        return Err(bad("command torn"));
+    }
+    Ok(rest.get_u64_le())
+}
+
+fn put_ids(out: &mut BytesMut, ids: &[u64]) {
+    out.put_u32_le(u32::try_from(ids.len()).expect("id count fits u32"));
+    for id in ids {
+        out.put_u64_le(*id);
+    }
+}
+
+fn get_ids(rest: &mut Bytes) -> io::Result<Vec<u64>> {
+    if rest.len() < 4 {
+        return Err(bad("command torn"));
+    }
+    let count = rest.get_u32_le() as usize;
+    if rest.len() / 8 < count {
+        return Err(bad("command torn"));
+    }
+    Ok((0..count).map(|_| rest.get_u64_le()).collect())
+}
+
 impl Command {
     /// The command's bytes, what an entry's payload carries.
     #[must_use]
@@ -393,6 +531,63 @@ impl Command {
                 put_bytes(&mut out, key);
                 out.put_u64_le(*right);
             }
+            Command::MergeBegin {
+                right,
+                right_generation,
+                boundary,
+                voters,
+            } => {
+                out.put_u8(16);
+                out.put_u64_le(*right);
+                out.put_u64_le(*right_generation);
+                put_bytes(&mut out, boundary);
+                put_ids(&mut out, voters);
+            }
+            Command::Subsume {
+                into,
+                into_start,
+                begun,
+                right_generation,
+                voters,
+            } => {
+                out.put_u8(17);
+                out.put_u64_le(*into);
+                put_bytes(&mut out, into_start);
+                out.put_u64_le(*begun);
+                out.put_u64_le(*right_generation);
+                put_ids(&mut out, voters);
+            }
+            Command::Merge {
+                right,
+                begun,
+                right_index,
+            } => {
+                out.put_u8(18);
+                put_bytes(&mut out, right);
+                out.put_u64_le(*begun);
+                out.put_u64_le(*right_index);
+            }
+            Command::MergeAbort { right, begun } => {
+                out.put_u8(19);
+                out.put_u64_le(*right);
+                out.put_u64_le(*begun);
+            }
+            Command::Unfreeze { from, begun, index } => {
+                out.put_u8(20);
+                out.put_u64_le(*from);
+                out.put_u64_le(*begun);
+                out.put_u64_le(*index);
+            }
+            Command::RequestMerge { right } => {
+                out.put_u8(21);
+                out.put_u64_le(*right);
+            }
+            Command::MergeStatus { left, begun } => {
+                out.put_u8(22);
+                out.put_u64_le(*left);
+                out.put_u64_le(*begun);
+            }
+            Command::NodeSummary => out.put_u8(23),
         }
         out.freeze()
     }
@@ -518,6 +713,41 @@ impl Command {
                     to: bytes.get_u64_le(),
                 }
             }
+            16 => Command::MergeBegin {
+                right: get_u64(&mut bytes)?,
+                right_generation: get_u64(&mut bytes)?,
+                boundary: get_bytes(&mut bytes)?,
+                voters: get_ids(&mut bytes)?,
+            },
+            17 => Command::Subsume {
+                into: get_u64(&mut bytes)?,
+                into_start: get_bytes(&mut bytes)?,
+                begun: get_u64(&mut bytes)?,
+                right_generation: get_u64(&mut bytes)?,
+                voters: get_ids(&mut bytes)?,
+            },
+            18 => Command::Merge {
+                right: get_bytes(&mut bytes)?,
+                begun: get_u64(&mut bytes)?,
+                right_index: get_u64(&mut bytes)?,
+            },
+            19 => Command::MergeAbort {
+                right: get_u64(&mut bytes)?,
+                begun: get_u64(&mut bytes)?,
+            },
+            20 => Command::Unfreeze {
+                from: get_u64(&mut bytes)?,
+                begun: get_u64(&mut bytes)?,
+                index: get_u64(&mut bytes)?,
+            },
+            21 => Command::RequestMerge {
+                right: get_u64(&mut bytes)?,
+            },
+            22 => Command::MergeStatus {
+                left: get_u64(&mut bytes)?,
+                begun: get_u64(&mut bytes)?,
+            },
+            23 => Command::NodeSummary,
             _ => return Err(bad("command malformed")),
         };
         if !bytes.is_empty() {
@@ -574,7 +804,16 @@ pub async fn apply_command<E: Environment>(
         | Some(Command::LookupNode { .. })
         | Some(Command::DescribeRange)
         | Some(Command::ProbeReplica)
-        | Some(Command::MoveReplica { .. }) => Outcome::Done,
+        | Some(Command::NodeSummary)
+        | Some(Command::MoveReplica { .. })
+        // No server proposes a merge's command yet, so none is in a log (D-240).
+        | Some(Command::MergeBegin { .. })
+        | Some(Command::Subsume { .. })
+        | Some(Command::Merge { .. })
+        | Some(Command::MergeAbort { .. })
+        | Some(Command::Unfreeze { .. })
+        | Some(Command::RequestMerge { .. })
+        | Some(Command::MergeStatus { .. }) => Outcome::Done,
     };
     store.apply(index, batch).await?;
     Ok(outcome)
@@ -639,6 +878,7 @@ mod tests {
             Command::LookupNode { node: 4 },
             Command::DescribeRange,
             Command::ProbeReplica,
+            Command::NodeSummary,
             Command::MoveReplica {
                 generation: 7,
                 from: 2,
@@ -658,6 +898,167 @@ mod tests {
                     "{command:?} cut at {cut}"
                 );
             }
+        }
+    }
+
+    /// Every command of a merge beside its bytes, written out by hand: a tag from 16 to 22 in
+    /// D-208's order, then the fields in the order of the type, integers little-endian, keys
+    /// and voters after their count.
+    // D-240
+    fn merge_commands() -> [(Command, &'static [u8]); 7] {
+        [
+            (
+                Command::MergeBegin {
+                    right: 3,
+                    right_generation: 0x0102,
+                    boundary: Bytes::from_static(b"kk"),
+                    voters: vec![1, 2],
+                },
+                b"\x10\
+                \x03\0\0\0\0\0\0\0\
+                \x02\x01\0\0\0\0\0\0\
+                \x02\0\0\0kk\
+                \x02\0\0\0\
+                \x01\0\0\0\0\0\0\0\
+                \x02\0\0\0\0\0\0\0",
+            ),
+            (
+                Command::Subsume {
+                    into: 2,
+                    into_start: Bytes::from_static(b"a"),
+                    begun: 40,
+                    right_generation: 6,
+                    voters: vec![1],
+                },
+                b"\x11\
+                \x02\0\0\0\0\0\0\0\
+                \x01\0\0\0a\
+                \x28\0\0\0\0\0\0\0\
+                \x06\0\0\0\0\0\0\0\
+                \x01\0\0\0\
+                \x01\0\0\0\0\0\0\0",
+            ),
+            (
+                Command::Merge {
+                    right: Bytes::from_static(b"d"),
+                    begun: 40,
+                    right_index: 17,
+                },
+                b"\x12\
+                \x01\0\0\0d\
+                \x28\0\0\0\0\0\0\0\
+                \x11\0\0\0\0\0\0\0",
+            ),
+            (
+                Command::MergeAbort {
+                    right: 3,
+                    begun: 40,
+                },
+                b"\x13\
+                \x03\0\0\0\0\0\0\0\
+                \x28\0\0\0\0\0\0\0",
+            ),
+            (
+                Command::Unfreeze {
+                    from: 2,
+                    begun: 40,
+                    index: 17,
+                },
+                b"\x14\
+                \x02\0\0\0\0\0\0\0\
+                \x28\0\0\0\0\0\0\0\
+                \x11\0\0\0\0\0\0\0",
+            ),
+            (
+                Command::RequestMerge { right: 3 },
+                b"\x15\
+                \x03\0\0\0\0\0\0\0",
+            ),
+            (
+                Command::MergeStatus { left: 2, begun: 40 },
+                b"\x16\
+                \x02\0\0\0\0\0\0\0\
+                \x28\0\0\0\0\0\0\0",
+            ),
+        ]
+    }
+
+    /// The commands of a merge have the tags and the bytes that D-208 and D-240 give them. Cut
+    /// short anywhere or with a byte after the last, none of them parses. A count of voters
+    /// that the bytes do not hold is refused before anything is read or reserved for it.
+    // D-240
+    #[test]
+    fn a_merges_commands_have_their_tags_and_bytes_and_torn_ones_are_refused() {
+        for (command, bytes) in merge_commands() {
+            assert_eq!(command.encode(), bytes, "{command:?}");
+            let whole = Bytes::from_static(bytes);
+            assert_eq!(Command::decode(whole.clone()).unwrap(), command);
+            for cut in 0..whole.len() {
+                assert!(
+                    Command::decode(whole.slice(..cut)).is_err(),
+                    "{command:?} cut at {cut}"
+                );
+            }
+            let longer = [bytes, b"\0"].concat();
+            assert!(
+                Command::decode(Bytes::from(longer)).is_err(),
+                "{command:?} with a byte after it"
+            );
+        }
+        let without_voters = Command::MergeBegin {
+            right: 3,
+            right_generation: 6,
+            boundary: Bytes::new(),
+            voters: Vec::new(),
+        }
+        .encode();
+        let mut counted = without_voters.to_vec();
+        let count = counted.len() - 4;
+        counted[count..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Command::decode(Bytes::from(counted)).is_err());
+        assert!(Command::decode(without_voters).is_ok());
+    }
+
+    /// The question what a node holds is one byte, tag 23, and with a byte after it it is none.
+    /// It is no read of a range, since no leader answers it, and no part of a merge.
+    // D-NNN
+    #[test]
+    fn a_nodes_summary_is_asked_with_one_byte() {
+        let asked = Command::NodeSummary;
+        assert_eq!(asked.encode(), &b"\x17"[..]);
+        assert_eq!(Command::decode(asked.encode()).unwrap(), asked);
+        assert!(Command::decode(Bytes::from_static(b"\x17\0")).is_err());
+        assert_eq!(asked.key(), None);
+        assert!(!asked.is_read() && !asked.is_merge());
+    }
+
+    /// The merge's commands and no others are a merge's. They touch no key, and one of them is
+    /// a read.
+    // D-240
+    #[test]
+    fn a_merges_commands_touch_no_key_and_only_its_status_is_a_read() {
+        for (command, _) in merge_commands() {
+            assert!(command.is_merge(), "{command:?}");
+            assert_eq!(command.key(), None, "{command:?}");
+            assert_eq!(
+                command.is_read(),
+                matches!(command, Command::MergeStatus { .. }),
+                "{command:?}"
+            );
+        }
+        for command in [
+            Command::Put {
+                key: Bytes::from_static(b"k"),
+                value: Bytes::from_static(b"v"),
+            },
+            Command::Split {
+                key: Bytes::from_static(b"k"),
+                right: 3,
+            },
+            Command::Change { voters: vec![1] },
+            Command::DescribeRange,
+        ] {
+            assert!(!command.is_merge(), "{command:?}");
         }
     }
 }
