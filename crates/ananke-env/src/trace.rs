@@ -720,6 +720,33 @@ pub enum TraceEvent {
         /// The follower asked to lead.
         to: u64,
     },
+    /// A Raft leader began to hand over (thesis §3.10): an operator asked for it. From here on
+    /// it takes no new write and no change of voters. This ends with its office, or with
+    /// [`TraceEvent::RaftHandOverEnded`].
+    // D-NNN: a leader takes no new write while it hands over.
+    RaftHandOver {
+        /// The leader.
+        server: u64,
+        /// The range the replica is of (SHARD.md §8). Today a server holds one
+        /// group and every replica event carries its id.
+        // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
+        range: u64,
+        /// The follower asked to lead.
+        to: u64,
+    },
+    /// A Raft leader stopped handing over and was not replaced: one minimum election timeout
+    /// has passed by its own ticks. It takes writes again.
+    // D-NNN: a leader takes no new write while it hands over.
+    RaftHandOverEnded {
+        /// The leader.
+        server: u64,
+        /// The range the replica is of (SHARD.md §8). Today a server holds one
+        /// group and every replica event carries its id.
+        // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
+        range: u64,
+        /// The follower asked to lead.
+        to: u64,
+    },
     /// A Raft leader stepped down for want of a majority within an election timeout
     /// (check quorum, RAFT.md §1).
     RaftQuorumLost {
