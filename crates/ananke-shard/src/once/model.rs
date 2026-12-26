@@ -34,7 +34,11 @@
 //! frozen range refuses every write, and [`Rules::frozen`] is what the client makes of that. Its
 //! next number goes to one place that does every write at once: that stands for the range that took
 //! this one in, or for this one once it is free. A range that gets back keys which it had lost by a
-//! split is not here: a request from before the split would have to be refused there.
+//! split is not here: a request from before the split would have to be refused there. Larger
+//! settings were searched once, with the same verdict: one merge with a compaction and a range given
+//! up (93,106,273 states), with two elections (47,142,879) and with four sends (7,242,324), and two
+//! tries to merge with an election (12,891,614) or with a compaction and a range given up
+//! (19,178,204).
 //!
 //! **What waits for the night.** A debug build takes about 10 µs for a state. So a change runs the
 //! searches that together have 2.9 million states, and a tier of a thousand seeds or more runs all
