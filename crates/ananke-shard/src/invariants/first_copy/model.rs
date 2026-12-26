@@ -2,13 +2,14 @@
 //!
 //! **What stands for what.** P has the voters 0, 1 and 2. Index 1 of its log is the split `s`, and
 //! index 0 is everything before it. A node has a log, an applied index, what it knows to be
-//! committed, and R or not. Node 0 leads P in term 1. A leader sends entries as long as its log
+//! committed, and R or not. Node 0 leads P in term 1, and it and node 1 have `s`, which it knows
+//! to be committed. Node 2 has not heard of it. A leader sends entries as long as its log
 //! has the one before them, and otherwise a snapshot of what it has applied. R is held by whoever
 //! applied `s`. A node that a snapshot took past `s` gets R only from another holder, once one of
 //! the others can vote for that holder (D-251). The search ends where R is on a majority, since R
 //! can commit there and every hold is over.
 //!
-//! **What is asked** in every state after somebody applied `s`: without a lost store, a majority
+//! **What is asked** in every state: without a lost store, a majority
 //! has R or can make it by its own log; with one lost store, somebody has or can.
 //!
 //! **Not in it**: messages that arrive late, a change of P's voters, the fence behind a lost store.
@@ -122,7 +123,10 @@ impl State {
             ..Node::default()
         }; 3];
         nodes[0].leads = true;
-        (nodes[0].terms[1], nodes[0].last) = (1, 1);
+        for node in &mut nodes[..2] {
+            (node.terms[1], node.last) = (1, 1);
+        }
+        nodes[0].commit = 1;
         Self { nodes, losses: 0 }
     }
 
@@ -135,9 +139,7 @@ impl State {
 
     /// Whether R can be on too few nodes for what was lost.
     fn harm(&self) -> bool {
-        let split = self.nodes.iter().any(|node| node.applied >= 1)
-            || self.losses > 0 && self.having() == 0;
-        split && self.having() < if self.losses == 0 { 2 } else { 1 }
+        self.having() < if self.losses == 0 { 2 } else { 1 }
     }
 
     /// R is on a majority, so it can commit.
