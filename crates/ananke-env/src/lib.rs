@@ -54,3 +54,10 @@ pub use trace::{
     MessageId, MetaDescriptor, MismatchAt, RangeCause, RangeRemovedCause, RangeState,
     RebalancePhase, RecoveredAs, RemovalKept, StartOver, TraceEvent, WalStop, WalStopReason,
 };
+
+/// Probe only.
+pub static STORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Probe only.
+pub fn story() -> bool {
+    STORY.load(std::sync::atomic::Ordering::Relaxed)
+}

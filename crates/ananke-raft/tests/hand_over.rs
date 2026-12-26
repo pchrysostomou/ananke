@@ -1,0 +1,222 @@
+//! A leader that hands over takes no new write (thesis §3.10, RAFT.md §1), against the core
+//! alone: from the operator's request on, for one minimum election timeout by its own ticks.
+// D-NNN: a leader takes no new write while it hands over.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ananke_env::TraceEvent;
+use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, Variant};
+use ananke_raft::message::Message;
+use ananke_raft::types::{Configuration, ServerId};
+use bytes::Bytes;
+
+/// Three servers, of which server 1 leads. The leader applies what it commits.
+struct Three {
+    servers: BTreeMap<u64, Raft>,
+    /// The servers that hear nothing and answer nothing.
+    silent: BTreeSet<u64>,
+    /// What the leader has traced of its hand-overs.
+    traced: Vec<TraceEvent>,
+    /// The servers that the leader has asked to take over. The requests are lost.
+    asked: Vec<u64>,
+    /// What every server's clock reads, in nanoseconds. It moves with the leader's ticks.
+    now: u64,
+}
+
+impl Three {
+    fn new(leader: Variant) -> Self {
+        let voters = Configuration::of(&[1, 2, 3].map(ServerId));
+        let server = |id: u64| {
+            let variant = if id == 1 { leader } else { Variant::Correct };
+            let config = RaftConfig {
+                variants: variant.into(),
+                ..RaftConfig::default()
+            };
+            (id, Raft::new(ServerId(id), voters.clone(), config, 60 + id))
+        };
+        let mut three = Self {
+            servers: [1, 2, 3].into_iter().map(server).collect(),
+            silent: BTreeSet::new(),
+            traced: Vec::new(),
+            asked: Vec::new(),
+            now: 1,
+        };
+        // The others' promises from before their start run out, and they do not stand.
+        for id in [2, 3] {
+            for _ in 0..10 {
+                let _ = three.servers.get_mut(&id).unwrap().step(Input::Tick);
+            }
+        }
+        while three.leader().role() != Role::Leader {
+            three.steps(Input::Tick);
+        }
+        // A leader has a lease once it has watched the others' clocks for a while.
+        for _ in 0..100 {
+            three.steps(Input::Tick);
+        }
+        assert!(three.writes().is_none());
+        three
+    }
+
+    fn leader(&self) -> &Raft {
+        &self.servers[&1]
+    }
+
+    /// Steps the leader with `input` and delivers every message. The server that the leader
+    /// names where it refuses.
+    fn steps(&mut self, input: Input) -> Option<Option<ServerId>> {
+        if input == Input::Tick {
+            self.now += RaftConfig::default().tick_nanos;
+        }
+        let now = self.now;
+        let mut refused = None;
+        let mut left = vec![(1, input)];
+        while !left.is_empty() {
+            let (id, input) = left.remove(0);
+            for output in self.servers.get_mut(&id).unwrap().step(input) {
+                match output {
+                    Output::Rejected { leader } => refused = Some(leader),
+                    Output::Trace(
+                        event @ (TraceEvent::RaftHandOver { .. }
+                        | TraceEvent::RaftHandOverEnded { .. }),
+                    ) => self.traced.push(event),
+                    Output::Send { to, mut message } => {
+                        // The clocks are the servers' to stamp. Without them no answer is a
+                        // promise, and there is no lease to lose.
+                        match &mut message {
+                            Message::AppendEntries { sent, .. } => *sent = now,
+                            Message::AppendEntriesResponse { local, .. } => *local = now,
+                            _ => {}
+                        }
+                        if matches!(message, Message::TimeoutNow { .. }) {
+                            self.asked.push(to.0);
+                        } else if !self.silent.contains(&to.0) && !self.silent.contains(&id) {
+                            let from = ServerId(id);
+                            left.push((to.0, Input::Message { from, message, now }));
+                        }
+                    }
+                    Output::Apply { through } if id == 1 => left.push((1, Input::Applied(through))),
+                    _ => {}
+                }
+            }
+        }
+        refused
+    }
+
+    /// Whom the leader names when it refuses a write; none where it takes it.
+    fn writes(&mut self) -> Option<Option<ServerId>> {
+        self.steps(Input::Propose(Bytes::from("w")))
+    }
+
+    fn hands_over(&mut self, to: u64) {
+        assert_eq!(self.steps(Input::Transfer(ServerId(to))), None);
+    }
+}
+
+fn begun(to: u64) -> TraceEvent {
+    TraceEvent::RaftHandOver {
+        server: 1,
+        range: ananke_raft::node::SINGLE_GROUP,
+        to,
+    }
+}
+
+fn ended(to: u64) -> TraceEvent {
+    TraceEvent::RaftHandOverEnded {
+        server: 1,
+        range: ananke_raft::node::SINGLE_GROUP,
+        to,
+    }
+}
+
+/// The time is one minimum election timeout, whether the other server is still behind or has
+/// been asked and is not elected. The leader's log is at rest in it, and it names the other one.
+/// After it the leader takes writes again, does not hand over any more, and has no lease where
+/// it had asked.
+#[test]
+fn a_leader_takes_no_write_from_the_request_on_for_one_election_timeout() {
+    for behind in [true, false] {
+        let mut three = Three::new(Variant::Correct);
+        assert_ne!(three.leader().lease_end(), 0, "a lease that can be lost");
+        if behind {
+            three.silent.insert(3);
+            assert_eq!(three.writes(), None);
+        }
+        three.hands_over(3);
+        let last = three.leader().last_index();
+        for tick in 0..10 {
+            let named = Some(Some(ServerId(3)));
+            assert_eq!(three.writes(), named, "tick {tick}");
+            let voters = [1, 2].map(ServerId).to_vec();
+            assert_eq!(three.steps(Input::Change(voters)), named, "tick {tick}");
+            assert_eq!(three.leader().last_index(), last);
+            assert_eq!(three.traced, [begun(3)]);
+            three.steps(Input::Tick);
+        }
+        assert_eq!(three.traced, [begun(3), ended(3)]);
+        assert_eq!(three.writes(), None);
+        three.silent.clear();
+        for _ in 0..4 {
+            three.steps(Input::Tick);
+        }
+        let all = three.leader().last_index();
+        assert_eq!((last + 1, all), (all, three.servers[&3].last_index()));
+        let asked: &[u64] = if behind { &[] } else { &[3] };
+        assert_eq!(three.asked, asked);
+        assert_eq!(three.leader().lease_end() == 0, !behind);
+    }
+}
+
+/// The core as built before D-NNN takes the write and the change, and traces neither moment.
+#[test]
+fn a_leader_as_built_takes_writes_while_it_hands_over() {
+    let mut three = Three::new(Variant::WritesDuringAHandOver);
+    three.hands_over(3);
+    assert_eq!(three.writes(), None);
+    let voters = [1, 2].map(ServerId).to_vec();
+    assert_eq!(three.steps(Input::Change(voters)), None);
+    assert_eq!((three.asked, three.traced), (vec![3], vec![]));
+}
+
+/// A request that comes twice does not hold the writes back for longer. A request for another
+/// server is a hand-over of its own.
+#[test]
+fn a_request_that_comes_twice_does_not_lengthen_a_hand_over() {
+    let mut three = Three::new(Variant::Correct);
+    for (second, more) in [(3, 5), (2, 10)] {
+        three.traced.clear();
+        three.hands_over(3);
+        for _ in 0..5 {
+            three.steps(Input::Tick);
+        }
+        three.hands_over(second);
+        for _ in 0..more {
+            assert_eq!(three.writes(), Some(Some(ServerId(second))));
+            three.steps(Input::Tick);
+        }
+        assert_eq!(three.writes(), None);
+        assert_eq!(three.traced.last(), Some(&ended(second)));
+    }
+}
+
+/// The new configuration after the joint one is the leader's own entry. It goes in when the
+/// joint one commits, also while the leader hands over.
+#[test]
+fn the_leaders_own_entries_go_on_while_it_hands_over() {
+    let mut three = Three::new(Variant::Correct);
+    three.silent = [2, 3].into();
+    assert_eq!(
+        three.steps(Input::Change([1, 2].map(ServerId).to_vec())),
+        None
+    );
+    assert!(three.leader().membership().new_voters.is_some(), "joint");
+    let joint = three.leader().last_index();
+    three.hands_over(2);
+    three.silent.clear();
+    for _ in 0..4 {
+        three.steps(Input::Tick);
+    }
+    assert_eq!(three.leader().last_index(), joint + 1);
+    assert!(three.leader().membership().new_voters.is_none(), "new");
+    assert_eq!(three.writes(), Some(Some(ServerId(2))));
+}

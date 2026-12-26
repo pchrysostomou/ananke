@@ -158,6 +158,24 @@ impl State {
                 if received.instant() > decided),
             "a message received after the step that took it: {event:?} decided at {decided:?}"
         );
+        if crate::story() {
+            use crate::TraceEvent as E;
+            if matches!(
+                event,
+                E::RaftLeader { .. }
+                    | E::RaftSnapshot { .. }
+                    | E::RaftCompacted { .. }
+                    | E::RaftSnapshotStreams { .. }
+                    | E::RaftSnapshotStartOver { .. }
+                    | E::RaftSnapshotReused { .. }
+                    | E::RaftRecovered { .. }
+                    | E::RaftHandOver { .. }
+                    | E::RaftHandOverEnded { .. }
+                    | E::RaftConfig { .. }
+            ) {
+                println!("T {:?} {event:?}", self.now);
+            }
+        }
         self.trace.push(TraceRecord {
             at: self.now,
             decided: decided.min(self.now),
