@@ -22,9 +22,14 @@ use ananke_shard::summary::{NodeSummary, ReplicaSummary};
 use super::super::{INCOMING, id};
 use crate::raft::server_addr;
 
-/// How long after the event that makes a replica the node may still not name it: it is named once
-/// its core is there. Asked every millisecond on 20 seeds, a node lacked it for up to 1.66 ms.
+/// How long after the event that makes the right half of a split the node may still not name it:
+/// it is named once its core is there. Asked every millisecond on 20 seeds, a node lacked it for
+/// up to 1.66 ms.
 const MAKES: Duration = Duration::from_micros(2_400);
+/// The same for a replica that an install makes. The node reads the whole range back and opens its
+/// store before the core is there. Asked every millisecond on 200 seeds, a node first named one 18
+/// to 79 ms after the event. A larger range takes longer.
+const INSTALLS: Duration = Duration::from_millis(118);
 /// How long after the event of its removal the node may still name a replica, as it was: the event
 /// is traced at the deletion's switch, and the node's tables are changed when the engine has
 /// ended it. Asked every millisecond on 20 seeds, a node named it for up to 4.98 ms.
@@ -136,8 +141,9 @@ enum Fact<'a> {
 pub(super) struct Replica {
     /// Whether the node holds it.
     held: bool,
-    /// When it was made, by a split or an install.
-    made: Option<Instant>,
+    /// When it was made, by a split or an install, and for how long from then on the node may still
+    /// not name it.
+    made: Option<(Instant, Duration)>,
     /// Whether the node has a placeholder for its range, and no replica.
     pub(super) placeholder: bool,
     /// When it left the node.
@@ -190,10 +196,15 @@ impl Replica {
             } => {
                 self.live = true;
                 self.placeholder = false;
-                self.made = Some(at);
                 self.voters.clone_from(voters);
+                // A replica of the cluster's first start is held once its core is there.
+                self.held |= *cause != RangeCause::Bootstrap;
+                let within = match cause {
+                    RangeCause::Snapshot => INSTALLS,
+                    _ => MAKES,
+                };
+                self.made = Some((at, within));
                 if *cause == RangeCause::Split {
-                    self.held = true;
                     self.term = *floor_term;
                 }
             }
@@ -253,16 +264,16 @@ impl Replica {
     }
 
     /// Whether `said` is what the node should say of it at `at`. While a request to hand over is in
-    /// the node, either word is right. So it is for [`MAKES`] and for [`LEAVES`].
+    /// the node, either word is right. So it is for [`MAKES`], [`INSTALLS`] and [`LEAVES`].
     fn agrees(&self, range: u64, said: Option<ReplicaSummary>, at: Instant) -> bool {
-        let just = |since: Option<Instant>, within| {
-            since.is_some_and(|since| at.duration_since(since) <= within)
+        let just = |since: Option<(Instant, Duration)>| {
+            since.is_some_and(|(since, within)| at.duration_since(since) <= within)
         };
         if self.held && said.is_none() {
-            return just(self.made, MAKES);
+            return just(self.made);
         }
         if self.gone() && said == Some(self.named(range)) {
-            return just(self.left, LEAVES);
+            return just(self.left.map(|left| (left, LEAVES)));
         }
         let word = self.word(range);
         let took = word.map(|word| ReplicaSummary {
@@ -294,7 +305,7 @@ impl Replica {
             }
             (Some(_), None) => format!(
                 "does not name range {range}, which it has had for {:?}",
-                self.made.map(|made| at.duration_since(made))
+                self.made.map(|(made, _)| at.duration_since(made))
             ),
             (None, _) if self.placeholder => {
                 format!("names range {range}, for which it has a placeholder alone")

@@ -47183,14 +47183,16 @@ know.
 answer beside the trace. Each replica, its term and its flags have to be what the trace says at one instant between the
 question's coming and the answer's going. X splits and moves, range 0's leader hands over to a voter that is behind,
 node 3 loses its engine and starts twice on the one it built, and a leader restarts. All 11 540 answers agree, and so does
-the view that is made of the last ones. Asked every millisecond, 1 153 064 answers agree, with two windows that the design has: a
-removed replica is still named for up to 4.98 ms after `RangeRemoved`, while the engine ends the deletion, and a new one is
-not named for up to 1.66 ms after `RangeCreated`, until its core is there. Whoever asks should know three things more.
+the view that is made of the last ones. Asked every millisecond, 1 153 064 answers agree, with three windows that the design has: a
+removed replica is still named for up to 4.98 ms after `RangeRemoved`, while the engine ends the deletion, and the right half
+of a split is not named for up to 1.66 ms after `RangeCreated`, until its core is there. A replica that an install makes is
+not named until the node has read it back and opened its store. That took up to 79 ms on 200 seeds, and takes longer for a
+larger range. Whoever asks should know three things more.
 
 - A node that starts answers once it has opened its stores: a question waited up to 459 ms for that, with this run's disk. It
   waits for no peer. Node 3, cut off from every server as its start ends, answers each question at the instant it comes.
-- A replica that has restarted says "under change" until its leader tells it of a commit. At a start it knows of no commit
-  but its snapshot's.
+- A replica that restarts with a change of voters in its log past its snapshot says "under change" until its leader tells it
+  of a commit. At a start it knows of no commit but its snapshot's.
 - "Live" is off in no answer. A replica has its descriptor before its core, by an install and by a re-seed too, and only a
   merge makes a descriptor that is not live. The run asserts it, so the first merge in the run turns it red, as it should.
 

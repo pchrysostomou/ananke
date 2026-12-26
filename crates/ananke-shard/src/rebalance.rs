@@ -533,6 +533,7 @@ mod tests {
             described(5, &on_123),
             described(6, &[N1, N2, N5]),
             described(7, &on_123),
+            described(9, &on_123),
         ];
         let follows = |range, term| ReplicaSummary {
             range: RangeId(range),
@@ -559,7 +560,8 @@ mod tests {
         // the range is changing goes with it. Range 3 changes, and node 4 has the learner. Range 4
         // is frozen as its leader has it. Range 5 is led by a node that meta does not name.
         // Range 6 is handing over. Of range 7 nobody says that he leads it. A follower that is
-        // behind says that it changes. Meta does not have range 8. Node 6 is not registered.
+        // behind says that it changes. Meta does not have range 8. Range 9 is range 2 the other way
+        // round: the later term is on the lower node. Node 6 is not registered.
         let answers = [
             (
                 N1,
@@ -575,6 +577,7 @@ mod tests {
                         },
                         changing(follows(7, 9)),
                         leads(8, 1),
+                        leads(9, 5),
                     ],
                 ),
             ),
@@ -589,6 +592,7 @@ mod tests {
                             live: false,
                             ..leads(4, 6)
                         },
+                        changing(leads(9, 4)),
                     ],
                 ),
             ),
@@ -651,6 +655,7 @@ mod tests {
                     pending(Pending::HandOver, range(&[N1, N2, N5], &[], Some(N1))),
                 ),
                 (RangeId(7), range(&on_123, &[], None)),
+                (RangeId(9), range(&on_123, &[], Some(N1))),
             ]
             .into(),
         };
