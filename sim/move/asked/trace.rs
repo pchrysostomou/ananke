@@ -357,6 +357,8 @@ fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftConfig { range, .. }
         | TraceEvent::RaftCommit { range, .. }
         | TraceEvent::RaftSnapshot { range, .. }
+        | TraceEvent::RaftHandOver { range, .. }
+        | TraceEvent::RaftHandOverEnded { range, .. }
         | TraceEvent::RaftTransfer { range, .. } => Some(*range),
         _ => None,
     }
@@ -425,6 +427,8 @@ impl Words {
                         | TraceEvent::RaftChangeGivenUp { .. }
                         | TraceEvent::RaftConfig { .. }
                         | TraceEvent::RaftCommit { .. }
+                        | TraceEvent::RaftHandOver { .. }
+                        | TraceEvent::RaftHandOverEnded { .. }
                         | TraceEvent::RaftTransfer { .. } => record.decided,
                         _ => record.at,
                     };
