@@ -3308,19 +3308,40 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
 /// log a crash damaged. So the reason is #200's again, and it is asserted for all three: a store's
 /// refusal alone makes a follower that cannot vote, and a leader needs two of them to be left
 /// unable to confirm a read.
+///
+/// **D-249, D-250 and D-251 bring seed 128 back to two**, node 1's and then node 3's, which led.
+/// Node 2 alone can vote after that, so no range elects a leader again, and there is none to be left
+/// so. That is asserted for this seed (D-252).
 // PROPOSED(D-127): no store refused on any of the three.
 // D-221: one on seed 643, and one leaves no leader so.
+// D-252: two on seed 128, and no leader after the second.
 #[test]
 fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
     for seed in [128, 643, 986] {
         let report = pinned(seed);
         report.check().unwrap();
+        // D-252: two on seed 128, and nobody is elected to lead after the second.
+        let refused: Vec<u64> = report.refusals().iter().map(|refusal| refusal.0).collect();
         assert!(
-            report.refusals().len() < 2,
+            refused.len() < 2 || (seed, refused.as_slice()) == (128, &[1, 3]),
             "seed {seed} has two stores refused, which can leave a leader with no follower that \
-             can vote: {:?}",
-            report.refusals()
+             can vote: {refused:?}"
         );
+        let second = report
+            .records()
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| matches!(record.event, TraceEvent::RaftRefused { .. }))
+            .nth(1);
+        if let Some((second, _)) = second {
+            assert!(
+                !report.records()[second..]
+                    .iter()
+                    .any(|record| matches!(record.event, TraceEvent::RaftLeader { .. })),
+                "seed {seed} elects a leader with two stores refused, which can leave it with no \
+                 follower that can vote"
+            );
+        }
         assert!(
             !leaves_a_read_no_round_can_confirm(&report),
             "seed {seed} reaches a read no round can confirm again: pin it on its mechanism"
@@ -4244,8 +4265,8 @@ fn caught_by_its_vote(report: &shard::Report, node: u64, range: u64) {
 /// rules send elsewhere (D-249), and the store refused there is node 4's, which makes no right half
 /// afterwards. It runs as it was found too ([`before_d249`]), and that it makes none on node 1 as
 /// things stand is asserted. On seed 313 node 3 makes three quarantined right halves again, by
-/// other splits, and does not crash after them, so nothing is restated: no node restarts with such
-/// a half, which is asserted. The lowest of the first thousand with the whole mechanism now is
+/// other splits, and does not crash once they have stated it. That no node crashes so and starts
+/// again is asserted of both. The lowest of the first thousand with the whole mechanism now is
 /// 491, node 1's right half 4 of range 2, and 592 has it too (D-252).
 // D-130
 // PROPOSED(D-127): re-pinned from seed 2097, whose schedule D-127 moved.
@@ -4270,7 +4291,7 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
         assert_eq!(
             restarted(&now),
             BTreeSet::new(),
-            "seed {seed} restarts a node with a quarantined right half that a split made there: \
+            "seed {seed} crashes and restarts a node whose split made a quarantined right half: \
              run the pin there (CLAUDE.md)"
         );
     }
@@ -4278,29 +4299,35 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
     a_restart_restates_a_quarantine_taken_at_a_split(491, as_it_stands(), 1, (2, 4, 109));
 }
 
-/// The nodes that crashed after one of the splits of `made` ([`right_halves_made_quarantined`]) had
-/// made its right half there, and started again.
+/// The nodes that a split made a quarantined right half on ([`right_halves_made_quarantined`]) which
+/// stated it, and that crashed after that and started again.
 // D-252
 fn nodes_restarted_with_a_quarantined_right_half(
     report: &shard::Report,
     made: &[(u64, (u64, u64, u64))],
 ) -> BTreeSet<u64> {
-    let mut held: BTreeSet<u64> = BTreeSet::new();
+    let mut stated: BTreeSet<u64> = BTreeSet::new();
+    let mut crashed: BTreeSet<u64> = BTreeSet::new();
     let mut restarted: BTreeSet<u64> = BTreeSet::new();
     for record in report.records() {
         match record.event {
-            TraceEvent::RangeCreated {
+            TraceEvent::RaftRecovered {
+                server,
                 range,
-                cause: RangeCause::Split,
-                parent: Some(parent),
-                floor_index,
+                applied,
+                state: RecoveredAs::Quarantined,
                 ..
-            } => held.extend(
-                node_of(record)
-                    .filter(|node| made.contains(&(*node, (parent, range, floor_index)))),
-            ),
-            TraceEvent::NodeRestarted { node: back } => {
-                restarted.extend(held.get(&u64::from(back.get())));
+            } if made.iter().any(|(node, (_, right, split))| {
+                (*node, *right, *split) == (server, range, applied)
+            }) =>
+            {
+                stated.insert(server);
+            }
+            TraceEvent::NodeCrashed { node } => {
+                crashed.extend(stated.get(&u64::from(node.get())));
+            }
+            TraceEvent::NodeRestarted { node } => {
+                restarted.extend(crashed.get(&u64::from(node.get())));
             }
             _ => {}
         }
