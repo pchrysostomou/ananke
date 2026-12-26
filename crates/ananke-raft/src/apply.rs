@@ -391,6 +391,7 @@ impl SplitRefusal {
             SplitRefusal::ConfigurationChanging => "configuration-changing",
             SplitRefusal::NoRangeId => "no-range-id",
             SplitRefusal::SystemRange => "system-range",
+            SplitRefusal::NoMergeWait => "no-merge-wait",
         }
     }
 }
