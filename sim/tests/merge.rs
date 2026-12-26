@@ -7,6 +7,7 @@ use std::time::Duration;
 use ananke_sim::merge::crash::{Entry, Moment, crash_at};
 use ananke_sim::merge::fed::fed;
 use ananke_sim::merge::told::asked_as_it_aborts;
+use ananke_sim::merge::window::asked_in_the_window;
 use ananke_sim::merge::{LEFT, RIGHT, Report, doubled_write, frozen_and_freed_twice};
 use ananke_sim::{seeds, sweep};
 
@@ -336,4 +337,57 @@ fn a_replica_that_a_snapshot_brings_into_a_merge_refuses_a_change_and_takes_the_
 #[test]
 fn a_replica_that_a_snapshot_brings_into_a_freeze_refuses_clients_and_takes_the_unfreeze() {
     a_snapshot_over(Entry::Freeze);
+}
+
+/// A change of voters is asked for between the proposal of `entry` and its apply, on every seed.
+fn a_change_in_the_window(entry: Entry) {
+    let seeds = seeds();
+    let shown = sweep(seeds, |seed| {
+        let asked = asked_in_the_window(seed, entry);
+        let run = &asked.run;
+        run.check()?;
+        let freezes: Vec<_> = run.merges().freezes().copied().collect();
+        if !matches!(freezes[..], [freeze] if freeze.ended.is_some()) {
+            return Err(format!(
+                "seed {seed}: not one freeze that ended: {freezes:?}"
+            ));
+        }
+        let serves = [LEFT, RIGHT].map(|range| run.serves_after(range, asked.since));
+        let [Some(left), Some(right)] = serves else {
+            return Err(format!(
+                "seed {seed}: the ranges served {serves:?} in the end"
+            ));
+        };
+        Ok([left, right])
+    });
+    let failed: Vec<&String> = shown.iter().filter_map(|one| one.as_ref().err()).collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {seeds} seeds:\n{}",
+        failed.len(),
+        failed
+            .iter()
+            .map(|why| format!("{why}\n"))
+            .collect::<String>()
+    );
+    let serves = [0, 1].map(|range| shown.iter().flatten().map(|one| one[range]).max());
+    println!(
+        "{seeds} seeds, a change in the window of {entry:?}: the ranges served {serves:?} in the end"
+    );
+}
+
+/// **L's leader takes no change of voters from its proposal of `MergeBegin` on** (SHARD.md §6), though
+/// L is live until the entry applies. The refusal carries that descriptor. The operator that asks
+/// again after the attempt has ended gets the change done.
+#[test]
+fn a_change_of_ls_voters_is_refused_from_the_proposal_of_the_merge_on() {
+    a_change_in_the_window(Entry::Begin);
+}
+
+/// **A change of voters that R's leader took before the freeze applied does not end the freeze**
+/// (SHARD.md §6). R stays frozen under its new voters, its leader names them to the coordinator, and
+/// R serves again once the attempt is given up and R is freed.
+#[test]
+fn a_change_of_rs_voters_that_was_taken_before_the_freeze_leaves_r_frozen() {
+    a_change_in_the_window(Entry::Freeze);
 }

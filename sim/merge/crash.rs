@@ -38,7 +38,7 @@ pub enum Entry {
 }
 
 impl Entry {
-    const ALL: [Self; 4] = [Self::Begin, Self::Freeze, Self::Abort, Self::Unfreeze];
+    pub(super) const ALL: [Self; 4] = [Self::Begin, Self::Freeze, Self::Abort, Self::Unfreeze];
 
     /// The range whose log holds it.
     #[must_use]
@@ -167,7 +167,7 @@ struct Found {
 
 impl Attempt {
     /// The attempt on a pair with clients at work.
-    fn up_to(seed: u64, entry: Entry) -> Self {
+    pub(super) fn up_to(seed: u64, entry: Entry) -> Self {
         let mut pair = Pair::new(seed);
         pair.run_for(Duration::from_millis(300));
         Self::on(pair, entry)

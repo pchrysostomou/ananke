@@ -7,8 +7,9 @@
 //! only once the trace shows that the one before took effect on every replica. The network loses,
 //! repeats and delays messages, so the driver proposes an entry again until then. It also sends
 //! entries again that have taken effect, and asks for changes of voters that a merge forbids.
-//! In [`crash`] a node crashes at one of the entries, and in [`fed`] a snapshot brings a replica the
-//! state that one of them left.
+//! In [`crash`] a node crashes at one of the entries, in [`fed`] a snapshot brings a replica the
+//! state that one of them left, and in [`window`] a change of voters is asked for before one of them
+//! applies.
 // D-NNN
 
 use std::time::Duration;
@@ -36,6 +37,7 @@ use crate::split::watch;
 pub mod crash;
 pub mod fed;
 pub mod told;
+pub mod window;
 
 /// The range that would take its neighbour in.
 pub const LEFT: u64 = FIRST_RANGE;
@@ -296,17 +298,32 @@ impl Pair {
         command: &Command,
         shown: impl Fn(&TraceEvent) -> Option<T>,
     ) -> T {
+        let every: Vec<u64> = (1..=NODES).collect();
+        self.takes_effect_on(&every, range, command, shown)
+    }
+
+    /// As [`takes_effect`](Self::takes_effect), with a record of each of `servers`.
+    fn takes_effect_on<T>(
+        &mut self,
+        servers: &[u64],
+        range: u64,
+        command: &Command,
+        shown: impl Fn(&TraceEvent) -> Option<T>,
+    ) -> T {
+        let on = |server: &u64| self.cluster.node(*server).0;
+        let on: Vec<NodeId> = servers.iter().map(on).collect();
         let from = self.cluster.sim.trace_len();
         let limit = self.cluster.sim.now() + STEP;
         while self.cluster.sim.now() < limit {
             self.send(range, command.clone());
             let mut nodes = Vec::new();
             let found = watch(&mut self.cluster.sim, from, AGAIN, SLICE, |record| {
+                let node = record.node.filter(|node| on.contains(node))?;
                 let found = shown(&record.event)?;
-                if !nodes.contains(&record.node) {
-                    nodes.push(record.node);
+                if !nodes.contains(&node) {
+                    nodes.push(node);
                 }
-                (nodes.len() == self.cluster.nodes.len()).then_some(found)
+                (nodes.len() == on.len()).then_some(found)
             });
             if let Some(found) = found {
                 self.proposed.push((range, command.clone()));
@@ -314,7 +331,7 @@ impl Pair {
             }
         }
         self.give_up(&format!(
-            "{command:?} did not take effect on every node within {STEP:?}"
+            "{command:?} did not take effect on every node of {servers:?} within {STEP:?}"
         ))
     }
 }
