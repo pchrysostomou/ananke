@@ -175,10 +175,10 @@ pub fn attempt(seed: u64, shape: Shape) -> Report {
         Shape::LateBegin => {
             pair.repeats(LEFT, &begin, from, |record| begins(record).map(|_| ()));
             pair.until(from, "the end of the late attempt", |record| {
-                let ends = |of: &TraceEvent| {
-                    matches!(of, TraceEvent::RangeMergeAborted { range: LEFT, .. })
-                };
-                ends(&record.event).then_some(())
+                // A node that lags can still apply the first attempt's abort here.
+                let late = matches!(&record.event, TraceEvent::RangeMergeAborted { range: LEFT, begun: of, .. }
+                    if *of != begun);
+                late.then_some(())
             });
         }
         Shape::LateSubsume => {
