@@ -3,8 +3,9 @@
 //! [`step`] takes a [`View`] of the cluster and says which moves and which leader transfers
 //! begin now. It keeps nothing between two calls, reads no clock and draws nothing, so one
 //! view has one answer. [`View::of`] makes a view of meta's records and of what the nodes
-//! answer. The task that asks for these and carries the policy's answer out is a later
-//! slice's, and nothing calls this module yet.
+//! answer. The rebalancer's task on the node that leads range 0 asks for these every round, and
+//! asks the ranges' leaders for the hand-overs that the policy names. It begins no move yet: it
+//! gives the policy no move slot (D-256).
 //!
 //! A step counts what is under way as done. It fills the free move slots in this order: ranges
 //! with two quarantined replicas, ranges with one, nodes that are to go, and then replicas from
@@ -42,16 +43,19 @@ pub struct NodeView {
     /// there.
     pub reseeded: bool,
     /// Whether it did not say what it holds. What it leads, what is left on it and whether its
-    /// store was rebuilt are not known then. [`step`] does not look at this yet: the slice that
-    /// asks the nodes will take such a node for no place to move to or from.
+    /// store was rebuilt are not known then. Nothing goes to such a node, no leader is handed to
+    /// it, and nothing is evened out with it. Only a node that is to go is still emptied while
+    /// it is silent, since it may be down for good.
     // D-246
+    // D-256: the policy leaves a silent node alone.
     pub silent: bool,
 }
 
 impl NodeView {
     /// Whether replicas and leaders may go to this node. Loads are evened out over these.
+    // D-256: nothing goes to a silent node.
     const fn usable(self) -> bool {
-        !self.draining && !self.reseeded
+        !self.draining && !self.reseeded && !self.silent
     }
 }
 
@@ -124,8 +128,9 @@ impl View {
     /// - A range that meta does not have, as the right half of a split has none at first, is not in
     ///   the view.
     ///
-    /// All of it can be old. What is asked of a leader on the strength of it names the generation
-    /// that it was decided at, and the leader looks again (D-163).
+    /// All of it can be old. A move that is asked of a leader on the strength of it names the
+    /// generation that it was decided at, and the leader looks again (D-163). For a hand-over nobody
+    /// compares the generation: the leader looks whether it leads and whether the other node votes.
     // D-246
     #[must_use]
     pub fn of(
@@ -399,12 +404,13 @@ impl<'a> Plan<'a> {
     }
 
     /// Who leads `range` once `from`, which leads it now, has handed over: the voter that leads the
-    /// fewest. A quarantined one cannot lead, and one on a node that is to go comes last.
+    /// fewest. A quarantined one cannot lead, one on a silent node might not, and one on a node
+    /// that is to go comes last.
     fn heir(&self, range: &RangeView, from: ServerId) -> Option<ServerId> {
         let others = range.voters.iter().filter(|voter| **voter != from);
         others
             .filter_map(|voter| Some((*voter, self.view.nodes.get(voter)?)))
-            .filter(|(_, node)| !node.reseeded)
+            .filter(|(_, node)| !node.reseeded && !node.silent)
             .min_by_key(|(id, node)| (node.draining, self.leaders.get(id).copied(), *id))
             .map(|(id, _)| id)
     }
@@ -794,6 +800,36 @@ mod tests {
         assert_eq!(next(&view), []);
         node(&mut view, N6).draining = false;
         assert_eq!(next(&view), [moves(2, N1, N6)]);
+    }
+
+    /// A node that gives no answer gets no leader and no replica, and nothing is evened out with
+    /// it. A node that is to go is emptied although it is silent.
+    // D-256
+    #[test]
+    fn a_silent_node_is_given_nothing_and_only_a_drain_takes_from_it() {
+        // Every range is led by node 1: node 2 leads the fewest, then node 3.
+        let mut view = led(3, 6, |_| N1);
+        node(&mut view, N2).silent = true;
+        assert_eq!(next(&view), [hands(2, N1, N3)]);
+        node(&mut view, N3).silent = true;
+        assert!(next(&view).is_empty());
+        // Node 1 is to go: its leaders go to the one node that answers, and to no silent one.
+        let mut view = led(4, 6, |_| N1);
+        node(&mut view, N1).draining = true;
+        node(&mut view, N2).silent = true;
+        assert_eq!(next(&view).first(), Some(&hands(2, N1, N3)));
+        // A node that is to go and is silent still loses its replicas, and gets none.
+        let mut view = led(4, 6, |_| N1);
+        node(&mut view, N3).draining = true;
+        node(&mut view, N3).silent = true;
+        assert!(next(&view).contains(&moves(2, N3, N4)));
+        let mut view = led(4, 6, |_| N1);
+        node(&mut view, N4).silent = true;
+        assert!(
+            next(&view)
+                .iter()
+                .all(|action| !matches!(action, Action::Move { to: N4, .. }))
+        );
     }
 
     #[test]

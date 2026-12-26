@@ -12,11 +12,11 @@
 //! and from the descriptors too.
 // D-244
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, RangeState, TraceEvent};
+use ananke_raft::steps::{Map, Set};
 
 use super::Held;
 
@@ -28,10 +28,13 @@ type Attempt = (u64, u64);
 /// `Subsume` can freeze a range a second time for one attempt.
 type Freeze = (u64, u64);
 
+pub mod proposals;
+
 /// The clauses of check 12. Each keeps its own first violation (D-191).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FreezeClause {
-    /// A range is unfrozen only after an abort of the attempt that froze it.
+    /// A range is unfrozen only after an abort of the attempt that froze it, and in the name of that
+    /// attempt.
     AbortBeforeUnfreeze,
     /// One freeze does not end by a merge and by an unfreeze.
     MergeOrUnfreeze,
@@ -97,22 +100,30 @@ impl AfterHeal {
 pub struct Merges {
     /// Every descriptor that the trace has shown, by range and applied index, whether an apply,
     /// an install or a start showed it.
-    shown: BTreeMap<u64, BTreeMap<u64, Held>>,
+    shown: Map<u64, Map<u64, Held>>,
     /// The applied index of the last descriptor that a node showed of its replica, by (node,
     /// range).
-    own: BTreeMap<(u64, u64), u64>,
+    own: Map<(u64, u64), u64>,
     /// The nodes that crashed and have not closed the restatement of their next start.
-    starting: BTreeSet<u64>,
+    starting: Set<u64>,
     /// The attempts that an abort ended, each with its right range.
-    aborted: BTreeMap<Attempt, u64>,
-    /// The attempts that a merge ended, each with its right range and the freezes it was seen to
-    /// name.
-    merged: BTreeMap<Attempt, (u64, BTreeSet<u64>)>,
-    /// The freezes that an unfreeze ended, each with its attempt.
-    unfrozen: BTreeMap<Freeze, Attempt>,
-    freezes: BTreeMap<Freeze, Frozen>,
+    aborted: Map<Attempt, u64>,
+    /// The attempts that a merge ended, each with its right range.
+    merged: Map<Attempt, u64>,
+    /// The freezes that the records of these merges name.
+    // D-255
+    named: Set<Freeze>,
+    /// The freezes that an unfreeze ended.
+    unfrozen: Set<Freeze>,
+    /// The first of them, by its index, of each attempt and range.
+    // D-255
+    unfrozen_of: Map<(Attempt, u64), u64>,
+    freezes: Map<Freeze, Frozen>,
+    /// The freezes of each attempt.
+    // D-255
+    freezes_of: Set<(Attempt, Freeze)>,
     first: Option<String>,
-    broken: BTreeMap<FreezeClause, String>,
+    broken: Map<FreezeClause, String>,
     change: Option<String>,
 }
 
@@ -249,14 +260,19 @@ impl Merges {
     /// The first record of a freeze opens it. One that comes after its end opens nothing: a
     /// replica that lags applies the same `Subsume` later.
     fn freeze(&mut self, freeze: Freeze, attempt: Attempt, at: Instant) {
-        self.freezes.entry(freeze).or_insert(Frozen {
+        if self.freezes.contains_key(&freeze) {
+            return;
+        }
+        let frozen = Frozen {
             range: freeze.0,
             into: attempt.0,
             begun: attempt.1,
             index: freeze.1,
             since: at,
             ended: None,
-        });
+        };
+        self.freezes.insert(freeze, frozen);
+        self.freezes_of.insert((attempt, freeze));
     }
 
     fn abort(&mut self, attempt: Attempt, right: u64) {
@@ -267,6 +283,14 @@ impl Merges {
     }
 
     fn unfreeze(&mut self, freeze: Freeze, attempt: Attempt, at: Instant) {
+        let shown = self.freezes.get(&freeze);
+        let froze = shown.map_or(attempt, |frozen| (frozen.into, frozen.begun));
+        if froze != attempt {
+            self.fail(
+                FreezeClause::AbortBeforeUnfreeze,
+                unfrozen_for_another(freeze, attempt, froze),
+            );
+        }
         if self.aborted.get(&attempt) != Some(&freeze.0) {
             self.fail(
                 FreezeClause::AbortBeforeUnfreeze,
@@ -277,17 +301,18 @@ impl Merges {
                 ),
             );
         }
-        let merged = self.merged.iter().any(|(of, (right, named))| {
-            *right == freeze.0 && (*of == attempt || named.contains(&freeze.1))
-        });
-        if merged {
+        if self.merged.get(&attempt) == Some(&freeze.0) || self.named.contains(&freeze) {
             self.fail(
                 FreezeClause::MergeOrUnfreeze,
                 merged_and_unfrozen(freeze, attempt),
             );
         }
-        self.unfrozen.entry(freeze).or_insert(attempt);
-        self.end(at, |frozen| (frozen.range, frozen.index) == freeze);
+        if self.unfrozen.insert(freeze) {
+            let first = self.unfrozen_of.entry((attempt, freeze.0));
+            let first = first.or_insert(freeze.1);
+            *first = freeze.1.min(*first);
+        }
+        self.end(freeze, at);
     }
 
     /// A merge of `attempt`, which names the freeze at `named` in its own record. A descriptor
@@ -296,25 +321,27 @@ impl Merges {
         if self.aborted.contains_key(&attempt) {
             self.fail(FreezeClause::MergeOrAbort, both_ends(attempt, right));
         }
-        let unfrozen = self.unfrozen.iter().find(|((range, index), of)| {
-            *range == right && (**of == attempt || Some(*index) == named)
-        });
-        if let Some((&freeze, _)) = unfrozen {
+        let of_attempt = self.unfrozen_of.get(&(attempt, right)).copied();
+        let by_name = named.filter(|index| self.unfrozen.contains(&(right, *index)));
+        if let Some(index) = of_attempt.into_iter().chain(by_name).min() {
             self.fail(
                 FreezeClause::MergeOrUnfreeze,
-                merged_and_unfrozen(freeze, attempt),
+                merged_and_unfrozen((right, index), attempt),
             );
         }
-        let (_, names) = self
-            .merged
-            .entry(attempt)
-            .or_insert((right, BTreeSet::new()));
-        names.extend(named);
-        self.end(at, |frozen| (frozen.into, frozen.begun) == attempt);
+        let right = *self.merged.entry(attempt).or_insert(right);
+        if let Some(index) = named {
+            self.named.insert((right, index));
+        }
+        let all = (attempt, (0, 0))..=(attempt, (u64::MAX, u64::MAX));
+        let ended: Vec<Freeze> = (self.freezes_of.range(all).map(|(_, freeze)| *freeze)).collect();
+        for freeze in ended {
+            self.end(freeze, at);
+        }
     }
 
-    fn end(&mut self, at: Instant, which: impl Fn(&Frozen) -> bool) {
-        for frozen in self.freezes.values_mut().filter(|frozen| which(frozen)) {
+    fn end(&mut self, freeze: Freeze, at: Instant) {
+        if let Some(frozen) = self.freezes.get_mut(&freeze) {
             frozen.ended.get_or_insert(at);
         }
     }
@@ -426,6 +453,14 @@ fn both_ends(attempt: Attempt, right: u64) -> String {
     )
 }
 
+fn unfrozen_for_another(freeze: Freeze, attempt: Attempt, froze: Attempt) -> String {
+    format!(
+        "a freeze ends by its merge or its abort: range {} was unfrozen from its freeze at {} for \
+         the attempt at {} of range {}, and the one at {} of range {} had frozen it",
+        freeze.0, freeze.1, attempt.1, attempt.0, froze.1, froze.0
+    )
+}
+
 fn merged_and_unfrozen(freeze: Freeze, attempt: Attempt) -> String {
     format!(
         "one end of a freeze: range {}, frozen at {}, was unfrozen and merged by the attempt at \
@@ -437,6 +472,8 @@ fn merged_and_unfrozen(freeze: Freeze, attempt: Attempt) -> String {
 #[cfg(test)]
 mod tests {
     //! Records written by hand. A list is made of steps, and step `n` happens at `n` milliseconds.
+
+    use std::collections::{BTreeMap, BTreeSet};
 
     use FreezeClause::{AbortBeforeUnfreeze, MergeOrAbort, MergeOrUnfreeze};
     use ananke_env::NodeId;
@@ -739,6 +776,27 @@ mod tests {
         assert_eq!(steps(late.clone()), [AbortBeforeUnfreeze]);
         late.pop();
         assert_eq!(steps(late), []);
+    }
+
+    #[test]
+    fn an_unfreeze_names_the_attempt_that_froze_the_range() {
+        // Both attempts were given up, so either has its abort.
+        let after = |named: u64| {
+            let first = [begins(1, 10), freezes(2, 10, 20), aborts(1, 10, 12)];
+            let second = [unfreezes(2, 10, 20, 22), begins(1, 30), freezes(2, 30, 40)];
+            let end = [aborts(1, 30, 32), unfreezes(2, named, 40, 42)];
+            fold(first.into_iter().chain(second).chain(end))
+        };
+        assert_eq!(broken(&after(30)), []);
+        let other = after(10);
+        assert_eq!(broken(&other), [AbortBeforeUnfreeze]);
+        let said = other
+            .verdict()
+            .expect_err("a thaw in another attempt's name");
+        assert!(
+            said.contains("the one at 30 of range 4 had frozen it"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -1154,5 +1212,122 @@ mod tests {
             assert_eq!(broken(&fold), clauses, "{order}");
             assert_eq!(within(&fold, 5, 0, 50), !stays_frozen, "{order}");
         }
+    }
+
+    /// How the fold found the ends of attempts and freezes before D-255: by a walk over all that
+    /// it had seen.
+    // D-255
+    #[derive(Default)]
+    struct Walks {
+        merged: BTreeMap<Attempt, (u64, BTreeSet<u64>)>,
+        unfrozen: BTreeMap<Freeze, Attempt>,
+        /// The aborts, the freezes and the violations.
+        said: Merges,
+    }
+
+    impl Walks {
+        fn abort(&mut self, attempt: Attempt, right: u64) {
+            if self.merged.contains_key(&attempt) {
+                self.said.fail(MergeOrAbort, both_ends(attempt, right));
+            }
+            self.said.aborted.entry(attempt).or_insert(right);
+        }
+
+        fn unfreeze(&mut self, freeze: Freeze, attempt: Attempt, at: Instant) {
+            let all = self.said.freezes.values();
+            let shown = all.filter(|frozen| (frozen.range, frozen.index) == freeze);
+            let froze = shown.map(|frozen| (frozen.into, frozen.begun)).next();
+            if let Some(froze) = froze.filter(|froze| *froze != attempt) {
+                let what = unfrozen_for_another(freeze, attempt, froze);
+                self.said.fail(AbortBeforeUnfreeze, what);
+            }
+            if self.said.aborted.get(&attempt) != Some(&freeze.0) {
+                let what = format!(
+                    "a freeze ends by its merge or its abort: range {} was unfrozen from its \
+                     freeze at {} with no abort before it of the attempt at {} of range {}",
+                    freeze.0, freeze.1, attempt.1, attempt.0
+                );
+                self.said.fail(AbortBeforeUnfreeze, what);
+            }
+            let merged = self.merged.iter().any(|(of, (right, named))| {
+                *right == freeze.0 && (*of == attempt || named.contains(&freeze.1))
+            });
+            if merged {
+                let what = merged_and_unfrozen(freeze, attempt);
+                self.said.fail(MergeOrUnfreeze, what);
+            }
+            self.unfrozen.entry(freeze).or_insert(attempt);
+            self.end(at, |frozen| (frozen.range, frozen.index) == freeze);
+        }
+
+        fn merge(&mut self, attempt: Attempt, right: u64, named: Option<u64>, at: Instant) {
+            if self.said.aborted.contains_key(&attempt) {
+                self.said.fail(MergeOrAbort, both_ends(attempt, right));
+            }
+            let unfrozen = self.unfrozen.iter().find(|((range, index), of)| {
+                *range == right && (**of == attempt || Some(*index) == named)
+            });
+            if let Some((&freeze, _)) = unfrozen {
+                let what = merged_and_unfrozen(freeze, attempt);
+                self.said.fail(MergeOrUnfreeze, what);
+            }
+            let none = (right, BTreeSet::new());
+            let (_, names) = self.merged.entry(attempt).or_insert(none);
+            names.extend(named);
+            self.end(at, |frozen| (frozen.into, frozen.begun) == attempt);
+        }
+
+        fn end(&mut self, at: Instant, which: impl Fn(&Frozen) -> bool) {
+            let all = self.said.freezes.values_mut();
+            for frozen in all.filter(|frozen| which(frozen)) {
+                frozen.ended.get_or_insert(at);
+            }
+        }
+    }
+
+    // D-255
+    #[test]
+    fn the_ends_are_those_that_a_walk_over_everything_finds() {
+        let mut seen = BTreeSet::new();
+        for seed in 1..=1000 {
+            let mut state: u64 = seed;
+            let mut draw = |below: u64| {
+                state = state
+                    .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                    .wrapping_add(0x1405_7b7e_f767_814f);
+                (state >> 33) % below
+            };
+            let (mut fold, mut walks) = (Merges::default(), Walks::default());
+            for step in 0..24 {
+                let (attempt, freeze) = ((draw(2), draw(3)), (draw(2), draw(3)));
+                match draw(4) {
+                    0 => {
+                        fold.freeze(freeze, attempt, at(step));
+                        walks.said.freeze(freeze, attempt, at(step));
+                    }
+                    1 => {
+                        fold.abort(attempt, freeze.0);
+                        walks.abort(attempt, freeze.0);
+                    }
+                    2 => {
+                        fold.unfreeze(freeze, attempt, at(step));
+                        walks.unfreeze(freeze, attempt, at(step));
+                    }
+                    _ => {
+                        let named = (draw(4) > 0).then_some(freeze.1);
+                        fold.merge(attempt, freeze.0, named, at(step));
+                        walks.merge(attempt, freeze.0, named, at(step));
+                    }
+                }
+                assert_eq!(
+                    said(&fold, at(step)),
+                    said(&walks.said, at(step)),
+                    "seed {seed}, step {step}"
+                );
+            }
+            seen.insert(broken(&fold));
+        }
+        assert!(seen.contains(&vec![AbortBeforeUnfreeze, MergeOrUnfreeze, MergeOrAbort]));
+        assert!(seen.len() > 3, "{seen:?}");
     }
 }
