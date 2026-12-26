@@ -482,6 +482,42 @@ fn a_lagging_follower_blocks_compaction_until_it_is_designated() {
     assert_eq!(leader.snapshot(), (5, 2));
 }
 
+/// A follower that acknowledges more than the leader's log holds stops no leader. No correct
+/// cluster has one. Two groups that go by one range id bring it about, as `IdBlockResumed` makes
+/// them, and so does a follower that acknowledges more than it was sent. The checks name both
+/// faults, and they can only if the run goes on.
+// D-NNN
+#[test]
+fn an_answer_that_says_more_than_the_log_holds_stops_no_leader() {
+    let config = RaftConfig::default();
+    let mut leader = Raft::new(s(1), members(&[1, 2, 3]), config.clone(), 23);
+    let mut follower = Raft::new(s(2), members(&[1, 2, 3]), config.clone(), 29);
+    elect(&mut leader, &mut follower);
+    let last = leader.last_index();
+    let outputs = leader.step(Input::Propose(Bytes::from_static(b"c")));
+    let sent = sends(&outputs).into_iter().find(|(to, _)| *to == s(2));
+    let outputs = follower.step(Input::Message {
+        from: s(1),
+        message: sent.expect("an append").1,
+        now: 0,
+    });
+    let answered = sends(&outputs).into_iter().find(|(to, _)| *to == s(1));
+    let mut answer = answered.expect("an answer").1;
+    let Message::AppendEntriesResponse { match_index, .. } = &mut answer else {
+        panic!("not an answer to an append: {answer:?}");
+    };
+    assert_eq!(*match_index, last + 1);
+    *match_index = last + 100;
+    let _ = leader.step(Input::Message {
+        from: s(2),
+        message: answer,
+        now: 0,
+    });
+    assert_eq!(leader.commit(), last + 1, "no more than the log has");
+    let _ = leader.step(Input::Tick);
+    assert_eq!(leader.role(), Role::Leader);
+}
+
 #[test]
 fn a_quarantined_server_grants_nothing_campaigns_never_and_promises_nothing() {
     let config = RaftConfig::default();
