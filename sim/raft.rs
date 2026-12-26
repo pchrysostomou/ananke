@@ -16494,7 +16494,9 @@ mod tests {
             (at, TraceEvent::NodeCrashed { node })
         };
         let waits = stall(100, OTHER, 9, 12);
-        let since = |then: &[(u64, TraceEvent)]| silent_since(&[&[waits.clone()], then].concat());
+        let since = |then: &[(u64, TraceEvent)]| {
+            silent_since(&[std::slice::from_ref(&waits), then].concat())
+        };
         assert_eq!(silent_since(&[]), [ms(0)], "it never stalls");
         assert_eq!(since(&[]), NOBODY, "it waits");
         assert_eq!(
