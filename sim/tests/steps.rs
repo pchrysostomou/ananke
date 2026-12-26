@@ -721,39 +721,42 @@ fn lists_of_ranges() -> Vec<Asked> {
     let says = vec![("RightHalf", None)];
     lists.push(("a right half that was left", list.0.said(), says));
 
-    // Range 2 lies within the old span of range 1, which node 2 has stated to end before it. The
-    // gap behind range 2 begins once range 1's own value comes.
+    // Range 1 ends within the span of range 2, and node 2 has stated it to end before that. The
+    // gap behind range 1 begins once range 2 begins later.
     let mut list = List::new();
-    list.made(1, 1, ["a", "z"], None);
+    list.made(1, 1, ["a", "p"], None);
     list.started(1, &[1], &[]);
     list.stated(2, 1, ["a", "m"], 5);
-    list.made(1, 2, ["m", "p"], None);
-    list.described(1, 1, ["a", "m"], 5);
+    list.made(1, 2, ["m", "z"], None);
+    list.described(1, 2, ["q", "z"], 5);
     list.applied(1, 1, 6);
-    let says = vec![("Tiling", Some("holds b\"p\"..b\"z\""))];
+    let says = vec![("Tiling", Some("holds b\"p\"..b\"q\""))];
     lists.push(("a gap at the end of a span within", list.0.said(), says));
 
-    // Range 1 takes the place of range 2 behind a part that the keyspace does not have, and gives
-    // it up again.
+    // Range 1 takes the place of range 2 behind a part that the keyspace does not have. An apply
+    // finds no gap, and then range 1 gives the place up again.
     let mut list = List::new();
     list.made(1, 1, ["a", "c"], None);
     list.made(1, 2, ["m", "p"], None);
     list.started(1, &[1, 2], &[]);
     list.merged(1, 2, 5);
     list.described(1, 1, ["a", "p"], 5);
+    list.applied(1, 1, 5);
     list.described(1, 1, ["a", "c"], 6);
     list.applied(1, 1, 7);
     let says = vec![("Tiling", Some("holds b\"m\"..b\"p\""))];
     lists.push(("a gap where the keyspace begins", list.0.said(), says));
 
-    // Range 2 waits for range 1, stated clear of it. Range 3 has nothing to wait for.
+    // Range 2 waits for range 1, stated clear of it. Range 3 has nothing to wait for. It meets
+    // range 1 behind range 2, which ends where range 3 begins.
     let mut list = List::new();
     list.made(1, 1, ["a", "z"], None);
     list.started(1, &[1], &[]);
     list.stated(2, 1, ["p", "z"], 5);
     list.made(1, 2, ["m", "p"], None);
     list.made(1, 3, ["p", "q"], None);
-    let says = vec![("Tiling", Some("overlaps range 1's"))];
+    let why = "range 3's latest span b\"p\"..b\"q\", its value at index 0, overlaps range 1's";
+    let says = vec![("Tiling", Some(why))];
     lists.push(("a span while an overlap waits", list.0.said(), says));
 
     // The gap that node 2's statement fills waits, and then grows at its far end.
