@@ -95,7 +95,7 @@ fn seed_six() {
     println!("doubled {twice:?}");
     let mut ranges: BTreeSet<u64> = twice.keys().copied().collect();
     for line in &found.said {
-        let id = line.split_whitespace().nth(2).and_then(|id| id.parse().ok());
+        let id: Option<u64> = line.split_whitespace().nth(2).and_then(|id| id.parse().ok());
         ranges.extend(id);
     }
     println!("printed: {ranges:?} of {} records", found.records.len());
