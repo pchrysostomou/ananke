@@ -5591,7 +5591,7 @@ fn medians(by_range: &BTreeMap<u64, Vec<Duration>>) -> (Option<Duration>, BTreeM
 /// catches none with probability about 1e-6 and a share of a hundred about 1e-30.
 // PROPOSED(D-082): the high-rate variants on the node run a share of the tier.
 fn high_rate_share() -> u64 {
-    (seeds() / 10).max(seeds().min(20))
+    seeds()
 }
 
 /// The violations a sweep found, split by the check that reported each: the ones

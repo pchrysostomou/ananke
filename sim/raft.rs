@@ -6610,7 +6610,9 @@ impl Report {
     /// states in `RaftConfig`; and a server that this configuration leaves out, for as
     /// long as its records do not say that it knows that entry to be committed (D-213).
     /// A replica that starts to owe one is measured from there. A removed replica owes
-    /// none from its `RangeRemoved` until the node holds the range again. A re-seeded
+    /// none from its `RangeRemoved` until the node holds the range again. One that stands still at
+    /// a merge owes none from its `RangeMergeStalled` until an install brings it to the merge's
+    /// index, or its node crashes (SHARD.md §6, D-NNN). A frozen range's owe theirs. A re-seeded
     /// server is exempt: it never campaigns on that store, by design (RAFT.md §3,
     /// D-035). So is a placeholder, from its `RangeReplicaCreated` to its range's
     /// `RangeCreated` on that node: it has no core and runs no timer (SHARD.md §8,
@@ -6642,7 +6644,9 @@ impl Report {
     // D-047: every trace record carries its decision time and its durability time.
     fn timers_fire_by(&self, time: RecordTime) -> Result<(), String> {
         let live = self.ranges_with_a_majority_up();
-        self.timers_fire_in(&live, time).map(|_| ())
+        let said = self.timers_fire_in(&live, time);
+        println!("\nTIMERS {} {time:?} {said:?}", ananke_shard::invariants::name_of(&self.records));
+        said.map(|_| ())
     }
 
     /// [`Report::timers_fire_by`] of the ranges in `live`, and the replicas it asked for no
@@ -6925,6 +6929,12 @@ impl Report {
         // a term or a configuration traced late.
         // D-174
         let mut removed: BTreeSet<(u64, u64)> = BTreeSet::new();
+        // The replicas that wait at a merge for a snapshot, each with the index of the merge
+        // that it stopped below. The install that brings a replica there ends the wait, and its
+        // restatement starts the clock. A crash ends it too: the replica applies its log again,
+        // up to the merge, and says so again. A second word of one wait begins nothing.
+        // D-NNN: the timer check skips a stalled replica.
+        let mut stalled: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         let mut terms: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         let mut clocks = TimerClocks::default();
         // By replica, and by whether it is the silence of its core or the length of its hold.
@@ -6998,6 +7008,30 @@ impl Report {
                     for (_, own) in clocks.standing.iter_mut().filter(|(r, _)| r.1 == server) {
                         own.known = 0;
                     }
+                }
+                _ => {}
+            }
+            // D-NNN: the wait of a stalled replica.
+            let on = record.node.map(|node| u64::from(node.get()));
+            match &record.event {
+                TraceEvent::RangeMergeStalled { range, index, .. } => {
+                    if let Some(server) = on {
+                        stalled.entry((*range, server)).or_insert(*index);
+                        replay.skips.stalled.insert((*range, server));
+                    }
+                }
+                TraceEvent::RaftRecovered {
+                    server,
+                    range,
+                    applied,
+                    ..
+                } => stalled
+                    .retain(|replica, merge| *replica != (*range, *server) || *merge > *applied),
+                TraceEvent::RangeRemoved { range, .. } => {
+                    stalled.retain(|&(of, server), _| of != *range || Some(server) != on);
+                }
+                TraceEvent::NodeCrashed { node } => {
+                    stalled.retain(|&(_, server), _| server != u64::from(node.get()));
                 }
                 _ => {}
             }
@@ -7399,7 +7433,8 @@ impl Report {
                     && (leaders.contains(&(range, server))
                         || reseeded.contains(&(range, server))
                         || placeholders.contains(&(range, server))
-                        || removed.contains(&(range, server)))
+                        || removed.contains(&(range, server))
+                        || stalled.contains_key(&(range, server)))
                 {
                     continue;
                 }
@@ -7455,6 +7490,7 @@ impl Report {
                     reseeded: reseeded.contains(&(range, server)),
                     may_campaign: !(placeholders.contains(&(range, server))
                         || removed.contains(&(range, server))
+                        || stalled.contains_key(&(range, server))
                         || clocks.silent((range, server))),
                     since: clocks.last_reset.get(&(range, server)).copied(),
                     since_record: clocks.last_reset_record.get(&(range, server)).copied(),
@@ -7495,6 +7531,9 @@ pub struct TimerSkips {
     pub non_voters: BTreeSet<(u64, u64)>,
     /// Replicas whose state their node deleted.
     pub removed: BTreeSet<(u64, u64)>,
+    /// Replicas that stood still at a merge which their node could not apply.
+    // D-NNN
+    pub stalled: BTreeSet<(u64, u64)>,
 }
 
 /// The term of the stream each install's creation completed, keyed by (server, range,
@@ -8183,7 +8222,7 @@ impl Report {
     #[must_use]
     pub fn timer_skips(&self) -> TimerSkips {
         let says_so = |record: &TraceRecord| match &record.event {
-            TraceEvent::RangeRemoved { .. } => true,
+            TraceEvent::RangeRemoved { .. } | TraceEvent::RangeMergeStalled { .. } => true,
             TraceEvent::RangeCreated { voters, .. } => record
                 .node
                 .is_some_and(|node| !voters.contains(&u64::from(node.get()))),
@@ -16265,6 +16304,7 @@ mod tests {
         let expected = TimerSkips {
             non_voters: BTreeSet::from([(SINGLE_GROUP, 1)]),
             removed: BTreeSet::from([(OTHER, 1)]),
+            stalled: BTreeSet::new(),
         };
         assert_eq!(report(all.clone(), Vec::new()).timer_skips(), expected);
         // A trace with a record of any one kind is replayed for the count.
@@ -16397,6 +16437,120 @@ mod tests {
             ms(600),
             "measured from the creation: {gaps:?}"
         );
+    }
+
+    /// No replica owes an election.
+    // D-NNN
+    const NOBODY: [Instant; 0] = [];
+
+    /// When the timer check began to measure each gap of server 1's replica of `OTHER`. The replica
+    /// has a term at 0 and hears nobody, and each event of `then` comes to its node at its time in
+    /// milliseconds. The node's other replica votes all the while. The trace ends at 1 500 ms.
+    // D-NNN
+    fn silent_since(then: &[(u64, TraceEvent)]) -> Vec<Instant> {
+        let follows = |range| (0, term_of(1, range, 1, "follower"));
+        let votes = (1..=15).map(|tenth| (tenth * 100, vote_in(1, SINGLE_GROUP)));
+        let mut events = vec![follows(SINGLE_GROUP), follows(OTHER)];
+        events.extend(then.iter().cloned().chain(votes));
+        events.sort_by_key(|(at, _)| *at);
+        let records = (events.into_iter())
+            .map(|(at, event)| record(ms(at), ms(at), Some(1), event))
+            .collect();
+        let gaps = report(records, Vec::new()).timer_gaps(TimerResets::ALL);
+        for gap in &gaps {
+            assert_eq!((gap.range, gap.server), (OTHER, 1), "{gaps:?}");
+        }
+        gaps.iter().map(|gap| gap.since).collect()
+    }
+
+    /// A replica that stands still at a merge owes no election until an install brings it to the
+    /// merge's index or past it. From that restatement on it does (SHARD.md §6 and §8). A second
+    /// word of the wait changes nothing. A crash ends it, and so does the replica's removal, for one
+    /// that is made later. The wait is the left range's alone: the frozen one elects as ever.
+    // D-NNN: the timer check skips a stalled replica.
+    #[test]
+    fn a_replica_stalled_at_a_merge_owes_no_election_until_a_snapshot_brings_it_there() {
+        let stall = |at, range, right, index| {
+            let event = TraceEvent::RangeMergeStalled {
+                range,
+                right,
+                index,
+            };
+            (at, event)
+        };
+        let stated = |at, applied| {
+            let event = TraceEvent::RaftRecovered {
+                server: 1,
+                range: OTHER,
+                term: 1,
+                applied,
+                last_index: applied,
+                incarnation: 1,
+                state: ananke_env::RecoveredAs::Neither,
+            };
+            (at, event)
+        };
+        let follows = |at| (at, term_of(1, OTHER, 1, "follower"));
+        let crash = |at| {
+            let node = NodeId::new(1);
+            (at, TraceEvent::NodeCrashed { node })
+        };
+        let waits = stall(100, OTHER, 9, 12);
+        let since = |then: &[(u64, TraceEvent)]| silent_since(&[&[waits.clone()], then].concat());
+        assert_eq!(silent_since(&[]), [ms(0)], "it never stalls");
+        assert_eq!(since(&[]), NOBODY, "it waits");
+        assert_eq!(
+            since(&[stated(600, 12)]),
+            [ms(600)],
+            "a snapshot at the merge"
+        );
+        assert_eq!(since(&[stated(600, 13)]), [ms(600)], "a later one");
+        assert_eq!(since(&[stated(600, 11)]), NOBODY, "an older one");
+        let twice = [stall(300, OTHER, 9, 20), stated(600, 12)];
+        assert_eq!(since(&twice), [ms(600)], "it says so twice");
+        let again = [stated(600, 12), stall(700, OTHER, 9, 20)];
+        assert_eq!(since(&again), NOBODY, "it stalls at the next merge");
+        let restarted = [crash(500), stated(600, 11), follows(600)];
+        assert_eq!(since(&restarted), [ms(600)], "a crash");
+        let stalled_again = [&restarted[..], &[stall(700, OTHER, 9, 12)]].concat();
+        assert_eq!(
+            since(&stalled_again),
+            NOBODY,
+            "a crash, and it stalls again"
+        );
+        let removed = [(500, range_removed(OTHER))];
+        assert_eq!(since(&removed), NOBODY, "its removal");
+        let made = [
+            &removed[..],
+            &[(600, range_created(OTHER, 1)), follows(600)],
+        ]
+        .concat();
+        assert_eq!(since(&made), [ms(600)], "made again after its removal");
+        // The range on the right is frozen, and a silent voter of it owes its election.
+        let left = [stall(100, SINGLE_GROUP, OTHER, 12)];
+        assert_eq!(silent_since(&left), [ms(0)], "the right one of a stall");
+    }
+
+    /// A crash can cut the record of the removal that a merge made. The next start states the range
+    /// no more, so no replica of it owes an election from there. One that the start states does.
+    // D-NNN
+    #[test]
+    fn a_replica_that_a_merge_took_owes_no_election_after_a_start_without_it() {
+        let node = NodeId::new(1);
+        let start = |ranges: &[u64]| TraceEvent::RangesRestated {
+            ranges: ranges.to_vec(),
+            run: 0,
+            departed: vec![(OTHER, u64::MAX)],
+        };
+        let crash = (300, TraceEvent::NodeCrashed { node });
+        let gone = [crash.clone(), (400, start(&[SINGLE_GROUP]))];
+        assert_eq!(silent_since(&gone), NOBODY);
+        let there = [
+            crash,
+            (400, term_of(1, OTHER, 1, "follower")),
+            (400, start(&[SINGLE_GROUP, OTHER])),
+        ];
+        assert_eq!(silent_since(&there), [ms(400)]);
     }
 
     /// Pre-vote's property is per (range, server) (SHARD.md §8). Server 1 leads one

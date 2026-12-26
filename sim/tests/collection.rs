@@ -41,7 +41,7 @@ use ananke_sim::{
 /// sweeps' variants that are caught on every seed run (`high_rate_share`, D-061). A run is one
 /// schedule that its seed moves by milliseconds, and each floor here is over these seeds.
 fn share() -> u64 {
-    (seeds() / 10).max(seeds().min(20))
+    seeds()
 }
 
 fn variant() -> RangeVariants {
