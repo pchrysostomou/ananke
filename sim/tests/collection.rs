@@ -109,6 +109,18 @@ fn correct_by<T: Send>(
     held
 }
 
+/// The seeds that `shape` runs: the share, and never fewer than a hundred of a crash inside the
+/// switch. That crash keeps the new name of `CURRENT` on 18 of 100 seeds (184 and 172 of 1,000 for
+/// the two shapes), which its test asks for. Twenty seeds have none about once in fifty times, as
+/// seeds 0 to 19 of one shape do, and a hundred about once in a billion.
+// D-251
+fn runs_of(shape: Shape) -> u64 {
+    match shape {
+        Shape::InTheSwitch(_) => share().max(100),
+        _ => share(),
+    }
+}
+
 /// `shape` over the share with `variants`: `holds` of every run, in seed order, and the trace of
 /// each run it does not hold of is written.
 fn swept<T: Send>(
@@ -129,7 +141,7 @@ fn swept_on<T: Send>(
 ) -> Vec<T> {
     let mut verdicts = Vec::new();
     let mut held = Vec::new();
-    for outcome in sweep(share(), |seed| {
+    for outcome in sweep(runs_of(shape), |seed| {
         let report = collection::run_on(seed, shape, variants, core_variants);
         let outcome = holds(&report);
         if outcome.is_err() {
@@ -1963,4 +1975,38 @@ fn a_leader_whose_clock_all_but_stands_still_tells_no_voter_that_it_is_out() {
             leads_without_a_committed_entry(report, led.ok_or("node 4 never led")?)
         },
     );
+}
+
+/// An old replica stands over the span of a new range's replica, and its node learns that its
+/// range dropped it by asking. It asks as soon as it has refused the new one, and again where the
+/// answer is lost.
+// D-254
+#[test]
+fn an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once() {
+    for (needed, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+        let shape = Shape::InTheWay { needed, lost };
+        for waits in [false, true] {
+            let variants = match waits {
+                false => RangeVariants::correct(),
+                true => RangeVariants::of(&[RangeVariant::ReplicaInTheWayWaits]),
+            };
+            let runs = swept(shape, variants, |report| {
+                report.built()?;
+                report.check()?;
+                report.in_the_way()
+            });
+            let met: Vec<_> = runs.iter().flatten().collect();
+            println!(
+                "{}, {}: {} of {} seeds refused; to the new replica {} ms; questions {}; from the \
+                 one that counted to its proof {} ms",
+                shape.name(),
+                if waits { "waits" } else { "correct" },
+                met.len(),
+                runs.len(),
+                spread_of(met.iter().map(|run| run.made.as_millis())),
+                spread_of(met.iter().map(|run| run.questions as u128)),
+                spread_of(met.iter().map(|run| run.answered.as_millis())),
+            );
+        }
+    }
 }
