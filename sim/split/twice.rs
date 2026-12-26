@@ -42,7 +42,8 @@ const AFTER: u64 = 3;
 const WRITER_DRIFT: i64 = -970_000;
 /// Past the writer's deadline, from any moment before it.
 const WRITER_RUN: Duration = Duration::from_millis(2_500);
-/// Shorter than a frame's shortest way, and longer than it takes to leave its socket.
+/// Far shorter than a frame's shortest way, which is a millisecond, and far longer than the half a
+/// microsecond in which a request leaves its socket.
 const FINE: Duration = Duration::from_micros(100);
 /// The most that one step may take.
 const STEP: Duration = Duration::from_millis(500);
@@ -102,10 +103,18 @@ fn completes(sim: &mut Sim, stats: &SharedStats, operations: u64) -> bool {
     lock(stats).completed == operations
 }
 
-/// Whether `record` is a frame of the writer's that leaves for server `to`.
-fn leaves(record: &TraceRecord, to: u64) -> bool {
-    matches!(&record.event, TraceEvent::MessageSent { from, to: at, .. }
-        if *from == client_addr(WRITER) && *at == server_addr(to))
+/// Runs `sim` until a frame of the writer's to server `to`, sent at or after record `from`, is under
+/// way: for at most [`STEP`] until its socket has taken it, and one step more. In some runs the
+/// first step ends in the moment in which the socket writes the frame, which has not left it then.
+/// The two steps together are shorter than any frame's way, so it has not arrived either.
+fn leaves(sim: &mut Sim, from: usize, to: u64) -> bool {
+    let taken = watch(sim, from, STEP, FINE, |record| {
+        matches!(&record.event, TraceEvent::MessageSent { from, to: at, .. }
+            if *from == client_addr(WRITER) && *at == server_addr(to))
+        .then_some(())
+    });
+    sim.run_for(FINE);
+    taken.is_some()
 }
 
 /// The run about `refuser`, for `seed` under `(range_variants, node)`, on the file's four nodes and
@@ -171,17 +180,11 @@ pub fn run(
         range_variants,
         vec![asks(Some("v1"), first)],
     );
-    let sent = watch(&mut sim, from, STEP, FINE, |record| {
-        leaves(record, first).then_some(())
-    });
-    if sent.is_none() || sim.copy_frames(writer, server(first)) != 1 {
+    if !leaves(&mut sim, from, first) || sim.copy_frames(writer, server(first)) != 1 {
         return unbuilt(report, &sim, "the network has no copy of the write".into());
     }
     if refuser == Refuser::LastTarget {
-        let sent = watch(&mut sim, from, STEP, FINE, |record| {
-            leaves(record, leader).then_some(())
-        });
-        if sent.is_none() || sim.hold_frames(writer, server(leader)) != 1 {
+        if !leaves(&mut sim, from, leader) || sim.hold_frames(writer, server(leader)) != 1 {
             return unbuilt(report, &sim, "the second send is not under way".into());
         }
         if !move_lead(&mut sim, others, (leader, follower), 1, term) {
