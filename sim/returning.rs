@@ -39,9 +39,9 @@
 //! crash, all that a start states, and what an install states of the replica that it fills. These
 //! are records and no steps. No schedule goes another way for them.
 //!
-//! Check 13 asks for the voter's own log too, which is its strict question. A walk in which a
-//! leader was made to stand still leaves that one out ([`walk_with_leaders_that_stand_still`]),
-//! because a correct learner can lose its log there. Every other schedule asks it.
+//! Check 13 goes by the answers that reached the leader, and the harness gives it each one as it
+//! delivers it (D-237). The strict question, which asks for the voter's own log, would fail a
+//! correct walk now and then, because a learner can lose its log here unheard.
 // D-211
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +52,7 @@ use ananke_env::{
     TraceEvent,
 };
 use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction};
-use ananke_raft::invariants::{self, Checker, IncomingJudged};
+use ananke_raft::invariants::{self, Answer, Checker, IncomingJudged, Traced};
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use ananke_shard::invariants::Fold;
@@ -271,10 +271,10 @@ struct Group {
     numbers: u64,
     /// A server whose replica was just made again.
     back: Option<ServerId>,
-    /// Whether a leader was made to stand still in this schedule with a learner's answer on its
-    /// way. Check 13 then leaves out its strict question.
-    // D-216
-    stood_still: bool,
+    /// The answers that were delivered: before which record of the trace, to whom, and what they
+    /// say to check 13. A core here steps with the delivery, so no answer waits.
+    // D-237
+    answers: Vec<(usize, ServerId, Answer)>,
     /// The leader that stands still, where one does.
     still: Option<Still>,
     trace: Vec<TraceRecord>,
@@ -304,7 +304,7 @@ impl Group {
             slept: BTreeMap::new(),
             numbers: 1,
             back: None,
-            stood_still: false,
+            answers: Vec::new(),
             still: None,
             trace: Vec::new(),
             counted: Counted::default(),
@@ -529,6 +529,10 @@ impl Group {
                 }
                 _ => Some(Input::SnapshotFailed { to, retake: true }),
             },
+            SnapshotAction::Stop { to } => {
+                server.streams.remove(&to);
+                None
+            }
         }
     }
 
@@ -608,6 +612,9 @@ impl Group {
         }
         match carried {
             Carried::Core(message) if self.core(to).is_some() => {
+                let answer = Answer::of(self.config.range, from.0, &message);
+                let at = self.trace.len();
+                self.answers.extend(answer.map(|answer| (at, to, answer)));
                 self.step(to, Input::Message { from, message, now });
             }
             // A placeholder answers as a refused server does, and asks for a checkpoint.
@@ -1049,18 +1056,32 @@ impl Group {
     /// schedule of this file is judged here.
     // D-216
     fn thirteen(&self) -> (Option<String>, IncomingJudged) {
-        let mut checker = Checker::for_membership(self.first.len(), self.config.election_ticks.0);
-        if self.stood_still {
-            // The true answer of a learner is on its way while its leader stands still. A later
-            // leader leads meanwhile. The learner's node hears that it is out and removes the
-            // replica, and that leader's checkpoint makes it another one, whose log begins below
-            // the target. The first leader goes on, hears the answer and names the learner. That
-            // is right, and the strict question fails it: 6 of 91,964 such walks, of which the tests
-            // below have one.
-            checker = checker.learners_can_lose_their_logs();
+        let mut checker = self.checker().with_deliveries();
+        let mut answers = self.answers.iter().peekable();
+        for (at, record) in self.trace.iter().enumerate() {
+            while let Some((_, to, answer)) = answers.next_if(|(before, ..)| *before <= at) {
+                checker.delivered(to.0, *answer);
+            }
+            let node = record.node.map(|node| u64::from(node.get()));
+            checker.push(Traced::new(node, &record.event));
         }
-        checker.extend(crate::traced(&self.trace));
         (checker.incoming_voters().err(), checker.incoming_judged())
+    }
+
+    /// A checker that asks check 13 with its strict question.
+    fn checker(&self) -> Checker {
+        Checker::for_membership(self.first.len(), self.config.election_ticks.0)
+    }
+
+    /// What the strict question says of the trace. A correct walk can fail it: a learner's true
+    /// answer is on its way while its leader stands still, and the learner loses its log
+    /// meanwhile.
+    // D-216
+    #[cfg(test)]
+    fn strictly(&self) -> Option<String> {
+        let mut checker = self.checker();
+        checker.extend(crate::traced(&self.trace));
+        checker.incoming_voters().err()
     }
 
     /// What the schedule came to.
@@ -1245,7 +1266,6 @@ impl Group {
         let (learner, leader, answer) = self.wire.remove(at);
         let left = [40, 150, 400][self.draw.below(3) as usize];
         self.awake.remove(&leader);
-        self.stood_still = true;
         self.still = Some(Still {
             leader,
             left,
@@ -1494,8 +1514,8 @@ pub fn walk(seed: u64, rules: Rules) -> Ended {
 
 /// The same, where a leader stands still now and then as a learner's answer is on its way to it.
 /// It hears the answer first when it goes on, and may have been deposed for long by then. The
-/// learner can have lost its log since, so check 13 leaves out its strict question where that
-/// happened.
+/// learner can have lost its log since, and check 13 passes the leader all the same: it went by
+/// the answers that it had.
 // D-216
 #[must_use]
 pub fn walk_with_leaders_that_stand_still(seed: u64, rules: Rules) -> Ended {
@@ -1837,8 +1857,8 @@ pub fn suspended(seed: u64, rules: Rules) -> Result<Claimed, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    //! Which walks leave out the strict question of check 13, by one that has to, and which ask it
-    //! (D-216).
+    //! Walks that the strict question of check 13 fails and the answers that were delivered pass,
+    //! and how each goes (D-216, D-237).
 
     use super::*;
 
@@ -1862,8 +1882,7 @@ mod tests {
     /// out, so node 3 removes the replica. A checkpoint makes it another one, whose log begins at
     /// 46. Leader 5 goes on, hears the answer of the first replica and names 3.
     ///
-    /// The strict question of check 13 alone fails that joint entry, and this kind of walk does not
-    /// ask it.
+    /// The strict question of check 13 alone fails that joint entry.
     // D-216
     #[test]
     fn a_learner_that_lost_its_log_while_its_leader_stood_still_fails_the_strict_question_alone() {
@@ -1872,13 +1891,12 @@ mod tests {
         assert_eq!(own.broken, None);
         assert_eq!(own.returned_wrongly, None);
 
-        // The same trace, judged as a walk in which no leader was made to stand still.
-        let mut group = played(WALK, Rules::CORRECT, true);
-        assert!(group.stood_still);
-        group.stood_still = false;
+        // The same trace by the strict question.
+        let group = played(WALK, Rules::CORRECT, true);
         let named = "incoming voters: leader 5 added 3 to group 2 in term 16 when the learner's \
                      own log no longer held its round target 51";
-        assert_eq!(group.thirteen().0.as_deref(), Some(named));
+        assert_eq!(group.strictly().as_deref(), Some(named));
+        assert_eq!(group.thirteen().0, None);
 
         // How it goes. Each record is the first of its kind after the one before.
         let trace = &group.trace;
@@ -1959,9 +1977,21 @@ mod tests {
         assert!(!trace[took..=made].iter().any(by_5));
     }
 
+    /// Walk 2 581 982 and its leaders are right, and no leader is made to stand still in it. One
+    /// does for a while, as any server of a walk can, and the strict question fails it.
+    // D-216, D-237
+    #[test]
+    fn a_plain_walk_that_the_strict_question_fails_passes_by_the_answers() {
+        const WALK: u64 = 2_581_982;
+        let own = walk(WALK, Rules::CORRECT);
+        assert_eq!((own.broken, own.returned_wrongly), (None, None));
+        let strictly = played(WALK, Rules::CORRECT, false).strictly();
+        let lost = "when the learner's own log no longer held its round target";
+        assert!(strictly.is_some_and(|why| why.contains(lost)));
+    }
+
     /// Walk 885 718 with any checkpoint let in. Its leaders do not stand still, and of Raft's
-    /// checks the strict question of check 13 alone fails it. So a walk of this kind asks that
-    /// question.
+    /// checks the strict question of check 13 alone fails it. The leader that it names is right.
     ///
     /// Leader 1 of term 4 takes servers 2 and 3 on. Server 3 ends its round at 17, and the joint
     /// entry waits for 2. Server 4 leads term 5 meanwhile and tells 3 that it is out, so node 3
@@ -1969,24 +1999,22 @@ mod tests {
     /// ends at 7. Then 2 ends its round too, and leader 1 names both.
     // D-216
     #[test]
-    fn a_walk_whose_leaders_do_not_stand_still_asks_the_strict_question() {
+    fn a_checkpoint_from_before_a_removal_is_the_nodes_fault_and_not_its_leaders() {
         const WALK: u64 = 885_718;
         let any_checkpoint = Rules {
             generation: false,
             ..Rules::CORRECT
         };
-        let mut group = played(WALK, any_checkpoint, false);
+        let group = played(WALK, any_checkpoint, false);
         let named = "incoming voters: leader 1 added 3 to group 2 in term 4 when the learner's \
                      own log no longer held its round target 17";
-        assert_eq!(group.thirteen().0.as_deref(), Some(named));
-        // The verdict on the whole walk says it too.
-        let whole = walk(WALK, any_checkpoint);
-        assert_eq!(whole.broken.as_deref(), Some(named));
-        // The new question passes the same trace, and so do Raft's other checks.
-        assert!(!group.stood_still);
-        group.stood_still = true;
+        assert_eq!(group.strictly().as_deref(), Some(named));
+        // Leader 1 had no answer of the replica that came after, so check 13 passes it. The fault
+        // is node 3's, which took a checkpoint from before its removal, and check 23 names that.
         assert_eq!(group.thirteen().0, None);
-        assert_eq!(group.broken(), None);
+        let whole = walk(WALK, any_checkpoint);
+        assert_eq!(whole.broken, None);
+        assert!(whole.returned_wrongly.is_some());
 
         let trace = &group.trace;
         let next = |what: &str, after: usize, is: &dyn Fn(u64, &TraceEvent) -> bool| {
