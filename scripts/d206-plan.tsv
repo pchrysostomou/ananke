@@ -1,0 +1,6 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	silent	an_operator_that_reaches_meta_alone_gives_no_completed_move_up	1000	100
+1	2	N	silent	an_operator_that_reaches_meta_alone_gives_no_move_up_that_is_under_way	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	silent	an_operator_that_reaches_meta_alone_gives_no_completed_move_up	1000	100
+2	2	N	silent	an_operator_that_reaches_meta_alone_gives_no_move_up_that_is_under_way	1000	100
