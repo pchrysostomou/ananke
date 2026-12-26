@@ -1,10 +1,9 @@
 //! SHARD.md §8's check 24: an install puts down what its take held.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, Instant, TraceEvent};
 use ananke_raft::apply::user_key_of;
+use ananke_raft::steps::{Map, Set};
 use ananke_raft::store::KeyPrefix;
 use bytes::Bytes;
 
@@ -186,21 +185,21 @@ impl std::fmt::Display for InstallCounts {
 #[derive(Clone, Debug, Default)]
 pub(super) struct InstalledStates {
     /// What the first take at each identity held.
-    takes: BTreeMap<Identity, UserKeys>,
+    takes: Map<Identity, UserKeys>,
     /// The take each replica has traced and not yet read back.
-    taking: BTreeMap<Replica, Identity>,
+    taking: Map<Replica, Identity>,
     /// The nodes that crashed and have closed no start since.
-    starting: BTreeSet<u64>,
+    starting: Set<u64>,
     /// The replicas on which an install is under way.
-    installing: BTreeSet<Replica>,
+    installing: Set<Replica>,
     /// The installs that differ from their take and the violation's words for each, until the
     /// instant of their read is over.
-    differing: BTreeMap<Replica, (Installed, String)>,
+    differing: Map<Replica, (Installed, String)>,
     /// When each range's last entry that named a user key was applied, by the node and the key.
-    named: BTreeMap<(u64, Bytes), BTreeMap<u64, Instant>>,
+    named: Map<(u64, Bytes), Map<u64, Instant>>,
     /// What stands in the part that a replica's install gave up, until the instant of the read
     /// is over.
-    left: BTreeMap<Replica, Left>,
+    left: Map<Replica, Left>,
     /// The installs that hold what their take held.
     compared: Vec<Installed>,
     counts: InstallCounts,
