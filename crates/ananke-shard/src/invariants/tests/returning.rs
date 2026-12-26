@@ -8,6 +8,7 @@
 use ananke_env::{RangeRemovedCause, RemovalKept};
 
 use super::*;
+use crate::invariants::removal::NEVER;
 
 /// The read that node 4's collector asked, and node 1's answer to it.
 const READ: u64 = 105;
@@ -57,13 +58,24 @@ fn collected(kept: Option<RemovalKept>) -> TraceRecord {
     removal
 }
 
-/// A merge ended range 6, and node 4 removed its replica.
-fn merged() -> TraceRecord {
-    let mut removal = collected(None);
+/// The causes for which a replica goes because its range has ended.
+const ENDS: [RangeRemovedCause; 3] = [
+    RangeRemovedCause::Merged,
+    RangeRemovedCause::Replaced,
+    RangeRemovedCause::Ended,
+];
+
+/// Range 6 has ended, and node 4's replica of it went for `why`, one of [`ENDS`]. Only a
+/// collection says what it keeps.
+fn ended(why: RangeRemovedCause) -> TraceRecord {
+    let mut removal = collected((why == RangeRemovedCause::Ended).then_some(RemovalKept {
+        excluded_at: NEVER,
+        ..KEPT
+    }));
     let TraceEvent::RangeRemoved { cause, .. } = &mut removal.event else {
         unreachable!()
     };
-    *cause = RangeRemovedCause::Merged;
+    *cause = why;
     removal
 }
 
@@ -279,8 +291,8 @@ fn a_start_finds_every_mark() {
 }
 
 /// Clause 4: a replica that node 4 had is there at its next start, or the start says that the
-/// node left the range, at the replica's generation or a later one. A refusal ends the question,
-/// and so does a merge.
+/// node left the range, at the replica's generation or a later one. A refusal ends the question.
+/// A merge answers it with a mark at never.
 #[test]
 fn a_replica_is_there_at_the_next_start_or_was_left() {
     let starts = |what: &str, ranges: &[u64], departed: &[(u64, u64)], breaks: Option<&str>| {
@@ -333,9 +345,146 @@ fn a_replica_is_there_at_the_next_start_or_was_left() {
     );
     let at_0 = lost.replace("generation 4", "generation 0");
     check_23("held by a start alone", &twice, Some(&at_0));
-    // A merge ended it, and no start holds it again.
-    let ended = [merged(), crashed(4), restated(4, &[])];
-    check_23("merged", &[&held()[..], &ended].concat(), None);
+    // A merge ended it, whether its removal is in the trace or a crash cut it.
+    let start = [crashed(4), restated_leaving(4, &[], &[(6, NEVER)])];
+    check_23("a merge cut", &[&held()[..], &start].concat(), None);
+    let merged = [ended(RangeRemovedCause::Merged)];
+    check_23("merged", &[&held()[..], &merged, &start].concat(), None);
+}
+
+/// Clause 6 behind a removal that the trace has: every later start of node 4 finds its mark of
+/// range 6 at never, and the node has no replica of the range again, made or found. The loss of
+/// its engine takes nothing of that.
+// D-NNN
+#[test]
+fn a_range_that_has_ended_does_not_come_back() {
+    let start = |ranges: &[u64], at: u64| restated_leaving(4, ranges, &[(6, at)]);
+    for cause in ENDS {
+        let then = |what: &str, records: &[TraceRecord], breaks: Option<&str>| {
+            let what = format!("{}, {what}", cause.as_str());
+            let gone = [&held()[..], &[ended(cause)]].concat();
+            check_23(&what, &[&gone[..], records].concat(), breaks);
+            let engine_lost = [&gone[..], &[crashed(4), refused(4)], records].concat();
+            check_23(&format!("{what}, the engine lost"), &engine_lost, breaks);
+        };
+        let none = "node 4 left range 6 for good, and its start finds no mark of it";
+        let lower = "node 4 left range 6 for good, and its start finds its mark at generation 5";
+        let once = [crashed(4), start(&[2], NEVER)];
+        then("a start", &once, None);
+        then("two starts", &[&once[..], &once].concat(), None);
+        then("no mark", &[crashed(4), restated(4, &[2])], Some(none));
+        then("a lower mark", &[crashed(4), start(&[2], 5)], Some(lower));
+        let second = [&once[..], &[crashed(4), start(&[2], 5)]].concat();
+        then("a lower mark later", &second, Some(lower));
+
+        // No generation is above the end, whatever makes the replica.
+        for generation in [4, 5, 9, NEVER - 1] {
+            let made = installed_as_created(4, 6, 20, b"a", b"z", generation);
+            let words = format!(
+                "node 4 made a replica of range 6 at generation {generation} (cause: snapshot), \
+                 and it had left the range for good"
+            );
+            let what = format!("made at {generation}");
+            then(&what, std::slice::from_ref(&made), Some(&words));
+            let later = [&once[..], &[made]].concat();
+            then(&format!("{what} after a start"), &later, Some(&words));
+        }
+        let holds = "node 4 holds a replica of range 6, and it had left the range for good";
+        let again = [crashed(4), start(&[2, 6], NEVER)];
+        then("a start that holds it", &again, Some(holds));
+        then("the second", &[&once[..], &again].concat(), Some(holds));
+        let told = [crashed(4), stated(4, 6, 20, b"a", b"z", 9)];
+        then("a start that states it", &told, Some(holds));
+
+        // Neither another node nor another range is asked.
+        let others = [
+            installed_as_created(3, 6, 20, b"a", b"z", 4),
+            installed_as_created(4, 7, 20, b"a", b"z", 4),
+            restated(3, &[6]),
+        ];
+        then("others", &others, None);
+    }
+}
+
+/// Clause 6 where a crash comes between the mark at never and the deletion: the replica stands
+/// beside its mark, at one start or at many, until it goes. From there on it is gone for good. A
+/// node that lost its engine meanwhile has lost the replica with it, and its start makes none.
+// D-NNN
+#[test]
+fn a_replica_beside_its_mark_at_never_waits_for_its_removal() {
+    let start = |ranges: &[u64]| [crashed(4), restated_leaving(4, ranges, &[(6, NEVER)])];
+    let waits = [&held()[..], &start(&[6]), &start(&[6])].concat();
+    let holds = "node 4 holds a replica of range 6, and it had left the range for good";
+    let then = |what: &str, records: &[&[TraceRecord]], breaks: Option<&str>| {
+        check_23(what, &[&waits[..], &records.concat()].concat(), breaks);
+    };
+    then("it stands", &[], None);
+    for cause in ENDS {
+        let gone = [ended(cause)];
+        then(cause.as_str(), &[&gone, &start(&[])], None);
+        let back = [&gone[..], &start(&[]), &start(&[6])];
+        then("back after its removal", &back, Some(holds));
+    }
+    then("a removal cut", &[&start(&[])], None);
+    then("back after that", &[&start(&[]), &start(&[6])], Some(holds));
+    let [crash, stands] = start(&[6]);
+    then(
+        "the engine lost",
+        &[&[crash, refused(4), stands]],
+        Some(holds),
+    );
+}
+
+/// Clause 6 where a crash cut the removal from the trace. Range 5 stood on the left of range 6 on
+/// node 4, and the start states it over range 6's keys. Then range 6 has ended, and the mark that
+/// the start names is at never. A lower one is that of a collection, which leaves range 5 as it
+/// was.
+// D-NNN
+#[test]
+fn a_start_that_shows_a_cut_merge_finds_the_mark_at_never() {
+    let starts = |what: &str, stands: &[TraceRecord], breaks: Option<(u64, u64)>| {
+        let ranges: Vec<u64> = (stands.iter())
+            .map(|record| match record.event {
+                TraceEvent::RangeDescriptor { range, .. } => range,
+                _ => unreachable!(),
+            })
+            .collect();
+        for at in [NEVER, NEVER - 1, 5, 4] {
+            let mut records = held();
+            records.extend([stated(4, 5, 9, b"A", b"a", 6), crashed(4)]);
+            records.extend(stands.iter().cloned());
+            records.push(restated_leaving(4, &ranges, &[(6, at)]));
+            let words = breaks.filter(|_| at < NEVER).map(|(over, generation)| {
+                format!(
+                    "node 4 had a replica of range 6 at generation 4, and its start holds range \
+                     {over} over the range's first key at generation {generation}: the range has \
+                     ended, and the start finds its mark at generation {at}"
+                )
+            });
+            check_23(
+                &format!("{what}, marked at {at}"),
+                &records,
+                words.as_deref(),
+            );
+        }
+    };
+    let over = |range, start: &'static [u8], end: &'static [u8], generation| {
+        stated(4, range, 20, start, end, generation)
+    };
+    starts("taken in", &[over(5, b"A", b"z", 7)], Some((5, 7)));
+    let split = [over(5, b"A", b"a", 8), over(9, b"a", b"m", 8)];
+    starts("split since", &split, Some((9, 8)));
+    starts("just above", &[over(5, b"A", b"b", 5)], Some((5, 5)));
+
+    starts("range 5 as it was", &[over(5, b"A", b"a", 6)], None);
+    starts(
+        "the first key alone is not held",
+        &[over(9, b"b", b"z", 8)],
+        None,
+    );
+    // A range of range 6's own generation or an older one held the key before range 6 did.
+    starts("not above", &[over(5, b"A", b"z", 4)], None);
+    starts("no range", &[], None);
 }
 
 /// Clause 5, at the removal: node 4 keeps the last term that its replica stated and the vote
