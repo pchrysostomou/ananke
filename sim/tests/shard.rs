@@ -108,6 +108,8 @@ struct Seen {
     retries_answered: Vec<(&'static str, bool, bool)>,
     /// The holds of a core for an install (D-237).
     install_holds: Vec<raft::InstallHold>,
+    // D-247: and for a deletion.
+    deletion_holds: Vec<raft::DeletionHold>,
     /// The first install whose hold has no record where it began (D-237).
     install_unstarted: Option<String>,
     /// The askers refused `NoRangeId` that stopped with no answer, asked of or not (D-143).
@@ -422,6 +424,7 @@ fn seen_of(seed: u64) -> Seen {
             .filter(|(_, changing, refused)| !changing.is_zero() || *refused > 0)
             .collect(),
         install_holds: report.checked.install_holds(),
+        deletion_holds: raft::deletion_holds(&report.checked.records, &report.checked.run),
         install_unstarted: report.checked.install_holds_have_their_start().err(),
         retries_unanswered: report
             .driver
@@ -751,6 +754,11 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         judged += s.judged;
     }
     println!("shard: {judged}");
+    // D-251: a leader counts no answer that says more than its own log holds.
+    assert_eq!(
+        judged.beyond, 0,
+        "an answer said more than its leader's log holds"
+    );
     // D-195: printed at every tier, not asserted.
     let mut unheld = raft::UnheldAnswers::default();
     let mut clients = raft::ClientStats::default();
@@ -935,6 +943,11 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         .flat_map(|(seed, s)| s.install_holds.iter().map(move |hold| (*hold, seed)))
         .collect();
     println!("{}", raft::holds_of_a_sweep("shard", &holds));
+    let holds: Vec<(raft::DeletionHold, u64)> = (0u64..)
+        .zip(&seen)
+        .flat_map(|(seed, s)| s.deletion_holds.iter().map(move |hold| (*hold, seed)))
+        .collect();
+    println!("{}", raft::deletions_of_a_sweep("shard", &holds));
     let unstarted: Vec<&String> = seen
         .iter()
         .filter_map(|s| s.install_unstarted.as_ref())
@@ -1788,7 +1801,7 @@ struct PlaceholderGrants {
 fn placeholder_grants_judged(records: &[TraceRecord]) -> PlaceholderGrants {
     let mut found = PlaceholderGrants::default();
     // Check 20 fed every record but the grants, cloned at each grant to judge it alone.
-    let mut fold = invariants::PlaceholderGrantsNothing::default();
+    let mut fold = invariants::PlaceholderVotesOnce::default();
     let mut placeholders: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut restated: BTreeSet<(u64, u64)> = BTreeSet::new();
     // (node, range): restated before the node's refusal, and nothing since.

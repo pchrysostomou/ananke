@@ -20,7 +20,7 @@ use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent};
 use ananke_raft::apply::{Command, apply_command, user_key};
 use ananke_raft::core::{
-    Input, Output, Persist, Raft, RaftConfig, Role, SnapshotAction, Variant, Variants,
+    Input, Output, Persist, Raft, RaftConfig, Role, STREAM_ROOM, SnapshotAction, Variant, Variants,
 };
 use ananke_raft::format::{FORMAT_FILE, Verdict, check_format, record_format};
 use ananke_raft::message::Message;
@@ -2149,4 +2149,293 @@ fn an_install_clears_the_lost_mark() {
             assert!(recovered.quarantined && !recovered.settled, "D-212");
         })
     });
+}
+
+/// Where the snapshot ends that [`Feeding`]'s leader starts with.
+const FIRST_SNAPSHOT: Index = 10;
+
+/// The threshold of [`Feeding`]'s servers.
+const FED_THRESHOLD: u64 = 4;
+
+/// A leader, server 1, that feeds its last snapshot to servers whose logs are empty. The other
+/// servers have all that it has, and they are a majority. Nothing here streams: a test says when
+/// a stream has ended and how.
+struct Feeding {
+    servers: BTreeMap<u64, Raft>,
+    /// The servers that hear nothing and answer nothing.
+    silent: BTreeSet<u64>,
+    /// The snapshot work that the leader has asked for.
+    asked: Vec<SnapshotAction>,
+}
+
+impl Feeding {
+    fn new(leader: Variant, fed: &[u64]) -> Self {
+        let have_all: &[u64] = if fed.len() > 1 { &[1, 2, 5] } else { &[1, 2] };
+        let voters = members(&[have_all, fed].concat());
+        let servers = have_all
+            .iter()
+            .chain(fed)
+            .map(|&id| {
+                let config = RaftConfig {
+                    snapshot_threshold: FED_THRESHOLD,
+                    variants: if id == 1 { leader } else { Variant::Correct }.into(),
+                    ..RaftConfig::default()
+                };
+                let server = if fed.contains(&id) {
+                    Raft::new(s(id), voters.clone(), config, 40 + id)
+                } else {
+                    at_a_snapshot(id, voters.clone(), config, FIRST_SNAPSHOT, 1)
+                };
+                (id, server)
+            })
+            .collect();
+        let mut feeding = Self {
+            servers,
+            silent: BTreeSet::new(),
+            asked: Vec::new(),
+        };
+        // The others' timers age first, so that none of them holds server 1 back.
+        for id in feeding.servers.keys().copied().collect::<Vec<_>>() {
+            for _ in 0..10 * u64::from(id != 1) {
+                let _ = feeding.servers.get_mut(&id).unwrap().step(Input::Tick);
+            }
+        }
+        for _ in 0..200 {
+            feeding.leader_steps(Input::Tick);
+            if feeding.leader().role() == Role::Leader {
+                break;
+            }
+        }
+        // A fresh leader takes no snapshot of its own accord for two election timeouts.
+        for _ in 0..30 {
+            feeding.leader_steps(Input::Tick);
+        }
+        assert_eq!(feeding.leader().role(), Role::Leader);
+        assert_eq!(feeding.streams(), fed.len(), "each of them is being fed");
+        assert_eq!(feeding.takes(), 0);
+        feeding
+    }
+
+    fn leader(&self) -> &Raft {
+        &self.servers[&1]
+    }
+
+    /// Steps the leader and delivers every message until none is left. The leader applies what
+    /// it commits.
+    fn leader_steps(&mut self, input: Input) {
+        let mut inflight = Vec::new();
+        self.step(1, input, &mut inflight);
+        while !inflight.is_empty() {
+            let (from, to, message) = inflight.remove(0);
+            if !self.silent.contains(&from.0) && !self.silent.contains(&to.0) {
+                let input = Input::Message {
+                    from,
+                    message,
+                    now: 0,
+                };
+                self.step(to.0, input, &mut inflight);
+            }
+            let commit = self.leader().commit();
+            if commit > self.leader().applied() {
+                self.step(1, Input::Applied(commit), &mut inflight);
+            }
+        }
+    }
+
+    fn step(&mut self, id: u64, input: Input, inflight: &mut Vec<(ServerId, ServerId, Message)>) {
+        let outputs = self.servers.get_mut(&id).unwrap().step(input);
+        for (to, message) in sends(&outputs) {
+            inflight.push((s(id), to, message));
+        }
+        self.asked
+            .extend(outputs.into_iter().filter_map(|output| match output {
+                Output::Snapshot(action) if id == 1 => Some(action),
+                _ => None,
+            }));
+    }
+
+    /// The leader gets one write after another, each with a tick behind it, until its log ends
+    /// at `last` or it asks for a snapshot. No write waits for a server that is being fed.
+    fn grows_to(&mut self, last: Index) {
+        let takes = self.takes();
+        while self.leader().last_index() < last && self.takes() == takes {
+            self.leader_steps(Input::Propose(Bytes::from("w")));
+            assert_eq!(self.leader().commit(), self.leader().last_index());
+            self.leader_steps(Input::Tick);
+        }
+    }
+
+    /// The take that the leader has asked for is done, at all that it has applied.
+    fn taken(&mut self) {
+        let (index, term) = (self.leader().applied(), self.leader().term());
+        self.leader_steps(Input::SnapshotTaken { index, term });
+    }
+
+    /// Server `id` has installed the snapshot that ends at `index`.
+    fn installed(&mut self, id: u64, index: Index, term: Term) {
+        let old = &self.servers[&id];
+        let (voters, config) = (old.membership().clone(), old.config().clone());
+        self.servers
+            .insert(id, at_a_snapshot(id, voters, config, index, term));
+        self.leader_steps(Input::SnapshotInstalled {
+            to: s(id),
+            index,
+            incarnation: 0,
+        });
+    }
+
+    fn given_up(&mut self, id: u64) {
+        let retake = false;
+        self.leader_steps(Input::SnapshotFailed { to: s(id), retake });
+    }
+
+    fn takes(&self) -> usize {
+        let take = |action: &&SnapshotAction| matches!(action, SnapshotAction::Take);
+        self.asked.iter().filter(take).count()
+    }
+
+    fn streams(&self) -> usize {
+        self.asked.len() - self.takes()
+    }
+}
+
+/// Server `id` in term 1 with nothing in its log behind a snapshot that ends at `index`.
+fn at_a_snapshot(
+    id: u64,
+    voters: Configuration,
+    config: RaftConfig,
+    index: Index,
+    term: Term,
+) -> Raft {
+    let (seed, log) = (40 + id, Vec::new());
+    Raft::restore_compacted(
+        s(id),
+        voters,
+        config,
+        seed,
+        1,
+        None,
+        index,
+        term,
+        None,
+        log,
+        false,
+    )
+}
+
+/// Where the leader's log ends when it takes its next snapshot while it streams the last one.
+/// The two servers that are fed have to be through, or the log four thresholds past the
+/// snapshot. The core as built before D-250 waits for neither.
+// D-250
+#[test]
+fn a_leader_takes_no_snapshot_while_it_streams_the_last_one() {
+    let ends = |leader, installed: &[u64]| {
+        let mut feeding = Feeding::new(leader, &[3, 4]);
+        for &id in installed {
+            feeding.installed(id, FIRST_SNAPSHOT, 1);
+        }
+        feeding.grows_to(FIRST_SNAPSHOT + 100);
+        assert_eq!(feeding.takes(), 1, "it takes one in the end");
+        feeding.leader().last_index() - FIRST_SNAPSHOT
+    };
+    let (one, room) = (FED_THRESHOLD + 1, STREAM_ROOM * FED_THRESHOLD + 1);
+    assert_eq!(ends(Variant::Correct, &[]), room);
+    assert_eq!(ends(Variant::Correct, &[3]), room, "it waits for the last");
+    assert_eq!(ends(Variant::Correct, &[3, 4]), one, "nothing is streamed");
+    assert_eq!(ends(Variant::TakesWhileItStreams, &[]), one);
+}
+
+/// A server has installed a snapshot and has been silent meanwhile, for longer than the leader
+/// waits before it takes a server for one that is gone. The leader's log has grown by three
+/// thresholds. What the server needs next is there, and stays until the server has it, though the
+/// leader takes its next snapshot at once. So the server is fed by appends from then on.
+// D-250
+#[test]
+fn a_fed_server_finds_what_it_needs_next_in_the_leaders_log() {
+    let mut feeding = Feeding::new(Variant::Correct, &[3]);
+    feeding.silent.insert(3);
+    feeding.grows_to(FIRST_SNAPSHOT + 3 * FED_THRESHOLD);
+    for _ in 0..30 {
+        feeding.leader_steps(Input::Tick);
+    }
+    assert_eq!((feeding.takes(), feeding.streams()), (0, 1));
+    feeding.installed(3, FIRST_SNAPSHOT, 1);
+    for _ in 0..10 {
+        feeding.leader_steps(Input::Tick);
+    }
+    assert_eq!(feeding.takes(), 1, "nothing is streamed any more");
+    feeding.taken();
+    assert_eq!(feeding.leader().first_index(), FIRST_SNAPSHOT + 1);
+    feeding.silent.clear();
+    for _ in 0..4 {
+        feeding.leader_steps(Input::Tick);
+    }
+    let last = feeding.leader().last_index();
+    assert_eq!(feeding.servers[&3].last_index(), last);
+    assert_eq!(feeding.leader().first_index(), last + 1, "now it is cut");
+    assert_eq!(feeding.streams(), 1, "one snapshot was enough");
+}
+
+/// A take is under way when a stream begins. Once it is done it cuts nothing that the server at
+/// the other end needs next, until the log is four thresholds past the snapshot that is streamed.
+/// Without the rule it cuts the log at once, and the server is fed again.
+// D-250
+#[test]
+fn a_take_that_was_under_way_does_not_cut_the_log_past_a_stream() {
+    for (leader, streams) in [(Variant::Correct, 2), (Variant::TakesWhileItStreams, 3)] {
+        let mut feeding = Feeding::new(leader, &[3]);
+        feeding.silent.insert(3);
+        feeding.given_up(3);
+        feeding.grows_to(FIRST_SNAPSHOT + 100);
+        assert_eq!((feeding.takes(), feeding.streams()), (1, 2));
+        feeding.silent.clear();
+        feeding.leader_steps(Input::Tick);
+        feeding.leader_steps(Input::Tick);
+        feeding.taken();
+        feeding.installed(3, FIRST_SNAPSHOT, 1);
+        assert_eq!(feeding.streams(), streams, "{leader:?}");
+        let all = feeding.leader().last_index();
+        assert_eq!(feeding.servers[&3].last_index() == all, streams == 2);
+    }
+    // The bound: once the log is past it, it is cut to the last snapshot that is done.
+    let mut feeding = Feeding::new(Variant::Correct, &[3]);
+    feeding.given_up(3);
+    feeding.silent.insert(3);
+    feeding.grows_to(FIRST_SNAPSHOT + 100);
+    feeding.silent.clear();
+    feeding.leader_steps(Input::Tick);
+    feeding.leader_steps(Input::Tick);
+    let (mut done, mut longest) = (0, 0);
+    while feeding.leader().first_index() == FIRST_SNAPSHOT + 1 {
+        let last = feeding.leader().last_index();
+        longest = last - FIRST_SNAPSHOT;
+        assert!(longest <= STREAM_ROOM * FED_THRESHOLD, "past the bound");
+        if feeding.takes() > done {
+            feeding.taken();
+            done += 1;
+        }
+        feeding.grows_to(last + 1);
+    }
+    assert_eq!(longest, STREAM_ROOM * FED_THRESHOLD);
+}
+
+/// A server that is gone holds nothing back. Its stream is given up in the end, and the leader
+/// begins the next one at once, but that one counts only from the server's first answer on.
+// D-250
+#[test]
+fn a_stream_to_a_server_that_is_gone_holds_no_snapshot_back() {
+    for (gone, ends) in [(true, 1), (false, STREAM_ROOM)] {
+        let mut feeding = Feeding::new(Variant::Correct, &[3]);
+        if gone {
+            feeding.silent.insert(3);
+        }
+        feeding.given_up(3);
+        for _ in 0..4 {
+            feeding.leader_steps(Input::Tick);
+        }
+        assert_eq!(feeding.streams(), 2, "the next stream is under way");
+        feeding.grows_to(FIRST_SNAPSHOT + 100);
+        let last = feeding.leader().last_index();
+        assert_eq!(last - FIRST_SNAPSHOT, ends * FED_THRESHOLD + 1);
+    }
 }
