@@ -1034,11 +1034,11 @@ exactly `voters`, and sets R's state to `Subsumed { into: L, into_start: a, begu
 index: f }` in the apply batch. From `f` on, R applies every command as nothing, serves
 no read, refuses splits and changes, and answers requests `RangeMismatch` (§3). R's Raft
 group keeps running, so its lagging replicas still reach `f`. The coordinator then asks
-R's leader how R stands. It goes by that answer and not by the answer to its `Subsume`,
-since a copy of `Subsume` applies as nothing where the first took effect. R's leader
-looks first at whether R is frozen for this attempt and whether its core has a change in
-flight. After that it reads R's descriptor as it stands, by a linearizable read, and
-answers with all three.
+R's leader how R stands, by the read `MergeStatus { left: L, begun: h }`. It goes by
+that answer and not by the answer to its `Subsume`, since a copy of `Subsume` applies as
+nothing where the first took effect. R's leader looks first at whether R is frozen for
+this attempt and whether its core has a change in flight. After that it reads R's
+descriptor as it stands, by a linearizable read, and answers with all three.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
@@ -1074,15 +1074,16 @@ node's merged range without writes R committed below `f`. A replica of R that ne
 reaches `f`, its node down, holds the merge until the coordinator aborts it (below). The
 check is repeated at step 3's apply on each node, against that node's replica of R.
 
-**3. `Merge { right: R's descriptor at f, begun: h, f }` in L's log.** Each replica of L
-applies it at index `m`. If L is not `Merging` with `begun: h`, the attempt has already
-ended, by a merge or an abort, and the entry applies as nothing. Otherwise it re-checks:
-the carried descriptor is R's, `Subsumed { into: L, into_start: a, begun: h, index: f }`
-at generation g_R; L's end is R's start; L's configuration at `m`, the latest at or
-below `m` in its log, is plain with R's voters. These checks read only state every
-replica of L shares, and if any fails the entry applies as an abort, as `MergeAbort`
-does below. The last check is this node's own: its replica of R is initialised, subsumed
-at `f`, and has applied at least `f`. Otherwise one synced batch holds:
+**3. `Merge { right: R's descriptor at f, begun: h, right_index: f }` in L's log.** Each
+replica of L applies it at index `m`. If L is not `Merging` with `begun: h`, the attempt
+has already ended, by a merge or an abort, and the entry applies as nothing. Otherwise
+it re-checks: the carried descriptor is R's, `Subsumed { into: L, into_start: a, begun:
+h, index: f }` at generation g_R; L's end is R's start; L's configuration at `m`, the
+latest at or below `m` in its log, is plain with R's voters. These checks read only
+state every replica of L shares, and if any fails the entry applies as an abort, as
+`MergeAbort` does below. The last check is this node's own: its replica of R is
+initialised, subsumed at `f`, and has applied at least `f`. Otherwise one synced batch
+holds:
 
 - L's applied index, `m`;
 - `m` once more, as the index of L's last merge, for a server that joins L later (§7,
@@ -1181,22 +1182,22 @@ from a replica's applied state may propose the unfreeze. Check 12 of §8 folds t
 A new leader of L resumes an attempt that it finds, whether L is `Merging` when it takes
 office or `MergeBegin` applies only later. It asks R's leader, and completes or aborts
 once it may propose. A leader of R whose range has stayed subsumed longer than a bound
-asks L's leader whether there is an abort record of L and `h`, which any replica of L
-may answer from its applied state. It asks again after every such bound, as long as R is
-frozen: at the first ask the attempt can still be open, and it can end in an abort whose
-coordinator fails before its unfreeze. It finds L's leader through meta, which answers
-by key and not by range id, with the key `into_start`. L's start never changes while L
-lives, and after a merge of L into another range the same key finds its heir (D-208). On
-such a record R's leader proposes `Unfreeze`; this is what unfreezes R after a
-coordinator that saw its abort take effect lost office before its unfreeze committed
-(Q24). It asks with R's own start key too, as a collector does, since after the merge L
-can be split at `k` or below it. That answer can show that R was merged: another range
-covers R's start key at a generation above R's. R's leader may not know that. Two nodes
-can leave L's voters before they have applied `m`. Their replicas of R still elect a
-leader, so neither falls silent, and no collector asks. A replica of R that gets this
-answer takes it as a collector takes its own (§7), by the second proof of D-208. It is
-no proof while a replica of L on the same node has data and may still come to `m`: that
-one needs this R.
+asks L's leader whether there is an abort record of L and `h`, by the same read, which
+any replica of L may answer from its applied state. It asks again after every such
+bound, as long as R is frozen: at the first ask the attempt can still be open, and it
+can end in an abort whose coordinator fails before its unfreeze. It finds L's leader
+through meta, which answers by key and not by range id, with the key `into_start`. L's
+start never changes while L lives, and after a merge of L into another range the same
+key finds its heir (D-208). On such a record R's leader proposes `Unfreeze`; this is
+what unfreezes R after a coordinator that saw its abort take effect lost office before
+its unfreeze committed (Q24). It asks with R's own start key too, as a collector does,
+since after the merge L can be split at `k` or below it. That answer can show that R was
+merged: another range covers R's start key at a generation above R's. R's leader may not
+know that. Two nodes can leave L's voters before they have applied `m`. Their replicas
+of R still elect a leader, so neither falls silent, and no collector asks. A replica of
+R that gets this answer takes it as a collector takes its own (§7), by the second proof
+of D-208. It is no proof while a replica of L on the same node has data and may still
+come to `m`: that one needs this R.
 
 **Resending range commands.** Every entry of the merge names its attempt and re-checks it
 at apply, so a copy applies as nothing, and the coordinator resends a command whose

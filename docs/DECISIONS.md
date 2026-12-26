@@ -46436,4 +46436,112 @@ Each plant ran alone, and the test named beside it was red (runs 51858635863, 51
 
 ---
 
-_Next entry: D-240. Add one before implementing anything not covered above._
+## D-240 — The bytes of a merge: what a range's state says while it merges, and the seven commands (SHARD.md §1, §6, §11; Stage E; after D-208; decided under the owner's delegation)
+
+**Words.** A *range* is a piece of the keyspace with a Raft group of its own. A *merge* takes a range L and the
+range R to its right into one. Its entries are `MergeBegin` in L's log, at index `h`; `Subsume` in R's, at `f`,
+which *freezes* R; and `Merge` in L's. An *attempt* is one try at a merge, and L with `h` names it. If it is given
+up, `MergeAbort` in L's log ends it and `Unfreeze` in R's ends the freeze. L's leader runs the attempt. The
+*coordinator* is that leader in this role. A range's *descriptor* says which keys it has, on which servers, at
+which generation and in which *state*. Each replica keeps it on disk, written in the batch of the entry that
+changes it. A node *hosts* ranges. The older server of one Raft group (`ananke_raft::run`) hosts none.
+
+**Question.** The merge's rules (M2 in D-208's table), its checks and its code all need the same types and bytes.
+D-208 says which commands there are, with their tags, and which keys two of them carry. Open were where a
+range keeps its attempt, how the fields lie on disk and on the wire, what the read `MergeStatus` asks, and what a
+node does with such a command before any code can apply it.
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). Nothing uses these
+types yet. No scenario sends a merge's command, and no pinned trace hash moves.
+
+### What was decided
+
+1. **The attempt is part of the range's state.** `RangeState` is `Live`, `Merging { right, right_generation,
+   begun }` or `Subsumed { into, into_start, begun, index }`, as SHARD.md §1 has it. `right`, `into`, `begun` and
+   `index` are numbers. `into_start` is L's start key, encoded as a descriptor's own keys are. So the type is no
+   longer `Copy` (D-208). `is_subsumed()` says whether a range is frozen, whichever attempt froze it. The
+   comparisons that asked for `Subsumed` ask that. *Not chosen:* fields of their own in the descriptor. They would
+   be empty on every live range, a frozen range could lack them, and every place that builds a descriptor
+   would change.
+2. **A live descriptor keeps its bytes.** The state is still one byte, and nothing follows it on a live range. On
+   a merging one `right`, `right_generation` and `begun` follow, each of eight bytes. On a frozen one follow `into`,
+   the length of `into_start` in four bytes, the key, `begun` and `index`. Integers are little-endian, as in the
+   rest. So a store that today's build wrote opens as it is, and the store's format number stays. No build has
+   written the two other states. An earlier build refuses a descriptor that holds one, since it finds bytes
+   behind the state, and does not misread it.
+3. **The seven commands** have the tags 16 to 22 in D-208's order, and their fields in the order of SHARD.md §6:
+
+   | Tag | Command | Fields |
+   |---|---|---|
+   | 16 | `MergeBegin` | `right`, `right_generation`, `boundary`, `voters` |
+   | 17 | `Subsume` | `into`, `into_start`, `begun`, `right_generation`, `voters` |
+   | 18 | `Merge` | `right`, `begun`, `right_index` |
+   | 19 | `MergeAbort` | `right`, `begun` |
+   | 20 | `Unfreeze` | `from`, `begun`, `index` |
+   | 21 | `RequestMerge` | `right` |
+   | 22 | `MergeStatus` | `left`, `begun` |
+
+   `boundary` and `into_start` are encoded keys, as a descriptor holds them, so a replica compares them with its
+   own descriptor byte for byte. (A split names its key as a user does.) In `Merge`, `right` is R's whole
+   descriptor. The Raft crate carries it as bytes and does not read it, as it does with a meta update's.
+4. **`Merge` calls `f` `right_index`.** SHARD.md gave that field no name. In an entry of L's log `index` would read
+   as the place of the entry itself. The trace's record of a merge has `right_index` for `f` already.
+5. **`MergeStatus` names an attempt, by L and `h`.** Two ask it (D-208): the coordinator asks R whether it is frozen
+   for this attempt, and R's leader asks L, or the range that took L in, whether the attempt was given up. The
+   second has to name L, since an index alone could be that of an attempt of the heir. One form serves both. *Left
+   open:* the bytes of the answer. What it has to say is for M2's rules, which are written beside this.
+6. **A node refuses all seven at receipt, until there is code that applies them.** The older server answers as it
+   answers every command about a range: `RangeMismatch`, with nothing in it. A node that holds a replica of the
+   range answers `RangeMismatch` with the range's own descriptor. That reply says that the command did not take
+   effect. *Why on a node too:* its last rule for a request is to propose whatever it does not know. It would have
+   put the entry in the log, applied it as nothing, and told the asker `Done`. The read would have waited in its
+   table for good. *Not chosen:* no answer, as before today, when the tag did not parse. An operator would wait for
+   nothing. Nor a refusal of its own: what a merge's request is refused with comes with the coordinator (M5).
+   The pull requests that give a command its meaning take it out of this rule.
+7. **What the studio shows.** The line of a descriptor carries the attempt's fields where there is one, and is what
+   it was where there is none. There `f` is `subsumed`, as in the record of an unfreeze, since `index` is taken on
+   that line. A client's packet shows the command's name and its attempt. It leaves out the keys and the
+   voters.
+
+### What holds it
+
+| Rule | Test |
+|---|---|
+| 2, a live range | `a_live_descriptor_has_the_bytes_that_a_store_of_an_earlier_build_holds`: the bytes are written out by hand |
+| 1, 2, the merge's states | `a_merges_states_keep_their_attempt_and_a_torn_one_is_refused`: the bytes by hand, every cut, one byte more, an unknown state |
+| 1, who is frozen | `a_frozen_range_refuses_its_keys_at_receipt_and_a_merging_one_serves_them`, and for check 9 of SHARD.md §8 `a_key_read_or_written_in_a_frozen_range_is_a_violation_and_in_a_merging_one_is_none` |
+| 3, 4, 5, the commands | `a_merges_commands_have_their_tags_and_bytes_and_torn_ones_are_refused`: the bytes by hand, every cut, one byte more, a count of voters with no voters behind it |
+| 5, what is a read | `a_merges_commands_touch_no_key_and_only_its_status_is_a_read` |
+| 6 | `a_one_group_leader_refuses_every_command_of_a_merge_and_appends_none`, `a_leader_refuses_every_command_of_a_merge_at_receipt` |
+| 7 | `a_descriptors_line_names_the_merge_its_range_is_in`, `the_studio_names_each_command_of_a_merge_and_its_attempt` |
+
+Each of them fails on a tree with that one rule broken (D-203). The pull request has the runs.
+
+### What is not covered
+
+- **Nothing writes the two states yet.** So no test has a merging or frozen range at seven places where the
+  state counts: the check at the apply of an entry and the one at the serving of a read; the refusal of a move,
+  of a split at its proposal and of a split at its apply; the apply of a change of voters, which has to keep the
+  state; and the record of a descriptor at a start and after such a change. The pull request that freezes a
+  range brings those runs (M4).
+- **Two builds in one cluster.** A node whose build has no code for a merge's entry applies it as nothing and
+  reports no error. That is so for a build from before this one, which cannot parse the entry, and for this one,
+  which can. Its replica then differs from the others for good. A build from before this one also leaves a
+  descriptor in one of the two states out of a meta update. So a merge's entry may be proposed only where every
+  node applies it. That every node parses it is not enough. No build proposes one yet. M4 has to say how that is
+  known, or that all nodes are updated first, as for every command since the first release.
+
+### SHARD.md
+
+- **§6, step 3.** It was "`Merge { right: R's descriptor at f, begun: h, f }`". The last field is `right_index: f`.
+- **§6, step 2.** It was "The coordinator then asks R's leader how R stands." It has "by the read `MergeStatus {
+  left: L, begun: h }`" now.
+- **§6, the new leader.** It was "asks L's leader whether there is an abort record of L and `h`, which any replica
+  of L may answer". It has "by the same read" now.
+
+No older entry changes.
+
+---
+
+_Next entry: D-241. Add one before implementing anything not covered above._
