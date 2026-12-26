@@ -46773,9 +46773,9 @@ equivalence test lists the check against `RebalancerIgnoresLeaders`, which was m
 **Question.** A node that is to delete its replica of a range holds the replica's core first, and a held core takes no
 tick. D-166 excuses such a replica from the timer check if the node ends the hold within 300 ms by its own clock. But
 the deletion is a job like others. It waits in the node's `apply` task and then in its `snapshot` task, and each takes
-one job at a time, in order. Where installs of other ranges stand before it, a correct node is past 300 ms. In seed 13
-on the tree of D-237 the hold took 461 ms. In seed 184 of a sweep with harder moves it took 301.7 ms by a true clock,
-and the deletion came 9 ms after its turn. The check named both nodes.
+one job at a time, in order. Where installs of other ranges stand before it, a correct node can be past 300 ms. In seed
+13 on the tree of D-237 the hold took 461 ms by the node's clock. In seed 184 of a sweep with harder moves it took 301.7
+ms by a true clock, and the deletion came 9 ms after its turn. The check named both nodes.
 
 **Decided 2026-12-26** under the owner's delegation of 2026-12-10
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). The 300 ms stay, and they
@@ -46842,17 +46842,23 @@ writes them, showed no difference. Eight million had records written up to 420 m
 390 of these differ, and in each that was looked at a replica's records stand in another order than its node decided them.
 
 **Seeds 13 and 184.** With this change both sweeps are green over their first 200 seeds, and without it each fails on
-its seed with the words above (runs [51947094897](https://github.com/pchrysostomou/ananke/actions/runs/51947094897) and
+its seed, where the timer check names the replica (runs [51947094897](https://github.com/pchrysostomou/ananke/actions/runs/51947094897) and
 [51947113093](https://github.com/pchrysostomou/ananke/actions/runs/51947113093)). Seed 13's hold was 461.4 ms in all, and seed 184's 326.7 ms, by the nodes' clocks.
 
 **Not covered.**
-- **A correct node can still be named, though seldom** (#412). What stands before a deletion is not all in its turn: a take that
-  began in the hold, entries that the `apply` task applies first, and the end of a take, which goes on for a while after its
-  record. Their time counts against the deletion. On 10,002 seeds 41.9 ms of room were left. If each hold drew its clock anew
-  from all of them, 0.13 holds in 10,002 seeds would be past the bound, where it was 8.1 before. The replica has to owe an
-  election too before the check says a word. An install that was refused or let go does not stand in the trace either.
-- A node that passes a deletion over for every install that comes puts its turn off with each. The 2 s in all are its
-  bound. The check names it on 80 of 500 runs of the membership scenario and on 13 of the sharded sweep.
+- **A correct node can still be named, though seldom** (#412). What stands before a deletion is not all in its turn: a
+  take that began in the hold, entries that the `apply` task applies first, the jobs of the `snapshot` task that install
+  nothing (a stream that it opens, a chunk, the sweep of old checkpoints), and the end of a take or of an install into a
+  placeholder, which go on for a while after their record. Their time counts against the deletion. On 10,002 seeds 41.9
+  ms of room were left. If each hold drew its clock anew from all of them, 0.13 holds in 10,002 seeds would be past the
+  bound, where it was 8.1 before. The replica has to owe an election too before the check says a word. An install that
+  was refused or let go does not count either: the `raft` task writes its release down after the job has ended, and the
+  deletion can have its turn by then.
+- **A node that is late for no reason can hide behind its own installs.** If an install of another range ends in the
+  hold, or a take that had begun before it, the deletion has 300 ms from there, whatever the node did until then. So it
+  can come up to 1.7 s later than 300 ms, 2 s in all, by the node's clock, and one such job is enough. A node that
+  passes the deletion over for every install that comes is named on 80 of 500 runs of the membership scenario and on 13
+  of the sharded sweep.
 - The deletion's own part is not measured apart from what stands in front of it.
 
 ---
