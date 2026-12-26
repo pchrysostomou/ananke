@@ -1032,8 +1032,8 @@ struct Learner {
     // D-223: a configuration carries its voters' addresses.
     located: bool,
     /// The tick at which the leader last heard of the learner, or accepted the change: an
-    /// answer to an append, whatever it says, or word that it took a chunk of the snapshot
-    /// streamed to it. The leader gives the change up [`SILENT_TIMEOUTS`] after it.
+    /// answer to an append, whatever it says, or word that the snapshot streamed to it has got
+    /// further than before. The leader gives the change up [`SILENT_TIMEOUTS`] after it.
     // D-245: a change whose new server is silent is given up.
     heard: u64,
 }
