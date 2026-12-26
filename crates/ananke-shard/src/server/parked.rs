@@ -189,13 +189,23 @@ impl<E: Environment> ServerHost<E> {
 pub(super) struct Owed {
     local: Queue<Local>,
     right: RangeId,
+    result: io::Result<bool>,
 }
 
 impl Owed {
     /// What is owed for `right`, whose core was held for this job.
     pub(super) fn new(local: &Queue<Local>, right: RangeId) -> Self {
-        let local = local.clone();
-        Self { local, right }
+        Self {
+            local: local.clone(),
+            right,
+            result: Ok(false),
+        }
+    }
+
+    /// The job failed with `error`. The word says so, and the `raft` task ends with it, as it does
+    /// after a collection that failed.
+    pub(super) fn failed(mut self, error: io::Error) {
+        self.result = Err(error);
     }
 }
 
@@ -203,7 +213,7 @@ impl Drop for Owed {
     fn drop(&mut self) {
         self.local.push(Local::MergeFinished {
             range: self.right,
-            result: Ok(false),
+            result: std::mem::replace(&mut self.result, Ok(false)),
         });
     }
 }

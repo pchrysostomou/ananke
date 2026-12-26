@@ -4016,7 +4016,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
     fn run(&self, job: ApplyJob) -> Boxed<'_, ()> {
         Box::pin(async move {
             let ApplyJob { range, work } = job;
-            let _owed = match &work {
+            let mut owed = match &work {
                 ApplyWork::Merge {
                     right, held: true, ..
                 } => Some(parked::Owed::new(&self.local, *right)),
@@ -4153,8 +4153,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     Some(Command::Split { key, right }) => Some((key.clone(), *right)),
                     _ => None,
                 };
-                // One of the four entries of a merge that change a range's state and nothing
-                // else (SHARD.md §6), for `change_state`.
+                // An entry of a merge (SHARD.md §6), for `change_state`.
                 // D-NNN
                 let state_entry = applied_command.and_then(merge::state_entry);
                 let registration = match applied_command {
@@ -4271,7 +4270,14 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             meta_effect = Some(effect);
                             outcome
                         }
+                        // Where a core is held for the entry, the `raft` task waits for the word
+                        // that ends the hold, and the error goes with it.
+                        // D-NNN
                         Err(error) => {
+                            if let Some(owed) = owed.take() {
+                                owed.failed(error);
+                                return;
+                            }
                             self.env.trace(TraceEvent::RaftServerFailed {
                                 server: self.id.0,
                                 reason: error.to_string(),

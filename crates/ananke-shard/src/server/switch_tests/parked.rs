@@ -411,3 +411,94 @@ fn a_merge_that_meets_a_collection_of_r_goes_on_with_its_core_or_without_one() {
     assert!(some(&met, "removed", "merge") && some(&met, "merge", "removed"));
     assert!(met.iter().all(|order| order.contains(&"merge")));
 }
+
+/// Every check of this `Merge` passes: L is in the attempt that the entry names, and the entry has
+/// R's descriptor as the freeze left it. No node can take R in yet, so this one stops and says why.
+/// Where it holds R's core for the entry, the word that ends the hold carries the error, and the
+/// `raft` task ends with it. Where it has no R nobody waits for a word, and the trace has the error.
+// D-NNN: the entry applies, but for its body.
+#[test]
+fn a_merge_that_would_take_r_in_stops_the_node() {
+    const BEGUN: Index = 2;
+    let l_start = || first_descriptor(&left()).start;
+    let entry = move || {
+        let mut taken = first_descriptor(&right());
+        taken.state = RangeState::Subsumed {
+            into: L.get(),
+            into_start: l_start(),
+            begun: BEGUN,
+            index: BEFORE,
+        };
+        let command = Command::Merge {
+            right: taken.encode(),
+            begun: BEGUN,
+            right_index: BEFORE,
+        };
+        Entry {
+            term: TERM,
+            index: BEFORE + 1,
+            payload: Payload::Command(command.encode()),
+        }
+    };
+    for has_r in [true, false] {
+        let run = move |env: SimEnv| async move {
+            let local = Queue::new();
+            let (host, applier) = holding_both(&env, &local).await;
+            let mut merging = first_descriptor(&left());
+            merging.state = RangeState::Merging {
+                right: R.get(),
+                right_generation: FIRST_GENERATION,
+                begun: BEGUN,
+            };
+            let of_l = lock(&host.stores)[&L].clone();
+            let mut state = WriteBatch::new();
+            state.put(of_l.prefix().descriptor_key(), merging.encode());
+            let written = of_l.engine().write(state, true).await;
+            written.expect("a write");
+            let mut cores = Cores::new(host.node);
+            cores.insert(L, core(L));
+            if has_r {
+                cores.insert(R, core(R));
+            } else {
+                lock(&host.stores).remove(&R);
+            }
+            let jobs = host.jobs.clone();
+            env.clone().spawn("apply", async move {
+                apply(&jobs, &applier, NodeVariants::correct()).await;
+            });
+            env.clone().spawn("the end", {
+                let (env, local) = (env.clone(), local.clone());
+                async move {
+                    env.clock().sleep(Duration::from_secs(1)).await;
+                    local.close();
+                }
+            });
+            host.hand_over(ApplyJob {
+                range: L,
+                work: ApplyWork::Entries(vec![entry()]),
+            });
+            let task = TaskConfig {
+                id: host.id,
+                tick: Duration::from_secs(60),
+                variants: host.node,
+                cores: ananke_raft::core::Variants::correct(),
+                ranges: RangeVariants::correct(),
+            };
+            let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
+            let ended = node.raft(&Inbox::new(1 << 20), &local).await;
+            (ended.map_err(|error| error.to_string()), of_l.applied())
+        };
+        let ((ended, applied), trace) = crate::install::tests::on_a_node_with_a_disk(run);
+        let why = |text: &str| text.contains("takes in range 3");
+        let traced = trace.iter().any(|record| {
+            matches!(&record.event, TraceEvent::RaftServerFailed { reason, .. } if why(reason))
+        });
+        assert_eq!(applied, BEFORE, "nothing of the entry is written");
+        assert_eq!(
+            ended.is_err_and(|error| why(&error)),
+            has_r,
+            "the raft task"
+        );
+        assert_eq!(traced, !has_r, "the trace");
+    }
+}

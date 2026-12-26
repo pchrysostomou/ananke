@@ -589,20 +589,88 @@ fn a_command_in_a_frozen_range_applies_as_nothing_until_the_freeze_ends() {
     );
 }
 
-/// The merge's own entry, the operator's request and the read are none of the four.
+/// `Merge` for the attempt `begun`, with `right` as the descriptor of the range that it takes in.
+fn merge(right: RangeDescriptor, begun: Index) -> Merging {
+    Merging::Merge(crate::merge::Merge {
+        right,
+        begun,
+        right_index: BEGUN,
+    })
+}
+
+/// A `Merge` that fails a check which every replica of L makes ends the attempt as an abort does:
+/// here the entry names another range than L's own state. The abort's event names the range of the
+/// state, which is the one that is frozen. A second copy finds no attempt and applies as nothing.
+// D-NNN: `Merge` too.
 #[test]
-fn only_four_commands_change_a_state() {
-    let four = [begin(), subsume(), abort(FIRST), unfreeze(FIRST)];
-    for entry in four {
+fn a_merge_that_fails_a_check_ends_its_attempt_as_an_abort_does() {
+    let wrong = || merge(here(frozen(FIRST)), FIRST);
+    let left = applied(Start::at(RangeState::Live), &[begin(), wrong(), wrong()]);
+    let live = here(RangeState::Live);
+    let aborted = TraceEvent::RangeMergeAborted {
+        range: HERE.get(),
+        right: OTHER,
+        begun: FIRST,
+        index: FIRST + 1,
+    };
+    let gave_up = Some((Some(aborted), live.clone()));
+    let expected = [
+        said(HERE, FIRST, &begin(), Some((None, here(merging(FIRST))))),
+        said(HERE, FIRST + 1, &wrong(), gave_up),
+        said(HERE, FIRST + 2, &wrong(), None),
+    ];
+    let record = AbortRecord {
+        left: HERE.get(),
+        left_start: user_key(b"k0"),
+        begun: FIRST,
+    };
+    assert_eq!(
+        left,
+        Left {
+            said: expected.concat(),
+            held: Some(live),
+            records: vec![record],
+            applied: FIRST + 2,
+        }
+    );
+}
+
+/// Where every check passes the apply fails before it writes anything, and says why: no node can
+/// take a range in yet.
+// D-NNN: `Merge` too.
+#[test]
+fn a_merge_that_passes_every_check_is_an_error_and_writes_nothing() {
+    let taken = RangeDescriptor {
+        range: RangeId(OTHER),
+        start: user_key(b"k5"),
+        end: user_key(b"k9"),
+        generation: GENERATION,
+        voters: voters(),
+        state: RangeState::Subsumed {
+            into: HERE.get(),
+            into_start: user_key(b"k0"),
+            begun: FIRST,
+            index: BEGUN,
+        },
+    };
+    let left = applied(Start::at(RangeState::Live), &[begin(), merge(taken, FIRST)]);
+    let stopped = |event: &TraceEvent| {
+        matches!(event, TraceEvent::RaftServerFailed { reason, .. }
+            if reason.contains(&format!("takes in range {OTHER}")))
+    };
+    assert!(left.said.last().is_some_and(stopped), "{:?}", left.said);
+    assert_eq!(left.held, Some(here(merging(FIRST))));
+    assert_eq!((left.records, left.applied), (Vec::new(), FIRST));
+}
+
+/// The operator's request and the read are no entry of a merge.
+#[test]
+fn only_the_entries_of_a_merge_change_a_state() {
+    let last = merge(here(frozen(FIRST)), BEGUN);
+    for entry in [begin(), subsume(), abort(FIRST), unfreeze(FIRST), last] {
         assert_eq!(state_entry(&entry.command()), Some(entry));
     }
-    let merge = Merging::Merge(crate::merge::Merge {
-        right: here(frozen(FIRST)),
-        begun: BEGUN,
-        right_index: FIRST,
-    });
     let none = [
-        merge.command(),
         Command::RequestMerge { right: OTHER },
         Command::MergeStatus {
             left: OTHER,
