@@ -43187,6 +43187,8 @@ holds no wait, and D-191 says what a node does then.
 
 No older entry changes. RAFT.md, SPEC.md and README.md say nothing that the nine points make untrue.
 
+---
+
 ## D-223 — A configuration carries the addresses of its voters, so a range elects a leader without range 0 (SHARD.md §2, §5, §7, §8; RAFT.md §3; #320; amends D-159, D-180 and D-186; decided under the owner's delegation)
 
 **What was wrong.** A cluster starts from three bootstrap nodes, 1 to 3, and the configuration file
