@@ -73,8 +73,11 @@
 //!   [`RangeVariant::RefillTurnMovesTwice`] (D-209), and
 //!   [`RangeVariant::AppliedCopyDropped`] (D-210). A set with all three runs the node as it
 //!   was before the two decisions, schedule for schedule.
+//!   Two keep what let a write take effect twice around a split (#327, D-249):
+//!   [`RangeVariant::ClientTakesAnyRefusal`] the client's half, and
+//!   [`RangeVariant::SpanBeforeRecord`] the server's.
 //!
-//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the thirteen
+//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the twenty
 //! instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;
@@ -98,6 +101,7 @@
 // D-228: `SplitCreatesRightOnNonVoter`, §10's variant for a split on a learner.
 // D-229: `GcBeforeRemovalCommitted`, §10's variant for what a collection rests on.
 // D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
+// D-249: a client and a server as they were before a late copy of a write was looked into.
 // D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
 
 use std::fmt;
@@ -194,13 +198,13 @@ pub enum RangeVariant {
     IncarnationPerRangeStream,
     /// A placeholder grants votes: a node that holds no replica of a range answers
     /// that range's `PreVote` and `RequestVote` granted, every one it receives, with
-    /// nothing durable, where SHARD.md §5 has a placeholder grant nothing (Q22) and
-    /// D-033's usual rules were written for a server with a store to hold a vote in.
-    /// Check 20 sees the first grant: a `RaftVote` granted for a range its node has
-    /// traced no `RangeCreated` of (SHARD.md §8, §10). A placeholder that keeps no
-    /// vote can give one term's vote to two candidates, and a right half whose other
-    /// replicas are down elects with it.
+    /// nothing durable, also where its engine has held the range or was built anew, where
+    /// SHARD.md §5 has it silent (Q22). Check 20 sees the first grant: a `RaftVote` granted
+    /// for a range its node has traced no `RangeCreated` of, with no `RangePromised` before it
+    /// (SHARD.md §8, §10). A placeholder that keeps no vote can give one term's vote to two
+    /// candidates.
     // D-109
+    // D-251: a correct one votes too, and says what it keeps.
     UninitialisedReplicaVotes,
     /// A node installs every snapshot it is streamed, where SHARD.md §5's overlap rule
     /// (Q27) installs one only if its span overlaps no other initialised replica on the
@@ -254,8 +258,9 @@ pub enum RangeVariant {
     /// at the restatement after the drop: R is owed from node 1's apply of the split and
     /// kept across its restarts, the owner's reading R of D-107. A node that is no bootstrap
     /// node drops every replica at its restart, one that a move put there too. No check but
-    /// check 23's fourth clause sees that (D-211, D-216). A test instrument outside
-    /// §10's count: §10's variant for the clause is
+    /// check 23's fourth clause sees that (D-211, D-216). The start does not read what its
+    /// placeholders had promised either: the node is broken, and check 20 may name it first
+    /// (D-251). A test instrument outside §10's count: §10's variant for the clause is
     /// [`RangeVariant::SplitNotAtomicWithDescriptor`], and this one asserts it from Stage C
     /// (PROPOSED D-141).
     // PROPOSED(D-141)
@@ -441,12 +446,43 @@ pub enum RangeVariant {
     /// bound of §8 on a move sees it. The bug is the rebalancer's, so no node reads it.
     // D-234
     MoveNeverRetried,
+    /// The client as it was before D-249. It takes a refusal, or a "not the leader", of its
+    /// request's number from any server, until a node with no replica of the range has refused
+    /// it (D-195, K1). And it writes again under a new number after any replica's refusal, though
+    /// another server that it sent the write to may have done it. Either way one write can take
+    /// effect in both halves of a split (#327). The bug is the client's, so no node reads it.
+    // D-249
+    ClientTakesAnyRefusal,
+    /// A replica looks at its span before its record of the writes that it proposed, as before
+    /// D-249, and the record goes with the replica when its node gives the range up. So a late
+    /// copy of a write that this node has proposed is refused after a split (#327).
+    // D-249
+    SpanBeforeRecord,
     /// A node drops an answer that it has no route for, as before D-230, but for a placeholder's
     /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
     /// arrives, and with range 0 silent nobody is elected (issue #320). It drops the chunks of a
     /// stream that it cannot answer too, as D-180 had it. An instrument outside §10's count.
     // D-230
     UnroutedAnswerDropped,
+    /// A placeholder votes for nobody, as before D-251. So one lost store can leave a range
+    /// without a leader for good, where another node was behind (issue #220). An instrument
+    /// outside §10's count, for the runs that were found on it.
+    // D-251: a placeholder votes where its engine has never held the range.
+    PlaceholderNeverVotes,
+    /// A placeholder gives its vote and keeps it in memory alone. A node that restarts between two
+    /// candidates of one term votes for both. An instrument outside §10's count.
+    // D-251
+    PlaceholderVoteNotDurable,
+    /// A split's apply and an install begin a replica in their own term and with no vote, whatever
+    /// the node's placeholder has promised. The replica can vote again in a term in which the
+    /// placeholder voted. An instrument outside §10's count.
+    // D-251
+    ReplicaForgetsPromise,
+    /// A node drops the request for a vote that comes while it makes a replica of the range. The
+    /// candidate asks once in a term, so an election that two voters could decide at once waits
+    /// for a whole election timeout. An instrument outside §10's count.
+    // D-251
+    VoteRequestNotKept,
 }
 
 impl RangeVariant {
@@ -489,6 +525,12 @@ impl RangeVariant {
         RangeVariant::SplitCreatesRightOnNonVoter,
         RangeVariant::UnroutedAnswerDropped,
         RangeVariant::MoveNeverRetried,
+        RangeVariant::ClientTakesAnyRefusal,
+        RangeVariant::SpanBeforeRecord,
+        RangeVariant::PlaceholderNeverVotes,
+        RangeVariant::PlaceholderVoteNotDurable,
+        RangeVariant::ReplicaForgetsPromise,
+        RangeVariant::VoteRequestNotKept,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -567,6 +609,14 @@ impl RangeVariant {
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 23,
             // D-234
             RangeVariant::MoveNeverRetried => 1 << 36,
+            // D-249
+            RangeVariant::ClientTakesAnyRefusal => 1 << 38,
+            RangeVariant::SpanBeforeRecord => 1 << 39,
+            // D-251: a placeholder's vote.
+            RangeVariant::PlaceholderNeverVotes => 1 << 40,
+            RangeVariant::PlaceholderVoteNotDurable => 1 << 41,
+            RangeVariant::ReplicaForgetsPromise => 1 << 42,
+            RangeVariant::VoteRequestNotKept => 1 << 43,
         }
     }
 
@@ -612,7 +662,13 @@ impl RangeVariant {
             | RangeVariant::EntryLeavesOutAddresses
             | RangeVariant::StartIgnoresAddresses
             | RangeVariant::LeaderTrustsItsFile
-            | RangeVariant::UnroutedAnswerDropped => false,
+            | RangeVariant::UnroutedAnswerDropped
+            | RangeVariant::ClientTakesAnyRefusal
+            | RangeVariant::SpanBeforeRecord
+            | RangeVariant::PlaceholderNeverVotes
+            | RangeVariant::PlaceholderVoteNotDurable
+            | RangeVariant::ReplicaForgetsPromise
+            | RangeVariant::VoteRequestNotKept => false,
         }
     }
 
@@ -656,7 +712,13 @@ impl RangeVariant {
             RangeVariant::SplitNotAtomicWithDescriptor => "SplitNotAtomicWithDescriptor",
             RangeVariant::SplitCreatesRightOnNonVoter => "SplitCreatesRightOnNonVoter",
             RangeVariant::MoveNeverRetried => "MoveNeverRetried",
+            RangeVariant::ClientTakesAnyRefusal => "ClientTakesAnyRefusal",
+            RangeVariant::SpanBeforeRecord => "SpanBeforeRecord",
             RangeVariant::UnroutedAnswerDropped => "UnroutedAnswerDropped",
+            RangeVariant::PlaceholderNeverVotes => "PlaceholderNeverVotes",
+            RangeVariant::PlaceholderVoteNotDurable => "PlaceholderVoteNotDurable",
+            RangeVariant::ReplicaForgetsPromise => "ReplicaForgetsPromise",
+            RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
         }
     }
 }
@@ -710,6 +772,12 @@ impl RangeVariants {
     #[must_use]
     pub const fn contains(self, variant: RangeVariant) -> bool {
         self.0 & variant.bit() != 0
+            || matches!(
+                variant,
+                RangeVariant::PlaceholderNeverVotes
+                    | RangeVariant::ClientTakesAnyRefusal
+                    | RangeVariant::SpanBeforeRecord
+            )
     }
 
     /// Whether this is the correct range layer.
@@ -802,9 +870,10 @@ mod tests {
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
-        // task and its commands as they were, D-223's three for a voter's address, and
-        // D-230's one for an answer without a route, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 37);
+        // task and its commands as they were, D-223's three for a voter's address,
+        // D-230's one for an answer without a route, and D-251's four for a placeholder's
+        // vote, none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 43);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -825,7 +894,8 @@ mod tests {
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
         // client as built and K3 as first ruled, D-214's split as built, D-210's and
         // D-209's, which keep the `meta` task and its commands as they were, D-223's
-        // three for a voter's address, and D-230's one for an answer without a route.
+        // three for a voter's address, D-230's one for an answer without a route, and D-251's
+        // three for a placeholder's vote.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -850,7 +920,13 @@ mod tests {
                 "EntryLeavesOutAddresses",
                 "StartIgnoresAddresses",
                 "LeaderTrustsItsFile",
-                "UnroutedAnswerDropped"
+                "UnroutedAnswerDropped",
+                "ClientTakesAnyRefusal",
+                "SpanBeforeRecord",
+                "PlaceholderNeverVotes",
+                "PlaceholderVoteNotDurable",
+                "ReplicaForgetsPromise",
+                "VoteRequestNotKept",
             ],
             "the range layer's instruments outside §10's count"
         );

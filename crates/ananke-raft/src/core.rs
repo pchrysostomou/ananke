@@ -306,6 +306,24 @@ pub enum Variant {
     /// nothing (#377).
     // D-231: a late answer of a lost store ends no round.
     LostStoreEndsTheOpenRound,
+    /// A leader never gives up a change whose new server is silent: the core as built before
+    /// D-245. The change stays in flight for as long as the leader leads, and every other
+    /// change and every split of the range is refused meanwhile (#317).
+    // D-245: a change whose new server is silent is given up.
+    SilentServerHoldsTheChange,
+    /// A leader takes its next snapshot while it still streams the last one, and cuts its log
+    /// past the one that it streams: the core as built before D-250. Where a stream and its
+    /// install last longer than the leader needs for `snapshot_threshold` entries, the
+    /// follower's next entry is gone each time, and it is fed one snapshot after another
+    /// (#382).
+    // D-250: a leader does not outrun the snapshot that it streams.
+    TakesWhileItStreams,
+    /// A leader that hands over goes on taking writes and changes of voters: the core as built
+    /// before D-250. A write that comes just before the vote request of the server that it
+    /// asked makes its own log the better one, so it refuses its vote and often leads again
+    /// itself (#299).
+    // D-250: a leader takes no new write while it hands over.
+    WritesDuringAHandOver,
 }
 
 impl Variant {
@@ -351,6 +369,9 @@ impl Variant {
         Variant::ConfirmedReadWaitsForSuccess,
         Variant::JointEntryBesideAnOpenFence,
         Variant::LostStoreEndsTheOpenRound,
+        Variant::SilentServerHoldsTheChange,
+        Variant::TakesWhileItStreams,
+        Variant::WritesDuringAHandOver,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -397,6 +418,9 @@ impl Variant {
             Variant::ConfirmedReadWaitsForSuccess => 1 << 34,
             Variant::JointEntryBesideAnOpenFence => 1 << 35,
             Variant::LostStoreEndsTheOpenRound => 1 << 36,
+            Variant::SilentServerHoldsTheChange => 1 << 37,
+            Variant::TakesWhileItStreams => 1 << 38,
+            Variant::WritesDuringAHandOver => 1 << 40,
         }
     }
 }
@@ -472,7 +496,15 @@ impl Variants {
     pub const fn contains(self, variant: Variant) -> bool {
         match variant {
             Variant::Correct => self.is_correct(),
-            other => self.0 & other.bit() != 0,
+            other => {
+                self.0 & other.bit() != 0
+                    || matches!(
+                        other,
+                        Variant::SilentServerHoldsTheChange
+                            | Variant::TakesWhileItStreams
+                            | Variant::WritesDuringAHandOver
+                    )
+            }
         }
     }
 
@@ -535,6 +567,17 @@ impl fmt::Debug for Variants {
     }
 }
 
+/// How long a server that a change adds may be silent before its leader gives the change up,
+/// in maximum election timeouts. After the same time without a leader a replica asks whether
+/// its range has left it (SHARD.md §7, D-166).
+// D-245: a change whose new server is silent is given up.
+pub const SILENT_TIMEOUTS: u64 = 10;
+
+/// How many times `snapshot_threshold` entries a leader's log may hold behind a snapshot that it
+/// is streaming before it takes the next one, and cuts its log to it, all the same.
+// D-250: a leader does not outrun the snapshot that it streams.
+pub const STREAM_ROOM: u64 = 4;
+
 /// The core's parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RaftConfig {
@@ -562,7 +605,8 @@ pub struct RaftConfig {
     // D-215: what the margin is spent on.
     pub lease_margin_nanos: u64,
     /// A leader takes a snapshot when its log holds more than this many entries
-    /// past the last snapshot it took (RAFT.md §1).
+    /// past the last snapshot it took (RAFT.md §1). While it streams that snapshot to a
+    /// server, it waits for [`STREAM_ROOM`] times as many.
     pub snapshot_threshold: u64,
     /// How many bytes of a checkpoint's file one InstallSnapshot chunk carries;
     /// must stay under `ananke_env::MAX_FRAME_LEN` with the frame's own fields.
@@ -676,11 +720,14 @@ pub enum Input {
     },
     /// One tick of the server's timer passed.
     Tick,
-    /// A client proposes a command.
+    /// A client proposes a command. A leader that hands over refuses it, as a server that does
+    /// not lead does, and names the server that it hands over to (D-250).
     Propose(Bytes),
     /// An operator asks the leader to hand leadership to a follower (thesis
     /// §3.10): the leader sends it TimeoutNow once its log is caught up. From then on it has
-    /// no lease for the rest of its term, unless it is the only voter (D-215).
+    /// no lease for the rest of its term, unless it is the only voter (D-215). It takes no new
+    /// write from the request on, for one minimum election timeout or until it is replaced
+    /// (D-250).
     Transfer(ServerId),
     /// A client asks for a linearizable read (RAFT.md §1), answered with
     /// [`Output::ReadReady`] once the state to read is applied.
@@ -799,9 +846,10 @@ pub enum Output {
         /// The commit index.
         through: Index,
     },
-    /// A proposal or a read was refused because this server is not the leader.
+    /// A proposal or a read was refused because this server is not the leader, or a proposal or
+    /// a change because it hands over.
     Rejected {
-        /// The leader, if known.
+        /// The leader, if known, or the server that this leader hands over to.
         leader: Option<ServerId>,
     },
     /// The read `id` may be served from the state machine: every entry through
@@ -857,6 +905,14 @@ pub enum SnapshotAction {
         index: Index,
         /// That entry's term.
         term: Term,
+    },
+    /// End the stream to `to`, if one runs, and answer nothing. The leader has given up the
+    /// change that brought `to` in, and an install would leave it a replica that nobody
+    /// admits.
+    // D-245: a change whose new server is silent is given up.
+    Stop {
+        /// The follower that is fed no more.
+        to: ServerId,
     },
 }
 
@@ -957,7 +1013,8 @@ impl Guard {
 /// (RAFT.md §1): the servers being added catch up as non-voting learners first
 /// (thesis §4.2.1), and every fence that is open has to commit (D-231). The state is
 /// leader-local and volatile: a leadership change or a step-down abandons the change, the operator sees no joint entry in the trace
-/// and asks again. D-032: the catch-up phase is not replicated. All it leaves on the
+/// and asks again. The leader itself gives the change up when a server that it adds is silent
+/// for too long ([`SILENT_TIMEOUTS`]). D-032: the catch-up phase is not replicated. All it leaves on the
 /// log is no-ops: the one the leader appends when it accepts the change, the learners'
 /// first round's target (D-196), and one for each catch-up that starts over (D-212);
 /// the learners, their rounds and the target voters stay here.
@@ -1009,6 +1066,11 @@ struct Learner {
     /// from the start for a host that says nothing ([`RaftConfig::host_tells_addresses`]).
     // D-223: a configuration carries its voters' addresses.
     located: bool,
+    /// The tick at which the leader last heard of the learner, or accepted the change: an
+    /// answer to an append, whatever it says, or word that the snapshot streamed to it has got
+    /// further than before. The leader gives the change up [`SILENT_TIMEOUTS`] after it.
+    // D-245: a change whose new server is silent is given up.
+    heard: u64,
 }
 
 /// A membership change a leader has accepted and not proposed yet, as
@@ -1021,6 +1083,16 @@ pub struct ChangeInFlight<'a> {
     /// Those of them the configuration in force does not name, which catch up as
     /// learners first, in order.
     pub learners: Vec<ServerId>,
+}
+
+/// A hand-over that a leader has begun and that nobody has ended yet.
+// D-250: a leader takes no new write while it hands over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HandOver {
+    /// The server that is to lead next.
+    to: ServerId,
+    /// The tick at which the leader stops, if it still leads then.
+    until: u64,
 }
 
 /// What a leader knows about a follower.
@@ -1064,6 +1136,14 @@ struct Progress {
     /// The snapshot task is streaming a snapshot to this follower: no entries go
     /// until it answers.
     installing: bool,
+    /// The last index of the snapshot that the stream is of, while `installing`.
+    // D-250: a leader does not outrun the snapshot that it streams.
+    streamed: Index,
+    /// The snapshot task gave up its last stream to this follower, and nothing has come from
+    /// the follower since. The next stream may well be to a server that is gone, so the log
+    /// does not wait for it ([`Raft::waits_for_a_stream`]).
+    // D-250: a leader does not outrun the snapshot that it streams.
+    given_up: bool,
     /// The follower is designated snapshot-fed (RAFT.md §1, "a learner being
     /// replaced by the snapshot"): it no longer blocks compaction. Set for a
     /// follower far behind and unresponsive, or one that rejected an append at
@@ -1211,6 +1291,11 @@ pub struct Raft {
     reads: Vec<PendingRead>,
     /// The follower a transfer waits to catch up before TimeoutNow is sent.
     transferee: Option<ServerId>,
+    /// The hand-over under way, from the operator's request on. The leader takes no new write
+    /// and no change of voters meanwhile: with its log at rest the other server catches up,
+    /// and no vote of the leader's own is held back by an entry that the other one lacks.
+    // D-250: a leader takes no new write while it hands over.
+    handing_over: Option<HandOver>,
     /// Whether this leader, or the last one that this server was, has sent TimeoutNow in its
     /// term. Its lease is over then, for the rest of the term: the marked vote request that
     /// TimeoutNow brings about can be on its way for as long as the network holds it, and it
@@ -1359,6 +1444,7 @@ impl Raft {
             reads_confirmable: true,
             reads: Vec::new(),
             transferee: None,
+            handing_over: None,
             handed_over: false,
             transfer: false,
             rng: seed | 1,
@@ -1567,10 +1653,22 @@ impl Raft {
             || self.membership_index > self.commit
     }
 
+    /// Whether this server leads and was asked to hand over in this term (RAFT.md §1): it waits
+    /// for the voter that is to lead to have the whole log, or `TimeoutNow` has left. It is off
+    /// once this server leads no more. A hand-over that came to nothing leaves it on for the
+    /// rest of the term, since nothing tells the leader so.
+    // D-246
+    #[must_use]
+    pub fn handing_over(&self) -> bool {
+        self.role == Role::Leader && (self.transferee.is_some() || self.handed_over)
+    }
+
     /// The change this leader has accepted and not proposed yet (RAFT.md §1): the voters
     /// it was asked for and the learners among them. `None` on a server that leads no such
     /// change: before one is accepted, on a follower, after a step-down, which abandons
-    /// it, and from the joint entry's append on, where the configuration in force names
+    /// it, once the leader has given it up because a server that it adds is silent
+    /// ([`SILENT_TIMEOUTS`]), and from the joint entry's append on, where the configuration in
+    /// force names
     /// the new voters instead ([`Raft::membership`]). A change that only removes has no
     /// learner. It is here only while a fence is open: otherwise its joint entry is appended
     /// as it is accepted (D-231).
@@ -1922,7 +2020,10 @@ impl Raft {
 
     /// Leadership transfer (thesis §3.10): the target gets TimeoutNow as soon as its
     /// log matches the leader's, and starts an election without a pre-vote. The lease ends
-    /// when TimeoutNow leaves, not when the operator asks.
+    /// when TimeoutNow leaves, not when the operator asks. New writes end when the operator
+    /// asks, for one minimum election timeout at most, and for no longer than the target is a
+    /// voter. A request for the same server within that time does not lengthen it, and one for
+    /// another server begins a hand-over of its own.
     fn on_transfer(&mut self, to: ServerId) {
         if self.role != Role::Leader {
             self.outputs.push(Output::Rejected {
@@ -1933,12 +2034,60 @@ impl Raft {
         if to == self.id || !self.progress.contains_key(&to) || !self.membership.is_voter(to) {
             return;
         }
+        // D-250: a leader takes no new write while it hands over.
+        if !self
+            .config
+            .variants
+            .contains(Variant::WritesDuringAHandOver)
+            && self.hands_over_to() != Some(to)
+        {
+            self.handing_over = Some(HandOver {
+                to,
+                until: self.ticks + self.config.election_ticks.0,
+            });
+            self.trace(TraceEvent::RaftHandOver {
+                server: self.id.0,
+                range: self.config.range,
+                to: to.0,
+            });
+        }
         let caught_up = self.progress[&to].matched == self.last_index();
         if caught_up {
             self.send_timeout_now(to);
         } else {
             self.transferee = Some(to);
             self.replicate(to, false);
+        }
+    }
+
+    /// The server that this leader hands over to, while it does. A leader takes no new write
+    /// then: a proposal and a change of voters are answered with [`Output::Rejected`].
+    // D-250: a leader takes no new write while it hands over.
+    #[must_use]
+    pub fn hands_over_to(&self) -> Option<ServerId> {
+        self.handing_over.map(|under_way| under_way.to)
+    }
+
+    /// Ends a hand-over whose time is up: the leader still leads, so it takes writes again. The
+    /// other server may have been too far behind, or the request, or its election, was lost.
+    /// Its lease does not come back in this term ([`Raft::lease_end`]), since the vote request
+    /// can still be on its way.
+    ///
+    /// A hand-over ends before its time where a change of voters that the leader had accepted
+    /// earlier leaves the other server out: nobody would take over then. A leader that is left as
+    /// the only voter refuses nothing.
+    // D-250: a leader takes no new write while it hands over.
+    fn end_hand_over(&mut self) {
+        if let Some(HandOver { to, until }) = self.handing_over
+            && (self.ticks >= until || !self.membership.is_voter(to))
+        {
+            self.handing_over = None;
+            self.transferee = None;
+            self.trace(TraceEvent::RaftHandOverEnded {
+                server: self.id.0,
+                range: self.config.range,
+                to: to.0,
+            });
         }
     }
 
@@ -2065,6 +2214,7 @@ impl Raft {
         self.granted.clear();
         self.progress.clear();
         self.transferee = None;
+        self.handing_over = None;
         self.transfer = false;
         self.change = None;
         self.drop_reads();
@@ -2193,6 +2343,8 @@ impl Raft {
         match self.role {
             Role::Leader => {
                 self.leader_ticks = self.leader_ticks.saturating_add(1);
+                self.give_up_silent_change();
+                self.end_hand_over();
                 if self.heartbeat_elapsed >= self.config.heartbeat_ticks {
                     self.heartbeat_elapsed = 0;
                     for peer in self.replication_peers() {
@@ -2205,11 +2357,14 @@ impl Raft {
                 // stalls applies for its duration (D-030, D-036); a
                 // follower that needs the snapshot sooner gets one on demand
                 // through `replicate`.
+                let taken = self.taken.map_or(0, |(i, _)| i);
                 if self.leader_ticks >= 2 * self.config.election_ticks.0
                     && !self.take_pending
-                    && self.applied > self.taken.map_or(0, |(i, _)| i)
-                    && self.last_index() - self.taken.map_or(0, |(i, _)| i)
-                        > self.config.snapshot_threshold
+                    && self.applied > taken
+                    && self.last_index() - taken > self.config.snapshot_threshold
+                    // D-250: the server that is being fed the last one needs the entries
+                    // behind it next.
+                    && !self.waits_for_a_stream(|streamed| streamed == taken)
                 {
                     self.take_pending = true;
                     self.outputs.push(Output::Snapshot(SnapshotAction::Take));
@@ -2441,6 +2596,7 @@ impl Raft {
         self.granted.clear();
         self.transfer = false;
         self.transferee = None;
+        self.handing_over = None;
         self.handed_over = false;
         self.change = None;
         self.set_role(Role::Leader);
@@ -2463,6 +2619,8 @@ impl Raft {
                         stream_acked: false,
                         guard: Guard::default(),
                         installing: false,
+                        streamed: 0,
+                        given_up: false,
                         needs_snapshot: false,
                         quiet_ticks: 0,
                         incarnation: None,
@@ -2540,6 +2698,7 @@ impl Raft {
         self.membership = config;
         self.membership_index = index;
         self.config_changed = true;
+        self.end_hand_over();
     }
 
     /// Removes entries from `from` on, in the log and in the step's persist. A
@@ -2770,21 +2929,59 @@ impl Raft {
         });
     }
 
+    /// Whether `from` says that it holds the log to `matched`, past where this leader's own log
+    /// ends. A leader only appends, and what a follower holds of its log came from it, so such an
+    /// answer is about another log: one range id was given to two ranges (`IdBlockResumed`).
+    /// Counted, it could commit an entry that the follower never had, and the leader's distance
+    /// to the follower would go below zero, which stops the node. So the leader says that it
+    /// came and leaves all of it out.
+    // D-251: a leader counts no answer that says more than its own log holds.
+    fn beyond_the_log(&mut self, from: ServerId, matched: Index) -> bool {
+        let last = self.last_index();
+        if matched <= last {
+            return false;
+        }
+        self.trace(TraceEvent::RaftAnswerBeyondLog {
+            server: self.id.0,
+            range: self.config.range,
+            term: self.term,
+            follower: from.0,
+            matched,
+            last,
+        });
+        true
+    }
+
     /// The snapshot task streamed a snapshot to `to`, which runs on it now: its
     /// match is at least the snapshot's last index.
     fn on_snapshot_installed(&mut self, to: ServerId, index: Index, incarnation: u64) {
         if self.role != Role::Leader {
             return;
         }
+        // The stream is over, and nothing else of its answer counts (D-251).
+        if self.beyond_the_log(to, index) {
+            self.on_snapshot_failed(to, false);
+            return;
+        }
         // The install may have built a new store, a re-seed's: what was known of
         // the old one is forgotten before the install's match is recorded.
         // D-042: store incarnations.
         self.note_incarnation(to, incarnation);
+        self.heard_of(to);
+        let as_built = self.config.variants.contains(Variant::TakesWhileItStreams);
         let Some(progress) = self.progress.get_mut(&to) else {
             return;
         };
         progress.installing = false;
+        progress.given_up = false;
         progress.needs_snapshot = false;
+        // D-250: the install's answer is an answer. The follower's log ends where the snapshot
+        // does, so it can be far behind by now, and it may have been silent while it installed.
+        // Without this the next tick would take it for one that is gone and feed it the same
+        // snapshot again.
+        if !as_built {
+            progress.quiet_ticks = 0;
+        }
         // The install's answer is the acknowledgement of the stream's final chunk
         // (RAFT.md §1): re-seed progress for this window's check quorum, as a
         // chunk's is. A checkpoint that fits in one chunk has no other.
@@ -2823,6 +3020,7 @@ impl Raft {
         }
         if let Some(progress) = self.progress.get_mut(&to) {
             progress.installing = false;
+            progress.given_up = true;
         }
     }
 
@@ -2838,9 +3036,33 @@ impl Raft {
         if self.role != Role::Leader {
             return;
         }
+        self.heard_of(to);
         if let Some(progress) = self.progress.get_mut(&to) {
             progress.stream_acked = true;
+            progress.given_up = false;
         }
+    }
+
+    /// Whether this leader's log waits for a stream that is under way, of a snapshot whose last
+    /// index is one that `of` names. The server at its other end needs the entries behind that
+    /// snapshot next. With them it goes on by appends, and without them it is fed the next
+    /// snapshot, for which the same can happen again.
+    ///
+    /// The log waits up to a bound: while it holds at most [`STREAM_ROOM`] times
+    /// `snapshot_threshold` entries behind the snapshot. No commit waits for anything here, so a
+    /// leader whose clients write faster than one server installs goes on as if there were no
+    /// stream. It waits for no stream to a server that is gone either: once a stream was given
+    /// up, the next one to that server counts from the server's first answer on.
+    // D-250: a leader does not outrun the snapshot that it streams.
+    fn waits_for_a_stream(&self, of: impl Fn(Index) -> bool) -> bool {
+        let room = self.config.snapshot_threshold.saturating_mul(STREAM_ROOM);
+        !self.config.variants.contains(Variant::TakesWhileItStreams)
+            && self.progress.values().any(|progress| {
+                progress.installing
+                    && !progress.given_up
+                    && of(progress.streamed)
+                    && self.last_index().saturating_sub(progress.streamed) <= room
+            })
     }
 
     /// Compacts the log to the last snapshot recorded: the prefix at or below it
@@ -2848,7 +3070,9 @@ impl Raft {
     ///
     /// A leader waits until every follower's match is past the snapshot or the
     /// follower is designated snapshot-fed (RAFT.md §1, D-037), since the entries
-    /// it drops are the ones it would otherwise send. A follower has no follower
+    /// it drops are the ones it would otherwise send. For the same reason it does not cut
+    /// past a snapshot that it is streaming, up to a bound ([`Raft::waits_for_a_stream`]): a
+    /// take can have been under way when the stream began. A follower has no follower
     /// to wait for and compacts at once, to the record it just wrote at its own
     /// applied index (D-065).
     // PROPOSED(D-078): a follower compacts its log to its own applied index.
@@ -2864,7 +3088,7 @@ impl Raft {
                 .progress
                 .values()
                 .any(|p| p.matched < index && !p.needs_snapshot && !p.installing);
-            if blocked {
+            if blocked || self.waits_for_a_stream(|streamed| streamed < index) {
                 return;
             }
         } else if index > self.last_index() {
@@ -2909,6 +3133,13 @@ impl Raft {
             });
             return;
         }
+        // D-250: a leader takes no new write while it hands over.
+        if let Some(leader) = self.hands_over_to() {
+            self.outputs.push(Output::Rejected {
+                leader: Some(leader),
+            });
+            return;
+        }
         let index = self.last_index() + 1;
         self.append_local(vec![Entry {
             term: self.term,
@@ -2929,14 +3160,23 @@ impl Raft {
     /// committed ([`Raft::propose_joint`]). One change is in flight
     /// at a time, the catch-up phase included: a request for different voters while
     /// one is under way, or while the latest configuration entry is uncommitted, is
-    /// refused the way a proposal to a non-leader is; a request for the voters of
-    /// the change under way, or for the voters already in force, asks for what is
-    /// already true and changes nothing, no-op included (D-029).
+    /// refused the way a proposal to a non-leader is, until the change completes or the leader
+    /// gives it up for a server that is silent ([`Raft::give_up_silent_change`]); a request
+    /// for the voters of the change under way, or for the voters already in force, asks for what is
+    /// already true and changes nothing, no-op included (D-029). A leader that hands over
+    /// refuses every request, and one that it has accepted goes on (D-250).
     fn on_change(&mut self, voters: Vec<ServerId>) {
         // Q23 also covers retries and requests for the voters already in force.
         if self.role != Role::Leader || self.applied < self.first_of_term {
             self.outputs.push(Output::Rejected {
                 leader: self.leader,
+            });
+            return;
+        }
+        // D-250: nor a change of voters. What it has accepted before goes on.
+        if let Some(leader) = self.hands_over_to() {
+            self.outputs.push(Output::Rejected {
+                leader: Some(leader),
             });
             return;
         }
@@ -2983,6 +3223,8 @@ impl Raft {
                         stream_acked: false,
                         guard: Guard::default(),
                         installing: false,
+                        streamed: 0,
+                        given_up: false,
                         needs_snapshot: false,
                         quiet_ticks: 0,
                         incarnation: None,
@@ -3022,6 +3264,7 @@ impl Raft {
                             stores: BTreeSet::new(),
                             caught_up: false,
                             located: !self.config.host_tells_addresses,
+                            heard: self.ticks,
                         },
                     );
                 }
@@ -3065,6 +3308,67 @@ impl Raft {
                 term: self.term,
             });
         }
+    }
+
+    /// The leader has heard of `from`: where it is a learner of the change under way, its
+    /// silence starts over ([`Raft::give_up_silent_change`]).
+    // D-245: a change whose new server is silent is given up.
+    fn heard_of(&mut self, from: ServerId) {
+        let ticks = self.ticks;
+        if let Some(learner) = self.learner(from) {
+            learner.heard = ticks;
+        }
+    }
+
+    /// Gives the change under way up once a server that it adds has been silent for
+    /// [`SILENT_TIMEOUTS`] (thesis §4.2.1). Until then nothing else can happen to the group's
+    /// voters or to its range: the leader refuses every other change and every split while it
+    /// waits, and it could wait for as long as it leads.
+    ///
+    /// Only silence ends a change. A server that answers and never catches up keeps it, and
+    /// so does a voter in force that is silent, whatever the change waits for.
+    ///
+    /// Nothing of the change was in the log but its no-op, so nothing is taken back there and
+    /// the configuration in force is what it was. The leader forgets what it knew of the
+    /// servers that the change was to add, unless the configuration names one of them. It
+    /// sends them nothing more, a stream to one of them ends, and a late answer finds nobody
+    /// to count for.
+    // D-245: a change whose new server is silent is given up.
+    fn give_up_silent_change(&mut self) {
+        let bound = SILENT_TIMEOUTS * self.config.election_ticks.1;
+        let silent = self.change.as_ref().and_then(|change| {
+            let mut silent = change.learners.iter();
+            silent.find(|(_, learner)| self.ticks - learner.heard >= bound)
+        });
+        let Some((&silent, _)) = silent else {
+            return;
+        };
+        if self
+            .config
+            .variants
+            .contains(Variant::SilentServerHoldsTheChange)
+        {
+            return;
+        }
+        let Some(change) = self.change.take() else {
+            return;
+        };
+        let members = self.membership.members();
+        for to in change.learners.into_keys() {
+            if members.contains(&to) {
+                continue;
+            }
+            if self.progress.remove(&to).is_some_and(|p| p.installing) {
+                self.outputs
+                    .push(Output::Snapshot(SnapshotAction::Stop { to }));
+            }
+        }
+        self.trace(TraceEvent::RaftChangeGivenUp {
+            range: self.config.range,
+            voters: change.new_voters.iter().map(|server| server.0).collect(),
+            silent: silent.0,
+            term: self.term,
+        });
     }
 
     /// Proposes the joint entry of the change under way, unless something holds it back. It
@@ -3274,6 +3578,7 @@ impl Raft {
                     Some((index, snap_term)) => {
                         if let Some(progress) = self.progress.get_mut(&to) {
                             progress.installing = true;
+                            progress.streamed = index;
                         }
                         self.outputs.push(Output::Snapshot(SnapshotAction::Install {
                             to,
@@ -3877,12 +4182,17 @@ impl Raft {
             reseeded,
             now,
         } = ack;
+        // D-251
+        if success && self.beyond_the_log(from, match_index) {
+            return;
+        }
         // An answer from a store other than the one recorded: what was known of
         // the follower's log is forgotten first, and the answer then processed
         // as usual — a rejection's hint is where the rebuilt log ends, and the
         // probe resumes from there rather than from the stale match.
         // D-042: store incarnations.
         let reset = self.note_incarnation(from, incarnation);
+        self.heard_of(from);
         // D-212: the store that answers was built by a re-seed, and nobody has told it that
         // its loss is settled. The fence comes before anything of the answer is counted, so
         // nothing it says counts before the fence is committed. The leader before D-212 does
@@ -3924,6 +4234,7 @@ impl Raft {
             progress.active = true;
         }
         progress.quiet_ticks = 0;
+        progress.given_up = false;
         // D-129: a leader refuses a read it can never confirm.
         progress.echoed_zero = echo == 0;
         if echo != 0 {
@@ -3979,6 +4290,16 @@ impl Raft {
             self.maybe_commit();
             self.maybe_compact();
             self.serve_reads();
+            // What came before this can have appended an entry of the leader's own: the joint
+            // entry, or `C_new`. The other server needs that one too before it can win.
+            // D-250: a leader takes no new write while it hands over. As found it went by the
+            // answer alone.
+            let as_found = Variant::WritesDuringAHandOver;
+            let caught_up = if self.config.variants.contains(as_found) {
+                caught_up
+            } else {
+                matched == self.last_index()
+            };
             if self.transferee == Some(from) && caught_up {
                 self.send_timeout_now(from);
             }
