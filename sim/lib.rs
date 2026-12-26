@@ -115,7 +115,7 @@ pub fn raft_checks(
 /// was found on, record for record. A decision that moves schedules, and whose old behaviour is
 /// a variant of the cores, adds that variant here. This is the one place: `sim/tests/node.rs`
 /// and `sim/tests/shard.rs` read it.
-// D-212, D-213, D-215, D-219, D-226, D-231
+// D-212, D-213, D-215, D-219, D-226, D-231, D-NNN
 pub const RAFT_AS_FOUND: &[Variant] = &[
     // D-212
     Variant::ReseededCountsAtOnce,
@@ -137,11 +137,14 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     Variant::ConfirmedReadWaitsForSuccess,
     Variant::JointEntryBesideAnOpenFence,
     Variant::LostStoreEndsTheOpenRound,
+    // D-NNN
+    Variant::TakesWhileItStreams,
+    Variant::WritesDuringAHandOver,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as
 /// well. The node set of such a run is the test files' own `as_found` (D-195).
-// D-212, D-213, D-215, D-226, D-231
+// D-212, D-213, D-215, D-226, D-231, D-NNN
 #[must_use]
 pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
     RAFT_AS_FOUND
