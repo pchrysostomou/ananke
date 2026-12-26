@@ -2492,6 +2492,9 @@ stale `matched` nothing to add. The pair costs the sweep nothing it was not
 already paying and is the only run that can ever be the nightly's server; it
 stays, and its rate is reported beside this entry's own.
 
+**Amended by D-NNN.** A leader no longer compacts past a snapshot that it is streaming, while its
+log holds at most four thresholds of entries behind it. The one more install is for a longer log.
+
 ---
 
 ## D-044 — A refusal is durable, and a refused engine does no work
@@ -8363,6 +8366,8 @@ situation's absence with the reason. No pin is left asserting green alone.
 **Amended by D-236.** A learner's catch-up round is asked of every seed whose step from three
 servers to five finished. On one seed in thousands it may not finish, where the leader's log outruns
 a new server (#382).
+
+**Amended by D-NNN.** The round is asked of every seed again. A leader does not outrun the snapshot that it streams.
 
 ## PROPOSED D-070 — The premerge says what machine it ran on
 
@@ -40347,6 +40352,8 @@ and `cargo test -p ananke-sim --all-features --test left_out`.
   office. The thesis has the old leader take no new request meanwhile (§3.10). That is a change of its
   own ([#299](https://github.com/pchrysostomou/ananke/issues/299)).
 
+**Amended by D-NNN.** A leader takes no new write while it hands over.
+
 ---
 
 ## D-212 — A re-seeded follower counts behind a fence, and a re-seed that is not whole is not opened (RAFT.md §1, §2, §3; SHARD.md §5, §7, §8, §11, §12, §13; #348, #99; amends D-035, D-049, D-066, D-077, D-129 and D-196; decided under the owner's delegation)
@@ -42619,6 +42626,8 @@ Replay with `cargo test --profile sweep -p ananke-sim --all-features --lib membe
 the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one`.
 
 **Amended by D-223.** Seed 4088 runs with `EntryLeavesOutAddresses`, the server on which it was found.
+
+**Amended by D-NNN.** That is decided: it does not, while its log holds at most four thresholds of entries behind the snapshot.
 
 ---
 
@@ -45784,6 +45793,10 @@ claims ask less than before in exactly these cases:
   ([51918616394](https://github.com/pchrysostomou/ananke/actions/runs/51918616394), [51921851258](https://github.com/pchrysostomou/ananke/actions/runs/51921851258)). Two jobs of the first page are red. The membership sweep had a
   second claim that seed 9678 does not meet, the one on the compaction. And the first reading of the
   slot took a late copy of a chunk, of a stream that was installed already, for a stream that asks.
+
+**Amended by D-NNN.** A leader does not outrun the snapshot that it streams. So the membership sweep asks
+again that every seed finishes the step to five servers, without an exception, and the test of the
+exception's reading is gone with it.
 
 ---
 
