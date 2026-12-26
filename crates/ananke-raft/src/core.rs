@@ -1453,6 +1453,14 @@ impl Raft {
         self.applied
     }
 
+    /// Whether this server leads and has applied an entry of its own term. Only then has it applied
+    /// every entry that an earlier leader left in its log and that can commit (Q23, D-208).
+    // D-NNN
+    #[must_use]
+    pub fn applied_own_term(&self) -> bool {
+        self.role == Role::Leader && self.applied >= self.first_of_term
+    }
+
     /// The log's tail past the compacted prefix (all of it while nothing is
     /// compacted).
     #[must_use]

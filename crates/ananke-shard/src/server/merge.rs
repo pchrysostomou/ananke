@@ -26,6 +26,7 @@ use crate::merge::{self, AbortRecord, Entry, LookAt, Question, Rules, Standing};
 use crate::once::{self, Places};
 use crate::range::RangeId;
 
+pub(super) mod coordinate;
 #[cfg(test)]
 mod tests;
 
@@ -303,10 +304,10 @@ impl<E: Environment> ServerApplier<E> {
         };
         let mut writes = WriteBatch::new();
         writes.put(key, descriptor.encode());
-        if let Some(record) = record {
+        if let Some(record) = &record {
             writes.put(
                 abort_key(store.prefix(), record.left, record.begun),
-                record.left_start,
+                record.left_start.clone(),
             );
         }
         store.apply(index, writes).await?;
@@ -314,6 +315,11 @@ impl<E: Environment> ServerApplier<E> {
             self.env.trace(deed);
         }
         state_descriptor(&self.env, &descriptor, index);
+        // The record comes before the descriptor, by which a tick sees that the attempt has ended. A
+        // coordinator that saw the end and no record would take it for a merge, and leave R frozen.
+        if let (Some(record), Some(replica)) = (record, lock(&self.replicas).get(&range)) {
+            lock(replica).given_up.push(record);
+        }
         lock(&self.descriptors).insert(range, descriptor);
         Ok((ApplyEffect::Took, Outcome::Swapped(true)))
     }

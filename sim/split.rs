@@ -256,6 +256,7 @@ pub fn server_config_with(
         snapshot_cap: SNAPSHOT_CAP,
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
+        merge_wait: None,
         node,
         range_variants,
     }

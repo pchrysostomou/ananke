@@ -349,6 +349,9 @@ pub enum SplitRefusal {
     /// The range is a system range, which neither splits nor merges in Phase 3
     /// (SHARD.md §1).
     SystemRange,
+    /// The node was told no wait for a merge's coordinator, so it begins none (D-191).
+    // D-NNN
+    NoMergeWait,
 }
 
 impl SplitRefusal {
@@ -361,6 +364,7 @@ impl SplitRefusal {
             SplitRefusal::ConfigurationChanging => 3,
             SplitRefusal::NoRangeId => 4,
             SplitRefusal::SystemRange => 5,
+            SplitRefusal::NoMergeWait => 6,
         }
     }
 
@@ -373,6 +377,7 @@ impl SplitRefusal {
             3 => Some(SplitRefusal::ConfigurationChanging),
             4 => Some(SplitRefusal::NoRangeId),
             5 => Some(SplitRefusal::SystemRange),
+            6 => Some(SplitRefusal::NoMergeWait),
             _ => None,
         }
     }

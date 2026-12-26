@@ -580,6 +580,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         snapshot_cap: SNAPSHOT_CAP,
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
+        merge_wait: None,
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),

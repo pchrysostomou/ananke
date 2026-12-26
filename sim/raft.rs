@@ -10183,6 +10183,7 @@ pub fn node_server_config(
         snapshot_cap: crate::ranges::SNAPSHOT_CAP,
         id_block: crate::ranges::ID_BLOCK,
         refill_at: crate::ranges::REFILL_AT,
+        merge_wait: None,
         node,
         range_variants,
     }

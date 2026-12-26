@@ -2065,6 +2065,7 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
         snapshot_cap: 4,
         id_block: 8,
         refill_at: 2,
+        merge_wait: None,
         node: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
     };
@@ -2180,6 +2181,7 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
                 snapshot_cap: 4,
                 id_block: 8,
                 refill_at: 2,
+                merge_wait: None,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
             };
