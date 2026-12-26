@@ -52,16 +52,17 @@
 //! §10's. It is the directed run for an install onto an empty replica that holds a
 //! descriptor, which creates nothing (D-116 §4).
 //!
-//! **Q10's late copy** ([`run_late_copy`]) is no shape of §10's either. It is the directed
-//! run for SHARD.md §3's "Why a resend takes a fresh `seq`" as far as a split reaches it: a
-//! write W proposed by P's leader `L` above P's split, so refused at apply, resent under a
-//! fresh `seq` and applied in R, and then exact copies of W's bytes delivered to `L` with
-//! W's entry still in its log, to `L` past its compaction, to P's next leader and to node 4,
-//! which holds no P. On the correct node every copy that reaches a replica of P is refused
-//! at receipt, before the leader's record of W is read, and node 4, holding no core of P,
-//! answers its copy at receipt as a node with no replica does, `RangeMismatch` carrying
-//! nothing (D-195; before it, the node dropped the copy unanswered); the record shows
-//! only with the receipt check off (`TrustStaleDescriptor`). The hole Q10 names, a copy
+//! **Q10's late copy** ([`run_late_copy`]) is no shape of §10's either. It is the directed run
+//! for SHARD.md §3's "Why a resend takes a fresh `seq`" as far as a split reaches it: a write W
+//! proposed by P's leader `L` above P's split, so refused at apply, resent under a fresh `seq`
+//! and applied in R, and then exact copies of W's bytes delivered to `L` with W's entry still in
+//! its log, to `L` past its compaction, to P's next leader and to node 4, which holds no P. On
+//! the correct node `L`, which proposed W, meets its copies with silence, since it reads its
+//! record of W before its span (#327); P's next leader has no such record and refuses its copy at
+//! receipt; and node 4, holding no core of P, answers its copy at receipt as a node with no
+//! replica does, `RangeMismatch` carrying nothing (D-195; before it, the node dropped the copy
+//! unanswered). Under `SpanBeforeRecord` `L` refuses its copies at receipt too, and the record
+//! shows only with the receipt check off (`TrustStaleDescriptor`). The hole Q10 names, a copy
 //! after R merges back into P, is Stage E's.
 //!
 //! **D-195's directed clients** ([`run_unheld_client`]) put the sweeps' client on the same
@@ -106,6 +107,7 @@ use ananke_raft::invariants;
 use ananke_raft::message::Message;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
@@ -1432,7 +1434,7 @@ pub enum CopyTo {
     /// the window the leader's record of W deduplicates in (D-026; D-104's note on D-097).
     LeaderInWindow,
     /// (ii) `L` again, still P's leader, after it compacted its log past W's entry: past
-    /// that window.
+    /// that window under `SpanBeforeRecord`. The correct server's record has no such end (#327).
     LeaderPastCompaction,
     /// (iii) P's next leader `F`, after a transfer, which never proposed W and holds no
     /// record of it.
@@ -1454,6 +1456,13 @@ impl CopyTo {
             CopyTo::NextLeader => "(iii) to P's next leader",
             CopyTo::NoReplica => "(iv) to node 4",
         }
+    }
+
+    /// Whether the copy goes to `L`, the server that proposed W.
+    // D-NNN
+    #[must_use]
+    pub fn is_to_the_proposer(self) -> bool {
+        matches!(self, CopyTo::LeaderInWindow | CopyTo::LeaderPastCompaction)
     }
 }
 
