@@ -61,7 +61,7 @@ pub fn asked_in_the_window(seed: u64, entry: Entry) -> Asked {
     let (leader, answer) = attempt.asks_in_the_window(entry);
     if entry == Entry::Begin {
         if !names_a_live_range(&answer) {
-            attempt.goes_on_with_others(leader, &answer);
+            attempt.goes_on_with_others(leader, &answer, from);
         }
         for each in Entry::ALL {
             attempt.take(each);
@@ -164,11 +164,11 @@ impl Attempt {
 
     /// L's leader took the change behind its `MergeBegin`. The attempt goes on, and is given up since
     /// L and R have other voters now. The run ends here, with what this did to R.
-    fn goes_on_with_others(&mut self, leader: u64, answer: &Reply) -> ! {
+    fn goes_on_with_others(&mut self, leader: u64, answer: &Reply, from: usize) -> ! {
         self.begun = self.take_where_they_stay(Entry::Begin);
         self.take(Entry::Freeze);
         let frozen = self.pair.cluster.sim.now();
-        self.pair.changes(LEFT);
+        self.stands_with_others(LEFT, from);
         let abort = self.command(Entry::Abort);
         // Not until it takes effect: it may apply as nothing.
         for _ in 0..10 {
@@ -201,26 +201,10 @@ impl Attempt {
             ));
         }
         self.frozen = self.take_where_they_stay(Entry::Freeze);
-        let nodes = STAY.map(|server| self.pair.cluster.node(server).0);
-        let mut stands = BTreeMap::new();
-        watch(&mut self.pair.cluster.sim, from, STEP, SLICE, |record| {
-            let node = record.node.filter(|node| nodes.contains(node))?;
-            match &record.event {
-                TraceEvent::RangeDescriptor {
-                    range: RIGHT,
-                    voters,
-                    state,
-                    ..
-                } if voters[..] == STAY => {
-                    stands.entry(node).or_insert_with(|| state.clone());
-                }
-                _ => {}
-            }
-            (stands.len() == nodes.len()).then_some(())
-        });
+        let stands = self.stands_with_others(RIGHT, from);
         let frozen = self.frozen;
         let stays = |state: &RangeState| Entry::Freeze.leaves(state, frozen);
-        if stands.len() != nodes.len() || !stands.values().all(stays) {
+        if !stands.values().all(stays) {
             self.pair.give_up(&format!(
                 "R was frozen at {frozen} when the change of its voters applied, and that left it \
                  as {stands:?}"
@@ -236,6 +220,34 @@ impl Attempt {
         }
         self.take(Entry::Abort);
         self.take_where_they_stay(Entry::Unfreeze);
+    }
+
+    /// How `range` stood on each server that [`STAY`] when the change of its voters applied there. It can
+    /// have applied at any time since record `from`.
+    fn stands_with_others(&mut self, range: u64, from: usize) -> BTreeMap<NodeId, RangeState> {
+        let nodes = STAY.map(|server| self.pair.cluster.node(server).0);
+        let mut stands = BTreeMap::new();
+        let changed = watch(&mut self.pair.cluster.sim, from, STEP, SLICE, |record| {
+            let node = record.node.filter(|node| nodes.contains(node))?;
+            match &record.event {
+                TraceEvent::RangeDescriptor {
+                    range: of,
+                    voters,
+                    state,
+                    ..
+                } if *of == range && voters[..] == STAY => {
+                    stands.entry(node).or_insert_with(|| state.clone());
+                }
+                _ => {}
+            }
+            (stands.len() == nodes.len()).then_some(())
+        });
+        if changed.is_none() {
+            self.pair.give_up(&format!(
+                "the change of range {range}'s voters applied on {stands:?} alone within {STEP:?}"
+            ));
+        }
+        stands
     }
 
     /// What `range`'s leader answers to the question how the attempt stands.
