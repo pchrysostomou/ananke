@@ -23,13 +23,30 @@
 //! starts again. Its start states X, whose replica it has from the move alone and not from its
 //! configuration: check 23's fourth clause asks for it, and no other check does (D-211, D-216).
 //!
-//! **Shape (c)**, a crash at the collection of node 3's replica, is in [`collecting`]. Shape (b),
-//! X's leader cut off with the last configuration uncommitted, is not built here yet.
+//! **Shape (b)**, X's leader cut off with the last configuration uncommitted, is in [`superseded`],
+//! and **shape (c)**, a crash at the collection of node 3's replica, in [`collecting`].
+//!
+//! **The replayed split**, a move of X just after X has split, whose incoming learner applies the
+//! split from X's log, is in [`replaying`].
+//!
+//! **The move that comes to nothing**, whose leader crashes while it feeds node 4, and which the
+//! operator begins again, is in [`retried`].
+//!
+//! **The move whose new server falls silent**, whose change the leader itself gives up, is in
+//! [`silent`].
 // D-168
 // D-216: the receiver's restart.
 // D-167: shape (c).
+// D-228: the replayed split.
+// D-229: shape (b).
+// D-234: the move that is begun again, and how long a dropped replica stays.
+// D-NNN: the move whose new server falls silent.
 
 pub mod collecting;
+pub mod replaying;
+pub mod retried;
+pub mod silent;
+pub mod superseded;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -39,12 +56,12 @@ use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
 use ananke_env::{
-    ClientOp, ClientResult, Clock, DropReason, Either, Environment, Instant, Network, NodeId,
-    RebalancePhase, Socket, TraceEvent, race,
+    ClientOp, ClientResult, Clock, CollectionRefusal, DropReason, Either, Environment, Instant,
+    Network, NodeId, RangeRemovedCause, RebalancePhase, Socket, TraceEvent, race,
 };
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::core::RaftConfig;
+use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::invariants::{Checker, IncomingJudged, no_vote_after_a_loss, settled_once};
 use ananke_raft::message::Message;
 use ananke_shard::client::{RangedRequest, RangedResponse};
@@ -381,11 +398,146 @@ pub(crate) fn checked(seed: u64, records: &[TraceRecord]) -> Result<IncomingJudg
         .map_err(|violation| format!("seed {seed}: {violation}"))
 }
 
+/// A replica that a node deleted after the range had left the node out.
+// D-234
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Departed {
+    /// How long after the configuration without the node had committed on the range's leader.
+    pub after: Duration,
+    /// Whether the answer that it rested on was of a later generation than the replica's own
+    /// descriptor. If not, it was that very descriptor, since the replica had applied its removal.
+    pub later: bool,
+    /// Why leaders refused the node's questions about the range in the meantime.
+    pub refused: Vec<CollectionRefusal>,
+}
+
+/// How long after the end of the change that left it out each node deleted its replica (Q39). A
+/// deletion with no such change before it in the records is not among them.
+// D-234
+#[must_use]
+pub fn departed(records: &[TraceRecord]) -> Vec<Departed> {
+    type Replica = (u64, u64); // (range, node)
+    let mut leaders: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut plain: BTreeMap<Replica, (u64, BTreeSet<u64>)> = BTreeMap::new();
+    let mut voters: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut left: BTreeMap<Replica, (Instant, Vec<CollectionRefusal>)> = BTreeMap::new();
+    let mut departed = Vec::new();
+    for record in records {
+        match &record.event {
+            TraceEvent::RangeCreated {
+                range, voters: of, ..
+            } => {
+                let named = || of.iter().copied().collect();
+                voters.entry(*range).or_insert_with(named);
+            }
+            TraceEvent::RaftLeader { range, server, .. } => {
+                leaders.insert(*range, *server);
+            }
+            TraceEvent::RaftConfig {
+                server,
+                range,
+                index,
+                old,
+                joint,
+                ..
+            } => {
+                if *joint {
+                    plain.remove(&(*range, *server));
+                } else {
+                    let named = old.iter().copied().collect();
+                    plain.insert((*range, *server), (*index, named));
+                }
+            }
+            TraceEvent::RaftCommit {
+                server,
+                range,
+                index,
+                ..
+            } if leaders.get(range) == Some(server) => {
+                let Some((_, now)) = (plain.get(&(*range, *server))).filter(|(at, _)| at <= index)
+                else {
+                    continue;
+                };
+                let before = voters.insert(*range, now.clone()).unwrap_or_default();
+                for node in before.difference(now) {
+                    left.insert((*range, *node), (record.at, Vec::new()));
+                }
+                left.retain(|(of, node), _| of != range || !now.contains(node));
+            }
+            TraceEvent::RangeCollectionRefused {
+                range,
+                asker,
+                cause,
+                ..
+            } => {
+                if let Some((_, refused)) = left.get_mut(&(*range, *asker)) {
+                    refused.push(*cause);
+                }
+            }
+            TraceEvent::RangeRemoved {
+                range,
+                generation,
+                cause: RangeRemovedCause::Collected,
+                kept: Some(kept),
+                ..
+            } => {
+                let node = record.node.map_or(0, id);
+                if let Some((at, refused)) = left.remove(&(*range, node)) {
+                    departed.push(Departed {
+                        after: record.at.duration_since(at),
+                        later: kept.excluded_at > *generation,
+                        refused,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    departed
+}
+
+/// The median, the 95th of a hundred and the longest of `times`, which are in order, as text.
+// D-234
+#[must_use]
+pub fn percentiles(times: &[Duration]) -> String {
+    let Some(last) = times.len().checked_sub(1) else {
+        return "none".to_owned();
+    };
+    format!(
+        "{:?} at the median, {:?} at the 95th of 100, {:?} at most, of {}",
+        times[last / 2],
+        times[last * 95 / 100],
+        times[last],
+        last + 1
+    )
+}
+
+/// What `departed` comes to, as two lines for `run`: how long the replicas stayed, and why leaders
+/// refused the questions about them before they went (Q39; Q27's ten maximum election timeouts are
+/// 2 s).
+// D-234
+#[must_use]
+pub fn departures<'a>(run: &str, departed: impl Iterator<Item = &'a Departed>) -> String {
+    let (later, own): (Vec<&Departed>, Vec<&Departed>) = departed.partition(|one| one.later);
+    let line = |what: &str, of: &[&Departed]| {
+        let mut times: Vec<Duration> = of.iter().map(|one| one.after).collect();
+        times.sort_unstable();
+        let mut refused: BTreeMap<String, usize> = BTreeMap::new();
+        for cause in of.iter().flat_map(|one| &one.refused) {
+            *refused.entry(format!("{cause:?}")).or_default() += 1;
+        }
+        format!(
+            "{run}: from the commit of the configuration without a node to its deletion of the \
+             replica, on an answer of {what} generation: {}; refused before it: {refused:?}",
+            percentiles(&times)
+        )
+    };
+    format!("{}\n{}", line("a later", &later), line("its own", &own))
+}
+
 /// [`raft_checker`]'s checks, folded over `records`.
 fn raft_checks(records: &[TraceRecord]) -> Checker {
-    let mut raft = raft_checker();
-    raft.extend(traced(records));
-    raft
+    crate::answers::judged(raft_checker(), records)
 }
 
 /// The Raft checks of a group whose voters change, check 13 among them, with nothing folded
@@ -399,25 +551,48 @@ pub fn raft_checker() -> Checker {
 /// Nodes 1 to 4 with `variants`, node 4 registered, and nothing led from node 3, so that
 /// the move is of a follower and the other two stay.
 fn ready_cluster(seed: u64, variants: RangeVariants) -> Cluster {
+    ready_cluster_in_chunks(seed, variants, RaftConfig::default().snapshot_chunk)
+}
+
+/// [`ready_cluster`], with a snapshot sent in chunks of at most `chunk` bytes.
+// D-234
+fn ready_cluster_in_chunks(seed: u64, variants: RangeVariants, chunk: usize) -> Cluster {
+    ready_cluster_to(INCOMING, seed, variants, Variants::correct(), chunk)
+}
+
+/// The same with nodes 1 to `last`, those that are no bootstrap nodes registered, and with `core`
+/// in every core.
+// D-NNN
+fn ready_cluster_to(
+    last: u64,
+    seed: u64,
+    variants: RangeVariants,
+    core: Variants,
+    chunk: usize,
+) -> Cluster {
     let mut simulation = SimConfig::new(seed);
     simulation.fs.latency_min = Duration::from_micros(100);
     simulation.fs.latency_max = Duration::from_millis(2);
     let mut cluster = Cluster::with_sim(
         simulation,
-        (1..=INCOMING).map(|id| {
+        (1..=last).map(|id| {
             let mut config = config(id);
+            config.raft.variants = core;
             config.raft.snapshot_threshold = 4;
+            config.raft.snapshot_chunk = chunk;
             config.range_variants = variants;
             config
         }),
         start,
     );
-    let address = server_addr(INCOMING);
-    assert_eq!(
-        cluster.call(ROOT_RANGE, add(INCOMING, address)),
-        Reply::Outcome(Outcome::Value(Some(Bytes::from(address.to_string())))),
-        "seed {seed}: node 4 was not registered"
-    );
+    for node in INCOMING..=last {
+        let address = server_addr(node);
+        assert_eq!(
+            cluster.call(ROOT_RANGE, add(node, address)),
+            Reply::Outcome(Outcome::Value(Some(Bytes::from(address.to_string())))),
+            "seed {seed}: node {node} was not registered"
+        );
+    }
     for range in [ROOT_RANGE, META_RANGE, FIRST_RANGE] {
         if leader_of_range(&cluster.sim, range) == OUTGOING {
             assert_eq!(
