@@ -7,6 +7,8 @@
 
 use super::*;
 
+mod drawn;
+
 pub(super) fn merging(begun: u64) -> RangeState {
     RangeState::Merging {
         right: 3,

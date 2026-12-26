@@ -567,8 +567,8 @@ impl Descriptors {
     /// Whether `statement` can be right though the map has `value`, put at `from`, under it: only
     /// the record of a change of the state is missing. The rest of the two is the same. An index
     /// that no replica has traced the apply of is left for the change, after the value and not
-    /// after the statement: for a begin or a freeze the one that the state names. And no replica
-    /// has shown the value's state at a later index than the statement's.
+    /// after the statement: for a begin or a freeze the one that the state names. Where a replica
+    /// has shown the value's state, the change lies above the last index that shows it.
     ///
     /// Where the value and the statement are in two attempts, two changes are missing, and each
     /// needs an index: a node can crash twice before any other traces the first.
@@ -583,6 +583,7 @@ impl Descriptors {
         let left = |from, to| self.untraced.any_within(range, from, to);
         let was = began(&value.state);
         let later = was.and_then(|began| self.shown.get(&(range, began)));
+        let from = later.map_or(from, |last| from.max(*last));
         let place = match began(&statement.held.state) {
             None => left(from + 1, statement.index),
             Some(began) => {
@@ -592,9 +593,7 @@ impl Descriptors {
                     && (was.is_none() || left(from + 1, began - 1))
             }
         };
-        statement.held.is_but_for_its_state(value)
-            && place
-            && later.is_none_or(|last| *last <= statement.index)
+        statement.held.is_but_for_its_state(value) && place
     }
 
     /// Judges again the statements of `range` that wait for a change of state: another index has
