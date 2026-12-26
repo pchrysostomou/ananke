@@ -16,6 +16,7 @@ use ananke_raft::apply::Command;
 
 use super::{AGAIN, LANDS, LEFT, Pair, RIGHT, Report, SLICE};
 use crate::raft;
+use crate::ranges::fixture;
 use crate::split::watch;
 
 /// How many ticks a coordinator waits, and the leader of a frozen range until it asks: half a second.
@@ -45,6 +46,9 @@ pub enum Shape {
     LateBegin,
     /// A copy of `Subsume` does.
     LateSubsume,
+    /// The same, after every node has started again. None of them remembers the aborts that it applied, so
+    /// the leader of the frozen range has to ask the left range's leader.
+    LateSubsumeAfterStart,
 }
 
 /// What `at` says of the attempt at `begun`, if `event` says that it took this step.
@@ -131,6 +135,17 @@ impl Pair {
         self.give_up("no attempt began")
     }
 
+    /// Every node fails and starts again on what its disk holds, one after the other. Each has a second
+    /// for it, in which the three of them elect.
+    fn start_again(&mut self) {
+        for (node, config) in self.cluster.nodes.clone() {
+            self.cluster.sim.crash(node);
+            self.cluster.sim.restart(node);
+            fixture::start(&self.cluster.sim, node, config);
+            self.run_for(Duration::from_secs(1));
+        }
+    }
+
     /// Cuts the leader of `range` off from the other servers once the attempt `begun` has come to `at`.
     fn loses(&mut self, from: usize, begun: u64, range: u64, at: At) {
         self.until(from, "the step at which a leader fails", |record| {
@@ -181,7 +196,10 @@ pub fn attempt(seed: u64, shape: Shape) -> Report {
                 late.then_some(())
             });
         }
-        Shape::LateSubsume => {
+        Shape::LateSubsume | Shape::LateSubsumeAfterStart => {
+            if shape == Shape::LateSubsumeAfterStart {
+                pair.start_again();
+            }
             pair.repeats(RIGHT, &subsume(begun), from, |record| {
                 takes(At::Frozen, &record.event, begun).then_some(())
             });

@@ -181,3 +181,10 @@ fn a_late_copy_of_the_begin_begins_an_attempt_that_ends() {
 fn a_late_copy_of_the_subsume_freezes_the_right_range_until_its_leader_asks() {
     holds(Shape::LateSubsume, 1);
 }
+
+/// **The same where no node remembers the abort**, since each has started again. The leader of the frozen
+/// range finds the left range's leader through meta and asks it.
+#[test]
+fn the_leader_of_a_frozen_range_asks_the_left_range_where_its_node_has_no_record() {
+    holds(Shape::LateSubsumeAfterStart, 1);
+}
