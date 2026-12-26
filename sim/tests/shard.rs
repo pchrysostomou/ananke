@@ -26,6 +26,7 @@ use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, NodeId, RangeCause, RecoveredAs, TraceEvent};
 use ananke_raft::apply::SplitRefusal;
 use ananke_raft::core::{Variant, Variants};
+use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -51,6 +52,9 @@ struct Seen {
     unended: Vec<shard::moves::Unended>,
     /// Whether a move passes only because a voter without a replica votes for nobody.
     let_go: bool,
+    /// The new voters that check 13 had to judge, and by how many answers.
+    // D-239
+    new_voters: IncomingJudged,
     /// The ranges that the checks about time ask nothing of, with the reasons.
     excused: BTreeMap<u64, BTreeMap<u64, &'static str>>,
     verdict: Result<(), String>,
@@ -77,6 +81,13 @@ struct Seen {
     /// Those of them only D-214's reading excuses: a voter whose split's apply made no replica of
     /// the right half beside a part of it, counted as one that cannot vote.
     meta_excused_beside_a_part: Vec<(u64, shard::MetaLag)>,
+    /// Those of them only D-211's reading excuses: a voter whose split's apply made no replica of
+    /// the right half, since its node had left it, counted as one that cannot vote.
+    meta_excused_after_leaving: Vec<(u64, shard::MetaLag)>,
+    /// The ranges that the majority rule calls live at the run's end and that nobody can lead, each
+    /// with how many writes were called on its keys since the last heal (#220).
+    // D-239
+    nobody_leads: BTreeMap<u64, usize>,
     /// Whether every key the fixed map would ask is asked by the write bound.
     keys_asked: Result<(), String>,
     slowest_write: Option<Duration>,
@@ -87,6 +98,10 @@ struct Seen {
     keyspace_from_heal: Option<Duration>,
     /// How long each asker D-092's assertion asks of took (D-113 §8).
     retries_asked: Vec<Duration>,
+    /// Of those, each whose range's voters changed in its time, by the trace: how long it took, how
+    /// much of that the change had, and how often it was refused for it.
+    // D-237
+    retries_beside_a_change: Vec<(Duration, Duration, usize)>,
     /// What each of those askers was answered: `done`, or the refusal it stopped on; whether its
     /// split had applied by then, and whether its key was outside its range by then
     /// (PROPOSED D-137).
@@ -277,9 +292,11 @@ fn seen_of(seed: u64) -> Seen {
     // to a server that had refused it.
     // D-215: and no replica votes while a lease can count on its promise.
     let back = report.checked.sends_back_to_a_refuser();
-    let verdict = report
-        .check()
-        .and_then(|()| report.checked.right_half_held())
+    // D-239: and how many new voters check 13 had to judge.
+    let checked = report.check_counting();
+    let new_voters = checked.as_ref().copied().unwrap_or_default();
+    let verdict = checked
+        .and_then(|_| report.checked.right_half_held())
         .and_then(|()| report.checked.writes_keep_their_seq())
         .and_then(|()| back.as_ref().map(|_| ()).map_err(Clone::clone))
         .and_then(|()| {
@@ -378,6 +395,12 @@ fn seen_of(seed: u64) -> Seen {
             .into_iter()
             .map(|lag| (seed, lag))
             .collect(),
+        meta_excused_after_leaving: report
+            .meta_lags_excused_after_leaving()
+            .into_iter()
+            .map(|lag| (seed, lag))
+            .collect(),
+        nobody_leads: report.ranges_nobody_can_lead(),
         keys_asked: every_key_still_asked(&report),
         slowest_write,
         recovery_from_heal: from_heal,
@@ -387,6 +410,16 @@ fn seen_of(seed: u64) -> Seen {
             .retries_asked()
             .iter()
             .map(|retried| retried.took(report.last_fault_healed))
+            .collect(),
+        retries_beside_a_change: report
+            .retries_asked()
+            .iter()
+            .map(|retried| {
+                let took = retried.took(report.last_fault_healed);
+                let changing = report.split_fate(retried).changing;
+                (took, changing, retried.changing.len())
+            })
+            .filter(|(_, changing, refused)| !changing.is_zero() || *refused > 0)
             .collect(),
         install_holds: report.checked.install_holds(),
         install_unstarted: report.checked.install_holds_have_their_start().err(),
@@ -477,6 +510,7 @@ fn seen_of(seed: u64) -> Seen {
         fates: report.driver.moves.clone(),
         unended: report.moves_without_an_end().unwrap_or_default(),
         let_go: verdict.is_ok() && report.moves_let_go() == Ok(true),
+        new_voters,
         excused: checked.ranges_excused(),
         seed,
         verdict,
@@ -550,11 +584,10 @@ fn print_moves(seen: &[Seen]) {
         sum(|m| m.abandoned),
         sum(|m| m.again),
     );
-    let (installed, split, collected, returned): (usize, usize, usize, usize) = (
+    let (installed, split, collected): (usize, usize, usize) = (
         sum(|m| m.joiners_installed),
         sum(|m| m.joiners_split),
         sum(|m| m.collected),
-        sum(|m| m.returned),
     );
     println!(
         "shard moves: {begun} begun over {} seeds, {done} done, {abandoned} given up, {again} of \
@@ -567,18 +600,40 @@ fn print_moves(seen: &[Seen]) {
     );
     println!(
         "shard moves: {installed} replicas of nodes 4 and 5 made by a snapshot and {split} by a \
-         split, {collected} replicas removed, {returned} answers sent back for want of a route; \
-         ranges without a majority up, by the reasons of their voters: {reasons:?}"
+         split, {collected} replicas removed; ranges without a majority up, by the reasons of \
+         their voters: {reasons:?}"
     );
+    // D-230 and D-180: a node that has no route to a server that asked it answers all the same.
+    let back = |of: fn(&shard::moves::Figures) -> usize| -> (usize, Vec<u64>) {
+        let on = seen.iter().filter(|s| of(&s.moves) > 0).map(|s| s.seed);
+        (sum(of), on.collect())
+    };
+    let below = |of: &[u64]| [20, 100, 1000].map(|tier| of.iter().filter(|s| **s < tier).count());
+    let (answers, answered_on) = back(|m| m.returned);
+    let (rejections, rejected_on) = back(|m| m.refusals_returned);
+    println!(
+        "shard moves: sent back to where the request came from, for want of a route: {answers} \
+         answers on {} seeds (D-230; below seeds 20, 100, 1000: {:?}) and {rejections} rejections \
+         of placeholders on {} (D-180; {:?})",
+        answered_on.len(),
+        below(&answered_on),
+        rejected_on.len(),
+        below(&rejected_on),
+    );
+    print_nobody_leads(seen);
     println!(
         "shard moves: the drawn moves without an end when their run was over, by the reason: \
          {unended:?}"
     );
     let let_go: Vec<u64> = seen.iter().filter(|s| s.let_go).map(|s| s.seed).collect();
     few_moves_are_let_go("the correct system", seen.len(), &let_go);
+    let mut new_voters = IncomingJudged::default();
+    seen.iter().for_each(|s| new_voters += s.new_voters);
+    println!("shard moves: {new_voters}");
     // Of seeds 0 to 999 a move was seen done on 739, was begun again on 109, gave nodes 4 or 5 a
-    // right half on 247 and had a node remove its replica on 532. The rarest of these is missing
-    // from a hundred seeds about once in a hundred thousand times (D-061).
+    // right half on 247 and had a node remove its replica on 532. An answer went back for want of a
+    // route on 70, 10 of them among the first hundred. The rarest of these is missing from a
+    // hundred seeds about once in 1,400 times (D-061).
     if seen.len() >= 100 {
         let on = seen.iter().filter(|s| s.moves.done > 0).count();
         assert!(
@@ -593,10 +648,43 @@ fn print_moves(seen: &[Seen]) {
                 "no node removed a replica that a move had left it",
                 collected,
             ),
+            (
+                "no answer went back to where its request came from for want of a route (D-230)",
+                answers,
+            ),
+            ("check 13 had no new voter to judge", new_voters.voters),
+            (
+                "check 13 was given no answer that had reached a leader (D-237)",
+                new_voters.answers,
+            ),
         ] {
             assert!(times > 0, "{what}");
         }
     }
+}
+
+/// Prints the ranges that nobody can lead when their run is over, though the majority rule calls
+/// them live: #220's wedge, which no check of a run names. A later repair of #220 is measured
+/// against this figure, so it is printed and not asserted.
+// D-239
+fn print_nobody_leads(seen: &[Seen]) {
+    let ranges: usize = seen.iter().map(|s| s.nobody_leads.len()).sum();
+    let on = seen.iter().filter(|s| !s.nobody_leads.is_empty()).count();
+    let written: Vec<(u64, u64, usize)> = seen
+        .iter()
+        .filter(|s| s.uniform)
+        .flat_map(|s| s.nobody_leads.iter().map(|(range, n)| (s.seed, *range, *n)))
+        .filter(|(.., writes)| *writes > 0)
+        .collect();
+    let uniform: BTreeSet<u64> = written.iter().map(|(seed, ..)| *seed).collect();
+    println!(
+        "shard moves: {ranges} ranges on {on} of {} seeds end with nobody who can lead them, though \
+         the majority rule calls them live (#220); {} of them on {} uniform seeds had writes called \
+         on their keys after the heal, as (seed, range, writes): {written:?}",
+        seen.len(),
+        written.len(),
+        uniform.len(),
+    );
 }
 
 /// The correct system, under every check, at every tier. Seeds 3870 and 5303, the two the nightly
@@ -804,6 +892,16 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
             .map(|(seed, lag)| (*seed, lag.range, lag.generation))
             .collect::<Vec<_>>(),
     );
+    // D-211: and what a voter whose node had left the range adds to it.
+    println!(
+        "shard: of those, excused only because a voter whose split's apply made no replica on a node \
+         that had left the range counts as one that cannot vote (D-211), as (seed, range, \
+         generation): {:?}",
+        seen.iter()
+            .flat_map(|s| &s.meta_excused_after_leaving)
+            .map(|(seed, lag)| (*seed, lag.range, lag.generation))
+            .collect::<Vec<_>>(),
+    );
     println!(
         "shard: the write bound of {:?}: slowest post-heal write {:?}; a range's first completion \
          from the heal at worst {:?}, from its own first call at worst {:?}; the keyspace's first \
@@ -861,6 +959,38 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         changing.len(),
         changing.iter().max().unwrap_or(&0),
     );
+    // D-237: the change's time is let go, and this says on which seeds that was needed.
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let beside: Vec<(u64, Duration, Duration, usize)> = (0u64..)
+        .zip(&seen)
+        .flat_map(|(seed, s)| {
+            let of = s.retries_beside_a_change.iter();
+            of.map(move |&(took, changing, refused)| (seed, took, changing, refused))
+        })
+        .collect();
+    let needed: Vec<_> = beside
+        .iter()
+        .filter(|(_, took, ..)| *took > bound)
+        .collect();
+    println!(
+        "shard: D-092's asker: {} askers that the check asks of had a change of their range's voters \
+         under way after the heal, for {:?} at most; {} of them pass only since that time is let go; \
+         the longest without it took {:?} of {bound:?}; each as (seed, took, the change's part, \
+         refusals): {beside:?}; needed: {needed:?}",
+        beside.len(),
+        beside.iter().map(|(_, _, changing, _)| *changing).max(),
+        needed.len(),
+        beside
+            .iter()
+            .map(|(_, took, changing, _)| took.saturating_sub(*changing))
+            .max(),
+    );
+    let asking: Vec<u64> = (0u64..)
+        .zip(&seen)
+        .filter(|(_, s)| s.driver.outstanding > 0)
+        .map(|(seed, _)| seed)
+        .collect();
+    assert!(asking.is_empty(), "over before an admin was: {asking:?}");
     // D-143: an asker refused asks until its window closes, unless an answer ends it first.
     let short: Vec<&String> = seen.iter().flat_map(|s| &s.retries_short).collect();
     assert!(
@@ -1415,16 +1545,17 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(
 /// bound any more, which is asserted.
 ///
 /// All five pins run the schedule without moves, as they were found, and so did the counts above.
-/// The sweep behind them moves replicas (D-239).
+///
+/// **The sweep behind them moves replicas** (D-239), and there the bound trips on 2 of the first
+/// thousand seeds and on 8 of seeds 0 to 2999, of 1,500 uniform ones, each time because no write
+/// completed. At this rate a thousand seeds would miss it about one time in 14, and three thousand
+/// about one time in 3,000. So the sweep takes three thousand at both larger tiers.
 // D-113: §10's second catch, and the reading from the heal on a variant.
 // D-221: a pin for each arm, and the two together over the thousand.
 #[test]
 fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep() {
-    let run = if seeds() >= 1000 {
-        seeds().min(1000)
-    } else {
-        share()
-    };
+    // D-239: three thousand at both larger tiers.
+    let run = if seeds() >= 1000 { 3000 } else { share() };
     let bound = write_bound_under_a_client_that_ignores_a_mismatch;
     // D-239: a pin runs the schedule that it was found on.
     let pinned = |seed| bound(seed, shard::Schedule::without_moves(seed));
@@ -1469,7 +1600,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
     if seeds() >= 1000 {
         assert!(
             nothing + late > 0,
-            "no client that ignores a mismatch tripped the write bound over the thousand"
+            "no client that ignores a mismatch tripped the write bound over the three thousand"
         );
     }
 }
@@ -2039,6 +2170,22 @@ fn a_server_without_pre_vote_is_caught_by_the_isolations_on_the_sharded_sweep() 
     assert!(said(&found, "pre-vote:") > 0, "no isolation raised a term");
 }
 
+/// A server that a change of voters has left out, and that still counts as one, never stands for
+/// election under this variant (D-213). It takes a run that has both moves and crashes. The timer
+/// check names it on 142 of 1,000 seeds, and the majority rule on none of them. The gate and CI
+/// run 20 seeds of this, and one of those shows it, so the catch is asserted where the tier runs
+/// 100 (D-061).
+#[test]
+fn a_left_out_server_that_never_stands_is_caught_by_the_timers_on_the_sharded_sweep() {
+    let found = core_variant("LeftOutNeverStands", Variant::LeftOutNeverStands);
+    if found.len() >= 100 {
+        assert!(
+            said(&found, "timers:") > 0,
+            "no server that a change left out was missed by the timer check"
+        );
+    }
+}
+
 /// Phase 2's timer variant: 30 of 100 seeds by the timer check, and 5 more by the write bound.
 /// It prints the seeds where PROPOSED D-134's arm changes the number of gaps the check finds.
 // PROPOSED(D-134): the arm's effect on the variant, printed.
@@ -2190,6 +2337,7 @@ fn as_first_written(retried: &shard::Retried) -> shard::SplitFate {
     shard::SplitFate {
         applied: Some(retried.ended),
         outside: Some(retried.ended),
+        changing: Duration::ZERO,
     }
 }
 
@@ -5264,6 +5412,7 @@ fn seed_1248_a_retry_answered_done_is_read_on_the_askers_clock() {
     let across = shard::SplitFate {
         applied: Some(global),
         outside: Some(global),
+        changing: Duration::ZERO,
     };
     assert!(
         retried
