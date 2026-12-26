@@ -785,6 +785,19 @@ fn print_reached(seen: &[Seen]) {
             s.reached.0.refused_under_joint
         );
     }
+    // No leader that took a node back has read an answer of the replica that the node had deleted,
+    // on any of the first ten thousand seeds (D-253). The re-add window passes such an answer where
+    // the leader does nothing wrong with it, so without this the first seed that has one would go by.
+    for s in seen {
+        assert!(
+            s.delayed.is_none(),
+            "seed {}: a leader read an answer of a replica that its node had deleted before the \
+             range came back to it: {:?}. That is no fault by itself. It is the first run that has \
+             one, so pin this seed, whether or not the re-add window fails on it (SHARD.md §8)",
+            s.seed,
+            s.delayed
+        );
+    }
     for phase in [Phase::CatchingUp, Phase::Joint, Phase::Left, Phase::Unknown] {
         count(&format!("a split refused, {phase:?}"), &|s| {
             s.reached.1.iter().filter(|p| **p == phase).count()
@@ -2460,6 +2473,40 @@ fn a_node_that_does_not_resend_its_refill_leaves_the_askers_retries_unanswered()
     assert_eq!(
         short, 0,
         "askers refused `NoRangeId` stopped with no answer before their window closed"
+    );
+}
+
+/// A learner that makes the right half of a split that it applies is caught by check 8's clause on a
+/// node that is no voter (`SplitCreatesRightOnNonVoter`, SHARD.md §12). The sweep has such learners
+/// since it draws moves just after a split: the learner is fed from before the split, and applies it.
+// D-258
+#[test]
+fn a_learner_that_makes_a_right_half_is_caught_by_check_8_on_the_sharded_sweep() {
+    let found = range_variant(
+        "SplitCreatesRightOnNonVoter",
+        seeds().min(1000),
+        RangeVariant::SplitCreatesRightOnNonVoter,
+    );
+    let caught = tripped(&found, Fold::NonVoterSplit);
+    println!(
+        "shard: SplitCreatesRightOnNonVoter: check 8's clause on a node that is no voter in \
+         violation on {caught} of {} seeds, and first in the run's verdict on {}",
+        found.len(),
+        said(&found, " made right half ")
+    );
+    // 152 of 1,000 seeds, so a hundred seeds without one come about once in ten million times. Of a
+    // thousand more than one in ten is asked, which 152 miss about once in a million times. Plain
+    // moves alone brought a learner to a split on 43 of a thousand (D-253), and without the moves
+    // just after a split this counts 68, so the floor also tells whether those are still drawn.
+    assert!(
+        found.len() < 100 || caught > 0,
+        "no learner made a right half on {} seeds",
+        found.len()
+    );
+    assert!(
+        found.len() < 1_000 || 10 * caught > found.len(),
+        "a learner made a right half on {caught} of {} seeds, not on more than one in ten",
+        found.len()
     );
 }
 

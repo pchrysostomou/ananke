@@ -30802,6 +30802,9 @@ collection and re-adds.
 **Amended by D-211.** The sentence on readmission is withdrawn: a node takes no replica back from before
 its removal, and keeps the last term and vote of the one that it removed.
 
+**Amended by D-258.** No seed is pinned, since none of the first ten thousand shows such an answer (D-253). The
+sweep asserts that, so the first seed that shows one fails, and is pinned then.
+
 ---
 
 ## D-192 — Check 16 lets a descriptor named on a restatement wait for the first value of its generation, and fails one still waiting where a run ends (SHARD.md §8, check 16; decided under the owner's delegation)
@@ -49017,4 +49020,111 @@ record for record (51967025226, 51967915103). A seed of Calm has 94 132 records 
 
 ---
 
-_Next entry: D-258. Add one before implementing anything not covered above._
+## D-258 — Stage D's exit, clause by clause: which test holds each, what four of them lacked, and what §12 no longer asks (SHARD.md §8, §12; Stage D; follows D-253; decided under the owner's delegation)
+
+SHARD.md §12 lists what has to hold before Stage D ends. Each clause was read against the test that
+is said to hold it, down to the assertion. Three had none and have one now. A fourth, which §12 asks
+of every stage, was held for a part of what it names and is held for all of it now. The rest were met.
+
+| clause of §12 | held by |
+|---|---|
+| the correct system passes the sharded sweep on every seed, every key is linearizable, the checks hold | `every_seed_passes_on_the_correct_sharded_sweep`. Each seed's verdict asks checks 1 to 10 and 13 to 25, the bound on a move and the re-add window. A run that stopped is red by itself |
+| what the sweep reaches is counted, printed at every tier, and asserted from a hundred seeds on | the same test: a split refused while a new server catches up, a learner that applies a split, a leader lost while its learner is fed, a range back on a node that had deleted it |
+| no split is applied as nothing under a joint configuration | the same test, on each seed |
+| the re-add window, and the first seed on which a leader reads a deleted replica's answer | the same test, on each seed; **the second half is new**, see 3 |
+| `sim/move.rs` (a), its limit and its crash in place | `replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash` |
+| (b), the last configuration replaced, and the node asked in the cut | `a_leader_cut_off_with_its_own_removal_uncommitted_keeps_its_replica_until_it_is_told` |
+| (c), the crash at the collection, both ways to the proof | `a_node_cut_off_through_its_removal_crashes_at_its_collection_and_stays_without_the_replica`, `a_node_that_applied_its_removal_crashes_at_its_collection_and_stays_without_the_replica` |
+| the move begun again, its crash in the part that the seed picked | `a_move_whose_leader_crashed_is_given_up_and_begun_again` |
+| `sim/split.rs` (iii), the crash at the first sync after the commit, and how often it shows the variant | `a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves`, `a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write` |
+| the three times of Q39 measured | D-234; the test of (a) prints them |
+| each fold agrees with its one-pass form under the variant that trips it | the tests above for checks 13, 14, 15 and 21, `a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8`, those of `sim/tests/node.rs` named `the_range_layers_folds_agree_one_by_one_...` for 7 and for 14's answers, and `deriving_the_stream_again_reuses_the_collected_incarnation_after_restart` for the re-add window; check 25 against `JointBeforeCaughtUp`, in shape (a) of `sim/move.rs`, where it is the first check in violation; the bound on a move against `MoveNeverRetried`, in the move begun again, where it is the only fold in violation; **check 23 is new**, see 1 |
+| every new scenario joins the determinism test (what every stage's exit asks) | `sim/tests/parallel.rs`, whose tests run each scenario alone and among its neighbours; **three of its five tests are new**, see 4 |
+
+Each of the stage's twelve variants is caught by the check that §12 names for it. One of them had no
+rate on the sharded sweep, as §12 asks, and has it now, see 2.
+
+### What was missing
+
+1. **Check 23 was compared under none of the three variants that break it.** They ran in
+   `sim/collection.rs` alone, where nothing compares the folds.
+   `the_range_layers_folds_agree_one_by_one_and_check_23_trips_under_its_three_variants` does now, on
+   the six shapes in which they make a wrong replica. On every compared seed check 23 is in violation,
+   it is the only fold that is, and it says the words of the clause that the variant breaks. Check 22
+   is among the folds compared, so it too runs under these three.
+2. **`SplitCreatesRightOnNonVoter` was not run on the sharded sweep.** Until D-253 no move came close
+   enough to a split for a learner to apply one.
+   `a_learner_that_makes_a_right_half_is_caught_by_check_8_on_the_sharded_sweep` catches it on 4 of 20,
+   19 of 100 and 152 of 1,000 seeds, each time by check 8's clause on a node that is no voter, and as
+   the first violation. One seed is asked of a hundred, and more than one in ten of a thousand (D-061).
+   Plain moves alone brought a learner to a split on 43 of a thousand seeds (D-253), and without the
+   moves just after a split the test counts 68, so the second number also holds that draw.
+3. **A leader that reads a deleted replica's answer was printed, and nothing failed.** §12 wanted the
+   first such seed pinned. The first ten thousand have none (D-253). The sweep now asserts that, so
+   the first one that comes fails and is pinned then. D-165 says so in a note.
+4. **The determinism test ran a part of the stage's scenarios.** `sim/tests/parallel.rs` runs a seed
+   alone and beside its neighbours on other threads and compares the two traces. 37 scenarios came
+   after Stage C's tag and were not in it: seven moves, six splits, ten shapes of a node's ranges,
+   three of a re-seed or of a server far behind, three of a lease, the two schedules that the sharded
+   sweep drew before its harder moves, and six walks over the cores. They are in it now, on the
+   correct system and on the seeds of the others, 42 alone and 40 to 43 together. So are four
+   directed runs of one node that are older than the tag. A walk over the cores starts no simulator
+   and leaves no trace, so eight of its seeds are compared by what the walk says of itself.
+
+   No two traces of a seed differed. The test also reads the trace that a panic leaves after a
+   scenario's report (D-198), and there one scenario was wrong: the runs of `sim/split/twice.rs` took
+   their header before their last node was there, so their own export did not name the writer's node or
+   its clock. They take it after that node now. Four of the runs that came in start one node of three.
+   Its batches go to addresses that nobody ever bound, and the export shows no packet for such a
+   message, so there the test asks by name for a request of the node's own client. The binary takes 45 s
+   on one thread, of which the scenarios that it had before take 26 s ([run](https://github.com/pchrysostomou/ananke/actions/runs/51982681137)).
+
+### What §12 asked for and no longer does
+
+- Splits applied under a joint configuration, as a thing that the sweep reaches. The leader refuses
+  them before it appends them (D-146 section 3), so their number is asserted to be zero (D-253).
+- A pinned seed for a leader that reads a deleted replica's answer: see 3. `sim/collection.rs` builds
+  the answer on purpose, in `a_success_of_a_collected_replica_ends_no_round_of_the_new_one`.
+
+### Verification
+
+| broken on purpose | what fails |
+|---|---|
+| check 23's clause on a replica's creation says nothing; its clause on a leader's lease; its clause on the first term | the comparison of 1, each at its own variant |
+| the correct node takes back every replica; check 22 trips on every change; the fold forgets between two chunks what left | the comparison of 1 |
+| check 8's clause on a node that is no voter says nothing; the variant does nothing | the test of 2, at a hundred seeds |
+| no move is drawn just after a split | the test of 2, at a thousand seeds |
+| the returned replica's own answers are taken for the deleted one's | the sweep, by the assertion of 3 |
+| a run adds the number of runs before it to its seed: `restart_receiver`, `waits::waited`, `returning::walk` | the determinism test that has the scenario, by its name |
+| a run of one node names no decoder: `alone`, `refused_whole`; the header of `split/twice.rs` from before its last node, as it was | the determinism test, by the scenario's name, where it reads the trace that a panic leaves |
+
+The runs, each with a green control but the last two of the determinism test: [the comparison](https://github.com/pchrysostomou/ananke/actions/runs/51979139308), whose
+last break is in the next one; [the learner and the deleted replica's answer](https://github.com/pchrysostomou/ananke/actions/runs/51980309478); [the draw](https://github.com/pchrysostomou/ananke/actions/runs/51980645213); [the
+determinism test](https://github.com/pchrysostomou/ananke/actions/runs/51984409089), with [its runs that name no decoder](https://github.com/pchrysostomou/ananke/actions/runs/51985709281) and [the header as it was](https://github.com/pchrysostomou/ananke/actions/runs/51982123029); and the correct
+sweep at a thousand seeds with [the rates](https://github.com/pchrysostomou/ananke/actions/runs/51979286043).
+
+The premerge of this tree took P_JOBS jobs, P_LONGEST s in its longest step and P_SUM s in all of
+them (PREMERGE_RUN). The last one recorded took 17 jobs, 421 s and 4,631 s (D-197). The longest job,
+P_JOB s with its build, stays under the fifteen minutes of §12.
+
+### What stays open
+
+None of these makes a clause untrue. They are limits of what "every seed" says.
+
+- No sweep draws a server that stands still, a slow disk or a clock that starts with its process (#378).
+- The bound on a move can stand still for good once the destination has deleted its replica (#404). A
+  move without an end is then named by the rule that asks a reason for it (D-239).
+- The sweep does not ask that a replica that left its range is ever deleted (#413). Shapes (a), (b) and
+  (c) of `sim/move.rs` ask it of the one that they move.
+- A right half can be on one node alone for a moment, and one lost store then takes acknowledged
+  writes with it (#406). No run shows it.
+- Two seconds after the last heal may be too short for a range that only a slow clock can lead (#401).
+- That no variant of this stage breaks check 22's clause on the first entry is shown by reading (D-253).
+
+**Stage D ends here.** Every clause of its exit holds on this tree. Its ten thousand seeds ran before
+the merge, and that run is named in the text of pull request PR_NUMBER. What comes next is Stage E:
+the merge of two ranges, and the rebalancer.
+
+---
+
+_Next entry: D-259. Add one before implementing anything not covered above._

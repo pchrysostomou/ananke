@@ -150,6 +150,9 @@ pub fn run(
         ClientNet::Lossless,
     );
     let writer = sim.add_node_with_clock(0, WRITER_DRIFT);
+    // The header that `directed_nodes` took is from before the writer's node, so the run's own
+    // export would not name that node or its clock.
+    report.run = sim.run_header();
     let others = clients[1];
     let server = |id: u64| nodes[id as usize - 1];
     sim.run_for(SETTLE);
