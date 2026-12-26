@@ -33,6 +33,8 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
+use ananke_sim::shard::moves::Kind;
+use ananke_sim::shard::reached::{Phase, Reached};
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
@@ -48,6 +50,13 @@ struct Seen {
     // D-239
     moves: shard::moves::Figures,
     fates: Vec<shard::moves::Fate>,
+    /// What the run reached of the harder situations of SHARD.md §12, and how the change stood for
+    /// each split that was refused for one.
+    reached: (Reached, Vec<Phase>),
+    /// What the seed's drawn move is, if it drew one.
+    kind: Option<shard::moves::Kind>,
+    /// The first answer of a collected replica to a leader that had the node back (§8, Q26).
+    delayed: Option<ananke_shard::invariants::DelayedAnswer>,
     /// Why the moves without an end have none.
     unended: Vec<shard::moves::Unended>,
     /// Whether a move passes only because a voter without a replica votes for nobody.
@@ -108,6 +117,8 @@ struct Seen {
     retries_answered: Vec<(&'static str, bool, bool)>,
     /// The holds of a core for an install (D-237).
     install_holds: Vec<raft::InstallHold>,
+    // D-247: and for a deletion.
+    deletion_holds: Vec<raft::DeletionHold>,
     /// The first install whose hold has no record where it began (D-237).
     install_unstarted: Option<String>,
     /// The askers refused `NoRangeId` that stopped with no answer, asked of or not (D-143).
@@ -422,6 +433,7 @@ fn seen_of(seed: u64) -> Seen {
             .filter(|(_, changing, refused)| !changing.is_zero() || *refused > 0)
             .collect(),
         install_holds: report.checked.install_holds(),
+        deletion_holds: raft::deletion_holds(&report.checked.records, &report.checked.run),
         install_unstarted: report.checked.install_holds_have_their_start().err(),
         retries_unanswered: report
             .driver
@@ -508,6 +520,9 @@ fn seen_of(seed: u64) -> Seen {
         waits: SwitchWaits::of(&checked.records),
         moves: shard::moves::Figures::of(&checked.records),
         fates: report.driver.moves.clone(),
+        reached: report.reached(),
+        kind: report.schedule.moves.first().map(|drawn| drawn.kind),
+        delayed: folded.readd_window().first_delayed(),
         unended: report.moves_without_an_end().unwrap_or_default(),
         let_go: verdict.is_ok() && report.moves_let_go() == Ok(true),
         new_voters,
@@ -630,10 +645,10 @@ fn print_moves(seen: &[Seen]) {
     let mut new_voters = IncomingJudged::default();
     seen.iter().for_each(|s| new_voters += s.new_voters);
     println!("shard moves: {new_voters}");
-    // Of seeds 0 to 999 a move was seen done on 739, was begun again on 109, gave nodes 4 or 5 a
-    // right half on 247 and had a node remove its replica on 532. An answer went back for want of a
-    // route on 70, 10 of them among the first hundred. The rarest of these is missing from a
-    // hundred seeds about once in 1,400 times (D-061).
+    // Of seeds 0 to 999 a move was seen done on 753, was begun again on 218, gave nodes 4 or 5 a
+    // right half on 286 and had a node remove its replica on 604. An answer went back for want of a
+    // route on 86, 10 of them among the first hundred. The rarest of these is missing from a
+    // hundred seeds about once in 8,000 times (D-061).
     if seen.len() >= 100 {
         let on = seen.iter().filter(|s| s.moves.done > 0).count();
         assert!(
@@ -660,6 +675,147 @@ fn print_moves(seen: &[Seen]) {
         ] {
             assert!(times > 0, "{what}");
         }
+    }
+}
+
+/// Prints which of the harder situations of SHARD.md §12 the sweep reached, and on how many seeds.
+fn print_reached(seen: &[Seen]) {
+    for s in seen {
+        let (reached, refused) = &s.reached;
+        if !(reached.on_non_voters.is_empty()
+            && reached.leaders_lost.is_empty()
+            && reached.refused_under_joint.is_empty()
+            && reached.readds.is_empty()
+            && refused.is_empty())
+        {
+            println!(
+                "shard reached: seed {}: applied by non-voters {:?}, leaders lost {:?}, refused \
+                 under a joint configuration {:?}, given back {:?}, delayed {:?}, refused while {refused:?}",
+                s.seed,
+                reached.on_non_voters,
+                reached.leaders_lost,
+                reached.refused_under_joint,
+                reached.readds,
+                s.delayed
+            );
+        }
+    }
+    let count = |what: &str, of: &dyn Fn(&Seen) -> usize| {
+        let on: Vec<u64> = seen.iter().filter(|s| of(s) > 0).map(|s| s.seed).collect();
+        let below = [20, 100, 1000].map(|tier| on.iter().filter(|s| **s < tier).count());
+        println!(
+            "shard reached: {what}: {} on {} of {} seeds, below seeds 20, 100, 1000: {below:?}",
+            seen.iter().map(of).sum::<usize>(),
+            on.len(),
+            seen.len()
+        );
+    };
+    count("a split applied by a non-voter", &|s| {
+        s.reached.0.on_non_voters.len()
+    });
+    count("a leader lost while its learner caught up", &|s| {
+        s.reached.0.leaders_lost.len()
+    });
+    count("of those, the move begun again", &|s| {
+        s.reached.0.leaders_lost.iter().filter(|l| l.again).count()
+    });
+    // What each harder move is drawn for, on how many of its seeds the run came to that, and the
+    // part of them, one in so many, that has to be passed from a thousand seeds on.
+    type Of<T> = fn(&Seen) -> T;
+    let drawn: [(&str, Of<bool>, Of<usize>, usize); 3] = [
+        (
+            "a move just after its range split",
+            |s| matches!(s.kind, Some(Kind::AfterSplit(_))),
+            |s| s.reached.0.on_non_voters.len(),
+            6,
+        ),
+        (
+            "a move back to the node that the range left",
+            |s| matches!(s.kind, Some(Kind::Back(_))),
+            |s| s.reached.0.readds.len(),
+            3,
+        ),
+        (
+            "a crash of the leader that brings the new server up to date",
+            |s| matches!(s.kind, Some(Kind::LeaderLost)),
+            |s| s.reached.0.leaders_lost.len(),
+            3,
+        ),
+    ];
+    for (what, drew, came, one_in) in drawn {
+        let drew: Vec<&Seen> = seen.iter().filter(|s| drew(s)).collect();
+        let reached = drew.iter().filter(|s| came(s) > 0).count();
+        println!(
+            "shard reached: {what}: drawn on {} seeds, reached on {reached} of them",
+            drew.len(),
+        );
+        // The plain move comes to each of the three on 37 to 62 of 1,000 seeds, and so does a seed
+        // whose draw does nothing. A hundred seeds draw each too seldom to tell the two apart, so
+        // they are asked for one alone. Of a thousand, 82 of 213 came to the first, 67 of 105 to
+        // the second and 88 of 111 to the third. With no split asked for, no way back and another
+        // node crashed it was 12, 13 and 3.
+        assert!(
+            seen.len() < 100 || reached > 0,
+            "{what} came to nothing on each of the {} seeds that drew it",
+            drew.len()
+        );
+        assert!(
+            seen.len() < 1_000 || one_in * reached > drew.len(),
+            "{what} came about on {reached} of the {} seeds that drew it, not on more than one in \
+             {one_in}, as it does where the draw does its part",
+            drew.len()
+        );
+    }
+    let refused = |phase: Phase| -> usize {
+        let of = |s: &Seen| s.reached.1.iter().filter(|p| **p == phase).count();
+        seen.iter().map(of).sum()
+    };
+    // Q23: on 104 of 1,000 seeds with a plain move alone, so a hundred seeds miss it once in 58,000.
+    assert!(
+        seen.len() < 100 || refused(Phase::CatchingUp) > 0,
+        "no split was refused while a new server caught up"
+    );
+    // The leader refuses a split while its range's voters change and appends no other, so no
+    // replica finds a joint configuration in force where it applies one (D-146 section 3).
+    for s in seen {
+        assert!(
+            s.reached.0.refused_under_joint.is_empty(),
+            "seed {}: a split applied as nothing under a joint configuration: {:?}",
+            s.seed,
+            s.reached.0.refused_under_joint
+        );
+    }
+    for phase in [Phase::CatchingUp, Phase::Joint, Phase::Left, Phase::Unknown] {
+        count(&format!("a split refused, {phase:?}"), &|s| {
+            s.reached.1.iter().filter(|p| **p == phase).count()
+        });
+    }
+    count(
+        "a split applied as nothing under a joint configuration",
+        &|s| s.reached.0.refused_under_joint.len(),
+    );
+    count("a collected replica's node given the range again", &|s| {
+        s.reached.0.readds.len()
+    });
+    count("a collected replica's answer after that", &|s| {
+        usize::from(s.delayed.is_some())
+    });
+    for (what, of) in [
+        (
+            "a catch-up",
+            (|r: &Reached| r.catch_ups.clone()) as fn(&Reached) -> Vec<Duration>,
+        ),
+        ("a joint configuration", |r| r.joints.clone()),
+    ] {
+        let mut all: Vec<Duration> = seen.iter().flat_map(|s| of(&s.reached.0)).collect();
+        all.sort_unstable();
+        let at = |part: usize| all.get(all.len() * part / 100);
+        println!(
+            "shard reached: {what} takes {:?} at the median, {:?} on 90 of 100, {} of them",
+            at(50),
+            at(90),
+            all.len()
+        );
     }
 }
 
@@ -706,6 +862,7 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         }
     }
     print_moves(&seen);
+    print_reached(&seen);
     let count = seen.len();
     let splits: usize = seen.iter().map(|s| s.splits).sum();
     let halves: usize = seen.iter().map(|s| s.splits_of_halves).sum();
@@ -751,6 +908,11 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         judged += s.judged;
     }
     println!("shard: {judged}");
+    // D-251: a leader counts no answer that says more than its own log holds.
+    assert_eq!(
+        judged.beyond, 0,
+        "an answer said more than its leader's log holds"
+    );
     // D-195: printed at every tier, not asserted.
     let mut unheld = raft::UnheldAnswers::default();
     let mut clients = raft::ClientStats::default();
@@ -935,6 +1097,11 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         .flat_map(|(seed, s)| s.install_holds.iter().map(move |hold| (*hold, seed)))
         .collect();
     println!("{}", raft::holds_of_a_sweep("shard", &holds));
+    let holds: Vec<(raft::DeletionHold, u64)> = (0u64..)
+        .zip(&seen)
+        .flat_map(|(seed, s)| s.deletion_holds.iter().map(move |hold| (*hold, seed)))
+        .collect();
+    println!("{}", raft::deletions_of_a_sweep("shard", &holds));
     let unstarted: Vec<&String> = seen
         .iter()
         .filter_map(|s| s.install_unstarted.as_ref())
@@ -1788,7 +1955,7 @@ struct PlaceholderGrants {
 fn placeholder_grants_judged(records: &[TraceRecord]) -> PlaceholderGrants {
     let mut found = PlaceholderGrants::default();
     // Check 20 fed every record but the grants, cloned at each grant to judge it alone.
-    let mut fold = invariants::PlaceholderGrantsNothing::default();
+    let mut fold = invariants::PlaceholderVotesOnce::default();
     let mut placeholders: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut restated: BTreeSet<(u64, u64)> = BTreeSet::new();
     // (node, range): restated before the node's refusal, and nothing since.
@@ -4400,6 +4567,74 @@ fn a_chain_of_splits_carries_a_quarantine_down(
 // --- The owner's ruling of 2026-11-09 (#220; D-113 §6): a right half the correct system
 // leaves wedged for good, excused from the meta convergence bound and from nothing else.
 
+/// What the whole check says of a run as found in which nobody can lead the right half `range`: the
+/// meta convergence bound names it, which is that check seeing #220, and every other check holds.
+// D-251
+fn only_the_meta_bound_names(report: &shard::Report, range: u64) -> String {
+    let why = report
+        .check()
+        .expect_err("as found nobody can lead the range, and meta never names it");
+    assert!(
+        why.contains(&format!("meta does not name range {range} ")),
+        "{why}"
+    );
+    assert_eq!(report.meta_converges(), Err(why.clone()));
+    // `check` stops at the bound: what it asks after it.
+    report.retries_take_effect().unwrap();
+    report.moves_without_an_end().unwrap();
+    report.losses_are_named().unwrap();
+    report.checked.no_vote_after_a_loss().unwrap();
+    report.new_voters().unwrap();
+    why
+}
+
+/// `records` as they read had `node` come past the splits that made `halves` (parent, right half and
+/// index of each) as node `like` did, by an install of the parent. It holds nothing of a right half
+/// then. Where it was the only one that could vote, nobody is left to stand, so no placeholder's
+/// vote elects anybody and the exception from the meta bound still stands.
+// D-251
+fn never_made_by(
+    records: &[TraceRecord],
+    node: u64,
+    like: u64,
+    halves: &[(u64, u64, u64)],
+) -> Vec<TraceRecord> {
+    let is_half = |range: u64| halves.iter().any(|&(_, right, _)| right == range);
+    let mut edited = Vec::with_capacity(records.len());
+    for record in records {
+        let mut record = record.clone();
+        if node_of(&record) == Some(node) {
+            match record.event {
+                TraceEvent::RangeCreated { range, .. } if is_half(range) => continue,
+                // It still says what the right half was split from, and of no node that it did.
+                TraceEvent::RangeSplit { right, .. } if is_half(right) => record.node = None,
+                _ => {}
+            }
+        }
+        if let TraceEvent::RaftSnapshot {
+            server,
+            range,
+            last_index,
+            taken: false,
+            ..
+        } = record.event
+            && server == like
+            && halves
+                .iter()
+                .any(|&(parent, _, split)| parent == range && last_index >= split)
+        {
+            let mut own = record.clone();
+            own.node = node_id(node);
+            if let TraceEvent::RaftSnapshot { server, .. } = &mut own.event {
+                *server = node;
+            }
+            edited.push(own);
+        }
+        edited.push(record);
+    }
+    edited
+}
+
 /// Seeds 2272 and 7949, the two seeds of ten thousand on which the correct system fails the meta
 /// convergence bound without the exception. Node 3 alone ever leads the right half, crashes
 /// before meta applied its update and is refused; node 1 and node 3 hold only placeholders, whose
@@ -4448,8 +4683,8 @@ fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bou
         ],
     )] {
         let report = pinned_as_found(seed);
-        report.check().unwrap();
-        report.meta_converges().unwrap();
+        // D-251: the server as found has #220, and the bound says so.
+        let named = only_the_meta_bound_names(&report, first_failure);
         assert!(
             report.refusals().iter().any(|(node, _)| *node == 3),
             "seed {seed}: node 3's store was not refused: read its trace"
@@ -4497,60 +4732,39 @@ fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bou
             assert!(half.others.is_empty(), "seed {seed}, range {range}");
 
             assert!(half.excused(), "seed {seed}, range {range}");
+            // D-251: node 3's store was refused, so its placeholder votes for nobody. Node 1's
+            // votes, and with node 2 that is a majority: the exception takes the range no more.
+            assert_eq!(
+                half.voting,
+                BTreeSet::from([1]),
+                "seed {seed}, range {range}"
+            );
+            assert!(
+                half.can_elect() && !half.still_excused(),
+                "seed {seed}, range {range}"
+            );
             let lag_of = |lags: Vec<shard::MetaLag>| lags.iter().any(|lag| lag.range == range);
-            assert!(lag_of(report.meta_lags_excused()), "seed {seed}");
+            assert!(!lag_of(report.meta_lags_excused()), "seed {seed}");
             assert!(lag_of(report.meta_lags_of_live_ranges()), "seed {seed}");
-            assert!(!lag_of(report.meta_lags_asked()), "seed {seed}");
+            assert!(lag_of(report.meta_lags_asked()), "seed {seed}");
         }
-        let without = report
-            .meta_converges_without_the_exception()
-            .expect_err("the bound fails this seed without the exception");
-        assert!(
-            without.contains(&format!("meta does not name range {first_failure} ")),
-            "seed {seed}: the failure the exception stands in front of: {without}"
+        assert_eq!(
+            report.meta_converges_without_the_exception(),
+            Err(named),
+            "seed {seed}: the exception hides nothing of the failure that it stood in front of"
         );
     }
-    // D-221: the correct node's run. D-231: the right halves that it excuses, one by one.
+    // D-251: on the server as it stands no right half is left that nobody can lead, and meta names
+    // each.
     let now = pinned(2272);
     now.check().unwrap();
-    now.meta_converges().unwrap();
-    let excused = now.meta_lags_excused();
-    let pins = [
-        (36, (2, 148), [(1, Past(157)), (3, Past(157))]),
-        (37, (36, 152), [(1, NoParent), (3, NoParent)]),
-    ];
-    assert_eq!(
-        excused.iter().map(|lag| lag.range).collect::<Vec<_>>(),
-        [36, 37],
-        "seed 2272's run on the correct node excuses other right halves from the meta bound now: \
-         assert what it has, with the reason (CLAUDE.md)"
-    );
-    let halves = now.right_halves();
-    for (lag, (range, split, stuck)) in excused.iter().zip(pins) {
-        let half = &halves[&range];
-        assert_eq!((half.parent, half.split), split, "range {range}: {half:?}");
-        assert_eq!(
-            half.able,
-            BTreeSet::from([2]),
-            "range {range}, condition one: {half:?}"
-        );
-        assert_eq!(
-            (half.led_since_heal, half.leader_at_end),
-            (0, None),
-            "range {range}, condition two: {half:?}"
-        );
-        assert!(
-            half.others.is_empty() && half.stuck == BTreeMap::from(stuck),
-            "range {range}, condition three: {half:?}"
-        );
-        assert!(
-            lag.named.is_some_and(|named| named <= lag.due),
-            "meta did not name range {range} before it was owed it, so the exception decides this \
-             run's verdict: assert what it stands in front of here: {lag:?}"
-        );
-        println!("seed 2272 on the correct node: {lag:?}, {half:?}");
-    }
     assert_eq!(now.meta_converges_without_the_exception(), Ok(()));
+    let mut wedged = now.right_halves();
+    wedged.retain(|_, half| half.excused());
+    assert!(
+        wedged.is_empty(),
+        "seed 2272 leaves a right half without a leader for good again: {wedged:?}"
+    );
     // Seed 7949 carried the shape until PROPOSED D-127 moved its schedule: the bound holds on it
     // without the exception now.
     // PROPOSED(D-127)
@@ -4588,8 +4802,19 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
         "a right half that fails the meta bound without the exception",
         |report| report.meta_converges_without_the_exception().is_err(),
     );
+    // D-251: as found the exception ends, since node 1's placeholder votes. It stands on the same
+    // trace where node 2 never made the two right halves, and it alone holds the bound there.
+    only_the_meta_bound_names(&report, range);
+    let found = report.checked.records.clone();
+    let whole = never_made_by(&found, 2, 1, &[(parent, range, split), (range, 37, 123)]);
+    report.checked.records = whole.clone();
+    let half = &report.right_halves()[&range];
+    assert!(half.able.is_empty() && half.still_excused(), "{half:?}");
+    assert!((report.meta_lags_excused().iter()).any(|lag| lag.range == range));
     report.meta_converges().unwrap();
-    let whole = report.checked.records.clone();
+    report
+        .meta_converges_without_the_exception()
+        .expect_err("the exception is what holds the bound here");
     let heal = report.last_fault_healed;
     let is_right = |record: &&TraceRecord, node: u64| {
         record.node == node_id(node)
@@ -4613,7 +4838,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
                 broke(half),
                 "{case}: the record edited did not break its condition: {half:?}"
             );
-            assert!(!half.excused(), "{case}: {half:?}");
+            assert!(!half.still_excused(), "{case}: {half:?}");
             let tripped = report.meta_converges().expect_err(case);
             assert!(
                 tripped.contains(&format!("meta does not name range {range} ")),
@@ -4621,17 +4846,25 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
             );
         };
 
+    // D-251: one voter able to vote, and a placeholder whose vote makes the majority: the trace as
+    // it was found, which has #220's own shape.
+    trips("a placeholder's vote", found.clone(), &|half| {
+        half.excused() && half.can_elect()
+    });
+
     // Condition one, two voters able to vote: node 1 creates the right half node 2 created.
     let mut records = whole.clone();
-    let mut on_node_1 = whole
+    let on_node_2 = found
         .iter()
         .find(|record| is_right(record, 2))
-        .expect("node 2 created the right half")
-        .clone();
-    on_node_1.node = node_id(1);
-    records.push(on_node_1);
+        .expect("node 2 created the right half");
+    for node in [1, 2] {
+        let mut made = on_node_2.clone();
+        made.node = node_id(node);
+        records.push(made);
+    }
     trips("two voters able to vote", records, &|half| {
-        half.able.len() == 2
+        half.able.len() == 2 && !half.excused()
     });
 
     // Condition two, a leader since the heal, gone again by the end.
@@ -4656,14 +4889,20 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
         received: None,
     }));
     trips("a leader since the heal", records, &|half| {
-        half.led_since_heal == 1 && half.leader_at_end.is_none()
+        half.led_since_heal == 1
+            && half.leader_at_end.is_none()
+            && !half.excused()
+            && !half.can_elect()
     });
 
     // Condition two, a leader from before the heal with its office unended where the trace ends.
     let mut records = whole.clone();
     records.push(leader_at_a_time_before_the_heal);
     trips("a leader standing at the end", records, &|half| {
-        half.led_since_heal == 0 && half.leader_at_end == Some(3)
+        half.led_since_heal == 0
+            && half.leader_at_end == Some(3)
+            && !half.excused()
+            && !half.can_elect()
     });
 
     // Condition three: node 1's parent reached the split with no install, so it should have
@@ -4679,7 +4918,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
     trips(
         "a placeholder an apply should have ended",
         records,
-        &|half| half.others == BTreeSet::from([1]),
+        &|half| half.others == BTreeSet::from([1]) && !half.excused() && !half.can_elect(),
     );
 }
 
@@ -4771,7 +5010,12 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
         &report,
         &now,
         "a right half excused from the meta bound by a voter's quarantine under D-130 alone",
-        |report| !report.meta_lags_excused_by_the_quarantine().is_empty(),
+        // D-251: as the ruling read it, while no placeholder voted.
+        |report| {
+            let halves = report.right_halves();
+            (report.meta_lags_of_live_ranges().iter())
+                .any(|lag| (halves.get(&lag.range)).is_some_and(|h| h.excused_by_the_quarantine()))
+        },
     );
     assert!(
         report
@@ -4781,8 +5025,8 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
             .any(|f| matches!(f, shard::Fault::MetaReorder { .. })),
         "seed {seed}: the sweep's schedule draws `Fault::MetaReorder` on it"
     );
-    report.check().unwrap();
-    report.meta_converges().unwrap();
+    // D-251: the server as found has #220, and the bound says so.
+    let named = only_the_meta_bound_names(&report, range);
     let records = report.records().to_vec();
     let at = |what: &str, want: &dyn Fn(&TraceRecord) -> bool| {
         records
@@ -4913,22 +5157,43 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
         !before.excused(),
         "seed {seed}: the exception as it stood before the ruling asks of range {range}"
     );
+    // D-251: node 1's placeholder votes, and with node 2 that is a majority. So the exception takes
+    // the range no more, and the bound says what the integration found.
+    assert_eq!(half.voting, BTreeSet::from([1]), "seed {seed}");
+    assert!(half.can_elect() && !half.still_excused(), "seed {seed}");
     let has = |lags: Vec<shard::MetaLag>| lags.iter().any(|lag| lag.range == range);
+    assert!(
+        !has(report.meta_lags_excused_by_the_quarantine()),
+        "seed {seed}"
+    );
+    assert!(!has(report.meta_lags_excused()), "seed {seed}");
+    assert!(has(report.meta_lags_asked()), "seed {seed}");
+    assert!(
+        named.contains(&format!(
+            "meta does not name range {range} at generation 3 where the run stopped"
+        )),
+        "seed {seed}: the failure the integration found: {named}"
+    );
+
+    // Where node 2 never made the range, nobody is left to stand, and the exception stands by
+    // D-142's reading alone: node 3's replica, quarantined under D-130, is one of its voters.
+    report.checked.records = never_made_by(&records, 2, 1, &[(parent, range, split)]);
+    let half = report.right_halves()[&range].clone();
+    assert!(
+        half.able.is_empty() && half.quarantined == BTreeSet::from([3]) && half.still_excused(),
+        "seed {seed}: {half:?}"
+    );
     assert!(
         has(report.meta_lags_excused_by_the_quarantine()),
         "seed {seed}"
     );
-    assert!(has(report.meta_lags_excused()), "seed {seed}");
-    assert!(!has(report.meta_lags_asked()), "seed {seed}");
-    let without = report
-        .meta_converges_without_the_exception()
-        .expect_err("the bound fails this seed without the exception");
-    assert!(
-        without.contains(&format!(
-            "meta does not name range {range} at generation 3 where the run stopped"
-        )),
-        "seed {seed}: the failure the integration found: {without}"
-    );
+    report.meta_converges().unwrap();
+    let made = (report.checked.records.iter())
+        .position(|r| {
+            node_of(r) == Some(3)
+                && matches!(r.event, TraceEvent::RangeCreated { range: of, .. } if of == range)
+        })
+        .expect("node 3 made it");
 
     // The same replica made by an install, as D-109 §2 makes one on a re-seeded node, and stated
     // quarantined just the same: not D-130's rule, so the bound asks of the range. D-142 counts
@@ -5827,7 +6092,16 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         )
     };
 
-    let report = shard::run(SEED);
+    let run = |node| {
+        shard::run_with(
+            SEED,
+            shard::Schedule::moving_plainly(SEED),
+            Variants::default(),
+            node,
+            RangeVariants::correct(),
+        )
+    };
+    let report = run(NodeVariants::correct());
     let records = report.records();
     let returned = first(records, 0, &|event| {
         matches!(
@@ -5898,7 +6172,7 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
 
     // 5: the node that drops it.
     let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
-    let named = shard::run_of(SEED, Variants::default(), node, RangeVariants::correct());
+    let named = run(node);
     let why = named.check().unwrap_err();
     assert!(
         why.contains(
@@ -5915,7 +6189,13 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         records[returned].decided,
         "check 25 did not name the first rejection that was dropped"
     );
-    let whole = shard::run_to_the_end(SEED, Variants::default(), node, RangeVariants::correct());
+    let whole = shard::run_to_the_end_with(
+        SEED,
+        shard::Schedule::moving_plainly(SEED),
+        Variants::default(),
+        node,
+        RangeVariants::correct(),
+    );
     let whole = whole.records();
     let dropped_at = first(whole, 0, &unrouted).expect("the same run");
     let failed = first(whole, dropped_at, &|event| {
@@ -5937,4 +6217,95 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
 
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+// --- Trial only, never merged: why no write to a key completes on a seed (audit of the pins, group C).
+
+fn wedge_off(off: &str) -> (Variants, RangeVariants) {
+    let (mut cores, mut range) = (Variants::default(), RangeVariants::correct());
+    if off.contains("249") {
+        range = range.with(RangeVariant::ClientTakesAnyRefusal).with(RangeVariant::SpanBeforeRecord);
+    }
+    if off.contains("250") {
+        cores = cores.with(Variant::TakesWhileItStreams).with(Variant::WritesDuringAHandOver);
+    }
+    if off.contains("251") {
+        range = range.with(RangeVariant::PlaceholderNeverVotes);
+    }
+    (cores, range)
+}
+
+#[test]
+fn pins_wedge() {
+    let (seed, key) = (612, "k07");
+    let run = |off: &str, drawn: bool| {
+        let (cores, range) = wedge_off(off);
+        let schedule = if drawn { shard::Schedule::draw(seed) } else { shard::Schedule::moving_plainly(seed) };
+        shard::run_with(seed, schedule, cores, NodeVariants::correct(), range)
+    };
+    println!("PIN|612|drawn with the harder moves|{:?}", run("", true).check());
+    for off in ["249-250-251", "249", "250", "251", "249-250", "249-251", "250-251"] {
+        println!("PIN|612|off {off}|{:?}", run(off, false).check());
+    }
+    let report = run("", false);
+    let healed = report.checked.last_heal;
+    println!("PIN|612|now|{:?}|healed {healed:?} ended {:?} stores {:?}", report.check(), report.checked.ended, report.refusals().iter().map(|r| (r.0, r.1)).collect::<Vec<_>>());
+    println!("PIN|612|schedule|{:?}", shard::Schedule::moving_plainly(seed).faults);
+    println!("PIN|612|moves|{:?}", shard::Schedule::moving_plainly(seed).moves);
+    let records = report.records();
+    let mut writes: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
+    let mut ranges: BTreeSet<u64> = BTreeSet::new();
+    let mut lines = 0;
+    let mut say = |record: &TraceRecord| {
+        lines += 1;
+        if lines <= 150 {
+            println!("PIN|612|{:?}|{:?}|{}", record.at, record.node, format!("{:?}", record.event).chars().take(210).collect::<String>());
+        }
+    };
+    for record in records.iter().filter(|r| r.at >= healed) {
+        match &record.event {
+            TraceEvent::ClientInvoke { client, seq, op } if format!("{op:?}").contains(key) => {
+                writes.insert((*client, *seq), record.at);
+                say(record);
+            }
+            TraceEvent::ClientSend { client, invoked, range, .. } if writes.contains_key(&(*client, *invoked)) => {
+                ranges.insert(*range);
+                say(record);
+            }
+            TraceEvent::ClientReturn { client, seq, .. } | TraceEvent::RangeMismatchSent { client, seq, .. }
+                if writes.contains_key(&(*client, *seq)) => say(record),
+            _ => {}
+        }
+    }
+    println!("PIN|612|ranges asked|{ranges:?}");
+    for range in &ranges {
+        let of = [format!("range: {range},"), format!("range: {range} "), format!("parent: {range},"), format!("right: {range},")];
+        let mut lines = 0;
+        let mut commits: BTreeMap<u64, String> = BTreeMap::new();
+        for record in records {
+            let text = format!("{:?}", record.event);
+            if !of.iter().any(|of| text.contains(of.as_str())) {
+                continue;
+            }
+            let kind = text.split(' ').next().unwrap_or("").to_owned();
+            if kind == "RaftCommit" {
+                commits.insert(node_of(record).unwrap_or(0), format!("{:?} {}", record.at, text.chars().take(150).collect::<String>()));
+            }
+            let told = kind.starts_with("RaftLeader") || kind.starts_with("RaftConfig") || kind.starts_with("RaftHandOver")
+                || kind.starts_with("RaftTransfer") || kind.starts_with("RaftChange") || kind.starts_with("RangeSplit")
+                || kind.starts_with("RangeCreated") || kind.starts_with("RangeRemoved") || kind.starts_with("RaftReplicaRefused")
+                || kind.starts_with("RaftSnapshot") || kind.starts_with("RangeCollect") || kind.starts_with("RaftReseeded")
+                || kind.starts_with("RaftServerFailed") || kind.starts_with("RangePromised");
+            if told {
+                lines += 1;
+                if lines <= 110 {
+                    println!("PIN|612|range {range}|{:?}|{:?}|{}", record.at, record.node, text.chars().take(200).collect::<String>());
+                }
+            }
+        }
+        println!("PIN|612|range {range}|told {lines}|last commits {commits:?}");
+    }
+    for record in records.iter().filter(|r| matches!(r.event, TraceEvent::NodeCrashed { .. } | TraceEvent::NodeRestarted { .. })) {
+        println!("PIN|612|{:?}|{:?}|{:?}", record.at, record.node, record.event);
+    }
 }
