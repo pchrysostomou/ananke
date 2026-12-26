@@ -71,8 +71,8 @@ use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use crate::collection::{
-    Candidate as RemovalCandidate, Mark, Marks, Observed, Queries, QuietRanges, RemovalProof,
-    refusal,
+    Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries, QuietRanges,
+    RemovalProof, refusal,
 };
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
@@ -751,6 +751,13 @@ fn asked_until_answered(command: &Command) -> bool {
 pub enum Local {
     /// A range leader confirmed an exclusion after the local replica went quiet.
     RemovalVerified(RemovalProof),
+    /// The local replica has made a configuration durable that leaves this node out. The entry
+    /// need not have committed. Only [`RangeVariant::GcBeforeRemovalCommitted`] says so.
+    // D-229
+    RemovalAppended {
+        /// The range.
+        range: RangeId,
+    },
     /// The snapshot task finished the collection attempt.
     CollectionFinished {
         /// The range whose core was held.
@@ -815,6 +822,10 @@ pub struct ServerHost<E: Environment> {
     addrs: BTreeMap<ServerId, SocketAddr>,
     peer_lookup: Option<PeerLookup>,
     quiet: Option<Arc<Mutex<QuietRanges>>>,
+    /// The `raft` task's own queue. The host puts something in it for
+    /// [`RangeVariant::GcBeforeRemovalCommitted`] alone ([`Local::RemovalAppended`]).
+    // D-229
+    local: Queue<Local>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     replicas: Arc<Mutex<BTreeMap<RangeId, Arc<Mutex<Replica>>>>>,
     jobs: Queue<ApplyJob>,
@@ -944,6 +955,23 @@ pub(crate) fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl<E: Environment> ServerHost<E> {
+    /// Asks for the deletion of a replica, behind what the `apply` task owes it already, and has
+    /// its core held from here on.
+    // D-166
+    fn hold_to_collect(&self, order: Collection) -> CoreWork {
+        let range = order.descriptor().range;
+        self.jobs.push(ApplyJob {
+            range,
+            work: ApplyWork::Collect(order),
+        });
+        // The core takes no tick from here, and nothing else in the trace says so.
+        self.env.trace(TraceEvent::RangeCollectionHeld {
+            server: self.id.0,
+            range: range.get(),
+        });
+        CoreWork::Hold
+    }
+
     /// What this node was asked for and does not do.
     #[must_use]
     pub fn gaps(&self) -> Gaps {
@@ -1636,7 +1664,7 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::CollectionRead { read, .. } => read.range,
             Local::Snapshot(answer) => answer.range(),
             Local::RemovalVerified(proof) => proof.candidate.descriptor.range,
-            Local::CollectionFinished { range, .. } => *range,
+            Local::CollectionFinished { range, .. } | Local::RemovalAppended { range } => *range,
         }
     }
 
@@ -1890,7 +1918,9 @@ impl<E: Environment> Host for ServerHost<E> {
                 return Some(Input::Applied(index));
             }
             Local::RangeAdded { .. } => return None,
-            Local::RemovalVerified(_) | Local::CollectionFinished { .. } => return None,
+            Local::RemovalVerified(_)
+            | Local::RemovalAppended { .. }
+            | Local::CollectionFinished { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
             // taken by `local_core` before this was reached.
@@ -1973,7 +2003,7 @@ impl<E: Environment> Host for ServerHost<E> {
             let refused = {
                 let held = lock(&self.descriptors);
                 held.get(&range)
-                    .filter(|own| !(own.contains(key) && own.state != RangeState::Subsumed))
+                    .filter(|own| !own.contains(key) || own.state.is_subsumed())
                     .map(|own| descriptors_for(&held, Some(own), key))
             };
             if let Some(descriptors) = refused {
@@ -2076,6 +2106,27 @@ impl<E: Environment> Host for ServerHost<E> {
                 );
                 None
             }
+            // A merge's command (SHARD.md §6): nothing here applies one yet, so none is
+            // proposed, and its read is not registered, since nothing would ever answer it.
+            // The asker is refused at receipt, with the range as this replica has it.
+            // D-240
+            command if command.is_merge() => {
+                drop(state);
+                let own: Vec<RangeDescriptor> = lock(&self.descriptors)
+                    .get(&range)
+                    .cloned()
+                    .into_iter()
+                    .collect();
+                self.mismatch(
+                    range,
+                    from,
+                    request.client,
+                    request.seq,
+                    MismatchAt::Receipt,
+                    &own,
+                );
+                None
+            }
             // A read: served by the lease or after a heartbeat round, never through
             // the log. A lookup is one (SHARD.md §1; D-098). A collector's descriptor read
             // takes the round though the lease holds: on its answer a node deletes what it
@@ -2121,11 +2172,11 @@ impl<E: Environment> Host for ServerHost<E> {
                 {
                     return None;
                 }
-                if core.role() != Role::Leader {
-                    // Not this node's to propose: the core answers as it answers any
-                    // proposal a follower is handed, with the leader it knows, and no
-                    // id is taken for a split that will not be appended (SHARD.md §5;
-                    // D-100).
+                if core.role() != Role::Leader || core.hands_over_to().is_some() {
+                    // Not this node's to propose, or not while it hands over (D-NNN): the
+                    // core answers as it answers any proposal a follower is handed, with
+                    // the leader it knows, and no id is taken for a split that will not be
+                    // appended (SHARD.md §5; D-100).
                     state.in_flight = Some(InFlight::Propose {
                         from,
                         client: request.client,
@@ -2256,6 +2307,18 @@ impl<E: Environment> Host for ServerHost<E> {
             });
             return CoreWork::Release;
         }
+        if let Local::RemovalAppended { range } = local {
+            let descriptor = lock(&self.descriptors).get(range).cloned();
+            let store = lock(&self.stores).get(range).cloned();
+            let (Some(descriptor), Some(store)) = (descriptor, store) else {
+                return CoreWork::Step;
+            };
+            let incarnation = store.incarnation();
+            return self.hold_to_collect(Collection::Appended {
+                descriptor,
+                incarnation,
+            });
+        }
         if let Local::RemovalVerified(proof) = local {
             let candidate = &proof.candidate;
             let range = candidate.descriptor.range;
@@ -2279,17 +2342,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     .get(&range)
                     .is_some_and(|s| s.incarnation() == candidate.incarnation)
             {
-                self.jobs.push(ApplyJob {
-                    range,
-                    work: ApplyWork::Collect(proof.clone()),
-                });
-                // The core takes no tick from here, and nothing else in the trace says so.
-                // D-166
-                self.env.trace(TraceEvent::RangeCollectionHeld {
-                    server: self.id.0,
-                    range: range.get(),
-                });
-                return CoreWork::Hold;
+                return self.hold_to_collect(Collection::Proven(proof.clone()));
             }
             return CoreWork::Step;
         }
@@ -2308,6 +2361,12 @@ impl<E: Environment> Host for ServerHost<E> {
                     // The install is decided here, where the hold is taken (D-047;
                     // D-098).
                     held: self.env.decision(),
+                });
+                // D-237: and it is traced here. The records at the hold's end are dated back to
+                // this step, and a crash inside the hold leaves neither of them.
+                self.env.trace(TraceEvent::RaftSnapshotHeld {
+                    server: self.id.0,
+                    range: range.get(),
                 });
                 CoreWork::Hold
             }
@@ -2448,8 +2507,26 @@ impl<E: Environment> Host for ServerHost<E> {
         let replica = self.replica(range);
         let jobs = self.jobs.clone();
         let apply_before_commit = self.variants.contains(Variant::ApplyBeforeCommit);
+        // Whether this step puts a configuration in force that leaves out a node which the
+        // replica's descriptor still names. A learner's names it nowhere, and it is to stay.
+        // D-229
+        let left_out = self
+            .range_variants
+            .contains(RangeVariant::GcBeforeRemovalCommitted)
+            && !range.is_system()
+            && persist
+                .config
+                .as_ref()
+                .is_some_and(|(_, config)| !config.is_voter(self.id))
+            && lock(&self.descriptors)
+                .get(&range)
+                .is_some_and(|own| own.voters.contains(&self.id));
+        let local = self.local.clone();
         Box::pin(async move {
             store.persist(&persist).await?;
+            if left_out {
+                local.push(Local::RemovalAppended { range });
+            }
             if let Some(from) = persist.truncate_from
                 && let Some(replica) = replica
             {
@@ -2659,7 +2736,7 @@ impl<E: Environment> Host for ServerHost<E> {
             drop(version);
             let encoded = user_key(&key);
             if let Some(own) = descriptor
-                && !(own.contains(&encoded) && own.state != RangeState::Subsumed)
+                && (!own.contains(&encoded) || own.state.is_subsumed())
             {
                 let descriptors = descriptors_for(&lock(&self.descriptors), Some(&own), &encoded);
                 let waiting = self
@@ -3118,7 +3195,14 @@ impl<E: Environment> ServerApplier<E> {
             voters: config.voters.clone(),
             state: RangeState::Live,
         };
-        let makes = !right_is_here && !right_was_left && config.voters.contains(&self.id);
+        // Only a voter of the parent makes R. `SplitCreatesRightOnNonVoter` makes it on every
+        // replica that applies the split.
+        // D-228: §10's variant for the rule.
+        let is_voter = config.voters.contains(&self.id)
+            || self
+                .range_variants
+                .contains(RangeVariant::SplitCreatesRightOnNonVoter);
+        let makes = !right_is_here && !right_was_left && is_voter;
         // R's incarnation, from the node's generator and never from R's stream
         // (Q26); `IncarnationPerRangeStream` draws it from the stream.
         // PROPOSED(D-108): the instrument read from the range layer's set.
@@ -3189,7 +3273,7 @@ impl<E: Environment> ServerApplier<E> {
             end: left.end.clone(),
             generation: left.generation,
             voters: left.voters.iter().map(|voter| voter.0).collect(),
-            state: left.state,
+            state: left.state.clone(),
         });
         // The `snapshot` task's span of P follows P's descriptor, on every replica
         // that applies the split, voter or not: a take of P from here covers
@@ -3594,8 +3678,8 @@ impl<E: Environment> Applier for ServerApplier<E> {
             let ApplyJob { range, work } = job;
             let store = lock(&self.stores).get(&range).cloned();
             let (store, entries) = match (store, work) {
-                (_, ApplyWork::Collect(proof)) => {
-                    self.snaps.push(SnapJob::Collect(proof));
+                (_, ApplyWork::Collect(order)) => {
+                    self.snaps.push(SnapJob::Collect(order));
                     return;
                 }
                 (None, _) => return,
@@ -3676,9 +3760,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         };
                         let encoded = user_key(key);
                         held.and_then(|bytes| RangeDescriptor::decode(bytes).ok())
-                            .filter(|own| {
-                                !(own.contains(&encoded) && own.state != RangeState::Subsumed)
-                            })
+                            .filter(|own| !own.contains(&encoded) || own.state.is_subsumed())
                     }
                     _ => None,
                 };
@@ -4031,9 +4113,7 @@ fn descriptors_for(
     out.extend(
         held.values()
             .filter(|descriptor| Some(descriptor.range) != own.map(|own| own.range))
-            .filter(|descriptor| {
-                descriptor.contains(key) && descriptor.state != RangeState::Subsumed
-            })
+            .filter(|descriptor| descriptor.contains(key) && !descriptor.state.is_subsumed())
             .cloned(),
     );
     out
@@ -4774,6 +4854,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 let Ok(decoded) = decode(&bytes) else {
                     continue;
                 };
+                // D-230: answers that went back to where a request came from. Another server can
+                // be at that address, and they are not for it.
+                if decoded.to.is_some_and(|to| to != id) {
+                    continue;
+                }
                 // D-050: when the frame reached the node, a stamp that reads the time
                 // and nothing else (D-047), so it moves no schedule. It rides the
                 // inbox entry of every message of the frame, and the step that takes
@@ -4830,11 +4915,13 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         {
                             let _ = sock.send(from, answer).await;
                         }
+                        let sender = from;
                         let from = tagged.frame.from;
                         snaps.push(match tagged.frame.message {
                             message @ Message::InstallSnapshot { .. } => SnapJob::Chunk {
                                 range,
                                 from,
+                                sender,
                                 message,
                             },
                             message => SnapJob::Response {
@@ -4845,8 +4932,8 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         });
                         continue;
                     }
-                    // D-180: with the address `recv` gave the frame (D-015), which a
-                    // placeholder's rejection goes back to where the node has no route.
+                    // D-180: with the address `recv` gave the frame (D-015), which an answer
+                    // goes back to where the node has no route (D-230).
                     let admission = inbox.admit(Received::stamped(tagged, from, received));
                     for dropped in admission.dropped() {
                         env.trace(TraceEvent::RaftInboxDropped {
@@ -5258,6 +5345,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         addrs: addrs.clone(),
         peer_lookup: Some(peer_lookup.clone()),
         quiet: Some(quiet.clone()),
+        local: local.clone(),
         stores: stores.clone(),
         replicas: replicas.clone(),
         jobs: Queue::new(),
@@ -5450,6 +5538,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             tick: Duration::from_nanos(raft.tick_nanos),
             variants: node_variants,
             cores: variants,
+            ranges: range_variants,
         },
         cores,
         Outbox::new(),
@@ -5984,7 +6073,7 @@ fn state_descriptor<E: Environment>(env: &E, descriptor: &RangeDescriptor, appli
         end: descriptor.end.clone(),
         generation: descriptor.generation,
         voters: descriptor.voters.iter().map(|voter| voter.0).collect(),
-        state: descriptor.state,
+        state: descriptor.state.clone(),
     });
 }
 
@@ -7005,6 +7094,7 @@ mod tests {
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
+            local: Queue::new(),
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             replicas: Arc::default(),
             jobs: Queue::new(),
@@ -7433,6 +7523,7 @@ mod tests {
                     let task = TaskConfig {
                         id: host.id,
                         tick: Duration::from_secs(2),
+                        ranges: RangeVariants::correct(),
                         variants: host.node,
                         cores: Variants::correct(),
                     };
@@ -7817,6 +7908,7 @@ mod tests {
                         tick: Duration::from_secs(2),
                         variants,
                         cores: Variants::correct(),
+                        ranges: RangeVariants::correct(),
                     };
                     let cores = Cores::new(variants);
                     let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -7907,6 +7999,96 @@ mod tests {
         );
     }
 
+    /// A grant that went back to where a request came from counts for the server that its frame
+    /// names, and for no other (SHARD.md §5; D-230). Server 1 stands for election, and server 3
+    /// grants it each vote: in a frame for server 1, and then in a frame for server 2, as it comes
+    /// where an address leads to another server than the one that asked. The first elects it.
+    /// With the second it stands again and again and leads nothing. Server 3 grants the
+    /// pre-votes in ordinary frames, so that server 1 asks for votes in both.
+    // D-230: an answer without a route goes back to its request's sender.
+    #[test]
+    fn a_returned_grant_elects_only_the_server_that_its_frame_names() {
+        use ananke_env::sim::{Sim, SimConfig};
+        use ananke_raft::Frame;
+
+        use crate::frame::Builder;
+
+        let at = |id: u8| SocketAddr::from(([10, 0, 0, id], 7000));
+        let run_with_grants_for = |named: u64| {
+            let config = ServerConfig {
+                id: ServerId(1),
+                listen: at(1),
+                servers: [1, 2, 3].map(|id| (ServerId(id.into()), at(id))).to_vec(),
+                ranges: Vec::new(),
+                bootstrap: [1, 2, 3].map(ServerId).to_vec(),
+                raft: RaftConfig::default(),
+                engine: EngineConfig::new(PathBuf::from("/n1")),
+                inbox_bytes: 1 << 20,
+                snapshot_cap: 4,
+                id_block: 8,
+                refill_at: 2,
+                node: NodeVariants::correct(),
+                range_variants: RangeVariants::correct(),
+            };
+            let mut sim = Sim::new(SimConfig::new(7));
+            let (node, other) = (sim.add_node(), sim.add_node());
+            let env = sim.env(node);
+            env.clone().spawn("node", async move {
+                run(env, config).await.expect("the node runs");
+            });
+            let votes: Arc<Mutex<u32>> = Arc::default();
+            let env = sim.env(other);
+            env.clone().spawn("grants", {
+                let votes = votes.clone();
+                async move {
+                    let socket = env.net().bind(at(3)).await.expect("a bind");
+                    while let Ok((from, frame)) = socket.recv().await {
+                        // A question to range 0 is no batch frame.
+                        let frame = decode(&frame).unwrap_or_default();
+                        for asked in frame.messages {
+                            let cap = ananke_env::MAX_FRAME_LEN;
+                            let granted = true;
+                            let (mut answer, message) = match asked.frame.message {
+                                Message::PreVote { term, .. } => (
+                                    Builder::new(cap),
+                                    Message::PreVoteResponse { term, granted },
+                                ),
+                                Message::RequestVote { term, .. } => {
+                                    *lock(&votes) += 1;
+                                    (
+                                        Builder::for_one(cap, ServerId(named)),
+                                        Message::RequestVoteResponse { term, granted },
+                                    )
+                                }
+                                _ => continue,
+                            };
+                            let from_three = Frame {
+                                from: ServerId(3),
+                                message,
+                            };
+                            answer.push(asked.range, &from_three.encode());
+                            socket.send(from, answer.finish()).await.expect("a send");
+                        }
+                    }
+                }
+            });
+            sim.run_for(Duration::from_secs(5));
+            let trace = sim.trace();
+            let led = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { .. });
+            let led = trace.iter().filter(|record| led(&record.event)).count();
+            let votes = *lock(&votes);
+            (votes, led)
+        };
+
+        let (votes, led) = run_with_grants_for(1);
+        println!("grants for server 1: {votes} votes asked for, a leader {led} times");
+        assert!(votes > 0 && led > 0, "server 1 counts its own grants");
+        let (votes, led) = run_with_grants_for(2);
+        println!("grants for server 2: {votes} votes asked for, a leader {led} times");
+        assert!(votes > 2, "server 1 asks again and again: {votes}");
+        assert_eq!(led, 0, "a vote for server 2 elected server 1");
+    }
+
     /// A node that holds a placeholder of a range answers the range's leader (SHARD.md §5,
     /// Q22), and the placeholder changes nothing of what the node tells anybody else. A client
     /// and an operator ask the node for the range before the append that makes the placeholder,
@@ -7937,6 +8119,7 @@ mod tests {
                     tick: Duration::from_secs(2),
                     variants: host.node,
                     cores: Variants::correct(),
+                    ranges: RangeVariants::correct(),
                 };
                 let cores = Cores::new(host.node);
                 let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
@@ -8213,6 +8396,7 @@ mod tests {
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
+            local: Queue::new(),
             stores: Arc::default(),
             replicas: Arc::default(),
             jobs: Queue::new(),
@@ -8432,6 +8616,7 @@ mod tests {
             addrs: BTreeMap::new(),
             peer_lookup: None,
             quiet: None,
+            local: Queue::new(),
             stores: Arc::default(),
             replicas: Arc::new(Mutex::new(
                 [(R2, Arc::new(Mutex::new(Replica::new())))].into(),
@@ -10172,6 +10357,183 @@ mod tests {
                 ([true, false, false, false, false], None),
                 "{command:?}: under the variant every copy is dropped"
             );
+        }
+    }
+
+    /// A host that holds one replica, of a live range `[k0, kz)`, and the core that leads it.
+    // D-240
+    fn led_host() -> (
+        ananke_env::sim::Sim,
+        ServerHost<ananke_env::sim::SimEnv>,
+        Raft,
+        RangeDescriptor,
+    ) {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let host = Arc::new(Mutex::new(None));
+        env.clone().spawn("host", {
+            let (env, host) = (env.clone(), host.clone());
+            async move {
+                let built = install_host(&env, 0, NodeVariants::correct()).await;
+                *lock(&host) = Some(built);
+            }
+        });
+        sim.run_for(Duration::from_millis(10));
+        let host = lock(&host).take().expect("the host is built");
+        let own = RangeDescriptor {
+            range: RangeId(2),
+            start: user_key(b"k0"),
+            end: user_key(b"kz"),
+            generation: FIRST_GENERATION,
+            voters: vec![ServerId(1)],
+            state: RangeState::Live,
+        };
+        lock(&host.replicas).insert(own.range, Arc::new(Mutex::new(Replica::new())));
+        lock(&host.descriptors).insert(own.range, own.clone());
+        let mut core = Raft::new(
+            ServerId(1),
+            Configuration::of(&[ServerId(1)]),
+            RaftConfig {
+                range: own.range.get(),
+                ..RaftConfig::default()
+            },
+            7,
+        );
+        core.step(Input::Campaign);
+        assert_eq!(core.role(), Role::Leader, "a voter of one elects itself");
+        core.step(Input::Applied(core.commit()));
+        (sim, host, core, own)
+    }
+
+    /// Asks the host for `command` on its range, and gives back whether the core got anything,
+    /// and the reply that was made at receipt, if one was.
+    // D-240
+    fn asked_of(
+        host: &ServerHost<ananke_env::sim::SimEnv>,
+        core: &Raft,
+        range: RangeId,
+        seq: u64,
+        command: Command,
+    ) -> (bool, Option<Reply>) {
+        let asked = Local::Request {
+            range,
+            from: client_addr(),
+            request: Request {
+                client: 1,
+                seq,
+                command,
+            },
+        };
+        let handed = host.local_input(asked, core).is_some();
+        let reply = host.answers.remove_first(|_| true).map(|(to, bytes)| {
+            assert_eq!(to, client_addr());
+            let answer = RangedResponse::decode(bytes).expect("the answer decodes");
+            assert_eq!(
+                (answer.range, answer.response.client, answer.response.seq),
+                (range, 1, seq)
+            );
+            answer.response.reply
+        });
+        assert!(host.answers.is_empty(), "a request is answered once");
+        (handed, reply)
+    }
+
+    /// A frozen range refuses a key of its own at receipt, and its descriptor is offered to
+    /// nobody whom another range refuses. A merging one goes on serving, and is offered.
+    // D-240
+    #[test]
+    fn a_frozen_range_refuses_its_keys_at_receipt_and_a_merging_one_serves_them() {
+        let (_sim, host, core, live) = led_host();
+        let merging = RangeState::Merging {
+            right: 3,
+            right_generation: FIRST_GENERATION,
+            begun: 4,
+        };
+        let frozen = RangeState::Subsumed {
+            into: 1,
+            into_start: user_key(b"a"),
+            begun: 4,
+            index: 5,
+        };
+        let key = Bytes::from_static(b"k3");
+        for (seq, (state, serves)) in
+            (0..).zip([(RangeState::Live, true), (merging, true), (frozen, false)])
+        {
+            let own = RangeDescriptor {
+                state,
+                ..live.clone()
+            };
+            lock(&host.descriptors).insert(own.range, own.clone());
+            let put = Command::Put {
+                key: key.clone(),
+                value: Bytes::from_static(b"v"),
+            };
+            let refused = Reply::RangeMismatch {
+                descriptors: vec![own.encode()],
+            };
+            assert_eq!(
+                asked_of(&host, &core, own.range, seq, put),
+                (serves, (!serves).then_some(refused)),
+                "{own:?}"
+            );
+            let offered = descriptors_for(&lock(&host.descriptors), None, &user_key(&key));
+            assert_eq!(offered, if serves { vec![own] } else { Vec::new() });
+        }
+    }
+
+    /// Nothing applies a merge's command yet, so a leader proposes none and keeps no read that
+    /// asks after one. The asker is told at receipt that the command did not take effect, with
+    /// the range as the replica has it. Without the refusal the leader would append the entry,
+    /// apply it as nothing and answer that it was done.
+    // D-240
+    #[test]
+    fn a_leader_refuses_every_command_of_a_merge_at_receipt() {
+        let (_sim, host, core, own) = led_host();
+        let commands = [
+            Command::MergeBegin {
+                right: 3,
+                right_generation: FIRST_GENERATION,
+                boundary: own.end.clone(),
+                voters: vec![1],
+            },
+            Command::Subsume {
+                into: 1,
+                into_start: user_key(b"a"),
+                begun: 4,
+                right_generation: FIRST_GENERATION,
+                voters: vec![1],
+            },
+            Command::Merge {
+                right: own.encode(),
+                begun: 4,
+                right_index: 5,
+            },
+            Command::MergeAbort { right: 3, begun: 4 },
+            Command::Unfreeze {
+                from: 1,
+                begun: 4,
+                index: 5,
+            },
+            Command::RequestMerge { right: 3 },
+            Command::MergeStatus { left: 1, begun: 4 },
+        ];
+        for (seq, command) in (0..).zip(commands) {
+            let what = format!("{command:?}");
+            let refused = Reply::RangeMismatch {
+                descriptors: vec![own.encode()],
+            };
+            assert_eq!(
+                asked_of(&host, &core, own.range, seq, command),
+                (false, Some(refused)),
+                "{what}"
+            );
+            let replica = host.replica(own.range).expect("the replica");
+            let state = lock(&replica);
+            assert!(state.in_flight.is_none(), "{what} is in flight");
+            assert!(state.reads.is_empty(), "{what} is a read that waits");
         }
     }
 
