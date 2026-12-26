@@ -1948,6 +1948,7 @@ fn zz_a_record_outlives_a_replica_whose_log_has_not_reached_the_write() {
         host.unheld_local(zz_copy(1));
         assert_eq!(queued(&host), [], "a copy of a committed write is refused");
     });
+}
 
 /// Five voters. Server 1 proposes the write at (2, 1), which reaches 3 alone. Server 2 leads term 2
 /// with 4 and 5, and its entry takes the place at 1. Server 1 leads term 3 with 4 and 5, and does a
