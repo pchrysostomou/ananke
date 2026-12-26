@@ -84,10 +84,13 @@ pub mod ids;
 pub mod inbox;
 pub mod install;
 pub mod invariants;
+pub mod merge;
 pub mod meta;
 pub mod movement;
 pub mod node;
+pub mod once;
 pub mod outbox;
+pub mod promise;
 pub mod range;
 pub mod range_variant;
 pub mod rebalance;
@@ -97,6 +100,7 @@ mod returned;
 pub mod round;
 pub mod server;
 pub mod snapshot;
+pub mod summary;
 pub mod system;
 pub mod variant;
 
@@ -114,7 +118,7 @@ pub use reseed::{
     Candidate, StartDir, UNFINISHED_RESEED, generation_dir, generation_of, next_generation,
     reseed_dir, start_dir,
 };
-pub use round::{Act, Cores, Meters, Round, Stamps, Unheld};
+pub use round::{Act, Cores, HeldFor, Meters, Round, Stamps, Unheld};
 pub use server::{Gaps, Local, Range, ServerConfig, ServerHost, run};
 pub use snapshot::{
     Adopted, Identity, Install, Landing, Route, Snapshots, Started, Streams, parse_version,
