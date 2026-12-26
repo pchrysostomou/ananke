@@ -1180,7 +1180,7 @@ or where an install of L reaches `m`. The `apply` task never waits for a core: i
 hold then, and L's and R's installs could be queued behind that (D-NNN). Once the batch is
 durable, R leaves the node as a collected replica does, and only then its core goes.
 
-The node stops R's core and traces, in this order, `RangeMerged`, `RangeRemoved { cause:
+The node traces, in this order, `RangeMerged`, `RangeRemoved { cause:
 merged }` for R and `RangeDescriptor` for L at `m`, then the entry's `RaftApply` (§8).
 
 **A replica that fails only its own node's check.** The coordinator's wait excludes it,

@@ -828,7 +828,7 @@ fn switched_spans(
 /// **Two holds are taken in the order of the ranges' start keys, the left one first**, by
 /// whichever task takes them. So two tasks that each want two ranges never wait for each other.
 /// A split holds P and then R, whose span begins above P's start, and a merge holds L and then R.
-/// Where a second hold is taken the order is asserted ([`left_first`](Self::left_first)). Nobody
+/// Where a second hold is taken the order is asserted (`SwitchOrSplit::left_first`). Nobody
 /// waits for a range's core with a hold in hand. A core is asked for in the core's own queue of
 /// inputs, and the `raft` task, which steps that queue, waits for no hold.
 ///
