@@ -11633,8 +11633,9 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
          its start neither holds it nor says that the node left the range then or since"
     );
     let beside_it = format!(
-        " for range {FIRST_RANGE}, and it holds a replica of the range (SHARD.md §5, §8, check 20; \
-         Q22)"
+        "placeholder votes once: node 4 says that its placeholder has promised no vote up to term \
+         0 for range {FIRST_RANGE}, and it holds a replica of the range (SHARD.md §5, §8, check \
+         20; Q22)"
     );
     // D-237: how long the nodes hold a core for an install.
     let holds = std::sync::Mutex::new(Vec::new());
@@ -11675,18 +11676,19 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
         let drops = RangeVariants::of(&[RangeVariant::RestartDropsRightHalves]);
         let run = r#move::restart_receiver(seed, drops);
         let system = "RestartDropsRightHalves";
-        let beside = match said_by(&run.records, Fold::PlaceholderGrants) {
-            Some(words) if words.ends_with(&beside_it) => words,
-            other => return Err(format!("seed {seed}: {system}: check 20 said {other:?}")),
-        };
         let named = [
-            (Fold::PlaceholderGrants, beside.as_str()),
+            (Fold::PlaceholderGrants, beside_it.as_str()),
             (Fold::ReturnAfterRemoval, left_out.as_str()),
         ];
         folds(&run, system, &named)?;
-        // A run's one verdict asks check 20 before check 23.
+        // A run's one verdict asks check 20 before check 23, and `folds` looks at the first seeds
+        // alone, so check 23 is asked for itself.
+        let of_23 = said_by(&run.records, Fold::ReturnAfterRemoval);
+        if of_23.as_deref() != Some(left_out.as_str()) {
+            return Err(format!("seed {seed}: {system}: check 23 said {of_23:?}"));
+        }
         let (stated, said) = (run.stated()?, run.check());
-        if !stated.is_empty() || said != Err(format!("seed {seed}: {beside}")) {
+        if !stated.is_empty() || said != Err(format!("seed {seed}: {beside_it}")) {
             return Err(format!(
                 "seed {seed}: {system}: node 4's start stated {stated:?}, and the run's checks \
                  said {said:?}"

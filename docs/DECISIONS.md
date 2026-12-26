@@ -46923,7 +46923,9 @@ Check 20 was "a placeholder grants nothing", and every grant was a violation. A 
 has promised (`RangePromised`): when the placeholder is made, which after a restart is what the disk had, and after each vote's
 write, before the vote. Check 20 is "a placeholder votes once" (SHARD.md §8). It names a grant where the node has lost a store or
 has held the range, a grant with no such promise behind it, a promise that goes back, a promise said beside a replica of the range,
-and a replica that does not go on from the promise.
+and a replica that does not go on from the promise. The one on a promise beside a replica is for a trace of the simulator, which
+has one thread. A split says that R's replica is there before it puts R's descriptor where a request is looked up. With several
+threads a request could come between the two, and a correct node would be named.
 
 `UninitialisedReplicaVotes` keeps nothing, so it says nothing, and the check names its first grant as before, a pre-vote or a vote.
 Each of its grants is still named alone. A vote that a restart has lost is named when the node makes the placeholder again, so no
@@ -47085,6 +47087,10 @@ this entry such a node voted for no right half until an install had made its rep
 
 **Two impaired voters** (#44). With two stores lost, or with one node on a rebuilt engine from before R and one store lost, one
 voter is left that may vote, as before.
+
+**A group that no start can read** (point 1 above), one with a descriptor of a later version for example. Its placeholder is silent,
+and nothing tells an operator why. Two unit tests hold the search at the start and the silence, and no test holds the line between
+the two.
 
 ### Not chosen
 
