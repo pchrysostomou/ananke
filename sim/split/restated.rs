@@ -34,7 +34,7 @@
 // D-232. It began as `restart_before_first_split_trace`, whose seed 1 D-192 names.
 
 use ananke_env::TraceEvent;
-use ananke_env::sim::TraceRecord;
+use ananke_env::sim::{Sim, TraceRecord};
 use ananke_raft::apply::Command;
 use ananke_shard::range_variant::RangeVariants;
 use bytes::Bytes;
@@ -237,23 +237,23 @@ impl Restated {
 /// # Panics
 ///
 /// No such record came in [`STEP`]. The message is `what`, with the seed.
-fn step_until(
-    cluster: &mut Cluster,
+pub(super) fn step_until(
+    sim: &mut Sim,
     seen: &mut usize,
     what: &str,
     is: impl Fn(&TraceRecord) -> bool,
 ) -> TraceEvent {
-    let give_up = cluster.sim.now() + STEP;
+    let give_up = sim.now() + STEP;
     loop {
-        let fresh = cluster.sim.trace_from(*seen);
+        let fresh = sim.trace_from(*seen);
         if let Some(at) = fresh.iter().position(&is) {
             *seen += at + 1;
             return fresh[at].event.clone();
         }
         *seen += fresh.len();
-        let seed = cluster.sim.seed();
-        assert!(cluster.sim.now() < give_up, "seed {seed}: {what}");
-        cluster.sim.run_steps(1);
+        let seed = sim.seed();
+        assert!(sim.now() < give_up, "seed {seed}: {what}");
+        sim.run_steps(1);
     }
 }
 
@@ -287,7 +287,7 @@ pub fn crash_before_the_trace(seed: u64) -> Restated {
     };
     let (seq, _) = cluster.send_at(PARENT, split, server_addr(LEADER));
     let what = "node 3 did not propose the split";
-    let asked = step_until(&mut cluster, &mut seen, what, |record| {
+    let asked = step_until(&mut cluster.sim, &mut seen, what, |record| {
         matches!(record.event, TraceEvent::RaftProposed {
             range: PARENT, client: OPERATOR, seq: of, ..
         } if of == seq)
@@ -296,14 +296,14 @@ pub fn crash_before_the_trace(seed: u64) -> Restated {
         unreachable!("found by its event");
     };
     let what = "node 3 did not commit the split";
-    step_until(&mut cluster, &mut seen, what, |record| {
+    step_until(&mut cluster.sim, &mut seen, what, |record| {
         matches!(record.event, TraceEvent::RaftCommit {
             server: LEADER, range: PARENT, index, ..
         } if index >= at)
     });
     cluster.sim.crash(acked);
     let what = "node 3 synced nothing after its commit of the split";
-    step_until(&mut cluster, &mut seen, what, |record| {
+    step_until(&mut cluster.sim, &mut seen, what, |record| {
         on(record, LEADER) && matches!(record.event, TraceEvent::WalSynced { .. })
     });
     cluster.sim.crash(leader);
@@ -311,7 +311,7 @@ pub fn crash_before_the_trace(seed: u64) -> Restated {
     cluster.sim.run_for(SETTLE);
     start_again(&mut cluster, FOLLOWER);
     let what = "node 3 does not lead P again";
-    step_until(&mut cluster, &mut seen, what, |record| {
+    step_until(&mut cluster.sim, &mut seen, what, |record| {
         matches!(
             record.event,
             TraceEvent::RaftLeader {
@@ -323,13 +323,13 @@ pub fn crash_before_the_trace(seed: u64) -> Restated {
     });
     cluster.sim.block(leader, follower);
     let what = "the meta range was not told of P";
-    step_until(&mut cluster, &mut seen, what, |record| {
+    step_until(&mut cluster.sim, &mut seen, what, |record| {
         matches!(&record.event, TraceEvent::MetaApplied { descriptors, .. }
             if descriptors.iter().any(|of| of.range == PARENT))
     });
     cluster.sim.heal();
     let what = "node 4 did not split P";
-    let traced = step_until(&mut cluster, &mut seen, what, |record| {
+    let traced = step_until(&mut cluster.sim, &mut seen, what, |record| {
         on(record, FOLLOWER) && matches!(record.event, TraceEvent::RangeSplit { .. })
     });
     let TraceEvent::RangeSplit { right, .. } = traced else {
