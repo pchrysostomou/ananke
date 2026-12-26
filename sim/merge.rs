@@ -7,8 +7,13 @@
 //! only once the trace shows that the one before took effect on every replica. The network loses,
 //! repeats and delays messages, so the driver proposes an entry again until then. It also sends
 //! entries again that have taken effect, and asks for changes of voters that a merge forbids.
+//!
+//! The nodes have coordinators of their own, which freeze the range of an attempt that they find, and
+//! free it once the attempt was given up. Here their wait is longer than any run ([`BY_HAND`]), so
+//! only the driver gives an attempt up. Where they carry it out alone, see [`coordinated`].
 // D-NNN
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -22,6 +27,7 @@ use ananke_shard::invariants::merge::proposals::{Proposals, proposals};
 use ananke_shard::invariants::merge::{AfterHeal, Merges, merges};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::server::{merge_client, merge_tick_client};
 use ananke_shard::system::META_RANGE;
 use bytes::Bytes;
 
@@ -50,6 +56,9 @@ const AGAIN: Duration = Duration::from_millis(100);
 const STEP: Duration = Duration::from_secs(5);
 /// Longer than a message's longest way, and so the time in which a copy has reached its server.
 const LANDS: Duration = Duration::from_millis(20);
+/// How many ticks a coordinator waits where the driver gives the attempts up: hours, and a run takes
+/// seconds.
+const BY_HAND: NonZeroU64 = NonZeroU64::new(1 << 20).unwrap();
 /// How often the driver looks at the trace.
 const SLICE: Duration = Duration::from_millis(1);
 
@@ -59,6 +68,9 @@ pub struct Pair {
     stats: SharedStats,
     /// The entries that the driver has proposed, each with its range.
     proposed: Vec<(u64, Command)>,
+    /// Where the trace stood when the driver last began an attempt. A node's own coordinator can have
+    /// brought an entry of it before the driver does.
+    from: usize,
 }
 
 impl Pair {
@@ -81,12 +93,12 @@ impl Pair {
     /// `faults` each.
     #[must_use]
     pub fn quiet(seed: u64, faults: f64) -> Self {
-        Self::with_wait(seed, faults, None)
+        Self::with_wait(seed, faults, BY_HAND)
     }
 
-    /// The same, where a coordinator waits for `wait` ticks. Without one no node begins a merge that an
-    /// operator asks for.
-    fn with_wait(seed: u64, faults: f64, wait: Option<NonZeroU64>) -> Self {
+    /// The same, where a coordinator waits for `wait` ticks. A node without one would begin no merge that
+    /// an operator asks for, and give up at once an attempt that it finds.
+    fn with_wait(seed: u64, faults: f64, wait: NonZeroU64) -> Self {
         let mut config = SimConfig::new(seed);
         config.net.p_drop = faults;
         config.net.p_duplicate = faults;
@@ -96,13 +108,14 @@ impl Pair {
         config.fs.latency_max = Duration::from_millis(2);
         let nodes = (1..=NODES).map(|node| {
             let mut config = fixture::config(node);
-            config.merge_wait = wait;
+            config.merge_wait = Some(wait);
             config
         });
         Self {
             cluster: Cluster::with_sim(config, nodes, fixture::start),
             stats: SharedStats::default(),
             proposed: Vec::new(),
+            from: 0,
         }
     }
 
@@ -158,6 +171,7 @@ impl Pair {
     /// `MergeBegin` in [`LEFT`]'s log. Returns its index, which names the attempt.
     pub fn begin(&mut self) -> u64 {
         let command = self.begin_entry();
+        self.from = self.cluster.sim.trace_len();
         self.takes_effect(LEFT, &command, |event| match event {
             TraceEvent::RangeDescriptor {
                 range: LEFT,
@@ -232,13 +246,15 @@ impl Pair {
             .send_at(range, command, raft::server_addr(leader));
     }
 
-    /// Ends a run in which a wait ran out. What the checks name comes first: it can be the reason.
+    /// Ends a run in which a wait ran out. What the checks name comes first: it can be the reason. Then
+    /// come the steps of the merges, by which such a run is read.
     fn give_up(&self, waited_for: &str) -> ! {
         let report = self.so_far();
+        let steps = report.steps().join("\n");
         if let Err(violation) = report.check() {
-            panic!("{violation}; and {waited_for}");
+            panic!("{violation}; and {waited_for}\n{steps}");
         }
-        panic!("seed {}: {waited_for}", report.seed)
+        panic!("seed {}: {waited_for}\n{steps}", report.seed)
     }
 
     /// Runs until `operations` of the clients' operations have returned in all.
@@ -299,14 +315,14 @@ impl Pair {
     }
 
     /// Proposes `command` to `range`'s leader, and again after every [`AGAIN`], until `shown` has
-    /// found its effect in a record of every node. Returns what it found.
+    /// found its effect in a record of every node since the attempt began. Returns what it found.
     fn takes_effect<T>(
         &mut self,
         range: u64,
         command: &Command,
         shown: impl Fn(&TraceEvent) -> Option<T>,
     ) -> T {
-        let from = self.cluster.sim.trace_len();
+        let from = self.from;
         let limit = self.cluster.sim.now() + STEP;
         while self.cluster.sim.now() < limit {
             self.send(range, command.clone());
@@ -327,6 +343,17 @@ impl Pair {
             "{command:?} did not take effect on every node within {STEP:?}"
         ))
     }
+}
+
+/// Who proposed the `Unfreeze` that ended a freeze.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Freer {
+    /// A coordinator of the attempt, which asked the leader of the frozen range.
+    Coordinator,
+    /// The frozen range's leader by itself: it found out that the attempt had been given up.
+    OwnLeader,
+    /// The driver of the run.
+    Driver,
 }
 
 /// What a run left.
@@ -369,8 +396,81 @@ impl Report {
         proposals(&self.records)
     }
 
-    /// The part of the run in which a freeze is timed: all of it, since no node is cut off or
-    /// crashes in it.
+    /// Every step of a merge that a node took, one line each.
+    fn steps(&self) -> Vec<String> {
+        let of_a_merge = |record: &&TraceRecord| {
+            matches!(
+                record.event,
+                TraceEvent::RangeDescriptor {
+                    range: LEFT | RIGHT,
+                    ..
+                } | TraceEvent::RangeMergeProposed { .. }
+                    | TraceEvent::RangeSubsumed { .. }
+                    | TraceEvent::RangeMergeAborted { .. }
+                    | TraceEvent::RangeUnfrozen { .. }
+            )
+        };
+        let steps = self.records.iter().filter(of_a_merge);
+        steps
+            .map(|record| format!("{:?} {:?} {:?}", record.at, record.node, record.event))
+            .collect()
+    }
+
+    /// Who proposed the `Unfreeze` that ended each freeze of [`RIGHT`], by the index of its `Subsume`.
+    #[must_use]
+    pub fn freed_by(&self) -> BTreeMap<u64, Freer> {
+        let mut proposed = BTreeMap::new();
+        let mut applied = BTreeMap::new();
+        let mut unfrozen = BTreeMap::new();
+        for record in &self.records {
+            match record.event {
+                TraceEvent::RaftProposed {
+                    range: RIGHT,
+                    client,
+                    index,
+                    term,
+                    ..
+                } => {
+                    proposed.insert((index, term), client);
+                }
+                TraceEvent::RaftApply {
+                    range: RIGHT,
+                    index,
+                    entry_term,
+                    ..
+                } => {
+                    applied.insert(index, entry_term);
+                }
+                TraceEvent::RangeUnfrozen {
+                    range: RIGHT,
+                    subsumed,
+                    index,
+                    ..
+                } => {
+                    unfrozen.insert(subsumed, index);
+                }
+                _ => {}
+            }
+        }
+        let who = |index: u64| {
+            let client = proposed[&(index, applied[&index])];
+            let is = |of: fn(ServerId) -> u64| (1..=NODES).any(|node| of(ServerId(node)) == client);
+            if is(merge_client) {
+                Freer::Coordinator
+            } else if is(merge_tick_client) {
+                Freer::OwnLeader
+            } else {
+                Freer::Driver
+            }
+        };
+        unfrozen
+            .into_iter()
+            .map(|(subsumed, index)| (subsumed, who(index)))
+            .collect()
+    }
+
+    /// The part of the run in which a freeze is timed: all of it. A node that is cut off in it counts
+    /// like any other.
     ///
     /// # Panics
     ///

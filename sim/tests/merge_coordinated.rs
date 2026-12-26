@@ -8,17 +8,23 @@ use std::time::Duration;
 use ananke_env::{Instant, RangeState, TraceEvent};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
 use ananke_sim::merge::coordinated::{Shape, attempt};
-use ananke_sim::merge::{LEFT, RIGHT, Report};
+use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::{seeds, sweep};
 
 /// What one run showed.
 struct Shown {
-    /// For each attempt that began, how long it took until its abort had applied on a node.
+    /// For each attempt, how long it took from its begin until the last replica of the right range was
+    /// frozen for it, where every one was: a coordinator that waits for less can complete no merge.
+    ready: Vec<Duration>,
+    /// How long it took until its abort had applied on a node.
     open: Vec<Duration>,
     /// How long each freeze lasted.
     froze: Vec<Duration>,
-    /// How long after the last thaw each range served again.
-    serves: [Option<Duration>; 2],
+    /// For each attempt, how long it took from its begin until both ranges served again, if they did. A
+    /// freeze that began after its attempt had ended counts by itself, from its own begin.
+    closed: Vec<Option<Duration>>,
+    /// Who ended each freeze.
+    freed: Vec<Freer>,
     /// How many ends of an attempt were proposed.
     proposed: usize,
 }
@@ -30,6 +36,7 @@ fn read(run: &Report, attempts: usize) -> Result<Shown, String> {
     let failed = |what: String| Err(format!("seed {}: {what}", run.seed));
     let mut began: BTreeMap<u64, Instant> = BTreeMap::new();
     let mut aborted: BTreeMap<u64, Instant> = BTreeMap::new();
+    let mut frozen: BTreeMap<u64, BTreeMap<_, Instant>> = BTreeMap::new();
     let mut last = BTreeMap::new();
     for record in &run.records {
         match &record.event {
@@ -41,6 +48,10 @@ fn read(run: &Report, attempts: usize) -> Result<Shown, String> {
             }
             TraceEvent::RangeMergeAborted { begun, .. } => {
                 aborted.entry(*begun).or_insert(record.at);
+            }
+            TraceEvent::RangeSubsumed { begun, .. } => {
+                let nodes = frozen.entry(*begun).or_default();
+                nodes.entry(record.node).or_insert(record.at);
             }
             _ => {}
         }
@@ -56,10 +67,29 @@ fn read(run: &Report, attempts: usize) -> Result<Shown, String> {
         return failed(format!("a freeze that did not end: {open:?}"));
     }
     let whole = run.whole();
-    let thawed = merges.freezes().filter_map(|freeze| freeze.ended).max();
-    let since = thawed.into_iter().chain(aborted.values().copied()).max();
-    let since = since.expect("an attempt was given up");
+    let until_both_serve = |since: Instant, end: Instant| {
+        let [left, right] = [LEFT, RIGHT].map(|range| run.serves_after(range, end));
+        Some(end.duration_since(since) + left?.max(right?))
+    };
+    let (late, in_time): (Vec<_>, Vec<_>) = merges
+        .freezes()
+        .partition(|freeze| freeze.since > aborted[&freeze.begun]);
+    let attempts = began.iter().map(|(begun, at)| {
+        let own = in_time.iter().filter(|freeze| freeze.begun == *begun);
+        let thawed = own.filter_map(|freeze| freeze.ended).max();
+        until_both_serve(*at, aborted[begun].max(thawed.unwrap_or(*at)))
+    });
+    let late = late
+        .iter()
+        .map(|freeze| until_both_serve(freeze.since, freeze.ended.expect("each one ended")));
+    let ready = |(begun, at): (&u64, &Instant)| {
+        let nodes = frozen.get(begun).filter(|nodes| nodes.len() == 3)?;
+        Some(nodes.values().max()?.duration_since(*at))
+    };
     Ok(Shown {
+        ready: began.iter().filter_map(ready).collect(),
+        closed: attempts.chain(late).collect(),
+        freed: run.freed_by().into_values().collect(),
         open: began
             .iter()
             .map(|(begun, at)| aborted[begun].duration_since(*at))
@@ -68,7 +98,6 @@ fn read(run: &Report, attempts: usize) -> Result<Shown, String> {
             .freezes()
             .map(|freeze| freeze.lasted(whole))
             .collect(),
-        serves: [LEFT, RIGHT].map(|range| run.serves_after(range, since)),
         proposed: run.proposals().seen(),
     })
 }
@@ -87,14 +116,21 @@ fn holds(shape: Shape, attempts: usize) {
     let failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
     let held: Vec<Shown> = held.into_iter().filter_map(Result::ok).collect();
     let all = |times: fn(&Shown) -> Vec<Duration>| span(held.iter().flat_map(times).collect());
+    let freed = |who: Freer| {
+        let ended = held.iter().flat_map(|shown| &shown.freed);
+        ended.filter(|by| **by == who).count()
+    };
     println!(
-        "{shape:?}: {seeds} seeds, {} failed; longest and median: open {:?}, frozen {:?}, served \
-         again {:?} and {:?}; proposals {:?} to {:?}, freezes {:?} to {:?}",
+        "{shape:?}: {seeds} seeds, {} failed; longest and median: every replica frozen {:?}, open {:?}, \
+         frozen {:?}, until both served {:?}; freed by the coordinator {}, by its own leader {}; \
+         proposals {:?} to {:?}, freezes {:?} to {:?}",
         failed.len(),
+        all(|shown| shown.ready.clone()),
         all(|shown| shown.open.clone()),
         all(|shown| shown.froze.clone()),
-        all(|shown| shown.serves[0].into_iter().collect()),
-        all(|shown| shown.serves[1].into_iter().collect()),
+        all(|shown| shown.closed.iter().copied().flatten().collect()),
+        freed(Freer::Coordinator),
+        freed(Freer::OwnLeader),
         held.iter().map(|shown| shown.proposed).min(),
         held.iter().map(|shown| shown.proposed).max(),
         held.iter().map(|shown| shown.froze.len()).min(),
@@ -105,7 +141,7 @@ fn holds(shape: Shape, attempts: usize) {
         held.iter().all(|shown| shown.proposed >= attempts),
         "{shape:?}: an attempt ended without a record of who proposed that"
     );
-    let never = held.iter().filter(|shown| shown.serves.contains(&None));
+    let never = held.iter().filter(|shown| shown.closed.contains(&None));
     assert_eq!(never.count(), 0, "{shape:?}: a range never served again");
 }
 

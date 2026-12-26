@@ -82,7 +82,7 @@ impl Pair {
     /// Three nodes that merge, each with [`WAIT`], and three clients at work.
     #[must_use]
     pub fn merging(seed: u64) -> Self {
-        Self::with_clients(Self::with_wait(seed, super::FAULTS, Some(WAIT)))
+        Self::with_clients(Self::with_wait(seed, super::FAULTS, WAIT))
     }
 
     /// Runs until `found` finds something in a record from `from` on.
