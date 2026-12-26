@@ -104,6 +104,7 @@ use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, user_key};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
+use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::store::KeyPrefix;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
@@ -4389,16 +4390,47 @@ impl Report {
             || ananke_shard::invariants::move_bound_counting_placeholders(self.records()).is_err())
     }
 
+    /// Check 13 of SHARD.md §8 over the whole run: a leader counts a new voter only once the
+    /// voter's store has its log. It goes by the answers that reached the leader's node
+    /// ([`crate::answers::judged`]). The watch over the run is given none, so it does not ask this.
+    /// Also how many new voters the check had to judge, and by how many answers.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, naming the seed.
+    // D-237: by the answers. D-239: of the voters that a move brings.
+    pub fn new_voters(&self) -> Result<IncomingJudged, String> {
+        let servers = usize::try_from(raft::SERVERS).expect("small");
+        let checker = Checker::for_membership(servers, RaftConfig::default().election_ticks.0);
+        let checker = crate::judging(checker, self.variants);
+        let checker = crate::answers::judged(checker, self.records());
+        match checker.verdict() {
+            Ok(()) => Ok(checker.incoming_judged()),
+            Err(violation) => Err(format!("seed {}: {violation}", self.seed)),
+        }
+    }
+
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
     /// meta convergence bound, D-092's retries, a reason for each move without an end and #45's
-    /// kinds, and last that no server voted after it lost its store
-    /// (`raft::Report::no_vote_after_a_loss`, D-212).
+    /// kinds, then that no server voted after it lost its store
+    /// (`raft::Report::no_vote_after_a_loss`, D-212), and last that every new voter had caught up
+    /// ([`Self::new_voters`]).
     ///
     /// # Errors
     ///
     /// The first violation, naming the seed.
     pub fn check(&self) -> Result<(), String> {
+        self.check_counting().map(|_| ())
+    }
+
+    /// [`Self::check`], and what its last check had to judge ([`Self::new_voters`]).
+    ///
+    /// # Errors
+    ///
+    /// The first violation, naming the seed.
+    // D-239
+    pub fn check_counting(&self) -> Result<IncomingJudged, String> {
         self.checked.check_by_final_range()?;
         self.shape()?;
         self.operators_worked()?;
@@ -4408,7 +4440,8 @@ impl Report {
             self.moves_without_an_end()?;
         }
         self.losses_are_named()?;
-        self.checked.no_vote_after_a_loss()
+        self.checked.no_vote_after_a_loss()?;
+        self.new_voters()
     }
 }
 
