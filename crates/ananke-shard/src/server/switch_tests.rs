@@ -334,6 +334,7 @@ async fn meeting(
                 range: id,
                 from: FOLLOWER,
                 at: identity,
+                open: Vec::new(),
             }));
             env.clock().sleep(after).await;
             let mut behind = matches!(left, Left::RecordBehind(_)).then(|| one(ApplyWork::Record));
