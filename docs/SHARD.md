@@ -1295,16 +1295,17 @@ touches no range that is 0 or 1 (Q9), is not `Live`, has something in flight, or
 known leader. Ranges 0 and 1 count towards their nodes' loads.
 
 The rebalancer touches no range that is merging or frozen: it moves no replica of it and
-asks for no transfer of its leadership. It goes on with the other ranges meanwhile. How it
-learns of such a range is open, since meta never gets that state and a node answers with
-counts (Q31, D-208). Before `MergeBegin` it may still move a replica of either range. The
+asks for no transfer of its leadership. It goes on with the other ranges meanwhile. Meta
+never gets that state. The node that leads the range says it: a node answers for each of its
+replicas whether the descriptor that it has applied is live (Q31, D-246). Before `MergeBegin` it may still move a replica of either range. The
 merge is then refused and the operator asks again, which costs an attempt and never safety
 (D-208).
 
 At most four moves are in flight across the cluster and one per range (Q30). The
-rebalancer learns replica sets from meta, which lags by one update, and each node's
-replica, leader and quarantined counts by asking the node, answered from its memory, not
-from a Raft write; a move's completion it reads from the moved range's leader (Q31).
+rebalancer learns the voters of each range from meta, which lags by one update. It asks
+each node which replicas the node holds, which of them lead, which are quarantined, and
+where a change of voters or a hand-over is under way. The node answers from its memory, not
+from a Raft write (D-246). A move's completion it reads from the moved range's leader (Q31).
 
 **A move, made safe by joint consensus (SPEC §4: "Uses joint consensus per move").**
 Moving range X's replica from node `s` to node `d` is one change: the rebalancer sends
@@ -3883,11 +3884,12 @@ most four moves across the cluster and one per range at once; tier chosen by mea
 cost within D-040's budget. Reason: SPEC.md:308 gives the number and nothing else, and a
 bound the correct system has not been measured against checks nothing (D-039).
 
-**Q31. What the rebalancer reads.** _Tunable._ Replica sets from meta; each node's
-replica, leader and quarantined counts asked of the node and answered from memory; a
-move's completion read from the moved range's leader. Reason: SPEC is silent; meta lags
-by one update at most, and counts answered from memory put no write on any Raft group
-(§7).
+**Q31. What the rebalancer reads.** _Tunable._ The voters of each range from meta; which
+replicas each node holds, which of them lead and which are quarantined, asked of the node and
+answered from memory; a move's completion read from the moved range's leader. Reason: SPEC is
+silent; meta lags by one update at most, and an answer from memory puts no write on any Raft
+group (§7). A node answers with the ranges' ids and not with counts, since the policy has to
+name a range that a node leads (D-246).
 
 **Q32. The replication factor.** _Tunable._ Three replicas for every range, three
 bootstrap nodes. Reason: no document named one; Phase 2's scenarios run three and five
