@@ -46113,9 +46113,11 @@ schedules, and both on which the correct leader was blamed, are in
 [this run](https://github.com/pchrysostomou/ananke/actions/runs/51940885706). The run that is linked above
 has 100 seeds and shows one of the two. Before the repair the check named the leader that ignores a new
 store on ten of the 60,000: the nine, and 51940, one of the two. A third false blame is gone too, schedule
-56465 of five voters under the leader before D-212. One more harness did not say which store a server runs
-on, `Group::with_config` in the tests of the Raft crate. No store is lost in the one test that this could
-have misled. It says it now.
+56465 of five voters under the leader before D-212
+([before and after](https://github.com/pchrysostomou/ananke/actions/runs/51943494939), the jobs
+`often-before` and `often-after`). One more harness did not say which store a server runs on,
+`Group::with_config` in the tests of the Raft crate. No store is lost in the one test that this could have
+misled. It says it now.
 
 ---
 
@@ -47164,9 +47166,10 @@ range meanwhile (#317), and a server that it had fed kept a replica that nobody 
    been silent for ten maximum election timeouts. The time runs for each of those servers by itself, in the
    leader's own ticks, from the moment the change is accepted. An answer to an append starts it over,
    whatever the answer says, and so does word that the snapshot streamed to the server has got further than
-   before. So a server that is slow is never cut off, unless its answers to appends are lost as well while a
-   stream that started over covers the same ground for ten timeouts. The time is the one after which a
-   replica asks whether its range has left it (D-166).
+   before. So a server that is slow is cut off in two cases only. Its answers to appends are lost while a
+   stream that started over covers the same ground for ten timeouts. Or it takes longer than that to switch to
+   a snapshot that it has whole. The time is the one after which a replica asks whether its range has left it
+   (D-166).
 2. **Only silence ends a change.** A server that answers and never catches up keeps it (#382), and so does a
    voter in force that is silent. A collector's question is no answer, though it shows that the node is up:
    it says nothing of the log.
