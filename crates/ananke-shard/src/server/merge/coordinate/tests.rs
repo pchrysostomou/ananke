@@ -591,6 +591,154 @@ fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
     assert_eq!(led.attempts(), []);
 }
 
+/// **Two attempts of L at once.** The first is over, and the answer that R is free has not come yet, when the
+/// second begins. At each step of the second every answer that the first had comes once more. None of them
+/// counts for the second: it knows what it knew before and sends nothing for it.
+#[test]
+fn a_late_answer_to_an_older_attempt_says_nothing_about_a_newer_one() {
+    let mut led = led(WAIT);
+    let replica = led.host.replica(led.left.range).expect("L is here");
+    let knows = |led: &Led, begun| {
+        let state = lock(&led.host.merges.state);
+        let attempt = &state.attempts[&(led.left.range, begun)];
+        let (stands, applied) = (attempt.stands.len(), attempt.applied.clone());
+        let errand = (attempt.errand.number, attempt.errand.frozen);
+        (stands, applied, attempt.freed, errand)
+    };
+    let (mut late, mut millis) = (Vec::<(u64, u64, Reply)>::new(), 0);
+    for (begun, index) in [(9, 5), (20, 15)] {
+        led.merges(begun);
+        led.tick();
+        let frozen = led.frozen(begun, index);
+        let ends = Unfreeze {
+            from: led.left.range.get(),
+            begun,
+            index,
+        };
+        let steps = [
+            (Entry::Subsume(led.subsume(begun)).command(), 1, DONE),
+            (led.status(begun), 1, stands(&frozen, false)),
+            (Command::ProbeReplica, 3, value(frozen.encode())),
+            (Entry::Unfreeze(ends).command(), 1, DONE),
+        ];
+        let mut own = Vec::new();
+        for (step, (command, servers, reply)) in steps.into_iter().enumerate() {
+            let last = step == 3;
+            if last {
+                let after_the_wait = (0..=WAIT).find_map(|_| {
+                    led.tick();
+                    led.proposal()
+                });
+                assert!(led.steps(after_the_wait.expect("the abort").0));
+                lock(&replica).given_up.push(AbortRecord {
+                    left: led.left.range.get(),
+                    left_start: led.left.start.clone(),
+                    begun,
+                });
+                led.becomes(RangeState::Live);
+                led.tick();
+            }
+            millis += 1;
+            let mut asked = led.sent(millis);
+            asked.retain(|sent| sent.3 == command);
+            assert_eq!(asked.len(), servers, "{command:?}");
+            let before = knows(&led, begun);
+            for (to, seq, reply) in &late {
+                assert!(led.answers(*to, *seq, reply.clone()).is_none());
+            }
+            assert_eq!(knows(&led, begun), before, "after {command:?}");
+            assert!(led.sent(millis).is_empty(), "after {command:?}");
+            for (to, _, seq, _) in asked {
+                own.push((to, seq, reply.clone()));
+                // The answer that ends the first attempt comes only once the second stands.
+                if begun == 20 || !last {
+                    led.answers(to, seq, reply.clone());
+                }
+            }
+            led.tick();
+            let left = if begun == 20 && last {
+                vec![]
+            } else {
+                vec![begun]
+            };
+            assert_eq!(led.attempts(), left, "after {command:?}");
+        }
+        late = own;
+    }
+}
+
+/// **The operator's request comes again.** A copy of it and a second request, all at once, begin one attempt,
+/// and no other as long as that one stands. It ends early here, since R has changed. Then the copy begins a
+/// second attempt with R as it stands now, as a new request does: the node keeps nothing of a request
+/// whose attempt has begun.
+#[test]
+fn a_request_that_comes_again_begins_an_attempt_only_where_none_stands() {
+    let mut led = led(WAIT);
+    let request = Command::RequestMerge { right: RIGHT.get() };
+    let ask = |led: &Led, seq| asked_of(&led.host, &led.core, led.left.range, seq, request.clone());
+    let standing = |led: &Led| Reply::RangeMismatch {
+        descriptors: vec![led.left.encode()],
+    };
+    // Meta's leader and then R's answer each request that waits.
+    let found = |led: &Led, right: &RangeDescriptor, millis| -> Vec<Local> {
+        for (to, _, seq, _) in led.sent(millis) {
+            led.answers(to, seq, value(right.encode()));
+        }
+        let asked = led.sent(millis + 1);
+        let goes_on = |(to, _, seq, _)| led.answers(to, seq, stands(right, false));
+        asked.into_iter().filter_map(goes_on).collect()
+    };
+    for seq in [1, 1, 2] {
+        assert_eq!(ask(&led, seq), (false, None));
+    }
+    let mut right = led.right(RangeState::Live);
+    let mut taken = Vec::new();
+    for local in found(&led, &right, 0) {
+        taken.push(led.steps(local));
+    }
+    assert_eq!(taken, [true, false], "one attempt for both");
+    let (_, bytes) = led.host.answers.remove_first(|_| true).expect("an answer");
+    let answer = RangedResponse::decode(bytes).expect("it decodes").response;
+    assert_eq!((answer.seq, answer.reply), (2, standing(&led)));
+    let begun = led.core.last_index();
+    led.core.step(Input::Applied(begun));
+    led.merges(begun);
+    for seq in [1, 3] {
+        assert_eq!(ask(&led, seq), (false, Some(standing(&led))), "it stands");
+    }
+    led.tick();
+    let (to, _, seq) = led.one(10, &Entry::Subsume(led.subsume(begun)).command());
+    led.answers(to, seq, DONE);
+    let (to, _, seq) = led.one(11, &led.status(begun));
+    right.generation += 1;
+    led.answers(to, seq, stands(&right, false));
+    led.tick();
+    let (local, command) = led.proposal().expect("the abort, before the wait is over");
+    let abort = MergeAbort {
+        right: RIGHT.get(),
+        begun,
+    };
+    assert_eq!(command, Entry::Abort(abort).command());
+    assert!(led.steps(local));
+    led.core.step(Input::Applied(led.core.last_index()));
+    led.becomes(RangeState::Live);
+    led.tick();
+    assert_eq!(led.attempts(), []);
+    assert_eq!(ask(&led, 1), (false, None), "it is searched for anew");
+    let again = found(&led, &right, 200).pop().expect("R's leader is found");
+    assert!(led.steps(again));
+    let begin = MergeBegin {
+        right: RIGHT.get(),
+        right_generation: GENERATION + 1,
+        boundary: led.left.end.clone(),
+        voters: led.left.voters.clone(),
+    };
+    let entry = led.core.log().last().expect("an entry");
+    let begin = ananke_raft::types::Payload::Command(Entry::Begin(begin).command().encode());
+    assert_eq!(format!("{:?}", entry.payload), format!("{begin:?}"));
+    assert!(led.core.last_index() > begun + 1);
+}
+
 /// A leader that has applied no entry of its own term yet.
 fn just_elected() -> Raft {
     let mut core = Raft::new(
