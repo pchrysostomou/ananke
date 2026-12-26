@@ -75,11 +75,12 @@
 3	raft	0.4	seed_5909_passes_under_both_bugs_together_which_is_the_finding	3
 3	engine	0.2	the_seed_42_trace_is_written_for_the_studio	6
 3	echo	0.1	a_busy_looping_task_fails_the_scenario_instead_of_hanging	6
-# shard 4: 7850.9 cpu s
+# shard 4: 8171.0 cpu s
 4	node	5683.6	a_server_that_installs_without_current_last_is_caught_on_the_node	3
 4	lease	713.6	a_server_that_stood_still_and_counts_old_ticks_is_caught_on_the_node	2
 4	node	463.2	a_leader_that_commits_an_older_terms_entry_by_count_is_caught_on_the_node	6
 4	engine	358.8	a_checkpoint_that_copies_each_span_at_its_own_version_is_caught	2
+4	ranges	320.1	a_range_stays_out_of_a_node_that_keeps_every_slot_for_ranges_that_left_it	1
 4	wal	199.5	the_correct_log_passes_every_seed	4
 4	ranges	179.5	streams_that_a_node_does_not_answer_are_never_fed	2
 4	lease	105.2	a_server_that_forgets_its_promise_at_a_start_is_caught	6
@@ -284,9 +285,10 @@
 15	shard	0.4	seed_1248_a_retry_answered_done_is_read_on_the_askers_clock	6
 15	ranges	0.2	a_core_that_asks_for_a_snapshot_action_fails_the_run	6
 15	ranges	0.1	each_range_draws_its_election_timer_from_its_own_stream	6
-# shard 16: 7850.9 cpu s
+# shard 16: 9188.0 cpu s
 16	raft	2662.1	a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes	4
 16	raft	1843.6	a_server_that_resets_its_timer_on_any_message_is_caught	4
+16	ranges	1337.1	a_range_comes_back_to_a_node_whose_slots_are_held_for_ranges_that_left_it	6
 16	ranges	1087.7	voters_that_joined_elect_a_leader_while_range_zero_has_none	5
 16	ranges	798.9	a_lost_voters_leader_is_told_that_it_can_confirm_no_read	3
 16	ranges	486.4	a_range_that_comes_back_puts_no_old_value_over_its_right_half	4
