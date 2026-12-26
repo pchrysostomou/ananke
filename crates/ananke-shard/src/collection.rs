@@ -284,9 +284,11 @@ impl Mark {
 /// task writes them and asks them at an install, the `apply` task asks them at a split, and a
 /// start reads them back from the files' names. Nothing takes a mark away or lowers it.
 ///
-/// **They are asked where a replica is made**, and nowhere else. While the node holds a replica of
-/// the range, that replica is the later word.
+/// **They are asked where a replica is made**, and where a placeholder is asked for its vote, which
+/// it gives for no range that the node has left. While the node holds a replica of the range, that
+/// replica is the later word.
 // D-211
+// D-NNN: the placeholder's vote.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Marks(Arc<Mutex<BTreeMap<RangeId, Mark>>>);
 

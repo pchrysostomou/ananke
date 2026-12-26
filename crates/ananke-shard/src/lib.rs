@@ -88,6 +88,7 @@ pub mod meta;
 pub mod movement;
 pub mod node;
 pub mod outbox;
+pub mod promise;
 pub mod range;
 pub mod range_variant;
 pub mod rebalance;
