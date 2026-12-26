@@ -73,6 +73,9 @@ impl Heard {
     }
 }
 
+/// A leader, a range and one of its followers: whose answers to whom.
+type Between = (u64, u64, u64);
+
 /// What a run has shown of its nodes so far.
 #[derive(Default)]
 struct Nodes {
@@ -130,9 +133,9 @@ impl Resets {
             return resets;
         }
         let mut nodes = Nodes::default();
-        // The answers of each message: the leader, the range and the follower, with the number.
-        let mut sent: BTreeMap<MessageId, Vec<((u64, u64, u64), Number)>> = BTreeMap::new();
-        let mut heard: BTreeMap<(u64, u64, u64), Heard> = BTreeMap::new();
+        // The answers of each message, with the number in each.
+        let mut sent: BTreeMap<MessageId, Vec<(Between, Number)>> = BTreeMap::new();
+        let mut heard: BTreeMap<Between, Heard> = BTreeMap::new();
         // (leader, range, follower, placeholder): the leader has had its reset for that one.
         let mut used: BTreeSet<(u64, u64, u64, usize)> = BTreeSet::new();
         for record in records {
