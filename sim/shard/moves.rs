@@ -33,6 +33,8 @@ use crate::raft::Unheld;
 /// The admin number that drawn move `i` binds, `MOVE_ADMIN + i`: past every action's number, and
 /// short of the restart arm's.
 const MOVE_ADMIN: u64 = 50;
+/// The admin number that the split before drawn move `i` binds, `MOVE_SPLIT + i`.
+const MOVE_SPLIT: u64 = 60;
 /// The operators' client ids in requests, one for each drawn move.
 const OPERATOR: u64 = 94 << 32;
 /// How long an operator waits for an answer.
@@ -42,17 +44,50 @@ const LOOKS: Duration = Duration::from_millis(40);
 /// The most that [`MoveDriver::begin`] can take before it traces the move: four reads, each of
 /// which may go without an answer.
 const BEGINNING: Duration = Duration::from_millis(600);
+/// How long an operator that has asked for a split asks for the left half as it will be. A split
+/// that has not taken effect by then was refused, or a fault holds it up.
+// PROPOSED(D-253)
+const SPLIT_WITHIN: Duration = Duration::from_secs(1);
 /// How often an operator begins the same move: once, and once more if that came to nothing.
 const BEGINNINGS: usize = 2;
 
-/// What a drawn move does. The next draws of Stage D come here, each from a stream of its own: a
-/// crash of the leader while it feeds the node that comes, a move back to a node that had the
-/// range, a move right after a split, and a split under a move's joint configuration.
+/// Of so many seeds that move something, [`BACK`] draw a [`Kind::Back`], [`LOST`] a
+/// [`Kind::LeaderLost`], [`SPLIT`] a [`Kind::AfterSplit`] and the rest a plain move.
+const PARTS: u64 = 32;
+/// See [`PARTS`].
+const BACK: u64 = 4;
+/// See [`PARTS`].
+const LOST: u64 = 4;
+/// See [`PARTS`].
+const SPLIT: u64 = 8;
+/// How long a [`Fault::CrashFeeding`] waits for its move's operator to send the change. Nothing
+/// crashes after that.
+pub(super) const SENT_WITHIN: Duration = Duration::from_millis(500);
+
+/// What a drawn move does.
 // D-239
+// PROPOSED(D-253): the harder ones beside the plain move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// One voter of the range that has the drawn key gives its place to a node that is none.
     Replace,
+    /// [`Kind::Replace`], and once that is done the range goes back to the node that it left, which
+    /// has deleted its replica by then (SHARD.md §7, step 5). The draw picks the voter that gives
+    /// it the place. The first move comes in the first third of the faults' span, since a node
+    /// deletes a replica only after a long silence (Q27).
+    Back(u64),
+    /// [`Kind::Replace`] under a fault of its own, [`Fault::CrashFeeding`]: the range's leader
+    /// crashes while the node that comes catches up. The change is lost with it (D-032), and the
+    /// operator begins the move again once its patience is over (D-234).
+    LeaderLost,
+    /// The operator splits the range that has the drawn key, at the key that the draw picks, and
+    /// begins [`Kind::Replace`] on the left half at once. Its leader's log still has the split
+    /// then, so the node that comes can be given a checkpoint from before it and apply it as no
+    /// voter (D-228). Where that range has too few keys to split, the operator takes the next
+    /// range that has enough. Where none has, the range with the drawn key moves as it is. The
+    /// move comes in the first half of the faults' span: the driver splits ranges too, and leaves
+    /// fewer and fewer that have enough keys.
+    AfterSplit(u64),
 }
 
 /// One drawn move, as numbers that the operator reads when it fires.
@@ -71,17 +106,64 @@ pub struct Move {
     pub to: u64,
 }
 
-/// Puts the ordinary move of `seed` on `schedule`.
-pub(super) fn draw(seed: u64, schedule: &mut Schedule) {
+/// The ordinary move of `seed` on `schedule`, and its stream behind the draws of that move.
+fn plain(seed: u64, schedule: &Schedule) -> (Move, moirae_sched::Pcg32) {
     let mut moves = moirae_sched::stream(seed, "shard-moves");
     let span = u64::try_from(schedule.faults_span().as_millis()).expect("small");
-    schedule.moves.push(Move {
+    let drawn = Move {
         at: Duration::from_millis(moves.below(span.max(1))),
         kind: Kind::Replace,
         key: moves.below(KEYS),
         from: moves.below(1 << 16),
         to: moves.below(1 << 16),
-    });
+    };
+    (drawn, moves)
+}
+
+/// Puts the ordinary move of `seed` on `schedule`.
+pub(super) fn draw_plain(seed: u64, schedule: &mut Schedule) {
+    let (drawn, _) = plain(seed, schedule);
+    schedule.moves.push(drawn);
+}
+
+/// Puts the move of `seed` on `schedule`: the ordinary one, or a harder one with its numbers.
+// PROPOSED(D-253)
+pub(super) fn draw(seed: u64, schedule: &mut Schedule) {
+    let (mut drawn, mut moves) = plain(seed, schedule);
+    let part = moves.below(PARTS);
+    if part < BACK {
+        drawn.at /= 3;
+        drawn.kind = Kind::Back(moves.below(1 << 16));
+    } else if part < BACK + LOST {
+        drawn.kind = Kind::LeaderLost;
+        drawn.at = crash_feeding(&mut moves, schedule);
+    } else if part < BACK + LOST + SPLIT {
+        drawn.at /= 2;
+        drawn.kind = Kind::AfterSplit(moves.below(1 << 16));
+    }
+    schedule.moves.push(drawn);
+}
+
+/// Puts a [`Fault::CrashFeeding`] in the first half of `schedule`'s faults, where the operator has
+/// time to begin the move again, and says when it begins. The driver's actions keep their times, as
+/// they do for the other arms.
+fn crash_feeding(moves: &mut moirae_sched::Pcg32, schedule: &mut Schedule) -> Duration {
+    let half = schedule.faults.len() / 2;
+    let i = usize::try_from(moves.below(half as u64 + 1)).expect("small");
+    let mut ms = |lo: u64, hi: u64| Duration::from_millis(lo + moves.below(hi - lo + 1));
+    // Half of the nodes that come have caught up 321 ms after the change was accepted, and 90 of
+    // 100 after 599 ms.
+    let after = ms(0, 250);
+    let down = ms(50, 400);
+    let quiet = ms(450, 700);
+    let before = schedule.faults.iter().zip(&schedule.gaps).take(i);
+    let at = before.map(|(fault, gap)| fault.length() + *gap).sum();
+    schedule
+        .faults
+        .insert(i, Fault::CrashFeeding { after, down });
+    schedule.gaps.insert(i, quiet);
+    schedule.picks.insert(i, 0);
+    at
 }
 
 /// `config` as a node of a run with a move has it: it names the bootstrap nodes and nobody else.
@@ -143,6 +225,8 @@ pub struct Attempt {
 pub struct Fate {
     /// The move that was drawn.
     pub drawn: Move,
+    /// Whether this is the second move of a [`Kind::Back`], which has a record of its own.
+    pub back: bool,
     /// The range that moved, the voter that went and the node that came, once they were read.
     pub what: Option<(u64, u64, u64)>,
     /// Each time that it was begun.
@@ -153,70 +237,250 @@ pub struct Fate {
     pub last: Last,
 }
 
-/// The operator of drawn move `i`. It stops at `until`, the end of the driver's time on its clock.
+impl Fate {
+    fn of(drawn: Move, back: bool) -> Self {
+        Self {
+            drawn,
+            back,
+            what: None,
+            attempts: Vec::new(),
+            refused: BTreeMap::new(),
+            last: Last::Open,
+        }
+    }
+
+    /// The draw of the voter that goes and the node that comes, where the range has a second move
+    /// to make after this one.
+    fn goes_back(&self) -> Option<(u64, u64)> {
+        let over = matches!(self.last, Last::Done | Last::DoneLate) && !self.back;
+        match (self.drawn.kind, self.what) {
+            (Kind::Back(pick), Some((_, gone, _))) if over => Some((pick, gone)),
+            _ => None,
+        }
+    }
+}
+
+/// The operator of drawn move `i`. It stops at `until`, the end of the driver's time on its clock,
+/// on which the last fault heals at `heal`.
 pub(super) async fn operate<E: Environment>(
     env: E,
     i: u64,
     drawn: Move,
     variants: RangeVariants,
     until: Instant,
+    heal: Instant,
     stats: Driver,
 ) {
-    let mut fate = Fate {
-        drawn,
-        what: None,
-        attempts: Vec::new(),
-        refused: BTreeMap::new(),
-        last: Last::Open,
+    let mut fate = Fate::of(drawn, false);
+    let mut looked = drawn.key;
+    let mut driver = match bound(&env, i, variants).await {
+        Ok(driver) => driver,
+        Err(why) => {
+            fate.last = Last::Failed(why.to_string());
+            let mut stats = lock(&stats);
+            stats.moves.push(fate);
+            stats.operating -= 1;
+            return;
+        }
     };
-    fate.last = carry_out(&env, i, variants, until, &mut fate)
+    let mut left = None;
+    if let Kind::AfterSplit(pick) = drawn.kind {
+        // A socket that fails here fails for the move as well, which says so.
+        left = split_first(
+            &env,
+            i,
+            &mut driver,
+            (&drawn, pick),
+            (until, heal),
+            &mut looked,
+            &stats,
+        )
+        .await
+        .unwrap_or_default();
+    }
+    let mut back = None;
+    loop {
+        fate.last = carry_out(
+            &env,
+            &mut driver,
+            until,
+            &stats,
+            &mut looked,
+            &mut fate,
+            (back, left.take()),
+        )
         .await
         .unwrap_or_else(|why| Last::Failed(why.to_string()));
-    let mut stats = lock(&stats);
-    stats.moves.push(fate);
-    stats.operating -= 1;
+        back = fate.goes_back();
+        lock(&stats).moves.push(fate);
+        if back.is_none() {
+            break;
+        }
+        fate = Fate::of(drawn, true);
+    }
+    lock(&stats).operating -= 1;
 }
 
-async fn carry_out<E: Environment>(
+/// The left half of a split that the operator has asked for, as SHARD.md §5 says that the split
+/// leaves it.
+// PROPOSED(D-253)
+struct LeftHalf {
+    /// The parent's descriptor with the split's key for its end and the next generation. A split
+    /// changes neither the range's id nor its voters. The range's leader is asked whether this
+    /// holds before anything moves ([`MoveDriver::begin`]).
+    descriptor: RangeDescriptor,
+    /// How long the operator asks for it before it reads meta again, as after any other refusal.
+    until: Instant,
+}
+
+/// Asks for a split of the range that has the key `looked`, or of the next one that has enough
+/// keys, at the key that `pick` names among those that leave [`MIN_KEYS`] on each side. It leaves a
+/// key of the left half in `looked` and says what the left half will be.
+///
+/// The leader compacts its log after a few entries more, and the node that comes gets a checkpoint
+/// from before the split only until then. So the operator does first what takes time and does not
+/// need the split: it registers the node that comes, which the parent's voters tell it. The split
+/// is asked by a process of its own, the driver's asker, so every check of a split's asker holds
+/// it too, and the move begins beside it.
+// PROPOSED(D-253)
+async fn split_first<E: Environment>(
+    env: &E,
+    i: u64,
+    driver: &mut MoveDriver<E>,
+    (drawn, pick): (&Move, u64),
+    (until, heal): (Instant, Instant),
+    looked: &mut u64,
+    stats: &Driver,
+) -> io::Result<Option<LeftHalf>> {
+    let least = usize::try_from(MIN_KEYS).expect("small");
+    let mut registered = None;
+    // How many keys are in the ranges that were passed over.
+    let mut passed = 0;
+    let (descriptor, held) = loop {
+        if env.clock().now() + BEGINNING + MOVE_BOUND > until {
+            return Ok(None);
+        }
+        let Some(descriptor) = driver.range_for_key(key(*looked)).await? else {
+            env.clock().sleep(LOOKS).await;
+            continue;
+        };
+        let held: Vec<u64> = (0..KEYS)
+            .filter(|&i| descriptor.contains(&user_key(&key(i))))
+            .collect();
+        if held.len() < 2 * least {
+            passed += held.len() as u64;
+            if passed >= KEYS {
+                *looked = drawn.key;
+                return Ok(None);
+            }
+            *looked = (held.last().unwrap_or(looked) + 1) % KEYS;
+            continue;
+        }
+        let Some((_, to)) = resolved(drawn, None, &descriptor) else {
+            return Ok(None);
+        };
+        if to.0 <= BOOTSTRAP || registered == Some(to) {
+            break (descriptor, held);
+        }
+        if driver.register_node(to, server_addr(to.0)).await? {
+            registered = Some(to);
+        } else {
+            env.clock().sleep(LOOKS).await;
+        }
+    };
+    let cuts = &held[least..=held.len() - least];
+    let cut = cuts[usize::try_from(pick).expect("small") % cuts.len()];
+    *looked = held[0];
+    {
+        let mut stats = lock(stats);
+        stats.splits_asked += 1;
+        stats.outstanding += 1;
+    }
+    let asker = split_admin(
+        env.clone(),
+        MOVE_SPLIT + i,
+        descriptor.voters[0].0,
+        descriptor.range.get(),
+        descriptor.generation,
+        key(cut),
+        stats.clone(),
+        Duration::ZERO,
+        heal,
+    );
+    env.spawn("move-split", asker);
+    Ok(Some(LeftHalf {
+        until: env.clock().now() + SPLIT_WITHIN,
+        descriptor: RangeDescriptor {
+            end: user_key(&key(cut)),
+            generation: descriptor.generation + 1,
+            ..descriptor
+        },
+    }))
+}
+
+/// The connection of drawn move `i`'s operator.
+async fn bound<E: Environment>(
     env: &E,
     i: u64,
     variants: RangeVariants,
-    until: Instant,
-    fate: &mut Fate,
-) -> io::Result<Last> {
+) -> io::Result<MoveDriver<E>> {
     let roots = (1..=BOOTSTRAP)
         .map(|id| (ServerId(id), server_addr(id)))
         .collect();
-    let mut driver = MoveDriver::bind(
+    let driver = MoveDriver::bind(
         env.clone(),
         admin_addr(MOVE_ADMIN + i),
         OPERATOR | (i + 1),
         roots,
         ANSWER,
     )
-    .await?
-    .with_variants(variants);
-    let mut looked = fate.drawn.key;
-    let mut registered = false;
+    .await?;
+    Ok(driver.with_variants(variants))
+}
+
+/// Makes the move of `fate`: the drawn one, or the second of a [`Kind::Back`], which `back` names
+/// by the draw of the voter that goes and the node that comes. `looked` is a key of the range, and
+/// `left` is that range once a split that was asked for has taken effect. The node that comes to
+/// `left` is registered already.
+async fn carry_out<E: Environment>(
+    env: &E,
+    driver: &mut MoveDriver<E>,
+    until: Instant,
+    stats: &Driver,
+    looked: &mut u64,
+    fate: &mut Fate,
+    (back, mut left): (Option<(u64, u64)>, Option<LeftHalf>),
+) -> io::Result<Last> {
+    let mut registered = left.is_some();
     loop {
         if env.clock().now() + BEGINNING + MOVE_BOUND > until {
             return Ok(Last::OutOfTime);
         }
-        let Some(descriptor) = driver.range_for_key(key(looked)).await? else {
+        left = left.filter(|left| env.clock().now() < left.until);
+        let read = match &left {
+            Some(left) => Some(left.descriptor.clone()),
+            None => driver.range_for_key(key(*looked)).await?,
+        };
+        let Some(descriptor) = read else {
             env.clock().sleep(LOOKS).await;
             continue;
         };
         let (from, to) = match fate.what {
             Some((_, from, to)) => (ServerId(from), ServerId(to)),
             None => {
-                let Some((from, to)) = resolved(&fate.drawn, &descriptor) else {
+                // The leader said that the first move is done, and meta may not have it yet.
+                if back.is_some_and(|(_, gone)| descriptor.voters.contains(&ServerId(gone))) {
+                    env.clock().sleep(LOOKS).await;
+                    continue;
+                }
+                let Some((from, to)) = resolved(&fate.drawn, back, &descriptor) else {
                     return Ok(Last::Ineligible);
                 };
                 // The first of the clients' keys in the span is the left half's whatever splits
                 // the range, so this reads the same range again.
-                looked = (0..KEYS)
+                *looked = (0..KEYS)
                     .find(|&i| descriptor.contains(&user_key(&key(i))))
-                    .unwrap_or(looked);
+                    .unwrap_or(*looked);
                 fate.what = Some((descriptor.range.get(), from.0, to.0));
                 (from, to)
             }
@@ -234,6 +498,8 @@ async fn carry_out<E: Environment>(
         }
         let refusal = match driver.begin(&descriptor, from, to, PATIENCE).await? {
             MoveStart::Started(mut attempt) => {
+                left = None;
+                lock(stats).sent_to.get_or_insert(attempt.leader());
                 fate.attempts.push(Attempt {
                     began: env.clock().now(),
                     ended: None,
@@ -262,7 +528,10 @@ async fn carry_out<E: Environment>(
             MoveStart::Unavailable => "unavailable",
         };
         *fate.refused.entry(refusal).or_default() += 1;
-        env.clock().sleep(LOOKS).await;
+        // The split has not taken effect yet, and the reads of the next try are the pause.
+        if left.is_none() || refusal != "changed" {
+            env.clock().sleep(LOOKS).await;
+        }
     }
 }
 
@@ -399,14 +668,21 @@ pub(super) fn unended(report: &Report) -> Result<Vec<Unended>, String> {
     // An operator that is still at work has said nothing, and its move is open or never began.
     let said = |fate: &&Fate| !matches!(fate.last, Last::Open | Last::OutOfTime);
     let ended = report.driver.moves.iter().filter(said).count();
-    let idle = (report.schedule.moves.len()).saturating_sub(ended + open.len());
+    // A range that goes back has a second move to make once the first is done.
+    let seconds = (report.driver.moves.iter()).filter(|fate| fate.goes_back().is_some());
+    let asked = report.schedule.moves.len() + seconds.count();
+    let idle = asked.saturating_sub(ended + open.len());
     reasons.extend(std::iter::repeat_n(Unended::OutOfTime, idle));
     Ok(reasons)
 }
 
-/// The voter that goes and the node that comes, of the range that `descriptor` says.
-fn resolved(drawn: &Move, descriptor: &RangeDescriptor) -> Option<(ServerId, ServerId)> {
-    let Kind::Replace = drawn.kind;
+/// The voter that goes and the node that comes, of the range that `descriptor` says. A second move
+/// has them from `back`.
+fn resolved(
+    drawn: &Move,
+    back: Option<(u64, u64)>,
+    descriptor: &RangeDescriptor,
+) -> Option<(ServerId, ServerId)> {
     let coming: Vec<ServerId> = (1..=NODES)
         .map(ServerId)
         .filter(|id| !descriptor.voters.contains(id))
@@ -415,7 +691,10 @@ fn resolved(drawn: &Move, descriptor: &RangeDescriptor) -> Option<(ServerId, Ser
         let at = usize::try_from(pick).ok()?.checked_rem(ids.len())?;
         Some(ids[at])
     };
-    Some((of(&descriptor.voters, drawn.from)?, of(&coming, drawn.to)?))
+    match back {
+        Some((pick, gone)) => Some((of(&descriptor.voters, pick)?, ServerId(gone))),
+        None => Some((of(&descriptor.voters, drawn.from)?, of(&coming, drawn.to)?)),
+    }
 }
 
 /// A range's first descriptor, as far as the trace has it: what any replica stated of it at the
@@ -819,11 +1098,8 @@ mod tests {
             to: 0,
         };
         let fate = |last| Fate {
-            drawn,
-            what: None,
-            attempts: Vec::new(),
-            refused: BTreeMap::new(),
             last,
+            ..Fate::of(drawn, false)
         };
         let healed = Instant::from_nanos(1_000_000_000);
         let back = |ms, node| {
@@ -897,6 +1173,18 @@ mod tests {
         // One that is still at work when the run is over has said nothing at all.
         report.driver.moves.clear();
         assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::OutOfTime]));
+        // A range that goes back has a second move to make, and only once the first is done.
+        let mut first = fate(Last::Abandoned);
+        first.drawn.kind = Kind::Back(0);
+        first.what = Some((2, 3, 4));
+        report.driver.moves = vec![first.clone()];
+        assert_eq!(report.moves_without_an_end(), Ok(Vec::new()));
+        first.last = Last::DoneLate;
+        report.driver.moves = vec![first.clone()];
+        assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::OutOfTime]));
+        first.back = true;
+        report.driver.moves.push(first);
+        assert_eq!(report.moves_without_an_end(), Ok(Vec::new()));
     }
 
     /// Of three voters two hold no replica, and nobody is elected (#220). The move has no end for
