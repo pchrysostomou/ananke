@@ -406,24 +406,47 @@ fn how_the_right_range_stands_can_refuse_a_request() {
     }
 }
 
-/// An operator whose request finds no leader of R hears it after the coordinator's wait, and one whose
-/// node has lost its office is forgotten with it.
+/// An operator's request has a bound of its own. A node whose coordinators wait for less gives an attempt up
+/// after that wait, and goes on with the search that the request began. One that waits longer keeps the
+/// request as long. A request whose node has lost its office is forgotten with it.
 #[test]
-fn a_request_ends_with_the_wait_or_the_office() {
-    let led = led(3);
+fn a_request_outlives_a_short_wait_and_ends_with_the_office() {
     let request = Command::RequestMerge { right: RIGHT.get() };
-    asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
-    for _ in 0..2 {
-        led.tick();
-        assert!(led.host.answers.is_empty());
-    }
-    led.tick();
-    let (_, bytes) = led.host.answers.remove_first(|_| true).expect("an answer");
-    let answer = RangedResponse::decode(bytes).expect("it decodes");
-    let own = Reply::RangeMismatch {
-        descriptors: vec![led.left.encode()],
+    let look = Command::Lookup {
+        key: Bytes::from_static(b"kz"),
     };
-    assert_eq!((answer.response.seq, answer.response.reply), (1, own));
+    let abort = MergeAbort {
+        right: RIGHT.get(),
+        begun: 9,
+    };
+    let abort = Entry::Abort(abort).command();
+    for (wait, lives) in [(25, 100), (130, 130)] {
+        let mut led = led(wait);
+        asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
+        led.merges(9);
+        let mut given_up = None;
+        for tick in 1..lives {
+            led.tick();
+            assert!(led.host.answers.is_empty(), "tick {tick}, a wait of {wait}");
+            let looks = led.sent(10 * tick);
+            let looks = looks.iter().filter(|sent| sent.3 == look).count();
+            assert_eq!(looks, usize::from(tick % 10 == 1), "one in each deadline");
+            if let Some((_, command)) = led.proposal() {
+                assert_eq!(command, abort);
+                given_up.get_or_insert(tick);
+            }
+        }
+        assert_eq!(given_up, (wait < lives).then_some(1 + wait));
+        led.tick();
+        let (_, bytes) = led.host.answers.remove_first(|_| true).expect("an answer");
+        let answer = RangedResponse::decode(bytes).expect("it decodes");
+        let own = Reply::RangeMismatch {
+            descriptors: vec![led.left.encode()],
+        };
+        assert_eq!((answer.response.seq, answer.response.reply), (1, own));
+        assert!(lock(&led.host.merges.state).requests.is_empty());
+    }
+    let led = led(WAIT);
     asked_of(&led.host, &led.core, led.left.range, 2, request);
     for asked in lock(&led.host.merges.state).requests.values_mut() {
         asked.term -= 1;

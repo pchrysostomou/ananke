@@ -70,6 +70,12 @@ const NO_ATTEMPT: Index = 0;
 /// completed waits for its bound, and is given up then.
 const COMPLETES: bool = false;
 
+/// How many ticks an operator's request lives, or longer where a coordinator of the node waits longer. The
+/// `merge` task has to find meta's leader for it and then R's. It asks one server after the other, each
+/// for the shortest election timeout, which is ten ticks. In the simulator that took up to six of these
+/// steps, and here are ten.
+const REQUEST_LIVES: u64 = 100;
+
 /// What a node knows of the merges that it carries out. The tick and the `merge` task share it.
 pub(in crate::server) struct Merges {
     /// Where this node hears the answers to what it asks of its own ranges.
@@ -718,12 +724,13 @@ impl<E: Environment> ServerHost<E> {
         }
     }
 
-    /// The operators whose requests have waited as long as a coordinator does hear how L stands. They ask
-    /// again if they still want it.
+    /// The operators whose requests have lived for as long as [`REQUEST_LIVES`] says hear how L stands. They
+    /// ask again if they still want it.
     fn give_up_requests(&self, state: &mut State) {
-        let (now, wait) = (state.now, self.merges.wait.map_or(0, NonZeroU64::get));
+        let wait = self.merges.wait.map_or(0, NonZeroU64::get);
+        let (now, lives) = (state.now, wait.max(REQUEST_LIVES));
         state.requests.retain(|&(range, client, seq), asked| {
-            let waits = now.saturating_sub(asked.since) < wait;
+            let waits = now.saturating_sub(asked.since) < lives;
             if !waits {
                 let own = lock(&self.descriptors)
                     .get(&range)

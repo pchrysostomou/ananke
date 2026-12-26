@@ -217,7 +217,8 @@ pub struct ServerConfig {
     /// attempt up (SHARD.md §6, Q24; D-191). There is no default, since a wrong one would be invisible.
     /// A node that is given none refuses every request to merge, and gives up at once an attempt that
     /// it finds. A longer wait keeps the right range frozen longer where one of its replicas cannot
-    /// come. Safety does not rest on it.
+    /// come. Safety does not rest on it. An operator's request has a bound of its own, so a short wait
+    /// refuses none.
     // D-NNN
     pub merge_wait: Option<NonZeroU64>,
     /// The node's known-buggy variants (the round's and the wire's).
