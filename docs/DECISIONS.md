@@ -48070,27 +48070,29 @@ that broken node, and these counts do not show it. The correct node had none on 
 ### What the directed runs show
 
 A directed run builds one case on purpose, and its seed varies the times. `sim/split/placeholder.rs` builds the case of the first table
-above. What follows held on all of 1,000 seeds:
+above. What follows held on all of 1,000 seeds, and the test's bounds on
+[10,000](https://github.com/pchrysostomou/ananke/actions/runs/51962991990) too:
 
 - **#220 itself.** R's leader loses its store, another voter is behind the split, and the one that is left has R. It leads R 149 ms after
 the loss at the median and 206 ms at most, with a placeholder's vote. A client's first write to R is answered after 574 ms at the median and
-766 ms at most. The test asserts 500 ms and 1,500 ms. Under `PlaceholderNeverVotes` R has no leader in the eight seconds that the run goes on.
+766 ms at most. On the 10,000 seeds the longest are 208 ms and 806 ms. The test asserts 500 ms and 1,500 ms. Under `PlaceholderNeverVotes` R
+has no leader in the eight seconds that the run goes on.
 - **A vote that is lost.** Two candidates ask one placeholder in one term, with a restart of its node between them, or the split's apply.
 The correct node votes for the first alone. Under `PlaceholderVoteNotDurable` and `ReplicaForgetsPromise` two servers lead R in one term.
 Under the second one, on 8 of the 1,000 seeds, the first of the two led before the crash. On seed 83 node 1 led term 2 by the vote of node 2's
 placeholder, node 2's own split forgot that vote, and node 2 stood in term 2 again. The test counts the leaders of the whole run.
 
-**A leader's office while its followers have no replica.** A leader gives up its office when it has not heard from a majority of the
-voters in a window of one minimum election timeout, 100 ms here. A follower without a replica counts for that only in a window in which
-it acknowledged a chunk of its snapshot (D-049). Before the first chunk the leader can lose its office, and the next office begins the
-stream anew. So on 602 of the 1,000 seeds R had more than one leader, and 3 at most.
+**A leader's office while its followers have no replica.** A leader gives up its office when it has not heard from a majority of the voters
+in a window of one minimum election timeout, 100 ms here. A follower without a replica counts for that only in a window in which it
+acknowledged a chunk of its snapshot (D-049). Before the first chunk the leader can lose its office, and the next office begins the stream
+anew. So on 602 of the 1,000 seeds R had more than one leader, and 3 at most, as on the 10,000.
 
-**The length of the stream adds no office.** The same run with 64 KiB in R, in chunks of 128 bytes, streams R's snapshot for 4.5 to
-5.2 s, which is more than 44 windows. Over 1,000 seeds no office began inside the stream that gave R its second replica, and every seed
-answered a write, after 5.2 s at the median and 6.0 s at most. R had one office before that on 412 seeds, two on 547, three on 38 and
-four on 3. The test asserts that no office begins inside that stream, and six offices at most. Where an acknowledged chunk keeps no
-office (`RefusedNeverCounts`) R had 25 to 30, and no second replica and no answer on any seed
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51950653285)).
+**The length of the stream adds no office.** The same run with 64 KiB in R, in chunks of 128 bytes, streams R's snapshot for 4.5 to 5.2 s,
+which is more than 44 windows. Over 1,000 seeds no office began inside the stream that gave R its second replica, and every seed answered a
+write, after 5.2 s at the median and 6.0 s at most. R had one office before that on 412 seeds, two on 547, three on 38 and four on 3. On the
+10,000 seeds it had five at most, and a write was answered after 6.1 s at most. The test asserts that no office begins inside that stream,
+and six offices at most. Where an acknowledged chunk keeps no office (`RefusedNeverCounts`) R had 25 to 30, and no second replica and no
+answer on any seed ([run](https://github.com/pchrysostomou/ananke/actions/runs/51950653285)).
 
 **What comes before the first chunk does add offices.** The leader takes its snapshot and opens the stream. The take goes on when the
 office ends, and the next office streams what it wrote. But a stream has the leader's term in its identity, so each office opens it
