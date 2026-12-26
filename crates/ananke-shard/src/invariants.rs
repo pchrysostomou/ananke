@@ -5583,6 +5583,41 @@ mod tests {
         assert!(why.contains("took only at index 15"), "{why}");
     }
 
+    /// A value traced later is asked of a statement made at its very index.
+    // D-NNN
+    #[test]
+    fn a_statement_at_the_very_index_of_a_later_value_is_judged_by_it() {
+        let mut checker = Checker::new(true);
+        checker.extend(&before_a_split());
+        checker.push(&recovered(2, 2, 9));
+        checker.push(&stated(2, 2, 9, b"a", b"z", 1));
+        assert!(checker.verdict().is_ok(), "{:?}", checker.verdict());
+        checker.extend(&split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6));
+        let why = checker.verdict().unwrap_err();
+        assert!(why.contains("restated at index 9 "), "{why}");
+    }
+
+    /// A statement that had no value under it when it was made, and is ahead of the first one that
+    /// lands there, waits for its generation as any other does.
+    // D-NNN
+    #[test]
+    fn a_statement_ahead_of_the_first_value_under_it_waits_for_its_generation() {
+        let mut descriptors = Descriptors::default();
+        let mut push = |records: &[TraceRecord]| {
+            for record in records {
+                descriptors.push(record);
+            }
+            descriptors.verdict()
+        };
+        assert_eq!(push(&before_a_split()), Ok(()));
+        let made = [recovered(2, 6, 12), stated(2, 6, 12, b"m", b"t", 3)];
+        assert_eq!(push(&made), Ok(()));
+        let lands = split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6);
+        assert_eq!(push(&lands), Ok(()));
+        let why = push(&split_records(1, 6, 15, 2, b"t", b"m", b"z", 2, 7)).unwrap_err();
+        assert!(why.contains("took only at index 15"), "{why}");
+    }
+
     #[test]
     fn an_install_that_changes_an_initialised_replica_is_a_statement_at_its_last_index() {
         let mut checker = Checker::new(true);
