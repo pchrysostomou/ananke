@@ -1517,7 +1517,12 @@ The checks run where RAFT.md §2's do: the folds in one incremental checker, fed
 records since its last look every ten slices of fifty milliseconds and stopping the run
 at its first violation, and re-run over the whole trace at the end (D-046); the rest in
 `sim/` at the end. Checks 1 to 4 live in `ananke-raft`, over a generic group key, and
-checks 7 to 25 in `ananke-shard` (Q40). RAFT.md §2's checks carry over
+checks 7 to 25 in `ananke-shard` (Q40). A record of one range costs a fold as much in a
+run of 1 000 ranges as in one of ten. Three kinds cost more, by the number of their node's
+ranges: a crash, a refusal, and a start's `RangesRestated`. So does a record while an
+overlap waits for the record that parts it (D-224). The folds keep their state in maps that
+count each lookup and each entry of a walk, and `sim/tests/steps.rs` holds the counts, on
+runs that it writes (D-NNN). RAFT.md §2's checks carry over
 with their state keyed by range first:
 
 1. **Election safety**, from a map of (range, term) to server. Today the key is the term
@@ -3466,6 +3471,9 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
   Phase 2's network faults with every crash restarted, passes the checks above, without the
   timer check (Q39), on every seed of every tier that runs it, and the balance check on every
   one of them that is scheduled uniformly, as every check about time is asked (§8, D-242).
+  The folds can read such a run: a written one of 1 000 ranges takes both layers 0.2 s and
+  took them 2.6 s. What `sim/raft.rs` asks once at the end still walks the whole trace for
+  each range (D-NNN).
   The common rule's every tier does not apply to it. Its tiers are set by its measured
   cost within D-040's budget (Q30): it runs in CI, as D-011 requires of an exit criterion
   (DECISIONS.md:173-174), on the seed count its cost allows there, and at the gate, the

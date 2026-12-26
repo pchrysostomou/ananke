@@ -47292,4 +47292,131 @@ the sweep, and belongs to the harder moves that are to come there.
 
 ---
 
+## D-NNN — What a record costs the checks no longer grows with the number of ranges (`crates/ananke-raft/src/invariants.rs`, `crates/ananke-raft/src/steps.rs`, `crates/ananke-shard/src/invariants.rs`; SHARD.md §8, §12; D-046, D-208 point 8; decided 2026-12-26)
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**In short.** The database cuts its keys into *ranges*, and several nodes hold a copy of each range, a *replica*. The
+tests run whole clusters in a simulator and then judge the *trace* of a run, the list of everything that its nodes
+said they did. Each check is a *fold*: it reads the records one after the other and keeps what it needs to know. Some
+folds walked over every replica of every range at each record. With four ranges nobody notices. With the thousand
+ranges that Stage E ends with, a run would spend its time in the checks. They now look only at the range that a record
+is about. No check says anything else than before, in any word.
+
+**What a check may cost.** A lookup in a fold's memory is one *step*, and so is each entry that a walk hands out. The
+dearest record of a kind takes as many steps in a run of 1,000 ranges as in one of ten. Three kinds are about all
+ranges of one node, and may cost as much more as there are more ranges: a crash, the refusal of a store that has lost
+something, and the record in which a node that starts names its ranges. A node writes each once for a start.
+
+**What was slow** (steps of the dearest record of a kind, at 10, 100 and 1,000 ranges; both columns on the same written
+runs, [51945235314](https://github.com/pchrysostomou/ananke/actions/runs/51945235314))
+
+| checks of | record | before | now |
+| --- | --- | --- | --- |
+| Raft | an append | 143, 1,223, 12,023 | 37 at each |
+| Raft | a commit | 1,282, 11,002, 108,202 | 248 at each |
+| Raft | a snapshot taken | 60, 600, 6,000 | 7 at each |
+| Raft | a snapshot installed | 65, 605, 6,005 | 11 at each |
+| Raft | a replica made | 67, 607, 6,007 | 12 at each |
+| the ranges | a descriptor, which says what keys a range holds | 222, 1,662, 16,062 | 143 at each |
+| the ranges | a replica made | 163, 1,063, 10,063 | 155 at each |
+| the ranges | a replica removed | 75, 435, 4,035 | 41 at each |
+| the ranges | a split | 100, 820, 8,020 | 27 at each |
+| the ranges | an apply | 120, 840, 8,040 | 46 at each |
+| the ranges | the switch to an installed snapshot | 44, 404, 4,004 | 8 at each |
+| the ranges | a start names its ranges | 585, 23,715, 2,037,015 | 416, 4,016, 40,016 |
+
+**What was mended.** The numbers are those of the checks in SHARD.md §8. The last column names a test that turns red
+when the mend is broken. *The lists* are records written by hand, each about a place where a check now looks at less
+than everything, with the words that it must say (two tests in `sim/tests/steps.rs`, `..._miss_nothing_where_they_look_at_little`).
+
+| check | what it walked | what it keeps or asks now | test |
+| --- | --- | --- | --- |
+| Raft: which servers show an entry | the logs of all ranges, at each append, committed entry and snapshot | the range's own part of the map (`replicas_of`) | the lists |
+| Raft: a new leader holds what was committed | the leader's whole log, at each commit | how far that log has been put down (`put_down`); an append at or below takes the mark back | the lists |
+| Raft: a log that is cut | every entry of it | the entries that go | the lists |
+| 19, the ranges cover all keys | the spans of all ranges, at each descriptor, and at each record while a gap waited | the spans in order (`placed`), and where a gap begins (`bare`) | the lists |
+| 8, no two spans of a node overlap | all spans of the node | the spans in the order of their starts (`Spans`) | the lists |
+| 8, what a node owes after a split | all splits | what it owes and lacks (`absent`), and the open waits (`open_waits`) | the lists |
+| 8, starts before a split was known | every start of every node, at each split | the starts that stated the parent past the split (`stated_to`) or had lost its right half (`lost_in`) | `the_right_halfs_clause_fails_exactly_where_a_start_lost_a_right_half` |
+| 7, one descriptor for a range and index | all statements of the range, at each new one and each new value | a new statement alone; for a value, those that it lies under and those that waited for its generation (`touched`) | `of_two_statements_that_a_value_makes_wrong_the_first_traced_is_named` |
+| 18, a new range's id comes from a granted block | all blocks | the last block that starts at the id or before, for no two share an id | the lists |
+| a move ends in time; a replica comes back as a new one | all replicas, at each one made or removed | the one replica; the range's own leaders | `the_time_stands_still_while_too_few_can_vote`, `election_uses_the_configuration_in_force_and_each_collection_closes_old_admissions` |
+| the load is even (D-242) | the leader of every range, at each change | what each node leads, kept by the node (`leads`) | `the_check_agrees_with_the_second_reading_on_any_records` |
+
+**What was compared.** The folds as they were stood beside the new ones until this was proved, and are not in the tree
+now. Both read every record, and all verdicts were compared after each one, word for word. No word differs:
+
+- on the raft, node, sharded and membership sweeps, 200 seeds of the correct system, and 50 of each of 37 broken
+  cores, 63 broken nodes and 37 broken ranges ([51937859211](https://github.com/pchrysostomou/ananke/actions/runs/51937859211));
+- after the last mend, on every variant once more: 7,050 runs of the sharded sweep with 991 verdicts that name a fault, and
+  4,100 runs that move a replica with 746 ([51945255897](https://github.com/pchrysostomou/ananke/actions/runs/51945255897));
+- on written runs with 0, 1 and 7 starts of a node, and 200,000 short runs drawn at random, of which 128,444 break check
+  7 (51945235314); for the balance check, on 7,138 written runs, 2,592 of them wrong
+  ([51947349862](https://github.com/pchrysostomou/ananke/actions/runs/51947349862));
+- with D-245 joined, see there.
+
+The new folds were broken in 39 ways, each once, and each has turned a test red: 7 in the Raft checks
+([51930325066](https://github.com/pchrysostomou/ananke/actions/runs/51930325066)), 13 in checks 8, 18 and 19 (51937859211), 6 in the starts and the
+gaps ([51943332465](https://github.com/pchrysostomou/ananke/actions/runs/51943332465)), 5 in check 7, 2 in the balance check, 3 in what D-245 added,
+and 3 where one replica is looked up ([51956113747](https://github.com/pchrysostomou/ananke/actions/runs/51956113747)). No test saw two of check 7's at first. Two were written for them, and see them
+([51946491815](https://github.com/pchrysostomou/ananke/actions/runs/51946491815)). Three of the 39 put an old walk back; the tests of the cost name them. One more
+break changes no word: a removed replica that stays among the held ones, for the removed ones are asked first.
+
+**D-245 came in meanwhile.** By it a leader gives up a change of voters whose new server is silent, and check 13 remembers
+whom a leader gave up. Changed by hand: that memory (`dropped`, `answered`) now stands in the counting maps. An answer of a server
+costs two or three look-ups. In the written runs that move a replica each range now gives a change up first. The folds as
+they are in D-245 were compared with the new ones again:
+
+- on 200,000 short runs drawn at random, of which 198,452 break check 13, and on runs with silent servers
+  ([51954983943](https://github.com/pchrysostomou/ananke/actions/runs/51954983943));
+- on the sweeps with silent servers, the sharded sweep and the runs that move a replica, on every variant: still going when this
+  was written ([51955485105](https://github.com/pchrysostomou/ananke/actions/runs/51955485105)).
+
+The costs stay those of the table. Three breaks turned the right test red; for one of them no test had stood before, and
+`what_a_leader_gave_up_in_an_older_term_is_forgotten_in_a_later_one` was written ([51954969795](https://github.com/pchrysostomou/ananke/actions/runs/51954969795)).
+
+**What holds the cost.** The folds keep their state in the maps of `ananke_raft::steps`, which count, and give out no map
+that does not. `sim/tests/steps.rs` writes legal runs in which ranges split, start again and move, and compares the
+steps at 10, 100 and 1,000 ranges, after 1, 100 and 1,000 starts of a node, and in logs of 10, 100 and 1,000 entries.
+Its nine tests have their rows in the shard list. Each ran alone at 1,000 seeds beside the reference test, on two machines:
+0.1 to 0.3 CPU seconds, the same at any number of seeds ([51950503690](https://github.com/pchrysostomou/ananke/actions/runs/51950503690)).
+
+**What still walks, and why it stays.**
+
+- The three records about a whole node. At 1,000 ranges a crash takes 7,000 steps in the Raft checks and 12,010 in those
+  of the ranges (8,009 before), a refusal 51,667 and 42,006, a start 40,016. The start writes several records for each range anyway.
+- The first commit of a new leader asks a majority of every entry under it, once for each leader.
+- While two spans overlap and the check waits for the record that parts them (D-224), a change of a span asks all. A
+  record that finds an overlap, or a gap behind an applied range command, asks the statements of every range once.
+- The readers in `sim/raft.rs` (`Report::ranges`, the timer check, the majority rule) walk the whole trace once for each range.
+  They were not measured here: the piece on the cost of a long run (L4) measures them first.
+- D-244's folds of a merge are asked by no checker yet. By reading, three places walk there: a merge asks every freeze
+  that was lifted, a lifted freeze asks every merge, and both go over all freezes. Whoever has the checker ask them mends that.
+
+**What is not measured.** A merge, a re-seed, a blocked link and a partition stand in none of the written runs. Lists of
+what waits for a later record are not counted (`waiting` in checks 8, 9, 10 and 18, the open moves, the excuses); no run
+has shown a long one. A lookup counts as one step whatever the size of its map.
+
+**By the clock** (medians in milliseconds; both trees by turns on one machine, each twice, before D-245 came in,
+[51951289133](https://github.com/pchrysostomou/ananke/actions/runs/51951289133))
+
+| run | records | runs behind a median | Raft, before | now | the ranges, before | now |
+| --- | --- | --- | --- | --- | --- | --- |
+| the sharded sweep, 7 ranges on average | 127,166 | 200 | 7.8, 7.9 | 7.7, 7.7 | 10.6, 10.7 | 11.4, 11.6 |
+| written, 6 ranges | 1,015 | 200 | 0.32, 0.32 | 0.32, 0.32 | 0.44, 0.44 | 0.56, 0.57 |
+| written, 100 ranges | 16,807 | 10 | 21.2, 21.3 | 7.4, 7.5 | 15.7, 15.8 | 11.5, 11.9 |
+| written, 1,000 ranges | 168,007 | 3 | 1,640, 1,642 | 82, 83 | 921, 929 | 140, 149 |
+
+With few ranges the checks of the ranges got slower: from 10.6 to 11.5 ms, in a run that takes 270 ms with its watch. Four whole
+tests at 1,000 seeds take as long as before (seconds, twice each): the sharded sweep 144.4, 146.9 and now 144.8, 147.0; the
+node under the Raft sweep's arms 211.5, 201.2 and 212.4, 208.3; the membership runs 83.4, 84.7 and 83.1, 85.4; the server
+59.9, 59.2 and 59.0, 57.9. The simulator has run no cluster of 100 or 1,000 ranges: those two rows are written runs.
+
+**What was not chosen.** A time limit in a test: a clock says something else on every machine. A map for each range
+in place of one map with the range first in its key: it touches every fold, and the tree finds a range's part in a logarithm.
+
+---
+
 _Next entry: D-246. Add one before implementing anything not covered above._
