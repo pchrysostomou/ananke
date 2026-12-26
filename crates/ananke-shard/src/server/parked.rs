@@ -47,7 +47,7 @@ fn takes_in(entry: &Entry) -> Option<RangeId> {
     let Payload::Command(bytes) = &entry.payload else {
         return None;
     };
-    if !Command::is_merge(bytes) {
+    if !Command::encodes_merge(bytes) {
         return None;
     }
     let Ok(Command::Merge { right, .. }) = Command::decode(bytes.clone()) else {

@@ -596,7 +596,7 @@ impl Command {
     /// decodes nothing.
     // D-NNN: a node looks for a merge in every entry that it hands to its state machine.
     #[must_use]
-    pub fn is_merge(encoded: &[u8]) -> bool {
+    pub fn encodes_merge(encoded: &[u8]) -> bool {
         encoded.first() == Some(&18)
     }
 
