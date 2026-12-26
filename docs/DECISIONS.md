@@ -46708,4 +46708,113 @@ equivalence test lists the check against `RebalancerIgnoresLeaders`, which was m
 
 ---
 
+## D-NNN — A placeholder votes where its engine has never held the range (SHARD.md §5, §8, §10, §12, Q22; #220; amends D-033's exception in D-109, D-113 §6 and D-142; decided under the owner's delegation)
+
+**What was wrong.** A split of range P makes a right half R with P's three voters. Each node makes its replica of R when its
+own replica of P applies the split. A node that was behind may never apply it: P's leader sends it a snapshot from after the
+split, and that has P's left half alone. Such a node has nothing of R but a *placeholder*, a note in memory that somebody sent it
+a message of R. A placeholder voted for nobody (Q22, D-109). A node that lost its store votes for nobody either (D-035). So:
+
+| node | has of R | votes |
+|---|---|---|
+| 3 | a replica | yes |
+| 1 | had one and lost its store | no |
+| 2 | a placeholder; P's snapshot took it past the split | no |
+
+Nobody is ever elected, though one store was lost. No key of R is served again, and only a leader of R could give node 2 its
+replica (#220). It takes no lost store at all where both other nodes were taken past the split. That was 43 of the 46 ranges
+that #220 counted in ten thousand seeds.
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. **Who votes.** A placeholder answers a request for a vote as a Raft server with an empty log does, if its node's engine has
+   never held the range. It is silent, as before, where a re-seed built the engine (D-035), where the node has a mark of the
+   range, so that it held a replica and deleted it (D-211), and while a replica of the range is on the node or being made there.
+2. **The promise.** The term and the vote are on the disk, under the range's own prefix, before the answer leaves. A node votes
+   once in a term, over a restart too.
+3. **The promise goes on.** Whatever makes a replica on that node, the apply of the split or an install, reads the promise. The
+   replica starts in the later one of the promise's term and its own, with the vote where the term is the promise's. From the
+   reading to the write the placeholder is silent. If no replica comes of it, the placeholder votes again.
+4. **Everything else stays.** A placeholder acknowledges nothing, confirms no read, promises no lease and never stands. It
+   answers an append as a refused server does.
+5. **A record with nothing beside it.** A start that finds a term and a vote of a range, and nothing else of it, has found a
+   promise. That is no replica and no damage. The record stays when the range ends. Range ids are never given twice (Q17), so
+   nobody asks for it again. A replica's removal takes it away with the rest of the range's state, and the mark goes on with the
+   replica's own term and vote.
+
+`Past::may_vote` and `Promise` (`crates/ananke-shard/src/promise.rs`) are points 1 to 3 as functions.
+
+### Why it is right
+
+Let e be an entry of R that is committed in term t, and c a candidate that is elected in a later term.
+
+1. **e is on a majority without the placeholder.** Its node H has acknowledged nothing of R: not now, since a placeholder does
+   not, and not earlier, since its engine has never held R.
+2. **c has a majority of votes.** Two majorities of one configuration share a server X. X acknowledged e, so X is not H. X voted
+   for c. It did so after it had e, or it would have been in c's later term and refused e. So it compared c's log with one that
+   holds e, and c has e. H's vote says nothing of c's log and need not: X has judged it.
+3. **A joint configuration** asks for a majority in each of its two voter sets, for a commit and for a vote. There is such an X
+   in the set that both sides counted by, and Raft's proof of the change of voters needs no more of a voter than 1 and 2.
+4. **When H gets its replica,** it is in the promise's term or a later one. So it refuses appends of a term that it has voted
+   past, and what it acknowledges from then on comes after its vote, as at any server. What an install itself acknowledges was
+   committed before.
+5. **When H loses its store,** the promise is lost with it. The new engine is one that a re-seed built. Its placeholder is
+   silent, and says in its answers that a store was lost, so R's leader puts a fence behind the loss before it counts the node
+   (D-212). That mark was there already, for a replica that the lost engine may have had.
+6. **A lease** rests on promises of a majority to elect nobody else. A placeholder makes none, so it is not in that majority, and
+   a new leader needs the vote of somebody who is.
+
+**The model** (`crates/ananke-shard/src/promise/model.rs`) runs these functions with Raft's other rules in every order that its
+bounds allow: nodes that lag, restart and are
+made a replica slowly; one store lost, or two; a change of one voter for a fourth node, with a store lost or without. Two settings
+are searched whole. The other five stop at 700,000 states, which is every order of fewer than 14 to 21 steps. It asks in every state for one leader a term, for every committed entry on every later leader, and for a
+voter that can be elected where at most one store is lost. No order breaks the rule. Without any one of the rules above, and
+without the fence, it finds an order that does:
+
+| without | what goes wrong | steps |
+|---|---|---|
+| the vote | nobody can be elected; no store is lost, or one | 2 |
+| the silence on a rebuilt engine | two leaders in one term | 8 |
+| the silence after the node has left the range | two leaders in one term | 19 |
+| the silence while a replica is made | two leaders in one term | 8 |
+| the promise on the disk | two leaders in one term | 9 |
+| the promise at the split's apply | two leaders in one term | 8 |
+| the promise at an install | two leaders in one term | 11 |
+| the refusal to acknowledge | a leader lacks a committed entry | 10 |
+| the fence of D-212 | a leader lacks a committed entry | 11 |
+
+The run is [51930886555](https://github.com/pchrysostomou/ananke/actions/runs/51930886555).
+
+### Where it is not what was asked
+
+The ruling's text also has a placeholder silent where *a part of the range* is on the node: a range that R has split into, which
+came there first (D-214). The rule leaves that out, for three reasons. A node that got such a range from its leader's stream has
+never held R, so 1 and 2 above hold for it. The placeholder could not ask, since it knows R's id and not its span. And with it the
+wedge is back: R splits once more, the new range reaches node 2 before R does, node 1 loses its store, and nobody can lead R. The
+model finds that order in nine steps, and no harm without the clause.
+
+### What it does not mend
+
+**The first copy of a right half can be the only one.** Until R has committed an entry of its own, nothing says that a second node has R. P's
+snapshot from after the split takes R's keys away on a node that never applied the split, and does not bring them. If that has
+happened to two nodes and the third one loses its store, R is gone, with writes that P had acknowledged. No vote can mend that,
+and nothing did before. What changes is how long it can last: R now has its leader at once, and the leader brings the others
+their copies. The model has the order in three steps (`Found::gone`).
+
+**Two impaired voters** (#44). With two stores lost, or with one node on a rebuilt engine from before R and one store lost, one
+voter is left that may vote, as before.
+
+### Not chosen
+
+- *A voter's vote in memory.* A restart between two candidates of one term gives two votes.
+- *Bringing node 2 its replica without a leader of R.* A replica that is not told by a leader what is committed cannot give a state
+  that anybody may install.
+- *Votes of a rebuilt engine for ranges that are younger than the loss.* The node cannot tell which those are.
+- *A core for each placeholder.* It would write a term for every append that it hears, and hold a log for nothing.
+
+---
+
 _Next entry: D-243. Add one before implementing anything not covered above._
