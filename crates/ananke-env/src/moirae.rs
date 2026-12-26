@@ -42,6 +42,7 @@
 //! | `RaftReadsOutstanding`                     | `log` `ananke.raft.reads-outstanding`           |
 //! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
+//! | `RaftHandOver` / `RaftHandOverEnded` | `log` `ananke.raft.hand-over` / `.hand-over-ended` |
 //! | `RaftConfig` / `RaftSnapshot`            | `log` `ananke.raft.config` / `.snapshot`      |
 //! | `RaftCompacted` / `RaftReseeded` / `RaftSnapshotResumed` / `RaftAdopted` | `log` `ananke.raft.compacted` / `.reseeded` / `.snapshot-resumed` / `.adopted` |
 //! | `RaftProgressReset`                      | `log` `ananke.raft.progress-reset`            |
@@ -56,7 +57,10 @@
 //! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
 //! | `RaftSnapshotSlotPassed`                 | `log` `ananke.raft.snapshot-slot-passed`      |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
+//! | `RaftChangeGivenUp`                      | `log` `ananke.raft.change-given-up`           |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
+//! | `RangePromised`                         | `log` `ananke.range.promised`                 |
+//! | `RaftAnswerBeyondLog`                   | `log` `ananke.raft.answer-beyond-log`         |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
@@ -379,6 +383,7 @@ fn convert(
     let path_data =
         |path: &std::path::Path| Json::obj(vec![("path", Json::str(&path.display().to_string()))]);
     match &record.event {
+        TraceEvent::Probe { .. } => log("ananke.probe", None),
         TraceEvent::TaskSpawned { task, name } => log(
             "ananke.task.spawned",
             Some(Json::obj(vec![
@@ -1053,6 +1058,22 @@ fn convert(
                 ("to", int(*to)),
             ])),
         ),
+        TraceEvent::RaftHandOver { server, range, to } => log(
+            "ananke.raft.hand-over",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+            ])),
+        ),
+        TraceEvent::RaftHandOverEnded { server, range, to } => log(
+            "ananke.raft.hand-over-ended",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+            ])),
+        ),
         TraceEvent::RaftQuorumLost {
             server,
             range,
@@ -1517,6 +1538,25 @@ fn convert(
                 ("matched", int(*matched)),
             ])),
         ),
+        // D-251
+        TraceEvent::RaftAnswerBeyondLog {
+            server,
+            range,
+            term,
+            follower,
+            matched,
+            last,
+        } => log(
+            "ananke.raft.answer-beyond-log",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("follower", int(*follower)),
+                ("matched", int(*matched)),
+                ("last", int(*last)),
+            ])),
+        ),
         TraceEvent::RaftLearnerRound {
             range,
             learner,
@@ -1546,6 +1586,20 @@ fn convert(
                 ("range", int(*range)),
                 ("voters", ids(voters)),
                 ("applied", int(*applied)),
+                ("term", int(*term)),
+            ])),
+        ),
+        TraceEvent::RaftChangeGivenUp {
+            range,
+            voters,
+            silent,
+            term,
+        } => log(
+            "ananke.raft.change-given-up",
+            Some(Json::obj(vec![
+                ("range", int(*range)),
+                ("voters", ids(voters)),
+                ("silent", int(*silent)),
                 ("term", int(*term)),
             ])),
         ),
@@ -1653,6 +1707,12 @@ fn convert(
             "ananke.range.replica-created",
             Some(Json::obj(vec![("range", int(*range))])),
         ),
+        // D-251
+        TraceEvent::RangePromised { range, term, vote } => {
+            let mut fields = vec![("range", int(*range)), ("term", int(*term))];
+            fields.extend(vote.map(|vote| ("vote", int(vote))));
+            log("ananke.range.promised", Some(Json::obj(fields)))
+        }
         // D-180
         TraceEvent::PlaceholderRefusalReturned {
             server,
