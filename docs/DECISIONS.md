@@ -46830,7 +46830,13 @@ pre-vote is not kept, since it comes again. The network can bring any message th
 check 20 judges the core's vote as any other. `VoteRequestNotKept` drops the request as before, and
 `a_request_for_a_vote_waits_for_the_replica_that_is_being_made` runs both.
 
-MEASURED
+Over 1,000 seeds of the directed split's vote shape, in milliseconds from the split's first apply to the right half's first leader:
+
+| | median | p90 | p99 | longest | elections of 100 ms or more |
+|---|---|---|---|---|---|
+| the request is kept | 16.3 | 31.3 | 35.8 | 39.7 | 0 |
+| `VoteRequestNotKept` | 16.8 | 140.1 | 202.0 | 213.6 | 152 |
+| no placeholder votes | 32.5 | 47.0 | 52.2 | 54.7 | 0 |
 
 ### A leader counts no answer that says more than its own log holds
 

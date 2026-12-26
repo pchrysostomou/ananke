@@ -8033,8 +8033,7 @@ mod tests {
                     // and in the table before the store is open and the core on its way.
                     let hold = switching.enter_to_make(&env, R9, span).await;
                     ask(asks.held).await;
-                    let (term, vote) =
-                        switching.hard_state(R9, (1, None), RangeVariants::correct());
+                    let (term, vote) = switching.hard_state(R9, (1, None), variants);
                     let (prefix, mut batch) = (KeyPrefix::group(R9.get()), WriteBatch::new());
                     ananke_raft::store::promise_into(&prefix, term, vote, &mut batch);
                     anchor.engine().write(batch, true).await.expect("written");
@@ -8165,6 +8164,14 @@ mod tests {
                 assert_eq!(run(variants, asks), (votes, left), "{case}, {variants:?}");
             }
         }
+        // It is the promise in the core's start that refuses that second candidate.
+        let forgets = RangeVariants::of(&[RangeVariant::ReplicaForgetsPromise]);
+        let asks = Asks {
+            placeholder: &[(2, 2)],
+            held: &[(2, 3)],
+            ..nobody
+        };
+        assert_eq!(run(forgets, asks).0, [(2, 2, true), (2, 3, true)]);
     }
 
     /// An install that finds a replica on its store keeps the word that the store's loss is
