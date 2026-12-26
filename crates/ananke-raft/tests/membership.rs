@@ -117,10 +117,21 @@ impl Group {
                 )
             })
             .collect();
+        // A server's start states which store it runs on, and check 13 knows a store by that.
+        // D-237
+        let starts = members.iter().map(|&(id, _)| TraceEvent::RaftRecovered {
+            server: id,
+            range: config.range,
+            term: 0,
+            applied: 0,
+            last_index: 0,
+            incarnation: 1,
+            state: RecoveredAs::Neither,
+        });
         Self {
             cores,
             inbox: Vec::new(),
-            events: Vec::new(),
+            events: starts.collect(),
             incarnations: BTreeMap::new(),
             ready: Vec::new(),
             now: 0,
@@ -1143,17 +1154,6 @@ fn adding(learners: &[u64], config: &RaftConfig) -> (Group, Index) {
     let mut members = vec![(1, voters), (2, voters), (3, voters)];
     members.extend(learners.iter().map(|id| (*id, &[][..])));
     let mut group = Group::with_config(&members, config);
-    // A node's start states which store it has.
-    let starts = learners.iter().map(|id| TraceEvent::RaftRecovered {
-        server: *id,
-        range: config.range,
-        term: 0,
-        applied: 0,
-        last_index: 0,
-        incarnation: 1,
-        state: RecoveredAs::Neither,
-    });
-    group.events.extend(starts);
     group.elect(s(1));
     group.settle();
     group.apply_committed(s(1));

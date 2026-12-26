@@ -1305,6 +1305,22 @@ pub enum TraceEvent {
         /// The leader's term.
         term: u64,
     },
+    /// A leader gave up a change that it had accepted and not proposed yet, because a server
+    /// that the change was to add had been silent for ten maximum election timeouts
+    /// (RAFT.md §1, thesis §4.2.1). The change is over: no joint entry follows for it, and
+    /// the leader takes another change. The configuration in force is what it was. The leader
+    /// is the record's node.
+    // D-245: a change whose new server is silent is given up.
+    RaftChangeGivenUp {
+        /// The range.
+        range: u64,
+        /// The voters that the change asked for.
+        voters: Vec<u64>,
+        /// The server that was silent, the first in order where several were.
+        silent: u64,
+        /// The leader's term.
+        term: u64,
+    },
     /// A replica of a range was initialised (SHARD.md §8): at bootstrap, at a
     /// split's apply, or at an install on a node that held no initialised replica
     /// of the range.
@@ -1613,6 +1629,29 @@ pub enum TraceEvent {
         to: u64,
         /// Which of the three this record is.
         phase: RebalancePhase,
+    },
+    /// A node's rebalancer took or lost its office, which is the lead of range 0 (SHARD.md §7,
+    /// Q29). The rebalancer traces it when it learns of it. So a node that has lost range 0 and
+    /// has not heard of the later term yet has traced no end.
+    // D-NNN
+    RebalancerOffice {
+        /// The term in which the node leads range 0, or led it.
+        term: u64,
+        /// Whether the office began here. `false` is its end.
+        began: bool,
+    },
+    /// The rebalancer decided on a hand-over and asks the range's leader for it (SHARD.md §7,
+    /// Q42). It says nothing of whether the leader hands over.
+    // D-NNN
+    LeaderTransferDecided {
+        /// The range.
+        range: u64,
+        /// The node that leads it.
+        from: u64,
+        /// The voter that is to lead it.
+        to: u64,
+        /// The term of range 0 in which the one who decided leads.
+        term: u64,
     },
     /// A replica of range 0 applied an operator's `AddNode` (SHARD.md §8).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
