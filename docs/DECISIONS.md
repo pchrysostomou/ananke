@@ -48450,18 +48450,24 @@ system show that nothing changed for what it does today.
   have the gap that D-224 names across two ranges. That was read in the code and not tried.
 - **The bound on a freeze.** The checker keeps the freezes (`Checker::merges`), and no run asks the bound yet. M5
   measures it (Q39).
+- **The state that a split found waits for no configuration.** No list holds that. The configurations below the split
+  were known when this wait began, so it can matter only where the trace shows one of them for the first time later.
+  That was read in the code.
 
 ### What it costs
 
 Checks 7 and 9 take three steps more for an apply and one or two for a descriptor. The folds of D-244 walked over all
 merges, unfreezes and freezes. They look one up now. The cost tests in sim/tests/steps.rs count the steps: a record
-costs the same at a thousand ranges as at ten, also in a run with merges that goes to the whole checker.
+costs the same at a thousand ranges as at ten, also in a run with merges that goes to the whole checker. Three of those
+tests are new and have their rows in the shard list. Each ran alone at 1,000 seeds beside the reference test, on two
+machines ([run](https://github.com/pchrysostomou/ananke/actions/runs/51973385242)): 1.4 to 2.7 CPU seconds of a night.
 
 ### The runs
 
 | What | Run |
 |---|---|
-| The library tests of ananke-shard on the last code, 680 green, and three breaks of choice 3 | [51966430078](https://github.com/pchrysostomou/ananke/actions/runs/51966430078) |
+| The library tests of ananke-shard on the last code, 737 green, and six breaks: points of the reviews taken back, and laxer ends of check 9 | [51972449373](https://github.com/pchrysostomou/ananke/actions/runs/51972449373), [51973364872](https://github.com/pchrysostomou/ananke/actions/runs/51973364872) |
+| The same before the two reviews, 680 green, and three breaks of choice 3 | [51966430078](https://github.com/pchrysostomou/ananke/actions/runs/51966430078) |
 | The library tests of ananke-shard, ananke-env and ananke-sim after the two halves of this work were joined | [51964027466](https://github.com/pchrysostomou/ananke/actions/runs/51964027466) |
 | Breaks of checks 7 and 9 (14) | [51951350000](https://github.com/pchrysostomou/ananke/actions/runs/51951350000), [51952087520](https://github.com/pchrysostomou/ananke/actions/runs/51952087520) |
 | Breaks of check 18 (15), and of the end of a run in it (6) | [51952852648](https://github.com/pchrysostomou/ananke/actions/runs/51952852648), [51953344559](https://github.com/pchrysostomou/ananke/actions/runs/51953344559); [51954306004](https://github.com/pchrysostomou/ananke/actions/runs/51954306004), [51955391588](https://github.com/pchrysostomou/ananke/actions/runs/51955391588) |
@@ -48472,11 +48478,12 @@ costs the same at a thousand ranges as at ten, also in a run with merges that go
 | The same at 200 seeds for checks 8, 14 and 23 and the timer check: 83,222 runs, 27,797 with a red one, and no word differs | [51962240870](https://github.com/pchrysostomou/ananke/actions/runs/51962240870), [51964807618](https://github.com/pchrysostomou/ananke/actions/runs/51964807618), [51963140598](https://github.com/pchrysostomou/ananke/actions/runs/51963140598) |
 | The correct system at 1,000 seeds: the sharded system, the node, and the node's membership and ranges | [51967178930](https://github.com/pchrysostomou/ananke/actions/runs/51967178930) |
 
-Every break is caught by the test that has to name it. Four of these pages are red all the same. In 51954306004 and
-51955391588 one list of the library was wrong itself. The breaks that only this list caught ran again, in 51955391588
-and 51956072140. In 51964658224 a list asked for the words that a violation had before choice 3, and 51966430078 has
-it green. In 51961726303 one case named a second list that cannot see its break. The first list caught it, and
-51961968035 has the case with the right name.
+Every break is caught by the test that has to name it. Five of these pages are red all the same. In 51972449373 one
+break did not build, and 51973364872 has it. A test of another decision ran along there, whose pinned seed was still to
+be found again on this tree. In 51954306004 and 51955391588 one list of the library was wrong itself. The breaks that
+only this list caught ran again, in 51955391588 and 51956072140. In 51964658224 a list asked for the words that a
+violation had before choice 3, and 51966430078 has it green. In 51961726303 one case named a second list that cannot see
+its break. The first list caught it, and 51961968035 has the case with the right name.
 
 ### SHARD.md
 

@@ -361,7 +361,7 @@
 17	raft	0.2	seed_119_which_pinned_the_refusal_that_is_not_durable_before_the_layout_refuses_nothing	4
 17	shard	0.2	seed_368_a_grant_whose_answer_has_not_landed_still_refuses_a_split	5
 17	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 18: 9279.9 cpu s
+# shard 18: 9282.6 cpu s
 18	raft	2662.1	a_leader_that_trusts_the_clock_is_caught_and_the_guard_revokes	4
 18	raft	2048.5	a_leader_that_ignores_incarnations_never_forgets	4
 18	split	1562.6	every_seed_of_the_vote_shape_waits_for_the_crashed_node_where_no_placeholder_votes	1
@@ -375,11 +375,12 @@
 18	collection	71.1	a_replica_comes_back_in_the_last_term_of_the_one_before_it	1
 18	collection	39.9	a_request_after_a_collection_is_refused_as_by_a_node_with_no_replica	2
 18	raft	27.8	a_server_that_sends_before_it_persists_is_caught	2
+18	steps	2.7	a_record_of_a_merge_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten	4
 18	node	0.6	seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_its_live_sibling	5
 18	shard	0.5	seed_73_a_write_that_heard_nothing_is_asked_once_and_nothing_reads_a_value_applied_twice	4
 18	raft	0.2	seed_1885_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_an_isolation	1
 18	shard	0.2	seed_6773_a_keys_only_post_heal_write_truncated_by_an_election_is_read_as_a_wedge	5
-# shard 19: 9279.9 cpu s
+# shard 19: 9282.2 cpu s
 19	split	2594.0	a_placeholder_votes_once_in_a_term_over_a_restart_and_over_the_split	6
 19	raft	2082.1	a_server_whose_refusal_is_not_durable_is_caught	3
 19	raft	1595.1	a_server_that_installs_without_current_last_is_caught	1
@@ -394,6 +395,7 @@
 19	reseed	43.6	a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first	1
 19	node	23.3	the_range_layers_folds_agree_one_by_one_and_check_19_trips_under_split_leaves_gap	5
 19	reseed	4.9	a_node_whose_tasks_stay_on_the_refused_directory_is_caught	1
+19	steps	2.3	a_record_of_a_merge_given_up_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten	4
 19	engine	0.3	same_seed_gives_byte_identical_trace	1
 19	raft	0.2	seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time	6
 19	shard	0.2	seed_8934_a_placeholders_answer_overtaken_by_the_new_stores_begins_the_tracking_afresh	5
@@ -425,7 +427,7 @@
 21	collection	63.5	a_leader_refuses_the_collector_of_a_node_it_is_adding_back	4
 21	collection	45.4	a_change_that_outlives_its_move_keeps_the_replica_of_node_4	5
 21	reseed	30.3	a_node_leading_a_right_half_after_its_reseed_takes_and_sweeps_where_it_runs	5
-# shard 22: 9279.9 cpu s
+# shard 22: 9281.3 cpu s
 22	node	2450.9	a_server_that_counts_one_majority_in_joint_consensus_is_caught_on_the_node	6
 22	silent	2276.2	a_server_that_is_slow_is_never_given_up	2
 22	ranges	1398.5	an_install_keeps_the_keys_whose_deletes_wait_on_its_node	1
@@ -440,6 +442,7 @@
 22	node	36.8	a_follower_that_truncates_on_every_append_is_caught_on_the_node	4
 22	reseed	18.7	a_node_that_serves_before_its_refused_mark_is_caught_by_the_order	4
 22	raft	6.6	the_nightlies_removed_catches_meet_the_sweeps_assertions	6
+22	steps	1.4	a_record_of_a_merge_costs_its_folds_the_same_at_a_thousand_ranges_as_at_ten	4
 22	shard	1.1	seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too	6
 22	node	0.7	seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tail	5
 22	shard	0.6	seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound	5
