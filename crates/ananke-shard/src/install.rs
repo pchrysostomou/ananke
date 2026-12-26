@@ -5892,6 +5892,7 @@ pub(crate) mod tests {
                 config: Configuration::of(&[ServerId(1), ServerId(2), FOLLOWER]),
             };
             lock(&task.applied).insert(R2, at);
+            lock(&task.placeholders).insert(R2);
 
             // What the merge's apply does, in its order.
             let hold = task.switching.try_enter(R2).expect("nobody has R");
@@ -5919,7 +5920,8 @@ pub(crate) mod tests {
             assert!(
                 !lock(&task.stores).contains_key(&R2)
                     && !lock(&task.descriptors).contains_key(&R2)
-                    && !lock(&task.applied).contains_key(&R2),
+                    && !lock(&task.applied).contains_key(&R2)
+                    && !lock(&task.placeholders).contains(&R2),
                 "a table still has R"
             );
 
