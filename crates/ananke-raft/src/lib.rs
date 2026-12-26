@@ -22,6 +22,30 @@
 //! paper's scenarios in `tests/` show each buggy core breaking its rule and the
 //! correct one holding, and the sweep must catch each under faults (CLAUDE.md).
 
+/// Trial only.
+#[allow(missing_docs)]
+pub mod trial {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    static KIND: AtomicU64 = AtomicU64::new(0);
+    static ARG: AtomicU64 = AtomicU64::new(0);
+    static ACTS: AtomicU64 = AtomicU64::new(0);
+    #[must_use]
+    pub fn plant() -> (u64, u64) {
+        (KIND.load(SeqCst), ARG.load(SeqCst))
+    }
+    pub fn set(kind: u64, arg: u64) {
+        KIND.store(kind, SeqCst);
+        ARG.store(arg, SeqCst);
+        ACTS.store(0, SeqCst);
+    }
+    pub fn act() {
+        ACTS.fetch_add(1, SeqCst);
+    }
+    #[must_use]
+    pub fn acts() -> u64 {
+        ACTS.load(SeqCst)
+    }
+}
 pub mod apply;
 pub mod client;
 pub mod core;
