@@ -12,7 +12,7 @@
 
 use std::io;
 
-use ananke_env::{ApplyEffect, Environment, TraceEvent};
+use ananke_env::{ApplyEffect, Environment, RangeState, TraceEvent};
 use ananke_raft::client::Reply;
 use ananke_raft::store::{KeyPrefix, PURPOSE_ABORTS, RaftStore};
 use ananke_raft::types::{Configuration, Index, Term};
@@ -22,21 +22,18 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{ServerApplier, ServerHost, lock, state_descriptor};
 use crate::descriptor::RangeDescriptor;
-use crate::merge::{self, AbortRecord, Entry, LookAt, Question, Rules, Standing};
+use crate::merge::{self, AbortRecord, Entry, LookAt, MergeEffect, Question, Rules, Standing};
 use crate::once::{self, Places};
 use crate::range::RangeId;
 
 #[cfg(test)]
 mod tests;
 
-/// The entry of a merge that `command` is, where it changes a range's state and nothing else.
-/// `Merge` is none of them, and neither are the operator's request and the read `MergeStatus`,
-/// which no log holds.
+/// The entry of a merge that `command` is. The operator's request and the read `MergeStatus` are
+/// none, and no log holds them.
+// D-NNN: `Merge` too.
 pub(super) fn state_entry(command: &Command) -> Option<Entry> {
-    match Entry::of(command) {
-        Ok(Some(Entry::Merge(_)) | None) | Err(_) => None,
-        Ok(entry) => entry,
-    }
+    Entry::of(command).ok().flatten()
 }
 
 /// The trace's word for a client's command that a replica refuses at its apply, where `own` is the
@@ -77,45 +74,48 @@ fn effect_of(
     at: &Configuration,
     entry: &Entry,
     index: Index,
-) -> Option<Effect> {
+) -> io::Result<Option<Effect>> {
     let range = held.range.get();
-    match entry {
-        Entry::Begin(begin) => Some(Effect {
-            descriptor: merge::begin(held, at, begin, index, Rules::ALL)?,
-            record: None,
-            deed: None,
+    let aborted = |right, begun, descriptor, record| Effect {
+        descriptor,
+        record: Some(record),
+        deed: Some(TraceEvent::RangeMergeAborted {
+            range,
+            right,
+            begun,
+            index,
         }),
-        Entry::Subsume(subsume) => {
-            let descriptor = merge::subsume(held, at, subsume, index, Rules::ALL)?;
-            let deed = TraceEvent::RangeSubsumed {
-                range,
-                into: subsume.into,
-                begun: subsume.begun,
-                index,
-                generation: descriptor.generation,
-                voters: at.voters.iter().map(|voter| voter.0).collect(),
-            };
-            Some(Effect {
+    };
+    let effect = match entry {
+        Entry::Begin(begin) => {
+            merge::begin(held, at, begin, index, Rules::ALL).map(|descriptor| Effect {
                 descriptor,
                 record: None,
-                deed: Some(deed),
+                deed: None,
             })
         }
-        Entry::Abort(abort) => {
-            let (descriptor, record) = merge::abort(held, abort)?;
-            Some(Effect {
-                descriptor,
-                record: Some(record),
-                deed: Some(TraceEvent::RangeMergeAborted {
+        Entry::Subsume(subsume) => {
+            let after = merge::subsume(held, at, subsume, index, Rules::ALL);
+            after.map(|descriptor| {
+                let deed = TraceEvent::RangeSubsumed {
                     range,
-                    right: abort.right,
-                    begun: abort.begun,
+                    into: subsume.into,
+                    begun: subsume.begun,
                     index,
-                }),
+                    generation: descriptor.generation,
+                    voters: at.voters.iter().map(|voter| voter.0).collect(),
+                };
+                Effect {
+                    descriptor,
+                    record: None,
+                    deed: Some(deed),
+                }
             })
         }
-        Entry::Unfreeze(unfreeze) => Some(Effect {
-            descriptor: merge::unfreeze(held, unfreeze)?,
+        Entry::Abort(abort) => merge::abort(held, abort)
+            .map(|(descriptor, record)| aborted(abort.right, abort.begun, descriptor, record)),
+        Entry::Unfreeze(unfreeze) => merge::unfreeze(held, unfreeze).map(|descriptor| Effect {
+            descriptor,
             record: None,
             deed: Some(TraceEvent::RangeUnfrozen {
                 range,
@@ -125,8 +125,27 @@ fn effect_of(
                 index,
             }),
         }),
-        Entry::Merge(_) => None,
-    }
+        Entry::Merge(entry) => match merge::merge(held, at, entry, Rules::ALL) {
+            MergeEffect::Nothing => None,
+            // The attempt that ends is the one of L's own state, whatever R the entry names.
+            MergeEffect::Aborts(descriptor, record) => match held.state {
+                RangeState::Merging { right, begun, .. } => {
+                    Some(aborted(right, begun, descriptor, record))
+                }
+                _ => None,
+            },
+            MergeEffect::Merges(_) => {
+                let right = entry.right.range.get();
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "range {range}: the merge at {index} takes in range {right}, which this node cannot do yet"
+                    ),
+                ));
+            }
+        },
+    };
+    Ok(effect)
 }
 
 impl<E: Environment> ServerHost<E> {
@@ -262,17 +281,22 @@ impl<E: Environment> ServerHost<E> {
 }
 
 impl<E: Environment> ServerApplier<E> {
-    /// Applies one of the four entries on this replica of `range`, at `index`. The rule decides by
+    /// Applies an entry of a merge on this replica of `range`, at `index`. The rule decides by
     /// what every replica of the range shares: the descriptor before the entry and the
     /// configuration at its index. The descriptor after it, and the record of an abort, go in one
     /// synced batch with the applied index, and are traced after that. An entry that comes too
     /// late, or a second time, applies as nothing. So does one in the log of a system range, which
     /// neither merges nor splits.
     ///
+    /// `Merge` applies as nothing where its attempt has ended, and as an abort where a check fails
+    /// that every replica of L makes alike. Where all pass, this is an error, before anything is
+    /// written: no node can take a range in yet, and none proposes the entry.
+    ///
     /// The caller holds the range against its install ([`hold`](Self::hold)), as for every entry.
     ///
     /// A replica that has no descriptor on disk starts from the one of configuration, as a split
     /// does (D-138).
+    // D-NNN: `Merge` too.
     pub(super) async fn change_state(
         &self,
         range: RangeId,
@@ -289,9 +313,10 @@ impl<E: Environment> ServerApplier<E> {
             .get(&range)
             .map(|applied| applied.config.clone())
             .unwrap_or_default();
-        let effect = held
-            .filter(|_| !range.is_system())
-            .and_then(|held| effect_of(&held, &at, entry, index));
+        let effect = match held.filter(|_| !range.is_system()) {
+            Some(held) => effect_of(&held, &at, entry, index)?,
+            None => None,
+        };
         let Some(Effect {
             descriptor,
             record,
