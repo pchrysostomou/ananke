@@ -5,7 +5,8 @@
 //! timeouts of silence and not a tick before; every answer that the leader takes starts the
 //! silence over, a chunk of a snapshot among them, and nothing else does; each new server has a
 //! silence of its own, and a voter in force has none; and what the leader does once it has given
-//! the change up. A leader that never gives one up is shown beside it.
+//! the change up. A leader that never gives one up is shown beside it. The last two tests run the
+//! rule beside those of D-250, on a hand-over and on the log that waits for a stream.
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::{
@@ -14,6 +15,7 @@ use ananke_raft::core::{
 use ananke_raft::invariants::{Checker, Traced};
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Index, Payload, ServerId};
+use bytes::Bytes;
 
 /// Ten maximum election timeouts of [`config`], in ticks.
 const BOUND: u64 = SILENT_TIMEOUTS * 20;
@@ -515,4 +517,91 @@ fn a_stream_ends_with_the_change_and_late_answers_do_nothing() {
         led.core.change_in_flight().is_some(),
         "a late answer ends no round"
     );
+}
+
+/// A silent server's change and a hand-over (D-250) stand side by side in one leader. Each ends
+/// by its own clock and leaves the other one as it is.
+#[test]
+fn a_change_and_a_hand_over_end_each_by_its_own_clock() {
+    let to = Some(ServerId(2));
+    let asked = |ticks| {
+        let mut led = Led::new(&[1, 2, 3], config(Variant::Correct));
+        assert!(led.change(&[1, 2, 4]));
+        led.ticks(ticks);
+        led.step(Input::Transfer(ServerId(2)));
+        assert_eq!(led.core.hands_over_to(), to);
+        led
+    };
+    // The change ends in the middle of the ten ticks that a hand-over lasts.
+    let mut led = asked(BOUND - 5);
+    led.ticks(4);
+    assert!(led.core.change_in_flight().is_some(), "too early");
+    led.ticks(1);
+    assert_eq!(led.given_up(), [(vec![1, 2, 4], 4)]);
+    assert_eq!(led.core.hands_over_to(), to, "the hand-over goes on");
+    assert!(!led.change(&[1, 2, 5]), "and takes no change");
+    led.ticks(4);
+    assert_eq!(led.core.hands_over_to(), to);
+    led.ticks(1);
+    assert_eq!(led.core.hands_over_to(), None);
+    assert!(led.change(&[1, 2, 5]), "both are over");
+    led.ends_at_the_bound("the next change");
+
+    // The hand-over comes and goes while the change waits, and is no word of the new server.
+    let mut led = asked(5);
+    led.ticks(10);
+    assert_eq!(led.core.hands_over_to(), None);
+    led.ticks(BOUND - 16);
+    assert!(led.core.change_in_flight().is_some(), "too early");
+    led.ticks(1);
+    assert_eq!(led.given_up(), [(vec![1, 2, 4], 4)]);
+}
+
+/// The log waits for a stream (D-250), and for the stream of a silent server no longer than its
+/// change lasts: the snapshot that was held back is asked for in the tick that gives the change
+/// up. A leader that never gives it up holds the snapshot back all the while.
+#[test]
+fn a_silent_server_holds_a_snapshot_back_no_longer_than_its_change() {
+    let fed = |variant| {
+        let small = RaftConfig {
+            snapshot_threshold: 4,
+            ..config(variant)
+        };
+        let mut led = Led::new(&[1, 2, 3], small);
+        let (index, term) = (led.core.commit(), led.core.term());
+        led.step(Input::SnapshotTaken { index, term });
+        assert!(led.change(&[1, 2, 4]));
+        let asks = Answer {
+            index: 0,
+            refused: true,
+            ..REFUSES
+        };
+        led.hears(4, asks);
+        let to = ServerId(4);
+        assert!(led.asked(&SnapshotAction::Install { to, index, term }));
+        // More than one threshold, for which a snapshot is due, and less than the four that a
+        // stream may keep.
+        for _ in 0..8 {
+            led.step(Input::Propose(Bytes::from("w")));
+            led.step(Input::Applied(led.core.commit()));
+        }
+        led.outputs.clear();
+        led
+    };
+    let mut led = fed(Variant::Correct);
+    led.ticks(BOUND - 1);
+    assert!(
+        !led.asked(&SnapshotAction::Take),
+        "the stream needs the log"
+    );
+    led.ticks(1);
+    assert_eq!(led.given_up(), [(vec![1, 2, 4], 4)]);
+    assert!(led.asked(&SnapshotAction::Take), "nothing needs it now");
+    let (index, term) = (led.core.applied(), led.core.term());
+    led.step(Input::SnapshotTaken { index, term });
+    assert_eq!(led.core.first_index(), index + 1, "and it is cut");
+
+    let mut led = fed(Variant::SilentServerHoldsTheChange);
+    led.ticks(3 * BOUND);
+    assert!(!led.asked(&SnapshotAction::Take));
 }

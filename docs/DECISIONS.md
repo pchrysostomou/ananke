@@ -47913,6 +47913,11 @@ second one, since its trace has a new event.
 `a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id`. Fourteen breaks, one for each part of the two rules, turn
 them red (runs 51930315935, 51931145545, 51931594893, 51960312695). A break of check 13 turns its directed run red (51937410675).
 
+Two tests run these rules beside D-245's in one leader (crates/ananke-raft/tests/silent.rs).
+`a_change_and_a_hand_over_end_each_by_its_own_clock` has the change of a silent server end while the leader hands over, and the other way
+round. `a_silent_server_holds_a_snapshot_back_no_longer_than_its_change` has the log cut in the end where a silent server was being fed.
+Four breaks turn them red ([run](https://github.com/pchrysostomou/ananke/actions/runs/51978385969)).
+
 The operator of the node's sweep now asks for a hand-over every 150 ms, until the server that it names has led once. `IdBlockResumed` needs a server
 that starts again and then does a second split, and the operator asks for that server right after its start. Asked once, the leader gave the hand-over up
 in most runs before the server had the whole log, and the shape was there on 5 of 100 seeds. A leader as found went on for as long as it led: 26 of
@@ -47935,6 +47940,10 @@ It judges the first 20 seeds on which one of the other two is elected in that ti
   range had an ordinary election. That is one of 13,000 hand-overs. The fence cannot just be left out: it is what lets the follower count again.
 - An operator that names another server again and again can hold writes back for as long as it does so. So can one that asks again for a server that
   can never lead, such as one on a store that was built anew: writes wait for 100 of every 150 ms until it stops.
+- **A stream that failed just before its change ended.** The snapshot task can report a failed stream right before it is told to end it
+  (D-245). If the same change is asked for again within those few steps, the report reaches the new stream. The log then keeps no room for
+  it, and the server may be fed once more. Nothing else follows, since what a leader knows of a server's log does not come from there.
+  This was read in the code and not run.
 
 ---
 
@@ -48249,8 +48258,10 @@ three together.
 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). Each of them is
 settled as in D-221 and D-236, with what it needs of these three:
 
-- **As it was found.** The old seed runs with the rules of the three decisions off, and the test asserts the
-  mechanism there as before.
+- **As it was found.** Where a pin lost its mechanism, the old seed also runs with the rules of the three
+  decisions off, and the test asserts the mechanism there as before. Seven tests of one group have no such run.
+  They assert what the server does as things stand, and where a mechanism left them, another pin holds it: seed
+  5909's pair for 132, seed 680 for 5909's index that is taken twice, and seed 4 for 5 and 10.
 - **As things stand.** The old seed runs with the rules on as well. Where it has lost the mechanism, the test
   says so, so that a later change which brings it back is seen.
 - **A new seed beside it.** The lowest of seeds 0 to 999 that shows the mechanism as things stand is pinned with
