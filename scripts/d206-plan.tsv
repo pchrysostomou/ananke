@@ -1,0 +1,6 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	shard	a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep	1000	100
+1	2	N	shard	every_seed_passes_on_the_correct_sharded_sweep	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	shard	a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep	1000	100
+2	2	N	shard	every_seed_passes_on_the_correct_sharded_sweep	1000	100
