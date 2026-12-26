@@ -1447,3 +1447,31 @@ fn an_install_from_below_the_split_is_hidden_by_no_other() {
         names(Fold::SplitLineage, &records, words);
     }
 }
+
+/// rm3a: node 3 applies an unfreeze, a crash cuts its record, and node 3 leads again and writes.
+#[test]
+fn rm3a_a_write_behind_an_unfreeze_that_only_a_start_states() {
+    let shown = |node: u64, index: u64, state: RangeState| {
+        let mut record = stated(node, 2, index, b"a", b"z", 1);
+        if let TraceEvent::RangeDescriptor { state: own, .. } = &mut record.event {
+            *own = state;
+        }
+        record
+    };
+    let mut records: Vec<_> = (1..=3).map(|node| created(node, 2, b"a", b"z", 1, &[1, 2, 3])).collect();
+    records.extend((1..=3).map(|node| restated(node, &[2])));
+    let frozen = RangeState::Subsumed { into: 4, begun: 10, index: 20 };
+    records.extend((1..=3).map(|node| shown(node, 20, frozen)));
+    records.extend([crashed(3), recovered(3, 2, 22), shown(3, 22, RangeState::Live), restated(3, &[2])]);
+    records.extend([leader(3, 2, 3, 22), applied(3, 2, 23, b"x", ApplyEffect::Applied)]);
+    let say = |what: &str, records: &[TraceRecord]| {
+        for (fold, verdict) in folded(records).verdicts() {
+            if let Err(words) = verdict {
+                eprintln!("RM3A {what}: {fold:?}: {words}");
+            }
+        }
+    };
+    say("before another node traces the unfreeze", &records);
+    records.extend([shown(1, 22, RangeState::Live), applied(1, 2, 23, b"x", ApplyEffect::Applied)]);
+    say("after it", &records);
+}
