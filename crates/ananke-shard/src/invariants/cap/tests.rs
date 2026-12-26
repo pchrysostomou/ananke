@@ -1,0 +1,209 @@
+//! The cap on moves, on traces written by hand. Node 1 is in office and may have one move at once,
+//! so a second one is a violation as long as the first counts.
+// PROPOSED(D-NNN)
+
+use std::time::Duration;
+
+use ananke_env::NodeId;
+
+use super::*;
+
+const FIRST: u64 = 5;
+const SECOND: u64 = 6;
+
+fn at(node: u64, event: TraceEvent) -> TraceRecord {
+    let now = Instant::ZERO + Duration::from_millis(1);
+    TraceRecord {
+        at: now,
+        decided: now,
+        node: Some(NodeId::new(u32::try_from(node).expect("small"))),
+        event,
+    }
+}
+
+fn office(began: bool) -> TraceRecord {
+    at(1, TraceEvent::RebalancerOffice { term: 3, began })
+}
+
+/// A move of `range` from node 1 to node 4, by the rebalancer on node 1.
+fn says(range: u64, phase: RebalancePhase) -> TraceRecord {
+    let (from, to) = (1, 4);
+    at(
+        1,
+        TraceEvent::RebalanceMove {
+            range,
+            from,
+            to,
+            phase,
+        },
+    )
+}
+
+fn accepted(leader: u64, term: u64) -> TraceRecord {
+    let (range, voters, applied) = (FIRST, vec![2, 3, 4], 9);
+    at(
+        leader,
+        TraceEvent::RaftChangeAccepted {
+            range,
+            voters,
+            applied,
+            term,
+        },
+    )
+}
+
+fn config(server: u64, joint: bool) -> TraceRecord {
+    let (old, new) = if joint {
+        (vec![1, 2, 3], vec![2, 3, 4])
+    } else {
+        (vec![2, 3, 4], vec![])
+    };
+    let (range, index, learners) = (FIRST, 10, vec![]);
+    at(
+        server,
+        TraceEvent::RaftConfig {
+            server,
+            range,
+            index,
+            old,
+            new,
+            joint,
+            learners,
+        },
+    )
+}
+
+fn leads(server: u64, term: u64) -> TraceRecord {
+    let (range, last_index) = (FIRST, 10);
+    at(
+        server,
+        TraceEvent::RaftLeader {
+            server,
+            range,
+            term,
+            last_index,
+        },
+    )
+}
+
+fn steps_down(server: u64) -> TraceRecord {
+    let (range, term, role) = (FIRST, 8, "follower");
+    at(
+        server,
+        TraceEvent::RaftTerm {
+            server,
+            range,
+            term,
+            role,
+            received: None,
+        },
+    )
+}
+
+fn given_up(leader: u64, term: u64) -> TraceRecord {
+    let (range, voters, silent) = (FIRST, vec![2, 3, 4], 4);
+    at(
+        leader,
+        TraceEvent::RaftChangeGivenUp {
+            range,
+            voters,
+            silent,
+            term,
+        },
+    )
+}
+
+/// Whether the second move may begin after the first one and `between`.
+fn free_after(between: Vec<TraceRecord>) -> bool {
+    let mut cap = Cap::new(1);
+    cap.extend(&[office(true), says(FIRST, RebalancePhase::Began)]);
+    cap.extend(&between);
+    assert_eq!(cap.verdict(), Ok(()), "one move is no violation");
+    cap.push(&says(SECOND, RebalancePhase::Began));
+    assert_eq!(cap.most(), if cap.verdict().is_ok() { 1 } else { 2 });
+    cap.verdict().is_ok()
+}
+
+#[test]
+fn a_move_that_no_leader_has_taken_counts_until_the_rebalancer_says_how_it_ended() {
+    assert!(!free_after(vec![]));
+    assert!(free_after(vec![says(FIRST, RebalancePhase::Abandoned)]));
+    assert!(free_after(vec![says(FIRST, RebalancePhase::Done)]));
+}
+
+#[test]
+fn an_abandoned_move_counts_while_its_change_is_under_way() {
+    let abandoned = || vec![accepted(2, 7), says(FIRST, RebalancePhase::Abandoned)];
+    let and = |more: Vec<TraceRecord>| free_after([abandoned(), more].concat());
+    assert!(!and(vec![]));
+    assert!(
+        !and(vec![config(2, true)]),
+        "the joint entry is not the last"
+    );
+    assert!(and(vec![config(2, true), config(3, false)]));
+    assert!(and(vec![given_up(2, 7)]));
+    assert!(
+        !and(vec![given_up(3, 7)]),
+        "that node does not lead the change"
+    );
+    assert!(!and(vec![given_up(2, 6)]), "that was an earlier term");
+}
+
+#[test]
+fn a_change_ends_with_its_leader_unless_the_joint_entry_is_in_a_log() {
+    let crash = || {
+        at(
+            2,
+            TraceEvent::NodeCrashed {
+                node: NodeId::new(2),
+            },
+        )
+    };
+    assert!(free_after(vec![accepted(2, 7), crash()]));
+    assert!(free_after(vec![accepted(2, 7), steps_down(2)]));
+    assert!(!free_after(vec![accepted(2, 7), steps_down(3)]));
+    let logged = || vec![accepted(2, 7), config(2, true)];
+    let and = |more: Vec<TraceRecord>| free_after([logged(), more].concat());
+    assert!(!and(vec![crash()]));
+    assert!(!and(vec![crash(), config(3, true), leads(3, 8)]));
+    assert!(!and(vec![
+        crash(),
+        config(3, true),
+        leads(3, 8),
+        accepted(3, 8)
+    ]));
+    assert!(
+        and(vec![crash(), leads(3, 8)]),
+        "node 3 never had the joint entry"
+    );
+}
+
+#[test]
+fn a_lost_change_counts_again_when_the_next_leader_takes_it() {
+    let lost = || vec![accepted(2, 7), steps_down(2)];
+    assert!(!free_after(
+        [lost(), vec![leads(3, 8), accepted(3, 8)]].concat()
+    ));
+    let ended = vec![says(FIRST, RebalancePhase::Abandoned), accepted(3, 8)];
+    assert!(free_after([lost(), ended].concat()), "nobody waits for it");
+}
+
+#[test]
+fn nothing_counts_for_a_move_after_its_last_configuration() {
+    let done = vec![accepted(2, 7), config(2, true), config(2, false)];
+    assert!(free_after(
+        [done, vec![accepted(2, 7), accepted(3, 8)]].concat()
+    ));
+}
+
+#[test]
+fn only_an_office_is_judged_and_its_moves_end_with_it() {
+    assert!(free_after(vec![office(false), office(true)]));
+    let mut cap = Cap::new(0);
+    cap.push(&says(FIRST, RebalancePhase::Began));
+    assert_eq!(
+        (cap.most(), cap.verdict()),
+        (0, Ok(())),
+        "an operator's move"
+    );
+}
