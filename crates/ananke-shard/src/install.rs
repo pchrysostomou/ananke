@@ -76,10 +76,12 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
+use crate::promise::Promise;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
+use crate::round::Unheld;
 use crate::server::lock;
-use crate::snapshot::{Identity, Install, Landing, Route, Snapshots, Started};
+use crate::snapshot::{Identity, Install, Landing, Moment, Route, Snapshots, Started};
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// What the node's `snapshot` task takes from its queue.
@@ -572,6 +574,15 @@ fn answered_in(snaps: &Queue<SnapJob>, range: RangeId, to: ServerId) -> bool {
     }) > 0
 }
 
+/// Whether a chunk of `range`'s stream from `from` waits in the `snapshot` task's queue: it has
+/// reached the node, and the task has been too busy to take it.
+// D-238: a slot whose stream stands still goes to one that asks.
+fn chunk_waits(snaps: &Queue<SnapJob>, range: RangeId, from: ServerId) -> bool {
+    snaps.count(|job| {
+        matches!(job, SnapJob::Chunk { range: of, from: sender, .. } if *of == range && *sender == from)
+    }) > 0
+}
+
 /// Whether the stream a refusal for overlap ended is streamed again from a fresh take,
 /// once its wait is over (SHARD.md §5, Q27): "from a fresh take if its checkpoint lies
 /// below the last split or merge its range applied, since only a newer snapshot can stop
@@ -826,10 +837,24 @@ struct Holds {
     until_switched: BTreeSet<RangeId>,
     // D-214, D-167, D-220
     spans: BTreeMap<RangeId, KeyRange<Bytes>>,
+    /// What the node has promised of the ranges that it holds nothing of yet, as the engine has
+    /// it (SHARD.md §5, Q22).
+    // D-NNN: a placeholder votes where its engine has never held the range.
+    promises: BTreeMap<RangeId, Promise>,
+    /// The request for a vote that came for a range while another held it, or while its new core
+    /// was on its way to the `raft` task. One a range, and none outlives what it waits for.
+    // D-NNN
+    asked: BTreeMap<RangeId, Unheld>,
+    /// The ranges that have a new replica here whose core the `raft` task does not have yet.
+    // D-NNN
+    made: BTreeSet<RangeId>,
 }
 
 impl SwitchOrSplit {
-    fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
+    /// Holds `range` if no one does. A placeholder's vote is given and written under this hold:
+    /// the `raft` task waits for nobody, so where another has the range it stays silent.
+    // D-NNN
+    pub(crate) fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
         lock(&self.state).held.insert(range).then(|| Inside {
             owner: Some(self.clone()),
             range,
@@ -919,6 +944,81 @@ impl SwitchOrSplit {
         }
     }
 
+    /// What the node has promised of `range`, of which it holds nothing (SHARD.md §5, Q22).
+    /// It stands still for whoever holds the range.
+    // D-NNN
+    pub(crate) fn promise(&self, range: RangeId) -> Promise {
+        let state = lock(&self.state);
+        state.promises.get(&range).copied().unwrap_or_default()
+    }
+
+    /// `promise` is on the disk. The start says so of what it found there, and a placeholder's
+    /// vote once it is written, under its hold.
+    // D-NNN
+    pub(crate) fn promised(&self, range: RangeId, promise: Promise) {
+        lock(&self.state).promises.insert(range, promise);
+    }
+
+    /// The term and the vote that a replica of `range` starts with, where whoever makes it, under
+    /// the hold of the range, would write `hard`: the later term, and the promise's own vote with
+    /// the promise's term ([`Promise::replica`]). `ReplicaForgetsPromise` writes `hard`.
+    // D-NNN
+    pub(crate) fn hard_state(
+        &self,
+        range: RangeId,
+        hard: (Term, Option<ServerId>),
+        variants: RangeVariants,
+    ) -> (Term, Option<ServerId>) {
+        if variants.contains(RangeVariant::ReplicaForgetsPromise) {
+            return hard;
+        }
+        let (term, vote) = self.promise(range).replica(hard.0);
+        if (term, vote) == (hard.0, None) {
+            hard
+        } else {
+            (term, vote)
+        }
+    }
+
+    /// The replica of `range` is made, and its own hard state holds the promise from here on.
+    // D-NNN
+    pub(crate) fn kept(&self, range: RangeId) {
+        let mut state = lock(&self.state);
+        state.promises.remove(&range);
+        state.made.insert(range);
+    }
+
+    /// Keeps `request`, which asks for a vote, while its range is held or its new core is on its
+    /// way. A server gives its vote to the first that asks in a term, so the one that is kept
+    /// goes only for one of a later term. The `raft` task has it from [`asked`](Self::asked). It
+    /// goes unanswered where the hold ends with no replica and no vote ([`Inside`]).
+    // D-NNN
+    pub(crate) fn keep(&self, request: Unheld) {
+        let term = |of: &Unheld| match of.message {
+            Message::RequestVote { term, .. } => term,
+            _ => 0,
+        };
+        let mut state = lock(&self.state);
+        let range = request.range;
+        let waits = state.held.contains(&range) || state.made.contains(&range);
+        let kept = state.asked.get(&range).map_or(0, term);
+        if waits && term(&request) > kept {
+            state.asked.insert(range, request);
+        }
+    }
+
+    /// The request that was kept for `range`, once.
+    // D-NNN
+    pub(crate) fn asked(&self, range: RangeId) -> Option<Unheld> {
+        lock(&self.state).asked.remove(&range)
+    }
+
+    /// The `raft` task has the core of `range`, and what comes for it from here on is the core's.
+    // D-NNN
+    pub(crate) fn taken(&self, range: RangeId) {
+        lock(&self.state).made.remove(&range);
+    }
+
     /// Whether anyone holds `range` now: what a directed test waits on.
     #[cfg(test)]
     pub(crate) fn holds(&self, range: RangeId) -> bool {
@@ -952,12 +1052,27 @@ impl Inside {
     }
 }
 
+impl Inside {
+    /// Lets go of the range once a placeholder's vote is written. The request that came meanwhile
+    /// stays, and the `raft` task asks for it as soon as it has the write's end.
+    // D-NNN
+    pub(crate) fn voted(mut self) {
+        if let Some(owner) = self.owner.take() {
+            lock(&owner.state).held.remove(&self.range);
+        }
+    }
+}
+
 impl Drop for Inside {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.take() {
             let mut state = lock(&owner.state);
             state.held.remove(&self.range);
             state.spans.remove(&self.range);
+            // D-NNN
+            if !state.made.contains(&self.range) {
+                state.asked.remove(&self.range);
+            }
         }
     }
 }
@@ -1305,7 +1420,11 @@ impl<E: Environment> Task<E> {
                 from,
                 repair,
                 held,
-            } => self.finish(range, from, *repair, held).await,
+            } => {
+                let began = self.env.clock().now();
+                self.finish(range, from, *repair, held).await;
+                self.installed_since(began);
+            }
             SnapJob::Taken { range, version } => self.sweep(range, version).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
@@ -1818,7 +1937,24 @@ impl<E: Environment> Task<E> {
         };
         let bytes = data.len();
         let begins = self.plan.begins(range, from);
-        let landing = self.plan.on_chunk(range, from, at, bytes, done);
+        let landing = {
+            // D-238: a slot whose stream stands still goes to one that asks.
+            let when = Moment {
+                now: self.env.clock().now(),
+                patience: self.slot_patience(),
+                waits: &|range, from| chunk_waits(&self.snaps, range, from),
+            };
+            self.plan.on_chunk(range, from, at, bytes, done, &when)
+        };
+        if let Some((passed, had)) = self.plan.passed_on() {
+            self.env.trace(TraceEvent::RaftSnapshotSlotPassed {
+                server: self.id.0,
+                range: passed.get(),
+                from: had.0,
+                by_range: range.get(),
+                by: from.0,
+            });
+        }
         // D-226: an assembly begins with the first byte of a file and in an empty directory.
         // What may lie there is of a stream that this task no longer holds: one from before the
         // node's restart, which the task forgets and the disk does not, one whose assembly was
@@ -1910,6 +2046,8 @@ impl<E: Environment> Task<E> {
                 let inbound = self.receiving.entry((range, from)).or_default();
                 advance(inbound, &file, offset, total, data.len());
                 let (want, at_offset) = wanted(inbound);
+                let held = holding(inbound);
+                self.plan.holds(range, from, held, self.env.clock().now());
                 let answer = snapshot::ack(held_term(), echoed, want, at_offset);
                 self.answer(range, asker, answer, incarnation()).await;
             }
@@ -1919,6 +2057,10 @@ impl<E: Environment> Task<E> {
                     .await
                     .is_err()
                 {
+                    // The planner took the stream for complete as its last chunk came. It is
+                    // not: nothing is installed, and the sender comes with its first byte.
+                    // D-238: a last chunk that could not be written completes nothing (#393).
+                    self.plan.not_begun(range, from);
                     return self
                         .start_over(range, asker, StartOver::Unusable, held_term(), echoed)
                         .await;
@@ -1927,7 +2069,9 @@ impl<E: Environment> Task<E> {
                     // No core to hold and no replica's state to repair: the install is
                     // made here (SHARD.md §5, Q22).
                     // D-109
-                    return self.install_placeholder(range, asker, *install).await;
+                    let began = self.env.clock().now();
+                    self.install_placeholder(range, asker, *install).await;
+                    return self.installed_since(began);
                 }
                 self.receiving.entry((range, from)).or_default().pending =
                     Some((install, asker.sender));
@@ -2703,7 +2847,11 @@ impl<E: Environment> Task<E> {
         let incarnation = self.range_variants.new_incarnation(&self.env, range.get());
         // The term and the vote go on from the replica that this node collected, if it did.
         // D-211
-        let (term, vote) = self.marks.hard_state(range, at.term, self.range_variants);
+        let hard = self.marks.hard_state(range, at.term, self.range_variants);
+        // Or from what its placeholder has promised here. The two never stand side by side, since
+        // a node that has left the range promises nothing of it.
+        // D-NNN
+        let (term, vote) = self.switching.hard_state(range, hard, self.range_variants);
         let repair = Repair {
             term,
             vote,
@@ -2769,6 +2917,8 @@ impl<E: Environment> Task<E> {
         // host's receipt check reads from here on.
         // D-109
         lock(&self.descriptors).insert(range, descriptor.clone());
+        // D-NNN
+        self.switching.kept(range);
         // A split that waited, of the range's parent or of a range before it, finds the range
         // here now (D-214).
         drop(inside);
@@ -3479,6 +3629,23 @@ impl<E: Environment> Task<E> {
     fn chunk_timeout(&self) -> Duration {
         Duration::from_nanos(self.config.tick_nanos * self.config.election_ticks.0 / 2)
     }
+
+    /// For how long a stream may get no further before its receive slot goes to another one
+    /// that asks and finds every slot taken: as long as a leader goes on with a chunk that
+    /// nobody answers, which is once and [`CHUNK_RESENDS`] times again, and as long once more.
+    /// That is for what the network adds, and for clocks that do not run alike.
+    // D-238: a slot whose stream stands still goes to one that asks.
+    fn slot_patience(&self) -> Duration {
+        self.chunk_timeout() * (CHUNK_RESENDS + 1) * 2
+    }
+
+    /// An install that began at `began` is over. The task took in no chunk meanwhile, so that
+    /// time counts against no stream.
+    // D-238: a slot whose stream stands still goes to one that asks.
+    fn installed_since(&mut self, began: ananke_env::Instant) {
+        let now = self.env.clock().now();
+        self.plan.held_up(now.duration_since(began));
+    }
 }
 
 /// Which staging directories a completed install clears: **its own assembly's, and no
@@ -3562,6 +3729,18 @@ fn advance(inbound: &mut Inbound, file: &Bytes, offset: u64, total: u64, len: us
     inbound.current = Some((file.clone(), at, total));
 }
 
+/// How many bytes of its snapshot an assembly holds: the files that are whole, and what is
+/// there of the one arriving now. That can be a whole one again, whose sender has begun anew.
+// D-238: a slot whose stream stands still goes to one that asks.
+fn holding(inbound: &Inbound) -> u64 {
+    let whole: u64 = inbound.done.values().sum();
+    let arriving = inbound
+        .current
+        .as_ref()
+        .filter(|(file, ..)| !inbound.done.contains_key(file));
+    whole + arriving.map_or(0, |(_, at, _)| *at)
+}
+
 /// What an assembly wants next: the file it is in the middle of, or the one it last
 /// completed, which is where a sender between files resumes.
 fn wanted(inbound: &Inbound) -> (Bytes, u64) {
@@ -3624,6 +3803,7 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::snapshot::ONCE;
 
     /// Two takes at one index, and a late message of the older one's stream.
     // D-226
@@ -3866,7 +4046,7 @@ pub(crate) mod tests {
                     continue;
                 }
                 let last = stream.chunks + 1 == CHUNKS;
-                let landing = plan.on_chunk(stream.range, LEADER, at, 16, last);
+                let landing = plan.on_chunk(stream.range, LEADER, at, 16, last, &ONCE);
                 let status = match landing {
                     Landing::Staged { .. } => SnapshotStatus::More,
                     Landing::Waiting { .. } => cap_status(variants),
@@ -4484,7 +4664,8 @@ pub(crate) mod tests {
         range: RangeId,
         at: Identity,
     ) -> PathBuf {
-        let Landing::Complete(install) = task.plan.on_chunk(range, FOLLOWER, at, 16, true) else {
+        let Landing::Complete(install) = task.plan.on_chunk(range, FOLLOWER, at, 16, true, &ONCE)
+        else {
             panic!("the stream completes");
         };
         let staged = install.source.clone();
@@ -5375,7 +5556,8 @@ pub(crate) mod tests {
                     last_term: 2,
                     take: TAKE,
                 };
-                let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
+                let Landing::Complete(install) =
+                    task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
                 else {
                     panic!("the stream completes");
                 };
@@ -5418,7 +5600,8 @@ pub(crate) mod tests {
                 last_term: 2,
                 take: TAKE,
             };
-            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
+            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
+            else {
                 panic!("the stream completes");
             };
             checkpoint_of(&env, R2, 30, Some(&parent), &install.source).await;
@@ -5627,7 +5810,8 @@ pub(crate) mod tests {
                 id: FROM,
                 sender: SocketAddr::from(([10, 0, 9, 44], 7000)),
             };
-            let Landing::Complete(install) = task.plan.on_chunk(R2, FROM, at, 16, true) else {
+            let Landing::Complete(install) = task.plan.on_chunk(R2, FROM, at, 16, true, &ONCE)
+            else {
                 panic!("the stream completes");
             };
             let inbound = task.receiving.entry((R2, FROM)).or_default();
@@ -5699,11 +5883,13 @@ pub(crate) mod tests {
     fn a_start_over_that_the_disk_draws_goes_back_to_its_chunk() {
         const FROM: ServerId = ServerId(4);
         /// The host each chunk came from, its take, its file, whether it is the last, and what it
-        /// is answered. No file can have the name of the second and the third.
-        const CHUNKS: [(u8, u32, &[u8], bool, SnapshotStatus); 5] = [
+        /// is answered. No file can have the name of the second and the third. The one behind them
+        /// begins the stream again, though the third was its last one (D-238).
+        const CHUNKS: [(u8, u32, &[u8], bool, SnapshotStatus); 6] = [
             (41, TAKE, b"CURRENT", false, SnapshotStatus::More),
             (42, TAKE, b"\xff", false, SnapshotStatus::Restart),
             (43, TAKE, b"\xff", true, SnapshotStatus::Restart),
+            (46, TAKE, b"CURRENT", false, SnapshotStatus::More),
             (44, TAKE + 1, b"CURRENT", false, SnapshotStatus::Restart),
             (45, TAKE + 1, b"CURRENT", false, SnapshotStatus::Restart),
         ];
@@ -6781,7 +6967,8 @@ pub(crate) mod tests {
                         last_term: 2,
                         take: TAKE,
                     };
-                    let Landing::Complete(install) = task.plan.on_chunk(R2, from, at, 16, true)
+                    let Landing::Complete(install) =
+                        task.plan.on_chunk(R2, from, at, 16, true, &ONCE)
                     else {
                         panic!("the stream from {from:?} completes");
                     };
@@ -6957,7 +7144,7 @@ pub(crate) mod tests {
                             take: TAKE,
                         };
                         let Landing::Complete(install) =
-                            task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
+                            task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
                         else {
                             panic!("the stream completes");
                         };
@@ -7193,7 +7380,8 @@ pub(crate) mod tests {
                         last_term: 2,
                         take: TAKE,
                     };
-                    let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
+                    let Landing::Complete(install) =
+                        task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
                     else {
                         panic!("the stream completes");
                     };
@@ -7843,6 +8031,113 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whoever makes a replica of a range waits for the vote that the node's placeholder of it is
+    /// writing, and makes the replica with that vote (SHARD.md §5, Q22). Both makers are the
+    /// node's own: an install into the placeholder, and a split's apply. Each comes while the write
+    /// has the hold of the range. The placeholder had promised an earlier term before, and that is
+    /// what a maker that reads the promise before it has the hold gives its replica.
+    // D-NNN
+    #[test]
+    fn a_replica_is_made_with_the_vote_that_is_on_its_way_to_the_disk_whoever_makes_it() {
+        use crate::promise::Promise;
+
+        const SPLIT: Index = 9;
+        let promise = |term, vote| Promise {
+            term,
+            vote: Some(ServerId(vote)),
+        };
+        for by_split in [false, true] {
+            let (steps, trace) = on_a_node(move |env| async move {
+                let (mut task, store, _local, _follower) = task_on(&env, R2, &[]).await;
+                for index in 1..SPLIT {
+                    let nothing = ananke_storage::WriteBatch::new();
+                    store.apply(index, nothing).await.expect("an apply");
+                }
+                let steps: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+                let say = |what: String| lock(&steps).push(what);
+                let prefix = KeyPrefix::group(R9.get());
+                let switching = task.switching.clone();
+                switching.promised(R9, promise(3, 2));
+                let hold = switching.try_enter(R9).expect("nobody has R9");
+                env.spawn("vote", {
+                    let (env, steps, prefix) = (env.clone(), steps.clone(), prefix.clone());
+                    let (store, switching) = (store.clone(), switching.clone());
+                    async move {
+                        env.clock().sleep(Duration::from_millis(20)).await;
+                        let mut batch = ananke_storage::WriteBatch::new();
+                        let vote = Some(ServerId(3));
+                        ananke_raft::store::promise_into(&prefix, 5, vote, &mut batch);
+                        store.engine().write(batch, true).await.expect("written");
+                        lock(&steps).push("the vote is written".to_owned());
+                        switching.promised(R9, promise(5, 3));
+                        hold.voted();
+                    }
+                });
+                if by_split {
+                    let wired = (
+                        task.descriptors.clone(),
+                        task.snaps.clone(),
+                        switching.clone(),
+                        NodeVariants::correct(),
+                    );
+                    let by = crate::server::SplitBy {
+                        id: ServerId(1),
+                        range_variants: RangeVariants::correct(),
+                        configured: [(R2, described(R2, "k0", "k9", 1))].into(),
+                        marks: task.marks.clone(),
+                    };
+                    let split = (SPLIT, &b"k5"[..]);
+                    let ranges = (R2, R9);
+                    let took =
+                        crate::server::split_applied_by(&env, &store, wired, by, ranges, split);
+                    assert!(took.await, "the split takes");
+                } else {
+                    let source = PathBuf::from("/n1/staging-r9-s3");
+                    let right = described(R9, "k5", "k9", 2);
+                    checkpoint_of(&env, R9, 40, Some(&right), &source).await;
+                    let install = Install {
+                        range: R9,
+                        from: FOLLOWER,
+                        at: Identity {
+                            term: 2,
+                            last_index: 40,
+                            last_term: 2,
+                            take: TAKE,
+                        },
+                        source,
+                        spans: vec![prefix.span()],
+                        repair_in_switch: true,
+                        reopens_engine: false,
+                        adopted: false,
+                    };
+                    task.install_placeholder(R9, asker(FOLLOWER), install).await;
+                }
+                let (made, _) = store.open_sibling(prefix).await.expect("a store of R9");
+                say(format!("R9 is in {:?}", (made.term(), made.vote())));
+                say(format!(
+                    "the node promises {:?}",
+                    switching.promise(R9).term
+                ));
+                assert!(!switching.holds(R9), "the maker lets R9 go");
+                let steps = lock(&steps).clone();
+                steps
+            });
+            assert_eq!(
+                steps,
+                [
+                    "the vote is written",
+                    "R9 is in (5, Some(ServerId(3)))",
+                    "the node promises 0",
+                ],
+                "by a split: {by_split}"
+            );
+            let made = trace.iter().filter(|record| {
+                matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == R9.get())
+            });
+            assert_eq!(made.count(), 1, "by a split: {by_split}");
+        }
+    }
+
     /// A split, and the collection of a range that the split's right half has split into, come one
     /// after the other (D-167). Node 1 is back from the loss of its store. It got R12, over
     /// `[k7, k9)`, before R2's log reached the split at `k5` that makes R9, and R12's group has
@@ -7890,7 +8185,7 @@ pub(crate) mod tests {
                     end: part.end.clone(),
                     generation: part.generation,
                     voters: vec![1, 2, 3],
-                    state: part.state,
+                    state: part.state.clone(),
                 });
                 let last_contact = env.clock().now();
                 let quiet = QuietRanges::silent_since(R12, last_contact);
@@ -8112,7 +8407,8 @@ pub(crate) mod tests {
                 last_term: 2,
                 take: TAKE,
             };
-            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
+            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
+            else {
                 panic!("the stream completes");
             };
             let left = described(R2, "k0", "k5", 2);
@@ -8483,7 +8779,7 @@ pub(crate) mod tests {
                 end: of.end.clone(),
                 generation: of.generation,
                 voters: of.voters.iter().map(|voter| voter.0).collect(),
-                state: of.state,
+                state: of.state.clone(),
             });
         };
         let run = |variants: NodeVariants| {
@@ -8670,7 +8966,8 @@ pub(crate) mod tests {
                 last_term: 2,
                 take: TAKE,
             };
-            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
+            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
+            else {
                 panic!("the stream completes");
             };
             checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &install.source).await;
@@ -9126,7 +9423,8 @@ pub(crate) mod tests {
                     last_term: 2,
                     take: TAKE,
                 };
-                let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
+                let Landing::Complete(install) =
+                    task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
                 else {
                     panic!("the stream completes");
                 };
@@ -9232,7 +9530,8 @@ pub(crate) mod tests {
                     last_term: 2,
                     take: TAKE,
                 };
-                let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
+                let Landing::Complete(install) =
+                    task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
                 else {
                     panic!("the stream completes");
                 };

@@ -32,7 +32,7 @@ use ananke_sim::collection::{
     self, Abandoned, Back, Collection, Dropped, JOINER, Mark, Moved, Report, Shape, SplitBorn,
 };
 use ananke_sim::r#move::{departed, departures};
-use ananke_sim::raft::Judged;
+use ananke_sim::raft::{self, Judged};
 use ananke_sim::{
     VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, tally, verdict, write_trace,
 };
@@ -76,8 +76,12 @@ fn correct_by<T: Send>(
     let incoming = std::sync::Mutex::new(IncomingJudged::default());
     let ranges = std::sync::Mutex::new(invariants::Judged::default());
     let all_departed = std::sync::Mutex::new(Vec::new());
+    // D-237: how long the nodes hold a core for an install.
+    let install_holds = std::sync::Mutex::new(Vec::new());
     let (judged, held): (Vec<Judged>, Vec<T>) = swept(shape, RangeVariants::correct(), |report| {
         report.built()?;
+        let of_the_run = raft::install_holds(&report.records);
+        tally(&install_holds).extend(of_the_run.into_iter().map(|hold| (hold, report.seed)));
         let (voters, folds) = (check(report)?, invariants::judged(&report.records));
         *tally(&incoming) += voters;
         *tally(&ranges) += folds;
@@ -92,7 +96,21 @@ fn correct_by<T: Send>(
     println!("{name}: {}", incoming.into_inner().unwrap());
     let departed = all_departed.into_inner().unwrap();
     println!("{}", departures(name, departed.iter()));
+    let install_holds = install_holds.into_inner().unwrap();
+    println!("{}", raft::holds_of_a_sweep(name, &install_holds));
     held
+}
+
+/// The seeds that `shape` runs: the share, and never fewer than a hundred of a crash inside the
+/// switch. That crash keeps the new name of `CURRENT` on 18 of 100 seeds (184 and 172 of 1,000 for
+/// the two shapes), which its test asks for. Twenty seeds have none about once in fifty times, as
+/// seeds 0 to 19 of one shape do, and a hundred about once in a billion.
+// D-NNN
+fn runs_of(shape: Shape) -> u64 {
+    match shape {
+        Shape::InTheSwitch(_) => share().max(100),
+        _ => share(),
+    }
 }
 
 /// `shape` over the share with `variants`: `holds` of every run, in seed order, and the trace of
@@ -104,7 +122,7 @@ fn swept<T: Send>(
 ) -> Vec<T> {
     let mut verdicts = Vec::new();
     let mut held = Vec::new();
-    for outcome in sweep(share(), |seed| {
+    for outcome in sweep(runs_of(shape), |seed| {
         let report = collection::run(seed, shape, variants);
         let outcome = holds(&report);
         if outcome.is_err() {
@@ -1309,7 +1327,7 @@ fn a_verdict_beside_the_readd_window_asks_what_waits_at_the_runs_end() {
             end: ananke_raft::apply::user_key(b"zzzzz"),
             generation: last.generation + 1,
             voters: last.voters.clone(),
-            state: last.state,
+            state: last.state.clone(),
         };
         let mut read = wrong.clone();
         read.event = TraceEvent::RaftRead {
