@@ -972,8 +972,8 @@ pub struct Retried {
     /// When each retry came back refused `configuration-changing`: a change of the range's voters
     /// was under way at its leader. Such a refusal ends with the change, so the asker asked again
     /// after each one, inside the window that `NoRangeId` had opened. The last of them says how long
-    /// it asked ([`stops_asking`]), and none of them excuses anything: what a change of the voters
-    /// excuses is read off the trace ([`SplitFate::changing`]).
+    /// it asked ([`stops_asking`]). An asker without one is let go nothing, and how much one with
+    /// some is let go is read off the trace ([`SplitFate::changing`]).
     // D-237: a change of the voters ends by itself, as an empty block does.
     pub changing: Vec<Instant>,
 }
@@ -1009,10 +1009,11 @@ impl Retried {
     /// An answer alone was enough until #222: a retry refused for another reason, the split
     /// never applied, passed. A refusal while a change of the range's voters is under way is no
     /// answer in this sense since #365: the asker asks again after it. The time in which the trace
-    /// shows such a change under way ([`SplitFate::changing`]) is not counted against the bound,
-    /// for a leader has to refuse every split in it (Q23). It is let go for at most [`MOVE_BOUND`],
-    /// the time in which a move has to end. An asker with no answer is let go nothing: it asked for
-    /// a whole bound after the last such refusal, or past the end of all that could be let go.
+    /// shows such a change under way ([`SplitFate::changing`]) is not counted against the bound of
+    /// an asker that was refused so, for a leader has to refuse every split in it (Q23). It is let
+    /// go for at most [`MOVE_BOUND`], the time in which a move has to end. An asker with no answer is
+    /// let go nothing: it asked for a whole bound after the last such refusal, or past the end of
+    /// all that could be let go.
     // D-092: answer A; the asker retries.
     // D-113: read from the heal, §8.
     // PROPOSED(D-137): the retry takes effect, not only gets an answer.
@@ -1055,10 +1056,16 @@ impl Retried {
                 self.range, self.key, self.refused, self.ended
             ));
         }
-        // D-237: no split of the range can be taken while its voters change.
-        let counted = took.saturating_sub(fate.changing.min(MOVE_BOUND));
+        // D-237: no split of the range can be taken while its voters change. Nothing is let go to
+        // an asker that was never refused for that: such a change did not hold it up.
+        let let_go = if self.changing.is_empty() {
+            Duration::ZERO
+        } else {
+            fate.changing.min(MOVE_BOUND)
+        };
+        let counted = took.saturating_sub(let_go);
         (counted > bound).then(|| {
-            let changing = if fate.changing.is_zero() {
+            let changing = if let_go.is_zero() {
                 String::new()
             } else {
                 format!(", {counted:?} of it with no change of the range's voters let go")
@@ -7178,30 +7185,50 @@ mod tests {
         }
     }
 
+    /// Whether an asker is late whose split took effect `took` past the heal, with a change of its
+    /// range's voters under way for `changing` of that. `refused_for_it` says whether one of its
+    /// retries was refused for that change.
+    // D-237
+    fn is_late(took: Duration, changing: Duration, refused_for_it: bool) -> bool {
+        let heal = at(HEAL);
+        let ended = heal + took;
+        let asker = Retried {
+            range: ASKED,
+            key: key(4),
+            refused: at(900),
+            ended,
+            answered: true,
+            refusal: None,
+            changing: refused_for_it.then_some(ended).into_iter().collect(),
+        };
+        let fate = SplitFate {
+            applied: Some(ended),
+            outside: None,
+            changing,
+        };
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        asker.took_no_effect(heal, bound, fate).is_some()
+    }
+
+    /// A change of the voters lets an asker go nothing that was refused `NoRangeId` alone, however
+    /// long it was under way: it is not what held the split up.
+    // D-237
+    #[test]
+    fn a_change_of_voters_lets_nothing_go_to_an_asker_it_did_not_refuse() {
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        let ms = Duration::from_millis;
+        for changing in [Duration::ZERO, ms(1), ms(700), MOVE_BOUND] {
+            assert!(!is_late(bound, changing, false), "{changing:?}");
+            assert!(is_late(bound + ms(1), changing, false), "{changing:?}");
+        }
+        assert!(!is_late(bound + ms(1), ms(1), true), "refused for it once");
+    }
+
     /// What a change of the voters lets go is its time in the trace and at most the bound on a move.
     // D-237
     #[test]
     fn a_change_of_voters_counts_for_at_most_the_bound_on_a_move() {
-        let heal = at(HEAL);
         let bound = election_max() * LIVENESS_TIMEOUTS;
-        let late = |took: Duration, changing: Duration| {
-            let ended = heal + took;
-            let asker = Retried {
-                range: ASKED,
-                key: key(4),
-                refused: at(900),
-                ended,
-                answered: true,
-                refusal: None,
-                changing: vec![ended],
-            };
-            let fate = SplitFate {
-                applied: Some(ended),
-                outside: None,
-                changing,
-            };
-            asker.took_no_effect(heal, bound, fate).is_some()
-        };
         let ms = Duration::from_millis;
         for (changing, let_go) in [
             (Duration::ZERO, Duration::ZERO),
@@ -7209,8 +7236,11 @@ mod tests {
             (MOVE_BOUND, MOVE_BOUND),
             (MOVE_BOUND + ms(500), MOVE_BOUND),
         ] {
-            assert!(!late(bound + let_go, changing), "{changing:?}");
-            assert!(late(bound + let_go + ms(1), changing), "{changing:?}");
+            assert!(!is_late(bound + let_go, changing, true), "{changing:?}");
+            assert!(
+                is_late(bound + let_go + ms(1), changing, true),
+                "{changing:?}"
+            );
         }
     }
 
