@@ -46780,8 +46780,10 @@ range meanwhile (#317), and a server that it had fed kept a replica that nobody 
 1. **The leader gives a change up** if its joint entry is not in the log and a server that it is to add has
    been silent for ten maximum election timeouts. The time runs for each of those servers by itself, in the
    leader's own ticks, from the moment the change is accepted. An answer to an append starts it over,
-   whatever the answer says, and so does word that a chunk of a snapshot was taken. So a server that is slow
-   is never cut off. The time is the one after which a replica asks whether its range has left it (D-166).
+   whatever the answer says, and so does word that the snapshot streamed to the server has got further than
+   before. So a server that is slow is never cut off, unless its answers to appends are lost as well while a
+   stream that started over covers the same ground for ten timeouts. The time is the one after which a
+   replica asks whether its range has left it (D-166).
 2. **Only silence ends a change.** A server that answers and never catches up keeps it (#382), and so does a
    voter in force that is silent. A collector's question is no answer, though it shows that the node is up:
    it says nothing of the log.
@@ -46826,6 +46828,11 @@ made again and done. #316 is closed by this.
 - **#399's order** (two runs). The first change completes after all and node 4 leads. The operator of the
   second move hears nobody that it knows, learns from meta who has X now, and ends. One that cannot reach
   the leader even then ends on meta's word alone.
+- **Where meta's word is not enough** (two runs). X is on nodes 1, 2 and 4, node 3 leads meta, and once X's
+  leader has taken a move to node 5 the operator reaches node 3 alone. In one run the move completes
+  meanwhile. In the other node 5 is cut off as well, and X's descriptor stays as it was until node 5 is back.
+  Past its patience the operator reads meta twice and more, hears no voter of X, and waits on. It says
+  `done` once it reaches X's leader, on each of a thousand seeds (run 51947868068).
 - **A server that is slow and not silent** (one run). The network loses the answers of node 4 to appends for
   as long as it is fed, so that only its word on the chunks can keep the change. It is fed in 9.58 to 9.73 s
   by 1,152 chunks, and for 9.22 to 9.36 s of that its leader hears no answer to an append, more than four
@@ -46855,14 +46862,15 @@ record by record.
 - **The broken variants.** `MoveNeverRetried` fails 153 of the thousand seeds, and it was 156. Every other
   variant that a sweep counts is caught as often as before.
 - **The night.** Eight new tests of the simulation and the five whose runs were rebuilt were weighed alone at a
-  thousand seeds, on two machines and beside the reference test (D-206; run 51937468536). All rows are divided
-  again, and each of the 24 shards goes from 8,016 to 8,295 CPU seconds.
+  thousand seeds, on two machines and beside the reference test (D-206; run 51937468536), and two more in the
+  same way (run 51947885557). All rows are divided again, and each of the 24 shards goes from 8,016 to 8,398 CPU
+  seconds.
 
 ### What holds it
 
-Each of these twenty mistakes was made by hand and turned a test red for the reason that the test is there
-for (runs 51936846579, 51937435052, 51937675216, 51938034955 and 51938453457). The same tests without a
-mistake are green:
+Each of these twenty-three mistakes was made by hand and turned a test red for the reason that the test is
+there for (runs 51936846579, 51937435052, 51937675216, 51938034955, 51938453457 and 51947868068). The same
+tests without a mistake are green:
 
 - in the core (10): an answer to an append, a chunk taken or an install that starts no silence over; nine
   timeouts or eleven in place of ten; a stream that goes on; what the leader knew of the server kept; a
@@ -46870,7 +46878,10 @@ mistake are green:
   change open;
 - in the servers (4): the order to stop a stream ignored by the node or by the one-group server, the node's
   wait for the stream left behind, and the one-group server's checkpoint left behind;
-- in the operator (3): meta not asked again, its word that ends no move, and its voters not asked;
+- in the operator (5): meta not asked again, its word that ends no move, its voters not asked, its word that
+  ends a move which is done, and its word that ends one although nothing has happened to the range since;
+- in the check on a replica that comes back (1): a leader that still follows the server of a change that it
+  gave up;
 - in the rebuilt runs of `sim/collection.rs` (3): the answer that is held back and never comes, and two of
   the runs without the half of the time by which they bring the question forward. To bring it forward by the
   whole of the time is no mistake: the question then meets the change just accepted, and nothing turned red.
@@ -46888,9 +46899,14 @@ the sweep, and belongs to the harder moves that are to come there.
 - With `joint_before_caught_up` (the mistake of D-169) a change has no learners and the rule does not touch
   it.
 - **A leader that stood still.** A process that was stopped for a while steps the ticks that it owes in one
-  go, and they count as silence. Check quorum takes the office of a leader that owes more than about two of
-  its windows, so up to about 40 of the 200 ticks can be lost in this way. This was reasoned and not run. It
-  costs a move that is begun again.
+  go, and they count as silence. Check quorum takes the office of a leader that hears nobody for two of its
+  windows of ten ticks, so at most 20 of the 200 ticks can be lost in this way. A leader that is a majority
+  alone has no such check and can lose all 200. It costs a move that is begun again.
+- **A switch that lasts longer than the leader waits.** While a node switches to the snapshot that it has
+  taken whole, the range's core there answers no append, and the stream's answer is that it waits, which is
+  not further than before. The switch takes tens of milliseconds in the simulator. On a real disk, with a
+  large range, one of more than two seconds can end the change after everything was sent. This was reasoned
+  and not run.
 - **`SharedSnapshotDir`** sends one stream at a time and queues the rest. The one-group server takes a
   server whose change was given up out of that queue. No run of the variant gives a change up, so none shows
   that line.

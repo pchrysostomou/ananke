@@ -1,12 +1,14 @@
 //! A move of a range whose new server falls silent (`sim/move/silent.rs`; RAFT.md §1, SHARD.md §7,
 //! step 6), on five nodes. The leader gives the change up and takes the next one (#317), an
-//! operator that knows nobody who leads the range asks meta (#399), and a server that is slow is
-//! never given up.
+//! operator that knows nobody who leads the range asks meta (#399) and ends its move on meta's word
+//! only where that says enough, and a server that is slow is never given up.
 // D-NNN
 
+use std::cmp::Ordering;
 use std::time::Duration;
 
 use ananke_env::RebalancePhase::{Abandoned, Done};
+use ananke_raft::ServerId;
 use ananke_raft::apply::{Outcome, SplitRefusal};
 use ananke_raft::client::Reply;
 use ananke_raft::core::{Variant, Variants};
@@ -168,6 +170,59 @@ fn an_operator_that_hears_no_leader_learns_from_meta_who_has_the_range() {
 #[test]
 fn an_operator_that_cannot_reach_the_leader_ends_its_move_on_metas_word() {
     completes_late(true);
+}
+
+/// [`silent::leave_only_meta`], and that the operator said nothing on meta's word. Past its
+/// patience meta told it twice that the range has `voters`, at a generation that compares as
+/// `order` says with the one that the move began from, and no voter of the range told it anything.
+/// The second question shows what it made of the first answer.
+fn waits_on(held: bool, voters: [u64; 3], order: Ordering) {
+    let runs = each(seeds(), |seed| {
+        let run = silent::leave_only_meta(seed, held);
+        hold(
+            &run,
+            run.moves == [Some(Done), Some(Done)] && run.given_up().is_empty(),
+            "the operator says of both moves that they are done, and nobody gives a change up",
+        )?;
+        let told = run.told_by_meta_alone()?;
+        let wanted = told.iter().filter(|now| {
+            now.voters == voters.map(ServerId)
+                && now.generation.cmp(&run.initial.generation) == order
+        });
+        let wanted = wanted.count();
+        hold(
+            &run,
+            wanted > 1,
+            &format!("meta says {voters:?} twice, and it said {told:?}"),
+        )?;
+        let moved = run.voters().unwrap_or_default();
+        hold(&run, moved == [1, 2, OTHER], "X is on nodes 1, 2 and 5")?;
+        run.check()?;
+        Ok(wanted)
+    });
+    println!(
+        "move-silent: the operator reaches meta alone, node 5 held {held}, {} seeds: told {:?} \
+         times past its patience that the range is on {voters:?}, and waited on",
+        runs.len(),
+        spread(&runs, |told| *told),
+    );
+}
+
+/// The operator reaches meta and no voter of the range, and its move has completed. Meta's
+/// descriptor is past the generation of the move and has the voters that the move was for. That is
+/// no move that came to nothing, and only the range's leader says that one is done. So the
+/// operator waits, and says so once it reaches that leader. On every seed.
+#[test]
+fn an_operator_that_reaches_meta_alone_gives_no_completed_move_up() {
+    waits_on(false, [1, 2, OTHER], Ordering::Greater);
+}
+
+/// The same with a new server that is cut off, so that the leader still waits for it and meta has
+/// the descriptor that the move began from. Nothing has happened to the range since, and the change
+/// can still complete. So the operator waits, and here the move is done in the end. On every seed.
+#[test]
+fn an_operator_that_reaches_meta_alone_gives_no_move_up_that_is_under_way() {
+    waits_on(true, ADMITTED, Ordering::Equal);
 }
 
 /// The new server takes the range's snapshot in chunks of a few bytes. For longer than a quarter

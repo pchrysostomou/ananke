@@ -436,7 +436,8 @@ impl<E: Environment> MoveDriver<E> {
     /// not know. So an operator that hears no leader within its patience reads the descriptor again
     /// from meta, and asks the voters that it names too. If no leader answers then either, meta's
     /// word is enough to say that the move came to nothing: a range that is past the generation of
-    /// the move, with other voters than the move was for, takes the request no more.
+    /// the move, with other voters than the move was for, takes no such request any more; one that
+    /// it took before can still complete.
     ///
     /// # Errors
     ///
