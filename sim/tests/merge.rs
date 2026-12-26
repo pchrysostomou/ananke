@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use ananke_sim::merge::{LEFT, RIGHT, Report, frozen_and_freed_twice};
+use ananke_sim::merge::{LEFT, RIGHT, Report, doubled_write, frozen_and_freed_twice};
 use ananke_sim::{seeds, sweep};
 
 /// How long the driver keeps the range frozen, by the seed: not at all, for as long as a client
@@ -80,5 +80,34 @@ fn a_range_is_frozen_and_freed_twice_while_clients_write_to_both() {
     println!(
         "{seeds} seeds: a freeze lasted {froze:?} longer than held, the ranges served \
          {serves:?} after it, {never} runs without, refused {refused:?}"
+    );
+}
+
+/// **A write that the network doubles around a freeze takes effect once** (SHARD.md §3; #327): its
+/// first copy is refused by the frozen range, and its second arrives after the thaw, when another
+/// client has read the write and overwritten it.
+#[test]
+fn a_write_that_the_network_doubles_around_a_freeze_takes_effect_once() {
+    let seeds = seeds();
+    let failed: Vec<String> = sweep(seeds, |seed| {
+        let doubled = doubled_write(seed);
+        doubled.run.check()?;
+        let refused = doubled.run.stats.refused_frozen;
+        if (doubled.effects, doubled.copied, refused) != (1, true, 1) {
+            return Err(format!(
+                "seed {seed}: {} effects, the copy came: {}, refused as frozen {refused}",
+                doubled.effects, doubled.copied
+            ));
+        }
+        Ok(())
+    })
+    .into_iter()
+    .filter_map(Result::err)
+    .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {seeds} seeds:\n{}",
+        failed.len(),
+        failed.join("\n")
     );
 }

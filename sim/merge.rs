@@ -11,14 +11,18 @@
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
-use ananke_env::{ApplyEffect, Instant, RangeState, TraceEvent};
+use ananke_env::{ApplyEffect, ClientOp, Instant, NodeId, RangeState, TraceEvent};
 use ananke_raft::apply::Command;
+use ananke_shard::client::Cache;
 use ananke_shard::descriptor::RangeDescriptor;
 use ananke_shard::invariants::merge::{AfterHeal, Merges, merges};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
+use bytes::Bytes;
 
-use crate::raft::{self, ClientKeys, ClientStats, SharedStats, client_with, node_range_of_key};
+use crate::raft::{
+    self, ClientKeys, ClientStats, Script, Scripted, SharedStats, client_with, node_range_of_key,
+};
 use crate::ranges::fixture::{self, Cluster};
 use crate::ranges::{FIRST_RANGE, NODES};
 use crate::split::watch;
@@ -49,37 +53,51 @@ impl Pair {
     /// of the ranges' sweep.
     #[must_use]
     pub fn new(seed: u64) -> Self {
+        let mut pair = Self::quiet(seed, 0.05);
+        for n in 1..=CLIENTS {
+            let at = pair.cluster.sim.add_node();
+            pair.client(at, n, raft::Cluster::Node.initial_cache(n), None);
+        }
+        pair
+    }
+
+    /// The nodes without a client, on a network that loses and repeats a message with chance
+    /// `faults` each.
+    #[must_use]
+    pub fn quiet(seed: u64, faults: f64) -> Self {
         let mut config = SimConfig::new(seed);
-        config.net.p_drop = 0.05;
-        config.net.p_duplicate = 0.05;
+        config.net.p_drop = faults;
+        config.net.p_duplicate = faults;
         config.net.delay_min = Duration::from_millis(1);
         config.net.delay_max = Duration::from_millis(10);
         config.fs.latency_min = Duration::from_micros(100);
         config.fs.latency_max = Duration::from_millis(2);
         let nodes = (1..=NODES).map(fixture::config);
-        let mut cluster = Cluster::with_sim(config, nodes, fixture::start);
-        let stats = SharedStats::default();
-        for n in 1..=CLIENTS {
-            let at = cluster.sim.add_node();
-            let env = cluster.sim.env(at);
-            env.clone().spawn(
-                "client",
-                client_with(
-                    raft::Cluster::Node,
-                    env,
-                    (n, NODES),
-                    stats.clone(),
-                    RangeVariants::correct(),
-                    ClientKeys {
-                        count: KEYS,
-                        ..raft::Cluster::Node.client_keys()
-                    },
-                    raft::Cluster::Node.initial_cache(n),
-                    None,
-                ),
-            );
+        Self {
+            cluster: Cluster::with_sim(config, nodes, fixture::start),
+            stats: SharedStats::default(),
         }
-        Self { cluster, stats }
+    }
+
+    /// The sweeps' client `n` on node `at`, on `script` or without end.
+    pub(crate) fn client(&self, at: NodeId, n: u64, cache: Cache, script: Option<Script>) {
+        let env = self.cluster.sim.env(at);
+        env.clone().spawn(
+            "client",
+            client_with(
+                raft::Cluster::Node,
+                env,
+                (n, NODES),
+                self.stats.clone(),
+                RangeVariants::correct(),
+                ClientKeys {
+                    count: KEYS,
+                    ..raft::Cluster::Node.client_keys()
+                },
+                cache,
+                script,
+            ),
+        );
     }
 
     /// Lets the cluster and its clients run.
@@ -152,6 +170,19 @@ impl Pair {
                 if *subsumed == index)
             .then_some(())
         });
+    }
+
+    /// Runs until `operations` of the clients' operations have returned in all.
+    fn returns(&mut self, operations: u64) {
+        let limit = self.cluster.sim.now() + STEP;
+        while self.stats.lock().unwrap().completed < operations {
+            let seed = self.cluster.sim.seed();
+            assert!(
+                self.cluster.sim.now() < limit,
+                "seed {seed}: fewer than {operations} operations returned within {STEP:?}"
+            );
+            self.run_for(SLICE);
+        }
     }
 
     /// Ends the run.
@@ -279,6 +310,32 @@ impl Report {
         self.records.iter().filter(frozen).count()
     }
 
+    /// How many entries that client `n` sent took effect in [`RIGHT`], each counted once.
+    fn effects_of(&self, n: u64) -> usize {
+        let mut proposed = Vec::new();
+        let mut applied = std::collections::BTreeSet::new();
+        for record in &self.records {
+            match &record.event {
+                TraceEvent::RaftProposed {
+                    range: RIGHT,
+                    client,
+                    index,
+                    ..
+                } if client >> 32 == n => proposed.push(*index),
+                TraceEvent::RaftApply {
+                    range: RIGHT,
+                    index,
+                    effect: ApplyEffect::Applied,
+                    ..
+                } if proposed.contains(index) => {
+                    applied.insert(*index);
+                }
+                _ => {}
+            }
+        }
+        applied.len()
+    }
+
     /// How long after `since` the first operation returned to a client that asked for it after
     /// `since` on a key of `range`: `None` if none did.
     #[must_use]
@@ -320,4 +377,93 @@ pub fn frozen_and_freed_twice(seed: u64, held: Duration) -> Report {
     }
     pair.run_for(Duration::from_secs(1));
     pair.end()
+}
+
+/// The key of the write that the network doubles, in [`RIGHT`].
+const DOUBLED: &str = "k2";
+/// The writer, whose clock runs so slowly that its wait after a refusal takes two thirds of a
+/// second, and its patience two seconds. An abort and an unfreeze fit into the wait.
+const WRITER: u64 = 1;
+const WRITER_DRIFT: i64 = -970_000;
+/// Far shorter than a message's shortest way, and longer than a request takes to leave its socket.
+const FINE: Duration = Duration::from_micros(100);
+
+/// What the network's second copy of a write did.
+pub struct Doubled {
+    /// The run.
+    pub run: Report,
+    /// How many entries of the writer's took effect in [`RIGHT`].
+    pub effects: usize,
+    /// Whether the copy reached the server.
+    pub copied: bool,
+}
+
+/// A write that the network brings twice around a freeze, on a network without other faults.
+///
+/// 1. [`RIGHT`] is frozen. The writer puts [`DOUBLED`] at its leader, and the network keeps a
+///    second copy. The first one is refused.
+/// 2. The attempt is given up and the range is freed. The writer's put goes again and returns.
+/// 3. A second client reads it and puts a value of its own.
+/// 4. The kept copy arrives, and a third client reads the key.
+///
+/// The writer may take a new number only after a final refusal ([`ananke_shard::once::is_final`]).
+/// If it took the frozen range's for one, the server would propose the copy as a new write: two
+/// effects, and the second client's value is gone.
+#[must_use]
+pub fn doubled_write(seed: u64) -> Doubled {
+    let mut pair = Pair::quiet(seed, 0.0);
+    let begun = pair.begin();
+    let index = pair.freeze(begun);
+    let leader = raft::leader_of_range(&pair.cluster.sim, RIGHT);
+    let server = pair.cluster.node(leader).0;
+    let writer = pair.cluster.sim.add_node_with_clock(0, WRITER_DRIFT);
+    let others = pair.cluster.sim.add_node();
+    let key = || Bytes::from_static(DOUBLED.as_bytes());
+    let put = |value: &'static str| Scripted {
+        op: ClientOp::Put {
+            key: key(),
+            value: Bytes::from_static(value.as_bytes()),
+        },
+        first: Some(leader),
+    };
+    let get = || Scripted::op(ClientOp::Get { key: key() });
+    let cache = || Cache::seeded(&raft::node_descriptors());
+    let from = pair.cluster.sim.trace_len();
+    pair.client(writer, WRITER, cache(), Some(vec![put("w")]));
+    let sim = &mut pair.cluster.sim;
+    let sent = |record: &TraceRecord| {
+        matches!(&record.event, TraceEvent::MessageSent { from, to, .. }
+            if *from == raft::client_addr(WRITER) && *to == raft::server_addr(leader))
+        .then_some(())
+    };
+    watch(sim, from, AGAIN, FINE, sent).expect("the writer sends its put");
+    sim.run_for(FINE);
+    assert_eq!(sim.copy_frames(writer, server), 1, "seed {seed}: no copy");
+    let refused = |record: &TraceRecord| {
+        matches!(record.event, TraceEvent::ClientMismatch { .. }).then_some(())
+    };
+    watch(sim, from, STEP, SLICE, refused).expect("the frozen range refuses the put");
+    pair.abort(begun);
+    pair.unfreeze(begun, index);
+    pair.returns(1);
+    pair.client(others, 2, cache(), Some(vec![get(), put("v")]));
+    pair.returns(3);
+    let from = pair.cluster.sim.trace_len();
+    let released = pair.cluster.sim.release_frames(writer, server);
+    assert_eq!(released, 1, "seed {seed}: no copy was kept");
+    let arrived = |record: &TraceRecord| {
+        matches!(&record.event, TraceEvent::MessageDelivered { from, to, .. }
+            if *from == raft::client_addr(WRITER) && *to == raft::server_addr(leader))
+        .then_some(())
+    };
+    let copied = watch(&mut pair.cluster.sim, from, STEP, SLICE, arrived).is_some();
+    pair.run_for(Duration::from_millis(500));
+    pair.client(others, 3, cache(), Some(vec![get()]));
+    pair.returns(4);
+    let run = pair.end();
+    Doubled {
+        effects: run.effects_of(WRITER),
+        run,
+        copied,
+    }
 }
