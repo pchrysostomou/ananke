@@ -462,6 +462,11 @@ pub enum RangeVariant {
     /// placeholder voted. An instrument outside §10's count.
     // D-NNN
     ReplicaForgetsPromise,
+    /// A node drops the request for a vote that comes while it makes a replica of the range. The
+    /// candidate asks once in a term, so an election that two voters could decide at once waits
+    /// for a whole election timeout. An instrument outside §10's count.
+    // D-NNN
+    VoteRequestNotKept,
 }
 
 impl RangeVariant {
@@ -507,6 +512,7 @@ impl RangeVariant {
         RangeVariant::PlaceholderNeverVotes,
         RangeVariant::PlaceholderVoteNotDurable,
         RangeVariant::ReplicaForgetsPromise,
+        RangeVariant::VoteRequestNotKept,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -589,6 +595,7 @@ impl RangeVariant {
             RangeVariant::PlaceholderNeverVotes => 1 << 40,
             RangeVariant::PlaceholderVoteNotDurable => 1 << 41,
             RangeVariant::ReplicaForgetsPromise => 1 << 42,
+            RangeVariant::VoteRequestNotKept => 1 << 43,
         }
     }
 
@@ -637,7 +644,8 @@ impl RangeVariant {
             | RangeVariant::UnroutedAnswerDropped
             | RangeVariant::PlaceholderNeverVotes
             | RangeVariant::PlaceholderVoteNotDurable
-            | RangeVariant::ReplicaForgetsPromise => false,
+            | RangeVariant::ReplicaForgetsPromise
+            | RangeVariant::VoteRequestNotKept => false,
         }
     }
 
@@ -685,6 +693,7 @@ impl RangeVariant {
             RangeVariant::PlaceholderNeverVotes => "PlaceholderNeverVotes",
             RangeVariant::PlaceholderVoteNotDurable => "PlaceholderVoteNotDurable",
             RangeVariant::ReplicaForgetsPromise => "ReplicaForgetsPromise",
+            RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
         }
     }
 }
@@ -831,9 +840,9 @@ mod tests {
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address,
-        // D-230's one for an answer without a route, and D-NNN's three for a placeholder's
+        // D-230's one for an answer without a route, and D-NNN's four for a placeholder's
         // vote, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 40);
+        assert_eq!(RangeVariant::BUGS.len(), 41);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -884,6 +893,7 @@ mod tests {
                 "PlaceholderNeverVotes",
                 "PlaceholderVoteNotDurable",
                 "ReplicaForgetsPromise",
+                "VoteRequestNotKept",
             ],
             "the range layer's instruments outside §10's count"
         );

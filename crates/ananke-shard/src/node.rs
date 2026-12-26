@@ -219,9 +219,20 @@ pub trait Host {
     /// The default, a host with no placeholders, does nothing with it.
     // D-109: a message for a range not held is the placeholder's.
     // D-NNN: and it votes where its engine has never held the range.
-    fn unheld(&self, range: RangeId, from: ServerId, message: Message) -> Answer {
-        let _ = (range, from, message);
+    fn unheld(&self, unheld: Unheld) -> Answer {
+        let _ = unheld;
         Answer::default()
+    }
+
+    /// The request for a vote that the host kept for `range`, once. A candidate asks once in a
+    /// term, so one that comes while the range's replica is being made here must not be lost. The
+    /// node asks for it when it has the range's core, which takes it before anything else, and
+    /// when a placeholder's vote of the range is on the disk, and then hands it to
+    /// [`Host::unheld`] again. The default, a host that keeps none, has none.
+    // D-NNN
+    fn asked(&self, range: RangeId) -> Option<Unheld> {
+        let _ = range;
+        None
     }
 
     /// A node-local input for a range this node holds no core of, already counted as
@@ -618,10 +629,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                     // was outstanding: the flush that follows is this round's.
                     let resolved = match self.votes.remove(&(range, round)) {
                         // A placeholder's vote, and no core's step (D-NNN).
-                        Some(early) => Round {
-                            early,
-                            ..Round::default()
-                        },
+                        Some(early) => self.voted(range, early),
                         None => self.cores.resolved(&self.env, range),
                     };
                     self.drive(resolved, Some(round), &mut persists).await?;
@@ -782,7 +790,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                 // D-109
                 let Some(parent) = parent else {
                     self.cores.insert(range, *core);
-                    return Ok(());
+                    return self.step_asked(range, persists).await;
                 };
                 let led = self
                     .cores
@@ -790,6 +798,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                     .is_some_and(|core| core.role() == ananke_raft::core::Role::Leader);
                 self.cores.insert(range, *core);
                 self.host.range_added(range, parent, led);
+                self.step_asked(range, persists).await?;
                 if led {
                     let round = self
                         .cores
@@ -816,6 +825,38 @@ impl<E: Environment, H: Host> Node<E, H> {
             self.host.local_stepped(range, core, decided);
         }
         Ok(())
+    }
+
+    /// Steps the request for a vote that came while the replica of `range` was being made here
+    /// into its core, which the node has just now ([`Host::asked`]).
+    // D-NNN
+    async fn step_asked(&mut self, range: RangeId, persists: &mut Persists) -> io::Result<()> {
+        let Some(asked) = self.host.asked(range) else {
+            return Ok(());
+        };
+        let input = Input::Message {
+            from: asked.from,
+            message: asked.message,
+            now: now_nanos(&self.env),
+        };
+        let receipt = Receipt {
+            at: asked.stamps.received,
+            sender: asked.sender,
+        };
+        // It costs the inbox nothing: this core holds nothing yet, so it is stepped now.
+        let round = self.cores.drained(&self.env, [(range, input, receipt, 0)]);
+        self.drive(round, None, persists).await
+    }
+
+    /// The round once a placeholder's vote of `range` is on the disk: what waited for that, and
+    /// the request that came meanwhile, which the placeholder is asked anew.
+    // D-NNN
+    fn voted(&self, range: RangeId, early: Vec<Act>) -> Round {
+        Round {
+            early,
+            unheld: self.host.asked(range).into_iter().collect(),
+            ..Round::default()
+        }
     }
 
     /// A node-local input for a range this node holds no core of: counted as an input
@@ -992,16 +1033,12 @@ impl<E: Environment, H: Host> Node<E, H> {
                     let resolved = self.cores.resolved(&self.env, range);
                     queue.push_back((resolved, Some(id)));
                 }
-                for (_, vote, early) in votes {
+                for (range, vote, early) in votes {
                     if let Err(error) = vote.await {
                         self.host.failed(error.to_string());
                         return Err(error);
                     }
-                    let round = Round {
-                        early,
-                        ..Round::default()
-                    };
-                    queue.push_back((round, Some(id)));
+                    queue.push_back((self.voted(range, early), Some(id)));
                 }
                 continue;
             }
@@ -1033,14 +1070,8 @@ impl<E: Environment, H: Host> Node<E, H> {
     // D-180
     // D-230: an answer without a route goes back to its request's sender.
     async fn answer_unheld(&mut self, unheld: Unheld, votes: &mut Vec<Vote>) -> io::Result<bool> {
-        let Unheld {
-            range,
-            from,
-            sender,
-            message,
-            stamps,
-        } = unheld;
-        let mut asked = Asked::of(from, sender, &message);
+        let (range, stamps) = (unheld.range, unheld.stamps);
+        let mut asked = Asked::of(unheld.from, unheld.sender, &unheld.message);
         let mut act = |output: Output| {
             let mut back = None;
             if let Output::Send { to, message } = &output {
@@ -1056,7 +1087,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                 entries: None,
             }
         };
-        let answer = self.host.unheld(range, from, message);
+        let answer = self.host.unheld(unheld);
         let early: Vec<Act> = answer.early.into_iter().map(&mut act).collect();
         let later: Vec<Act> = answer.later.into_iter().map(&mut act).collect();
         if let Some(vote) = answer.persist {
@@ -1821,10 +1852,10 @@ mod tests {
             self.note(Note::Unheld(mine.range, mine.n));
         }
 
-        fn unheld(&self, _range: RangeId, from: ServerId, message: Message) -> Answer {
+        fn unheld(&self, unheld: Unheld) -> Answer {
             let early = {
                 self.placeholder
-                    .map_or_else(Vec::new, |answers| answers(from, &message))
+                    .map_or_else(Vec::new, |answers| answers(unheld.from, &unheld.message))
             };
             Answer::early(early)
         }

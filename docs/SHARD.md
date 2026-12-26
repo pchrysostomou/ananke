@@ -839,7 +839,10 @@ disk, under R's own prefix, before the answer leaves, and the replica that takes
 placeholder's place starts from them. So the node votes once in a term, over a restart and
 over the making of its replica too. A pre-vote is granted for a later term, unless the node
 has heard a leader of R within a minimum election timeout or has not run for that long
-(D-215). The node traces what it has promised as `RangePromised`. Until D-NNN a placeholder
+(D-215). The node traces what it has promised as `RangePromised`. A request for a vote that
+comes while the node makes its replica of R waits for that replica's core, which takes it
+before its first tick: a candidate asks once in a term, and a lost request would cost the
+election a whole timeout. It is dropped where no replica comes of it. Until D-NNN a placeholder
 voted for nobody, and one lost store could leave R without a leader for good (#220).
 
 A placeholder must still ask for its snapshot, and silence does not ask. A leader adds a

@@ -79,6 +79,7 @@ use crate::descriptor::RangeDescriptor;
 use crate::promise::Promise;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
+use crate::round::Unheld;
 use crate::server::lock;
 use crate::snapshot::{Identity, Install, Landing, Moment, Route, Snapshots, Started};
 use crate::variant::{NodeVariant, NodeVariants};
@@ -840,6 +841,13 @@ struct Holds {
     /// it (SHARD.md §5, Q22).
     // D-NNN: a placeholder votes where its engine has never held the range.
     promises: BTreeMap<RangeId, Promise>,
+    /// The request for a vote that came for a range while another held it, or while its new core
+    /// was on its way to the `raft` task. One a range, and none outlives what it waits for.
+    // D-NNN
+    asked: BTreeMap<RangeId, Unheld>,
+    /// The ranges that have a new replica here whose core the `raft` task does not have yet.
+    // D-NNN
+    made: BTreeSet<RangeId>,
 }
 
 impl SwitchOrSplit {
@@ -975,7 +983,40 @@ impl SwitchOrSplit {
     /// The replica of `range` is made, and its own hard state holds the promise from here on.
     // D-NNN
     pub(crate) fn kept(&self, range: RangeId) {
-        lock(&self.state).promises.remove(&range);
+        let mut state = lock(&self.state);
+        state.promises.remove(&range);
+        state.made.insert(range);
+    }
+
+    /// Keeps `request`, which asks for a vote, while its range is held or its new core is on its
+    /// way. A server gives its vote to the first that asks in a term, so the one that is kept
+    /// goes only for one of a later term. The `raft` task has it from [`asked`](Self::asked). It
+    /// goes unanswered where the hold ends with no replica and no vote ([`Inside`]).
+    // D-NNN
+    pub(crate) fn keep(&self, request: Unheld) {
+        let term = |of: &Unheld| match of.message {
+            Message::RequestVote { term, .. } => term,
+            _ => 0,
+        };
+        let mut state = lock(&self.state);
+        let range = request.range;
+        let waits = state.held.contains(&range) || state.made.contains(&range);
+        let kept = state.asked.get(&range).map_or(0, term);
+        if waits && term(&request) > kept {
+            state.asked.insert(range, request);
+        }
+    }
+
+    /// The request that was kept for `range`, once.
+    // D-NNN
+    pub(crate) fn asked(&self, range: RangeId) -> Option<Unheld> {
+        lock(&self.state).asked.remove(&range)
+    }
+
+    /// The `raft` task has the core of `range`, and what comes for it from here on is the core's.
+    // D-NNN
+    pub(crate) fn taken(&self, range: RangeId) {
+        lock(&self.state).made.remove(&range);
     }
 
     /// Whether anyone holds `range` now: what a directed test waits on.
@@ -1011,12 +1052,27 @@ impl Inside {
     }
 }
 
+impl Inside {
+    /// Lets go of the range once a placeholder's vote is written. The request that came meanwhile
+    /// stays, and the `raft` task asks for it as soon as it has the write's end.
+    // D-NNN
+    pub(crate) fn voted(mut self) {
+        if let Some(owner) = self.owner.take() {
+            lock(&owner.state).held.remove(&self.range);
+        }
+    }
+}
+
 impl Drop for Inside {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.take() {
             let mut state = lock(&owner.state);
             state.held.remove(&self.range);
             state.spans.remove(&self.range);
+            // D-NNN
+            if !state.made.contains(&self.range) {
+                state.asked.remove(&self.range);
+            }
         }
     }
 }

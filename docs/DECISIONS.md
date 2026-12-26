@@ -46814,6 +46814,30 @@ has held the range, a grant with no such promise behind it, a promise that goes 
 Each of its grants is still named alone. A vote that a restart has lost is named when the node makes the placeholder again, so no
 second candidate has to ask.
 
+### A request that comes while the replica is being made waits
+
+A candidate asks for a vote once in its term. A node that is making its replica of R dropped what came for R meanwhile. Before the
+rule that was a pre-vote, and a new right half asks for that again every heartbeat interval (Q21). With the rule a placeholder grants
+the pre-vote, the candidate stands, and its one request can reach the node while the node's own apply of the split makes the replica.
+Lost there, it cost the election a whole timeout.
+
+So the node keeps the request that comes while R is held, or while R's new core is on its way to the `raft` task
+(`SwitchOrSplit::keep`). It keeps one for each range, the first of the latest term, since that is the one that gets a server's vote.
+The `raft` task steps it into the core as soon as it has that, before the core's first tick. The core starts with the promise, so it
+refuses a second candidate of a term that the placeholder voted in. A request that comes while a placeholder's vote is being written
+is asked anew once the vote is on the disk. Where a maker ends with no replica the request is dropped, and a restart forgets it. A
+pre-vote is not kept, since it comes again. The network can bring any message that late, so the argument above needs nothing new, and
+check 20 judges the core's vote as any other. `VoteRequestNotKept` drops the request as before, and
+`a_request_for_a_vote_waits_for_the_replica_that_is_being_made` runs both.
+
+Over 1,000 seeds of the directed split's vote shape, in milliseconds from the split's first apply to the right half's first leader:
+
+| | median | p90 | p99 | longest | elections of 100 ms or more |
+|---|---|---|---|---|---|
+| the request is kept | 16.3 | 31.3 | 35.8 | 39.7 | 0 |
+| `VoteRequestNotKept` | 16.8 | 140.1 | 202.0 | 213.6 | 152 |
+| no placeholder votes | 32.5 | 47.0 | 52.2 | 54.7 | 0 |
+
 ### A leader counts no answer that says more than its own log holds
 
 A sweep of `IdBlockResumed` stopped a node in the core: a leader's `last - matched` went below zero. The variant gives one range id to
@@ -46826,8 +46850,8 @@ A leader only appends, and what a follower holds of its log came from it. So an 
 about another log. The leader leaves out all of it, whether it is a follower's answer or the end of a snapshot's stream, and traces
 `RaftAnswerBeyondLog`. Counted, it could commit an entry that the follower never had. The correct node's sweeps assert that there is
 none. Measured before the guard, over 6,000 seeds of the node's sweep under `IdBlockResumed`: 5 with this rule and 1 where no
-placeholder votes, each on an id that two splits had named. So it was there before the rule. Whether the rule makes it more frequent
-these counts do not say. The correct node had none on 1,000 seeds of that sweep, 1,000 of the sharded one and 200 of each directed run.
+placeholder votes, each on an id that two splits had named. So it was there before the rule. The rule may make it more frequent on
+that broken node, and these counts do not show it. The correct node had none on 1,000 seeds of that sweep, 1,000 of the sharded one and 200 of each directed run.
 
 ### Where it is not what was asked
 
@@ -46855,6 +46879,8 @@ voter is left that may vote, as before.
   that anybody may install.
 - *Votes of a rebuilt engine for ranges that are younger than the loss.* The node cannot tell which those are.
 - *A core for each placeholder.* It would write a term for every append that it hears, and hold a log for nothing.
+- *A candidate that asks again every heartbeat interval in its term.* That is Raft's own retry and as safe, and it mends a request
+  that the network lost too. It moves every run, those where no placeholder votes among them.
 
 ---
 

@@ -7,9 +7,16 @@
 //! placeholder's vote, the split's apply that makes the replica, and an install that makes it.
 //! Each does so under the range's hold in [`crate::install::SwitchOrSplit`]. A vote takes the hold
 //! in the step that decides it and lets go once it is synced, and a maker lets go once the range is
-//! in the host's table. So a maker that begins after a vote waits for it, and reads it. A candidate
-//! that asks while a maker has the hold gets no answer, and neither does one that asks while a
-//! vote is being written. The `raft` task never waits for the hold.
+//! in the host's table. So a maker that begins after a vote waits for it, and reads it. The `raft`
+//! task never waits for the hold.
+//!
+//! **A request for a vote that comes meanwhile waits.** A candidate asks once in a term, and a
+//! request that is lost costs an election that two voters could decide at once a whole timeout. So
+//! the node keeps the one that comes while the range is held, or while its new core is on its way
+//! to the `raft` task. The core takes it first of all, and it starts with the promise, so it gives
+//! no second vote in a term that the placeholder voted in. One that came while a vote was being
+//! written is asked anew once that is done. It is dropped where a maker ends with no replica. A
+//! pre-vote comes again, and is not kept.
 // D-NNN: a placeholder votes where its engine has never held the range.
 
 use std::collections::BTreeMap;
@@ -19,7 +26,6 @@ use std::time::Duration;
 use ananke_env::{Clock, Environment, Instant, TraceEvent};
 use ananke_raft::core::RaftConfig;
 use ananke_raft::store::{KeyPrefix, RaftStore, promise_into};
-use ananke_raft::types::ServerId;
 use ananke_raft::{Message, Output, Term};
 use ananke_storage::WriteBatch;
 
@@ -29,6 +35,7 @@ use crate::node::Answer;
 use crate::promise::{Past, Promise};
 use crate::range::RangeId;
 use crate::range_variant::RangeVariant;
+use crate::round::Unheld;
 
 /// What a node's placeholders vote by, beside what the host has.
 pub(super) struct Votes<E: Environment> {
@@ -107,16 +114,24 @@ impl<E: Environment> ServerHost<E> {
         term.max(promised)
     }
 
-    /// What the placeholder of `range` answers a candidate. It is silent where the node may not
+    /// Keeps `asked`, if it asks for a vote, for the replica of its range that is being made here.
+    /// `VoteRequestNotKept` drops it, and so does a node whose placeholders vote for nobody.
+    pub(super) fn waits_for_the_replica(&self, asked: &Unheld) {
+        let dropped = self
+            .range_variants
+            .contains(RangeVariant::VoteRequestNotKept);
+        let asks = matches!(asked.message, Message::RequestVote { .. });
+        if asks && self.votes.is_some() && !dropped {
+            self.switching.keep(asked.clone());
+        }
+    }
+
+    /// What the placeholder of a range answers a candidate. It is silent where the node may not
     /// vote ([`Past`]), and as any server is, but for its trace, where a request for a vote comes
     /// while it hears a leader. Another message gets no answer.
-    pub(super) fn candidate_asks(
-        &self,
-        range: RangeId,
-        from: ServerId,
-        message: &Message,
-    ) -> Answer {
-        let (term, pre, transfer) = match message {
+    pub(super) fn candidate_asks(&self, asked: &Unheld) -> Answer {
+        let (range, from) = (asked.range, asked.from);
+        let (term, pre, transfer) = match &asked.message {
             Message::PreVote { term, .. } => (*term, true, false),
             Message::RequestVote { term, transfer, .. } => (*term, false, *transfer),
             _ => return Answer::default(),
@@ -133,6 +148,9 @@ impl<E: Environment> ServerHost<E> {
                 || lock(&self.descriptors).contains_key(&range)
                 || lock(&self.stores).contains_key(&range),
         };
+        if past.held {
+            self.waits_for_the_replica(asked);
+        }
         if !past.may_vote() {
             return Answer::default();
         }
@@ -192,7 +210,9 @@ impl<E: Environment> ServerHost<E> {
                 env.trace(promised(range, next));
                 env.trace_decided(decided, vote(true));
                 switching.promised(range, next);
-                drop(hold);
+                if let Some(hold) = hold {
+                    hold.voted();
+                }
                 Ok(())
             })),
             later: vec![answer],

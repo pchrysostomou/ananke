@@ -90,7 +90,7 @@ use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
-use crate::round::Cores;
+use crate::round::{Cores, Unheld};
 use crate::snapshot::{self, Identity, Snapshots};
 use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord, ROOT_RANGE};
 use crate::variant::{NodeVariant, NodeVariants};
@@ -1587,6 +1587,7 @@ impl<E: Environment> ServerHost<E> {
         let store = lock(&self.stores).get(&range).cloned()?;
         let descriptor = descriptor?;
         lock(&self.placeholders).remove(&range);
+        self.switching.taken(range);
         lock(&self.descriptors).insert(range, descriptor.clone());
         lock(&self.replicas).insert(range, Arc::new(Mutex::new(Replica::new())));
         // Q13, D-057: the replica draws its election timeout from its own range's
@@ -1735,6 +1736,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 parent,
             } => {
                 lock(&self.placeholders).remove(range);
+                self.switching.taken(*range);
                 Some((core.clone(), Some(*parent)))
             }
             // A placeholder's install switched: the replica it created (§5, Q22).
@@ -1787,7 +1789,8 @@ impl<E: Environment> Host for ServerHost<E> {
     // D-109: the placeholder answers as a refused server does.
     // D-212: a re-seeded follower counts behind a fence.
     // D-NNN: and it votes where its engine has never held the range.
-    fn unheld(&self, range: RangeId, from: ServerId, message: Message) -> Answer {
+    fn unheld(&self, unheld: Unheld) -> Answer {
+        let (range, from) = (unheld.range, unheld.from);
         let mut outputs = Vec::new();
         let reseeded = self.on_a_reseed && !self.variants.contains(Variant::ReseededCountsAtOnce);
         // A range the node holds a descriptor or a store of is initialised here already
@@ -1795,12 +1798,13 @@ impl<E: Environment> Host for ServerHost<E> {
         // descriptor is in place from the creation's trace, its store a disk read later
         // — or a placeholder's install did, and the core takes its place once that task
         // reaches the input that carries it. Its messages meanwhile are dropped, as a
-        // core's are while it is down; they are no placeholder's to answer, and a
-        // placeholder made there would answer for a replica that holds the range
-        // (SHARD.md §5).
-        // D-109
+        // core's are while it is down, but for a request for a vote, which waits for the
+        // core. They are no placeholder's to answer, and a placeholder made there would
+        // answer for a replica that holds the range (SHARD.md §5).
+        // D-109, D-NNN
         let initialised = lock(&self.descriptors).contains_key(&range);
         if initialised || lock(&self.stores).contains_key(&range) {
+            self.waits_for_the_replica(&unheld);
             return Answer::default();
         }
         if lock(&self.placeholders).insert(range) {
@@ -1815,7 +1819,7 @@ impl<E: Environment> Host for ServerHost<E> {
             prev_index,
             entries,
             ..
-        } = &message
+        } = &unheld.message
             && self
                 .range_variants
                 .contains(RangeVariant::PlaceholderAcknowledges)
@@ -1840,7 +1844,7 @@ impl<E: Environment> Host for ServerHost<E> {
         let grants = self
             .range_variants
             .contains(RangeVariant::UninitialisedReplicaVotes);
-        match message {
+        match unheld.message {
             Message::AppendEntries {
                 term, prev_index, ..
             } => outputs.push(Output::Send {
@@ -1892,8 +1896,8 @@ impl<E: Environment> Host for ServerHost<E> {
                     },
                 });
             }
-            message => {
-                let mut answer = self.candidate_asks(range, from, &message);
+            _ => {
+                let mut answer = self.candidate_asks(&unheld);
                 outputs.append(&mut answer.early);
                 return Answer {
                     early: outputs,
@@ -1902,6 +1906,11 @@ impl<E: Environment> Host for ServerHost<E> {
             }
         }
         Answer::early(outputs)
+    }
+
+    // D-NNN
+    fn asked(&self, range: RangeId) -> Option<Unheld> {
+        self.switching.asked(range)
     }
 
     /// The right half is on the node: the `snapshot` task hosts its spans, and where
@@ -6335,6 +6344,7 @@ mod switch_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::round::Stamps;
 
     /// #166's review (N1): a non-voter's split apply that waits out another install,
     /// and meanwhile finds the store moved past its entry — P's own live install
@@ -7120,6 +7130,23 @@ mod tests {
         assert!(*lock(&checked));
     }
 
+    /// A range that the host of [`install_host`] holds nothing of.
+    const R9: RangeId = RangeId(9);
+
+    /// `message` from `from` for [`R9`], as the node hands it to a host with no core of it.
+    fn for_r9(env: &ananke_env::sim::SimEnv, from: ServerId, message: Message) -> Unheld {
+        Unheld {
+            range: R9,
+            from,
+            sender: None,
+            message,
+            stamps: Stamps {
+                decided: env.decision(),
+                received: None,
+            },
+        }
+    }
+
     /// A live replica with its task and store applied through `held`.
     async fn install_host(
         env: &ananke_env::sim::SimEnv,
@@ -7776,7 +7803,7 @@ mod tests {
                         sent: 0,
                         settled: false,
                     };
-                    let outputs = host.unheld(RangeId(9), ServerId(2), append).early;
+                    let outputs = host.unheld(for_r9(&env, ServerId(2), append)).early;
                     let marks = outputs.iter().filter_map(|output| match output {
                         Output::Send {
                             to: ServerId(2),
@@ -7805,7 +7832,6 @@ mod tests {
     fn a_placeholders_vote_is_written_before_its_answer_and_before_a_maker_reads_it() {
         use ananke_env::sim::{Sim, SimConfig};
 
-        const R9: RangeId = RangeId(9);
         let asks = |term, transfer| Message::RequestVote {
             term,
             last_index: 11,
@@ -7830,14 +7856,14 @@ mod tests {
                 ));
                 // Until then the node may not have heard a leader that is there.
                 env.clock().sleep(Duration::from_secs(1)).await;
-                let answer = host.unheld(R9, ServerId(2), asks(2, false));
+                let answer = host.unheld(for_r9(&env, ServerId(2), asks(2, false)));
                 let sends = |outputs: &[Output]| {
                     let sent = |output: &&Output| matches!(output, Output::Send { .. });
                     outputs.iter().filter(sent).count()
                 };
                 assert_eq!((sends(&answer.early), sends(&answer.later)), (0, 1));
                 // The write is under way: the placeholder answers nobody.
-                let second = host.candidate_asks(R9, ServerId(3), &asks(3, false));
+                let second = host.candidate_asks(&for_r9(&env, ServerId(3), asks(3, false)));
                 assert!(second.early.is_empty() && second.persist.is_none());
                 assert!(second.later.is_empty());
                 env.spawn("maker", {
@@ -7859,7 +7885,7 @@ mod tests {
                 // A replica is on the node: the host looked before it was, and asks under the hold.
                 let descriptor = lock(&host.descriptors)[&RangeId(2)].clone();
                 lock(&host.descriptors).insert(R9, descriptor);
-                let late = host.candidate_asks(R9, ServerId(3), &asks(3, false));
+                let late = host.candidate_asks(&for_r9(&env, ServerId(3), asks(3, false)));
                 assert!(late.early.is_empty() && late.persist.is_none() && late.later.is_empty());
                 lock(&steps).push("a replica is there".to_owned());
             }
@@ -7892,6 +7918,260 @@ mod tests {
         sim.run_for(Duration::from_secs(1));
         let vote = Some(ServerId(2));
         assert_eq!(*lock(&found), [(R9, Promise { term: 2, vote })]);
+    }
+
+    /// A request for a vote that comes while the node makes a replica of the range is answered once,
+    /// by the replica's core and before its first tick (SHARD.md §5, Q22): one that comes while the
+    /// maker has the range, and one that comes while the core is on its way to the `raft` task. One
+    /// of an earlier term, or of the same one, changes nothing, and one of a later term takes its
+    /// place. Where no replica comes of it, nothing is left of the request. One that comes while a
+    /// placeholder's vote is being written is answered after that. The core starts with what the
+    /// placeholder promised, so it refuses the second candidate of a term.
+    ///
+    /// The pair: `VoteRequestNotKept` drops each of them, and the candidate waits for its timeout.
+    // D-NNN
+    #[test]
+    fn a_request_for_a_vote_waits_for_the_replica_that_is_being_made() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        /// A term and the candidate that asks in it.
+        type Ask = (Term, u64);
+        #[derive(Clone, Copy, Default)]
+        struct Asks {
+            /// Before anyone makes a replica, all at once.
+            placeholder: &'static [Ask],
+            /// While a maker has the range that ends with no replica.
+            in_vain: &'static [Ask],
+            /// While the maker of the replica has the range.
+            held: &'static [Ask],
+            /// Once the replica is in the table, and before the `raft` task has its core.
+            made: &'static [Ask],
+        }
+        /// The votes of the range in their order, as (term, candidate, granted).
+        type Votes = Vec<(Term, u64, bool)>;
+        /// Those, and the answers that left.
+        type Seen = (Votes, Vec<(Term, bool)>);
+
+        let run = |variants: RangeVariants, asks: Asks| -> Seen {
+            let address = SocketAddr::from(([10, 0, 0, 1], 7404));
+            let mut sim = Sim::new(SimConfig::new(7));
+            let node = sim.add_node();
+            let env = sim.env(node);
+            let left: Arc<Mutex<Vec<(Term, bool)>>> = Arc::default();
+            env.clone().spawn("test", {
+                let (env, left) = (env.clone(), left.clone());
+                async move {
+                    let socket = env.net().bind(address).await.expect("a bind");
+                    env.clone().spawn("listen", async move {
+                        while let Ok((_, frame)) = socket.recv().await {
+                            for tagged in decode(&frame).expect("a batch frame").messages {
+                                let Message::RequestVoteResponse { term, granted } =
+                                    tagged.frame.message
+                                else {
+                                    panic!("an answer to a candidate: {tagged:?}")
+                                };
+                                assert_eq!(tagged.range, R9);
+                                lock(&left).push((term, granted));
+                            }
+                        }
+                    });
+                    let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                    let r2 = RangeId(2);
+                    let anchor = lock(&host.stores)[&r2].clone();
+                    let marks = crate::collection::Marks::default();
+                    host.votes = Some(votes::Votes::new(&env, anchor.clone(), marks, &host.raft));
+                    host.range_variants = variants;
+                    host.addrs.insert(ServerId(2), address);
+                    host.addrs.insert(ServerId(3), address);
+                    let switching = host.switching.clone();
+                    let (stores, descriptors) = (host.stores.clone(), host.descriptors.clone());
+                    let config = Configuration::of(&host.initial);
+                    let task = TaskConfig {
+                        id: host.id,
+                        // No tick comes before the test has ended.
+                        tick: Duration::from_secs(60),
+                        variants: NodeVariants::correct(),
+                        cores: Variants::correct(),
+                        ranges: variants,
+                    };
+                    let cores = Cores::new(NodeVariants::correct());
+                    let mut node = Node::new(env.clone(), task, cores, Outbox::new(), host);
+                    let (inbox, local) = (Inbox::new(4096), Queue::new());
+                    env.clone().spawn("raft", {
+                        let (inbox, local) = (inbox.clone(), local.clone());
+                        async move {
+                            let _ = node.raft(&inbox, &local).await;
+                        }
+                    });
+                    // Until then the node may not have heard a leader that is there.
+                    env.clock().sleep(Duration::from_secs(1)).await;
+                    let ask = |all: &'static [Ask]| {
+                        for (term, from) in all {
+                            let request = Received {
+                                range: R9,
+                                from: ServerId(*from),
+                                sender: address,
+                                message: Message::RequestVote {
+                                    term: *term,
+                                    last_index: 11,
+                                    last_term: 1,
+                                    transfer: false,
+                                },
+                                bytes: 64,
+                                received: env.decision(),
+                            };
+                            assert!(inbox.admit(request).is_admitted());
+                        }
+                        env.clock().sleep(Duration::from_millis(50))
+                    };
+                    let span = Bytes::from_static(b"m")..Bytes::from_static(b"z");
+                    ask(asks.placeholder).await;
+                    let hold = switching.enter_to_make(&env, R9, span.clone()).await;
+                    ask(asks.in_vain).await;
+                    drop(hold);
+                    // As the split's apply makes it: under the hold, with the promise in its batch,
+                    // and in the table before the store is open and the core on its way.
+                    let hold = switching.enter_to_make(&env, R9, span).await;
+                    ask(asks.held).await;
+                    let (term, vote) = switching.hard_state(R9, (1, None), variants);
+                    let (prefix, mut batch) = (KeyPrefix::group(R9.get()), WriteBatch::new());
+                    ananke_raft::store::promise_into(&prefix, term, vote, &mut batch);
+                    anchor.engine().write(batch, true).await.expect("written");
+                    let descriptor = lock(&descriptors)[&r2].clone();
+                    lock(&descriptors).insert(R9, descriptor);
+                    switching.kept(R9);
+                    drop(hold);
+                    ask(asks.made).await;
+                    let (store, _) = anchor.open_sibling(prefix).await.expect("a store");
+                    let core = Raft::restore_compacted(
+                        ServerId(1),
+                        config,
+                        RaftConfig {
+                            range: R9.get(),
+                            ..RaftConfig::default()
+                        },
+                        7,
+                        store.term(),
+                        store.vote(),
+                        0,
+                        0,
+                        None,
+                        Vec::new(),
+                        false,
+                    )
+                    .promised_nothing();
+                    lock(&stores).insert(R9, Arc::new(store));
+                    local.push(Local::RangeAdded {
+                        range: R9,
+                        parent: r2,
+                        core: Box::new(core),
+                    });
+                }
+            });
+            sim.run_for(Duration::from_secs(2));
+            let vote = |event: &TraceEvent| match event {
+                TraceEvent::RaftVote {
+                    range: 9,
+                    term,
+                    candidate,
+                    granted,
+                    ..
+                } => Some((*term, *candidate, *granted)),
+                _ => None,
+            };
+            let trace = sim.trace();
+            let votes = trace.iter().filter_map(|record| vote(&record.event));
+            let votes = votes.collect();
+            let left = lock(&left).clone();
+            (votes, left)
+        };
+
+        let nobody = Asks::default();
+        let one: &'static [Ask] = &[(3, 2)];
+        let cases: [(&str, Asks, Votes, Votes); 7] = [
+            (
+                "held",
+                Asks {
+                    held: one,
+                    ..nobody
+                },
+                vec![(3, 2, true)],
+                vec![],
+            ),
+            (
+                "made",
+                Asks {
+                    made: one,
+                    ..nobody
+                },
+                vec![(3, 2, true)],
+                vec![],
+            ),
+            (
+                "an earlier term and the same one",
+                Asks {
+                    held: &[(3, 2), (2, 3), (3, 3)],
+                    made: &[(2, 3), (3, 3)],
+                    ..nobody
+                },
+                vec![(3, 2, true)],
+                vec![],
+            ),
+            (
+                "a later term",
+                Asks {
+                    held: one,
+                    made: &[(4, 3)],
+                    ..nobody
+                },
+                vec![(4, 3, true)],
+                vec![],
+            ),
+            (
+                "in vain",
+                Asks {
+                    in_vain: one,
+                    ..nobody
+                },
+                vec![],
+                vec![],
+            ),
+            (
+                "while a vote is written",
+                Asks {
+                    placeholder: &[(2, 2), (3, 3)],
+                    ..nobody
+                },
+                vec![(2, 2, true), (3, 3, true)],
+                vec![(2, 2, true)],
+            ),
+            (
+                "the term that the placeholder voted in",
+                Asks {
+                    placeholder: &[(2, 2)],
+                    held: &[(2, 3)],
+                    ..nobody
+                },
+                vec![(2, 2, true), (2, 3, false)],
+                vec![(2, 2, true)],
+            ),
+        ];
+        let dropped = RangeVariants::of(&[RangeVariant::VoteRequestNotKept]);
+        for (case, asks, answered, before) in cases {
+            for (variants, votes) in [(RangeVariants::correct(), answered), (dropped, before)] {
+                let left = votes.iter().map(|(term, _, granted)| (*term, *granted));
+                let left: Vec<(Term, bool)> = left.collect();
+                assert_eq!(run(variants, asks), (votes, left), "{case}, {variants:?}");
+            }
+        }
+        // It is the promise in the core's start that refuses that second candidate.
+        let forgets = RangeVariants::of(&[RangeVariant::ReplicaForgetsPromise]);
+        let asks = Asks {
+            placeholder: &[(2, 2)],
+            held: &[(2, 3)],
+            ..nobody
+        };
+        assert_eq!(run(forgets, asks).0, [(2, 2, true), (2, 3, true)]);
     }
 
     /// An install that finds a replica on its store keeps the word that the store's loss is
