@@ -938,6 +938,7 @@ pub fn describe(output: &Output) -> &'static str {
         Output::ReadDropped { .. } => "read-dropped",
         Output::Trace(_) => "trace",
         Output::Snapshot(SnapshotAction::Take) => "snapshot-take",
+        Output::Snapshot(SnapshotAction::Stop { .. }) => "snapshot-stop",
         Output::Snapshot(_) => "snapshot-stream",
     }
 }
