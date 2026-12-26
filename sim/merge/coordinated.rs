@@ -26,9 +26,9 @@ use crate::split::watch;
 /// after 481 ms at most. Half a second leaves no room for the question to each of them that comes then,
 /// nor for a lost leader: the merge's task goes on to the next server only every 100 ms, and with a
 /// leader lost at the begin 66 of 2,000 attempts were given up before they had frozen anything. At a
-/// second none of 400 was. At a quarter of a second an operator's request, which lives as long as the
-/// wait, found the right range's leader on no try in 282 of 1,200 runs. Two seconds gained nothing and
-/// kept the range frozen a second longer.
+/// second none of 2,000 was. At a quarter of a second, which is also how long an operator's request
+/// lives then, no attempt began within ten seconds in 282 of 1,200 runs. Two seconds gained nothing
+/// over 200 seeds and kept the range frozen a second longer.
 pub const WAIT: NonZeroU64 = NonZeroU64::new(100).unwrap();
 /// The most that one step of an attempt may take before the run is given up as stuck.
 const STUCK: Duration = Duration::from_secs(10);

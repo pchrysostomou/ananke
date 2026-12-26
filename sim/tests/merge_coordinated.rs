@@ -11,6 +11,13 @@ use ananke_sim::merge::coordinated::{Attempt, Shape, attempt};
 use ananke_sim::merge::{Freer, LEFT, RIGHT};
 use ananke_sim::{seeds, sweep};
 
+/// The longest that it may take from the begin of an attempt, or of a freeze that came after it, until
+/// both ranges serve again. The most of 1,000 runs of each shape was 2.77 s, where a leader was lost at
+/// the abort. The leader of the frozen range asks once in every wait, which is a second here. So the
+/// bound has room for one more question that the network loses, and for two more entries that are sent
+/// again after 100 ms.
+const SERVES: Duration = Duration::from_secs(4);
+
 /// What one run showed.
 struct Shown {
     /// For each attempt, how long it took from its begin until the last replica of the right range was
@@ -174,8 +181,20 @@ fn holds(shape: Shape, attempts: usize) {
         held.iter().all(|shown| shown.proposed >= attempts),
         "{shape:?}: an attempt ended without a record of who proposed that"
     );
+    // Where a leader is lost at the begin, the search for the next one can take the whole wait. That
+    // was so in none of 1,000 runs on either side. At a later step the range is frozen already.
+    let idle = held.iter().filter(|shown| shown.idle.is_some()).count();
+    assert!(
+        idle * 100 <= held.len(),
+        "{shape:?}: {idle} of {seeds} runs froze nothing"
+    );
     let never = held.iter().filter(|shown| shown.closed.contains(&None));
     assert_eq!(never.count(), 0, "{shape:?}: a range never served again");
+    let longest = held.iter().flat_map(|shown| &shown.closed).flatten().max();
+    assert!(
+        longest <= Some(&SERVES),
+        "{shape:?}: both ranges served again only after {longest:?}, and not within {SERVES:?}"
+    );
 }
 
 /// **A coordinator that nothing disturbs** freezes the right range, waits, gives the attempt up and
