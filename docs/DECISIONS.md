@@ -46941,6 +46941,9 @@ It judges the first 20 seeds on which one of the other two is elected in that ti
   (D-212). So it and server 2 refused server 1's request, and the range had an ordinary election. That is one of 13,000 hand-overs. The fence cannot
   just be left out: it is what lets the follower count again.
 - An operator that names another server again and again can hold writes back for as long as it does so.
+- **One shape of the node's sweep is rarer.** A server that starts again and then does a second split is what `IdBlockResumed` needs. That is reached on 5 of 100
+  seeds, and was on 26. The variant is caught on 56 of 100, and was on 80. The second rule does it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957274317)). The other 96 rates of the
+  variants stay within three standard errors ([before](https://github.com/pchrysostomou/ananke/actions/runs/51952606796), [now](https://github.com/pchrysostomou/ananke/actions/runs/51937069473)).
 
 ---
 
