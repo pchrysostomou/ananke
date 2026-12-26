@@ -45761,4 +45761,62 @@ exactly these cases:
 
 ---
 
+## D-NNN — A change of voters whose new server is silent is given up, and an operator that hears no leader asks meta who has the range now (`crates/ananke-raft/src/core.rs`, `crates/ananke-shard/src/movement.rs`, `sim/collection.rs`, #316, #317, #399)
+
+A change of voters begins with a phase that is not in the log. The leader takes the request, and feeds the
+servers that it is to add as learners, which follow the log and count for nothing. When they have caught
+up it appends the joint entry, the first entry of the change itself. Only the leader's memory knows of the
+change until then. Raft's thesis says in §4.2.1 that a leader gives a change up whose new server is
+unavailable. This core did not. A new server that crashed right after the request was accepted held the
+change open for as long as its leader led. The leader refused every other change and every split of the
+range meanwhile (#317), and a server that it had fed kept a replica that nobody would ever admit (#316).
+
+**Decided under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):**
+
+1. **The leader gives a change up** if its joint entry is not in the log and a server that it is to add has
+   been silent for ten maximum election timeouts. The time runs for each of those servers by itself, in the
+   leader's own ticks, from the moment the change is accepted. An answer to an append starts it over,
+   whatever the answer says, and so does word that a chunk of a snapshot was taken. So a server that is slow
+   is never cut off. The time is the one after which a replica asks whether its range has left it (D-166).
+2. **Only silence ends a change.** A server that answers and never catches up keeps it (#382), and so does a
+   voter in force that is silent. A collector's question is no answer, though it shows that the node is up:
+   it says nothing of the log.
+3. **What giving up does.** The leader takes other changes and splits again. It forgets what it knew of the
+   servers that it was to add, unless they are members. It sends them nothing more, a stream to one of them
+   ends (`SnapshotAction::Stop`), and a late answer counts for nothing. The no-op that the change put into
+   the log stays, and the configuration in force is what it was.
+4. **The trace says so** (`RaftChangeGivenUp`: the range, the term, the voters asked for and the silent
+   server). The checks that follow a change from its acceptance end it there, and each still sees what it
+   saw. Check 13 names a leader that gives up a change it has not open, that brings in a joint entry of it
+   without a new acceptance, or that counts an answer of the silent server later in its term. Check 14 names
+   one that gives up a change it has not open, and goes on to ask the configuration in force.
+5. **An operator that hears no leader within its patience** reads the range's descriptor again from meta and
+   asks the voters that it names, beside those it had (#399). An earlier move that it gave up can complete
+   after all, and then the range is led from a node that it does not know. If no leader answers then either
+   and the descriptor is past the generation of the move, with other voters, the move is `abandoned` as after
+   a leader's word (D-234). The range takes its request no more.
+
+**The two times may be equal.** A leader refuses the question of a node that it is adding, since its own
+descriptor still leaves that node out, and the answer would have the node delete its replica (D-166,
+check 14). Ten timeouts is also what a replica waits before it asks. So a node whose silence began before the
+change was accepted asks while the change is open, and is refused. One that is still silent when the leader
+has given the change up asks again after another ten, is told that it is out, and deletes the replica. Six
+directed runs of `sim/collection.rs` show the refusal, and were built on a change that stayed open for ever.
+They now have the question come about a second before the leader would give the change up, and each test
+measures that from the trace. One more shape shows the other side. The way to the node stays closed, the
+leader gives the change up, the node collects the replica that the move left there, and the same move is
+made again and done. #316 is closed by this.
+
+**Not chosen.**
+- *To count a collector's question as an answer.* It would keep the change open for a node whose way back to
+  the leader is cut, for as long as it is cut, and #317 would be back.
+- *A second time for the change, longer than the replica's.* The refusal does not need it, as said above.
+- *To end the change in the log.* Nothing of it is there but a no-op.
+
+**Not covered.** With `joint_before_caught_up` (the mistake of D-169) a change has no learners and the rule does
+not touch it.
+
+---
+
 _Next entry: D-237. Add one before implementing anything not covered above._

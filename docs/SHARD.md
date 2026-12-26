@@ -1371,7 +1371,11 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    says only that the operator stopped waiting. The change can still be under way in a leader
    that goes on leading, and can complete later, for as long as the new server answers. Until
    it has completed or is given up, the leader refuses every other change of X's voters and
-   every split of X. To begin again is an ordinary begin.
+   every split of X. To begin again is an ordinary begin. A replica that the new server was
+   given is refused its question until then, and collected by step 5 after it. An operator that hears no
+   leader of X within its patience reads X's descriptor again from meta and asks the voters that it
+   names too: an earlier move that it gave up may have completed, and the leader may be on a node
+   that it does not know (D-NNN).
    `d` may hold a replica of X from the first attempt. Then the move is refused until `d` has
    deleted it by step 5, and the operator is told that waiting helps. If X's leader has
    another descriptor by then, the operator is told to read it again (D-234). And a
