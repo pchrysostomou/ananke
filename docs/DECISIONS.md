@@ -44533,7 +44533,7 @@ left over. And from every state such an end can be reached, so nothing goes roun
 
 With all the rules there is no harm in any state. In the tests that run with every change, 30 runs go
 through 211,441 states, each to its end. At night 41 runs go through 1,970,542, and the largest has 407,084
-([both](https://github.com/pchrysostomou/ananke/actions/runs/51927065329)). Among them are the few that
+([both](https://github.com/pchrysostomou/ananke/actions/runs/51927677717)). Among them are the few that
 leave out a rule which does no harm, below.
 
 D-208's point 6 asks for seven things. The model runs without each of them, and here is what it finds:
@@ -44634,7 +44634,7 @@ can be the right half. R would stay frozen for good.
 
 ### Which settings run when
 
-The small settings run at every tier. The tests take @TIME@ s in a debug build, where the limit was ten. The
+The small settings run at every tier. The tests take 4.2 s in a debug build, where the limit was ten. The
 large ones run where a tier has 1,000 seeds or more, since those tiers build optimized. That is every night,
 and before a merge.
 
@@ -44657,10 +44657,10 @@ the gate, the waits, and the order of the looks. One break or more was planted i
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51847181658)).
 
 The model is held too. Each run that goes to its end names how many states it has and how many of them are
-ends, so a model that leaves out a step, or takes two states for one, fails. Each kind of harm is found by at
-least one run, and so is a model that goes round for ever. The review had broken the model in 17 places and
-the rules in 24, and 16 of the 41 went unnoticed. Planted again, with nine more for the new rule, all but four fail a test
-([run](https://github.com/pchrysostomou/ananke/actions/runs/@RUN@)). Those four
+ends, so a model that leaves out a step, or takes two states for one, fails. Each kind of harm is found by
+at least one run, and so is a model that goes round for ever. The review had broken the model in 17 places
+and the rules in 24, and 16 of the 41 went unnoticed. Planted again, with nine more for what is new here, all
+but four fail a test ([run](https://github.com/pchrysostomou/ananke/actions/runs/51927695178)). Those four
 change nothing, since what each of them leaves out is held a second time in another place.
 
 ### SHARD.md
