@@ -28,6 +28,15 @@ const FROZE: Duration = Duration::from_secs(1);
 /// each.
 const SERVES: Duration = Duration::from_millis(800);
 
+/// The longest that a freeze may last once a node that crashed at one of the four entries is back.
+/// The most of 4,000 runs was 494 ms. The bound leaves room for five more proposals that the network
+/// loses, 100 ms each.
+const FROZE_ONCE_BACK: Duration = Duration::from_secs(1);
+/// The longest that a range may take to serve again after the thaw of such a run. The node can be
+/// down still, and its ranges without a leader. The most of 4,000 runs was 587 ms. The bound leaves
+/// room for two more gets that find no answer and are given up after 250 ms each.
+const SERVES_ONCE_BACK: Duration = Duration::from_millis(1_100);
+
 /// What one run showed.
 struct Shown {
     /// The longest time that a freeze lasted over the time that the driver held it.
@@ -206,12 +215,24 @@ fn a_crash_at(entry: Entry) {
     );
     assert_eq!(never, 0, "runs in which a range never served again");
     assert!(!moments.contains(&0), "a moment had no run: {moments:?}");
+    assert!(
+        froze <= Some(FROZE_ONCE_BACK),
+        "a freeze lasted {froze:?} after the node was back, and not at most {FROZE_ONCE_BACK:?}"
+    );
+    assert!(
+        serves
+            .iter()
+            .flatten()
+            .all(|long| *long <= SERVES_ONCE_BACK),
+        "a range served {serves:?} after the thaw, and not within {SERVES_ONCE_BACK:?}"
+    );
 }
 
 /// **A node crashes at `MergeBegin`**, on every seed: before the entry's batch is on its disk,
 /// between the batch and its record, or after that. It is the leader of either range, or the node
 /// that leads neither. It comes back with the state that its disk holds, the attempt goes on and is
-/// given up, and both ranges serve again. Every check of the case without a crash is asked.
+/// given up. The freeze ends within [`FROZE_ONCE_BACK`] of the node's start, and each range serves
+/// again within [`SERVES_ONCE_BACK`] of the thaw. Every check of the case without a crash is asked.
 #[test]
 fn a_node_that_crashes_as_a_merge_begins_comes_back_with_what_it_wrote() {
     a_crash_at(Entry::Begin);
@@ -236,32 +257,35 @@ fn a_node_that_crashes_as_a_range_is_freed_comes_back_with_what_it_wrote() {
 }
 
 /// **An abort is told only once it is in the trace** (SHARD.md §6). L's leader is asked how the
-/// attempt stands as it writes the abort, and crashes between the abort's batch and its record. If
-/// it had answered in between, the right range would be freed by an abort that no record shows, and
-/// check 12 would name that. The question comes again once the node is back, and is answered.
+/// attempt stands before the abort commits, and may answer only after that. It crashes between the
+/// abort's batch and its record. If it had answered in between, whoever asked would free the right
+/// range by an abort that no record shows. The question comes again once the node is back, and is
+/// answered. In one run of four at least the leader's core comes to the question in between.
 #[test]
 fn an_abort_is_told_only_once_the_trace_has_it() {
     let seeds = seeds();
-    let failed: Vec<String> = sweep(seeds, |seed| {
+    let shown = sweep(seeds, |seed| {
         let told = asked_as_it_aborts(seed);
         told.run.check()?;
-        let [there, plain] = told.committed;
-        if told.early || there != plain {
-            return Err(format!(
-                "seed {seed}: told before the record: {}, committed at {there:?}, and at {plain:?} \
-                 without the crash",
-                told.early
-            ));
+        if told.early {
+            return Err(format!("seed {seed}: told before the record"));
         }
-        Ok(())
-    })
-    .into_iter()
-    .filter_map(Result::err)
-    .collect();
+        Ok(told.between)
+    });
+    let failed: Vec<&String> = shown.iter().filter_map(|one| one.as_ref().err()).collect();
     assert!(
         failed.is_empty(),
         "{} of {seeds} seeds:\n{}",
         failed.len(),
-        failed.join("\n")
+        failed
+            .iter()
+            .map(|why| format!("{why}\n"))
+            .collect::<String>()
+    );
+    let between = shown.iter().filter(|one| **one == Ok(true)).count();
+    println!("{seeds} seeds: the leader came to the question in between in {between} runs");
+    assert!(
+        between * 4 >= shown.len(),
+        "the leader came to the question in between in {between} of {seeds} runs"
     );
 }

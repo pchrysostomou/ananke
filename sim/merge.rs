@@ -21,6 +21,7 @@ use ananke_shard::descriptor::RangeDescriptor;
 use ananke_shard::invariants::merge::{AfterHeal, Merges, merges};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::server::ServerConfig;
 use ananke_shard::system::META_RANGE;
 use bytes::Bytes;
 
@@ -76,16 +77,21 @@ impl Pair {
     /// `faults` each.
     #[must_use]
     pub fn quiet(seed: u64, faults: f64) -> Self {
-        let mut config = SimConfig::new(seed);
-        config.net.p_drop = faults;
-        config.net.p_duplicate = faults;
-        config.net.delay_min = Duration::from_millis(1);
-        config.net.delay_max = Duration::from_millis(10);
-        config.fs.latency_min = Duration::from_micros(100);
-        config.fs.latency_max = Duration::from_millis(2);
-        let nodes = (1..=NODES).map(fixture::config);
+        Self::configured(seed, faults, fixture::config)
+    }
+
+    /// As [`quiet`](Self::quiet), with each node as `config` has it.
+    fn configured(seed: u64, faults: f64, config: impl Fn(u64) -> ServerConfig) -> Self {
+        let mut sim = SimConfig::new(seed);
+        sim.net.p_drop = faults;
+        sim.net.p_duplicate = faults;
+        sim.net.delay_min = Duration::from_millis(1);
+        sim.net.delay_max = Duration::from_millis(10);
+        sim.fs.latency_min = Duration::from_micros(100);
+        sim.fs.latency_max = Duration::from_millis(2);
+        let nodes = (1..=NODES).map(config);
         Self {
-            cluster: Cluster::with_sim(config, nodes, fixture::start),
+            cluster: Cluster::with_sim(sim, nodes, fixture::start),
             stats: SharedStats::default(),
             proposed: Vec::new(),
         }

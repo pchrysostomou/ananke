@@ -157,13 +157,11 @@ pub(super) struct Attempt {
 }
 
 /// What a run without a crash shows of an entry on one server.
-pub(super) struct Found {
+struct Found {
     /// The entry's index in its range's log.
-    pub(super) index: u64,
-    /// When the server committed it.
-    pub(super) committed: Instant,
-    /// The scheduler's steps from the entry's sending to that commit, and to the server's own
-    /// record of the entry.
+    index: u64,
+    /// The scheduler's steps from the entry's sending to the server's commit of it, and to its own
+    /// record of it.
     steps: [u64; 2],
 }
 
@@ -252,7 +250,7 @@ impl Attempt {
 
     /// Sends `entry` and runs until `server`'s own record of it. The index comes from that record
     /// and not from a proposal: the leader may lose the first copy's entry to another leader.
-    pub(super) fn find(&mut self, entry: Entry, server: u64) -> Found {
+    fn find(&mut self, entry: Entry, server: u64) -> Found {
         let node = self.pair.cluster.node(server).0;
         let mut commits = Vec::new();
         self.step_until(entry, |steps, fresh| {
@@ -261,20 +259,19 @@ impl Attempt {
             for record in own {
                 match &record.event {
                     TraceEvent::RaftCommit { range, index, .. } if *range == entry.range() => {
-                        commits.push((*index, record.at, steps));
+                        commits.push((*index, steps));
                     }
                     event => recorded = recorded.or(entry.recorded_by(event)),
                 }
             }
             let index = recorded?;
-            let (_, committed, commits) = commits
+            let (_, committed) = commits
                 .iter()
-                .find(|(up_to, ..)| *up_to >= index)
+                .find(|(up_to, _)| *up_to >= index)
                 .expect("a replica applies what it has committed");
             Some(Found {
                 index,
-                committed: *committed,
-                steps: [*commits, steps],
+                steps: [*committed, steps],
             })
         })
     }
@@ -425,7 +422,7 @@ pub fn crash_at(seed: u64, entry: Entry) -> Crashed {
     let mut attempt = Attempt::up_to(seed, entry);
     let victim = attempt.server(crash.place);
     let from = attempt.pair.cluster.sim.trace_len();
-    let Found { index, steps, .. } = Attempt::up_to(seed, entry).find(entry, victim);
+    let Found { index, steps } = Attempt::up_to(seed, entry).find(entry, victim);
     let crashes = match crash.moment {
         Moment::Committed => steps[0],
         Moment::Synced => steps[1] - 1,
