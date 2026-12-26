@@ -84,7 +84,8 @@ pub struct Judge {
     checker: Checker,
     /// The changes under way, each by its leader's node and its range, with the voters that it
     /// asks for. No answer from outside one matters: with each change a leader's record of a
-    /// learner begins anew.
+    /// learner begins anew. One that its leader gave up asks for no voters any more, and stays
+    /// here until its leader takes another: an answer that is on its way comes in that one.
     changing: BTreeMap<(u64, u64), Vec<u64>>,
     sent: BTreeMap<MessageId, Sent>,
     waiting: Vec<Waiting>,
@@ -150,6 +151,12 @@ impl Judge {
                 if self.changing.is_empty() {
                     self.sent.clear();
                     self.waiting.clear();
+                }
+            }
+            // D-245: the leader's next change is another one, though it may ask for the same voters.
+            TraceEvent::RaftChangeGivenUp { range, .. } => {
+                if let Some(voters) = node.and_then(|node| self.changing.get_mut(&(node, *range))) {
+                    voters.clear();
                 }
             }
             TraceEvent::MessageSent { id, payload, .. } if !self.changing.is_empty() => {
@@ -562,6 +569,62 @@ mod tests {
         };
         assert!(story(520));
         assert!(!story(500));
+    }
+
+    /// The same change again, once the leader has given it up, is another change: an answer that
+    /// came in the first one says nothing of it. One that was on its way then does, for the leader
+    /// takes it in like any other.
+    // D-245
+    #[test]
+    fn an_answer_from_before_a_change_was_given_up_says_nothing_of_the_next() {
+        // The answer goes at `sent` and comes at `came`. A node that leads a range in a term
+        // accepts the change to these voters at 400 ms and gives it up at 505 ms, and at 510 ms
+        // leader 1 accepts the change that it began with.
+        let story = |sent: u64, came: u64, gives_up: Option<(u32, u64, u64)>| {
+            let accepted = |range, term| TraceEvent::RaftChangeAccepted {
+                range,
+                voters: vec![1, 2, 4],
+                applied: 0,
+                term,
+            };
+            let given_up = |range, term| TraceEvent::RaftChangeGivenUp {
+                range,
+                voters: vec![1, 2, 4],
+                silent: 4,
+                term,
+            };
+            let taken = TraceEvent::RaftAppend {
+                server: 4,
+                range: GROUP,
+                index: 7,
+                entry_term: 2,
+                hash: 7,
+            };
+            let mut middle = delivered(came, 1, 1, payload(0)).to_vec();
+            (middle[0].at, middle[0].decided) = (ms(sent), ms(sent));
+            if let Some((node, range, term)) = gives_up {
+                middle.push(at(400, node, accepted(range, term)));
+                middle.push(at(505, node, given_up(range, term)));
+            }
+            middle.extend([
+                at(510, 1, accepted(GROUP, 2)),
+                at(511, 4, created(8)),
+                at(512, 4, taken),
+                at(513, 4, created(9)),
+            ]);
+            middle.sort_by_key(|record| record.at);
+            named(middle, 0)
+        };
+        let gives_up = Some((1, GROUP, 2));
+        assert!(!story(499, 500, gives_up), "it came in the first change");
+        assert!(story(519, 520, gives_up), "it is of the second one");
+        assert!(story(504, 520, gives_up), "it was on its way as one ended");
+        assert!(story(507, 520, gives_up), "it went between the two");
+        assert!(story(499, 500, None), "it is one change, asked for twice");
+        // What the leader of an earlier term gives up, or this node in another range, does not
+        // end this change.
+        assert!(story(499, 500, Some((2, GROUP, 1))));
+        assert!(story(499, 500, Some((1, GROUP + 1, 2))));
     }
 
     /// The joint entry of another range takes no answer of this one out of the wait. That there is
