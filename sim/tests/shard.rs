@@ -4413,6 +4413,74 @@ fn a_chain_of_splits_carries_a_quarantine_down(
 // --- The owner's ruling of 2026-11-09 (#220; D-113 §6): a right half the correct system
 // leaves wedged for good, excused from the meta convergence bound and from nothing else.
 
+/// What the whole check says of a run as found in which nobody can lead the right half `range`: the
+/// meta convergence bound names it, which is that check seeing #220, and every other check holds.
+// D-251
+fn only_the_meta_bound_names(report: &shard::Report, range: u64) -> String {
+    let why = report
+        .check()
+        .expect_err("as found nobody can lead the range, and meta never names it");
+    assert!(
+        why.contains(&format!("meta does not name range {range} ")),
+        "{why}"
+    );
+    assert_eq!(report.meta_converges(), Err(why.clone()));
+    // `check` stops at the bound: what it asks after it.
+    report.retries_take_effect().unwrap();
+    report.moves_without_an_end().unwrap();
+    report.losses_are_named().unwrap();
+    report.checked.no_vote_after_a_loss().unwrap();
+    report.new_voters().unwrap();
+    why
+}
+
+/// `records` as they read had `node` come past the splits that made `halves` (parent, right half and
+/// index of each) as node `like` did, by an install of the parent. It holds nothing of a right half
+/// then. Where it was the only one that could vote, nobody is left to stand, so no placeholder's
+/// vote elects anybody and the exception from the meta bound still stands.
+// D-251
+fn never_made_by(
+    records: &[TraceRecord],
+    node: u64,
+    like: u64,
+    halves: &[(u64, u64, u64)],
+) -> Vec<TraceRecord> {
+    let is_half = |range: u64| halves.iter().any(|&(_, right, _)| right == range);
+    let mut edited = Vec::with_capacity(records.len());
+    for record in records {
+        let mut record = record.clone();
+        if node_of(&record) == Some(node) {
+            match record.event {
+                TraceEvent::RangeCreated { range, .. } if is_half(range) => continue,
+                // It still says what the right half was split from, and of no node that it did.
+                TraceEvent::RangeSplit { right, .. } if is_half(right) => record.node = None,
+                _ => {}
+            }
+        }
+        if let TraceEvent::RaftSnapshot {
+            server,
+            range,
+            last_index,
+            taken: false,
+            ..
+        } = record.event
+            && server == like
+            && halves
+                .iter()
+                .any(|&(parent, _, split)| parent == range && last_index >= split)
+        {
+            let mut own = record.clone();
+            own.node = node_id(node);
+            if let TraceEvent::RaftSnapshot { server, .. } = &mut own.event {
+                *server = node;
+            }
+            edited.push(own);
+        }
+        edited.push(record);
+    }
+    edited
+}
+
 /// Seeds 2272 and 7949, the two seeds of ten thousand on which the correct system fails the meta
 /// convergence bound without the exception. Node 3 alone ever leads the right half, crashes
 /// before meta applied its update and is refused; node 1 and node 3 hold only placeholders, whose
@@ -4461,8 +4529,8 @@ fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bou
         ],
     )] {
         let report = pinned_as_found(seed);
-        report.check().unwrap();
-        report.meta_converges().unwrap();
+        // D-251: the server as found has #220, and the bound says so.
+        let named = only_the_meta_bound_names(&report, first_failure);
         assert!(
             report.refusals().iter().any(|(node, _)| *node == 3),
             "seed {seed}: node 3's store was not refused: read its trace"
@@ -4510,60 +4578,39 @@ fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bou
             assert!(half.others.is_empty(), "seed {seed}, range {range}");
 
             assert!(half.excused(), "seed {seed}, range {range}");
+            // D-251: node 3's store was refused, so its placeholder votes for nobody. Node 1's
+            // votes, and with node 2 that is a majority: the exception takes the range no more.
+            assert_eq!(
+                half.voting,
+                BTreeSet::from([1]),
+                "seed {seed}, range {range}"
+            );
+            assert!(
+                half.can_elect() && !half.still_excused(),
+                "seed {seed}, range {range}"
+            );
             let lag_of = |lags: Vec<shard::MetaLag>| lags.iter().any(|lag| lag.range == range);
-            assert!(lag_of(report.meta_lags_excused()), "seed {seed}");
+            assert!(!lag_of(report.meta_lags_excused()), "seed {seed}");
             assert!(lag_of(report.meta_lags_of_live_ranges()), "seed {seed}");
-            assert!(!lag_of(report.meta_lags_asked()), "seed {seed}");
+            assert!(lag_of(report.meta_lags_asked()), "seed {seed}");
         }
-        let without = report
-            .meta_converges_without_the_exception()
-            .expect_err("the bound fails this seed without the exception");
-        assert!(
-            without.contains(&format!("meta does not name range {first_failure} ")),
-            "seed {seed}: the failure the exception stands in front of: {without}"
+        assert_eq!(
+            report.meta_converges_without_the_exception(),
+            Err(named),
+            "seed {seed}: the exception hides nothing of the failure that it stood in front of"
         );
     }
-    // D-221: the correct node's run. D-231: the right halves that it excuses, one by one.
+    // D-251: on the server as it stands no right half is left that nobody can lead, and meta names
+    // each.
     let now = pinned(2272);
     now.check().unwrap();
-    now.meta_converges().unwrap();
-    let excused = now.meta_lags_excused();
-    let pins = [
-        (36, (2, 148), [(1, Past(157)), (3, Past(157))]),
-        (37, (36, 152), [(1, NoParent), (3, NoParent)]),
-    ];
-    assert_eq!(
-        excused.iter().map(|lag| lag.range).collect::<Vec<_>>(),
-        [36, 37],
-        "seed 2272's run on the correct node excuses other right halves from the meta bound now: \
-         assert what it has, with the reason (CLAUDE.md)"
-    );
-    let halves = now.right_halves();
-    for (lag, (range, split, stuck)) in excused.iter().zip(pins) {
-        let half = &halves[&range];
-        assert_eq!((half.parent, half.split), split, "range {range}: {half:?}");
-        assert_eq!(
-            half.able,
-            BTreeSet::from([2]),
-            "range {range}, condition one: {half:?}"
-        );
-        assert_eq!(
-            (half.led_since_heal, half.leader_at_end),
-            (0, None),
-            "range {range}, condition two: {half:?}"
-        );
-        assert!(
-            half.others.is_empty() && half.stuck == BTreeMap::from(stuck),
-            "range {range}, condition three: {half:?}"
-        );
-        assert!(
-            lag.named.is_some_and(|named| named <= lag.due),
-            "meta did not name range {range} before it was owed it, so the exception decides this \
-             run's verdict: assert what it stands in front of here: {lag:?}"
-        );
-        println!("seed 2272 on the correct node: {lag:?}, {half:?}");
-    }
     assert_eq!(now.meta_converges_without_the_exception(), Ok(()));
+    let mut wedged = now.right_halves();
+    wedged.retain(|_, half| half.excused());
+    assert!(
+        wedged.is_empty(),
+        "seed 2272 leaves a right half without a leader for good again: {wedged:?}"
+    );
     // Seed 7949 carried the shape until PROPOSED D-127 moved its schedule: the bound holds on it
     // without the exception now.
     // PROPOSED(D-127)
@@ -4601,8 +4648,19 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
         "a right half that fails the meta bound without the exception",
         |report| report.meta_converges_without_the_exception().is_err(),
     );
+    // D-251: as found the exception ends, since node 1's placeholder votes. It stands on the same
+    // trace where node 2 never made the two right halves, and it alone holds the bound there.
+    only_the_meta_bound_names(&report, range);
+    let found = report.checked.records.clone();
+    let whole = never_made_by(&found, 2, 1, &[(parent, range, split), (range, 37, 123)]);
+    report.checked.records = whole.clone();
+    let half = &report.right_halves()[&range];
+    assert!(half.able.is_empty() && half.still_excused(), "{half:?}");
+    assert!((report.meta_lags_excused().iter()).any(|lag| lag.range == range));
     report.meta_converges().unwrap();
-    let whole = report.checked.records.clone();
+    report
+        .meta_converges_without_the_exception()
+        .expect_err("the exception is what holds the bound here");
     let heal = report.last_fault_healed;
     let is_right = |record: &&TraceRecord, node: u64| {
         record.node == node_id(node)
@@ -4626,7 +4684,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
                 broke(half),
                 "{case}: the record edited did not break its condition: {half:?}"
             );
-            assert!(!half.excused(), "{case}: {half:?}");
+            assert!(!half.still_excused(), "{case}: {half:?}");
             let tripped = report.meta_converges().expect_err(case);
             assert!(
                 tripped.contains(&format!("meta does not name range {range} ")),
@@ -4634,17 +4692,25 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
             );
         };
 
+    // D-251: one voter able to vote, and a placeholder whose vote makes the majority: the trace as
+    // it was found, which has #220's own shape.
+    trips("a placeholder's vote", found.clone(), &|half| {
+        half.excused() && half.can_elect()
+    });
+
     // Condition one, two voters able to vote: node 1 creates the right half node 2 created.
     let mut records = whole.clone();
-    let mut on_node_1 = whole
+    let on_node_2 = found
         .iter()
         .find(|record| is_right(record, 2))
-        .expect("node 2 created the right half")
-        .clone();
-    on_node_1.node = node_id(1);
-    records.push(on_node_1);
+        .expect("node 2 created the right half");
+    for node in [1, 2] {
+        let mut made = on_node_2.clone();
+        made.node = node_id(node);
+        records.push(made);
+    }
     trips("two voters able to vote", records, &|half| {
-        half.able.len() == 2
+        half.able.len() == 2 && !half.excused()
     });
 
     // Condition two, a leader since the heal, gone again by the end.
@@ -4669,14 +4735,20 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
         received: None,
     }));
     trips("a leader since the heal", records, &|half| {
-        half.led_since_heal == 1 && half.leader_at_end.is_none()
+        half.led_since_heal == 1
+            && half.leader_at_end.is_none()
+            && !half.excused()
+            && !half.can_elect()
     });
 
     // Condition two, a leader from before the heal with its office unended where the trace ends.
     let mut records = whole.clone();
     records.push(leader_at_a_time_before_the_heal);
     trips("a leader standing at the end", records, &|half| {
-        half.led_since_heal == 0 && half.leader_at_end == Some(3)
+        half.led_since_heal == 0
+            && half.leader_at_end == Some(3)
+            && !half.excused()
+            && !half.can_elect()
     });
 
     // Condition three: node 1's parent reached the split with no install, so it should have
@@ -4692,7 +4764,7 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
     trips(
         "a placeholder an apply should have ended",
         records,
-        &|half| half.others == BTreeSet::from([1]),
+        &|half| half.others == BTreeSet::from([1]) && !half.excused() && !half.can_elect(),
     );
 }
 
@@ -4784,7 +4856,12 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
         &report,
         &now,
         "a right half excused from the meta bound by a voter's quarantine under D-130 alone",
-        |report| !report.meta_lags_excused_by_the_quarantine().is_empty(),
+        // D-251: as the ruling read it, while no placeholder voted.
+        |report| {
+            let halves = report.right_halves();
+            (report.meta_lags_of_live_ranges().iter())
+                .any(|lag| (halves.get(&lag.range)).is_some_and(|h| h.excused_by_the_quarantine()))
+        },
     );
     assert!(
         report
@@ -4794,8 +4871,8 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
             .any(|f| matches!(f, shard::Fault::MetaReorder { .. })),
         "seed {seed}: the sweep's schedule draws `Fault::MetaReorder` on it"
     );
-    report.check().unwrap();
-    report.meta_converges().unwrap();
+    // D-251: the server as found has #220, and the bound says so.
+    let named = only_the_meta_bound_names(&report, range);
     let records = report.records().to_vec();
     let at = |what: &str, want: &dyn Fn(&TraceRecord) -> bool| {
         records
@@ -4926,22 +5003,43 @@ fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_m
         !before.excused(),
         "seed {seed}: the exception as it stood before the ruling asks of range {range}"
     );
+    // D-251: node 1's placeholder votes, and with node 2 that is a majority. So the exception takes
+    // the range no more, and the bound says what the integration found.
+    assert_eq!(half.voting, BTreeSet::from([1]), "seed {seed}");
+    assert!(half.can_elect() && !half.still_excused(), "seed {seed}");
     let has = |lags: Vec<shard::MetaLag>| lags.iter().any(|lag| lag.range == range);
+    assert!(
+        !has(report.meta_lags_excused_by_the_quarantine()),
+        "seed {seed}"
+    );
+    assert!(!has(report.meta_lags_excused()), "seed {seed}");
+    assert!(has(report.meta_lags_asked()), "seed {seed}");
+    assert!(
+        named.contains(&format!(
+            "meta does not name range {range} at generation 3 where the run stopped"
+        )),
+        "seed {seed}: the failure the integration found: {named}"
+    );
+
+    // Where node 2 never made the range, nobody is left to stand, and the exception stands by
+    // D-142's reading alone: node 3's replica, quarantined under D-130, is one of its voters.
+    report.checked.records = never_made_by(&records, 2, 1, &[(parent, range, split)]);
+    let half = report.right_halves()[&range].clone();
+    assert!(
+        half.able.is_empty() && half.quarantined == BTreeSet::from([3]) && half.still_excused(),
+        "seed {seed}: {half:?}"
+    );
     assert!(
         has(report.meta_lags_excused_by_the_quarantine()),
         "seed {seed}"
     );
-    assert!(has(report.meta_lags_excused()), "seed {seed}");
-    assert!(!has(report.meta_lags_asked()), "seed {seed}");
-    let without = report
-        .meta_converges_without_the_exception()
-        .expect_err("the bound fails this seed without the exception");
-    assert!(
-        without.contains(&format!(
-            "meta does not name range {range} at generation 3 where the run stopped"
-        )),
-        "seed {seed}: the failure the integration found: {without}"
-    );
+    report.meta_converges().unwrap();
+    let made = (report.checked.records.iter())
+        .position(|r| {
+            node_of(r) == Some(3)
+                && matches!(r.event, TraceEvent::RangeCreated { range: of, .. } if of == range)
+        })
+        .expect("node 3 made it");
 
     // The same replica made by an install, as D-109 §2 makes one on a re-seeded node, and stated
     // quarantined just the same: not D-130's rule, so the bound asks of the range. D-142 counts
