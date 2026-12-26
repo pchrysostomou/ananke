@@ -2070,21 +2070,34 @@ async fn files_of_x(env: SimEnv) -> Vec<PathBuf> {
 
 /// A crash right behind the switch that deletes a collected replica leaves the checkpoint of the
 /// replica's last take, a copy of all that the range held, on a node that has left the range. And
-/// it leaves what a stream of the range had staged. The next start empties both. Nothing else
-/// would: a range empties its old checkpoints behind a take of its own, and it takes none on a node
-/// that has no replica of it. A staging directory is emptied before the next stream from the same
-/// server, and a range that was merged away has no next stream.
+/// it leaves what a stream of the range had staged. The next start empties the checkpoint. Nothing
+/// else would: a range empties its old checkpoints behind a take of its own, and it takes none on a
+/// node that has no replica of it. What was staged stays for the next stream from the same server,
+/// which empties it before it begins.
 ///
-/// The disk is the same where a merge took the replica off the node and the crash came before the
-/// `snapshot` task's part, which is why that part needs no repair of its own.
+/// A range that was merged away has no next stream, and its mark stands at never: the start empties
+/// both. The disk is the same where a merge took the replica off the node and the crash came before
+/// the `snapshot` task's part, which is why that part needs no repair of its own. So the test writes
+/// that mark, as a merge does before its batch, and the rest is a collection's.
 ///
 /// The first run is the whole node's, which makes the replicas. In the second the replica takes a
 /// checkpoint and is collected, by the node's own tasks. The third is the whole node's again.
 // D-166
-// D-NNN: the staging directories too.
+// D-NNN: the staging directories of a range that was merged away.
 #[test]
 fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
+    let staged = PathBuf::from("staging-r2-s2").join("CURRENT");
+    assert_eq!(left_by_the_start_after_a_cut_removal(false), [staged]);
+    let nothing = Vec::<PathBuf>::new();
+    assert_eq!(left_by_the_start_after_a_cut_removal(true), nothing);
+}
+
+/// The files of X on the disk after that start, where X's mark is a collection's or stands at
+/// `never`.
+fn left_by_the_start_after_a_cut_removal(never: bool) -> Vec<PathBuf> {
     use ananke_env::File as _;
+
+    use crate::collection::{Mark, NEVER};
 
     let config = || ServerConfig {
         id: ServerId(1),
@@ -2170,6 +2183,16 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
         for dir in [&staging, Path::new("/n1")] {
             fs.sync_dir(dir).await.expect("a sync");
         }
+        if never {
+            let mark = Mark {
+                excluded_at: NEVER,
+                term: 1,
+                vote: None,
+            };
+            let (dir, variants) = (Path::new("/n1"), RangeVariants::correct());
+            let raised = Marks::default().raise(&env, dir, X, mark, variants).await;
+            raised.expect("the mark is durable");
+        }
         let proof = silent(&env, &mut host);
         host.snaps.push(SnapJob::Collect(Collection::Proven(proof)));
         snapshot_task(&env, &host, &local).run().await;
@@ -2202,7 +2225,7 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
         "a node that left X starts"
     );
     println!("the crash left {left:?}");
-    assert_eq!(held(&mut sim), Vec::<PathBuf>::new());
+    held(&mut sim)
 }
 
 /// A run's collection reads are numbered from the nonce the run drew, which its start states:

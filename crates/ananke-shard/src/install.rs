@@ -87,11 +87,11 @@ use crate::variant::{NodeVariant, NodeVariants};
 /// What the node's `snapshot` task takes from its queue.
 pub enum SnapJob {
     /// Sweep what a crash after a durable removal left of a range in the engine's directory: the
-    /// versions of its checkpoint and what its streams staged. A start pushes it for every marked
-    /// range that it does not host, before it spawns the node's tasks, and the `snapshot` task
-    /// takes its jobs in their order. So it is over before the first chunk of a later stream can
-    /// come to the same staging directory.
-    // D-NNN: and the staging directories, which a range that was merged away has for good.
+    /// versions of its checkpoint, and what its streams staged where the range has ended for good
+    /// (`Task::sweep_gone`). A start pushes it for every marked range that it does not host, before
+    /// it spawns the node's tasks, and the `snapshot` task takes its jobs in their order. So it is
+    /// over before the first chunk of a later stream can come to the same staging directory.
+    // D-NNN: and the staging directories of a range that was merged away.
     SweepRetired(RangeId),
     /// A merge has taken this range in, and its replica has left the node: its batch is durable and
     /// `leave_the_tables` has run, both in the `apply` task, which does not wait for this. What
@@ -1463,7 +1463,7 @@ impl<E: Environment> Task<E> {
         match job {
             SnapJob::SweepRetired(range) => {
                 if !lock(&self.stores).contains_key(&range) {
-                    self.sweep_gone(range).await;
+                    self.sweep_gone(range, Vec::new()).await;
                 }
             }
             SnapJob::TakenIn(range) => {
@@ -1637,20 +1637,33 @@ impl<E: Environment> Task<E> {
     // D-NNN: one way to take a replica off a node.
     async fn forget(&mut self, range: RangeId) {
         self.as_placeholder.remove(&range);
+        let staged: Vec<_> = self
+            .receiving
+            .keys()
+            .filter(|(r, _)| *r == range)
+            .map(|&(_, peer)| self.plan.staging(range, peer))
+            .collect();
         self.plan.forget(range);
         self.sending.retain(|&(r, _), _| r != range);
         self.receiving.retain(|&(r, _), _| r != range);
         self.overlapped.retain(|&(r, _), _| r != range);
-        self.sweep_gone(range).await;
+        self.sweep_gone(range, staged).await;
     }
 
-    /// Empties what a replica that has left the node leaves in the engine's directory: the staging
-    /// directories of its streams, where something may lie in them, and every version of its
-    /// checkpoint. Where the open found no such directory and this task staged nothing, the disk is
-    /// not asked for the first.
+    /// Empties what a replica that has left the node leaves in the engine's directory: every
+    /// version of its checkpoint, and staging directories.
+    ///
+    /// Of these the ones in `staged`, whose streams have just ended. What an earlier stream or an
+    /// earlier run staged is left where the range may come back: the next stream from the same
+    /// server empties it before it begins ([`Stagings`]). A range that has ended for good has no
+    /// next stream, so there every directory goes in which something may lie. Where the open found
+    /// none and this task staged nothing, the disk is not asked for them.
     // D-NNN: one way to take a replica off a node.
-    async fn sweep_gone(&mut self, range: RangeId) {
-        for dir in self.stagings.of(range) {
+    async fn sweep_gone(&mut self, range: RangeId, mut staged: Vec<PathBuf>) {
+        if self.marks.of(range).is_some_and(Mark::never) {
+            staged = self.stagings.of(range);
+        }
+        for dir in staged {
             let _ = self.empty(&dir).await;
         }
         self.sweep_versions(range, &BTreeSet::new()).await;
@@ -5847,7 +5860,7 @@ pub(crate) mod tests {
             // What the merge's apply does, in its order.
             let hold = task.switching.try_enter(R2).expect("nobody has R");
             let mark = Mark {
-                excluded_at: u64::MAX,
+                excluded_at: crate::collection::NEVER,
                 term: 2,
                 vote: None,
             };
