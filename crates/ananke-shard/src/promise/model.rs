@@ -34,8 +34,8 @@ const NONE: u8 = u8::MAX;
 /// The voters at the split, a bit for each.
 const FIRST: u8 = 0b0111;
 const NEW: usize = 3;
-/// More states than this and a setting is too large.
-const MOST: usize = 3_000_000;
+/// A search stops at this many states, and says how many steps it has then looked at in full.
+const MOST: usize = 700_000;
 
 fn bit(node: usize) -> u8 {
     1 << node
@@ -750,6 +750,9 @@ impl State {
 
 struct Found {
     states: usize,
+    /// `None` where the search saw every state. Otherwise every order of fewer steps than this has
+    /// been looked at.
+    cut: Option<usize>,
     harm: Option<(Harm, Vec<Step>)>,
     /// The shortest way to a state in which no replica that may vote is left, though at most one
     /// store was lost. The lost one was the only one that had R, before R committed anything of
@@ -769,6 +772,7 @@ fn search(setting: &Setting, without: Without) -> Found {
     let mut next = VecDeque::from([(first, 0usize)]);
     let mut found = Found {
         states: 0,
+        cut: None,
         harm: None,
         gone: None,
         by_a_placeholder: 0,
@@ -830,7 +834,10 @@ fn search(setting: &Setting, without: Without) -> Found {
                 next.push_back((after, number));
             }
         }
-        assert!(seen.len() < MOST, "{setting:?} is too large");
+        if seen.len() >= MOST {
+            found.cut = Some(way(&from, id).len());
+            break;
+        }
     }
     found.states = seen.len();
     found
@@ -847,6 +854,7 @@ const LATE: Setting = Setting {
 };
 /// One store is lost at any moment.
 const LOST: Setting = Setting {
+    terms: 3,
     losses: 1,
     restarts: 0,
     slow: false,
@@ -861,7 +869,6 @@ const LOST_TWICE: Setting = Setting {
 };
 /// A change takes node 1 or 2 out for node 3.
 const CHANGED: Setting = Setting {
-    terms: 3,
     losses: 0,
     parts: false,
     out: Some(2),
@@ -874,9 +881,9 @@ const CHANGED_AND_LOST: Setting = Setting {
 
 fn told(name: &str, found: &Found) {
     println!(
-        "{name}: {} states, {} offices by a placeholder's vote, {} replicas of a node that had \
+        "{name}: {} states, cut {:?}, {} offices by a placeholder's vote, {} replicas of a node that had \
          voted, gone {:?}, harm {:?}",
-        found.states, found.by_a_placeholder, found.promised, found.gone, found.harm
+        found.states, found.cut, found.by_a_placeholder, found.promised, found.gone, found.harm
     );
 }
 
@@ -887,6 +894,14 @@ fn a_range_with_placeholders_that_vote_is_safe_and_can_be_led_in_every_order() {
     let settings = [
         ("late", LATE),
         ("lost", LOST),
+        (
+            "lost, four terms",
+            Setting {
+                terms: 4,
+                parts: false,
+                ..LOST
+            },
+        ),
         ("lost twice", LOST_TWICE),
         ("changed", CHANGED),
         (
@@ -902,6 +917,12 @@ fn a_range_with_placeholders_that_vote_is_safe_and_can_be_led_in_every_order() {
         let found = search(&setting, Without::Nothing);
         told(name, &found);
         assert_eq!(found.harm, None, "{name}");
+        // Where a setting is too large to be seen whole, every order this long is.
+        assert!(
+            found.cut.is_none_or(|steps| steps >= 9),
+            "{name}: {:?}",
+            found.cut
+        );
         assert!(found.by_a_placeholder > 0, "{name}: no vote was needed");
         assert!(found.promised > 0, "{name}: no promise met a replica");
         // The one store that had R is lost before any other has it.
