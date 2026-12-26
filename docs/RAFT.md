@@ -124,10 +124,12 @@ elected somebody (D-212).
 checked by the linearizability checker, never assumed.
 
 *Read-index* is the baseline. A leader records its commit index as the read index,
-confirms it is still leader by receiving heartbeat acknowledgements from a majority
-sent after the read arrived, waits until its applied index reaches the read index, and
-serves the read from the engine at that state. If it has not yet committed an entry of
-its term, it waits for the no-op.
+confirms it is still leader by receiving answers from a majority to appends that it sent
+after the read arrived, waits until its applied index reaches the read index, and serves
+the read from the engine at that state. A rejection is such an answer as much as a success
+is, and a read that it confirms is served on it (D-231): a follower that is being fed a
+snapshot rejects every heartbeat until its install has ended. If the leader has not yet
+committed an entry of its term, it waits for the no-op.
 
 A leader refuses a read it can never confirm (the owner's ruling, 2026-11-06;
 D-129). It keeps, per follower, whether the follower's latest AppendEntries answer echoed
@@ -259,11 +261,12 @@ committed or not. A leader that is not in C_new steps down once `C_new` is commi
 and does not count itself for the majorities that commit it. Servers being added first
 catch up as non-voting learners (thesis §4.2.1): they receive entries and snapshots but
 count for nothing until a round of replication to them takes less than an election
-timeout, at which point the leader proposes the joint entry. In a range the joint entry
-also waits until the leader knows where each server is that the change adds, or that
-nobody has a record of it. If it had to wait, each server that had caught up runs one
-round more (D-223). On accepting a change that adds servers the leader appends a no-op
-of its term, and the learners' first round runs to it: only an answer to an append sent
+timeout, at which point the leader proposes the joint entry, if every fence that it raised
+(above) is committed. In a range the joint entry also waits until the leader knows where
+each server is that the change adds, or that nobody has a record of it. If it had to wait
+for that, each server that had caught up runs one round more (D-223). On accepting a
+change that adds servers the leader appends a no-op of its term, and the learners' first
+round runs to it: only an answer to an append sent
 after the acceptance acknowledges it, so an answer sent before, such as one a removed
 server's old store sent and the wire held until the server was added back on a new
 store, ends no round; a later round runs to the leader's last index when it starts
@@ -276,6 +279,18 @@ office, starts with none. A leadership change before the joint entry exists ther
 abandons the change, and the operator asks again, which a request for the same voters
 makes harmless (D-029); from the joint entry on, the change is in the log and drives
 itself on whichever leader holds it. One change is in flight at a time.
+
+*A new server that is silent (D-NNN).* Before the joint entry the leader waits for the
+servers that it adds, and until it has them it refuses every other change and every split.
+A server that is gone would hold the group so for as long as the leader leads. So the leader
+gives the change up once a server that it adds has answered nothing for ten maximum election
+timeouts, in the leader's own ticks and from the acceptance on (thesis §4.2.1). An answer is
+whatever the leader takes from that server: any answer to an append, or word that it took a
+chunk of the snapshot streamed to it. So a server that is slow is never cut off, and one that
+answers and never catches up keeps its change. Silence of a voter in force ends no change.
+With the change go the learners and what the leader knew of them, a stream to one of them
+ends, and a late answer counts for nobody. The configuration in force is what it was, and the
+change's no-op stays in the log. The operator asks again if it wants the change still.
 
 *A server that its configuration leaves out (D-213).* It stands for election all the
 same, until it knows that the group can do without it (thesis §4.2.2). After a change
@@ -298,22 +313,34 @@ completes both ways, and no gap between completed client operations, partition w
 taken out, is longer than ten maximum election timeouts (D-029). The worst gap at 10 000
 seeds was 549.359683 ms before D-058.
 
-A learner that lost its store holds the joint entry back until its fence (above) is committed
-and it has the leader's word of that (D-212). With the joint entry in the log the fence would
-need a majority of the new voters too, and the learner is in none of those. Where a voter
-that stays is away, or behind a fence of its own, there may be none, and the range would
-stop. So the voters in force commit the fence before it. The commit alone is not enough: a
-later leader knows of no fence, and would put one behind a learner that still gives the mark,
-with the new voters in force. So an answer with the mark ends no round, and it takes back what
-the learner's catch-up came to. The first answer without the mark comes once the learner has
-the word. But it may be late, from a store that is lost by then. So the leader appends another
-no-op on it, and the catch-up starts over with a round from 0 to that no-op. An answer that
-acknowledges it was sent after the last mark had arrived. A learner that had caught up and
-then answers from another store starts over in the same way, whether it gives the mark or not.
-One that is still catching up, and whose next store gives no mark, keeps its round, and a late
-answer of the lost store can end it. That is open (D-212, "A round that is still open"). If an
-arriving server loses its store only after the joint entry, the range does wait for a voter that
-stays and is away.
+*A change beside a fence.* The joint entry waits until every fence (above) of its leader is
+committed, whether it stands behind a learner or behind a voter that stays, and a change that
+brings nobody in waits as well (D-212, D-231). With the joint entry in the log an open fence
+would need a majority of the new voters too. Too few of those may count: a learner behind a
+fence is in no majority, a voter that stays can be away, and a change can leave fewer voters.
+The range would stop, with every server up in some of these cases. So the voters in force
+commit the fence before it. That holds nothing up that could have gone on, since the joint
+entry needs a majority of the same voters for its own commit. The commit that passes the last
+open fence brings the joint entry in, unless something else holds it back.
+
+For a learner that lost its store the commit alone is not enough: a later leader knows of no
+fence, and would put one behind a learner that still gives the mark, with the new voters in
+force. So the joint entry waits until the learner has the leader's word as well (D-212). An
+answer with the mark ends no round, and it takes back what the learner's catch-up came to. The
+first answer without the mark comes once the learner has the word. But it may be late, from a
+store that is lost by then. So the leader appends another no-op on it, and the catch-up starts
+over with a round from 0 to that no-op. An answer that acknowledges it was sent after the last
+mark had arrived. If an arriving server loses its store only after the joint entry, the range
+does wait for a voter that stays and is away.
+
+The leader does not hear the mark of every store that is lost. So an answer from another store
+than the one that it heard before starts the learner's catch-up over in the same way, whether
+its round had ended or not (D-231). Store numbers have no order, so the leader cannot tell
+which of the two stores is the later one. A late answer of the lost store can be the one that
+starts the catch-up over, but it ends no round. An answer with store number 0 says that the
+server has no store. A store that the leader hears for the first time after a 0 takes nothing
+back, and one that it has heard before does. One order is left open (D-231, "Which form of
+rule 3").
 
 **Snapshots (thesis §5, SPEC §3).** A snapshot is an `Engine::checkpoint` of the state
 machine's store at an applied index, with the index, term and configuration at that
@@ -410,8 +437,8 @@ The receiver assembles a stream under `install/` in its data directory. It holds
 streamed `CURRENT` aside in memory, so the staging directory is never a store while
 the stream runs, and syncs each completed file with its directory entry (D-030,
 D-038). On the final chunk it verifies
-every staged table with the engine's own checks and the staged snapshot record against
-the stream's identity. The `raft` task then quiesces the `apply` task, so the applied
+every staged table with the engine's own checks and against its entry in the staged
+manifest (D-233), and the staged snapshot record against the stream's identity. The `raft` task then quiesces the `apply` task, so the applied
 index is final, and either answers installed without switching, when the store already
 holds everything the snapshot carries, or hands the receiver's identity to the
 `snapshot` task, which writes it into the staged store as one repair table and a
@@ -1215,7 +1242,7 @@ a hundred seeds, that the sweep reached the state its wedge is built on (D-042).
 test prints its catch rate. A variant the sweep does not catch is a hole in the sweep,
 not a variant to delete.
 
-The table's thirty-four rows are `Variant::BUGS` (D-053). Two rules have no variant of their
+The table's rows are `Variant::BUGS` (D-053). Two rules have no variant of their
 own. The term and the vote durable before a vote is answered is `SendBeforePersist`'s
 rule, since that variant sends every message of a step, a vote's answer included, before
 the step's persist. The applied index written in the batch of its entry's writes (§3) has
@@ -1256,6 +1283,10 @@ no known-buggy variant: its crash test,
 | `LeftOutForgetsItsTail` | §1: before it is silent, a server that is left out also knows an entry of the last term in its log to be committed (D-213); the variant asks for the entry of its configuration alone | a test of the cores, `a_left_out_server_with_a_tail_of_its_own_stands_though_its_removal_is_committed`: nobody leads in twenty maximum election timeouts, with a majority up on each side | a removed server that won a term, and whose entry of that term nobody took. A checkpoint then tells it that its removal is committed, and it keeps the entry. Lost messages and one restart lead there |
 | `DeposedLeaderStandsAtOnce` | §1: a leader that an answer in a newer term deposes counts its timer from zero (D-219); the variant keeps the timer that it had in office, which is the core as built before | the lead stays where it was handed: the old leader stands at its next tick and takes it back, on every seed of `left_out::handed_over`, on both clusters. It breaks no safety and no liveness check of the sweeps | a leader that hands over and hears of the new term from an answer, before the new leader's vote request or its first append |
 | `SilentServerKeepsItsLeader` | §1: a server that may not stand forgets its leader when its timer runs out (D-213); the variant keeps the name and refuses its vote for one more minimum timeout, which is the core as built before | the worlds: a server names a leader that it has not heard for two maximum election timeouts, on every seed. The election that waits for its vote is late: a live world without a leader in ten of them, in 14 worlds on 14 of 1 000 seeds, which is asserted from the thousand-seed tier (D-061) | an election that needs the votes of servers that may not stand, after the leader that they heard is gone |
+| `ConfirmedReadWaitsForSuccess` | §1: a rejection confirms a read as a success does, and the leader serves at once the reads that it has just confirmed (D-231); the variant leaves them to wait for a success, an apply or a later read (#375). The random schedules of the cores catch it on each of twenty seeds |
+| `JointEntryBesideAnOpenFence` | §1: a joint entry waits until every open fence has committed (D-231); the variant waits for a server that arrives and for no other, and the group can stop for good with every server up (#377). The same schedules catch it on each of twenty seeds |
+| `LostStoreEndsTheOpenRound` | §1: an answer from another store takes back what a learner's open round came to (D-231); the variant lets a late answer of a lost store end the round, and the joint entry names a voter that holds nothing (#377). Check 13 catches it, in a directed schedule: chance makes that order too rarely |
+| `SilentServerHoldsTheChange` | §1: a leader gives up a change whose new server has answered nothing for ten maximum election timeouts (D-NNN); the variant waits for as long as it leads, and refuses every other change and every split meanwhile (#317) |
 | `LateTicksAfterMessages` | §1: an append of the core's own term or of a later one waits for the ticks of a late loop (D-215); the variant's loop draws by lot which goes first, both servers as built before. It is a rule of the two loops, and the core ignores the variant | promises are kept (§2), and linearizability: a follower votes within a promise that counted old ticks, and a read by the old leader's lease misses a write. Where the follower stood still, 420 and 347 of 1 000 seeds on one group, and 502 and 334 on the node. Where its disk was slow, 404 and 187 on one group. The node's loop does not wait for its disk | a follower that is late for 80 to 90 ms while a heartbeat waits for it, and the leader cut off with a reading client once it has the answer: `lease::late_voter` |
 | `AnswerToAnEarlierTermCounts` | §1: a leader takes nothing from an answer to an append of an earlier term (D-215); the variant takes it for an answer to its present office, the core as built before | linearizability: the lease lasts about as long as the leader's last process was up, and a read by it misses a write, on 866 of 1 000 seeds on one group and on 876 on the node; and a new group commits nothing, on every seed of both | a leader whose process and clock start again while a heartbeat is under way, and which is cut off with a reading client once it has that heartbeat's answer: `lease::earlier_office`. A new group with one server down, whose first append comes when its leader leads for the second time: `lease::late_first_append` |
 | `StreamOfNoTake` | §1: a snapshot stream is known by its take as well (D-226); the variant's chunks and answers name no take, both servers as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: a follower that holds a part of an older take installs a store without its user keys, or asks for a file that is gone for ever. The sweeps do not see it: 0 of 10,000 seeds of the one-group sweep met the endless stream, and seed 21 does where servers stand still for up to 400 ms | two takes at one index and term with a flush or a compaction between them, and a follower that holds a part of the first |
