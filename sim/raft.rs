@@ -11295,6 +11295,9 @@ pub(crate) async fn client_with<E: Environment>(
                             }
                         }
                         let frozen = cache.frozen(RangeId(range), &decoded, ELECTION_MIN);
+                        if frozen.is_some() {
+                            stats.lock().unwrap().refused_frozen += 1;
+                        }
                         let wait = frozen.unwrap_or(Duration::from_millis(20));
                         let until = deadline.min(now + wait);
                         let (ours, at) = ((process, seq), (target, range));
@@ -11308,7 +11311,6 @@ pub(crate) async fn client_with<E: Environment>(
                             Err(()) => return,
                         }
                         if frozen.is_some() {
-                            stats.lock().unwrap().refused_frozen += 1;
                             unfinished = Some(seq);
                         } else {
                             match refusers.next(&cache, range, servers, target) {
