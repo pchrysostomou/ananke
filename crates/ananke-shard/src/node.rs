@@ -344,6 +344,16 @@ pub enum ApplyWork {
     Collect(crate::collection::Collection),
     /// Committed entries to apply in order.
     Entries(Vec<Entry>),
+    /// Apply the `Merge` that the host parked until R's core stood still (SHARD.md §6, step 3).
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    Merge {
+        /// The entry.
+        entry: Entry,
+        /// The range that it takes in, R.
+        right: RangeId,
+        /// Whether the node had a core of R, which is held for this job. The job's end lets it go.
+        held: bool,
+    },
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
     ///
     /// D-043's *re*take — a fresh checkpoint even at the recorded index, because the
@@ -1717,6 +1727,7 @@ mod tests {
                 ApplyWork::Entries(entries) => {
                     Job::Entries(entries.iter().map(|entry| entry.index).collect())
                 }
+                ApplyWork::Merge { entry, .. } => Job::Entries(vec![entry.index]),
                 ApplyWork::Take => Job::Take,
                 ApplyWork::Record => Job::Record,
             }

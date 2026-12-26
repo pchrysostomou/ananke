@@ -154,6 +154,7 @@ pub(super) async fn server_over(
         local: local.clone(),
         stores: applier.stores.clone(),
         left_records: Mutex::default(),
+        parked: Mutex::default(),
         replicas: applier.replicas.clone(),
         jobs: Queue::new(),
         answers: Queue::new(),

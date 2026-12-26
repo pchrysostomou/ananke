@@ -592,6 +592,14 @@ impl Command {
         out.freeze()
     }
 
+    /// Whether `encoded` is a [`Merge`](Self::Merge). Its first byte alone tells, so the question
+    /// decodes nothing.
+    // D-NNN: a node looks for a merge in every entry that it hands to its state machine.
+    #[must_use]
+    pub fn is_merge(encoded: &[u8]) -> bool {
+        encoded.first() == Some(&18)
+    }
+
     /// Parses a command.
     ///
     /// # Errors

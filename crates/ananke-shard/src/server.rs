@@ -99,6 +99,7 @@ use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord,
 use crate::variant::{NodeVariant, NodeVariants};
 
 mod merge;
+mod parked;
 
 /// One range as configuration fixes it at bootstrap (SHARD.md §2): a user range,
 /// whose bounds are user keys, or one of the two system ranges, whose bounds are
@@ -871,6 +872,25 @@ pub enum Local {
         /// Whether deletion completed, or the shared engine needs recovery.
         result: io::Result<bool>,
     },
+    /// The `Merge` at `at` in the log of `left` waits for the core of `right`: an input for `right`,
+    /// which waits behind its persist, its install and its removal as every other does.
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    MergeAsks {
+        /// The range whose core is asked for.
+        right: RangeId,
+        /// The range whose log has the entry.
+        left: RangeId,
+        /// The entry's index there.
+        at: Index,
+    },
+    /// The job of a `Merge` has ended, for which the core of `range` was held.
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    MergeFinished {
+        /// The range on the right.
+        range: RangeId,
+        /// Whether its replica here was taken in and is gone, or the shared engine needs recovery.
+        result: io::Result<bool>,
+    },
     /// One collector poll. A repeated poll for the same key can wait for
     /// the next interval while the core still owes this sender an answer.
     CollectionRead {
@@ -938,6 +958,10 @@ pub struct ServerHost<E: Environment> {
     /// ([`Replica::proposed`]). In memory only, as the record itself.
     // D-249
     left_records: Mutex<LeftRecords>,
+    /// What waits for the core of the range on the right, by the range on the left. The `raft` task
+    /// alone looks here.
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    parked: Mutex<BTreeMap<RangeId, parked::Parked>>,
     jobs: Queue<ApplyJob>,
     /// The answers the `raft` task owes clients, sent by the node's `answers` task.
     ///
@@ -1827,7 +1851,10 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::CollectionRead { read, .. } => read.range,
             Local::Snapshot(answer) => answer.range(),
             Local::RemovalVerified(proof) => proof.candidate.descriptor.range,
-            Local::CollectionFinished { range, .. } | Local::RemovalAppended { range } => *range,
+            Local::CollectionFinished { range, .. }
+            | Local::MergeFinished { range, .. }
+            | Local::RemovalAppended { range } => *range,
+            Local::MergeAsks { right, .. } => *right,
         }
     }
 
@@ -1870,6 +1897,9 @@ impl<E: Environment> Host for ServerHost<E> {
     /// one to answer and is dropped, counted by the node, as before.
     // D-195: a node without the range answers a client.
     fn unheld_local(&self, local: Self::Local) {
+        if let Local::MergeAsks { left, at, .. } = &local {
+            return self.merge_without_core(*left, *at);
+        }
         if let Local::Request {
             range,
             from,
@@ -2110,7 +2140,9 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::RangeAdded { .. } => return None,
             Local::RemovalVerified(_)
             | Local::RemovalAppended { .. }
-            | Local::CollectionFinished { .. } => return None,
+            | Local::CollectionFinished { .. }
+            | Local::MergeAsks { .. }
+            | Local::MergeFinished { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
             // taken by `local_core` before this was reached.
@@ -2532,11 +2564,20 @@ impl<E: Environment> Host for ServerHost<E> {
             local,
             Local::Snapshot(SnapAnswer::Switched { .. } | SnapAnswer::Abandoned { .. })
                 | Local::CollectionFinished { .. }
+                | Local::MergeFinished { .. }
         )
     }
 
     fn local_core(&self, local: &Self::Local, core: &Raft) -> CoreWork {
-        if let Local::CollectionFinished { range, result } = local {
+        if let Local::MergeAsks { right, left, at } = local {
+            return self.hold_to_merge(*right, *left, *at);
+        }
+        let ended = match local {
+            Local::CollectionFinished { range, result } => Some((range, result, HeldFor::Removal)),
+            Local::MergeFinished { range, result } => Some((range, result, HeldFor::Merge)),
+            _ => None,
+        };
+        if let Some((range, result, reason)) = ended {
             let removed = match result {
                 Ok(removed) => *removed,
                 Err(error) => {
@@ -2550,6 +2591,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 if let Some(quiet) = &self.quiet {
                     lock(quiet).forget(*range);
                 }
+                self.drop_parked(*range);
                 return CoreWork::Remove;
             }
             // Untraced, the core would read as one that has run since it was held.
@@ -2558,7 +2600,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 server: self.id.0,
                 range: range.get(),
             });
-            return CoreWork::Release(HeldFor::Removal);
+            return CoreWork::Release(reason);
         }
         if let Local::RemovalAppended { range } = local {
             let descriptor = lock(&self.descriptors).get(range).cloned();
@@ -2693,6 +2735,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 // applied again after the restate, were it not for D-126, which keeps its index
                 // (PROPOSED D-133, D-220).
                 self.switching.switched(*range);
+                self.installed_past(*range, at.last_index);
                 work
             }
             SnapAnswer::Abandoned { range, decided } => self.released(*range, *decided),
@@ -3094,7 +3137,7 @@ impl<E: Environment> Host for ServerHost<E> {
     }
 
     fn apply(&self, job: ApplyJob) {
-        self.jobs.push(job);
+        self.hand_over(job);
     }
 
     fn snapshot(&self, range: RangeId, action: SnapshotAction) {
@@ -3973,6 +4016,12 @@ impl<E: Environment> Applier for ServerApplier<E> {
     fn run(&self, job: ApplyJob) -> Boxed<'_, ()> {
         Box::pin(async move {
             let ApplyJob { range, work } = job;
+            let _owed = match &work {
+                ApplyWork::Merge {
+                    right, held: true, ..
+                } => Some(parked::Owed::new(&self.local, *right)),
+                _ => None,
+            };
             let store = lock(&self.stores).get(&range).cloned();
             let (store, entries) = match (store, work) {
                 (_, ApplyWork::Collect(order)) => {
@@ -3981,6 +4030,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 }
                 (None, _) => return,
                 (Some(store), ApplyWork::Entries(entries)) => (store, entries),
+                (Some(store), ApplyWork::Merge { entry, .. }) => (store, vec![entry]),
                 // A take and a follower's compaction record run **here**, between two
                 // applies, which is what makes the record exact and what makes D-036's
                 // consequence hold: one range's take stalls every range's applies on
@@ -5678,6 +5728,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         local: local.clone(),
         stores: stores.clone(),
         left_records: Mutex::default(),
+        parked: Mutex::default(),
         replicas: replicas.clone(),
         jobs: Queue::new(),
         answers: Queue::new(),
@@ -7450,6 +7501,7 @@ mod tests {
             local: Queue::new(),
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             left_records: Mutex::default(),
+            parked: Mutex::default(),
             replicas: Arc::default(),
             jobs: Queue::new(),
             answers: Queue::new(),
@@ -9349,6 +9401,7 @@ mod tests {
             local: Queue::new(),
             stores: Arc::default(),
             left_records: Mutex::default(),
+            parked: Mutex::default(),
             replicas: Arc::default(),
             jobs: Queue::new(),
             answers: Queue::new(),
@@ -9571,6 +9624,7 @@ mod tests {
             local: Queue::new(),
             stores: Arc::default(),
             left_records: Mutex::default(),
+            parked: Mutex::default(),
             replicas: Arc::new(Mutex::new(
                 [(R2, Arc::new(Mutex::new(Replica::new())))].into(),
             )),
