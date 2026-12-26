@@ -150,6 +150,7 @@ pub mod balance;
 mod configurations;
 use configurations::{Candidate, Configurations};
 mod durable;
+mod ended;
 mod factor;
 mod installed;
 mod judged;
@@ -1138,6 +1139,15 @@ pub struct Excused {
 /// such removal has lost R. A replica that came back at the very generation of its removal and
 /// has stated no later one cannot be told from one that was collected again.
 ///
+/// **A merge ends R as well, and its batch leaves the node no R** (SHARD.md §6): the replica of L,
+/// the range to R's left, owns R's keys from there. The batch's `RangeRemoved` lets R go like any
+/// other. Where a crash cut that record, the start states no R, and L over R's keys. That is right
+/// if, and only if, every key that the node's R had is in a span that the node states, at a
+/// generation above R's and above the one that the span's own range had when it was narrower. Behind
+/// an install that the crash cut too, R's first key is enough: that install replaces an R that the
+/// merge left behind, also by a range that ends before R did (D-208). A start with neither has lost
+/// R, unless it names R among the ranges that its node has left.
+///
 /// A removal's switch names R's Raft keys, as an install's does. It puts nothing in their place,
 /// and it is no install: a crash that undoes it leaves R as it was (D-167).
 ///
@@ -1188,6 +1198,7 @@ pub struct Excused {
 // PROPOSED(D-141): the right half's clause under reading R, and the installed voters.
 // D-218: a node owes the right half it has until it removes it, and each closed restatement
 // is asked of every split.
+// D-NNN: or until a merge ends it, also where a crash cut that from the trace.
 #[derive(Clone, Debug, Default)]
 pub struct OneOwnerPerKey {
     /// Per node, the span of every initialised replica it holds. No two of one node overlap
@@ -1247,9 +1258,10 @@ pub struct OneOwnerPerKey {
     /// range): what its collections say that it keeps, and what its starts find.
     // D-211
     left: Map<(u64, u64), u64>,
-    /// The generation each replica stated last, by (node, range).
+    /// What each replica stated last, by (node, range), kept through its node's crashes.
     // D-211
-    generations: Map<(u64, u64), u64>,
+    // D-NNN: its span too.
+    last: Map<(u64, u64), LastStated>,
     /// The generation each right half was created at.
     // D-211
     births: Map<u64, u64>,
@@ -1311,6 +1323,18 @@ fn raft_group_of(key: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(*group))
 }
 
+/// The descriptor that a replica stated last, as far as what a merge leaves is judged by it.
+// D-NNN
+#[derive(Clone, Debug)]
+struct LastStated {
+    start: Bytes,
+    end: Bytes,
+    generation: u64,
+    /// Whether its span has grown and its generation has not risen with it. No merge leaves that,
+    /// so the replica is not taken for the one that a merge gave its keys.
+    unrisen: bool,
+}
+
 /// The span of each range of a set, and beside it the spans in the order of their starts: what
 /// overlaps a span is then found next to it, without a walk over all of them.
 // D-NNN
@@ -1359,6 +1383,14 @@ impl Spans {
             .take_while(|(_, until)| *until > start)
             .map(|((_, range), _)| *range);
         met.chain(self.empty.iter().copied()).collect()
+    }
+
+    /// The range whose span holds `key`, and where that span ends. No two of the spans overlap.
+    // D-NNN
+    fn holding(&self, key: &Bytes) -> Option<(u64, &Bytes)> {
+        let before = self.live.range(..=(key.clone(), u64::MAX)).next_back();
+        let ((_, range), end) = before?;
+        (key < end).then_some((*range, end))
     }
 
     /// The first range, in order, of those that `asked` names whose span overlaps `start..end`,
@@ -1480,7 +1512,7 @@ impl OneOwnerPerKey {
         let ranges: Set<u64> = ranges.iter().copied().collect();
         for &(range, at) in departed {
             self.leave(node, range, at);
-            let stated = self.generations.get(&(node, range)).copied();
+            let stated = self.last.get(&(node, range)).map(|last| last.generation);
             if !ranges.contains(&range) && stated.is_none_or(|stated| stated <= at) {
                 self.let_go(node, range);
             }
@@ -1497,7 +1529,77 @@ impl OneOwnerPerKey {
         self.switching.remove(&(node, range));
         // D-220
         self.last_install.remove(&(node, range));
-        self.generations.remove(&(node, range));
+        self.last.remove(&(node, range));
+    }
+
+    /// `node` states `range` over `start..end` at `generation`.
+    // D-NNN
+    fn states(&mut self, node: u64, range: u64, (start, end): (&Bytes, &Bytes), generation: u64) {
+        let unrisen = self.last.get(&(node, range)).is_some_and(|last| {
+            if *start < last.start || last.end < *end {
+                generation <= last.generation
+            } else {
+                last.unrisen && generation == last.generation
+            }
+        });
+        let (start, end) = (start.clone(), end.clone());
+        let now = LastStated {
+            start,
+            end,
+            generation,
+            unrisen,
+        };
+        self.last.insert((node, range), now);
+    }
+
+    /// Whether a merge took `node`'s replica of `range`, as the start of the node says that is
+    /// about to close without it: what the node holds now lies over the keys that the replica had,
+    /// from the first to the last, at generations above the replica's and above what each had
+    /// itself. A crash cut the `RangeRemoved` from the trace, and the batch that made the removal
+    /// gave those keys to the range on the left. That range can have split since.
+    ///
+    /// An install replaces a replica by any range that holds its first key, at a generation above
+    /// the replica's: the range has ended by then, and what the install brings may end before the
+    /// replica did (D-208, point 6). So behind an install whose records the crash cut, the range
+    /// that holds the first key is enough.
+    // D-NNN
+    fn taken_in(&self, node: u64, range: u64) -> bool {
+        let Some(gone) = self.last.get(&(node, range)) else {
+            return false;
+        };
+        let Some(held) = self.spans.get(&node) else {
+            return false;
+        };
+        let mut from = &gone.start;
+        while *from < gone.end {
+            let Some((over, until)) = held.holding(from) else {
+                return false;
+            };
+            let taker = &self.last[&(node, over)];
+            if taker.unrisen || taker.generation <= gone.generation {
+                return false;
+            }
+            let mut installs = self.restated_installs.iter();
+            if installs.any(|(of, installed, _)| (*of, *installed) == (node, over)) {
+                return true;
+            }
+            from = until;
+        }
+        gone.start < gone.end
+    }
+
+    /// The node's start closes without some of the replicas that it owes. Those that a merge took
+    /// (`taken_in`) it owes no more.
+    // D-NNN
+    fn starts_merged(&mut self, node: u64) {
+        let absent = self.absent.range((node, 0)..=(node, u64::MAX));
+        let taken: Vec<u64> = absent
+            .map(|(_, range)| *range)
+            .filter(|range| self.taken_in(node, *range))
+            .collect();
+        for range in taken {
+            self.let_go(node, range);
+        }
     }
 
     /// The split of `parent` at `index` into `right` is known from here, with the
@@ -1822,7 +1924,7 @@ impl OneOwnerPerKey {
                 ..
             } => {
                 // D-211
-                self.generations.insert((node, *range), *generation);
+                self.states(node, *range, (start, end), *generation);
                 if *cause == RangeCause::Split {
                     self.births.entry(*range).or_insert(*generation);
                 }
@@ -1872,7 +1974,7 @@ impl OneOwnerPerKey {
                 voters,
                 ..
             } => {
-                self.generations.insert((node, *range), *generation);
+                self.states(node, *range, (start, end), *generation);
                 self.hold(node, *range, start, end, Since::Stated(*applied));
                 // A split's own change of P, after its `RangeSplit`: the split is
                 // known from here, with P's voters at it, whether or not R is
@@ -2025,7 +2127,7 @@ impl OneOwnerPerKey {
                 self.owed.retain(|(of, _)| *of != node);
                 self.absent.retain(|(of, _)| *of != node);
                 self.accounts.retain(|(_, of), _| *of != node);
-                self.generations.retain(|(of, _), _| *of != node);
+                self.last.retain(|(of, _), _| *of != node);
                 self.splitting.remove(&node);
                 self.stating.remove(&node);
                 // D-220
@@ -2042,6 +2144,7 @@ impl OneOwnerPerKey {
             } => {
                 self.restated.insert(node);
                 self.starts_without(node, ranges, departed);
+                self.starts_merged(node);
                 self.close(node);
                 // PROPOSED(D-141): the installed voters a crash-cut switch makes, now the
                 // spans are complete.
@@ -5237,6 +5340,7 @@ mod tests {
     mod returning;
     mod stated;
     mod states;
+    mod taken;
 
     fn record(node: u64, event: TraceEvent) -> TraceRecord {
         TraceRecord {

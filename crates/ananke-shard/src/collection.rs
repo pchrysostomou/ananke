@@ -254,7 +254,8 @@ pub(crate) fn refusal(core: &Raft, read: &CollectionRead) -> Option<CollectionRe
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark {
     /// The generation of the answer that told the node it was out. No state of the range from
-    /// below it is taken again.
+    /// below it is taken again. `u64::MAX` stands for *never*: the range has ended. A generation
+    /// grows by one at a time and does not come there.
     pub(crate) excluded_at: u64,
     /// The last term that the replica stood in.
     pub(crate) term: Term,

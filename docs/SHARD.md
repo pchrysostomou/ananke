@@ -1468,7 +1468,7 @@ New events:
 |---|---|---|
 | `RangeCreated` | a replica of a range is initialised: at bootstrap, at a split's apply, at an install on a node that held no initialised replica of the range | `range`, `cause`, `parent`, `start`, `end`, `generation`, `voters`, `floor_index`, `floor_term`, and `incarnation`, the replica's, drawn at this creation (Q26) |
 | `RangeDescriptor` | a replica's descriptor changes at an apply; an install onto an initialised replica changes it (with `applied` the snapshot's last index); or it is restated at its node's start | `range`, `index`, `applied`, `start`, `end`, `generation`, `voters`, `state` |
-| `RangesRestated` | a node has restated every replica it holds | `ranges`; `run`, the run nonce this start drew (§5; D-137); and `departed`, each range the node has a mark of, with the mark's generation (§5, D-211) |
+| `RangesRestated` | a node has restated every replica it holds | `ranges`; `run`, the run nonce this start drew (§5; D-137); and `departed`, each range the node has a mark of, with the mark's generation, `u64::MAX` where the range has ended (§5, D-211, D-NNN) |
 | `RangeReplicaCreated` | a node made a placeholder for a range it does not hold (§5) | `range` |
 | `FrameUnrouted` | a node dropped a Raft message because it has no address of the server that it is for: once for each range, server and kind of message while the range's configuration stays the same (D-223) | `range`, `to`, and `answer`: whether it answers a message of that server |
 | `RangeSplit` | a replica applied a split that took effect | `range`, `right`, `key`, `index` |
@@ -1477,7 +1477,7 @@ New events:
 | `RangeMergeAborted` | a replica of L applied a `MergeAbort`, or a `Merge` whose shared checks failed, that moved L from `Merging` with `begun` to `Live`; never for one that applied as nothing | `range`, `right`, `begun`, `index` |
 | `RangeMergeStalled` | a replica of L stopped at `m − 1` on its own node's check (§6) | `range`, `right`, `index` |
 | `RangeUnfrozen` | a replica of R applied an `Unfreeze` that took effect | `range`, `from`, `begun`, `subsumed`, the index of the `Subsume` it ends, and `index` |
-| `RangeRemoved` | a replica's state was deleted: for a collection right after the `CurrentSwitched` that makes the deletion durable, and before the engine cleans up behind it (§7, step 5; D-167) | `range`, `generation`, `incarnation`, the replica's (Q26), `cause`: `merged` or `collected`, and for a collection what the node keeps (D-211): the `seq` of the answer it rests on, and its mark's generation, term and vote |
+| `RangeRemoved` | a replica's state was deleted: for a collection right after the `CurrentSwitched` that makes the deletion durable, and before the engine cleans up behind it (§7, step 5; D-167) | `range`, `generation`, `incarnation`, the replica's (Q26), `cause`: `merged`, `collected`, or, of a range that has ended, `replaced` by a snapshot of the range that took it in or of its heir, or `ended`, on D-208's second proof (§6, D-NNN), and for a collection and an end what the node keeps (D-211), at the generation `u64::MAX`, *never*, for a range that has ended: the `seq` of the answer it rests on, and its mark's generation, term and vote |
 | `RangeCollectionAnswered` | a leader answered a replica that asks whether X has dropped it (§7, step 5; D-166) | `range`, `asker`, `seq`, `index`, `applied`, `generation`, `voters`, and `lease`: whether a lease confirmed the answer and no round (D-211) |
 | `RangeCollectionRefused` | a leader refused such a question or took back one that waited at it, or a replica got one that does not carry its asker's client (§7, step 5; D-166). A replica that does not lead refuses it as any read, and traces nothing | `range`, `asker`, and `cause`: `named`, `in-change`, `voided` or `mismatch` |
 | `RangeDescriptorRead` | a leader answered a `DescribeRange` of an operator or a move's driver (Q31), which it refuses for no change | `range`, `index`, `lease`, `applied`, `generation`, `voters` |
@@ -1565,8 +1565,13 @@ only when its consequence lands.
    `s` with effect `took`, holds R initialised from then until a `RangeRemoved` of R or a
    `RaftRefused` on that node; a `RangesRestated` without it is a violation, unless it says
    that the node has left R since. Where a crash cut the `RangeRemoved` from the trace,
-   only that says so (§7, step 5; D-167). A node that left R at a later generation than the
-   split gives it makes no R at `s`, and owes none (D-211). Such a voter
+   only that says so (§7, step 5; D-167). Where a start says nothing of it, the spans that
+   it states can still show that a merge took R in (§6, D-NNN): they hold every key that the
+   node's replica had, each at a generation above that replica's, and none of them has grown
+   without a rise of its own generation. Behind an install that the crash cut as well, R's
+   first key is enough, since the range that the install brought may end sooner. The node
+   owes R no more then, and check 23 asks for its mark. A node that left R at a later
+   generation than the split gives it makes no R at `s`, and owes none (D-211). Such a voter
    that held no R at `s`, but a range that R had split into, made no R (§5, D-214): it holds
    R from when R is installed there. A statement
    of P past `s` counts as the apply only where it is the first that the trace says of
@@ -1679,9 +1684,24 @@ only when its consequence lands.
     `RangeDescriptor` above g whose voters exclude `n`, or `n`'s own at g did, and a leader
     of X answered `n` so (D-166); check 18 ties those voters to the committed `C_new`. One
     with `cause: merged` is a violation unless `n`'s previous record is a `RangeMerged` with
-    `right: X`, the fixed order above. An answer's voters are not held against check 7's map,
-    its `seq` names the run of `n` that asked and not the question, and what `n` heard of a
-    leader is not traced, so a collector that skipped its silence passes here (D-166). Cheap.
+    `right: X`, the fixed order above, and unless the merge took X as its freeze left it
+    (§6, D-NNN): at the generation of the freeze, by a replica that had applied it, and
+    that `n` had said last to be frozen into that range, for that attempt, at that index.
+    Three more deletions rest on X having ended (§6, D-NNN): `cause: replaced`, by a
+    snapshot of the range that took X in, or of its heir; `cause: ended`, by D-208's
+    second proof; and a start of `n` that does not state X and finds its mark at *never*,
+    where a crash cut the record. Each is a violation unless somebody has shown another
+    range over X's first key at a generation above that of `n`'s X, and `n` needs its X no
+    more: where it had said last that X is frozen for an attempt of L, its replica of L
+    has come to that attempt's begin and is not merging in it. A replaced one follows an
+    install whose switch names X's Raft keys, and a replica of L that the same install
+    replaces needs nothing. An ended one names an answer to a read of `n`'s present run,
+    which a round confirmed, from the range that holds X's first key, whose descriptor
+    leaves `n` out. Where only an install has told of X, or of the merging L, the trace
+    has no state of it, and the three pass. An answer's voters are not held against check
+    7's map, its `seq` names the run of `n` that asked and not the question, and what `n`
+    heard of a leader is not traced, so a collector that skipped its silence passes here
+    (D-166). Cheap.
 15. **A move keeps the replication factor** (a rule fold, Q32). Fold each range leader's
     `RaftConfig`: a configuration in force, plain or either side of a joint one, with
     fewer voters than the replication factor, on a range whose previous configuration
@@ -1773,7 +1793,7 @@ only when its consequence lands.
 23. **A range comes back to a node no older than it left** (a rule fold, D-211). Fold
     `RangeCollectionAnswered`, `RangeRemoved`, `RangesRestated`, `RangeCreated`,
     `RangeDescriptor`, `RaftRefused`, and each replica's `RaftTerm`, `RaftVote` and
-    `RaftRecovered`, per node and range. Five things are violations. A `RangeCreated` of X
+    `RaftRecovered`, per node and range. Six things are violations. A `RangeCreated` of X
     on node `n`, whatever its cause, at a generation below the highest at which `n` left X.
     A `RangeRemoved { cause: collected }` whose kept generation is not that of a leader's
     answer to the read it names, or is that of answers which only a lease confirmed. A
@@ -1782,9 +1802,18 @@ only when its consequence lands.
     `n` between, and does not say that `n` left the range at the generation that replica
     stated last or a later one. And a term or a vote that goes back across a removal: the
     removal keeps less than its replica had stated, the next replica starts in a lower
-    term than the kept one, or it votes for another server in the kept term. A refusal of
-    the store ends the comparison of terms and votes, since a replica fed again is
-    quarantined and never votes (D-035), and not that of the mark. Cheap, exact.
+    term than the kept one, or it votes for another server in the kept term. The sixth is
+    of a range that has ended (§6, D-NNN). A `RangeRemoved` of any other cause than
+    `collected` leaves X at *never*, `u64::MAX`, which is above every generation: no
+    `RangeCreated` brings it back on `n`, each later start names it so, and none holds X
+    or states it. Where a crash cut that record, a start that holds X no more and holds
+    another range over X's first key at a generation above that of `n`'s replica shows the
+    same, and the mark that it names for X is at never. Where that other range has left
+    `n` too, the start looks as after a move that took X from `n`, and a lower mark
+    passes. A replica beside its mark at never is right until its deletion, for the mark
+    goes first (D-211), and wrong once `n` has lost its engine. A refusal of the store
+    ends the comparison of terms and votes, since a replica fed again is quarantined and
+    never votes (D-035), and not that of the mark. Cheap, exact.
 24. **An install holds what its take held** (D-216; number 23 is D-211's). Fold
     `RaftSnapshot`, `RaftSnapshotState`, `RaftSnapshotLeft`, `SpanInstalled`, `RaftApply`,
     `RangeRemoved`, `RangesRestated` and `NodeCrashed`. A snapshot is known by its range, its last index and
@@ -1931,22 +1960,26 @@ the membership scenario, which is the one with servers outside a configuration. 
 sharded sweep has such replicas by design, so the check also skips, per (range, server):
 one that its configuration in force leaves out and that knows that entry to be committed
 (D-213); a placeholder, from its `RangeReplicaCreated` to its `RangeCreated`; one
-stalled at a merge, from its `RangeMergeStalled`; one whose node holds its core for a live
-install, from its `RaftSnapshotHeld` to its restatement at the switch or to its
-`RaftSnapshotReleased`, where a hold longer than ten maximum election timeouts is a gap itself,
-however it ends (D-091, D-134, D-237); one whose node holds its core to delete it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to
-its `RangeCollectionReleased`, where its clock goes on without that time, if the node ends the
-hold within three minimum election timeouts of its clock (D-166); and one after its
-`RangeRemoved`. A longer hold excuses nothing, nor does one that a crash cuts, and a second one
-before the replica campaigned, voted or heard its leader takes the excuse of the first back. A
-hold to delete a replica that neither record ends is a gap itself too, once it has lasted longer
-than the bound (D-166). A removed replica that waits ten
-maximum election timeouts before asking for a newer descriptor (§7) is the first of
-these. While it does not know of the commit it stands for election as well, and an answer to
-that is no message from a leader. The membership scenario on the node, whose servers delete
-the replicas of the ranges they left, is asked the check too (D-166). Pre-vote's
-property takes, for a range created on the isolated node during the isolation, the term
-of its `RangeCreated` as the term the isolation began with.
+stalled at a merge (§6), from its `RangeMergeStalled` to the restatement of the install that
+brings its applied index to the merge's or past it, or to a crash of its node, after which
+it applies its log up to `m − 1` and stalls anew (a second record of one stall begins
+nothing, and the frozen right range gets no such skip; D-NNN); one whose node holds its
+core for a live install, from its `RaftSnapshotHeld` to its restatement at the switch or
+to its `RaftSnapshotReleased`, where a hold longer than ten maximum election timeouts is a
+gap itself, however it ends (D-091, D-134, D-237); one whose node holds its core to delete
+it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to
+its `RangeCollectionReleased`, where its clock goes on without that time, if the node ends
+the hold within three minimum election timeouts of its clock (D-166); and one after its
+`RangeRemoved`. A longer hold excuses nothing, nor does one that a crash cuts, and a
+second one before the replica campaigned, voted or heard its leader takes the excuse of
+the first back. A hold to delete a replica that neither record ends is a gap itself too,
+once it has lasted longer than the bound (D-166). A removed replica that waits ten maximum
+election timeouts before asking for a newer descriptor (§7) is the first of these. While
+it does not know of the commit it stands for election as well, and an answer to that is no
+message from a leader. The membership scenario on the node, whose servers delete the
+replicas of the ranges they left, is asked the check too (D-166). Pre-vote's property
+takes, for a range created on the isolated node during the isolation, the term of its
+`RangeCreated` as the term the isolation began with.
 
 Decision time and durability time (D-047) divide as in RAFT.md §2. Checks 7 to 16, 18,
 19, 21, 23 and 24 are about what was durable and read durability time or record order: every
