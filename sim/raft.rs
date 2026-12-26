@@ -20579,13 +20579,13 @@ mod refusers {
     #[test]
     fn a_number_is_clean_only_while_every_send_of_it_was_refused_with_no_replica() {
         let mut refusers = Refusers::default();
-        refusers.sending(0);
+        refusers.sending(0, 1);
         refusers.refused_unheld();
         assert!(
             refusers.every_send_refused(),
             "one send, refused with no replica"
         );
-        refusers.sending(0);
+        refusers.sending(0, 1);
         assert!(
             !refusers.every_send_refused(),
             "a second send, not yet refused"
@@ -20595,22 +20595,22 @@ mod refusers {
             refusers.every_send_refused(),
             "both refused with no replica"
         );
-        refusers.sending(0);
-        refusers.sending(0);
+        refusers.sending(0, 1);
+        refusers.sending(0, 1);
         refusers.refused_unheld();
         assert!(
             !refusers.every_send_refused(),
             "one of the two later sends was answered otherwise"
         );
-        refusers.sending(1);
+        refusers.sending(1, 1);
         refusers.refused_unheld();
         assert!(
             refusers.every_send_refused(),
             "a fresh number counts afresh"
         );
         let mut held = Refusers::default();
-        held.sending(5);
-        held.sending(5);
+        held.sending(5, 1);
+        held.sending(5, 1);
         held.refused_unheld();
         assert!(
             !held.every_send_refused(),

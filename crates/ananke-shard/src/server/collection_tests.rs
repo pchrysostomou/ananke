@@ -153,6 +153,7 @@ pub(super) async fn server_over(
         quiet: None,
         local: local.clone(),
         stores: applier.stores.clone(),
+        left_records: Mutex::default(),
         replicas: applier.replicas.clone(),
         jobs: Queue::new(),
         answers: Queue::new(),
