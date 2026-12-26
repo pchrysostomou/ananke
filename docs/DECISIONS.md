@@ -46708,4 +46708,199 @@ equivalence test lists the check against `RebalancerIgnoresLeaders`, which was m
 
 ---
 
-_Next entry: D-243. Add one before implementing anything not covered above._
+## D-243 — The rules of a merge are plain functions, and a small model runs them in every order (SHARD.md §5, §6; Stage E; after D-208; decided under the owner's delegation)
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Words.** A *range* is a piece of the keyspace that several nodes keep, each with a *replica* of it. They
+are a Raft group: a leader writes entries into a log, and an entry counts once a majority of the group's
+*voters* has it. Each node then *applies* the entry, which is to do what it says, by itself and at its own
+time. A *merge* takes a range L and the range R to its right into one, under L's name. Three entries do it:
+`MergeBegin` in L's log, at index `h`; `Subsume` in R's, at `f`, after which R is *frozen* and takes no more
+writes; and `Merge` in L's, at `m`. If the merge is given up, `MergeAbort` in L's log ends it and leaves a
+record, and `Unfreeze` in R's ends the freeze. L's leader runs all of this and is called its *coordinator*.
+A range's *generation* is a number that grows with every change of its span or voters. Where two ranges
+claim a key, clients go to the one with the higher generation.
+
+### In short
+
+A merge has many small rules. Each is there because of one order of events that goes wrong without it. So
+the rules came first, before any code that reads a disk or sends a message. Each is a function in
+`crates/ananke-shard/src/merge.rs`: it gets what a node has read, and says what the node does. A model calls
+these functions in every order that its bounds allow. With all the rules nothing goes wrong in it. Without
+any one that the design calls for, but three, it finds an order that goes wrong. And it found two orders
+that the design had missed. D-208 has a rule for each of them now. A third was missed by the model as well,
+and a review found it. It has a rule here.
+
+### What the model is
+
+A model is a small program that stands for the cluster. This one keeps up to five ranges on up to five
+nodes. Of each range it keeps only what a merge can depend on: its log, who leads it, how far each node has
+applied it, and what the coordinator has heard. It knows which nodes are down. One such picture of the whole
+cluster is a *state*.
+
+From a state the program takes every step that could come next. An entry commits. A leader loses its office.
+A node crashes, or comes back with its disk or without it. A question is asked or answered. Each step gives
+another state, and it goes on from there until no new state comes. So it meets every order of events, the
+rare ones too. The simulation runs the real node, but only in the orders that its seeds draw.
+
+Trouble is paid for from a budget, such as "one node down, one change of voters", or there would be no end
+to the states. A start and its budget are a *setting*. In every state the program asks whether something bad
+has happened: two ranges own the same key, a node has merged without all of R's writes, a voter has deleted
+its replica, or one that lost no disk cannot go on. Where nothing moves any more by itself, it asks whether
+every range has a leader, all its voters and its place in the meta range, and whether nothing is frozen or
+left over. And from every state such an end can be reached, so nothing goes round for ever.
+
+### What it has shown
+
+With all the rules there is no harm in any state. In the tests that run with every change, 30 runs go
+through 211,441 states, each to its end. At night 41 runs go through 1,970,542, and the largest has 407,084
+([both](https://github.com/pchrysostomou/ananke/actions/runs/51927677717)). Among them are the few that
+leave out a rule which does no harm, below.
+
+D-208's point 6 asks for seven things. The model runs without each of them, and here is what it finds:
+
+| What D-208 asks for | What is left out | What goes wrong, and after how many states it is found |
+|---|---|---|
+| 1. How the coordinator reads R | it reads R as it was at `f`, and not last | The merged range gets a generation that R has too, so clients can miss its right part (1,087) |
+| | R's leader looks for a change of voters before it looks at the freeze | the same (1,502) |
+| | the read is not confirmed by a majority | the same (13,526) |
+| | R's leader loses its office between the looks, has it again, and goes on with what it saw before | The two merge though their voters differ (12,963) |
+| 2. When R is frozen | `Subsume` goes out before `h` has applied | R is frozen for good, for an attempt that never was (145) |
+| 3. The abort record | it does not name L | R is unfrozen beside the range that has its keys. Both own them (3,406) |
+| | it does not go along when L is merged | R stays frozen for good (2,997) |
+| | it does not go along in a split | the same (7,106) |
+| 4. Who asks for the record | R's leader asks once | R stays frozen for good (143) |
+| | it does not ask with R's own start key | two replicas of R stay for good, though R has ended (441) |
+| 5. When a node may delete an R that was merged | the answer need not cover R's start key at a higher generation | a voter of a live range deletes its replica (7) |
+| | the node's own L may still need that R | that L cannot apply `m` and stands still, though no disk was lost (1,285). With one node more gone for good, L never has a leader again (23,470) |
+| | that, and the answer's voters may name the node | L stands still (280) |
+| 6. A server that joins L after a merge | it counts once it has the log, applied or not | the new voter stands still at `m` (21). With one node more gone L never has a leader again (220). The same for a node that was a voter of L before (367 and 12,521) |
+| 7. An R that the merge left behind | a snapshot of another range does not end it | the new range never comes to that node (14,749) |
+| | it ends even an R that the node's L needs | that L stands still (12,443) |
+| | an L without data counts as one that needs it | the new range never comes to that node (36,580) |
+| | so does an L that the same snapshot ends | a move never ends (428) |
+
+The third line of part 5 leaves out two rules at once. The rule that spares a needed R covers what the other
+is for. With that one alone left out the model shows no harm, in four settings.
+
+The five variants of a merge that SHARD.md §10 names are found too: `MergeDivergentReplicas` (1,549 states),
+`MergeBeforeRightApplied` (257), `MergeTakesLeftGeneration` (214), `UnfreezeBeforeAbortCommitted` (771) and
+`MergeNotResumed` (100).
+
+**Three rules do no harm when they are left out.** One is D-208's gate, by which a new leader proposes
+nothing before it has applied an entry of its own term. The checks at apply hold alone, as D-208 says, and
+the gate is a second line. Another is that L's leader sends no snapshot from before a merge. Without it the
+node that gets one stands still while it is no voter yet, and needs a second snapshot. The third is the one
+of part 5 that was just named: a node may delete its R only if the voters in the answer do not name it.
+
+**The two orders that the design had missed** are the second line of part 5, and part 6. They stood in no
+text before the model ran. D-208 tells both, with the rule for each. In both a healthy node stands still for
+want of a snapshot, and one more failure leaves a range with no leader.
+
+**The third order was missed by the model too.** R's leader takes three looks for the coordinator: whether
+R is frozen, whether a change of its voters is under way, and how R stands. Say that the first half of such a
+change stands in R's log above `f`, on some nodes only. Another node is elected without it. It sees R frozen
+and no change, and loses its office. Later it leads R again, and has that entry now. If it goes on where it
+was, R still stands as it was named, since the change has not ended. So the answer says that nothing is under
+way. The merge goes on, and then R's voters change. The model did not show this. It forgot the looks when
+R's leader lost its office, and nothing in the rules or in the text asked a node to do that.
+
+**Decided:** all three looks belong to one term. A question holds the term in which it began, and ends with
+it. It gives no answer then. The coordinator asks again, and the new question knows nothing of the old one.
+In the model the question stays in the memory of its node now, and only this rule ends it.
+
+**What else goes when a leader loses its office** has its reason in the node, and the model says so where it
+does it. The servers that a change is still bringing in are known to the leader's Raft core alone, for one
+term (D-032). The coordinator of L is made for one term, and its documentation says that a node drops it with
+the office. A crash takes all that a node has in memory.
+
+**D-225's question is answered.** A split can find its right half on the node already (D-214). D-225 made
+that impossible, but a merge widens L by an entry of its log, and D-225 asks whether that brings the case
+back. It does not. The model asks in every state, and it never comes. What keeps it away is the node's own
+check at `m`. If R is there, every later right half would overlap it. If it is not, L stops at `m`. Without
+that check a node that lost its store does hold two ranges with one key, and the split does find its half
+(5,516 states).
+
+### What it cannot show
+
+- **It runs the rules and not the node.** Code that reads the wrong thing before it calls a rule is not seen
+  here, nor code that writes in two steps what has to go in one. The coordinator (M5), the apply (M7) and
+  the snapshots (M8) are still to come, and `sim/merge.rs` has to find their faults.
+- **It has no clock.** Any wait can end at any moment. So no rule needs a wait of the right length. How long
+  a merge takes is not shown.
+- **It leaves things out**: reads and writes of keys, the jobs of a node that keep off each other's keys
+  (D-220), a replica in quarantine (D-035, D-212), and a leader that goes on after another one was elected.
+  Of such a leader it has the late messages, and the entries that come back.
+- **It is as large as its bounds.** A range has three voters, and a setting has a few troubles at once. An
+  order that needs more is not visited.
+- **It finds only what it asks about.** One thing it passes over by choice. A node loses its store, and has
+  an empty replica of R that waits for a snapshot, a *placeholder*. Then L takes R in, and comes to the node
+  by a snapshot itself. The placeholder has no start key, so nothing that ends an R here ends it, and it
+  stays. It does no harm but the room that it takes. The snapshots (M8) have to end it.
+
+### How an abort record follows L
+
+A record says for good that an attempt ended without a merge, so that R's leader may unfreeze R. That leader
+finds it by L's start key. L itself can be merged into another range, and that range can be split.
+
+**Decided.** The record holds L's start key beside L's id and `h`. The batch of a merge writes the records
+of the range that ends under the keys of the one that takes it in. The batch of a split writes each record
+into the half that holds its key.
+
+*Not chosen:* to write every record into both halves of a split. Then they would grow without end. *Not
+chosen:* to leave them all in the left half. R's leader asks the range that holds L's start key, and that
+can be the right half. R would stay frozen for good.
+
+*Open:* nobody deletes a record yet. It is a few bytes for each merge that was given up.
+
+### Which settings run when
+
+The small settings run at every tier. The tests take 4.2 s in a debug build, where the limit was ten. The
+large ones run where a tier has 1,000 seeds or more, since those tiers build optimized. That is every night,
+and before a merge.
+
+Two searches took more than half of the debug time and begin in the middle now. At night each still runs
+from the start:
+
+- *An L without data counts as one that needs R.* It begins where `Merge` is proposed. So it does not visit
+  a store that is lost before the freeze, a split of L before the merge, or an attempt that is given up.
+  (36,580 states and not 222,566)
+- *The read is not confirmed.* It begins with a change of R to one new set of voters, whose first entry
+  stands just above `f`. So it does not visit a change that comes at another time or to other voters. (13,526
+  states and not 115,588)
+
+### What holds it
+
+Every rule above has a test that fails without it, in `merge/model/runs.rs`. What the model does not reach
+has tests in `merge/tests.rs`: why a request is refused, a configuration that is not plain, both halves of
+the gate, the waits, and the order of the looks. One break or more was planted in each function of
+`merge.rs`, 42 in all, and each fails a test
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51847181658)).
+
+The model is held too. Each run that goes to its end names how many states it has and how many of them are
+ends, so a model that leaves out a step, or takes two states for one, fails. Each kind of harm is found by
+at least one run, and so is a model that goes round for ever. The review had broken the model in 17 places
+and the rules in 24, and 16 of the 41 went unnoticed. Planted again, with nine more for what is new here, all
+but four fail a test ([run](https://github.com/pchrysostomou/ananke/actions/runs/51927695178)). Those four
+change nothing, since what each of them leaves out is held a second time in another place.
+
+### SHARD.md
+
+- **§6, abort and unfreeze.** Of the record that follows L's start key stood "How it does is settled with
+  the merge's model (D-208)." Three sentences say it now. The next sentence began "Otherwise the attempt has
+  already ended and it applies as nothing", and says what "otherwise" is.
+- **§6, step 2.** After "and answers with all three." two sentences are new: "It takes all three looks in one
+  term of its office. One that lost its office in between begins again."
+- **§5, what the two halves inherit.** The row on abort records is new.
+
+No older entry changes.
+
+Replay with `cargo test -p ananke-shard --lib merge:: -- --nocapture`, and the large settings with
+`ANANKE_SEEDS=1000 cargo test --profile sweep -p ananke-shard --lib merge:: -- --nocapture`. Every line
+names its setting with its budget, and says how many states it visited.
+
+---
+
+_Next entry: D-244. Add one before implementing anything not covered above._

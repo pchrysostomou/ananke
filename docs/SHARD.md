@@ -775,6 +775,7 @@ apply is (RAFT.md §3); a crash after it restarts both replicas from their keys.
 | proposals remembered (node.rs:952-957, 2031) | P's; entries above `s` for right-half keys apply as nothing (§3) | none |
 | pending reads | right-half keys refused at serving | none |
 | store incarnation (D-042), quarantine (D-035) | P's replica's | an incarnation drawn fresh; no quarantine, P's replica's not being copied (Q26), except that a replica of R made on a quarantined replica of P takes its quarantine (D-130) |
+| abort records of merges (§6) | those whose L starts below `key` | those whose L starts at `key` or above, in the split's batch (D-243) |
 | meta record | P's until the leader's update | none until then; P's record still names R's span at generation g, so meta has no gap (§1) |
 
 The quarantine is not copied (Q26), except where P's replica is quarantined (D-130). A
@@ -1038,7 +1039,9 @@ R's leader how R stands, by the read `MergeStatus { left: L, begun: h }`. It goe
 that answer and not by the answer to its `Subsume`, since a copy of `Subsume` applies as
 nothing where the first took effect. R's leader looks first at whether R is frozen for
 this attempt and whether its core has a change in flight. After that it reads R's
-descriptor as it stands, by a linearizable read, and answers with all three.
+descriptor as it stands, by a linearizable read, and answers with all three. It takes
+all three looks in one term of its office. One that lost its office in between begins
+again.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
@@ -1150,9 +1153,11 @@ returns to `Live`, the batch writes an abort record under L's tenant-0 keys, and
 node traces `RangeMergeAborted`. The record names the attempt by L's id and `h`. It
 needs both: `h` is an index of L's log, and an heir of L has attempts of its own in a
 log of its own. The record is kept while L lives. It follows L's start key when L is
-merged into another range, and when the range that holds it splits. How it does is
-settled with the merge's model (D-208). Otherwise the attempt has already ended and it
-applies as nothing. The same holds for a `Merge` whose shared checks fail.
+merged into another range, and when the range that holds it splits. So it holds that key.
+The batch of a merge writes the records of the range that ends under the keys of the one
+that takes it in, and the batch of a split writes each record into the half that holds
+its key (D-243). If L is not `Merging` with `begun: h`, the attempt has already ended and
+`MergeAbort` applies as nothing. The same holds for a `Merge` whose shared checks fail.
 
 **When a coordinator may propose.** It proposes `Merge` or `MergeAbort` only once it has
 applied an entry of its own term, as a leader accepts a `Change` (D-158). And one that has
