@@ -42,6 +42,9 @@ const SEEDS: u64 = 20;
 const EVERY: Duration = Duration::from_millis(100);
 /// How long a step is drawn out: several questions fall in it.
 const HELD: Duration = Duration::from_millis(400);
+/// How often a leader is asked to hand over while the voter that is to lead is cut off. A hand-over
+/// ends after 100 ms, so some of these requests begin one and some come while one is under way.
+const HAND_OVERS: u32 = 5;
 /// How long the run waits for a leader to give a change up. It does so after ten of the longest
 /// election timeouts of its clock, 2 s, in which nothing came from the new server.
 // D-245
@@ -196,15 +199,21 @@ fn busy(seed: u64, every: Duration) -> (Cluster, [RangeDescriptor; 2]) {
     );
 
     // Range 0's leader is asked to hand over to a voter that is cut off and lacks an entry. It
-    // waits for it.
+    // waits for it as long as an election timeout, and then it leads on (D-250). It is asked again,
+    // and once more when the voter is back.
     let leader = leader_of_range(&cluster.sim, ROOT_RANGE);
     let to = if leader == OUTGOING { 1 } else { OUTGOING };
     cluster.isolate(cluster.node(to).0);
     let again = add(INCOMING, server_addr(INCOMING));
     cluster.call_at(ROOT_RANGE, again, server_addr(leader));
-    cluster.send_at(ROOT_RANGE, Command::Transfer { to }, server_addr(leader));
-    cluster.sim.run_for(HELD);
+    for _ in 0..HAND_OVERS {
+        cluster.send_at(ROOT_RANGE, Command::Transfer { to }, server_addr(leader));
+        cluster.sim.run_for(HELD / HAND_OVERS);
+    }
     cluster.sim.heal();
+    // The last of those has ended by then, or the voter has taken over by it.
+    cluster.sim.run_for(HELD);
+    cluster.send_at(ROOT_RANGE, Command::Transfer { to }, server_addr(leader));
     cluster.sim.run_for(Duration::from_secs(1));
     assert_eq!(
         leader_of_range(&cluster.sim, ROOT_RANGE),
