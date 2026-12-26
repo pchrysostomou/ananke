@@ -20,6 +20,13 @@ pub struct InTheWay {
     pub answered: Duration,
 }
 
+/// X's first key, which its descriptor has from the bootstrap on: the split leaves it to X.
+fn first_key() -> Bytes {
+    let spans = crate::ranges::ranges();
+    let x = spans.into_iter().find(|span| span.id == RangeId(X));
+    x.expect("the bootstrap places X").start
+}
+
 /// The client and the number of the question about X that `record` sends, if it is one of `n`'s:
 /// the first of its two reads, which asks the meta range where X's first key is.
 fn question(record: &TraceRecord, n: u64) -> Option<(u64, u64)> {
@@ -31,7 +38,7 @@ fn question(record: &TraceRecord, n: u64) -> Option<(u64, u64)> {
     }
     let request = CollectionRead::decode(payload.clone()).ok()?.request;
     match request.command {
-        Command::Lookup { key } if key.is_empty() => Some((request.client, request.seq)),
+        Command::Lookup { key } if key == first_key() => Some((request.client, request.seq)),
         _ => None,
     }
 }
@@ -102,6 +109,7 @@ impl Bench {
             self.sim.crash(self.node(m));
         }
         let healed = self.now();
+        self.mark(Mark::Healed, healed);
         self.sim.heal();
         if lost {
             self.loses_an_answer(healed, l, n)?;
