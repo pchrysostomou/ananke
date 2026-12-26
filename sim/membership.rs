@@ -109,6 +109,7 @@ use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 
+use crate::answers::Judge;
 use crate::lin::{self, History};
 use crate::raft::{
     self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, Judged, LIVENESS_TIMEOUTS, SLICE,
@@ -1481,8 +1482,7 @@ impl Report {
         if let Some(why) = &self.stopped {
             return fail(why.clone());
         }
-        let mut checker = membership_checker(self.variants);
-        checker.extend(crate::traced(&self.records));
+        let checker = crate::answers::judged(membership_checker(self.variants), &self.records);
         if let Err(violation) = checker.verdict() {
             return fail(violation);
         }
@@ -1800,7 +1800,8 @@ struct Watch {
     stopped: Option<String>,
     /// The safety checks, one checker for the whole run with the state of each
     /// check kept across looks, as the sweep's advance does (D-046).
-    checker: invariants::Checker,
+    // D-237: check 13 among them goes by the answers that the run delivered.
+    checker: Judge,
     /// How many trace records the checker has been fed.
     checked: usize,
 }
@@ -1839,7 +1840,7 @@ impl Watch {
         Self {
             slices: 0,
             stopped: None,
-            checker: membership_checker(variants),
+            checker: Judge::new(membership_checker(variants)),
             checked: 0,
         }
     }
@@ -1939,8 +1940,8 @@ impl Driver {
             if self.watch.slices.is_multiple_of(crate::raft::CHECK_EVERY) {
                 let records = self.sim.trace_from(self.watch.checked);
                 self.watch.checked += records.len();
-                self.watch.checker.extend(crate::traced(&records));
-                if let Err(violation) = self.watch.checker.verdict() {
+                self.watch.checker.extend(&records);
+                if let Err(violation) = self.watch.checker.checker().verdict() {
                     self.watch.stopped = Some(format!("{violation} (at {:?})", self.sim.now()));
                     return;
                 }
