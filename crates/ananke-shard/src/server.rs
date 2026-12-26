@@ -4160,7 +4160,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         }
                     }
                 } else if let Some((key, right)) = split {
-                    let Entry { index, term, .. } = *entry;
+                    let (index, term) = (entry.index, entry.term);
                     match self.split(range, index, term, &key, right, &store).await {
                         Ok(Some((effect, outcome))) => {
                             meta_effect = Some(effect);

@@ -1442,7 +1442,6 @@ mod tests {
         *open = names.clone();
         let frame = |message| Frame {
             from: ServerId(2),
-            incarnation: 1,
             message,
         };
         let (without, with) = (frame(plain).encode(), frame(naming.clone()).encode());
