@@ -982,8 +982,14 @@ impl Snapshots {
         let assembly = self.receiving.get_mut(&key).expect("admitted");
         assembly.term = Some(at.term);
         let fresh = assembly.at.is_none();
-        let restarted = !fresh && (assembly.from != Some(from) || assembly.at != Some(at));
-        if !restarted && assembly.complete == Some(at) && !installs_duplicates {
+        // Trial (#410): the term of a chunk says who may send, and not which stream it is of.
+        let same = |known: Option<Identity>| {
+            known.is_some_and(|k| {
+                (k.last_index, k.last_term, k.take) == (at.last_index, at.last_term, at.take)
+            })
+        };
+        let restarted = !fresh && (assembly.from != Some(from) || !same(assembly.at));
+        if !restarted && same(assembly.complete) && !installs_duplicates {
             // This stream's last chunk again, resent because its answer was lost
             // (RAFT.md:200-202). Nothing is staged and nothing is installed twice;
             // the node answers what it answered the first time.

@@ -76,8 +76,10 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
+use crate::promise::Promise;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
+use crate::round::Unheld;
 use crate::server::lock;
 use crate::snapshot::{Identity, Install, Landing, Moment, Route, Snapshots, Started};
 use crate::variant::{NodeVariant, NodeVariants};
@@ -99,6 +101,15 @@ pub enum SnapJob {
         index: Index,
         /// That entry's term.
         term: Term,
+    },
+    /// The core has given up the change that brought `to` in ([`SnapshotAction::Stop`]): the
+    /// stream to it ends, and so does a wait to stream to it again.
+    // D-245: a change whose new server is silent is given up.
+    Stop {
+        /// The range.
+        range: RangeId,
+        /// The follower that is fed no more.
+        to: ServerId,
     },
     /// An `InstallSnapshot` chunk, diverted by the `net` task before the inbox.
     Chunk {
@@ -835,10 +846,24 @@ struct Holds {
     until_switched: BTreeSet<RangeId>,
     // D-214, D-167, D-220
     spans: BTreeMap<RangeId, KeyRange<Bytes>>,
+    /// What the node has promised of the ranges that it holds nothing of yet, as the engine has
+    /// it (SHARD.md §5, Q22).
+    // D-251: a placeholder votes where its engine has never held the range.
+    promises: BTreeMap<RangeId, Promise>,
+    /// The request for a vote that came for a range while another held it, or while its new core
+    /// was on its way to the `raft` task. One a range, and none outlives what it waits for.
+    // D-251
+    asked: BTreeMap<RangeId, Unheld>,
+    /// The ranges that have a new replica here whose core the `raft` task does not have yet.
+    // D-251
+    made: BTreeSet<RangeId>,
 }
 
 impl SwitchOrSplit {
-    fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
+    /// Holds `range` if no one does. A placeholder's vote is given and written under this hold:
+    /// the `raft` task waits for nobody, so where another has the range it stays silent.
+    // D-251
+    pub(crate) fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
         lock(&self.state).held.insert(range).then(|| Inside {
             owner: Some(self.clone()),
             range,
@@ -928,6 +953,81 @@ impl SwitchOrSplit {
         }
     }
 
+    /// What the node has promised of `range`, of which it holds nothing (SHARD.md §5, Q22).
+    /// It stands still for whoever holds the range.
+    // D-251
+    pub(crate) fn promise(&self, range: RangeId) -> Promise {
+        let state = lock(&self.state);
+        state.promises.get(&range).copied().unwrap_or_default()
+    }
+
+    /// `promise` is on the disk. The start says so of what it found there, and a placeholder's
+    /// vote once it is written, under its hold.
+    // D-251
+    pub(crate) fn promised(&self, range: RangeId, promise: Promise) {
+        lock(&self.state).promises.insert(range, promise);
+    }
+
+    /// The term and the vote that a replica of `range` starts with, where whoever makes it, under
+    /// the hold of the range, would write `hard`: the later term, and the promise's own vote with
+    /// the promise's term ([`Promise::replica`]). `ReplicaForgetsPromise` writes `hard`.
+    // D-251
+    pub(crate) fn hard_state(
+        &self,
+        range: RangeId,
+        hard: (Term, Option<ServerId>),
+        variants: RangeVariants,
+    ) -> (Term, Option<ServerId>) {
+        if variants.contains(RangeVariant::ReplicaForgetsPromise) {
+            return hard;
+        }
+        let (term, vote) = self.promise(range).replica(hard.0);
+        if (term, vote) == (hard.0, None) {
+            hard
+        } else {
+            (term, vote)
+        }
+    }
+
+    /// The replica of `range` is made, and its own hard state holds the promise from here on.
+    // D-251
+    pub(crate) fn kept(&self, range: RangeId) {
+        let mut state = lock(&self.state);
+        state.promises.remove(&range);
+        state.made.insert(range);
+    }
+
+    /// Keeps `request`, which asks for a vote, while its range is held or its new core is on its
+    /// way. A server gives its vote to the first that asks in a term, so the one that is kept
+    /// goes only for one of a later term. The `raft` task has it from [`asked`](Self::asked). It
+    /// goes unanswered where the hold ends with no replica and no vote ([`Inside`]).
+    // D-251
+    pub(crate) fn keep(&self, request: Unheld) {
+        let term = |of: &Unheld| match of.message {
+            Message::RequestVote { term, .. } => term,
+            _ => 0,
+        };
+        let mut state = lock(&self.state);
+        let range = request.range;
+        let waits = state.held.contains(&range) || state.made.contains(&range);
+        let kept = state.asked.get(&range).map_or(0, term);
+        if waits && term(&request) > kept {
+            state.asked.insert(range, request);
+        }
+    }
+
+    /// The request that was kept for `range`, once.
+    // D-251
+    pub(crate) fn asked(&self, range: RangeId) -> Option<Unheld> {
+        lock(&self.state).asked.remove(&range)
+    }
+
+    /// The `raft` task has the core of `range`, and what comes for it from here on is the core's.
+    // D-251
+    pub(crate) fn taken(&self, range: RangeId) {
+        lock(&self.state).made.remove(&range);
+    }
+
     /// Whether anyone holds `range` now: what a directed test waits on.
     #[cfg(test)]
     pub(crate) fn holds(&self, range: RangeId) -> bool {
@@ -961,12 +1061,27 @@ impl Inside {
     }
 }
 
+impl Inside {
+    /// Lets go of the range once a placeholder's vote is written. The request that came meanwhile
+    /// stays, and the `raft` task asks for it as soon as it has the write's end.
+    // D-251
+    pub(crate) fn voted(mut self) {
+        if let Some(owner) = self.owner.take() {
+            lock(&owner.state).held.remove(&self.range);
+        }
+    }
+}
+
 impl Drop for Inside {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.take() {
             let mut state = lock(&owner.state);
             state.held.remove(&self.range);
             state.spans.remove(&self.range);
+            // D-251
+            if !state.made.contains(&self.range) {
+                state.asked.remove(&self.range);
+            }
         }
     }
 }
@@ -1260,10 +1375,16 @@ impl<E: Environment> Task<E> {
                     None => return,
                 },
             };
+            let s6_what = job.as_ref().map_or_else(|| "due".to_owned(), s6_describe);
+            let s6_began = self.env.clock().now();
             match job {
                 Some(job) => self.job(job).await,
                 None => self.due().await,
             }
+            let s6_took = self.env.clock().now().duration_since(s6_began);
+            self.env.trace(TraceEvent::Probe {
+                text: format!("job took={s6_took:?} {s6_what}"),
+            });
         }
     }
 
@@ -1298,6 +1419,11 @@ impl<E: Environment> Task<E> {
                 index,
                 term,
             } => self.open(range, to, index, term).await,
+            SnapJob::Stop { range, to } => {
+                self.sending.remove(&(range, to));
+                self.overlapped.remove(&(range, to));
+                self.plan.sent(range, to);
+            }
             SnapJob::Chunk {
                 range,
                 from,
@@ -1588,6 +1714,21 @@ impl<E: Environment> Task<E> {
         if self.overlapped.contains_key(&(range, to)) {
             return;
         }
+        // Trial (#410): the stream of the office before goes on, from the chunk that is outstanding.
+        if let Some(out) = self.sending.get_mut(&(range, to))
+            && out.sender.last_index == index
+            && out.sender.last_term == term
+            && out.sender.term != at.term
+        {
+            out.sender.term = at.term;
+            out.counted.resends = 0;
+            let at = Identity {
+                take: out.sender.take,
+                ..at
+            };
+            let _ = self.plan.stream(range, to, at);
+            return self.send_chunk(range, to).await;
+        }
         // What the record names, if it names a take of its own: the fast path through
         // `find_version`, which falls back to scanning the engine directory.
         let recorded = match store.snapshot_record().await {
@@ -1778,6 +1919,13 @@ impl<E: Environment> Task<E> {
         let creating = store.is_none() && lock(&self.descriptors).contains_key(&range);
         let placeholder = store.is_none() && !creating && lock(&self.placeholders).contains(&range);
         if store.is_none() && !placeholder {
+            self.env.trace(TraceEvent::Probe {
+                text: format!(
+                    "silent range={} from={} creating={creating}",
+                    range.get(),
+                    from.0
+                ),
+            });
             return;
         }
         self.host_as(range, placeholder);
@@ -1787,7 +1935,14 @@ impl<E: Environment> Task<E> {
         let held_term = || store.as_ref().map_or(term, |store| store.term());
         let incarnation = || store.as_ref().map_or(0, |store| store.incarnation());
         if term < held_term() {
-            // A stale leader's stream: let it time out.
+            self.env.trace(TraceEvent::Probe {
+                text: format!(
+                    "stale range={} from={} term={term} held={}",
+                    range.get(),
+                    from.0,
+                    held_term()
+                ),
+            });
             return;
         }
         let dropped = RangeVariant::UnroutedAnswerDropped;
@@ -1879,6 +2034,21 @@ impl<E: Environment> Task<E> {
             }
             self.receiving.insert((range, from), Inbound::default());
         }
+        self.env.trace(TraceEvent::Probe {
+            text: format!(
+                "landing range={} from={} placeholder={placeholder} {}",
+                range.get(),
+                from.0,
+                match &landing {
+                    Landing::Waiting { ahead, .. } => format!("waiting ahead={ahead}"),
+                    Landing::NotHosted => "not-hosted".to_owned(),
+                    Landing::Installed { .. } => "installed-before".to_owned(),
+                    Landing::Restarted { .. } => "restarted".to_owned(),
+                    Landing::Staged { .. } => "staged".to_owned(),
+                    Landing::Complete(_) => "complete".to_owned(),
+                }
+            ),
+        });
         match landing {
             Landing::Waiting { .. } => {
                 // The node is assembling as many streams as its cap allows and this is
@@ -2741,7 +2911,11 @@ impl<E: Environment> Task<E> {
         let incarnation = self.range_variants.new_incarnation(&self.env, range.get());
         // The term and the vote go on from the replica that this node collected, if it did.
         // D-211
-        let (term, vote) = self.marks.hard_state(range, at.term, self.range_variants);
+        let hard = self.marks.hard_state(range, at.term, self.range_variants);
+        // Or from what its placeholder has promised here. The two never stand side by side, since
+        // a node that has left the range promises nothing of it.
+        // D-251
+        let (term, vote) = self.switching.hard_state(range, hard, self.range_variants);
         let repair = Repair {
             term,
             vote,
@@ -2807,6 +2981,8 @@ impl<E: Environment> Task<E> {
         // host's receipt check reads from here on.
         // D-109
         lock(&self.descriptors).insert(range, descriptor.clone());
+        // D-251
+        self.switching.kept(range);
         // A split that waited, of the range's parent or of a range before it, finds the range
         // here now (D-214).
         drop(inside);
@@ -2901,6 +3077,13 @@ impl<E: Environment> Task<E> {
         install: &Install,
         reason: StartOver,
     ) {
+        self.env.trace(TraceEvent::Probe {
+            text: format!(
+                "placeholder-refused range={} from={} {reason:?}",
+                range.get(),
+                asker.id.0
+            ),
+        });
         let _ = self.empty(&install.source).await;
         self.plan.finish(range, asker.id);
         self.receiving.remove(&(range, asker.id));
@@ -3106,6 +3289,22 @@ impl<E: Environment> Task<E> {
 
     /// Writes one chunk's bytes into the staging directory.
     async fn stage(
+        &mut self,
+        dir: &Path,
+        file: &Bytes,
+        offset: u64,
+        data: &Bytes,
+    ) -> io::Result<()> {
+        let done = self.stage_inner(dir, file, offset, data).await;
+        if let Err(error) = &done {
+            self.env.trace(TraceEvent::Probe {
+                text: format!("stage failed {dir:?} {file:?} {error}"),
+            });
+        }
+        done
+    }
+
+    async fn stage_inner(
         &mut self,
         dir: &Path,
         file: &Bytes,
@@ -3657,6 +3856,7 @@ pub fn job_of(range: RangeId, action: SnapshotAction) -> Option<SnapJob> {
             index,
             term,
         }),
+        SnapshotAction::Stop { to } => Some(SnapJob::Stop { range, to }),
         SnapshotAction::Take | SnapshotAction::Record => None,
     }
 }
@@ -5886,6 +6086,50 @@ pub(crate) mod tests {
         assert_eq!(resent, 1, "and only that one is resent");
     }
 
+    /// The core's order to stop a stream ends it, and ends the wait to stream to that follower
+    /// again. Once the chunk under way is overdue it is not sent again, and once the wait is over
+    /// the core is not told that it may stream. Without the order both happen.
+    // D-245: a change whose new server is silent is given up.
+    #[test]
+    fn a_stream_that_the_core_stops_sends_nothing_more() {
+        let after = |stop: bool| {
+            let ((streams, told), trace) = on_a_node(move |env| async move {
+                let held = described(R2, "k0", "k2", 1);
+                let (mut task, _store, local, _follower) =
+                    task_on(&env, R2, std::slice::from_ref(&held)).await;
+                let version = PathBuf::from("/n1/snap-r2-30-1");
+                checkpoint_of(&env, R2, 30, Some(&held), &version).await;
+                ananke_raft::format::write_checkpoint_record(&env, &version)
+                    .await
+                    .expect("the version's format record");
+                task.open(R2, FOLLOWER, 30, 2).await;
+                let now = env.clock().now();
+                task.sending
+                    .get_mut(&(R2, FOLLOWER))
+                    .expect("the stream opens")
+                    .deadline = now;
+                task.overlapped
+                    .insert((R2, FOLLOWER), Overlapped { due: now, version });
+                if stop {
+                    task.job(SnapJob::Stop {
+                        range: R2,
+                        to: FOLLOWER,
+                    })
+                    .await;
+                }
+                task.due().await;
+                (task.sending.len(), local.len())
+            });
+            let resent = trace
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::RaftSnapshotResumed { .. }))
+                .count();
+            (streams, told, resent)
+        };
+        assert_eq!(after(false), (1, 1, 1), "without the order");
+        assert_eq!(after(true), (0, 0, 0), "the streams, the words, the chunks");
+    }
+
     /// A core's ask for a stream to a follower whose overlap refusal's wait is still
     /// running is dropped (#180's review, N1): the wait stands whoever asks, and its end
     /// lets the core ask again. Planted away (`&& false` on the drop), (i) stayed green
@@ -7919,6 +8163,112 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whoever makes a replica of a range waits for the vote that the node's placeholder of it is
+    /// writing, and makes the replica with that vote (SHARD.md §5, Q22). Both makers are the
+    /// node's own: an install into the placeholder, and a split's apply. Each comes while the write
+    /// has the hold of the range. The placeholder had promised an earlier term before, and that is
+    /// what a maker that reads the promise before it has the hold gives its replica.
+    // D-251
+    #[test]
+    fn a_replica_is_made_with_the_vote_that_is_on_its_way_to_the_disk_whoever_makes_it() {
+        use crate::promise::Promise;
+
+        const SPLIT: Index = 9;
+        let promise = |term, vote| Promise {
+            term,
+            vote: Some(ServerId(vote)),
+        };
+        for by_split in [false, true] {
+            let (steps, trace) = on_a_node(move |env| async move {
+                let (mut task, store, _local, _follower) = task_on(&env, R2, &[]).await;
+                for index in 1..SPLIT {
+                    let nothing = ananke_storage::WriteBatch::new();
+                    store.apply(index, nothing).await.expect("an apply");
+                }
+                let steps: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+                let say = |what: String| lock(&steps).push(what);
+                let prefix = KeyPrefix::group(R9.get());
+                let switching = task.switching.clone();
+                switching.promised(R9, promise(3, 2));
+                let hold = switching.try_enter(R9).expect("nobody has R9");
+                env.spawn("vote", {
+                    let (env, steps, prefix) = (env.clone(), steps.clone(), prefix.clone());
+                    let (store, switching) = (store.clone(), switching.clone());
+                    async move {
+                        env.clock().sleep(Duration::from_millis(20)).await;
+                        let mut batch = ananke_storage::WriteBatch::new();
+                        let vote = Some(ServerId(3));
+                        ananke_raft::store::promise_into(&prefix, 5, vote, &mut batch);
+                        store.engine().write(batch, true).await.expect("written");
+                        lock(&steps).push("the vote is written".to_owned());
+                        switching.promised(R9, promise(5, 3));
+                        hold.voted();
+                    }
+                });
+                if by_split {
+                    let wired = (
+                        task.descriptors.clone(),
+                        task.snaps.clone(),
+                        switching.clone(),
+                        NodeVariants::correct(),
+                    );
+                    let by = crate::server::SplitBy {
+                        id: ServerId(1),
+                        range_variants: RangeVariants::correct(),
+                        configured: [(R2, described(R2, "k0", "k9", 1))].into(),
+                        marks: task.marks.clone(),
+                    };
+                    let split = (SPLIT, &b"k5"[..]);
+                    let ranges = (R2, R9);
+                    let took =
+                        crate::server::split_applied_by(&env, &store, wired, by, ranges, split);
+                    assert!(took.await, "the split takes");
+                } else {
+                    let source = PathBuf::from("/n1/staging-r9-s3");
+                    let right = described(R9, "k5", "k9", 2);
+                    checkpoint_of(&env, R9, 40, Some(&right), &source).await;
+                    let install = Install {
+                        range: R9,
+                        from: FOLLOWER,
+                        at: Identity {
+                            term: 2,
+                            last_index: 40,
+                            last_term: 2,
+                            take: TAKE,
+                        },
+                        source,
+                        spans: vec![prefix.span()],
+                        repair_in_switch: true,
+                        reopens_engine: false,
+                        adopted: false,
+                    };
+                    task.install_placeholder(R9, asker(FOLLOWER), install).await;
+                }
+                let (made, _) = store.open_sibling(prefix).await.expect("a store of R9");
+                say(format!("R9 is in {:?}", (made.term(), made.vote())));
+                say(format!(
+                    "the node promises {:?}",
+                    switching.promise(R9).term
+                ));
+                assert!(!switching.holds(R9), "the maker lets R9 go");
+                lock(&steps).clone()
+            });
+            assert_eq!(
+                steps,
+                [
+                    "the vote is written",
+                    "R9 is in (5, Some(ServerId(3)))",
+                    "the node promises 0",
+                ],
+                "by a split: {by_split}"
+            );
+            let made = trace.iter().filter(|record| {
+                matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == R9.get())
+            });
+            assert_eq!(made.count(), 1, "by a split: {by_split}");
+        }
+    }
+
     /// A split, and the collection of a range that the split's right half has split into, come one
     /// after the other (D-167). Node 1 is back from the loss of its store. It got R12, over
     /// `[k7, k9)`, before R2's log reached the split at `k5` that makes R9, and R12's group has
@@ -9377,5 +9727,65 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+}
+
+/// Trial only: a job of the snapshot task in a few words.
+fn s6_describe(job: &SnapJob) -> String {
+    match job {
+        SnapJob::SweepRetired(range) => format!("sweepretired range={}", range.get()),
+        SnapJob::Collect(order) => format!("collect range={}", order.descriptor().range.get()),
+        SnapJob::Stream {
+            range, to, index, ..
+        } => format!("open range={} to={} index={index}", range.get(), to.0),
+        SnapJob::Stop { range, to } => format!("stop range={} to={}", range.get(), to.0),
+        SnapJob::Chunk {
+            range,
+            from,
+            message,
+            ..
+        } => match message {
+            Message::InstallSnapshot {
+                term,
+                last_index,
+                take,
+                file,
+                offset,
+                total,
+                done,
+                data,
+                ..
+            } => format!(
+                "chunk range={} from={} term={term} last={last_index} take={take} {file:?} {offset}+{}/{total} done={done}",
+                range.get(),
+                from.0,
+                data.len()
+            ),
+            _ => "chunk ?".to_owned(),
+        },
+        SnapJob::Response {
+            range,
+            from,
+            message,
+        } => match message {
+            Message::InstallSnapshotResponse {
+                last_index,
+                take,
+                file,
+                offset,
+                status,
+                ..
+            } => format!(
+                "answer range={} from={} last={last_index} take={take} {status:?} {file:?} {offset}",
+                range.get(),
+                from.0
+            ),
+            _ => "answer ?".to_owned(),
+        },
+        SnapJob::Finish { range, from, .. } => {
+            format!("finish range={} from={}", range.get(), from.0)
+        }
+        SnapJob::Taken { range, version } => format!("taken range={} {version:?}", range.get()),
+        SnapJob::Host { range, .. } => format!("host range={}", range.get()),
     }
 }
