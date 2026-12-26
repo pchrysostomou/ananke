@@ -85,7 +85,6 @@ jobs:
     # so a run holds at most eight of the account's jobs. PROPOSED(D-156): they run even if
     # one of those checks fails, and the required aggregate reports that failure.
     needs: [fmt, clippy, doc]
-    if: ${{ !cancelled() }}
     name: ${{ matrix.shard == 'rest' && 'Workspace tests and doctests' || format('Simulation tests {0}/6', matrix.shard) }} (100 seeds)
     runs-on: ubuntu-latest
     timeout-minutes: 90
