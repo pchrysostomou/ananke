@@ -47015,6 +47015,24 @@ range, and none ends with nobody who can lead it. Without the rule 21 ranges on 
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957242894)). The bound itself holds on all of them either way, so what shows
 the narrower exception is a unit test.
 
+### What the pre-vote check reads of a promise
+
+The check asks that a server that is cut off ends the isolation in the term that it began it in. It read that term from the replica's
+creation and from what its core said. A node whose placeholder promised a later term has that one on its disk, and the replica that is
+made there starts in it, but the trace says so only when the core speaks. On seed 441 of the sharded sweep node 1 promised term 2 for its
+range 14, its split made the replica over a floor of term 1, the isolation began 0.8 ms later, and the core said term 2 inside it. The
+check read a raise from 1 to 2 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957242894)).
+
+Now the isolation may end in the promised term too, if that is the later one, and in no other. The promise has to be the same node's and
+the same range's, and made before the isolation by the step that took the request for the vote. Its record has that step's time now, as
+the vote's has. It counts until the replica has said a term of its own, or the store that it was written in is lost.
+
+### What the new tests weigh
+
+The seven new tests of `split` weigh 17,753.2 CPU seconds together, 9 % of the table before them, and
+`a_removal_that_a_crash_cut_from_the_trace_is_told_by_the_start_after_it` weighs 176.7 where it weighed 156.2. They were weighed as
+`scripts/nightly-shards.txt` says, on two machines ([run](https://github.com/pchrysostomou/ananke/actions/runs/51955867279)).
+
 ### Where it is not what was asked
 
 The ruling's text also has a placeholder silent where *a part of the range* is on the node: a range that R has split into, which

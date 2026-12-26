@@ -1960,7 +1960,9 @@ these. While it does not know of the commit it stands for election as well, and 
 that is no message from a leader. The membership scenario on the node, whose servers delete
 the replicas of the ranges they left, is asked the check too (D-166). Pre-vote's
 property takes, for a range created on the isolated node during the isolation, the term
-of its `RangeCreated` as the term the isolation began with.
+of its `RangeCreated` as the term the isolation began with. Where the node's placeholder had
+promised a later term before the isolation, the replica may end it in that term instead
+(D-NNN).
 
 Decision time and durability time (D-047) divide as in RAFT.md §2. Checks 7 to 16, 18,
 19, 21, 23 and 24 are about what was durable and read durability time or record order: every
