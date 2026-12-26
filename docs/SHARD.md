@@ -1926,12 +1926,14 @@ stream from the seed and the name alone (crates/ananke-env/src/sim/state.rs:166-
 a replica re-added to the node would draw its collected predecessor's number, and the
 leader, which compares incarnations for inequality only (D-042), would never reset.
 
-It is asserted on every seed of the sharded sweep. The first seed on which a leader of X
-that has re-admitted `n` traces, in that term, a `RaftMatchStarted` or a
-`RaftProgressReset` for `n` carrying a collected incarnation of (X, n) — the shape in
-which an answer of the collected replica reached a leader after the re-add, taken as a
-first record or as a change — is pinned, whether or not the assertion fails on it. A
-stale rejection taken as a first record is traced by neither event, and the re-added
+It is asserted on every seed of the sharded sweep. No seed of the first ten thousand has a
+leader of X that has re-admitted `n` trace, in that term, a `RaftMatchStarted` or a
+`RaftProgressReset` for `n` carrying a collected incarnation of (X, n) (D-253). That is the
+shape in which an answer of the collected replica reached a leader after the re-add, taken
+as a first record or as a change. The sweep asserts that no seed has it, so the first one
+that does is seen, and it is pinned whether or not the re-add window fails on it.
+`sim/collection.rs` builds the shape on purpose.
+A stale rejection taken as a first record is traced by neither event, and the re-added
 replica's next answer then shows only as a `RaftProgressReset` to its own incarnation;
 that form of the shape is not recognised.
 A failure is not a bound to widen: it is the case for which D-042 names the step to
@@ -3351,10 +3353,13 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   not a tier raised. Splits applied as `refused` because the configuration at or below
   `s` was joint are counted and asserted zero: the leader refuses such a split before it
   appends it (D-146 section 3, D-253).
-- The re-add window assertion holds on every seed of `sim/shard.rs`. The first seed on
-  which a leader that re-admitted a node traces, in that term, a `RaftMatchStarted` or
-  `RaftProgressReset` for it carrying a collected incarnation is pinned, whether or not
-  the assertion fails on it (§8). A failure on the correct system is the case for which
+- The re-add window assertion holds on every seed of `sim/shard.rs`. No seed of the first
+  ten thousand has a leader that re-admitted a node trace, in that term, a
+  `RaftMatchStarted` or `RaftProgressReset` for it carrying a collected incarnation (D-253),
+  and the sweep asserts that none has. The first seed that shows one is pinned, whether or
+  not the re-add window fails on it (§8). `sim/collection.rs` builds that answer on purpose
+  (`a_success_of_a_collected_replica_ends_no_round_of_the_new_one`). A failure on the
+  correct system is the case for which
   D-042 names the step — a total order on incarnations or a per-follower set of retired
   ones (DECISIONS.md:2059-2064) — not a bound to widen.
 - `sim/move.rs`: the correct system passes every seed; per seed, in (a) the frame-length
@@ -3661,7 +3666,7 @@ Each stage stops for review.
 | A | RAFT.md corrected (Q1); span checkpoint and live install (Q2) first; `SimEnv`'s queue (Q16); the per-range stream method (Q13); #46; Q5's layout and format break; seek, range delete | the live install's crash test and its two-switch variant; `sim/engine.rs`; `sim/membership.rs` past the threshold; `sim/raft.rs`, `sim/quorum.rs` on the queue | 0 (one engine variant per primitive) |
 | B | §4's node in `ananke-shard` with four static ranges per node (Q14, Q40, Q41); trace and checks 1–4 keyed by range; live installs; follower compaction; Q15's refusal and re-seed | `sim/raft.rs`, `sim/membership.rs`, sharded `sim/quorum.rs`; the re-seed shape; step cost, apply lag and follower log measured | 0 (Phase 2's 16 re-asserted; re-seed variant proposed) |
 | C | descriptors, routing and `RangeMismatch` (Q10); bootstrap (Q7); root and meta (Q3, Q4); id blocks (Q17); split, placeholders, overlap rule (Q18–Q23, Q27) | `sim/shard.rs` with splits and `Fault::MetaReorder`; `sim/split.rs` (i), (ii) | 8 |
-| D | node records (Q8); moves by joint consensus (§7); collection (Q27); the change guard (Q23); re-add window (Q26) | `sim/shard.rs` with moves, joint-configuration splits and re-adds; `sim/move.rs` (a)–(c); `sim/split.rs` (iii); `sim/collection.rs` | 12 (re-add variant proposed) |
+| D | node records (Q8); moves by joint consensus (§7); collection (Q27); the change guard (Q23); re-add window (Q26) | `sim/shard.rs` with moves, splits refused while the voters change, and re-adds; `sim/move.rs` (a)–(c); `sim/split.rs` (iii); `sim/collection.rs` | 12 (re-add variant proposed) |
 | E | merge (Q24); the rebalancer (Q29–Q33, Q42); large runs (env 4–6); SPEC §4's exit criteria; devlog | `sim/merge.rs` (a)–(f); `sim/shard.rs` with merges; `sim/balance.rs` at its measured tiers; `sim/scale.rs` | 8 |
 
 ## 13. Decisions

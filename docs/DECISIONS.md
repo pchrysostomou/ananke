@@ -30802,6 +30802,9 @@ collection and re-adds.
 **Amended by D-211.** The sentence on readmission is withdrawn: a node takes no replica back from before
 its removal, and keeps the last term and vote of the one that it removed.
 
+**Amended by D-NNN.** No seed is pinned, since none of the first ten thousand shows such an answer (D-253). The
+sweep asserts that, so the first seed that shows one fails, and is pinned then.
+
 ---
 
 ## D-192 — Check 16 lets a descriptor named on a restatement wait for the first value of its generation, and fails one still waiting where a run ends (SHARD.md §8, check 16; decided under the owner's delegation)
