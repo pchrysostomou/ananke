@@ -47397,7 +47397,9 @@ Its nine tests have their rows in the shard list. Each ran alone at 1,000 seeds 
 
 **What is not measured.** A merge, a re-seed, a blocked link and a partition stand in none of the written runs. Lists of
 what waits for a later record are not counted (`waiting` in checks 8, 9, 10 and 18, the open moves, the excuses); no run
-has shown a long one. A lookup counts as one step whatever the size of its map.
+has shown a long one. A lookup counts as one step whatever the size of its map. A walk over a `Vec`, a comparison of two
+maps and a map that is dropped count as none. So no test holds that check 8 asks only the open waits (`open_waits`): the
+walk that this replaced went over a `Vec`.
 
 **By the clock** (medians in milliseconds; both trees by turns on one machine, each twice, before D-245 came in,
 [51951289133](https://github.com/pchrysostomou/ananke/actions/runs/51951289133))

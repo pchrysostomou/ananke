@@ -1632,7 +1632,7 @@ impl Checker {
                 if let Some(down) = self.put_down.get_mut(&(*range, *server))
                     && *down >= *index
                 {
-                    *down = index - 1;
+                    *down = index.saturating_sub(1);
                 }
             }
             _ => {}

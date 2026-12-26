@@ -10,7 +10,8 @@
 //! [`std::collections::BTreeSet`], and have the same functions under the same names. They
 //! give nobody the map inside. So a fold that keeps its state in them cannot walk over it
 //! uncounted, and a later change that brings a long walk back shows in the count without
-//! anybody having thought of it.
+//! anybody having thought of it. Not counted are the comparison of two maps, a map that is
+//! dropped or taken out whole, and a walk over a list that is no map, a `Vec` for one.
 //!
 //! What a lookup costs inside the tree grows with the logarithm of its size. It counts as one
 //! step here, whatever the size.
