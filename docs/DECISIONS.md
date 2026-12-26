@@ -48626,37 +48626,46 @@ install behind it in the `snapshot` task, and `m` for R's core. The node would s
 - 1 and 2: `server/switch_tests/parked.rs`. One node with L and R and its three real tasks; the `Merge` comes at 120
   points, half a millisecond apart, around each of: nobody, a persist of R, an install of R, one that is given up,
   installs of L (below, at and past `m`) with one of R behind, the same while R writes its log, a collection of R. Both
-  ranges reach their last entry. Red with the install's flag
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51977017476)), without an end where R is gone, and with an
-  `apply` task that waits, which stands still only where R writes (both in
-  [one run](https://github.com/pchrysostomou/ananke/actions/runs/51979345324)). The ways out alone:
+  ranges reach their last entry. Red with the install's flag, without an end where R is gone, with an `apply` task that
+  waits, which stands still only where R writes, and where the question goes out at once
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51987461040)). The ways out alone:
   `a_merge_waits_for_the_core_on_its_right_and_every_way_out_ends_the_waiting`, each with the marker queued and with the
   question out. When the core is asked for: `a_split_right_before_a_merge_makes_the_range_whose_core_is_held` and
   `two_merges_of_one_batch_have_the_core_one_after_the_other`.
-- 3: `a_hold_ends_for_its_own_reason_alone`. 4: `the_second_hold_is_of_a_range_to_the_right_of_the_first`.
+- 3: `a_hold_ends_for_its_own_reason_alone`. 4: `the_second_hold_is_of_a_range_to_the_right_of_the_first`. 5:
+  `a_merge_holds_the_core_of_r_for_its_entry_alone`. Red where any end lets the core go, where the merge names a removal
+  and where two equal starts pass (the same run), and where the hold or its end is not traced
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51988389950)).
 - 6: `an_install_whose_range_changed_before_its_switch_is_given_up`, red without either half
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51975457891)).
 - 7: `a_range_that_a_merge_took_in_is_let_go_whole_before_the_word_for_its_core`, which also sends a chunk of R between
   the two halves: it stages nothing and gets no answer. No table has R then, its applied index included, and after the
-  word no chunk of R falls due and none that comes is staged. Red where the word comes first and where the directories stay
-  (the same run).
+  word no chunk of R falls due and none that comes is staged. Red where the word comes first, where R's applied index
+  stays, where a stream out goes on ([run](https://github.com/pchrysostomou/ananke/actions/runs/51988676644)), where its
+  placeholder stays ([run](https://github.com/pchrysostomou/ananke/actions/runs/51989192707)) and where the directories
+  stay ([run](https://github.com/pchrysostomou/ananke/actions/runs/51979345324)).
 - 8: `a_range_that_has_ended_for_good_gets_no_placeholder`, the end of the test of 7, and
   `a_start_empties_the_checkpoint_that_a_cut_collection_left`, with a collection's mark and with one at never. Red where
-  the directories stay (the same run), and where the sweep takes every range for one that has ended
+  the host asks no mark ([run](https://github.com/pchrysostomou/ananke/actions/runs/51988389950)), where a chunk asks
+  none ([run](https://github.com/pchrysostomou/ananke/actions/runs/51989095259)), where the directories stay (the last
+  run of 7), and where the sweep takes every range for one that has ended
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51981416649)).
 - 9: `a_merge_that_fails_a_check_ends_its_attempt_as_an_abort_does`,
   `a_merge_that_passes_every_check_is_an_error_and_writes_nothing`, `a_merge_that_would_take_r_in_stops_the_node`. Red
-  where the word says no error and where the abort names the R of the entry (the same run as for 7).
+  where the word says no error and where the abort names the R of the entry
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51979345324)).
 - 10: the last of these, with two entries behind `m`, on a node with R and on one without; and
-  `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`.
+  `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`. Red where the failed merge is forgotten
+  and where it stands for good ([run](https://github.com/pchrysostomou/ananke/actions/runs/51988389950)).
 
 **Costs.** An L without a merge pays one look at the first byte of each command that is handed over
 (`Command::encodes_merge`). Only a `Merge` is decoded there. The 17,400 runs of 87 families, 200 seeds each, are record
 for record those of the tree before this ([before](https://github.com/pchrysostomou/ananke/actions/runs/51975971847),
-[after](https://github.com/pchrysostomou/ananke/actions/runs/51979367154)).
- R's
-core is held while `m` applies, and for an install of L that has L then. The node sets no bound. The timer check does:
-three election windows from the hold's turn, ten timeouts in all (D-247).
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51979367154)), and so are they over the changes that the
+reviews brought ([before](https://github.com/pchrysostomou/ananke/actions/runs/51988696819),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51989116499)). R's core is held while `m` applies, and for
+an install of L that has L then. The node sets no bound. The timer check does: three election windows from the hold's
+turn, ten timeouts in all (D-247).
 
 **What changed beside it.** `ranges_held_for_install` counts installs alone; it counted removals too. Only tests of
 node.rs read it, for installs. `StepWhileInstalling` and `InstallHoldsEveryRange` touch installs alone. No sweep catches
@@ -48673,8 +48682,8 @@ the two: tests of node.rs do, without a simulation, and they stand unchanged.
   then held early and let go as usual. This is read and not run.
 - The records do not say which hold they are of. So a merge's hold that is too long passes the timer check, up to the ten
   timeouts, if an install of a third range ends in it.
-- Nothing calls `leave_the_tables` from the `apply` task yet, nor pushes `TakenIn`. The body will, and gives that task the
-  node's placeholders.
+- Nothing calls `leave_the_tables` from the `apply` task yet, nor pushes `TakenIn`. The body will, and gives that task
+  the node's placeholders.
 - R can be made between the answer "no R here" and `m`'s apply by an install into a placeholder. So `held: false` says
   that no core is held, and not that the node has no R. The body takes nothing in then, whatever the tables say of R,
   and L waits for a snapshot.
