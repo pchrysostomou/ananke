@@ -1654,12 +1654,13 @@ const NO_WRITE_COMPLETED: &str = "no client write completed";
 const LATER_THAN_THE_BOUND: &str = "after the last heal to complete a client write";
 
 /// A seed for each arm of the write bound under `ClientIgnoresMismatch`: on the first no write
-/// completes after the heal, and on the second the first one completes 2.03 s after it.
+/// completes after the heal, and on the second the first one completes 2.0017 s after it.
 // D-221
 // D-226: the second was seed 257.
 // D-231: they were seeds 868 and 925.
-const UNWRITTEN_PINNED: u64 = 264;
-const LATE_PINNED: u64 = 309;
+// D-252: they were seeds 264 and 309.
+const UNWRITTEN_PINNED: u64 = 12;
+const LATE_PINNED: u64 = 137;
 
 /// Whether `schedule` is uniform, and what the write bound says of such a run of the seed under
 /// `ClientIgnoresMismatch`, taken to its end.
@@ -1703,10 +1704,13 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(
 /// **D-226 moved seed 257**, the second pin before 925: a node that restarts empties the staging
 /// directory that it finds before the next stream begins in it, so it answers that stream's first
 /// chunk later. **D-231 moved seeds 868 and 925**, the pins before these: a leader serves a confirmed
-/// read after a rejection too, and each run parts at the first such read. None of the three trips the
-/// bound any more, which is asserted.
+/// read after a rejection too, and each run parts at the first such read. **Seeds 264 and 309**, the
+/// pins after those, were moved by each of D-249, D-250 and D-251 alone. None of the five trips the
+/// bound any more, which is asserted. The bound sees the variant as often as before: 4 of the first
+/// thousand seeds without moves trip it, 3 with no write and 1 late, and with those three decisions
+/// taken out 4 do too, 1 and 3 (D-252).
 ///
-/// All five pins run the schedule without moves, as they were found, and so did the counts above.
+/// All seven pins run the schedule without moves, as they were found, and so did the counts above.
 ///
 /// **The sweep behind them moves replicas** (D-239), and there the bound trips on 2 of the first
 /// thousand seeds and on 8 of seeds 0 to 2999, of 1,500 uniform ones, each time because no write
@@ -1735,8 +1739,8 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
         );
         println!("shard: ClientIgnoresMismatch on seed {seed}: {why:?}");
     }
-    // D-226, D-231: the pins before these two.
-    for seed in [257, 868, 925] {
+    // D-226, D-231, D-252: the pins before these two.
+    for seed in [257, 868, 925, 264, 309] {
         assert_eq!(
             pinned(seed),
             (true, None),
@@ -2925,17 +2929,60 @@ fn pinned_of(
     )
 }
 
-/// The cores of a pin's run whose seed was found before D-231, and on all that came before it: what
-/// D-231 changed is off, and nothing else.
-// D-231
-fn before_d231(cores: impl Into<Variants>) -> Variants {
-    [
+/// The variants that a pin's run takes, of the cores and of the range layer. The seeds that were
+/// found since D-195 need no variant of the node.
+type Sets = (Variants, RangeVariants);
+
+/// The sets of the tree as it stands: none.
+// D-252
+fn as_it_stands() -> Sets {
+    (Variants::default(), RangeVariants::correct())
+}
+
+/// The sets of a pin's run whose seed was found before D-249, and on all that came before it: what
+/// D-249, D-250 and D-251 changed is off, and nothing else. Each of the three moves such a run by
+/// itself, so a seed that was found before them needs all five variants.
+// D-252
+fn before_d249() -> Sets {
+    let cores = [
+        // D-250
+        Variant::TakesWhileItStreams,
+        Variant::WritesDuringAHandOver,
+    ];
+    let range = [
+        // D-249
+        RangeVariant::ClientTakesAnyRefusal,
+        RangeVariant::SpanBeforeRecord,
+        // D-251
+        RangeVariant::PlaceholderNeverVotes,
+    ];
+    (
+        cores
+            .iter()
+            .fold(Variants::default(), |set, variant| set.with(*variant)),
+        RangeVariants::of(&range),
+    )
+}
+
+/// The sets of a pin's run whose seed was found before D-231, and on all that came before it: what
+/// D-231 changed is off, and what came after it ([`before_d249`]), and nothing else.
+// D-231, D-252
+fn before_d231() -> Sets {
+    let (cores, range) = before_d249();
+    let cores = [
         Variant::ConfirmedReadWaitsForSuccess,
         Variant::JointEntryBesideAnOpenFence,
         Variant::LostStoreEndsTheOpenRound,
     ]
     .iter()
-    .fold(cores.into(), |set, variant| set.with(*variant))
+    .fold(cores, |set, variant| set.with(*variant));
+    (cores, range)
+}
+
+/// [`pinned`] with these sets.
+// D-252
+fn pinned_with(seed: u64, (cores, range): Sets) -> shard::Report {
+    pinned_of(seed, cores, NodeVariants::correct(), range)
 }
 
 /// D-195: the node set a pin's seed was found on: a node with no replica of a range drops a
@@ -3070,32 +3117,38 @@ fn absent_from_the_sweep_and_as_it_stands(
 /// rejection too, and the run parts at the first such read. Node 1's new run is refused a split
 /// again there, but range 0 had granted its block by then and the answer had not landed: the other
 /// way to an empty block, which seed 368 was pinned for. So a refusal before any grant is what is
-/// asserted absent from that run. Beside it stands the lowest plain schedule of seeds 0 to 7999 that
-/// has this pin's whole mechanism on the correct node, seed 2805, of ten.
+/// asserted absent from that run. Beside it stood the lowest plain schedule of seeds 0 to 7999 that
+/// had this pin's whole mechanism on the correct node of that time, seed 2805, of ten.
+///
+/// **D-249 and D-250 each move seed 2805**: the clients' rules send a request elsewhere (D-249), or a
+/// leader keeps the lead that it would have handed over (D-250), and stores are refused there. Its
+/// schedule answers no split `NoRangeId` before a grant now, which is asserted, and it runs as it was
+/// found ([`before_d249`]). At ten seeds of eight thousand a thousand miss the mechanism about one time
+/// in four, and none of the first thousand has it as things stand: on two of them, 384 and 420, such a
+/// split is refused twice, and the block comes later than a minimum election timeout (D-252).
 // D-195: run as found; the situation asserted absent from the correct node's run.
 // D-231: and seed 2805 on the correct node.
 #[test]
 fn seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands() {
+    let what = "a split on a node's new run refused `NoRangeId` before a block was granted to it";
+    let refused_before_a_grant = |report: &shard::Report| {
+        report
+            .no_range_ids()
+            .iter()
+            .any(|empty| empty.restarted.is_some() && !empty.leased_since_restart)
+    };
     let report = pinned_as_found(286);
     // D-195: the situation, absent from the correct node's run.
     let now = pinned(286);
     now.check().unwrap();
-    moved_by_d195(
-        &report,
-        &now,
-        "a split on a node's new run refused `NoRangeId` before a block was granted to it, with no \
-         store refused",
-        |report| {
-            report.refusals().is_empty()
-                && report
-                    .no_range_ids()
-                    .iter()
-                    .any(|empty| empty.restarted.is_some() && !empty.leased_since_restart)
-        },
-    );
+    moved_by_d195(&report, &now, what, refused_before_a_grant);
     a_new_runs_empty_block_refuses_a_split(&report, 1);
-    // D-231: the mechanism on the correct node.
-    a_new_runs_empty_block_refuses_a_split(&pinned(2805), 1);
+    // D-231, D-252: the mechanism on the node before D-249, and absent from the correct node's run.
+    let report = pinned_with(2805, before_d249());
+    a_new_runs_empty_block_refuses_a_split(&report, 1);
+    let now = pinned(2805);
+    now.check().unwrap();
+    moved_by_d195(&report, &now, what, refused_before_a_grant);
 }
 
 /// The mechanism of seed 286's pin: the one `NoRangeId` of the run is `node`'s, on a new run of it
@@ -3269,14 +3322,7 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
             report.refusals()
         );
         assert!(
-            !report.records().iter().any(|record| matches!(
-                record.event,
-                TraceEvent::RaftReadRefused { .. }
-                    | TraceEvent::RaftReadsConfirmable {
-                        confirmable: false,
-                        ..
-                    }
-            )),
+            !leaves_a_read_no_round_can_confirm(&report),
             "seed {seed} reaches a read no round can confirm again: pin it on its mechanism"
         );
         pinned_of(
@@ -3298,12 +3344,46 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
 ///
 /// Seeds 128, 643, 986, 463 and 1068 were it before. D-195 had moved the last one off the shape,
 /// and the pin ran it as it was found.
+///
+/// **D-249, D-250 and D-251 each move seed 657**: one store is refused there now, node 3's, and no
+/// leader is left unable to confirm a read, which is asserted. So it runs as it was found
+/// ([`before_d249`]). Beside it stands the lowest of the first thousand that has the mechanism as
+/// things stand, seed 262, and 538 has it too (D-252).
 // PROPOSED(D-127): re-pinned from seed 463, whose schedule D-127 moved.
 // D-225: re-pinned from seed 1068, and on the correct node again.
 #[test]
 fn seed_657_a_leader_refuses_the_reads_it_can_never_confirm() {
-    let seed = 657;
-    let report = pinned(seed);
+    a_leader_refuses_reads_that_no_round_can_confirm(657, before_d249());
+    // D-252: the situation, absent from the correct node's run as it stands.
+    let now = pinned(657);
+    now.check().unwrap();
+    assert!(
+        !leaves_a_read_no_round_can_confirm(&now),
+        "seed 657 reaches a read that no round can confirm again: run the pin there (CLAUDE.md)"
+    );
+    // D-252: the lowest seed with the mechanism as things stand.
+    a_leader_refuses_reads_that_no_round_can_confirm(262, as_it_stands());
+}
+
+/// Whether a leader of `report`'s run refused a read, or was left with too few followers that can
+/// vote to confirm one.
+fn leaves_a_read_no_round_can_confirm(report: &shard::Report) -> bool {
+    report.records().iter().any(|record| {
+        matches!(
+            record.event,
+            TraceEvent::RaftReadRefused { .. }
+                | TraceEvent::RaftReadsConfirmable {
+                    confirmable: false,
+                    ..
+                }
+        )
+    })
+}
+
+/// The mechanism of seed 657's pin, on `seed` with these sets.
+// D-129
+fn a_leader_refuses_reads_that_no_round_can_confirm(seed: u64, (cores, range): Sets) {
+    let report = pinned_with(seed, (cores, range));
     report.check().unwrap();
     assert_eq!(report.refusals().len(), 2, "two stores refused");
     let refused = report
@@ -3324,9 +3404,9 @@ fn seed_657_a_leader_refuses_the_reads_it_can_never_confirm() {
     );
     let why = pinned_of(
         seed,
-        Variant::UnconfirmableReadKept,
+        cores.with(Variant::UnconfirmableReadKept),
         NodeVariants::correct(),
-        RangeVariants::correct(),
+        range,
     )
     .check()
     .expect_err("the variant fails the seed");
@@ -4155,37 +4235,77 @@ fn caught_by_its_vote(report: &shard::Report, node: u64, range: u64) {
 ///
 /// **D-231 moved seed 313**: a leader serves a confirmed read after a rejection too, and the run
 /// parts at the first such read. Node 3's store is refused there still, and no right half that it
-/// makes afterwards takes a quarantine, which is asserted. So the pin runs the seed as it was found,
-/// with what D-231 changed off ([`before_d231`]), and beside it the lowest plain schedule with the
-/// mechanism and a variant that is caught by the replica's vote, seed 423: node 1, range 2 split at
-/// 132, right half 11. Of seeds 0 to 7999 34 have it.
+/// makes afterwards takes a quarantine. So the pin runs the seed as it was found ([`before_d231`]).
+/// Beside it stood the lowest plain schedule of that time with the mechanism and a variant that is
+/// caught by the replica's vote, seed 423, of 34 of seeds 0 to 7999: node 1, range 2 split at 132,
+/// right half 11.
+///
+/// **D-249, D-250 and D-251 move both.** Seed 423 parts at the first request that the clients'
+/// rules send elsewhere (D-249), and the store refused there is node 4's, which makes no right half
+/// afterwards. It runs as it was found too ([`before_d249`]), and that it makes none on node 1 as
+/// things stand is asserted. On seed 313 node 3 makes three quarantined right halves again, by
+/// other splits, and does not crash after them, so nothing is restated: no node restarts with such
+/// a half, which is asserted. The lowest of the first thousand with the whole mechanism now is
+/// 491, node 1's right half 4 of range 2, and 592 has it too (D-252).
 // D-130
 // PROPOSED(D-127): re-pinned from seed 2097, whose schedule D-127 moved.
 // D-225: re-pinned from seed 329, and on the correct node again.
 // D-231: run as found, and seed 423 on the correct node.
 #[test]
 fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
-    let (found, split) = (before_d231(Variants::default()), (2, 13, 101));
-    a_restart_restates_a_quarantine_taken_at_a_split(313, found, 3, split);
-    a_restart_restates_a_quarantine_taken_at_a_split(423, Variants::default(), 1, (2, 11, 132));
-    // D-231: the situation, absent from the correct node's run.
-    let run = |cores: Variants| {
-        pinned_of(
-            313,
-            cores,
-            NodeVariants::correct(),
-            RangeVariants::correct(),
-        )
-    };
-    assert!(right_halves_made_quarantined(&run(found)).contains(&(3, split)));
-    let now = run(Variants::default());
-    now.check().unwrap();
-    assert!(now.refusals().iter().any(|(node, _)| *node == 3));
-    let made = right_halves_made_quarantined(&now);
-    assert!(
-        made.is_empty(),
-        "seed 313 makes a quarantined right half again: run the pin there (CLAUDE.md): {made:?}"
-    );
+    let found = [
+        (313, before_d231(), 3, (2, 13, 101)),
+        (423, before_d249(), 1, (2, 11, 132)),
+    ];
+    for (seed, sets, node, split) in found {
+        a_restart_restates_a_quarantine_taken_at_a_split(seed, sets, node, split);
+        // D-231, D-252: the situation, absent from the correct node's run as it stands.
+        let restarted = |report: &shard::Report| {
+            let made = right_halves_made_quarantined(report);
+            nodes_restarted_with_a_quarantined_right_half(report, &made)
+        };
+        assert!(restarted(&pinned_with(seed, sets)).contains(&node));
+        let now = pinned(seed);
+        now.check().unwrap();
+        assert_eq!(
+            restarted(&now),
+            BTreeSet::new(),
+            "seed {seed} restarts a node with a quarantined right half that a split made there: \
+             run the pin there (CLAUDE.md)"
+        );
+    }
+    // D-252: the lowest seed with the whole mechanism as things stand.
+    a_restart_restates_a_quarantine_taken_at_a_split(491, as_it_stands(), 1, (2, 4, 109));
+}
+
+/// The nodes that crashed after one of the splits of `made` ([`right_halves_made_quarantined`]) had
+/// made its right half there, and started again.
+// D-252
+fn nodes_restarted_with_a_quarantined_right_half(
+    report: &shard::Report,
+    made: &[(u64, (u64, u64, u64))],
+) -> BTreeSet<u64> {
+    let mut held: BTreeSet<u64> = BTreeSet::new();
+    let mut restarted: BTreeSet<u64> = BTreeSet::new();
+    for record in report.records() {
+        match record.event {
+            TraceEvent::RangeCreated {
+                range,
+                cause: RangeCause::Split,
+                parent: Some(parent),
+                floor_index,
+                ..
+            } => held.extend(
+                node_of(record)
+                    .filter(|node| made.contains(&(*node, (parent, range, floor_index)))),
+            ),
+            TraceEvent::NodeRestarted { node: back } => {
+                restarted.extend(held.get(&u64::from(back.get())));
+            }
+            _ => {}
+        }
+    }
+    restarted
 }
 
 /// The right halves that a node made by a split after its store was refused, and that took the
@@ -4231,16 +4351,11 @@ fn right_halves_made_quarantined(report: &shard::Report) -> Vec<(u64, (u64, u64,
 // D-130
 fn a_restart_restates_a_quarantine_taken_at_a_split(
     seed: u64,
-    cores: Variants,
+    (cores, range): Sets,
     node: u64,
     (parent, right, split): (u64, u64, u64),
 ) {
-    let correct = pinned_of(
-        seed,
-        cores,
-        NodeVariants::correct(),
-        RangeVariants::correct(),
-    );
+    let correct = pinned_of(seed, cores, NodeVariants::correct(), range);
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -4317,7 +4432,7 @@ fn a_restart_restates_a_quarantine_taken_at_a_split(
         seed,
         cores,
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
-        RangeVariants::correct(),
+        range,
     );
     caught_by_its_vote(&variant, node, right);
     let on_variant = variant.records();
@@ -4365,28 +4480,75 @@ fn a_restart_restates_a_quarantine_taken_at_a_split(
 /// first link and every right half after.
 ///
 /// **D-231 moved seed 300**: a leader serves a confirmed read after a rejection too, and the run
-/// parts at the first such read. No store is refused there now, which is asserted. So the pin runs
-/// the seed as it was found, with what D-231 changed off ([`before_d231`]), and beside it the lowest
-/// plain schedule with the whole mechanism, seed 546: node 3, whose ranges 27, 11 and 12 are split
-/// off one another. Of seeds 0 to 7999 8 have it.
+/// parts at the first such read. No store is refused there now. So the pin runs the seed as it was
+/// found ([`before_d231`]). Beside it stood the lowest plain schedule of that time with the whole
+/// mechanism, seed 546, of 8 of seeds 0 to 7999: node 3, whose ranges 27, 11 and 12 are split off one
+/// another.
+///
+/// **D-249 and D-251 move seed 546** (D-250 alone leaves it): node 3's store is refused there still
+/// and its right halves take the quarantine, and the chain ends after two links. So it runs as it was
+/// found too ([`before_d249`]). A chain of three is asserted absent from both seeds as things stand.
+/// The lowest of the first thousand with the whole mechanism now is 516, on node 2, and 792 has it
+/// too (D-252).
 // D-130
 // PROPOSED(D-127): re-pinned from seed 9, whose schedule D-127 moved.
 // D-225: re-pinned from seed 68, and on the correct node again.
 // D-231: run as found, and seed 546 on the correct node.
 #[test]
 fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too() {
-    let found = before_d231(Variants::default());
-    let chain = [(2, 35, 112), (35, 19, 214), (19, 20, 245)];
-    a_chain_of_splits_carries_a_quarantine_down(300, found, 2, chain);
-    let chain = [(2, 27, 61), (27, 11, 89), (11, 12, 105)];
-    a_chain_of_splits_carries_a_quarantine_down(546, Variants::default(), 3, chain);
-    // D-231: the situation, absent from the correct node's run.
-    let now = pinned(300);
-    now.check().unwrap();
-    assert!(
-        now.refusals().is_empty(),
-        "seed 300 has a store refused again: run the pin there (CLAUDE.md)"
-    );
+    let found = [
+        (
+            300,
+            before_d231(),
+            2,
+            [(2, 35, 112), (35, 19, 214), (19, 20, 245)],
+        ),
+        (
+            546,
+            before_d249(),
+            3,
+            [(2, 27, 61), (27, 11, 89), (11, 12, 105)],
+        ),
+    ];
+    for (seed, sets, node, chain) in found {
+        a_chain_of_splits_carries_a_quarantine_down(seed, sets, node, chain);
+        // D-231, D-252: the situation, absent from the correct node's run as it stands.
+        assert!(
+            chains_of_quarantined_right_halves(&pinned_with(seed, sets)).contains(&(node, chain))
+        );
+        let now = pinned(seed);
+        now.check().unwrap();
+        assert_eq!(
+            chains_of_quarantined_right_halves(&now),
+            vec![],
+            "seed {seed} has a chain of splits that takes a quarantine down again: run the pin there \
+             (CLAUDE.md)"
+        );
+    }
+    // D-252: the lowest seed with the whole mechanism as things stand.
+    let chain = [(2, 19, 75), (19, 20, 88), (20, 21, 103)];
+    a_chain_of_splits_carries_a_quarantine_down(516, as_it_stands(), 2, chain);
+}
+
+/// Each node with three of its quarantined right halves ([`right_halves_made_quarantined`]), the
+/// second split off the first and the third off the second.
+// D-252
+fn chains_of_quarantined_right_halves(report: &shard::Report) -> Vec<(u64, [(u64, u64, u64); 3])> {
+    let made = right_halves_made_quarantined(report);
+    let after = |node: u64, right: u64| {
+        made.iter()
+            .filter(move |(on, (parent, _, _))| (*on, *parent) == (node, right))
+            .map(|(_, split)| *split)
+    };
+    let mut chains = Vec::new();
+    for (node, first) in &made {
+        for second in after(*node, first.1) {
+            for third in after(*node, second.1) {
+                chains.push((*node, [*first, second, third]));
+            }
+        }
+    }
+    chains
 }
 
 /// The mechanism of seed 300's pin, on a run with these numbers: the node, and the links in order,
@@ -4394,7 +4556,7 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
 // D-130
 fn a_chain_of_splits_carries_a_quarantine_down(
     seed: u64,
-    cores: Variants,
+    (cores, range): Sets,
     node: u64,
     chain: [(u64, u64, u64); 3],
 ) {
@@ -4412,12 +4574,7 @@ fn a_chain_of_splits_carries_a_quarantine_down(
         matches!(record.event, TraceEvent::RaftVote { server, range, granted: true, .. }
             if server == node && range == right)
     };
-    let correct = pinned_of(
-        seed,
-        cores,
-        NodeVariants::correct(),
-        RangeVariants::correct(),
-    );
+    let correct = pinned_of(seed, cores, NodeVariants::correct(), range);
     correct.check().unwrap();
     let records = correct.records();
     assert_eq!(correct.refusals().len(), 1, "one store refused");
@@ -4510,7 +4667,7 @@ fn a_chain_of_splits_carries_a_quarantine_down(
         seed,
         cores,
         NodeVariants::of(&[NodeVariant::SplitLeavesQuarantineBehind]),
-        RangeVariants::correct(),
+        range,
     );
     caught_by_its_vote(&variant, node, chain[0].1);
     let on_variant = variant.records();
@@ -5481,37 +5638,44 @@ fn seed_448_an_asker_whose_answer_is_lost_asks_anew_and_is_answered_within_the_b
 ///
 /// **D-231 moved seed 156**: a leader serves a confirmed read after a rejection too, and the run
 /// parts at the first such read. No retry is refused `NotLive` there now, which is asserted. So the
-/// pin runs the seed as it was found, with what D-231 changed off ([`before_d231`]), and beside it
-/// the lowest seed with the mechanism on the correct node, seed 0. Of seeds 0 to 4999 20 have it.
+/// pin runs the seed as it was found ([`before_d231`]). Beside it stood the lowest seed with the
+/// mechanism on the correct node of that time, seed 0, of 20 of seeds 0 to 4999.
+///
+/// **D-249, D-250 and D-251 each move seed 0**, so it runs as it was found too ([`before_d249`]),
+/// and its situation is asserted absent as things stand. The lowest seed of the first thousand that
+/// has the mechanism now is 228, and 953 has it too (D-252).
 // PROPOSED(D-137)
 // D-225: re-pinned from seed 992, on the sweep's schedule without moves and the correct node.
 // D-231: run as found, and seed 0 on the correct node.
 #[test]
 fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so() {
-    let found = before_d231(Variants::default());
-    a_retry_refused_once_the_refill_lands_takes_no_effect(156, found);
-    a_retry_refused_once_the_refill_lands_takes_no_effect(0, Variants::default());
-    // D-231: the situation, absent from the variant's run as it stands.
-    let now = shard::run_without_moves(
-        156,
-        Variants::default(),
-        NodeVariants::correct(),
-        RangeVariants::of(&[RangeVariant::RefusedAfterRefill]),
-    );
-    let asked = now.retries_asked();
-    assert!(
-        asked
-            .iter()
-            .all(|retried| retried.refusal != Some(SplitRefusal::NotLive)),
-        "seed 156 has a retry refused `NotLive` again: run the pin there (CLAUDE.md): {asked:?}"
-    );
+    a_retry_refused_once_the_refill_lands_takes_no_effect(156, before_d231());
+    a_retry_refused_once_the_refill_lands_takes_no_effect(0, before_d249());
+    // D-252: the lowest seed with the mechanism as things stand.
+    a_retry_refused_once_the_refill_lands_takes_no_effect(228, as_it_stands());
+    // D-231, D-252: the situation, absent from the variant's runs as they stand.
+    for seed in [156, 0] {
+        let now = shard::run_without_moves(
+            seed,
+            Variants::default(),
+            NodeVariants::correct(),
+            RangeVariants::of(&[RangeVariant::RefusedAfterRefill]),
+        );
+        let asked = now.retries_asked();
+        assert!(
+            asked
+                .iter()
+                .all(|retried| retried.refusal != Some(SplitRefusal::NotLive)),
+            "seed {seed} has a retry refused `NotLive` again: run the pin there (CLAUDE.md): {asked:?}"
+        );
+    }
 }
 
-/// The mechanism of seed 156's pin, on `seed` with these cores.
+/// The mechanism of seed 156's pin, on `seed` with these sets.
 // PROPOSED(D-137)
-fn a_retry_refused_once_the_refill_lands_takes_no_effect(seed: u64, cores: Variants) {
+fn a_retry_refused_once_the_refill_lands_takes_no_effect(seed: u64, (cores, found): Sets) {
     let on = |range| shard::run_without_moves(seed, cores, NodeVariants::correct(), range);
-    let report = on(RangeVariants::of(&[RangeVariant::RefusedAfterRefill]));
+    let report = on(found.with(RangeVariant::RefusedAfterRefill));
     let asked = report.retries_asked();
     let retried = asked
         .iter()
@@ -5540,7 +5704,7 @@ fn a_retry_refused_once_the_refill_lands_takes_no_effect(seed: u64, cores: Varia
     );
     // The correct half on the same seed and schedule: the same split's asker, asked of, takes
     // effect by its answer.
-    let correct = on(RangeVariants::correct());
+    let correct = on(found);
     correct.check().unwrap();
     assert!(
         correct.retries_asked().iter().any(|asker| {
