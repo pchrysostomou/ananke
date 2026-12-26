@@ -703,11 +703,18 @@ fn print_reached(seen: &[Seen]) {
     });
     // What each harder move is drawn for, and on how many of its seeds the run came to that.
     type Of<T> = fn(&Seen) -> T;
-    let drawn: [(&str, Of<bool>, Of<usize>); 1] = [(
-        "a move back to the node that the range left",
-        |s| matches!(s.kind, Some(Kind::Back(_))),
-        |s| s.reached.0.readds.len(),
-    )];
+    let drawn: [(&str, Of<bool>, Of<usize>); 2] = [
+        (
+            "a move back to the node that the range left",
+            |s| matches!(s.kind, Some(Kind::Back(_))),
+            |s| s.reached.0.readds.len(),
+        ),
+        (
+            "a crash of the leader that brings the new server up to date",
+            |s| matches!(s.kind, Some(Kind::LeaderLost)),
+            |s| s.reached.0.leaders_lost.len(),
+        ),
+    ];
     for (what, drew, came) in drawn {
         let drew: Vec<&Seen> = seen.iter().filter(|s| drew(s)).collect();
         println!(

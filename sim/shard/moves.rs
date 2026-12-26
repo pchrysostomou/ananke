@@ -45,10 +45,16 @@ const BEGINNING: Duration = Duration::from_millis(600);
 /// How often an operator begins the same move: once, and once more if that came to nothing.
 const BEGINNINGS: usize = 2;
 
-/// Of so many seeds that move something, [`BACK`] draw a [`Kind::Back`] and the rest a plain move.
+/// Of so many seeds that move something, [`BACK`] draw a [`Kind::Back`], [`LOST`] a
+/// [`Kind::LeaderLost`] and the rest a plain move.
 const PARTS: u64 = 16;
 /// See [`PARTS`].
 const BACK: u64 = 3;
+/// See [`PARTS`].
+const LOST: u64 = 2;
+/// How long a [`Fault::CrashFeeding`] waits for its move's operator to send the change. Nothing
+/// crashes after that.
+pub(super) const SENT_WITHIN: Duration = Duration::from_millis(500);
 
 /// What a drawn move does.
 // D-239
@@ -62,6 +68,10 @@ pub enum Kind {
     /// it the place. The first move comes in the first third of the faults' span, since a node
     /// deletes a replica only after a long silence (Q27).
     Back(u64),
+    /// [`Kind::Replace`] under a fault of its own, [`Fault::CrashFeeding`]: the range's leader
+    /// crashes while the node that comes catches up. The change is lost with it (D-032), and the
+    /// operator begins the move again once its patience is over (D-234).
+    LeaderLost,
 }
 
 /// One drawn move, as numbers that the operator reads when it fires.
@@ -108,8 +118,33 @@ pub(super) fn draw(seed: u64, schedule: &mut Schedule) {
     if part < BACK {
         drawn.at /= 3;
         drawn.kind = Kind::Back(moves.below(1 << 16));
+    } else if part < BACK + LOST {
+        drawn.kind = Kind::LeaderLost;
+        drawn.at = crash_feeding(&mut moves, schedule);
     }
     schedule.moves.push(drawn);
+}
+
+/// Puts a [`Fault::CrashFeeding`] in the first half of `schedule`'s faults, where the operator has
+/// time to begin the move again, and says when it begins. The driver's actions keep their times, as
+/// they do for the other arms.
+fn crash_feeding(moves: &mut moirae_sched::Pcg32, schedule: &mut Schedule) -> Duration {
+    let half = schedule.faults.len() / 2;
+    let i = usize::try_from(moves.below(half as u64 + 1)).expect("small");
+    let mut ms = |lo: u64, hi: u64| Duration::from_millis(lo + moves.below(hi - lo + 1));
+    // Half of the nodes that come have caught up 321 ms after the change was accepted, and 90 of
+    // 100 after 599 ms.
+    let after = ms(0, 250);
+    let down = ms(50, 400);
+    let quiet = ms(450, 700);
+    let before = schedule.faults.iter().zip(&schedule.gaps).take(i);
+    let at = before.map(|(fault, gap)| fault.length() + *gap).sum();
+    schedule
+        .faults
+        .insert(i, Fault::CrashFeeding { after, down });
+    schedule.gaps.insert(i, quiet);
+    schedule.picks.insert(i, 0);
+    at
 }
 
 /// `config` as a node of a run with a move has it: it names the bootstrap nodes and nobody else.
@@ -229,9 +264,17 @@ pub(super) async fn operate<E: Environment>(
     };
     let mut back = None;
     loop {
-        fate.last = carry_out(&env, &mut driver, until, &mut looked, &mut fate, back)
-            .await
-            .unwrap_or_else(|why| Last::Failed(why.to_string()));
+        fate.last = carry_out(
+            &env,
+            &mut driver,
+            until,
+            &stats,
+            &mut looked,
+            &mut fate,
+            back,
+        )
+        .await
+        .unwrap_or_else(|why| Last::Failed(why.to_string()));
         back = fate.goes_back();
         lock(&stats).moves.push(fate);
         if back.is_none() {
@@ -268,6 +311,7 @@ async fn carry_out<E: Environment>(
     env: &E,
     driver: &mut MoveDriver<E>,
     until: Instant,
+    stats: &Driver,
     looked: &mut u64,
     fate: &mut Fate,
     back: Option<(u64, u64)>,
@@ -314,6 +358,7 @@ async fn carry_out<E: Environment>(
         }
         let refusal = match driver.begin(&descriptor, from, to, PATIENCE).await? {
             MoveStart::Started(mut attempt) => {
+                lock(stats).sent_to.get_or_insert(attempt.leader());
                 fate.attempts.push(Attempt {
                     began: env.clock().now(),
                     ended: None,
