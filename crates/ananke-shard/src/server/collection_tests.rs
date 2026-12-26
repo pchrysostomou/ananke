@@ -173,6 +173,7 @@ pub(super) async fn server_over(
         placeholders: Arc::default(),
         on_a_reseed: false,
         switching: applier.switching.clone(),
+        votes: None,
     };
     (host, applier)
 }

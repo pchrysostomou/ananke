@@ -1511,8 +1511,43 @@ pub fn initial_state_into(prefix: &KeyPrefix, config: &Configuration, batch: &mu
     );
 }
 
+/// Puts into `batch` what a node promised of a range that it holds nothing of yet: the term and
+/// the vote, under `prefix`, the range's own, at the key where a replica of it has them
+/// (SHARD.md §5, Q22). Nothing else of the range goes with them, and that is what tells a promise
+/// from a replica ([`promise_at`]).
+// D-NNN: a placeholder votes where its engine has never held the range.
+pub fn promise_into(
+    prefix: &KeyPrefix,
+    term: Term,
+    vote: Option<ServerId>,
+    batch: &mut WriteBatch,
+) {
+    batch.put(prefix.hard_key(), encode_hard(term, vote));
+}
+
+/// The term and the vote of a promise, where `key` and `value` are the first that an engine holds
+/// under `prefix`. Every replica has an applied index or a configuration as well, and both are
+/// before its hard state. So a range whose first key is the hard state has a promise and no
+/// replica. `None` where another key comes first.
+///
+/// # Errors
+///
+/// A value that is no term and vote.
+// D-NNN
+pub fn promise_at(
+    prefix: &KeyPrefix,
+    key: &Bytes,
+    value: Bytes,
+) -> io::Result<Option<(Term, Option<ServerId>)>> {
+    if *key != prefix.hard_key() {
+        return Ok(None);
+    }
+    decode_hard(value).map(Some)
+}
+
 /// The Raft state a split writes for the right half, under `prefix` (SHARD.md §5,
-/// Q20, Q26): a hard state of current term 1 and no vote, an applied index of
+/// Q20, Q26): a hard state of the term and the vote in `hard`, which are 1 and none unless the
+/// node has promised more (Q22), an applied index of
 /// `index`, the split's, a snapshot record of last index `index`, last term 1 and
 /// `config`, the parent's plain configuration at the split, naming no checkpoint, the
 /// configuration key at `index`, and `incarnation`, drawn fresh for the replica.
@@ -1525,10 +1560,12 @@ pub fn initial_state_into(prefix: &KeyPrefix, config: &Configuration, batch: &mu
 /// speaks of is in the parent's log, and the lost vote was given in the right half (D-212).
 // D-100
 // D-130: a right half made on a quarantined parent takes the quarantine.
+// D-NNN: a promise that the node gave before goes on in the replica.
 pub fn split_state_into(
     prefix: &KeyPrefix,
     config: &Configuration,
     index: Index,
+    hard: (Term, Option<ServerId>),
     incarnation: u64,
     quarantined: bool,
     batch: &mut WriteBatch,
@@ -1536,7 +1573,7 @@ pub fn split_state_into(
     if quarantined {
         batch.put(prefix.quarantine_key(), quarantine_value(false));
     }
-    batch.put(prefix.hard_key(), encode_hard(1, None));
+    batch.put(prefix.hard_key(), encode_hard(hard.0, hard.1));
     batch.put(prefix.applied_key(), encode_applied(index));
     batch.put(
         prefix.snapshot_key(),
