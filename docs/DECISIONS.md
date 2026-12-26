@@ -47371,8 +47371,8 @@ they are in D-245 were compared with the new ones again:
 
 - on 200,000 short runs drawn at random, of which 198,452 break check 13, and on runs with silent servers
   ([51954983943](https://github.com/pchrysostomou/ananke/actions/runs/51954983943));
-- on the sweeps with silent servers, the sharded sweep and the runs that move a replica, on every variant: still going when this
-  was written ([51955485105](https://github.com/pchrysostomou/ananke/actions/runs/51955485105)).
+- on every variant: 7,100 runs of the sharded sweep with 1,104 verdicts that name a fault, 4,100 that move a replica with 746,
+  and 5,200 with silent servers with 136 ([51955485105](https://github.com/pchrysostomou/ananke/actions/runs/51955485105)).
 
 The costs stay those of the table. Three breaks turned the right test red; for one of them no test had stood before, and
 `what_a_leader_gave_up_in_an_older_term_is_forgotten_in_a_later_one` was written ([51954969795](https://github.com/pchrysostomou/ananke/actions/runs/51954969795)).
