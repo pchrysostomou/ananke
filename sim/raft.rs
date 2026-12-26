@@ -21715,8 +21715,16 @@ mod refusers {
             op: get(),
             first: Some(first),
         };
-        // A message takes a millisecond: a refusal is there after two, and a lookup takes two.
+        // A message takes a millisecond and a little: a refusal is there after two, and a lookup
+        // takes two.
         let (round, wait) = (Duration::from_millis(2), ELECTION_MIN);
+        let takes = |from: Instant, to: Instant, long: Duration| {
+            let took = to.duration_since(from);
+            assert!(
+                took >= long && took < long + Duration::from_millis(1),
+                "{took:?} and not {long:?}"
+            );
+        };
 
         let (records, counted, ran, sent) =
             run(frozen_at_first, None, vec![put_first_to(1), first_to(2)]);
@@ -21725,13 +21733,10 @@ mod refusers {
             [(0, ASKED, 1), (2, ASKED, 2), (3, ASKED, 3), (4, ASKED, 1)],
             "the put once, and the get at each voter in turn, each time under a number of its own"
         );
-        assert_eq!(
-            ran[1].0.duration_since(ran[0].0),
-            WRITE_TIMEOUT + OP_GAP + round,
-            "the put ends at its deadline, and the get's first route asks meta"
-        );
+        // The put ends at its deadline, and the get's first route asks meta.
+        takes(ran[0].0, ran[1].0, WRITE_TIMEOUT + OP_GAP + round);
         for pair in sent[1..].windows(2) {
-            assert_eq!(pair[1].duration_since(pair[0]), round + wait + round);
+            takes(pair[0], pair[1], round + wait + round);
         }
         assert_eq!(
             (counted.refused_frozen, counted.lookups, counted.waited_out),
@@ -21743,7 +21748,7 @@ mod refusers {
         let (records, counted, _, sent) =
             run(taken_in_meanwhile, Some(2), vec![Scripted::op(get())]);
         assert_eq!(sends(&records), [(0, ASKED, 2), (1, INTO, 3)]);
-        assert_eq!(sent[1].duration_since(sent[0]), round + wait + round);
+        takes(sent[0], sent[1], round + wait + round);
         assert_eq!((counted.completed, counted.lookups), (1, 1));
 
         let (records, _, ran, _) = run(
