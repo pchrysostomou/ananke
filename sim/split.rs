@@ -36,9 +36,11 @@
 //! the node leading R is crashed and `x`'s links to the third node healed, its links to
 //! the crashed node staying cut, and the crashed node restarts after ten maximum
 //! election timeouts. Until then R's remaining replica can win only with `x`'s vote, and
-//! `x`'s R is a placeholder throughout: R has no leader to stream R's snapshot. The
-//! correct placeholder grants nothing (Q22), so R waits for the crashed node; under
-//! `UninitialisedReplicaVotes` it grants, R elects with it, and check 20 sees the grant.
+//! `x`'s R is a placeholder until R has a leader to stream R's snapshot. `x`'s engine has
+//! never held R, so the placeholder votes, keeps its vote, and R elects with it (Q22,
+//! D-NNN). Under `PlaceholderNeverVotes` it grants nothing and R waits for the crashed
+//! node. Under `UninitialisedReplicaVotes` it grants and keeps nothing, and check 20 sees
+//! the first grant.
 //!
 //! **What is asserted per seed**: the shape was built — the cut began before the split
 //! and ended after P's leader and some replica of R compacted past `s`, R had a leader
@@ -74,15 +76,18 @@
 //!
 //! Two shapes have files of their own and start with a move of P: [`crash`], shape (iii), whose
 //! follower crashes at its apply of the split, and [`restated`], whose leader crashes between the
-//! sync of that apply and the trace of it.
+//! sync of that apply and the trace of it. What a placeholder's vote is for, and what its node has
+//! to keep of it, is in [`placeholder`], on (ii)'s four nodes.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
 // D-116: the run cut off from the first start.
 // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
 // D-179: shape (iii).
 // D-232: the leader that comes back with a split no node has traced.
+// D-NNN: a placeholder that votes.
 
 pub mod crash;
+pub mod placeholder;
 pub mod restated;
 
 use std::collections::BTreeMap;
@@ -158,6 +163,14 @@ pub enum Shape {
     Resplit,
     /// (ii), *vote*.
     Vote,
+    /// `x` has P's log to catch up with, the split in it, in frames that can be held back: the
+    /// second of [`placeholder`]'s runs with two candidates.
+    // D-NNN
+    Behind,
+    /// (ii) with a right half whose snapshot goes in some hundreds of chunks, on cores with these
+    /// variants of Raft's: [`placeholder::run_long`].
+    // D-NNN
+    Long(Variants),
 }
 
 impl Shape {
@@ -168,20 +181,45 @@ impl Shape {
             Shape::Overlap => "(i)",
             Shape::Resplit => "(i) with R split again",
             Shape::Vote => "(ii)",
+            Shape::Behind => "(ii) with P's log kept",
+            Shape::Long(_) => "(ii) with a long right half",
         }
     }
 }
 
 /// What the writer writes to the left half: `keys` keys of `bytes`-byte values, or
-/// (ii)'s one key `k0` of short values.
+/// (ii)'s one key `k0` of short values. And to the right half, by `right` in the same way.
 #[derive(Clone, Copy, Debug)]
 struct Load {
     keys: u64,
     bytes: usize,
+    right: (u64, usize),
 }
 
 /// (ii)'s load: one left key, short values.
-const VOTE_LOAD: Load = Load { keys: 1, bytes: 0 };
+const VOTE_LOAD: Load = Load {
+    keys: 1,
+    bytes: 0,
+    right: (1, 0),
+};
+/// What the writer writes in [`Shape::Long`]: the right half has 64 KiB.
+// D-NNN
+const LONG_LOAD: Load = Load {
+    right: (16, 4 * 1024),
+    ..VOTE_LOAD
+};
+/// The snapshot chunk of [`Shape::Long`]: the right half's snapshot is more than 500 of them, and
+/// that of any other range about ten.
+// D-NNN
+const LONG_CHUNK: usize = 128;
+
+/// What the writer writes in [`Shape::Behind`]: an append that carries one of P's writes is
+/// longer than [`placeholder::VOTE_FRAME`], and a request for a vote is not.
+// D-NNN
+const BEHIND_LOAD: Load = Load {
+    bytes: 1024,
+    ..VOTE_LOAD
+};
 /// (i)'s: sixteen left keys of two KiB each, so P's left half is about two of
 /// [`OVERLAP_CHUNK`] and its chunk frames run past [`FRAME_LIMIT`]; R's one key keeps its
 /// short values.
@@ -189,6 +227,7 @@ const VOTE_LOAD: Load = Load { keys: 1, bytes: 0 };
 const OVERLAP_LOAD: Load = Load {
     keys: 16,
     bytes: 2 * 1024,
+    ..VOTE_LOAD
 };
 /// The snapshot threshold: low, so both halves compact past the split within the cut.
 pub const SNAPSHOT_THRESHOLD: u64 = 12;
@@ -241,10 +280,18 @@ pub fn server_config_with(
         bootstrap: (1..=BOOTSTRAP).map(ServerId).collect(),
         raft: RaftConfig {
             tick_nanos: u64::try_from(TICK.as_nanos()).expect("small"),
-            snapshot_threshold: SNAPSHOT_THRESHOLD,
+            snapshot_threshold: match shape {
+                Shape::Behind => u64::MAX,
+                _ => SNAPSHOT_THRESHOLD,
+            },
             snapshot_chunk: match shape {
                 Shape::Overlap | Shape::Resplit => OVERLAP_CHUNK,
-                Shape::Vote => RaftConfig::default().snapshot_chunk,
+                Shape::Long(_) => LONG_CHUNK,
+                Shape::Vote | Shape::Behind => RaftConfig::default().snapshot_chunk,
+            },
+            variants: match shape {
+                Shape::Long(variants) => variants,
+                _ => Variants::default(),
             },
             ..RaftConfig::default()
         },
@@ -793,14 +840,15 @@ async fn writer<E: Environment>(env: E, routes: Routes, load: Load, right_off: R
     let mut round = 0u64;
     loop {
         // (ii)'s one left key, or (i)'s `k0-00` to `k0-15` in turn.
-        let left = if load.keys == 1 {
-            LEFT_KEY.to_string()
-        } else {
-            format!("{LEFT_KEY}-{:02}", round % load.keys)
+        let in_turn = |key: &str, keys: u64| match keys {
+            1 => key.to_string(),
+            _ => format!("{key}-{:02}", round % keys),
         };
+        let left = in_turn(LEFT_KEY, load.keys);
+        let right = in_turn(RIGHT_KEY, load.right.0);
         round += 1;
-        for (key, bytes) in [(left.as_str(), load.bytes), (RIGHT_KEY, 0)] {
-            if key == RIGHT_KEY && *lock(&right_off) {
+        for (key, bytes) in [(&left, load.bytes), (&right, load.right.1)] {
+            if *key == right && *lock(&right_off) {
                 continue;
             }
             let key = Bytes::copy_from_slice(key.as_bytes());
@@ -1013,8 +1061,9 @@ struct Prefix {
     report: Report,
 }
 
-/// Builds the shared part of `shape` for `seed`.
-fn prefix(
+/// Builds the shared part of `shape` for `seed` up to the first apply of P's split, with `x` cut
+/// off since [`BEFORE_SPLIT`] before the split was asked for.
+fn cut_and_split(
     seed: u64,
     range_variants: RangeVariants,
     node: NodeVariants,
@@ -1024,6 +1073,8 @@ fn prefix(
         Shape::Overlap => (overlap_config(seed), OVERLAP_LOAD, "split-overlap"),
         Shape::Resplit => (resplit_config(seed), OVERLAP_LOAD, "split-resplit"),
         Shape::Vote => (config(seed), VOTE_LOAD, "split-vote"),
+        Shape::Behind => (config(seed), BEHIND_LOAD, "split-behind"),
+        Shape::Long(_) => (config(seed), LONG_LOAD, "split-long"),
     };
     let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
@@ -1091,6 +1142,26 @@ fn prefix(
         return Err(Box::new(report));
     };
     report.split = Some((index, right));
+    Ok(Prefix {
+        sim,
+        nodes,
+        client,
+        right_off,
+        report,
+    })
+}
+
+/// Builds the shared part of `shape` for `seed`: [`cut_and_split`], and then P's leader and R have
+/// compacted past the split.
+fn prefix(
+    seed: u64,
+    range_variants: RangeVariants,
+    node: NodeVariants,
+    shape: Shape,
+) -> Result<Prefix, Box<Report>> {
+    let mut built = cut_and_split(seed, range_variants, node, shape)?;
+    let (index, right) = built.report.split.expect("P has split");
+    let Prefix { sim, report, .. } = &mut built;
     let deadline = sim.now() + COMPACT_BUDGET;
     loop {
         let records = sim.trace();
@@ -1108,17 +1179,11 @@ fn prefix(
                 "P's leader and R did not both compact past {index} within {COMPACT_BUDGET:?}"
             ));
             report.records = records;
-            return Err(Box::new(report));
+            return Err(Box::new(report.clone()));
         }
         sim.run_for(SLICE);
     }
-    Ok(Prefix {
-        sim,
-        nodes,
-        client,
-        right_off,
-        report,
-    })
+    Ok(built)
 }
 
 /// Runs shape (ii) for `seed` under `range_variants`.
