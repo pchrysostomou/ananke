@@ -1409,7 +1409,9 @@ pub enum TraceEvent {
     /// What the placeholder of a range has promised on its node, as the node's disk has it: the
     /// term that it voted in and for whom (SHARD.md §5, Q22). A placeholder that may vote says it
     /// when it is made, before it answers anybody, and again after each vote's write, before the
-    /// vote. One that may not vote says nothing.
+    /// vote. One that may not vote says nothing. The record is of the step that made the
+    /// placeholder or took the request for the vote, so its decision time is the vote's, and its
+    /// own time is when the write was durable.
     // D-NNN: a placeholder votes where its engine has never held the range.
     RangePromised {
         /// The range the placeholder stands for.

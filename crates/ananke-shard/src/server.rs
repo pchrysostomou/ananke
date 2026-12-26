@@ -7900,6 +7900,20 @@ mod tests {
                 "a replica is there",
             ]
         );
+        // What the placeholder promised is of the step that took the request, as its vote is,
+        // though both are said once the write is done, 50 ms later.
+        let trace = sim.trace();
+        let said = |event: fn(&TraceEvent) -> bool| {
+            let mut said = trace.iter().filter(|record| event(&record.event));
+            let record = said.next().expect("it was said");
+            assert!(said.next().is_none(), "and said once");
+            (record.decided, record.at)
+        };
+        let promised =
+            said(|event| matches!(event, TraceEvent::RangePromised { vote: Some(_), .. }));
+        let voted = said(|event| matches!(event, TraceEvent::RaftVote { granted: true, .. }));
+        assert_eq!(promised, voted);
+        assert!(promised.0 + Duration::from_millis(50) <= promised.1);
         sim.crash(node);
         sim.restart(node);
         let env = sim.env(node);

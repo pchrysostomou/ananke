@@ -206,8 +206,9 @@ impl<E: Environment> ServerHost<E> {
             early: Vec::new(),
             persist: Some(Box::pin(async move {
                 engine.write(batch, true).await?;
-                // Traced once it is durable, and before a maker of the replica can go on.
-                env.trace(promised(range, next));
+                // Traced once it is durable, and before a maker of the replica can go on. Both are
+                // of the step that took the request, however long the write took.
+                env.trace_decided(decided, promised(range, next));
                 env.trace_decided(decided, vote(true));
                 switching.promised(range, next);
                 if let Some(hold) = hold {
