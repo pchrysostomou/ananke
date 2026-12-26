@@ -26,7 +26,6 @@ use std::time::Duration;
 use ananke_env::{Clock, Environment, Instant, TraceEvent};
 use ananke_raft::core::RaftConfig;
 use ananke_raft::store::{KeyPrefix, RaftStore, promise_into};
-use ananke_raft::types::ServerId;
 use ananke_raft::{Message, Output, Term};
 use ananke_storage::WriteBatch;
 

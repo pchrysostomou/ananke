@@ -8070,17 +8070,19 @@ mod tests {
                 }
             });
             sim.run_for(Duration::from_secs(2));
-            let vote = |record: &ananke_env::TraceRecord| match record.event {
+            let vote = |event: &TraceEvent| match event {
                 TraceEvent::RaftVote {
                     range: 9,
                     term,
                     candidate,
                     granted,
                     ..
-                } => Some((term, candidate, granted)),
+                } => Some((*term, *candidate, *granted)),
                 _ => None,
             };
-            let votes = sim.trace().iter().filter_map(vote).collect();
+            let trace = sim.trace();
+            let votes = trace.iter().filter_map(|record| vote(&record.event));
+            let votes = votes.collect();
             let left = lock(&left).clone();
             (votes, left)
         };
