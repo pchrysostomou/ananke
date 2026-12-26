@@ -532,9 +532,7 @@ pub fn departures<'a>(run: &str, departed: impl Iterator<Item = &'a Departed>) -
 
 /// [`raft_checker`]'s checks, folded over `records`.
 fn raft_checks(records: &[TraceRecord]) -> Checker {
-    let mut raft = raft_checker();
-    raft.extend(traced(records));
-    raft
+    crate::answers::judged(raft_checker(), records)
 }
 
 /// The Raft checks of a group whose voters change, check 13 among them, with nothing folded
