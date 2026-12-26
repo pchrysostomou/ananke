@@ -91,15 +91,17 @@ fn a_write_that_the_network_doubles_around_a_freeze_takes_effect_once() {
     let seeds = seeds();
     let failed: Vec<String> = sweep(seeds, |seed| {
         let doubled = doubled_write(seed);
-        doubled.run.check()?;
         let refused = doubled.run.stats.refused_frozen;
         if (doubled.effects, doubled.copied, refused) != (1, true, 1) {
             return Err(format!(
-                "seed {seed}: {} effects, the copy came: {}, refused as frozen {refused}",
-                doubled.effects, doubled.copied
+                "seed {seed}: {} effects, the copy came: {}, refused as frozen {refused}, and the \
+                 checks say {:?}",
+                doubled.effects,
+                doubled.copied,
+                doubled.run.check()
             ));
         }
-        Ok(())
+        doubled.run.check()
     })
     .into_iter()
     .filter_map(Result::err)

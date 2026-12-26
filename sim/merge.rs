@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, ClientOp, Environment, Instant, NodeId, RangeState, TraceEvent};
+use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
 use ananke_shard::client::Cache;
 use ananke_shard::descriptor::RangeDescriptor;
 use ananke_shard::invariants::merge::{AfterHeal, Merges, merges};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::system::META_RANGE;
 use bytes::Bytes;
 
 use crate::raft::{
@@ -214,7 +216,7 @@ impl Pair {
                 start: start.clone(),
                 end: end.clone(),
                 generation: *generation,
-                voters: voters.iter().copied().map(ananke_raft::ServerId).collect(),
+                voters: voters.iter().copied().map(ServerId).collect(),
                 state: state.clone(),
             }),
             _ => None,
@@ -410,7 +412,8 @@ pub struct Doubled {
 ///
 /// The writer may take a new number only after a final refusal ([`ananke_shard::once::is_final`]).
 /// If it took the frozen range's for one, the server would propose the copy as a new write: two
-/// effects, and the second client's value is gone.
+/// effects, and the second client's value is gone. It would ask meta first, so its cache holds that
+/// range and its leader: one round trip, where a pause of 20 ms on its clock would end its patience.
 #[must_use]
 pub fn doubled_write(seed: u64) -> Doubled {
     let mut pair = Pair::quiet(seed, 0.0);
@@ -430,8 +433,12 @@ pub fn doubled_write(seed: u64) -> Doubled {
     };
     let get = || Scripted::op(ClientOp::Get { key: key() });
     let cache = || Cache::seeded(&raft::node_descriptors());
+    let mut knows_meta = cache();
+    knows_meta.learn(&pair.descriptor(META_RANGE.get()));
+    let answers = raft::leader_of_range(&pair.cluster.sim, META_RANGE.get());
+    knows_meta.set_hint(META_RANGE, ServerId(answers));
     let from = pair.cluster.sim.trace_len();
-    pair.client(writer, WRITER, cache(), Some(vec![put("w")]));
+    pair.client(writer, WRITER, knows_meta, Some(vec![put("w")]));
     let sim = &mut pair.cluster.sim;
     let sent = |record: &TraceRecord| {
         matches!(&record.event, TraceEvent::MessageSent { from, to, .. }
