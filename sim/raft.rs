@@ -16598,13 +16598,15 @@ mod tests {
     #[test]
     fn a_term_promised_before_an_isolation_is_no_raise_in_it() {
         let says = |at: u64| (at, term_of(1, OTHER, 2, "follower"));
-        for (made, creation) in [
-            (95, split_off(1)),
-            (150, split_off(1)),
-            (95, range_created(OTHER, 1)),
-            (150, range_created(OTHER, 1)),
+        for (made, creation, speaks) in [
+            (95, split_off(1), [160, 600].as_slice()),
+            (150, split_off(1), &[160, 600]),
+            (95, range_created(OTHER, 1), &[160, 600]),
+            // An install inside the isolation whose core speaks after it has a `RaftSnapshot`
+            // there, by which the check skips the replica.
+            (150, range_created(OTHER, 1), &[160]),
         ] {
-            for at in [160, 600] {
+            for &at in speaks {
                 let run = vec![(90, promised(OTHER, 2)), (made, creation.clone()), says(at)];
                 assert_eq!(
                     read_a_promise(run, Vec::new()),
