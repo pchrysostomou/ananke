@@ -730,6 +730,74 @@ fn stale_requests_do_not_reset_the_election_timer() {
     }
 }
 
+/// A leader counts no answer that says more than its own log holds. Such an answer is about
+/// another log: a leader only appends, and its followers have the log from it. It comes where one
+/// range id was given to two ranges, as a follower's answer or as the end of a snapshot's stream.
+/// Nothing of it counts: no entry commits by it, and the leader goes on. Counted, it committed
+/// here what no other server had, and the leader's next tick took the follower's match from
+/// its own last index and went below zero.
+// D-251: a leader counts no answer that says more than its own log holds.
+#[test]
+fn a_leader_counts_no_answer_that_says_more_than_its_own_log_holds() {
+    for stream in [false, true] {
+        let members = vec![s(1), s(2), s(3)];
+        let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+        cluster.elect(s(1));
+        let (term, committed) = (cluster.term(s(1)), cluster.commit(s(1)));
+        cluster.step(
+            s(1),
+            Input::Propose(Bytes::from_static(b"not on a majority")),
+        );
+        let last = committed + 1;
+        let beyond = if stream {
+            Input::SnapshotInstalled {
+                to: s(2),
+                index: last + 31,
+                incarnation: 0,
+            }
+        } else {
+            Input::Message {
+                now: 0,
+                from: s(2),
+                message: Message::AppendEntriesResponse {
+                    term,
+                    success: true,
+                    prev_index: last,
+                    match_index: last + 31,
+                    hint: 0,
+                    echo: 0,
+                    local: 0,
+                    incarnation: 0,
+                    refused: false,
+                    reseeded: false,
+                },
+            }
+        };
+        cluster.step(s(1), beyond);
+        assert_eq!(
+            cluster.commit(s(1)),
+            committed,
+            "stream {stream}: nothing commits by it"
+        );
+        cluster.step(s(1), Input::Tick);
+        assert_eq!(cluster.role(s(1)), Role::Leader, "stream {stream}");
+        let said = TraceEvent::RaftAnswerBeyondLog {
+            server: 1,
+            range: SINGLE_GROUP,
+            term,
+            follower: 2,
+            matched: last + 31,
+            last,
+        };
+        let times = cluster
+            .events
+            .iter()
+            .filter(|event| **event == said)
+            .count();
+        assert_eq!(times, 1, "stream {stream}: {:?}", cluster.events);
+    }
+}
+
 /// moirae rule 1 and rule 6: a higher term makes a follower of a leader, and a stale
 /// response changes nothing.
 #[test]
@@ -1187,9 +1255,10 @@ fn a_group_of_one_answers_a_read_that_asks_for_a_round_at_once() {
 }
 
 /// The same for any read, once the leader has handed over in its term. Server 2 never hears that
-/// it was asked, and a change leaves the leader alone. As the only voter it has its lease again
-/// (D-215), so the read needs no round, for which there would be nobody to answer.
-// D-211, D-215
+/// it was asked, and a change leaves the leader alone, once the time is up in which a leader that
+/// hands over takes none. As the only voter it has its lease again (D-215), so the read needs no
+/// round, for which there would be nobody to answer.
+// D-211, D-215, D-250
 #[test]
 fn a_group_of_one_answers_every_read_at_once_after_a_hand_over() {
     let members = [s(1), s(2), s(3)];
@@ -1199,6 +1268,10 @@ fn a_group_of_one_answers_every_read_at_once_after_a_hand_over() {
     cluster.step(s(1), Input::Transfer(s(2)));
     cluster.settle();
     cluster.heal();
+    for _ in 0..config(Variant::Correct).election_ticks.0 {
+        cluster.tick(s(1), 1);
+        cluster.settle();
+    }
     cluster.step(s(1), Input::Change(vec![s(1)]));
     cluster.settle();
     let core = &cluster.cores[&s(1)];
@@ -1894,6 +1967,52 @@ fn leadership_transfer_makes_the_target_leader_without_a_pre_vote() {
         cluster.events.iter().any(|e| matches!(e, TraceEvent::RaftVote { server: 3, granted: true, pre: false, term: t, .. } if *t == term + 1)),
         "server 3 voted although it had heard from server 1"
     );
+}
+
+/// A leader says that it hands over from the moment it is asked until its term ends. It says so
+/// while the server that is to lead lacks an entry. Once `TimeoutNow` has left it goes on saying
+/// so, since nothing tells it that nobody took over. In a later term it says so no more.
+// D-246
+#[test]
+fn a_leader_says_that_it_hands_over_until_its_term_ends() {
+    let members = [s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    cluster.elect(s(1));
+    let term = cluster.term(s(1));
+    let says = |cluster: &Cluster| cluster.cores[&s(1)].handing_over();
+    let asked = |cluster: &Cluster| {
+        let to_two = |e: &TraceEvent| matches!(e, TraceEvent::RaftTransfer { to: 2, .. });
+        cluster.events.iter().any(to_two)
+    };
+    cluster.isolate(s(2), &members);
+    cluster.propose(s(1), "x");
+    cluster.settle();
+    assert!(!says(&cluster), "nobody has asked it");
+    cluster.step(s(1), Input::Transfer(s(2)));
+    cluster.settle();
+    assert!(!asked(&cluster), "server 2 lacks the entry");
+    assert!(says(&cluster), "it waits for server 2");
+
+    // Server 2 gets the entry, and `TimeoutNow` is lost on its way.
+    cluster.heal();
+    let beat = cluster.cores[&s(1)].config().heartbeat_ticks;
+    for _ in 0..3 {
+        cluster.tick(s(1), beat);
+        while !cluster.inbox.is_empty() {
+            cluster.deliver_where(|_, _, message| !matches!(message, Message::TimeoutNow { .. }));
+        }
+    }
+    assert!(asked(&cluster), "server 2 has the entry");
+    assert_eq!(cluster.role(s(1)), Role::Leader);
+    assert_eq!(cluster.term(s(1)), term);
+    assert!(says(&cluster), "nothing tells it that nobody took over");
+
+    cluster.elect(s(2));
+    assert_eq!(cluster.role(s(1)), Role::Follower);
+    assert!(!says(&cluster), "it leads no more");
+    cluster.elect(s(1));
+    assert!(cluster.term(s(1)) > term);
+    assert!(!says(&cluster), "nobody has asked it in this term");
 }
 
 // A leader refuses a read it can never confirm (RAFT.md §1, the owner's ruling in D-129).

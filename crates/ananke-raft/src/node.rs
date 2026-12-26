@@ -1172,6 +1172,7 @@ async fn incarnation<E: Environment>(
                 (Input::SnapshotTaken { index, term }, None, None, None)
             }
             Some(Event::TakeFailed) => {
+                eprintln!("Z node {id:?} at {:?}: take failed", env.clock().now());
                 node.take_in_flight = false;
                 node.fresh_take = true;
                 (
@@ -1199,6 +1200,7 @@ async fn incarnation<E: Environment>(
                 None,
             ),
             Some(Event::StreamFailed { to, retake }) => {
+                eprintln!("Z node {id:?} at {:?}: stream to {to:?} failed, retake {retake}, take in flight {}", env.clock().now(), node.take_in_flight);
                 // D-043: a stream that found no usable version while a
                 // take is in flight waits for that take rather than asking for
                 // another — the core would clear its pending take and queue a
@@ -1247,6 +1249,7 @@ async fn incarnation<E: Environment>(
                         request.command,
                         Command::DescribeRange
                             | Command::ProbeReplica
+                            | Command::NodeSummary
                             | Command::MoveReplica { .. }
                     )
                 {
@@ -2013,6 +2016,14 @@ async fn snapshot_task<E: Environment>(
                 }
                 streamer.open(&mut streams, to, index, term).await;
             }
+            // D-245: a change whose new server is silent is given up.
+            Snap::Action(SnapshotAction::Stop { to }) => {
+                streams.backlog.retain(|(server, _, _)| *server != to);
+                if streams.outbound.contains_key(&to) {
+                    streams.end(to);
+                    streamer.ended(&mut streams).await;
+                }
+            }
             Snap::Chunk {
                 from,
                 message:
@@ -2190,6 +2201,7 @@ async fn snapshot_task<E: Environment>(
                     }
                     SnapshotStatus::Restart => {
                         out.restarts += 1;
+                        eprintln!("Z node {id:?} at {:?}: {from:?} asks for restart {}", env.clock().now(), out.restarts);
                         if out.restarts > STREAM_RESTARTS {
                             inbox.push(Event::StreamFailed {
                                 to: from,
@@ -2297,7 +2309,7 @@ async fn start_stream<E: Environment>(
                     0,
                 ),
                 _ => {
-                    // No checkpoint of our own to stream: ask for a fresh take.
+                    eprintln!("Z node {:?} at {:?}: no checkpoint of its own for {to:?}", task.id, env.clock().now());
                     task.inbox.push(Event::StreamFailed { to, retake: true });
                     return None;
                 }
@@ -2345,7 +2357,8 @@ async fn start_stream<E: Environment>(
             .await;
             Some(out)
         }
-        Err(_) => {
+        Err(error) => {
+            eprintln!("Z node {:?} at {:?}: checkpoint {dir:?} unusable for {to:?}: {error:?}", task.id, env.clock().now());
             // The recorded checkpoint is unusable (a crash between the record
             // and the checkpoint leaves one): take a fresh one.
             task.inbox.push(Event::StreamFailed { to, retake: true });
