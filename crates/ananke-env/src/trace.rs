@@ -720,6 +720,34 @@ pub enum TraceEvent {
         /// The follower asked to lead.
         to: u64,
     },
+    /// A Raft leader began to hand over (thesis §3.10): an operator asked for it. From here on
+    /// it takes no new write and no change of voters. This ends with its office, or with
+    /// [`TraceEvent::RaftHandOverEnded`].
+    // D-250: a leader takes no new write while it hands over.
+    RaftHandOver {
+        /// The leader.
+        server: u64,
+        /// The range the replica is of (SHARD.md §8). Today a server holds one
+        /// group and every replica event carries its id.
+        // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
+        range: u64,
+        /// The follower asked to lead.
+        to: u64,
+    },
+    /// A Raft leader stopped handing over and was not replaced: one minimum election timeout
+    /// has passed by its own ticks, or the other server is no voter any more. It takes writes
+    /// again.
+    // D-250: a leader takes no new write while it hands over.
+    RaftHandOverEnded {
+        /// The leader.
+        server: u64,
+        /// The range the replica is of (SHARD.md §8). Today a server holds one
+        /// group and every replica event carries its id.
+        // PROPOSED(D-069): `range` on every `Raft*` event about a replica.
+        range: u64,
+        /// The follower asked to lead.
+        to: u64,
+    },
     /// A Raft leader stepped down for want of a majority within an election timeout
     /// (check quorum, RAFT.md §1).
     RaftQuorumLost {
@@ -1265,6 +1293,24 @@ pub enum TraceEvent {
         /// The match index the rise reached.
         matched: u64,
     },
+    /// A leader left out an answer by which a follower holds more of the log than the leader has
+    /// itself. A leader only appends, so no such answer is about its log. It takes a range id that
+    /// two ranges were given, and the correct node never traces it.
+    // D-251: a leader counts no answer that says more than its own log holds.
+    RaftAnswerBeyondLog {
+        /// The leader.
+        server: u64,
+        /// The range.
+        range: u64,
+        /// The leader's term.
+        term: u64,
+        /// Whose answer it was.
+        follower: u64,
+        /// How far the follower holds the log, by the answer.
+        matched: u64,
+        /// Where the leader's log ends.
+        last: u64,
+    },
     /// A leader ended a catch-up round for a learner (SHARD.md §7, thesis §4.2.1). An
     /// answer with the re-seeded mark ends none, and none ends while the learner's fence is
     /// open (D-212). The leader is the record's node.
@@ -1302,6 +1348,22 @@ pub enum TraceEvent {
         voters: Vec<u64>,
         /// The leader's applied index when it accepted.
         applied: u64,
+        /// The leader's term.
+        term: u64,
+    },
+    /// A leader gave up a change that it had accepted and not proposed yet, because a server
+    /// that the change was to add had been silent for ten maximum election timeouts
+    /// (RAFT.md §1, thesis §4.2.1). The change is over: no joint entry follows for it, and
+    /// the leader takes another change. The configuration in force is what it was. The leader
+    /// is the record's node.
+    // D-245: a change whose new server is silent is given up.
+    RaftChangeGivenUp {
+        /// The range.
+        range: u64,
+        /// The voters that the change asked for.
+        voters: Vec<u64>,
+        /// The server that was silent, the first in order where several were.
+        silent: u64,
         /// The leader's term.
         term: u64,
     },
@@ -1387,6 +1449,21 @@ pub enum TraceEvent {
     RangeReplicaCreated {
         /// The range the placeholder stands for.
         range: u64,
+    },
+    /// What the placeholder of a range has promised on its node, as the node's disk has it: the
+    /// term that it voted in and for whom (SHARD.md §5, Q22). A placeholder that may vote says it
+    /// when it is made, before it answers anybody, and again after each vote's write, before the
+    /// vote. One that may not vote says nothing. The record is of the step that made the
+    /// placeholder or took the request for the vote, so its decision time is the vote's, and its
+    /// own time is when the write was durable.
+    // D-251: a placeholder votes where its engine has never held the range.
+    RangePromised {
+        /// The range the placeholder stands for.
+        range: u64,
+        /// The highest term in which the node gave its vote, 0 where it gave none.
+        term: u64,
+        /// Whom it voted for in that term.
+        vote: Option<u64>,
     },
     /// A placeholder's rejection of an AppendEntries went back to the transport sender of
     /// the frame that carried it, because the node holds no route to the leader it
