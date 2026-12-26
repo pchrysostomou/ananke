@@ -33,8 +33,8 @@ use super::super::{Local, ServerHost, Target, lock, meta_client};
 use crate::client::{RangedRequest, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::merge::{
-    self, Act, Coordinator, Entry, MergeBegin, Refusal, Rules, Standing, Status, Subsume, Unfreeze,
-    View,
+    self, AbortRecord, Act, Coordinator, Entry, MergeBegin, Refusal, Rules, Standing, Status,
+    Subsume, Unfreeze, View,
 };
 use crate::range::RangeId;
 use crate::range_variant::RangeVariants;
@@ -86,6 +86,8 @@ struct State {
     attempts: BTreeMap<(RangeId, Index), Attempt>,
     /// Operators' requests that wait for R's leader, by L, client and number.
     requests: BTreeMap<(RangeId, u64, u64), Asked>,
+    /// The frozen ranges that this node leads.
+    thaws: BTreeMap<RangeId, Thaw>,
 }
 
 /// An attempt in the hands of this node, which leads L in `term`.
@@ -114,6 +116,25 @@ struct Asked {
     errand: Errand,
 }
 
+/// A frozen range that this node leads in `term`, and what its leader has heard of the attempt.
+struct Thaw {
+    term: Term,
+    /// The range's state, which names the attempt and the entry that froze it.
+    freeze: RangeState,
+    /// The tick at which this node first saw this freeze as the range's leader.
+    since: u64,
+    /// The tick of the last ask.
+    asked: Option<u64>,
+    /// One for each key by which it looks for whom to ask.
+    errands: Vec<Errand>,
+    /// The records that the answers told of.
+    records: Vec<AbortRecord>,
+    /// The number under which the tick last asked its own core to append the `Unfreeze`.
+    proposal: Option<u64>,
+    /// The core has appended it.
+    proposed: bool,
+}
+
 /// What a range that merges needs from another one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Want {
@@ -130,7 +151,7 @@ enum Want {
 /// What an answer told the errand that asked.
 #[derive(Debug, PartialEq, Eq)]
 enum Told {
-    Stands(Status),
+    Stands(Standing),
     Applied(ServerId, Index),
     Freed,
 }
@@ -141,6 +162,8 @@ struct Errand {
     want: Option<Want>,
     /// The range that is asked.
     right: RangeId,
+    /// Whoever holds the key is asked, also where that is another range than `right`.
+    heir: bool,
     /// A user's key in it, by which meta knows its voters, where this node was not told them.
     key: Option<Bytes>,
     /// Its voters, once they are known.
@@ -163,6 +186,7 @@ impl Errand {
         Self {
             want: None,
             right,
+            heir: false,
             key,
             voters,
             target: Target::new(RangeVariants::correct()),
@@ -293,7 +317,8 @@ impl Errand {
         };
         if self.voters.is_none() && self.key.is_some() {
             let found = RangeDescriptor::decode(value?).ok()?;
-            if found.range == self.right {
+            if found.range == self.right || self.heir {
+                self.right = found.range;
                 self.voters = Some(found.voters);
                 let due = self.target.due;
                 self.target = Target::new(RangeVariants::correct());
@@ -309,14 +334,31 @@ impl Errand {
                 None
             }
             Want::Freeze(_) | Want::Stands => {
-                let status = Standing::decode(value?).ok()?.status;
+                let standing = Standing::decode(value?).ok()?;
                 // One that is not frozen has to be asked to freeze again, and not only how it stands.
-                self.frozen = status.frozen;
-                Some(Told::Stands(status))
+                self.frozen = standing.status.frozen;
+                Some(Told::Stands(standing))
             }
             Want::Unfreeze(_) => Some(Told::Freed),
             Want::Applied(_) => None,
         }
+    }
+}
+
+/// The record that the attempt was given up for which a range is in the state `freeze`.
+fn named_by(freeze: &RangeState) -> Option<AbortRecord> {
+    match freeze {
+        RangeState::Subsumed {
+            into,
+            into_start,
+            begun,
+            ..
+        } => Some(AbortRecord {
+            left: *into,
+            left_start: into_start.clone(),
+            begun: *begun,
+        }),
+        _ => None,
     }
 }
 
@@ -325,8 +367,10 @@ impl State {
     fn due(&self) -> Option<Instant> {
         let attempts = self.attempts.values().map(|attempt| &attempt.errand);
         let requests = self.requests.values().map(|asked| &asked.errand);
+        let thaws = self.thaws.values().flat_map(|thaw| &thaw.errands);
         attempts
             .chain(requests)
+            .chain(thaws)
             .filter_map(|errand| errand.target.due)
             .min()
     }
@@ -347,6 +391,13 @@ impl State {
             let name = (*left, NO_ATTEMPT);
             sends.extend(asked.errand.sends(name, meta, seq, now, resend));
         }
+        for thaw in self.thaws.values_mut() {
+            if let RangeState::Subsumed { into, begun, .. } = thaw.freeze {
+                for errand in &mut thaw.errands {
+                    sends.extend(errand.sends((RangeId(into), begun), meta, seq, now, resend));
+                }
+            }
+        }
         sends
     }
 
@@ -360,19 +411,33 @@ impl State {
         for attempt in self.attempts.values_mut() {
             if attempt.errand.number == number {
                 match attempt.errand.hear(reply, &sent_by)? {
-                    Told::Stands(status) => attempt.stands.push(status),
+                    Told::Stands(standing) => attempt.stands.push(standing.status),
                     Told::Applied(server, index) => attempt.applied.push((server, index)),
                     Told::Freed => attempt.freed = true,
                 }
                 return None;
             }
         }
+        for thaw in self.thaws.values_mut() {
+            for errand in &mut thaw.errands {
+                if errand.number == number {
+                    let Told::Stands(standing) = errand.hear(reply, &sent_by)? else {
+                        return None;
+                    };
+                    errand.turn_to(None);
+                    if standing.given_up {
+                        thaw.records.extend(named_by(&thaw.freeze));
+                    }
+                    return None;
+                }
+            }
+        }
         for ((left, client, seq), asked) in &mut self.requests {
             if asked.errand.number == number {
-                let Told::Stands(status) = asked.errand.hear(reply, &sent_by)? else {
+                let Told::Stands(standing) = asked.errand.hear(reply, &sent_by)? else {
                     return None;
                 };
-                asked.stands = Some(status);
+                asked.stands = Some(standing.status);
                 asked.errand.turn_to(None);
                 return Some(Local::Request {
                     range: *left,
@@ -414,23 +479,33 @@ impl Merges {
     /// led in `term`. One from an earlier office is dropped, and so is one that a later tick has
     /// asked for again.
     pub(in crate::server) fn wants(&self, range: RangeId, term: Term, seq: u64) -> bool {
-        lock(&self.state)
-            .attempts
-            .iter()
-            .any(|((left, _), attempt)| {
-                *left == range
-                    && attempt.term == term
-                    && attempt
-                        .proposal
-                        .as_ref()
-                        .is_some_and(|(asked, _)| *asked == seq)
-            })
+        let state = lock(&self.state);
+        let of_a_merge = state.attempts.iter().any(|((left, _), attempt)| {
+            *left == range
+                && attempt.term == term
+                && attempt
+                    .proposal
+                    .as_ref()
+                    .is_some_and(|(asked, _)| *asked == seq)
+        });
+        let of_a_thaw = state
+            .thaws
+            .get(&range)
+            .is_some_and(|thaw| thaw.term == term && thaw.proposal == Some(seq));
+        of_a_merge || of_a_thaw
     }
 
     /// The core of `range` has appended what the tick asked for under `seq`. A coordinator goes by this
     /// and not by what it asked for, since a core can refuse a proposal.
     pub(in crate::server) fn proposed(&self, range: RangeId, term: Term, seq: u64) {
-        for ((left, _), attempt) in &mut lock(&self.state).attempts {
+        let mut state = lock(&self.state);
+        if let Some(thaw) = state.thaws.get_mut(&range)
+            && thaw.term == term
+            && thaw.proposal.take_if(|asked| *asked == seq).is_some()
+        {
+            thaw.proposed = true;
+        }
+        for ((left, _), attempt) in &mut state.attempts {
             if *left == range
                 && attempt.term == term
                 && let Some((_, act)) = attempt.proposal.take_if(|(asked, _)| *asked == seq)
@@ -442,11 +517,34 @@ impl Merges {
 }
 
 impl<E: Environment> ServerHost<E> {
+    /// Before the first number: the numbers of this run begin after those of every earlier one.
+    fn number_from_the_run(&self, state: &mut State) {
+        if state.seq == 0 {
+            state.seq = lock(&self.ids).run();
+        }
+    }
+
+    /// Asks this node's own core of `range` to append `command`, and gives back the number that it has.
+    fn append_own(&self, state: &mut State, range: RangeId, command: Command) -> u64 {
+        self.number_from_the_run(state);
+        state.seq = state.seq.wrapping_add(1);
+        self.local.push(Local::Request {
+            range,
+            from: self.merges.own,
+            request: Request {
+                client: merge_client(self.id),
+                seq: state.seq,
+                command,
+            },
+        });
+        state.seq
+    }
+
     /// The `merge` task has something new to send.
     fn wake_merges(&self, state: &mut State) {
         if !state.running {
             state.running = true;
-            state.seq = lock(&self.ids).run();
+            self.number_from_the_run(state);
             let resend = self
                 .raft
                 .tick_nanos
@@ -558,16 +656,18 @@ impl<E: Environment> ServerHost<E> {
         state
             .requests
             .retain(|(range, ..), asked| leads(*range, asked.term));
+        let own = |range: RangeId| lock(&self.descriptors).get(&range).cloned();
+        state.thaws.retain(|range, thaw| {
+            leads(*range, thaw.term) && own(*range).is_some_and(|own| own.state == thaw.freeze)
+        });
         self.give_up_requests(state);
         for range in cores.ranges().filter(|range| !range.is_system()) {
-            let merging = lock(&self.descriptors)
-                .get(&range)
-                .and_then(|own| match own.state {
-                    RangeState::Merging { begun, .. } => Some(begun),
-                    _ => None,
-                });
-            if let (Some(begun), Some(core)) = (merging, led(range)) {
-                self.take_up(state, range, begun, core);
+            if let (Some(core), Some(own)) = (led(range), own(range)) {
+                match own.state {
+                    RangeState::Merging { begun, .. } => self.take_up(state, range, begun, core),
+                    RangeState::Subsumed { .. } => self.thaw(state, &own, core),
+                    _ => {}
+                }
             }
         }
         let names: Vec<(RangeId, Index)> = state.attempts.keys().copied().collect();
@@ -632,7 +732,7 @@ impl<E: Environment> ServerHost<E> {
         let records = self
             .replica(range)
             .map(|replica| lock(&replica).given_up.clone());
-        let (Some(left), Some(attempt)) = (left, state.attempts.get_mut(&name)) else {
+        let (Some(left), Some(mut attempt)) = (left, state.attempts.remove(&name)) else {
             return;
         };
         for status in std::mem::take(&mut attempt.stands) {
@@ -650,7 +750,6 @@ impl<E: Environment> ServerHost<E> {
         let acts = attempt.coordinator.next(&view, Rules::ALL);
         let under_way = matches!(left.state, RangeState::Merging { begun, .. } if begun == name.1);
         if !under_way && (attempt.freed || acts.is_empty()) {
-            state.attempts.remove(&name);
             return;
         }
         let mut want = None;
@@ -672,20 +771,81 @@ impl<E: Environment> ServerHost<E> {
                 Act::Abort(entry) => Some(Entry::Abort(entry.clone())),
             };
             if let Some(entry) = proposal {
-                state.seq = state.seq.wrapping_add(1);
-                attempt.proposal = Some((state.seq, act));
-                self.local.push(Local::Request {
-                    range,
-                    from: self.merges.own,
-                    request: Request {
-                        client: merge_client(self.id),
-                        seq: state.seq,
-                        command: entry.command(),
-                    },
-                });
+                let number = self.append_own(state, range, entry.command());
+                attempt.proposal = Some((number, act));
             }
         }
-        if attempt.errand.turn_to(want) {
+        let wakes = attempt.errand.turn_to(want);
+        state.attempts.insert(name, attempt);
+        if wakes {
+            self.wake_merges(state);
+        }
+    }
+
+    /// One tick of the frozen range `own`, which this node leads: what became of the attempt that froze
+    /// it (SHARD.md §6)? Its coordinator can have failed after the abort and before the unfreeze.
+    ///
+    /// It asks once the range has been frozen for as long as a coordinator waits, and again after every
+    /// such time. An attempt that is open is told as open, so to ask early costs a message and nothing
+    /// else. A node that was given no wait begins no merge, but it can lead a range that another node's
+    /// merge froze. It waits for one longest election timeout.
+    ///
+    /// L had the same voters, so most often this node has the record itself. It looks first at the aborts
+    /// that it has applied since it started. It takes that list and not L's table, since a record is in
+    /// the list only once it is in the trace (D-244). The table can be ahead of the trace here: this
+    /// node may follow in L, and a snapshot fills a follower's table before its descriptor is stated.
+    /// What came before the start, or by a snapshot, it asks for as it does where it has no L.
+    fn thaw(&self, state: &mut State, own: &RangeDescriptor, core: &Raft) {
+        let RangeState::Subsumed { into, .. } = own.state else {
+            return;
+        };
+        let (now, longest) = (state.now, self.raft.election_ticks.1);
+        let mut thaw = state.thaws.remove(&own.range).unwrap_or_else(|| Thaw {
+            term: core.term(),
+            freeze: own.state.clone(),
+            since: now,
+            asked: None,
+            errands: Vec::new(),
+            records: Vec::new(),
+            proposal: None,
+            proposed: false,
+        });
+        let mut wakes = false;
+        let bound = self.merges.wait.map_or(longest, NonZeroU64::get);
+        if thaw.records.is_empty()
+            && merge::ask_is_due(thaw.since, thaw.asked, now, bound, Rules::ALL)
+        {
+            thaw.asked = Some(now);
+            let here = self
+                .replica(RangeId(into))
+                .map(|replica| lock(&replica).given_up.clone())
+                .unwrap_or_default();
+            if merge::unfreeze_on(own, &here, Rules::ALL).is_some() {
+                thaw.records = here;
+            } else {
+                // One that nobody has answered goes on. An answered one begins with meta again, since
+                // the record can have moved with its key since then.
+                thaw.errands.retain(|errand| errand.want.is_some());
+                for key in merge::keys_to_ask(own, Rules::ALL) {
+                    let key = user_key_of(&key).map(Bytes::copy_from_slice);
+                    if key.is_some() && thaw.errands.iter().all(|errand| errand.key != key) {
+                        let mut errand = Errand::new(RangeId(into), None, key);
+                        errand.heir = true;
+                        wakes |= errand.turn_to(Some(Want::Stands));
+                        thaw.errands.push(errand);
+                    }
+                }
+            }
+        }
+        if let Some(unfreeze) = merge::unfreeze_on(own, &thaw.records, Rules::ALL)
+            && !thaw.proposed
+        {
+            thaw.errands.clear();
+            let command = Entry::Unfreeze(unfreeze).command();
+            thaw.proposal = Some(self.append_own(state, own.range, command));
+        }
+        state.thaws.insert(own.range, thaw);
+        if wakes {
             self.wake_merges(state);
         }
     }
