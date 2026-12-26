@@ -179,7 +179,8 @@ impl Pair {
             let seed = self.cluster.sim.seed();
             assert!(
                 self.cluster.sim.now() < limit,
-                "seed {seed}: fewer than {operations} operations returned within {STEP:?}"
+                "seed {seed}: fewer than {operations} operations returned within {STEP:?}: {:?}",
+                self.stats.lock().unwrap()
             );
             self.run_for(SLICE);
         }
