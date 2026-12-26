@@ -47179,10 +47179,10 @@ range meanwhile (#317), and a server that it had fed kept a replica that nobody 
    been silent for ten maximum election timeouts. The time runs for each of those servers by itself, in the
    leader's own ticks, from the moment the change is accepted. An answer to an append starts it over,
    whatever the answer says, and so does word that the snapshot streamed to the server has got further than
-   before. So a server that is slow is cut off in two cases only. Its answers to appends are lost while a
-   stream that started over covers the same ground for ten timeouts. Or it takes longer than that to switch to
-   a snapshot that it has whole. The time is the one after which a replica asks whether its range has left it
-   (D-166).
+   before. So a server that is slow but answers is cut off in two cases only. Its answers to appends are lost
+   while a stream that started over covers the same ground for ten timeouts. Or it takes longer than that to
+   switch to a snapshot that it has whole. The time is the one after which a replica asks whether its range
+   has left it (D-166).
 2. **Only silence ends a change.** A server that answers and never catches up keeps it (#382), and so does a
    voter in force that is silent. A collector's question is no answer, though it shows that the node is up:
    it says nothing of the log.
@@ -47196,7 +47196,10 @@ range meanwhile (#317), and a server that it had fed kept a replica that nobody 
    without a new acceptance, or that counts an answer of the silent server later in its term. Check 14 names
    one that gives up a change it has not open, and goes on to ask the configuration in force. The sharded
    sweep excuses a split that is refused while a change is under way (D-237). That excuse ends there too, so
-   a leader that goes on to refuse splits is named.
+   the time after a give-up counts against the bound of the retry. On 1,000 seeds no split of that sweep
+   comes to a leader which goes on to refuse
+   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51965167985)). The directed run names such a
+   leader on every seed ([run](https://github.com/pchrysostomou/ananke/actions/runs/51964885876)).
 5. **An operator that hears no leader within its patience** reads the range's descriptor again from meta and
    asks the voters that it names, beside those it had (#399). An earlier move that it gave up can complete
    after all, and then the range is led from a node that it does not know. If no leader answers then either

@@ -295,11 +295,11 @@ A server that is gone would hold the group so for as long as the leader leads. S
 gives the change up once a server that it adds has answered nothing for ten maximum election
 timeouts, in the leader's own ticks and from the acceptance on (thesis §4.2.1). An answer is
 whatever the leader takes from that server: any answer to an append, or word that the snapshot
-streamed to it has got further than before. So a server that is slow is cut off in two cases
-only. Its answers to appends are lost while a stream that started over covers the same ground
-for ten timeouts. Or it takes longer than that to switch to a snapshot that it has whole. One
-that answers and never catches up keeps its change. Silence of a voter in force ends no change.
-With the change go the learners and what the leader knew of them, a stream to one of them
+streamed to it has got further than before. So a server that is slow but answers is cut off in
+two cases only. Its answers to appends are lost while a stream that started over covers the
+same ground for ten timeouts. Or it takes longer than that to switch to a snapshot that it has
+whole. One that answers and never catches up keeps its change. Silence of a voter in force ends
+no change. With the change go the learners and what the leader knew of them, a stream to one of them
 ends, and a late answer counts for nobody. The configuration in force is what it was, and the
 change's no-op stays in the log. The operator asks again if it wants the change still.
 
