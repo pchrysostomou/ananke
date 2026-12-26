@@ -29,10 +29,15 @@ pub struct Judged {
     pub holds: usize,
     /// Of those, how often it let the core go with nothing deleted.
     pub let_go: usize,
-    /// The longest of those holds. The timer check excuses a replica for a hold that its node
-    /// ends within [`COLLECTION_HOLD_WINDOWS`](super::COLLECTION_HOLD_WINDOWS) minimum election
-    /// timeouts of its clock, and for no other.
+    /// The longest of those holds, from its beginning. The timer check excuses a replica for a hold
+    /// that its node ends within [`INSTALL_HOLD_TIMEOUTS`](super::INSTALL_HOLD_TIMEOUTS) maximum
+    /// election timeouts of its clock, if the next field is within its bound too.
     pub longest_hold: Duration,
+    /// The longest of them from the deletion's turn on, which is after the installs that the node
+    /// ended in the hold, and after the take that it was at when the hold began. The bound is
+    /// [`COLLECTION_HOLD_WINDOWS`](super::COLLECTION_HOLD_WINDOWS) minimum election timeouts.
+    // D-247
+    pub longest_from_its_turn: Duration,
     /// The runs that were scheduled uniformly. The timer check is asked of no other, since the
     /// other policy may starve a task (D-016).
     pub uniform: usize,
@@ -64,6 +69,7 @@ impl Judged {
             holds,
             let_go,
             longest_hold,
+            longest_from_its_turn,
             uniform,
             owed,
             silent,
@@ -76,6 +82,7 @@ impl Judged {
         self.holds += holds;
         self.let_go += let_go;
         self.longest_hold = self.longest_hold.max(longest_hold);
+        self.longest_from_its_turn = self.longest_from_its_turn.max(longest_from_its_turn);
         self.uniform += uniform;
         self.owed += owed;
         self.silent += silent;
@@ -98,8 +105,8 @@ impl std::fmt::Display for Judged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} runs, {} replicas removed, {} holds for that, the longest {:?} and {} let go \
-             with nothing deleted; the timer check judged {} runs, in which {} of the \
+            "{} runs, {} replicas removed, {} holds for that, the longest {:?} in all and {:?} \
+             from its turn, and {} let go with nothing deleted; the timer check judged {} runs, in which {} of the \
              removed owed an election until then, {} of them were silent past the bound after \
              it, and {} replicas had no vote and knew it; the majority rule judged {} ranges, \
              {} of them with servers that state different voters",
@@ -107,6 +114,7 @@ impl std::fmt::Display for Judged {
             self.removed,
             self.holds,
             self.longest_hold,
+            self.longest_from_its_turn,
             self.let_go,
             self.uniform,
             self.owed,
@@ -196,26 +204,25 @@ impl Report {
     fn collections(&self) -> Result<Judged, String> {
         let mut voters: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut gone: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
-        let mut held: BTreeMap<(u64, u64), Instant> = BTreeMap::new();
+        let mut held: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut found = Judged::default();
+        for kept in self.kept_for_deletions() {
+            found.longest_hold = found.longest_hold.max(kept.in_all);
+            found.longest_from_its_turn = found.longest_from_its_turn.max(kept.from_its_turn);
+        }
         let past = |server: u64, since: Instant, until: Instant| {
             usize::from(until.duration_since(since) > self.timer_bound(server))
-        };
-        let longer = |found: &mut Judged, since: Instant, until: Instant| {
-            found.longest_hold = found.longest_hold.max(until.duration_since(since));
         };
         for record in &self.records {
             let on = record.node.map(|node| u64::from(node.get()));
             match (&record.event, on) {
                 (TraceEvent::RangeCollectionHeld { server, range }, _) => {
                     found.holds += 1;
-                    held.insert((*range, *server), record.at);
+                    held.insert((*range, *server));
                 }
                 (TraceEvent::RangeCollectionReleased { server, range }, _) => {
                     found.let_go += 1;
-                    if let Some(since) = held.remove(&(*range, *server)) {
-                        longer(&mut found, since, record.at);
-                    }
+                    held.remove(&(*range, *server));
                 }
                 (
                     TraceEvent::RaftConfig {
@@ -252,16 +259,12 @@ impl Report {
                     }
                 }
                 (TraceEvent::RangeRemoved { range, cause, .. }, Some(server)) => {
-                    match held.remove(&(*range, server)) {
-                        Some(since) => longer(&mut found, since, record.at),
-                        None if *cause == RangeRemovedCause::Collected => {
-                            return Err(format!(
-                                "collection: server {server} deleted its replica of range \
-                                 {range} at {:?} and never said that it held the core",
-                                record.at
-                            ));
-                        }
-                        None => {}
+                    if !held.remove(&(*range, server)) && *cause == RangeRemovedCause::Collected {
+                        return Err(format!(
+                            "collection: server {server} deleted its replica of range {range} at \
+                             {:?} and never said that it held the core",
+                            record.at
+                        ));
                     }
                     found.removed += 1;
                     if voters.remove(&(*range, server)) {
@@ -277,12 +280,7 @@ impl Report {
                         }
                         server != crashed
                     });
-                    held.retain(|&(_, server), since| {
-                        if server == crashed {
-                            longer(&mut found, *since, record.at);
-                        }
-                        server != crashed
-                    });
+                    held.retain(|&(_, server)| server != crashed);
                 }
                 _ => {}
             }
@@ -290,11 +288,79 @@ impl Report {
         for ((_, server), since) in gone {
             found.silent += past(server, since, self.ended);
         }
-        for since in held.into_values() {
-            longer(&mut found, since, self.ended);
-        }
         Ok(found)
     }
+
+    /// The holds of cores for deletions, in the order in which they began. The timer check reads
+    /// the trace once and moves the turn of each open hold as it goes (`CollectionHolds`). This is a
+    /// second reading, apart from it: from a hold forward to what ends it or cuts it, and from
+    /// there back to the last install that the node ended for another range, or to the take that
+    /// it was at when the hold began. The two are compared over random traces below.
+    // D-247
+    fn kept_for_deletions(&self) -> Vec<Kept> {
+        let node_of = |record: &TraceRecord| record.node.map(|node| u64::from(node.get()));
+        let mut found = Vec::new();
+        for (n, record) in self.records.iter().enumerate() {
+            let TraceEvent::RangeCollectionHeld { server, range } = record.event else {
+                continue;
+            };
+            let mine = |who: u64, of: u64| (who, of) == (server, range);
+            // The node deleted the replica or let its core go (true), or crashed, or held it again.
+            let ends = |next: &TraceRecord| match &next.event {
+                TraceEvent::RangeRemoved { range, .. } => (node_of(next))
+                    .is_some_and(|who| mine(who, *range))
+                    .then_some(true),
+                TraceEvent::RangeCollectionReleased { server, range } => {
+                    mine(*server, *range).then_some(true)
+                }
+                TraceEvent::RangeCollectionHeld { server, range } => {
+                    mine(*server, *range).then_some(false)
+                }
+                TraceEvent::NodeCrashed { node } => {
+                    (u64::from(node.get()) == server).then_some(false)
+                }
+                _ => None,
+            };
+            let after = &self.records[n + 1..];
+            let end = after.iter().position(|next| ends(next).is_some());
+            let inside = &after[..end.unwrap_or(after.len())];
+            // An install or a take that is over is dated back to where it began. A snapshot that is
+            // only stated again is not.
+            let before_it = |done: &&TraceRecord| match done.event {
+                TraceEvent::RaftSnapshot {
+                    range: of, taken, ..
+                } => {
+                    let over = node_of(done) == Some(server) && done.decided != done.at;
+                    over && of != range && !(taken && done.decided >= record.at)
+                }
+                _ => false,
+            };
+            let turn = inside.iter().rev().find(before_it);
+            let until = end.map_or(self.ended, |end| after[end].at);
+            found.push(Kept {
+                range,
+                server,
+                from: record.at,
+                in_all: until.duration_since(record.at),
+                from_its_turn: until.duration_since(turn.map_or(record.at, |done| done.at)),
+                ended: end.and_then(|end| ends(&after[end])) == Some(true),
+            });
+        }
+        found
+    }
+}
+
+/// How long a node kept a core for a deletion, in all and from the deletion's turn on, by a true
+/// clock. It lasts to the deletion or the release (`ended`), or else to what cut it.
+// D-247
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Kept {
+    range: u64,
+    server: u64,
+    from: Instant,
+    in_all: Duration,
+    from_its_turn: Duration,
+    ended: bool,
 }
 
 #[cfg(test)]
@@ -355,10 +421,126 @@ mod tests {
 
     /// What the two say of `records`, the trace of a uniform run.
     fn judged(records: Vec<TraceRecord>, lost: &[u64]) -> Result<Judged, String> {
+        uniform(records).judged(&lost.iter().copied().collect())
+    }
+
+    /// The report over `records`, the trace of a uniform run in which every clock is true.
+    fn uniform(records: Vec<TraceRecord>) -> Report {
         let mut config = SimConfig::new(0);
         config.policy = Some(Policy::Uniform);
         let header = Sim::new(config).run_header();
-        Report::over_the_trace(0, header, records).judged(&lost.iter().copied().collect())
+        Report::over_the_trace(0, header, records)
+    }
+
+    /// The timer check's reading of the holds for deletions and this file's find the same holds in
+    /// 50,000 random traces, each as long in all and from its turn. Two nodes hold replicas of
+    /// three ranges, and delete them or let them go. Between that they end installs, and takes that
+    /// began before the hold or in it, state snapshots that end no job, merge replicas away and
+    /// crash.
+    // D-247
+    #[test]
+    fn two_readings_of_the_holds_for_deletions_agree_over_random_traces() {
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut draw = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let (mut holds, mut put_off, mut cut) = (0, 0, 0);
+        let (mut by_a_take, mut by_no_late_take) = (0, 0);
+        for n in 0..50_000 {
+            let (mut now, mut records) = (0, Vec::new());
+            for _ in 0..4 + draw(14) {
+                now += [0, 1, 40, 150, 299, 300, 301, 400][draw(8) as usize];
+                let (node, range) = (1 + draw(2) as u32, 1 + draw(3));
+                let server = u64::from(node);
+                let removed = |cause| TraceEvent::RangeRemoved {
+                    range,
+                    generation: 1,
+                    incarnation: 3,
+                    cause,
+                    kept: None,
+                };
+                let snapshot = |taken| TraceEvent::RaftSnapshot {
+                    server,
+                    range,
+                    last_index: 9,
+                    last_term: 1,
+                    taken,
+                };
+                let (event, back) = match draw(12) {
+                    0..=3 => (TraceEvent::RangeCollectionHeld { server, range }, 0),
+                    4 => (TraceEvent::RangeCollectionReleased { server, range }, 0),
+                    5 => (removed(RangeRemovedCause::Collected), 0),
+                    6 => (removed(RangeRemovedCause::Merged), 0),
+                    7 | 8 => (snapshot(false), 30),
+                    9 => (snapshot(false), 0),
+                    10 => (snapshot(true), [20, 160, 500][draw(3) as usize]),
+                    _ => (
+                        TraceEvent::NodeCrashed {
+                            node: NodeId::new(node),
+                        },
+                        0,
+                    ),
+                };
+                let mut record = at(now, Some(node), event);
+                record.decided = Instant::from_nanos(now.saturating_sub(back) * 1_000_000);
+                records.push(record);
+            }
+            let report = uniform(records);
+            let check = super::super::deletion_holds(&report.records, &report.run);
+            let mut check: Vec<Kept> = check
+                .into_iter()
+                .map(|hold| Kept {
+                    range: hold.range,
+                    server: hold.server,
+                    from: hold.from,
+                    in_all: hold.whole,
+                    from_its_turn: hold.from_its_turn,
+                    ended: hold.ended,
+                })
+                .collect();
+            let mut here = report.kept_for_deletions();
+            check.sort();
+            here.sort();
+            assert_eq!(check, here, "trace {n}: {:?}", report.records);
+            holds += here.len();
+            put_off += here
+                .iter()
+                .filter(|kept| kept.from_its_turn < kept.in_all)
+                .count();
+            cut += here.iter().filter(|kept| !kept.ended).count();
+            // The holds that would have another turn if no take counted, and if every one did.
+            let other_turns = |each: fn(&mut TraceRecord)| {
+                let mut report = uniform(report.records.clone());
+                let takes = report.records.iter_mut().filter(|record| {
+                    matches!(record.event, TraceEvent::RaftSnapshot { taken: true, .. })
+                });
+                takes.filter(|take| take.decided < take.at).for_each(each);
+                let mut other = report.kept_for_deletions();
+                other.sort();
+                here.iter().zip(&other).filter(|(a, b)| a != b).count()
+            };
+            by_a_take += other_turns(|take| take.decided = take.at);
+            by_no_late_take += other_turns(|take| take.decided = Instant::from_nanos(0));
+        }
+        println!(
+            "{holds} holds, {cut} of them cut, {put_off} with a turn after their beginning; a take \
+             that had begun before the hold moved the turn of {by_a_take}, and one that began in it \
+             did not move the turn of {by_no_late_take}"
+        );
+        // Without these the traces would show nothing.
+        for (what, least) in [
+            (holds, 50_000),
+            (put_off, 5_000),
+            (cut, 5_000),
+            (holds - cut, 5_000),
+            (by_a_take, 1_000),
+            (by_no_late_take, 1_000),
+        ] {
+            assert!(what > least, "{what} of {least}");
+        }
     }
 
     /// Node 1 leads the range alone after a change that node 3 never heard of: node 3 is a voter
@@ -410,6 +592,7 @@ mod tests {
             removed: 1,
             holds: 1,
             longest_hold: Duration::from_millis(10),
+            longest_from_its_turn: Duration::from_millis(10),
             uniform: 1,
             owed: 1,
             silent: 1,
@@ -431,6 +614,7 @@ mod tests {
         // Held for as long as the hold excuses it, it is silent for longer than 400 ms.
         let slowly = Judged {
             longest_hold: Duration::from_millis(300),
+            longest_from_its_turn: Duration::from_millis(300),
             ..briefly
         };
         assert_eq!(
@@ -443,6 +627,7 @@ mod tests {
             owed: 0,
             disputed: 1,
             longest_hold: Duration::from_millis(200),
+            longest_from_its_turn: Duration::from_millis(200),
             ..slowly
         };
         assert_eq!(run(&[held_at(400), quiet(600)]), Ok(cut));
