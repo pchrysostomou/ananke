@@ -5711,7 +5711,10 @@ pub(crate) mod tests {
                     }
                 }));
                 task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
-                assert!(!task.switching.holds(R2) || meanwhile == Meanwhile::Nothing);
+                assert!(
+                    !task.switching.holds(R2) || meanwhile == Meanwhile::Nothing,
+                    "{meanwhile:?}: an install that is given up holds its range no longer"
+                );
                 let switched = match local.remove_first(|_| true) {
                     Some(crate::server::Local::Snapshot(SnapAnswer::Switched { .. })) => true,
                     Some(crate::server::Local::Snapshot(SnapAnswer::Abandoned { .. })) => false,
