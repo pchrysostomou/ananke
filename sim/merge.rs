@@ -32,6 +32,7 @@ use crate::ranges::{FIRST_RANGE, NODES};
 use crate::split::watch;
 
 pub mod crash;
+pub mod told;
 
 /// The range that would take its neighbour in.
 pub const LEFT: u64 = FIRST_RANGE;

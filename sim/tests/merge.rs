@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use ananke_sim::merge::crash::{Entry, Moment, crash_at};
+use ananke_sim::merge::told::asked_as_it_aborts;
 use ananke_sim::merge::{LEFT, RIGHT, Report, doubled_write, frozen_and_freed_twice};
 use ananke_sim::{seeds, sweep};
 
@@ -234,4 +235,36 @@ fn a_node_that_crashes_as_a_merge_is_given_up_comes_back_with_what_it_wrote() {
 #[test]
 fn a_node_that_crashes_as_a_range_is_freed_comes_back_with_what_it_wrote() {
     a_crash_at(Entry::Unfreeze);
+}
+
+/// **An abort is told only once it is in the trace** (SHARD.md §6). L's leader is asked how the
+/// attempt stands as it writes the abort, and crashes between the abort's batch and its record. If
+/// it had answered in between, the right range would be freed by an abort that no record shows, and
+/// check 12 would name that. The question comes again once the node is back, and is answered.
+#[test]
+fn an_abort_is_told_only_once_the_trace_has_it() {
+    let seeds = seeds();
+    let failed: Vec<String> = sweep(seeds, |seed| {
+        let told = asked_as_it_aborts(seed);
+        told.crashed.run.check()?;
+        told.crashed.came_back()?;
+        let [there, plain] = told.committed;
+        if told.early || there != plain {
+            return Err(format!(
+                "seed {seed}: told before the record: {}, committed at {there:?}, and at {plain:?} \
+                 without the crash",
+                told.early
+            ));
+        }
+        Ok(())
+    })
+    .into_iter()
+    .filter_map(Result::err)
+    .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {seeds} seeds:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
 }

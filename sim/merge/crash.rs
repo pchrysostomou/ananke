@@ -60,7 +60,7 @@ impl Entry {
     }
 
     /// Whether `event` is this entry's own record. `MergeBegin` has none but the descriptor.
-    fn is_recorded_by(self, event: &TraceEvent) -> bool {
+    pub(super) fn is_recorded_by(self, event: &TraceEvent) -> bool {
         match (self, event) {
             (Self::Begin, TraceEvent::RangeDescriptor { range, state, .. }) => {
                 *range == LEFT && matches!(state, RangeState::Merging { .. })
@@ -124,18 +124,23 @@ impl Crash {
 }
 
 /// An attempt at a merge up to some entry.
-struct Attempt {
-    pair: Pair,
+pub(super) struct Attempt {
+    pub(super) pair: Pair,
     /// The index of its `MergeBegin`, and of its `Subsume`.
-    begun: u64,
-    frozen: u64,
+    pub(super) begun: u64,
+    pub(super) frozen: u64,
 }
 
 impl Attempt {
-    /// A pair whose ranges have two leaders, with every entry of an attempt before `entry`.
+    /// The attempt on a pair with clients at work.
     fn up_to(seed: u64, entry: Entry) -> Self {
         let mut pair = Pair::new(seed);
         pair.run_for(Duration::from_millis(300));
+        Self::on(pair, entry)
+    }
+
+    /// Gives the ranges of `pair` two leaders and takes every entry of an attempt before `entry`.
+    pub(super) fn on(mut pair: Pair, entry: Entry) -> Self {
         pair.lead_apart();
         let mut attempt = Self {
             pair,
@@ -149,7 +154,7 @@ impl Attempt {
     }
 
     /// Proposes `entry` until it has taken effect on every node.
-    fn take(&mut self, entry: Entry) {
+    pub(super) fn take(&mut self, entry: Entry) {
         match entry {
             Entry::Begin => self.begun = self.pair.begin(),
             Entry::Freeze => self.frozen = self.pair.freeze(self.begun),
@@ -234,7 +239,7 @@ impl Attempt {
     }
 
     /// Sends `entry` and runs until `server` has committed it. The entry's index.
-    fn until_committed(&mut self, entry: Entry, server: u64) -> u64 {
+    pub(super) fn until_committed(&mut self, entry: Entry, server: u64) -> u64 {
         let (_, index) = self.step_until(entry, |_, proposed, fresh| {
             fresh.iter().any(|record| {
                 matches!(&record.event, TraceEvent::RaftCommit { server: of, range, index, .. }
@@ -248,7 +253,14 @@ impl Attempt {
 
     /// Runs until every node's newest descriptor of `entry`'s range is one that the entry at
     /// `index` leaves. The one that `victim` states must be from after `crashed`.
-    fn settles(&mut self, entry: Entry, index: u64, from: usize, victim: u64, crashed: Instant) {
+    pub(super) fn settles(
+        &mut self,
+        entry: Entry,
+        index: u64,
+        from: usize,
+        victim: u64,
+        crashed: Instant,
+    ) {
         let victim = self.pair.cluster.node(victim).0;
         let nodes: Vec<NodeId> = self.pair.cluster.nodes.iter().map(|(id, _)| *id).collect();
         let mut settled: Vec<NodeId> = Vec::new();
@@ -282,30 +294,37 @@ impl Attempt {
 impl Pair {
     /// Gives [`RIGHT`]'s lead away if one node leads both ranges.
     fn lead_apart(&mut self) {
+        let [left, right] = [LEFT, RIGHT].map(|range| leader_of_range(&self.cluster.sim, range));
+        if left == right {
+            self.give_the_lead(RIGHT, left % NODES + 1);
+        }
+    }
+
+    /// Runs until server `to` leads `range`.
+    pub(super) fn give_the_lead(&mut self, range: u64, to: u64) {
         let limit = self.cluster.sim.now() + STEP;
-        loop {
-            let [left, right] =
-                [LEFT, RIGHT].map(|range| leader_of_range(&self.cluster.sim, range));
-            if left != right {
-                return;
-            }
+        while leader_of_range(&self.cluster.sim, range) != to {
             if self.cluster.sim.now() >= limit {
-                self.give_up("one node leads both ranges");
+                self.give_up(&format!("server {to} does not lead range {range}"));
             }
-            let to = left % NODES + 1;
-            self.send(RIGHT, Command::Transfer { to });
+            self.send(range, Command::Transfer { to });
             self.run_for(AGAIN);
         }
     }
 
     /// Crashes `server`, and starts it on what its disk holds after `down`.
     fn crash(&mut self, server: u64, down: Duration) {
+        let node = self.cluster.node(server).0;
+        self.cluster.sim.crash(node);
+        self.run_for(down);
+        self.start_again(server);
+    }
+
+    /// Starts `server`, which has crashed, on what its disk holds.
+    pub(super) fn start_again(&mut self, server: u64) {
         let (node, config) = self.cluster.node(server);
-        let sim = &mut self.cluster.sim;
-        sim.crash(node);
-        sim.run_for(down);
-        sim.restart(node);
-        start(sim, node, config);
+        self.cluster.sim.restart(node);
+        start(&self.cluster.sim, node, config);
     }
 }
 
