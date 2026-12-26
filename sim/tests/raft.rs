@@ -3759,9 +3759,9 @@ fn a_refused_followers_zero_opens_no_window(
 ///
 /// D-249 and D-250 moved both seeds, so what is said above stands on the runs before them. As
 /// things stand seed 102 has the pair on server 2: as built its refused store is opened again
-/// and loses the same table, and the correct server refuses it on the mark. The catch is on
-/// seed 574, whose server 2 opens the store that lost state. It is the one such catch of seeds
-/// 0..1000, and there was none before.
+/// and loses the same table, and the correct server refuses it on the mark, which is whole there.
+/// The catch is on seed 574, whose server 2 opens the store that lost state. It is the one such
+/// catch of seeds 0..1000, and there was none before.
 // D-231: both halves on seed 102, and the catch by state machine safety on seed 3905.
 // D-249, D-250: the pair on server 2 of seed 102, and the catch on seed 574.
 #[test]
@@ -3816,7 +3816,8 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
     laundering_begins(&built, 2);
     let correct = raft::run(102, Variant::Correct);
     correct.check().unwrap();
-    refused_on_its_marker_after_a_loss(&correct, 2, "the engine's recovery lost sta");
+    let mark = "the engine's recovery lost state: dropped tables [2]";
+    refused_on_its_marker_after_a_loss(&correct, 2, mark);
     // The store that lost state is opened on seed 574, and not on seed 3905 any more.
     let built = raft::run(574, Variant::RefusalNotDurable);
     laundering_begins(&built, 2);
