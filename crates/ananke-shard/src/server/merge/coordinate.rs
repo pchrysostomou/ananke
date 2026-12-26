@@ -266,25 +266,17 @@ impl Errand {
     }
 
     /// The answer to the request in flight. `sent_by` says whether it came from a server.
-    fn hear(
-        &mut self,
-        (left, begun): (RangeId, Index),
-        reply: &Reply,
-        sent_by: impl Fn(ServerId) -> bool,
-    ) -> Option<Told> {
+    fn hear(&mut self, reply: &Reply, sent_by: impl Fn(ServerId) -> bool) -> Option<Told> {
         if let Some(Want::Applied(behind)) = &self.want {
             // Each replica speaks for itself here, whoever leads.
             let server = behind.iter().copied().find(|server| sent_by(*server))?;
             let Reply::Outcome(Outcome::Value(Some(bytes))) = reply else {
                 return None;
             };
+            // The index is one of R's log. So a replica that is frozen for an older attempt still counts
+            // as behind, and nothing has to be asked about which attempt it is.
             return match RangeDescriptor::decode(bytes.clone()).ok()?.state {
-                RangeState::Subsumed {
-                    into,
-                    begun: h,
-                    index,
-                    ..
-                } if (into, h) == (left.get(), begun) => Some(Told::Applied(server, index)),
+                RangeState::Subsumed { index, .. } => Some(Told::Applied(server, index)),
                 _ => None,
             };
         }
@@ -365,9 +357,9 @@ impl State {
         sent_by: impl Fn(ServerId) -> bool,
     ) -> Option<Local> {
         let (number, reply) = (Some(answer.response.seq), &answer.response.reply);
-        for (name, attempt) in &mut self.attempts {
+        for attempt in self.attempts.values_mut() {
             if attempt.errand.number == number {
-                match attempt.errand.hear(*name, reply, &sent_by)? {
+                match attempt.errand.hear(reply, &sent_by)? {
                     Told::Stands(status) => attempt.stands.push(status),
                     Told::Applied(server, index) => attempt.applied.push((server, index)),
                     Told::Freed => attempt.freed = true,
@@ -377,8 +369,7 @@ impl State {
         }
         for ((left, client, seq), asked) in &mut self.requests {
             if asked.errand.number == number {
-                let name = (*left, NO_ATTEMPT);
-                let Told::Stands(status) = asked.errand.hear(name, reply, &sent_by)? else {
+                let Told::Stands(status) = asked.errand.hear(reply, &sent_by)? else {
                     return None;
                 };
                 asked.stands = Some(status);
@@ -481,7 +472,8 @@ impl<E: Environment> ServerHost<E> {
     /// What the leader of `range` says to an operator who asks it to take in `right` (SHARD.md §6):
     /// the entry that begins the merge, a refusal, or nothing yet. How R stands comes from R's leader and
     /// not from meta, which may lag. So the first call sends for it, and the request comes back here
-    /// with the answer. A copy that comes in between is dropped, since the first is answered.
+    /// with the answer. A copy that comes in between is dropped, since the first is answered. Once
+    /// the request is back it is forgotten, whatever comes of it, so nothing answers it twice.
     ///
     /// `begin` is [`super::super::Replica::begin`].
     pub(in crate::server) fn merge_asked(
@@ -494,6 +486,12 @@ impl<E: Environment> ServerHost<E> {
         let refused = |reason| Reply::Outcome(Outcome::Refused(reason));
         let standing = |ranges: &[&RangeDescriptor]| Reply::RangeMismatch {
             descriptors: ranges.iter().map(|own| own.encode()).collect(),
+        };
+        let name = (range, request.client, request.seq);
+        let mut state = lock(&self.merges.state);
+        let status = match state.requests.get(&name) {
+            Some(asked) if asked.stands.is_none() => return Ok(None),
+            _ => state.requests.remove(&name).and_then(|asked| asked.stands),
         };
         if range.is_system() || right.is_system() {
             return Err(refused(SplitRefusal::SystemRange));
@@ -510,9 +508,7 @@ impl<E: Environment> ServerHost<E> {
         if !self.may_change(range, begin, core) {
             return Err(standing(&[&left]));
         }
-        let name = (range, request.client, request.seq);
-        let mut state = lock(&self.merges.state);
-        let Some(asked) = state.requests.get(&name) else {
+        let Some(status) = status else {
             // The last range of the keyspace has none to its right.
             let Some(end) = user_key_of(&left.end).map(Bytes::copy_from_slice) else {
                 return Err(standing(&[&left]));
@@ -531,10 +527,6 @@ impl<E: Environment> ServerHost<E> {
             self.wake_merges(&mut state);
             return Ok(None);
         };
-        let Some(status) = asked.stands.clone() else {
-            return Ok(None);
-        };
-        state.requests.remove(&name);
         drop(state);
         merge::request(
             (&left, core.changing()),

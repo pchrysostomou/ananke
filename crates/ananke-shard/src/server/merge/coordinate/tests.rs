@@ -285,8 +285,76 @@ fn a_request_reads_the_right_range_from_its_leader() {
     let replica = led.host.replica(led.left.range).expect("L is here");
     assert_eq!(lock(&replica).begin, Some(begun));
     assert!(led.sent(1000).is_empty());
-    let copy = asked_of(&led.host, &led.core, led.left.range, 1, request);
+    let copy = asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
     assert_eq!(copy, (false, None), "the entry answers when it applies");
+    let second = asked_of(&led.host, &led.core, led.left.range, 2, request);
+    let own = Reply::RangeMismatch {
+        descriptors: vec![led.left.encode()],
+    };
+    assert_eq!(second, (false, Some(own)), "one merge at a time");
+}
+
+/// While R's leader is asked, L can change. The request hears that when it comes back, once, and the node
+/// keeps nothing of it.
+#[test]
+fn a_request_hears_what_has_changed_while_the_right_range_was_asked() {
+    let led = led(3);
+    let request = Command::RequestMerge { right: RIGHT.get() };
+    asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
+    let look = Command::Lookup {
+        key: Bytes::from_static(b"kz"),
+    };
+    let live = led.right(RangeState::Live);
+    let (to, _, seq) = led.one(0, &look);
+    led.answers(to, seq, value(live.encode()));
+    let (to, _, seq) = led.one(1, &led.status(NO_ATTEMPT));
+    assert!(led.answers(to, seq, stands(&live, false)).is_some());
+    let mut changing = led.core.clone();
+    changing.step(Input::Change(vec![ServerId(1), ServerId(2)]));
+    let refused = Reply::Outcome(Outcome::Refused(SplitRefusal::ConfigurationChanging));
+    let answer = asked_of(&led.host, &changing, led.left.range, 1, request);
+    assert_eq!(answer, (false, Some(refused)));
+    for _ in 0..4 {
+        led.tick();
+        assert!(led.host.answers.is_empty(), "it was answered");
+    }
+}
+
+/// The node asks meta again for R's voters once all whom it knew have been silent for a deadline each: R can have
+/// moved since.
+#[test]
+fn a_right_range_of_which_nobody_answers_is_looked_up_again() {
+    let led = led(WAIT);
+    let request = Command::RequestMerge { right: RIGHT.get() };
+    asked_of(&led.host, &led.core, led.left.range, 1, request);
+    let look = Command::Lookup {
+        key: Bytes::from_static(b"kz"),
+    };
+    let (to, _, seq) = led.one(0, &look);
+    led.answers(to, seq, value(led.right(RangeState::Live).encode()));
+    let status = led.status(NO_ATTEMPT);
+    let asked: Vec<u64> = [1, 100, 200, 300]
+        .iter()
+        .map(|at| led.one(*at, &status).0)
+        .collect();
+    assert_eq!(asked, [1, 2, 3, 1], "each of the three in its turn");
+    assert_eq!(led.one(400, &look).1, META_RANGE);
+}
+
+/// An R that is not frozen is asked to freeze again: another leader of it can have lost the `Subsume`.
+#[test]
+fn a_right_range_that_is_not_frozen_is_frozen_again() {
+    let mut led = led(WAIT);
+    led.merges(9);
+    led.tick();
+    let subsume = Entry::Subsume(led.subsume(9)).command();
+    let (to, _, seq) = led.one(0, &subsume);
+    led.answers(to, seq, DONE);
+    let (to, _, seq) = led.one(1, &led.status(9));
+    led.answers(to, seq, stands(&led.right(RangeState::Live), false));
+    led.tick();
+    assert!(led.sent(99).is_empty());
+    led.one(100, &subsume);
 }
 
 /// What R's leader said can refuse the merge. The operator sees both ranges as they stand.
