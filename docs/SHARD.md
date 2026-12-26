@@ -2185,12 +2185,14 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   1,000 seeds (D-181).
 
   *A placeholder's vote* (`sim/split/placeholder.rs`, D-NNN), on (ii)'s nodes and with its
-  cut-off follower `x`, which holds a placeholder of R. Three runs, every seed of each.
+  cut-off follower `x`, which holds a placeholder of R. Four runs, every seed of each.
   *One store lost, another node behind* (#220): R's leader loses its store as `x` comes back,
   and all three nodes run from then on. The one that has R leads it with `x`'s vote, and a
   client's write is answered; under `PlaceholderNeverVotes` R has no leader for the eight
-  seconds that the run goes on. *Two candidates in one term*: `x` votes for one, which takes
-  office and is cut off, and the other comes back to `x` alone and stands in the same term. In
+  seconds that the run goes on. *The same with a long R*, whose snapshot streams for a second at
+  least: no office begins inside the stream that gives R its second replica, and under
+  `RefusedNeverCounts` (D-049) R gets none and answers nothing. *Two candidates in one term*:
+  `x` votes for one, which takes office and is cut off, and the other comes back to `x` alone and stands in the same term. In
   between `x` starts again, or it applies the split and has a replica of R. `x` gives no second
   vote in that term. Under `PlaceholderVoteNotDurable` at the restart, and under
   `ReplicaForgetsPromise` at the split, two servers lead R in one term, and check 1 says so.

@@ -46710,6 +46710,11 @@ equivalence test lists the check against `RebalancerIgnoresLeaders`, which was m
 
 ## D-NNN — A placeholder votes where its engine has never held the range (SHARD.md §5, §8, §10, §12, Q22; #220; amends D-033's exception in D-109, D-113 §6 and D-142; decided under the owner's delegation)
 
+**In short.** After a split, a node that was behind can know of the new range and have none of its data. Such a node voted for
+nobody. If another node then lost its disk, the new range could elect no leader and served nobody again. Now such a node votes, if it
+has never held the range: once in a term, and with its vote on the disk before it answers. On a slow disk the range gets its leader and
+may still not come back ("What it does not mend").
+
 **What was wrong.** A split of range P makes a right half R with P's three voters. Each node makes its replica of R when its
 own replica of P applies the split. A node that was behind may never apply it: P's leader sends it a snapshot from after the
 split, and that has P's left half alone. Such a node has nothing of R but a *placeholder*, a note in memory that somebody sent it
@@ -46730,9 +46735,10 @@ that #220 counted in ten thousand seeds.
 
 ### The rule
 
-1. **Who votes.** A placeholder answers a request for a vote as a Raft server with an empty log does, if its node's engine has
-   never held the range. It is silent, as before, where a re-seed built the engine (D-035), where the node has a mark of the
-   range, so that it held a replica and deleted it (D-211), and while a replica of the range is on the node or being made there.
+1. **Who votes.** A placeholder answers a request for a vote as a Raft server with an empty log does, if its node's engine, which
+   is all that the node has on its disk, has never held the range. It is silent, as before, in three cases: where the engine was built
+   anew after its store was lost (a re-seed, D-035), where the node has a mark that says it held a replica of the range and deleted it
+   (D-211), and while a replica of the range is on the node or being made there.
 2. **The promise.** The term and the vote are on the disk, under the range's own prefix, before the answer leaves. A node votes
    once in a term, over a restart too.
 3. **The promise goes on.** Whatever makes a replica on that node, the apply of the split or an install, reads the promise. The
@@ -46762,8 +46768,8 @@ Let e be an entry of R that is committed in term t, and c a candidate that is el
    past, and what it acknowledges from then on comes after its vote, as at any server. What an install itself acknowledges was
    committed before.
 5. **When H loses its store,** the promise is lost with it. The new engine is one that a re-seed built. Its placeholder is
-   silent, and says in its answers that a store was lost, so R's leader puts a fence behind the loss before it counts the node
-   (D-212). That mark was there already, for a replica that the lost engine may have had.
+   silent, and says in its answers that a store was lost. So R's leader counts the node only from a point in its log that lies behind
+   the loss, the fence of D-212. That was there already, for a replica that the lost engine may have had.
 6. **A lease** rests on promises of a majority to elect nobody else. A placeholder makes none, so it is not in that majority, and
    a new leader needs the vote of somebody who is.
 
@@ -46793,8 +46799,8 @@ The run is [51930886555](https://github.com/pchrysostomou/ananke/actions/runs/51
 1. A placeholder's vote, the split's apply that makes the replica, and an install that makes it write the same key. A replica's own
    writes come after its creation, and its removal keeps the hold below to its end.
 2. All three write under the one hold that a node has for each range (`SwitchOrSplit`, D-214). So two of them never overlap.
-3. A vote takes the hold in the step that decides it, if it is free, and lets go once the vote is synced, traced and in the node's
-   table of promises. A placeholder that finds the hold taken gives no answer, because the task that votes may not wait.
+3. A vote takes the hold in the step that decides it, if it is free, and lets go once the vote is synced, written in the trace and in
+   the node's table of promises. A placeholder that finds the hold taken gives no answer, because the task that votes may not wait.
 4. A maker waits for the hold, reads the promise, writes the replica's state with it, and lets go once the range is in the table of
    the node's replicas. A vote looks at that table after it has the hold. So no vote's write lands after the maker's.
 5. The answer leaves after the sync. A node that dies before it has told nobody.
@@ -46838,7 +46844,8 @@ pre-vote is not kept, since it comes again. The network can bring any message th
 check 20 judges the core's vote as any other. `VoteRequestNotKept` drops the request as before, and
 `a_request_for_a_vote_waits_for_the_replica_that_is_being_made` runs both.
 
-Over 1,000 seeds of the directed split's vote shape, in milliseconds from the split's first apply to the right half's first leader:
+Over 1,000 seeds of the directed split in which one node is cut off from the split (SHARD.md §12, shape (ii)), in milliseconds from the
+split's first apply to the right half's first leader:
 
 | | median | p90 | p99 | longest | elections of 100 ms or more |
 |---|---|---|---|---|---|
@@ -46863,7 +46870,8 @@ that broken node, and these counts do not show it. The correct node had none on 
 
 ### What the directed runs show
 
-`sim/split/placeholder.rs`, on shape (ii)'s nodes. Over 1,000 seeds, all of them:
+A directed run builds one case on purpose, and its seed varies the times. `sim/split/placeholder.rs` builds the case of the first table
+above. What follows held on all of 1,000 seeds:
 
 - **#220 itself.** R's leader loses its store, another voter is behind the split, and the one that is left has R. It leads R 149 ms after
 the loss at the median and 206 ms at most, with a placeholder's vote. A client's first write to R is answered after 574 ms at the median and
@@ -46873,9 +46881,22 @@ The correct node votes for the first alone. Under `PlaceholderVoteNotDurable` an
 Under the second one, on 8 of the 1,000 seeds, the first of the two led before the crash. On seed 83 node 1 led term 2 by the vote of node 2's
 placeholder, node 2's own split forgot that vote, and node 2 stood in term 2 again. The test counts the leaders of the whole run.
 
-**The leader's office while its followers have no replica.** A follower without a replica counts for check quorum only in a window in which it
-acknowledged a chunk of its snapshot (D-049). Before the first chunk the leader can lose its office, and the next office begins the stream anew.
-So on 602 of the 1,000 seeds R had more than one leader, and 3 at most.
+**A leader's office while its followers have no replica.** A leader gives up its office when it has not heard from a majority of the
+voters in a window of one minimum election timeout, 100 ms here. A follower without a replica counts for that only in a window in which
+it acknowledged a chunk of its snapshot (D-049). Before the first chunk the leader can lose its office, and the next office begins the
+stream anew. So on 602 of the 1,000 seeds R had more than one leader, and 3 at most.
+
+**The length of the stream adds no office.** The same run with 64 KiB in R, in chunks of 128 bytes, streams R's snapshot for 4.5 to
+5.2 s, which is more than 44 windows. Over 1,000 seeds no office began inside the stream that gave R its second replica, and every seed
+answered a write, after 5.2 s at the median and 6.0 s at most. R had one office before that on 412 seeds, two on 547, three on 38 and
+four on 3. The test asserts that no office begins inside that stream, and six offices at most. Where an acknowledged chunk keeps no
+office (`RefusedNeverCounts`) R had 25 to 30, and no second replica and no answer on any seed
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51950653285)).
+
+**What comes before the first chunk does add offices.** The leader takes its snapshot and opens the stream. The take goes on when the
+office ends, and the next office streams what it wrote. But a stream has the leader's term in its identity, so each office opens it
+anew (#410). A follower that has no free place for R's snapshot, because it takes in others, acknowledges nothing either. D-238 sees to
+it that a place comes free. That last case is by reading, and no run shows it.
 
 **Two older pairs.** `a_split_that_ignores_a_right_half_makes_one_over_it` and `..._removes_its_keys` run with `PlaceholderNeverVotes` added, as
 the node was before D-214. Without that, check 20 names their variant too: its split takes no hold of R, so it loses a placeholder's vote. That
@@ -46889,11 +46910,33 @@ too, and on 32 of seeds 0 to 199 it came first, so node 4 crashed before its app
 
 The ruling's text also has a placeholder silent where *a part of the range* is on the node: a range that R has split into, which
 came there first (D-214). The rule leaves that out, for three reasons. A node that got such a range from its leader's stream has
-never held R, so 1 and 2 above hold for it. The placeholder could not ask, since it knows R's id and not its span. And with it the
-wedge is back: R splits once more, the new range reaches node 2 before R does, node 1 loses its store, and nobody can lead R. The
+never held R, so 1 and 2 above hold for it. The placeholder could not ask, since it knows R's id and not its span. And with it a
+range without a leader is back: R splits once more, the new range reaches node 2 before R does, node 1 loses its store, and nobody can lead R. The
 model finds that order in nine steps, and no harm without the clause.
 
 ### What it does not mend
+
+**A node whose disk is slow** (#410). If every file operation takes some milliseconds on the one node that still has R, R gets its
+leader and may still not come back. This is #220's run with such a delay from the loss on, 200 seeds of eight seconds for each line:
+
+| one file operation | R answered a write | offices until then, or until the end |
+|---|---|---|
+| 5 ms | on 200 seeds, after 2.0 s at the median and 3.8 s at most | 4 to 12 |
+| 10 ms | on 10 seeds | 9 to 28 |
+| 20 ms | on none | 18 to 23 |
+
+At 10 ms an office ends 72 ms after its election at the median, because no chunk was acknowledged in a window. The leader needs 116 ms
+to open the stream. So most offices are over before their first chunk goes out, and the next one opens the stream anew. The snapshot is
+not taken anew for that reason. (Before R's second replica it was taken more than once on 122 seeds at 5 ms and on 108 at 10 ms, and
+why was not looked at.) On 17 seeds at 10 ms and on 2 at 20 ms the run did not get as far as the case it is about. No check
+failed on any seed ([the offices](https://github.com/pchrysostomou/ananke/actions/runs/51950930830), whose page is red for another
+case in it, and [the rest](https://github.com/pchrysostomou/ananke/actions/runs/51951625094)).
+
+Before the rule such a range had no leader at all, so nothing is worse. That is an inference: the old node did not run on a slow disk.
+The delay is on reads and opens too, which the cache of a real disk mostly saves, so these runs do not say how slow a real disk has to be.
+
+So #220 is done with this entry for a node whose disk is not slow, and for a slow one it is not. #410 is the piece that comes next, and
+the run above is its test.
 
 **The first copy of a right half can be the only one.** Until R has committed an entry of its own, nothing says that a second node has R. P's
 snapshot from after the split takes R's keys away on a node that never applied the split, and does not bring them. If that has
