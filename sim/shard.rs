@@ -87,8 +87,10 @@
 
 mod changing;
 pub mod moves;
+pub mod reached;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -285,6 +287,18 @@ pub enum Fault {
         /// From the transfer to the second split's ask.
         split_after: Duration,
     },
+    /// The crash of a range's leader while the node that a move brings catches up (SHARD.md §12,
+    /// Stage D; stream `shard-moves`). The arm begins as its move fires ([`moves::Kind::LeaderLost`]).
+    /// The move's operator says which node it sent the change to, and `after` that this node
+    /// crashes. It is down until the arm ends, for `down` at the least. Where the operator has sent
+    /// no change within half a second, nothing crashes.
+    // PROPOSED(D-253): §12, Stage D's crash of the leader.
+    CrashFeeding {
+        /// From the operator's word to the crash.
+        after: Duration,
+        /// The least time that the node is down.
+        down: Duration,
+    },
 }
 
 impl Fault {
@@ -299,6 +313,7 @@ impl Fault {
             | Self::CrashLeader { down }
             | Self::SplitFromRestarted { down, .. } => *down,
             Self::MetaReorder { .. } => META_REORDER_HOLD,
+            Self::CrashFeeding { after, down } => moves::SENT_WITHIN + *after + *down,
         }
     }
 }
@@ -405,12 +420,24 @@ impl Schedule {
     /// The schedule the sweep runs for `seed`: [`Schedule::without_moves`] and, on every seed that
     /// draws its shapes, one move of a replica from stream `shard-moves` at an instant in the
     /// faults' span. The one seed in [`PLAIN_ONE_IN`] that draws no shape moves nothing either.
-    // D-239: §12, Stage D's moves.
     #[must_use]
     pub fn draw(seed: u64) -> Self {
         let mut schedule = Self::without_moves(seed);
         if !Self::draws_no_shape(seed) {
             moves::draw(seed, &mut schedule);
+        }
+        schedule
+    }
+
+    /// The schedule of a sweep whose only move is the plain one: [`Schedule::without_moves`] and, on
+    /// every seed that draws its shapes, one move of a replica ([`moves::Kind::Replace`]). The pin
+    /// found on it runs it.
+    // D-239: §12, Stage D's moves.
+    #[must_use]
+    pub fn moving_plainly(seed: u64) -> Self {
+        let mut schedule = Self::without_moves(seed);
+        if !Self::draws_no_shape(seed) {
+            moves::draw_plain(seed, &mut schedule);
         }
         schedule
     }
@@ -908,6 +935,9 @@ pub struct DriverStats {
     pub refused: BTreeMap<&'static str, u64>,
     /// Every `NoRangeId` answer, as (the node that answered, when).
     pub no_range_id: Vec<(u64, Instant)>,
+    /// Every `configuration-changing` answer, as the range, the node asked and the time on the
+    /// asker's clock.
+    pub while_changing: Vec<(u64, u64, Instant)>,
     /// Every split a `NoRangeId` answered at least once: what its asker's retries came to
     /// (D-092's per-seed assertion).
     pub retried: Vec<Retried>,
@@ -922,6 +952,9 @@ pub struct DriverStats {
     /// What became of each drawn move, as its operator saw it, in the order in which they ended.
     // D-239
     pub moves: Vec<moves::Fate>,
+    /// Where the drawn move's operator sent the change when it first began it: the range's leader.
+    // PROPOSED(D-253)
+    pub sent_to: Option<SocketAddr>,
     /// Admins still asking.
     pub outstanding: u64,
     /// Operators of a move still at work. The liveness window does not wait for them: a range takes
@@ -1339,6 +1372,10 @@ async fn split_admin<E: Environment>(
         let Some(reply) = reply_to(n, bytes) else {
             continue;
         };
+        if let Reply::Outcome(Outcome::Refused(SplitRefusal::ConfigurationChanging)) = &reply {
+            let answer = (range, target, env.clock().now());
+            lock(&stats).while_changing.push(answer);
+        }
         match reply {
             Reply::Outcome(Outcome::Refused(reason))
                 if asks_again(reason, first_refused.is_some()) =>
@@ -1688,6 +1725,52 @@ fn advance(sim: &mut Sim, duration: Duration, watch: &mut Watch) {
     raft::advance_with(sim, duration, checks, |checks, sim| {
         checks.look(sim, |records| spans.extend(records));
     });
+}
+
+/// An open [`Fault::CrashFeeding`].
+#[derive(Clone, Copy, Debug)]
+enum Feeding {
+    /// The operator has not said where it sent the change, and may take until then.
+    Waits(Instant),
+    /// This node crashes at that time.
+    Takes(u64, Instant),
+    /// Its node has crashed, or nothing was sent in time.
+    Over,
+}
+
+/// Goes on to `at` as [`advance_to`] does, and crashes the node that took the drawn move's change
+/// when its time has come. Says which one, if it does.
+// PROPOSED(D-253)
+fn advance_feeding(
+    sim: &mut Sim,
+    at: Instant,
+    watch: &mut Watch,
+    feeding: &mut Feeding,
+    after: Duration,
+    driver: &Driver,
+) -> Option<u64> {
+    while sim.now() < at && watch.checks.stopped.is_none() {
+        match *feeding {
+            Feeding::Waits(until) if sim.now() >= until => *feeding = Feeding::Over,
+            Feeding::Waits(until) => {
+                advance_to(sim, at.min(until).min(sim.now() + TICK), watch);
+                let sent = lock(driver).sent_to;
+                if let Some(node) = (1..=NODES).find(|id| sent == Some(server_addr(*id))) {
+                    *feeding = Feeding::Takes(node, sim.now() + after);
+                }
+            }
+            Feeding::Takes(node, crash) => {
+                advance_to(sim, at.min(crash), watch);
+                if sim.now() >= crash && watch.checks.stopped.is_none() {
+                    sim.crash(node_id(node));
+                    *feeding = Feeding::Over;
+                    return Some(node);
+                }
+            }
+            Feeding::Over => advance_to(sim, at, watch),
+        }
+    }
+    None
 }
 
 /// Advances the run to `at`, if it is ahead.
@@ -2053,8 +2136,14 @@ fn run_watched(
     let mut aimed: Vec<Option<Aimed>> = vec![None; schedule.actions.len()];
     let mut restart_arms: Vec<Option<RestartArm>> = vec![None; schedule.faults.len()];
     let mut meta_arms: Vec<Option<MetaArm>> = vec![None; schedule.faults.len()];
+    let mut feeding: Option<(Feeding, Duration)> = None;
     let mut last_heal = sim.now();
     for (at, _, step) in steps {
+        if let Some((arm, after)) = &mut feeding
+            && let Some(node) = advance_feeding(&mut sim, at, &mut watch, arm, *after, &driver)
+        {
+            open = Some((node, sim.now()));
+        }
         advance_to(&mut sim, at, &mut watch);
         if watch.checks.stopped.is_some() {
             break;
@@ -2135,9 +2224,15 @@ fn run_watched(
                         );
                         open = None;
                     }
+                    // PROPOSED(D-253): the move's operator starts at this same instant.
+                    Fault::CrashFeeding { after, .. } => {
+                        feeding = Some((Feeding::Waits(sim.now() + moves::SENT_WITHIN), after));
+                        open = None;
+                    }
                 }
             }
             Step::End(i) => {
+                feeding = None;
                 match schedule.faults[i] {
                     Fault::Isolate { .. } | Fault::IsolateLeader { .. } => {
                         sim.heal();
@@ -2148,7 +2243,8 @@ fn run_watched(
                     Fault::OneWay { .. } | Fault::MetaReorder { .. } => sim.heal(),
                     Fault::Crash { .. }
                     | Fault::CrashLeader { .. }
-                    | Fault::SplitFromRestarted { .. } => {
+                    | Fault::SplitFromRestarted { .. }
+                    | Fault::CrashFeeding { .. } => {
                         if let Some((node, _)) = open.take() {
                             sim.restart(nodes[node as usize - 1]);
                             spawn(&sim, config_of(node));
@@ -2186,6 +2282,7 @@ fn run_watched(
                         schedule.moves[i],
                         range_variants,
                         until,
+                        heal,
                         driver.clone(),
                     ),
                 );
@@ -3163,6 +3260,12 @@ pub struct RightHalf {
     pub able: BTreeSet<u64>,
     /// The voters holding nothing of it that no apply can ever end, by why.
     pub stuck: BTreeMap<u64, Stuck>,
+    /// The voters of `stuck` whose placeholder votes: their node's store was never refused, and
+    /// the node never left the range, so its engine never held it. One of `beside_a_part` is never
+    /// here. Its replica of the parent is quarantined, so its node has lost a store, and its
+    /// placeholder votes for nobody.
+    // D-251
+    pub voting: BTreeSet<u64>,
     /// Every other voter of it: impaired while holding a replica, or holding nothing where an
     /// apply could still end that, or where it applied the split and that made none. A replica
     /// quarantined under D-130 is among them, as it was before D-142: every reading of this set
@@ -3217,6 +3320,24 @@ impl RightHalf {
             && self.leader_at_end.is_none()
             && self.others_that_keep_it_asked().is_empty()
             && self.a_majority_were_220_fixed()
+    }
+
+    /// Whether one of the voters able to vote can be elected by them and by the placeholders that
+    /// vote. Nothing then wedges the range, however long its other voters stay without a replica.
+    // D-251
+    #[must_use]
+    pub fn can_elect(&self) -> bool {
+        let voters = self.able.len() + self.stuck.len() + self.others.len();
+        !self.able.is_empty() && 2 * (self.able.len() + self.voting.len()) > voters
+    }
+
+    /// Whether the meta convergence bound still excuses the range: [`RightHalf::excused`], which
+    /// is how the owner's rulings read it while no placeholder voted, and no server of it can be
+    /// elected with the votes of its placeholders either. So #220's own shape is asked again.
+    // D-251
+    #[must_use]
+    pub fn still_excused(&self) -> bool {
+        self.excused() && !self.can_elect()
     }
 
     /// Whether the voters able to vote and the placeholders no apply can end are a majority of
@@ -3318,10 +3439,13 @@ pub fn right_halves_of(
     let mut split_of: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     let mut leader: BTreeMap<u64, u64> = BTreeMap::new();
     let mut led_since: BTreeMap<u64, usize> = BTreeMap::new();
+    // D-251: the nodes whose store was refused once, whose placeholders vote for nobody.
+    let mut rebuilt: BTreeSet<u64> = BTreeSet::new();
     for record in records {
         let node = record.node.map(|node| u64::from(node.get()));
         match &record.event {
             TraceEvent::RaftRefused { server, .. } => {
+                rebuilt.insert(*server);
                 held.retain(|(_, on)| on != server);
                 applied_the_split.retain(|(_, on)| on != server);
                 installed.retain(|(_, on), _| on != server);
@@ -3479,6 +3603,7 @@ pub fn right_halves_of(
                 split,
                 able: BTreeSet::new(),
                 stuck: BTreeMap::new(),
+                voting: BTreeSet::new(),
                 others: BTreeSet::new(),
                 quarantined: BTreeSet::new(),
                 beside_a_part: BTreeSet::new(),
@@ -3502,6 +3627,9 @@ pub fn right_halves_of(
                     half.able.insert(voter);
                 } else if let Some(stuck) = stuck {
                     half.stuck.insert(voter, stuck);
+                    if !rebuilt.contains(&voter) && !left_at.contains_key(&(range, voter)) {
+                        half.voting.insert(voter);
+                    }
                 } else {
                     half.others.insert(voter);
                     // D-142: a replica quarantined under D-130 is one the exception counts as
@@ -3938,7 +4066,7 @@ impl Report {
     }
 
     /// The lags the meta convergence bound is asked of: [`Report::meta_lags_of_live_ranges`]
-    /// less the ones #220's exception excuses ([`RightHalf::excused`]). The exception is this
+    /// less the ones #220's exception excuses ([`RightHalf::still_excused`]). The exception is this
     /// bound's alone; the majority rule means what it meant to every other check.
     // D-113: §6, #220.
     #[must_use]
@@ -3946,7 +4074,7 @@ impl Report {
         let halves = self.right_halves();
         self.meta_lags_of_live_ranges()
             .into_iter()
-            .filter(|lag| !halves.get(&lag.range).is_some_and(RightHalf::excused))
+            .filter(|lag| !halves.get(&lag.range).is_some_and(RightHalf::still_excused))
             .collect()
     }
 
@@ -3954,15 +4082,18 @@ impl Report {
     // D-113: §6, #220.
     #[must_use]
     pub fn meta_lags_excused(&self) -> Vec<MetaLag> {
-        self.meta_lags_that(RightHalf::excused)
+        self.meta_lags_that(RightHalf::still_excused)
     }
 
-    /// The lags of the live ranges that are right halves for which `reading` holds.
+    /// The lags of the live ranges that are right halves, still excused, for which `reading` holds.
     fn meta_lags_that(&self, reading: impl Fn(&RightHalf) -> bool) -> Vec<MetaLag> {
         let halves = self.right_halves();
         self.meta_lags_of_live_ranges()
             .into_iter()
-            .filter(|lag| halves.get(&lag.range).is_some_and(&reading))
+            .filter(|lag| {
+                let half = halves.get(&lag.range);
+                half.is_some_and(|half| half.still_excused() && reading(half))
+            })
             .collect()
     }
 
@@ -3996,7 +4127,7 @@ impl Report {
 
     /// The ranges that the majority rule calls live when the run is over
     /// ([`raft::Report::ranges_with_a_majority_up`]) and that nobody can lead all the same: too few
-    /// of their voters hold a replica, and a placeholder votes for nobody (check 20). Beside each
+    /// of their voters hold a replica or have a placeholder that votes (check 20). Beside each
     /// stands how many writes were called on its keys since the last heal. It is #220's wedge, which
     /// no check of a run names, so the sweep prints it.
     // D-239
@@ -4380,6 +4511,20 @@ impl Report {
     // D-239
     pub fn moves_without_an_end(&self) -> Result<Vec<moves::Unended>, String> {
         moves::unended(self).map_err(|why| format!("seed {}: {why}", self.seed))
+    }
+
+    /// What the run reached of the harder situations of SHARD.md §12 ([`reached::Reached`]), and
+    /// how the change of its range's voters stood for each split that was refused for one.
+    #[must_use]
+    pub fn reached(&self) -> (reached::Reached, Vec<reached::Phase>) {
+        let reached = reached::Reached::of(self.records());
+        let clock = |at: Instant| {
+            (self.checked.run.node_time(self.admin, at)).expect("the admins' node is the run's")
+        };
+        let refused = (self.driver.while_changing.iter())
+            .map(|(range, node, at)| reached.phase_at(*range, *node, *at, clock))
+            .collect();
+        (reached, refused)
     }
 
     /// Whether a move of this run passes only because a voter that holds no replica of the range
@@ -5330,6 +5475,30 @@ mod tests {
         );
     }
 
+    /// #220's own shape is asked again, since each of its placeholders votes, and so it is where
+    /// one of the two lost its store. Where both did, or where one did and the other had left the
+    /// range, nobody can be elected and the exception stands. A range that nobody holds elects
+    /// nobody, whoever votes.
+    // D-251
+    #[test]
+    fn the_exception_ends_where_the_placeholders_votes_make_a_majority() {
+        let with = |more: &[TraceRecord]| read(&[&wedged()[..], more].concat());
+        let half = with(&[]);
+        assert_eq!(half.voting, BTreeSet::from([1, 3]));
+        assert!(half.excused() && half.can_elect() && !half.still_excused());
+        let half = with(&[refused(30, 1)]);
+        assert_eq!(half.voting, BTreeSet::from([3]));
+        assert!(half.excused() && half.can_elect() && !half.still_excused());
+        let half = with(&[refused(30, 1), refused(31, 3)]);
+        assert_eq!((half.able.len(), half.voting.len()), (1, 0));
+        assert!(half.still_excused(), "two stores lost");
+        let half = with(&[refused(30, 1), left(31, 3, RIGHT, 9)]);
+        assert!(half.voting.is_empty() && half.still_excused(), "it left");
+        let half = with(&[refused(30, 2)]);
+        assert_eq!(half.voting, BTreeSet::from([1, 3]));
+        assert!(half.able.is_empty() && !half.can_elect(), "no replica left");
+    }
+
     /// A child of a wedged parent: its voters hold no replica of the parent, so nothing there can
     /// apply the split that would initialise them. The install exactly at the split counts, and
     /// an install below it does not.
@@ -5971,6 +6140,7 @@ mod tests {
             let half = read(&of_node_3(records));
             assert_eq!(half.able, BTreeSet::from([2]), "{what}");
             assert_eq!(half.stuck, BTreeMap::from([(1, past(60))]), "{what}");
+            assert_eq!(half.voting, BTreeSet::from([1]), "{what}: 3 lost its store");
             assert_eq!((&half.others, &half.beside_a_part), (&one, &one), "{what}");
             assert!(!half.excused_after_leaving(), "{what}: not by D-211's");
             assert_eq!(half.quarantined, none, "{what}: it holds no replica");
@@ -6612,6 +6782,45 @@ mod tests {
     /// D-135).
     // PROPOSED(D-131)
     #[test]
+    fn a_harder_move_is_drawn_behind_the_plain_one() {
+        let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+        for seed in 0..4096 {
+            let plain = Schedule::moving_plainly(seed);
+            let mut drawn = Schedule::draw(seed);
+            let Some(moved) = drawn.moves.pop() else {
+                assert_eq!(drawn, plain);
+                continue;
+            };
+            let was = plain.moves[0];
+            let numbers = |of: moves::Move| (of.key, of.from, of.to);
+            assert_eq!(numbers(moved), numbers(was));
+            let (kind, at) = match moved.kind {
+                moves::Kind::Replace => ("plain", was.at),
+                moves::Kind::Back(_) => ("back", was.at / 3),
+                moves::Kind::AfterSplit(_) => ("split", was.at / 2),
+                // The arm goes in as the other ones do, and its move fires as it begins.
+                moves::Kind::LeaderLost => {
+                    let arm = |fault: &Fault| matches!(fault, Fault::CrashFeeding { .. });
+                    let i = drawn.faults.iter().position(arm).expect("the arm");
+                    drawn.faults.remove(i);
+                    drawn.gaps.remove(i);
+                    drawn.picks.remove(i);
+                    assert!(2 * i <= drawn.faults.len());
+                    let before = drawn.faults.iter().zip(&drawn.gaps).take(i);
+                    let at = before.map(|(fault, gap)| fault.length() + *gap).sum();
+                    ("lost", at)
+                }
+            };
+            assert_eq!(moved.at, at);
+            assert_eq!(drawn, Schedule::without_moves(seed));
+            *kinds.entry(kind).or_default() += 1;
+        }
+        let all: usize = kinds.values().sum();
+        assert_eq!(kinds.len(), 4, "{kinds:?}");
+        assert!(2 * kinds["plain"] > all, "{kinds:?}");
+    }
+
+    #[test]
     fn the_shapes_are_drawn_over_the_plain_schedule_from_streams_of_their_own() {
         let mut none = 0;
         let (mut clients, mut writes, mut reads, mut stale, mut arms) = (0, 0, 0, 0, 0);
@@ -6628,9 +6837,10 @@ mod tests {
                     .iter()
                     .any(|f| matches!(f, Fault::SplitFromRestarted { .. }))
             );
-            let mut drawn = Schedule::draw(seed);
+            let mut drawn = Schedule::moving_plainly(seed);
             if drawn == plain {
                 none += 1;
+                assert_eq!(Schedule::draw(seed), plain);
                 continue;
             }
             // D-239: one move over the schedule that has none, every other draw where it fell.
@@ -7273,6 +7483,26 @@ mod tests {
             let back = office(700, 2, "leader");
             let given_up = with(vec![accepted(200, 2, &[2, 3, 4]), end, back]);
             assert_eq!(spans(&given_up), [(200, Some(500))]);
+        }
+        // A leader that gives a change up has none from there on, and takes another one later.
+        let gives_up = |range, voters: &[u64]| TraceEvent::RaftChangeGivenUp {
+            range,
+            voters: voters.to_vec(),
+            silent: 4,
+            term: 2,
+        };
+        let mut given_up = with(vec![
+            accepted(200, 2, &[2, 3, 4]),
+            record(500, 2, gives_up(ASKED, &[2, 3, 4])),
+        ]);
+        assert_eq!(spans(&given_up), [(200, Some(500))]);
+        given_up.push(accepted(700, 2, &[1, 3, 4]));
+        assert_eq!(spans(&given_up), [(200, Some(500)), (700, None)]);
+        // One of another range, or by another node, is not this leader's.
+        for (node, range) in [(2, RIGHT), (3, ASKED)] {
+            let other = record(500, node, gives_up(range, &[2, 3, 4]));
+            let goes_on = with(vec![accepted(200, 2, &[2, 3, 4]), other]);
+            assert_eq!(spans(&goes_on), [(200, None)]);
         }
         // Asked for the voters that it has, a leader accepts that and changes nothing.
         let same = with(vec![accepted(200, 2, &[1, 2, 3])]);
