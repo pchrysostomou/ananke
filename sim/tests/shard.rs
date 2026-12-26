@@ -754,6 +754,11 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         judged += s.judged;
     }
     println!("shard: {judged}");
+    // D-251: a leader counts no answer that says more than its own log holds.
+    assert_eq!(
+        judged.beyond, 0,
+        "an answer said more than its leader's log holds"
+    );
     // D-195: printed at every tier, not asserted.
     let mut unheld = raft::UnheldAnswers::default();
     let mut clients = raft::ClientStats::default();
@@ -1796,7 +1801,7 @@ struct PlaceholderGrants {
 fn placeholder_grants_judged(records: &[TraceRecord]) -> PlaceholderGrants {
     let mut found = PlaceholderGrants::default();
     // Check 20 fed every record but the grants, cloned at each grant to judge it alone.
-    let mut fold = invariants::PlaceholderGrantsNothing::default();
+    let mut fold = invariants::PlaceholderVotesOnce::default();
     let mut placeholders: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut restated: BTreeSet<(u64, u64)> = BTreeSet::new();
     // (node, range): restated before the node's refusal, and nothing since.

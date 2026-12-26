@@ -2921,10 +2921,38 @@ impl Raft {
         });
     }
 
+    /// Whether `from` says that it holds the log to `matched`, past where this leader's own log
+    /// ends. A leader only appends, and what a follower holds of its log came from it, so such an
+    /// answer is about another log: one range id was given to two ranges (`IdBlockResumed`).
+    /// Counted, it could commit an entry that the follower never had, and the leader's distance
+    /// to the follower would go below zero, which stops the node. So the leader says that it
+    /// came and leaves all of it out.
+    // D-251: a leader counts no answer that says more than its own log holds.
+    fn beyond_the_log(&mut self, from: ServerId, matched: Index) -> bool {
+        let last = self.last_index();
+        if matched <= last {
+            return false;
+        }
+        self.trace(TraceEvent::RaftAnswerBeyondLog {
+            server: self.id.0,
+            range: self.config.range,
+            term: self.term,
+            follower: from.0,
+            matched,
+            last,
+        });
+        true
+    }
+
     /// The snapshot task streamed a snapshot to `to`, which runs on it now: its
     /// match is at least the snapshot's last index.
     fn on_snapshot_installed(&mut self, to: ServerId, index: Index, incarnation: u64) {
         if self.role != Role::Leader {
+            return;
+        }
+        // The stream is over, and nothing else of its answer counts (D-251).
+        if self.beyond_the_log(to, index) {
+            self.on_snapshot_failed(to, false);
             return;
         }
         // The install may have built a new store, a re-seed's: what was known of
@@ -4146,6 +4174,10 @@ impl Raft {
             reseeded,
             now,
         } = ack;
+        // D-251
+        if success && self.beyond_the_log(from, match_index) {
+            return;
+        }
         // An answer from a store other than the one recorded: what was known of
         // the follower's log is forgotten first, and the answer then processed
         // as usual — a rejection's hint is where the rebuilt log ends, and the

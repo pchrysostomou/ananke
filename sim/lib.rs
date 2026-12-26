@@ -192,7 +192,7 @@ pub fn node_as_found(node: NodeVariants) -> NodeVariants {
 /// sweeps' schedules, for the tests whose seeds or rates were found before them
 /// ([`ranges_as_found`]). A decision that moves schedules, and whose old behaviour is a variant
 /// of the range layer, adds that variant here. This is the one place.
-// D-209, D-210, D-211, D-214, D-223
+// D-209, D-210, D-211, D-214, D-223, D-251
 pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     // D-210
     RangeVariant::AppliedCopyDropped,
@@ -210,6 +210,8 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     // D-249
     RangeVariant::ClientTakesAnyRefusal,
     RangeVariant::SpanBeforeRecord,
+    // D-251
+    RangeVariant::PlaceholderNeverVotes,
 ];
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on

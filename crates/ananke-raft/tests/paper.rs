@@ -730,6 +730,74 @@ fn stale_requests_do_not_reset_the_election_timer() {
     }
 }
 
+/// A leader counts no answer that says more than its own log holds. Such an answer is about
+/// another log: a leader only appends, and its followers have the log from it. It comes where one
+/// range id was given to two ranges, as a follower's answer or as the end of a snapshot's stream.
+/// Nothing of it counts: no entry commits by it, and the leader goes on. Counted, it committed
+/// here what no other server had, and the leader's next tick took the follower's match from
+/// its own last index and went below zero.
+// D-251: a leader counts no answer that says more than its own log holds.
+#[test]
+fn a_leader_counts_no_answer_that_says_more_than_its_own_log_holds() {
+    for stream in [false, true] {
+        let members = vec![s(1), s(2), s(3)];
+        let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+        cluster.elect(s(1));
+        let (term, committed) = (cluster.term(s(1)), cluster.commit(s(1)));
+        cluster.step(
+            s(1),
+            Input::Propose(Bytes::from_static(b"not on a majority")),
+        );
+        let last = committed + 1;
+        let beyond = if stream {
+            Input::SnapshotInstalled {
+                to: s(2),
+                index: last + 31,
+                incarnation: 0,
+            }
+        } else {
+            Input::Message {
+                now: 0,
+                from: s(2),
+                message: Message::AppendEntriesResponse {
+                    term,
+                    success: true,
+                    prev_index: last,
+                    match_index: last + 31,
+                    hint: 0,
+                    echo: 0,
+                    local: 0,
+                    incarnation: 0,
+                    refused: false,
+                    reseeded: false,
+                },
+            }
+        };
+        cluster.step(s(1), beyond);
+        assert_eq!(
+            cluster.commit(s(1)),
+            committed,
+            "stream {stream}: nothing commits by it"
+        );
+        cluster.step(s(1), Input::Tick);
+        assert_eq!(cluster.role(s(1)), Role::Leader, "stream {stream}");
+        let said = TraceEvent::RaftAnswerBeyondLog {
+            server: 1,
+            range: SINGLE_GROUP,
+            term,
+            follower: 2,
+            matched: last + 31,
+            last,
+        };
+        let times = cluster
+            .events
+            .iter()
+            .filter(|event| **event == said)
+            .count();
+        assert_eq!(times, 1, "stream {stream}: {:?}", cluster.events);
+    }
+}
+
 /// moirae rule 1 and rule 6: a higher term makes a follower of a leader, and a stale
 /// response changes nothing.
 #[test]

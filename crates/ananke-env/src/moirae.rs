@@ -59,6 +59,8 @@
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
 //! | `RaftChangeGivenUp`                      | `log` `ananke.raft.change-given-up`           |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
+//! | `RangePromised`                         | `log` `ananke.range.promised`                 |
+//! | `RaftAnswerBeyondLog`                   | `log` `ananke.raft.answer-beyond-log`         |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
@@ -1535,6 +1537,25 @@ fn convert(
                 ("matched", int(*matched)),
             ])),
         ),
+        // D-251
+        TraceEvent::RaftAnswerBeyondLog {
+            server,
+            range,
+            term,
+            follower,
+            matched,
+            last,
+        } => log(
+            "ananke.raft.answer-beyond-log",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("follower", int(*follower)),
+                ("matched", int(*matched)),
+                ("last", int(*last)),
+            ])),
+        ),
         TraceEvent::RaftLearnerRound {
             range,
             learner,
@@ -1685,6 +1706,12 @@ fn convert(
             "ananke.range.replica-created",
             Some(Json::obj(vec![("range", int(*range))])),
         ),
+        // D-251
+        TraceEvent::RangePromised { range, term, vote } => {
+            let mut fields = vec![("range", int(*range)), ("term", int(*term))];
+            fields.extend(vote.map(|vote| ("vote", int(vote))));
+            log("ananke.range.promised", Some(Json::obj(fields)))
+        }
         // D-180
         TraceEvent::PlaceholderRefusalReturned {
             server,
