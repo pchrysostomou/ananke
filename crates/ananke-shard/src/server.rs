@@ -36,7 +36,7 @@
 //! scenarios that run this node, with the reason, rather than left to be discovered
 //! (CLAUDE.md's rule for a pinned situation's absence).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::ops::Range as KeyRange;
@@ -84,7 +84,7 @@ use crate::node::{
     Applier, ApplyJob, ApplyWork, Boxed, BoxedPersist, CoreWork, Host, Node,
     NodeConfig as TaskConfig, apply,
 };
-use crate::once;
+use crate::once::{self, Places};
 use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
@@ -478,8 +478,9 @@ struct Replica {
     /// exception is a refill or a meta update whose entry has applied, which is proposed
     /// again and takes the new entry's place here ([`asked_until_answered`]; D-210).
     /// A write's record is read before the span, and also when its entry has left the log
-    /// ([`once::may_stand`]; #327). It goes with the replica to [`ServerHost::left_records`] when
-    /// the node gives the range up. A restart loses it.
+    /// ([`once::may_stand`]; #327). A write that was proposed twice has both places here, as long as
+    /// the first can still commit ([`once::Places`]). The record goes with the replica to
+    /// [`ServerHost::left_records`] when the node gives the range up. A restart loses it.
     // D-249
     proposed: Proposed,
     /// Reads waiting on the core, by the id handed to it.
@@ -585,13 +586,45 @@ impl Replica {
 /// How many proposals a replica remembers against duplicates (the server's figure).
 const PROPOSED_REMEMBERED: usize = 4096;
 
-/// How many ranges' records a node keeps after it gave the ranges up. Range ids only grow, so the
-/// oldest range's record goes first.
+/// How many ranges' records a node keeps after it gave the ranges up.
 // D-249
 const RECORDS_KEPT: usize = 64;
 
 /// A replica's record of the requests that it proposed: [`Replica::proposed`].
-type Proposed = BTreeMap<(u64, u64), (Index, Term)>;
+type Proposed = BTreeMap<(u64, u64), Places>;
+
+/// The records of the last [`RECORDS_KEPT`] ranges that a node gave up, in the order in which it
+/// gave them up. By range id would be wrong: the left half of a split keeps its id, so a range that
+/// was given up just now can have the lowest id of all.
+// D-249
+#[derive(Default)]
+struct LeftRecords(VecDeque<(RangeId, Proposed)>);
+
+impl LeftRecords {
+    /// Keeps `record` for `range`, given up now, and drops what was given up first.
+    fn keep(&mut self, range: RangeId, record: Proposed) {
+        let mut all = self.take(range);
+        all.extend(record);
+        self.0.push_back((range, all));
+        while self.0.len() > RECORDS_KEPT {
+            self.0.pop_front();
+        }
+    }
+
+    /// Whether a replica of `range` that the node gave up had proposed the write `(client, seq)`.
+    fn has(&self, range: RangeId, write: (u64, u64)) -> bool {
+        self.0
+            .iter()
+            .any(|(left, record)| *left == range && record.contains_key(&write))
+    }
+
+    /// The record of `range`, for a new replica of it.
+    fn take(&mut self, range: RangeId) -> Proposed {
+        let at = self.0.iter().position(|(left, _)| *left == range);
+        at.and_then(|at| self.0.remove(at))
+            .map_or_else(Proposed::new, |(_, record)| record)
+    }
+}
 
 /// How many reads one replica may have registered and not yet answered or refused.
 ///
@@ -845,7 +878,7 @@ pub struct ServerHost<E: Environment> {
     /// The records of the replicas that this node gave up, by range: what each had proposed
     /// ([`Replica::proposed`]). In memory only, as the record itself.
     // D-249
-    left_records: Mutex<BTreeMap<RangeId, Proposed>>,
+    left_records: Mutex<LeftRecords>,
     jobs: Queue<ApplyJob>,
     /// The answers the `raft` task owes clients, sent by the node's `answers` task.
     ///
@@ -1143,9 +1176,7 @@ impl<E: Environment> ServerHost<E> {
     // D-249: a copy of a write that an earlier replica here proposed gets no answer.
     fn refuse_unheld(&self, range: RangeId, to: SocketAddr, request: &Request) {
         if once::is_write(&request.command)
-            && lock(&self.left_records)
-                .get(&range)
-                .is_some_and(|left| left.contains_key(&(request.client, request.seq)))
+            && lock(&self.left_records).has(range, (request.client, request.seq))
         {
             return;
         }
@@ -1212,23 +1243,24 @@ impl<E: Environment> ServerHost<E> {
 
     /// Keeps the record of a replica that this node gives up, for the copies of its writes that
     /// still come: [`Self::refuse_unheld`] reads it, and a later replica of the range takes it back.
-    /// What the replica's log shows to be gone is left out. A node keeps the records of the last
-    /// [`RECORDS_KEPT`] ranges that it gave up.
+    ///
+    /// Only a write that is gone for good is left out ([`once::is_gone`]). The replica may not have
+    /// applied a split, so its log says nothing for certain above its commit. It can be behind and
+    /// not have come to the write yet. Or another leader's entry has the write's place in it, and a
+    /// server that still has the write's own entry leads later and commits it. That can happen while
+    /// the range is being moved, which is also when a node gives it up.
     // D-249
     fn keep_record(&self, range: RangeId, core: &Raft, replica: &mut Replica) {
         if self.range_variants.contains(RangeVariant::SpanBeforeRecord) {
             return;
         }
+        let (first, commit) = (core.first_index(), core.commit());
+        let gone =
+            |place: (Index, Term)| once::is_gone(place, core.term_at(place.0), first, commit);
         let mut record = std::mem::take(&mut replica.proposed);
-        record
-            .retain(|_, place| once::may_stand(*place, core.term_at(place.0), core.first_index()));
-        if record.is_empty() {
-            return;
-        }
-        let mut left = lock(&self.left_records);
-        left.insert(range, record);
-        while left.len() > RECORDS_KEPT {
-            left.pop_first();
+        record.retain(|_, places| places.forget(gone));
+        if !record.is_empty() {
+            lock(&self.left_records).keep(range, record);
         }
     }
 
@@ -1640,7 +1672,7 @@ impl<E: Environment> ServerHost<E> {
         // The range is back: what an earlier replica of it proposed here is its record again.
         // D-249
         let mut replica = Replica::new();
-        replica.proposed = lock(&self.left_records).remove(&range).unwrap_or_default();
+        replica.proposed = lock(&self.left_records).take(range);
         lock(&self.replicas).insert(range, Arc::new(Mutex::new(replica)));
         // Q13, D-057: the replica draws its election timeout from its own range's
         // stream, as every core of the node does.
@@ -2076,8 +2108,8 @@ impl<E: Environment> Host for ServerHost<E> {
         // D-249
         if once::is_write(&request.command)
             && !self.range_variants.contains(RangeVariant::SpanBeforeRecord)
-            && let Some(&place) = lock(&replica).proposed.get(&(request.client, request.seq))
-            && once::may_stand(place, core.term_at(place.0), core.first_index())
+            && let Some(places) = lock(&replica).proposed.get(&(request.client, request.seq))
+            && places.any(|place| once::may_stand(place, core.term_at(place.0), core.first_index()))
         {
             return None;
         }
@@ -2253,7 +2285,8 @@ impl<E: Environment> Host for ServerHost<E> {
             // D-155: §5's "plain and committed" is asked here, through `changing()`, so a
             // split is refused while `C_new` is appended and uncommitted.
             Command::Split { key, .. } => {
-                if let Some(&(index, term)) = state.proposed.get(&(request.client, request.seq))
+                let own = state.proposed.get(&(request.client, request.seq));
+                if let Some((index, term)) = own.map(Places::last)
                     && core.term_at(index) == Some(term)
                 {
                     return None;
@@ -2335,7 +2368,8 @@ impl<E: Environment> Host for ServerHost<E> {
                 ))
             }
             _ => {
-                if let Some(&(index, term)) = state.proposed.get(&(request.client, request.seq))
+                let own = state.proposed.get(&(request.client, request.seq));
+                if let Some((index, term)) = own.map(Places::last)
                     && core.term_at(index) == Some(term)
                 {
                     // A copy of a request whose entry is in the log: it is answered
@@ -2579,10 +2613,17 @@ impl<E: Environment> Host for ServerHost<E> {
                         seq,
                     },
                 );
-                state.proposed.insert((client, seq), (index, term));
+                let place = (index, term);
+                state
+                    .proposed
+                    .entry((client, seq))
+                    .and_modify(|places| places.again(place, core.commit()))
+                    .or_insert(Places::of(place));
                 if state.proposed.len() > PROPOSED_REMEMBERED {
                     let keep_from = index.saturating_sub(PROPOSED_REMEMBERED as Index / 2);
-                    state.proposed.retain(|_, (i, _)| *i >= keep_from);
+                    state
+                        .proposed
+                        .retain(|_, places| places.last().0 >= keep_from);
                 }
             }
         }

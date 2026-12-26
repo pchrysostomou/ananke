@@ -11,9 +11,9 @@
 //! moment, any number of times, or never. So a state holds the messages ever sent, and a loss is
 //! the state where nothing comes of one.
 //!
-//! **What decides.** The server asks [`may_stand`] and the client asks [`counts`] and
-//! [`Sends::all_went_to`], the functions that the code calls. [`Rules`] takes each of them out and
-//! puts in what was there before.
+//! **What decides.** The server asks [`may_stand`] and, when it gives the range up, [`is_gone`]. The
+//! client asks [`counts`] and [`Sends::all_went_to`]. These are the functions that the code calls.
+//! [`Rules`] takes each rule out and puts in what was there before.
 //!
 //! **What is asked.** In every state, that the write has not taken effect twice, and that a client
 //! that was told "done" has its write in the range. A state with a harm is not followed further.
@@ -21,13 +21,16 @@
 //! **What bounds it.** The [`Budget`]: three sends, two elections, a log of four entries, and at
 //! most one each of a compaction, a range given up and a restart. The tests take these troubles in
 //! turn. Searches with a larger limit have run two elections, a compaction and a range given up
-//! together (18,959,811 states), three elections (9,011,835), four sends with two elections
+//! together (20,196,389 states), three elections (9,011,835), four sends with two elections
 //! (2,489,860), and another client's write with two (28,919,634), with the same verdict. Not in it:
-//! time, a merge, a second split, and a record trimmed for its size.
+//! time, a merge, a second split, and a record trimmed for its size. Its three voters never change, a
+//! range that was given up does not come back, and no snapshot replaces a log. Here an entry that
+//! another one has replaced never commits, so the model says nothing of [`Places`]. The host's tests
+//! have the orders in which such an entry comes back.
 //!
 //! **What waits for the night.** A debug build takes about 10 µs for a state. So a change runs the
-//! searches that together have 1.8 million states, and a tier of a thousand seeds or more runs all
-//! of them, 12.1 million ([`at_night`]). Every test asks its question at both. Each says what it
+//! searches that together have 1.9 million states, and a tier of a thousand seeds or more runs all
+//! of them, 12.2 million ([`at_night`]). Every test asks its question at both. Each says what it
 //! leaves to the night.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -136,6 +139,18 @@ impl Node {
                 (Index::from(index), Term::from(term)),
                 self.term_at(index),
                 Index::from(self.snap) + 1,
+            )
+        })
+    }
+
+    /// Whether its write is gone for good, for all that it knows. What it has applied is committed.
+    fn is_gone(&self) -> bool {
+        self.record.is_some_and(|(index, term)| {
+            is_gone(
+                (Index::from(index), Term::from(term)),
+                self.term_at(index),
+                Index::from(self.snap) + 1,
+                Index::from(self.applied),
             )
         })
     }
@@ -602,7 +617,7 @@ impl State {
                     return None;
                 }
                 // The record that a node keeps of a range that it gave up (`keep_record`).
-                node.record = node.record.filter(|_| node.stands());
+                node.record = node.record.filter(|_| !node.is_gone());
                 node.gone = true;
                 node.owes = None;
             }
