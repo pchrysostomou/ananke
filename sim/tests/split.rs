@@ -2737,12 +2737,54 @@ fn votes_by_its_restatement(run: &Restated, order: &Order) -> Result<(), String>
     ))
 }
 
+/// Whether what the meta range named of either half before node 4 applied the split waited in
+/// check 16 until node 4 said how it came by that half, and agreed with it then. Node 3 leads the
+/// right half before that where node 4's placeholder votes for it, and tells the meta range so.
+/// How many descriptors of the right half waited.
+// D-NNN
+fn both_halves_wait(run: &Restated, order: &Order, of_p: usize) -> Result<usize, String> {
+    let (seed, records) = (run.seed, &run.records[..]);
+    let created = records.iter().position(|record| {
+        matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == order.right)
+    });
+    let created = created.ok_or_else(|| format!("seed {seed}: node 4 made no right half"))?;
+    let named = records[..order.traced]
+        .iter()
+        .flat_map(|record| match &record.event {
+            TraceEvent::MetaApplied { descriptors, .. } => &descriptors[..],
+            _ => &[],
+        });
+    let of_right = named.filter(|of| of.range == order.right).count();
+    let mut checker = invariants::folded(&records[..order.traced]);
+    let before = (checker.meta().waiting(), checker.meta().agreed());
+    checker.extend(&records[order.traced..=created]);
+    let after = (checker.meta().waiting(), checker.meta().agreed());
+    let all = of_p + of_right;
+    if created < order.traced || before != (all, 0) || after != (0, all) {
+        return Err(format!(
+            "seed {seed}: the meta range named P {of_p} times and the right half {of_right} times \
+             before node 4's apply, and check 16 stood at {before:?} then and at {after:?} after it"
+        ));
+    }
+    Ok(of_right)
+}
+
 /// Whether check 16 lets what the meta range names of P wait for the first apply of the split
 /// that a node traces, and no longer, and lets it wait for node 3's statement alone: with that
 /// out of the trace it fails at the record where the meta range names P. How many it let wait.
+///
+/// What the meta range names of the right half is no part of this, so it is taken out of the
+/// records first. [`both_halves_wait`] asks for it.
 // D-192
+// D-NNN: the right half can have a leader before the split is traced.
 fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, String> {
-    let (seed, records) = (run.seed, &run.records[..]);
+    let mut of_p = run.records.clone();
+    for record in &mut of_p {
+        if let TraceEvent::MetaApplied { descriptors, .. } = &mut record.event {
+            descriptors.retain(|of| of.range != order.right);
+        }
+    }
+    let (seed, records) = (run.seed, &of_p[..]);
     let split = |record: &TraceRecord| {
         matches!(record.event, TraceEvent::RangeDescriptor { range: split::PARENT, generation, .. }
             if generation == order.generation)
@@ -2824,18 +2866,27 @@ fn a_joiners_placeholder_comes_first(run: &Restated, order: &Order) -> Result<bo
 #[test]
 fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range() {
     let count = seeds();
-    let outcomes = sweep(count, |seed| -> Result<(usize, bool), String> {
+    let outcomes = sweep(count, |seed| -> Result<(usize, bool, usize), String> {
         let run = crash_before_the_trace(seed);
         run.check()?;
         let order = run.order()?;
         votes_by_its_restatement(&run, &order)?;
         let first = a_joiners_placeholder_comes_first(&run, &order)?;
-        Ok((waits_for_the_first_apply(&run, &order)?, first))
+        let of_p = waits_for_the_first_apply(&run, &order)?;
+        Ok((of_p, first, both_halves_wait(&run, &order, of_p)?))
     });
     let outcomes = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
     let outcomes = outcomes.unwrap_or_else(|why| panic!("{why}"));
-    let waited = || outcomes.iter().map(|(waited, _)| *waited);
-    let first = outcomes.iter().filter(|(_, first)| *first).count();
+    let waited = || outcomes.iter().map(|(waited, _, _)| *waited);
+    let first = outcomes.iter().filter(|(_, first, _)| *first).count();
+    println!(
+        "a restated split: the meta range named the right half before its first trace on {} of \
+         the seeds",
+        outcomes
+            .iter()
+            .filter(|(_, _, of_right)| *of_right > 0)
+            .count()
+    );
     println!(
         "a restated split: {count} seeds; the meta range named the left half before its first \
          trace {} times, {} of the seeds more than once; on {first} the node that joined made the \
