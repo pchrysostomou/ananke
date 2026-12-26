@@ -254,8 +254,10 @@ fn an_abandoned_move_takes_up_its_slot_until_its_leader_has_spoken() {
         ..Round::new(now)
     };
     assert_eq!(nobody(LIMIT - 1).heard(&mut moves), (MOVING, vec![]));
+    assert_eq!(moves.open().count(), 1);
     let given_up = (MOVING, ended(RebalancePhase::Abandoned));
     assert_eq!(nobody(LIMIT).heard(&mut moves), given_up);
+    assert_eq!(moves.open().count(), 0, "it has been named");
     for now in [3_000, 9_000] {
         assert_eq!(nobody(now).heard(&mut moves), (MOVING, vec![]));
         assert_eq!(changing(now + 100).heard(&mut moves), (MOVING, vec![]));

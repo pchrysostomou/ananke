@@ -350,15 +350,24 @@ impl<E: Environment> Rebalancer<E> {
     }
 
     /// The term of the office that the node has now. Traces the end of the one it had and the
-    /// beginning of the one it has, where they differ, and forgets what it knew in the old one.
+    /// beginning of the one it has, where they differ, and forgets what it knew in the old one. The
+    /// moves that it still waited for there are given up aloud.
     fn in_office(&mut self) -> Option<Term> {
         let held = self.office.held();
         let had = self.memory.as_ref().map(|memory| memory.term);
         if held != had {
-            if let Some(term) = had {
-                self.memory = None;
-                self.env
-                    .trace(TraceEvent::RebalancerOffice { term, began: false });
+            // How a move ends is no longer this office's to learn, so the task stops waiting for each
+            // that is open and says so, as it does of one that takes too long. The change may go on.
+            // Whoever has the next office hears of it from the range's leader.
+            // PROPOSED(D-NNN)
+            if let Some(ended) = self.memory.take() {
+                for (range, from, to) in ended.moves.open() {
+                    self.said(range, from, to, RebalancePhase::Abandoned);
+                }
+                self.env.trace(TraceEvent::RebalancerOffice {
+                    term: ended.term,
+                    began: false,
+                });
             }
             if let Some(term) = held {
                 self.memory = Some(Memory {
@@ -668,6 +677,9 @@ impl<E: Environment> Rebalancer<E> {
 mod tests {
     use std::collections::BTreeSet;
 
+    use ananke_env::RangeState;
+    use ananke_env::sim::{Sim, SimConfig};
+
     use super::*;
     use crate::rebalance::RangeView;
     use crate::summary::ReplicaSummary;
@@ -709,6 +721,75 @@ mod tests {
         let (mut view, answers) = seen(term, handing_over);
         memory.settle(&mut view, &answers, at(now), LIMIT);
         view.ranges[&RANGE].pending
+    }
+
+    /// A node that loses range 0 with a move open says that it gives the move up, and then that its
+    /// office has ended, also where it leads again at once in a later term. The next office knows
+    /// nothing of the move and does not name it.
+    #[test]
+    fn an_office_that_ends_gives_up_aloud_the_moves_that_are_open() {
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("rebalancer", async move {
+            let listen = SocketAddr::from(([10, 0, 0, 1], 7_000));
+            let office = Office::default();
+            let mut task = Rebalancer {
+                env: env.clone(),
+                id: ServerId(1),
+                sock: Arc::new(env.net().bind(listen).await.expect("a socket")),
+                stores: Arc::default(),
+                descriptors: Arc::default(),
+                office: office.clone(),
+                answers: Queue::new(),
+                config: RebalanceConfig::default(),
+                timeout: LIMIT,
+                settings: Settings::default(),
+                never_retried: false,
+                seq: 0,
+                memory: None,
+            };
+            office.set(Some(3));
+            assert_eq!(task.in_office(), Some(3));
+            let described = RangeDescriptor {
+                range: RANGE,
+                start: Bytes::from_static(b"a"),
+                end: Bytes::from_static(b"b"),
+                generation: 1,
+                voters: [1, 2, 3].map(ServerId).to_vec(),
+                state: RangeState::Live,
+            };
+            let memory = task.memory.as_mut().expect("an office");
+            let now = env.clock().now();
+            memory.moves.ask(&described, ServerId(2), ServerId(4), now);
+            for term in [Some(4), None] {
+                office.set(term);
+                assert_eq!(task.in_office(), term);
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        let said: Vec<String> = sim
+            .trace()
+            .into_iter()
+            .filter_map(|record| match record.event {
+                TraceEvent::RebalancerOffice { term, began } => Some(format!("{term} {began}")),
+                TraceEvent::RebalanceMove {
+                    range,
+                    from,
+                    to,
+                    phase,
+                } => Some(format!("{range} from {from} to {to} {phase:?}")),
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            "3 true",
+            "2 from 2 to 4 Abandoned",
+            "3 false",
+            "4 true",
+            "4 false",
+        ];
+        assert_eq!(said, expected);
     }
 
     /// A hand-over that this task asked for is under way for its limit, then its range is left

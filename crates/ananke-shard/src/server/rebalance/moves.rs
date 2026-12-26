@@ -13,6 +13,8 @@
 //!   range. This says only that the task stopped waiting. The change can still be in flight, so the
 //!   range goes on taking up one of the slots until its leader has said that none is. Then the range
 //!   is left alone for [`PASSED_OVER`] rounds, and after them the policy chooses anew.
+//! - A move that is open as the task's office ends is abandoned with it. The next rebalancer finds
+//!   the change in flight in the leader's answer, or finds none, and the policy chooses anew.
 //!
 //! Meta hears of a move after the range's own replicas. So the task keeps the descriptor that a
 //! leader gave it for as long as meta's record is behind it.
@@ -103,6 +105,14 @@ impl Moves {
             stands: Stands::Open,
         };
         self.asked.insert(described.range, moved);
+    }
+
+    /// The moves that the task still waits for: the range, the node that its replica leaves and the
+    /// one that it goes to. One that it gave up is not among them, since it has said so.
+    pub(super) fn open(&self) -> impl Iterator<Item = (RangeId, ServerId, ServerId)> + '_ {
+        let open = self.asked.iter();
+        open.filter(|(_, moved)| moved.stands == Stands::Open)
+            .map(|(range, moved)| (*range, moved.from, moved.to))
     }
 
     /// The ranges whose descriptor the task has to ask for now, each with the generation that the

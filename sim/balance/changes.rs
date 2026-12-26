@@ -118,9 +118,7 @@ impl Changes {
                 term,
                 ..
             } if !self.is_joint(*range, *server) => {
-                if self.ends(*range, |open| open.term < *term) {
-                    self.lost += 1;
-                }
+                self.lost += usize::from(self.ends(*range, |open| open.term < *term));
             }
             _ => {}
         }
@@ -143,7 +141,10 @@ impl Changes {
     /// The first range of which that is not so.
     pub fn verdict(&self) -> Result<(), String> {
         if let Some((range, open)) = self.open.first_key_value() {
-            return Err(format!("range {range}: a change is not over: {open:?}"));
+            let Taken { by, at, voters, .. } = open;
+            return Err(format!(
+                "range {range}: a change is not over: node {by} took it for {voters:?} at {at:?}"
+            ));
         }
         let between = |(range, (server, _)): &(&u64, &(u64, u64))| self.is_joint(**range, *server);
         match self.leaders.iter().find(between) {
