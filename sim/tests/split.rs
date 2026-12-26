@@ -39,11 +39,19 @@
 //! the split and one with the new routes are served by both. Under
 //! `SplitNotAtomicWithDescriptor` (D-181) it comes back with P as it was before the split, and a
 //! write that the old route takes is lost.
+//!
+//! `sim/split/restated.rs`, at every tier (D-232): P's leader crashes with the split on its disk
+//! and before it has traced it, with both followers down. On every seed it comes back, votes in
+//! the right half and tells the meta range of the left one, and checks 20 and 16 take that for
+//! what it is.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
 // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
 // D-179: shape (iii).
 // D-181: shape (iii) under `SplitNotAtomicWithDescriptor`.
+// D-232: a leader that comes back with a split no node has traced.
+
+use std::collections::BTreeSet;
 
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
@@ -54,6 +62,7 @@ use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
+use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
     lin, r#move, raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace,
 };
@@ -2396,6 +2405,105 @@ fn a_follower_proposes_the_late_copy_of_a_write_its_leader_applied_until_session
     verdict(&verdicts).unwrap_or_else(|why| panic!("T7: {why}"));
 }
 
+/// Runs `split::twice::run` about `refuser` on every seed, with the rules of `once` and with
+/// `without`, the behaviour before them.
+///
+/// With the rules the copy reaches the refuser after the split, the write has one effect and one
+/// number, and its client hears nothing, since the one answer was lost: it ends as unknown. Without
+/// them the client writes again in the right half, over the second client's value, and no order of
+/// one write explains what that client reads.
+// D-NNN
+fn the_late_copy_after_a_split(
+    refuser: split::twice::Refuser,
+    without: RangeVariant,
+    heard: impl Fn(&split::UnheldClient) -> bool + Sync,
+) {
+    let run = |seed, set| {
+        let report = split::twice::run(seed, (set, NodeVariants::correct()), refuser);
+        report.built().and_then(|()| {
+            if !report.copied {
+                return Err(format!("seed {seed}: no copy came after the split"));
+            }
+            Ok(report)
+        })
+    };
+    let with = |seed| {
+        let report: split::UnheldClient = run(seed, RangeVariants::correct())?;
+        let write = report.operation(split::UNHELD_WRITER);
+        let numbers: BTreeSet<u64> = write.sends.iter().map(|send| send.3).collect();
+        let judged = report.check().and_then(|()| report.linearizable());
+        if judged.is_err()
+            || write.took_effect != 1
+            || write.returned_after.is_some()
+            || numbers != BTreeSet::from([0])
+            || !heard(&report)
+        {
+            write_trace(&format!("split-twice-{refuser:?}-{seed}"), &report.jsonl());
+            return Err(format!(
+                "seed {seed}, {refuser:?}: {judged:?}; {write:?}; {:?}",
+                report.stats[0]
+            ));
+        }
+        Ok(())
+    };
+    let before = |seed| {
+        let report: split::UnheldClient = run(seed, RangeVariants::of(&[without]))?;
+        let write = report.operation(split::UNHELD_WRITER);
+        if report.linearizable().is_ok() || write.took_effect != 2 {
+            write_trace(
+                &format!("split-twice-{refuser:?}-before-{seed}"),
+                &report.jsonl(),
+            );
+            return Err(format!(
+                "seed {seed}, {refuser:?}: {without:?} is not found out; {write:?}; {:?}",
+                report.stats[0]
+            ));
+        }
+        Ok(())
+    };
+    let verdicts: Vec<Result<(), String>> =
+        sweep(seeds(), |seed| with(seed).and_then(|()| before(seed)));
+    verdict(&verdicts).unwrap_or_else(|why| panic!("{refuser:?}: {why}"));
+}
+
+/// **The server that proposed a write refuses no copy of it after a split** (`once::may_stand`;
+/// #327): the copy meets silence. `SpanBeforeRecord`, the server before that, refuses it.
+// D-NNN
+#[test]
+fn a_late_copy_at_the_proposer_after_a_split_writes_once() {
+    the_late_copy_after_a_split(
+        split::twice::Refuser::Proposer,
+        RangeVariant::SpanBeforeRecord,
+        |report| report.stats[0].mismatched == 0,
+    );
+}
+
+/// **A refusal from a server that the last send did not go to is no answer** (`once::counts`;
+/// #327): the client drops the follower's. `ClientTakesAnyRefusal`, the client before that, does
+/// not.
+// D-NNN
+#[test]
+fn a_late_copy_at_a_follower_after_a_split_writes_once() {
+    the_late_copy_after_a_split(
+        split::twice::Refuser::Follower,
+        RangeVariant::ClientTakesAnyRefusal,
+        |report| report.stats[0].mismatched == 0 && report.stats[0].unattributed > 0,
+    );
+}
+
+/// **A write is not sent under a new number while an earlier send is open**
+/// (`once::Sends::all_went_to`; #327): its last target refuses it, the follower that it went to
+/// first has done it, and the client ends it as unknown. `ClientTakesAnyRefusal` writes again.
+// D-NNN
+#[test]
+fn a_late_send_after_a_split_with_an_earlier_one_open_writes_once() {
+    the_late_copy_after_a_split(
+        split::twice::Refuser::LastTarget,
+        RangeVariant::ClientTakesAnyRefusal,
+        |report| report.stats[0].refused_with_a_send_open == 1,
+    );
+}
+
 /// The `RangeUnheldAnswered` node `node` traced for `client`'s process under `range`.
 fn unheld_answers(report: &split::UnheldClient, node: u64, client: u64, range: u64) -> usize {
     report
@@ -2661,6 +2769,100 @@ fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
         windows.iter().map(|window| window.1).max(),
         windows.iter().map(|window| window.0).max(),
         windows.iter().filter(|window| window.2).count()
+    );
+}
+
+/// Whether check 20 holds node 3's vote in the right half by its restatement and by nothing else:
+/// with every `RangesRestated` out of the trace the vote is one of a node that holds no replica.
+fn votes_by_its_restatement(run: &Restated, order: &Order) -> Result<(), String> {
+    let mut unstated = invariants::PlaceholderGrantsNothing::default();
+    for record in &run.records {
+        if !matches!(record.event, TraceEvent::RangesRestated { .. }) {
+            unstated.push(record);
+        }
+    }
+    let said = unstated.verdict().err().unwrap_or_default();
+    let vote = format!("node {} granted range {}'s", restated::LEADER, order.right);
+    if said.contains(&vote) && said.contains("from a node that holds no replica of it") {
+        return Ok(());
+    }
+    let seed = run.seed;
+    Err(format!(
+        "seed {seed}: check 20 without a restatement says {said:?}"
+    ))
+}
+
+/// Whether check 16 lets what the meta range names of P wait for the first apply of the split
+/// that a node traces, and no longer, and lets it wait for node 3's statement alone: with that
+/// out of the trace it fails at the record where the meta range names P. How many it let wait.
+// D-192
+fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, String> {
+    let (seed, records) = (run.seed, &run.records[..]);
+    let split = |record: &TraceRecord| {
+        matches!(record.event, TraceEvent::RangeDescriptor { range: split::PARENT, generation, .. }
+            if generation == order.generation)
+    };
+    let landed = records[order.traced..].iter().position(split);
+    let landed = order.traced + landed.ok_or_else(|| format!("seed {seed}: P was not split"))?;
+    let mut checker = invariants::folded(&records[..=order.named]);
+    let mut counts = vec![(checker.meta().waiting(), checker.meta().agreed())];
+    checker.extend(&records[order.named + 1..landed]);
+    counts.push((checker.meta().waiting(), checker.meta().agreed()));
+    checker.extend(&records[landed..=landed]);
+    counts.push((checker.meta().waiting(), checker.meta().agreed()));
+    let waited = checker.meta().waited();
+    if waited == 0 || counts != [(1, 0), (waited, 0), (0, waited)] {
+        return Err(format!(
+            "seed {seed}: check 16 let {waited} descriptors wait, and stood at {counts:?} where the \
+             meta range named P, before the first apply of the split, and after it"
+        ));
+    }
+    let mut unstated = invariants::folded(&records[..order.crashed]);
+    for record in &records[order.crashed..=order.named] {
+        if !split(record) {
+            unstated.push(record);
+        }
+    }
+    let said = unstated.verdict_of(Fold::MetaNeverGoesBack);
+    let said = said.err().unwrap_or_default();
+    let names = format!(
+        "names range {} at generation {}",
+        split::PARENT,
+        order.generation
+    );
+    if said.contains(&names) && said.contains("which check 7 had not traced before it") {
+        return Ok(waited);
+    }
+    Err(format!(
+        "seed {seed}: check 16 without node 3's statement says {said:?}"
+    ))
+}
+
+/// P's leader crashes once the split is on its disk and before it has traced it, with both
+/// followers down (`sim/split/restated.rs`). On every seed it says at its next start that it
+/// holds both halves, before any node has traced the split; the meta range applies what it says of
+/// P before that too; and it votes in the right half, though it never traced how it came by it.
+/// Every check passes to the run's end. Check 20 holds the vote, and check 16 lets the meta
+/// range's descriptor wait, by the statement alone: without it each fails there. Before this,
+/// check 20 had one seed of the sharded sweep for it (9699), and check 16 had none.
+// D-232
+#[test]
+fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range() {
+    let count = seeds();
+    let outcomes = sweep(count, |seed| -> Result<usize, String> {
+        let run = crash_before_the_trace(seed);
+        run.check()?;
+        let order = run.order()?;
+        votes_by_its_restatement(&run, &order)?;
+        waits_for_the_first_apply(&run, &order)
+    });
+    let waited = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let waited = waited.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a restated split: {count} seeds; the meta range named the left half before its first \
+         trace {} times, {} of the seeds more than once",
+        waited.iter().sum::<usize>(),
+        waited.iter().filter(|times| **times > 1).count()
     );
 }
 
