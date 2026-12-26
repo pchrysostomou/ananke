@@ -188,16 +188,14 @@ impl Cap {
                 range,
                 term,
                 ..
-            } => {
+            } if !self.joint.get(&(*range, *server)).copied().unwrap_or(false) => {
                 // A leader without the joint entry: the entry was lost, or there was none.
-                if !self.joint.get(&(*range, *server)).copied().unwrap_or(false) {
-                    for open in self.of(*range) {
-                        if matches!(open.change, Change::Taken { term: t, .. } if t < *term) {
-                            open.change = Change::Nowhere { lost: true };
-                        }
+                for open in self.of(*range) {
+                    if matches!(open.change, Change::Taken { term: t, .. } if t < *term) {
+                        open.change = Change::Nowhere { lost: true };
                     }
-                    self.drop_the_ended();
                 }
+                self.drop_the_ended();
             }
             _ => {}
         }

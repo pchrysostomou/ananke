@@ -10,7 +10,12 @@
 //! with two quarantined replicas, ranges with one, nodes that are to go, and then replicas from
 //! the fullest node to the emptiest. After that it evens out the leaders. It rests when no
 //! range that it may touch has work of these kinds left.
+//!
+//! No node takes part in more than [`Settings::per_node`] moves at once, as the one that receives
+//! the replica or as the one that leads the range and sends it. A node with that many is full. It
+//! can hold a move back only while others go on, so the policy rests where it would without this.
 // D-241
+// PROPOSED(D-NNN): what one node takes on at once.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -201,6 +206,12 @@ impl View {
 pub struct Settings {
     /// How many moves may be in flight at once, across the cluster (Q30).
     pub moves: usize,
+    /// How many of them one node may take part in, as the one that receives the replica or as the
+    /// one that leads the range and sends it. Either costs the node's one `snapshot` task, which
+    /// does one thing after the other, so what is behind the second move there only waits. It is
+    /// not one, so that a node takes and sends the next replica while the other end installs.
+    // PROPOSED(D-NNN)
+    pub per_node: usize,
     /// How many leader transfers one step asks for, a hand-over before a move included.
     pub transfers: usize,
     /// Whether leaders are evened out. `false` is SHARD.md §10's `RebalancerIgnoresLeaders`, a
@@ -212,6 +223,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             moves: 4,
+            per_node: 2,
             transfers: 1,
             leaders: true,
         }
@@ -262,6 +274,12 @@ struct Plan<'a> {
     taken: BTreeSet<RangeId>,
     /// How many more moves may begin.
     slots: usize,
+    /// How many moves each node takes part in: those under way, and those that this step chose. A
+    /// change whose ends are not known counts for the node that leads the range, and a range
+    /// without a known leader for the node that the replica goes to.
+    busy: BTreeMap<ServerId, usize>,
+    /// How many each may take part in.
+    per_node: usize,
     /// How many more transfers may be asked for.
     transfers: usize,
     actions: Vec<Action>,
@@ -272,6 +290,7 @@ impl<'a> Plan<'a> {
         let mut replicas: BTreeMap<_, _> = view.nodes.keys().map(|node| (*node, 0)).collect();
         let mut leaders = replicas.clone();
         let mut in_flight = 0;
+        let mut busy = BTreeMap::new();
         for range in view.ranges.values() {
             for voter in &range.voters {
                 count(&mut replicas, *voter);
@@ -286,10 +305,13 @@ impl<'a> Plan<'a> {
             if let Some(leader) = leads {
                 count(&mut leaders, leader);
             }
-            in_flight += usize::from(matches!(
-                range.pending,
-                Some(Pending::Move { .. } | Pending::Change)
-            ));
+            let to = match range.pending {
+                Some(Pending::Move { to, .. }) => Some(to),
+                Some(Pending::Change) => None,
+                _ => continue,
+            };
+            in_flight += 1;
+            take_part(&mut busy, range.leader, to);
         }
         Self {
             view,
@@ -297,6 +319,8 @@ impl<'a> Plan<'a> {
             leaders,
             taken: BTreeSet::new(),
             slots: settings.moves.saturating_sub(in_flight),
+            busy,
+            per_node: settings.per_node,
             transfers: settings.transfers,
             actions: Vec::new(),
         }
@@ -337,7 +361,11 @@ impl<'a> Plan<'a> {
             let from = off
                 .into_iter()
                 .min_by_key(|node| (*node == leader, *node))?;
-            let to = self.emptiest_without(range)?;
+            // Where that node is full the range waits for it. Another one would only have to give
+            // the replica away again.
+            let to = self
+                .emptiest_without(range)
+                .filter(|to| !self.is_full(*to))?;
             self.can_begin(range, leader, from)
                 .then_some((id, range, leader, from, to))
         });
@@ -347,10 +375,17 @@ impl<'a> Plan<'a> {
     /// Takes a replica from a fuller node to an emptier one. It takes the two that are furthest
     /// apart. Where they have no range for it, the next two are asked, so a range that is left
     /// alone holds up no other.
+    ///
+    /// The next two are asked as well where the emptier node is full. But then a node that has its
+    /// share gets nothing in the other's place: it would have to give the replica away again.
     fn even_replicas(&mut self) -> bool {
-        let found = self
-            .apart(&self.replicas)
+        let pairs = self.apart(&self.replicas);
+        let one_is_full = pairs.iter().any(|(_, to)| self.is_full(*to));
+        let share = one_is_full.then(|| self.share());
+        let found = pairs
             .into_iter()
+            .filter(|(_, to)| !self.is_full(*to))
+            .filter(|(_, to)| share.is_none_or(|share| self.replicas.get(to) < Some(&share)))
             .find_map(|(from, to)| {
                 self.free()
                     .filter(|(_, range, _)| range.voters.contains(&from) && !holds(range, to))
@@ -404,6 +439,22 @@ impl<'a> Plan<'a> {
             .collect()
     }
 
+    /// Whether `node` takes part in as many moves as it may.
+    fn is_full(&self, node: ServerId) -> bool {
+        self.busy.get(&node).copied().unwrap_or(0) >= self.per_node
+    }
+
+    /// How many replicas each usable node has when what they hold is spread evenly, rounded up.
+    fn share(&self) -> usize {
+        let nodes = self.view.nodes.iter();
+        let usable: Vec<_> = nodes
+            .filter(|(_, node)| node.usable())
+            .filter_map(|(id, _)| self.replicas.get(id))
+            .collect();
+        let held: usize = usable.iter().copied().sum();
+        held.div_ceil(usable.len().max(1))
+    }
+
     /// The usable node with the fewest replicas that has nothing of `range`.
     fn emptiest_without(&self, range: &RangeView) -> Option<ServerId> {
         let nodes = self.view.nodes.iter();
@@ -425,15 +476,21 @@ impl<'a> Plan<'a> {
             .map(|(id, _)| id)
     }
 
-    /// Whether `from`'s replica can go: it does not lead, or it can hand over in this step.
+    /// Whether `from`'s replica can go: it does not lead, or it can hand over in this step. The
+    /// node that leads the range when the move begins is not full.
     fn can_begin(&self, range: &RangeView, leader: ServerId, from: ServerId) -> bool {
-        leader != from || (self.transfers > 0 && self.heir(range, from).is_some())
+        let sends = if leader == from {
+            self.heir(range, from).filter(|_| self.transfers > 0)
+        } else {
+            Some(leader)
+        };
+        sends.is_some_and(|node| !self.is_full(node))
     }
 
     /// Begins a move. Where the replica that is to go leads its range, only the hand-over begins:
     /// a leader that leaves would stand down once it is out, and nobody would lead until the
-    /// others had elected one. The hand-over takes the slot in this step, and a later step finds
-    /// the range again.
+    /// others had elected one. The hand-over takes the slot in this step, and the move's place at
+    /// both nodes, and a later step finds the range again.
     fn begin(
         &mut self,
         found: Option<(RangeId, &'a RangeView, ServerId, ServerId, ServerId)>,
@@ -441,12 +498,18 @@ impl<'a> Plan<'a> {
         let Some((range, seen, leader, from, to)) = found else {
             return false;
         };
-        if leader != from {
+        let sends = if leader == from {
+            let heir = self.heir(seen, from);
+            if let Some(heir) = heir {
+                self.transfer(range, from, heir);
+            }
+            heir
+        } else {
             self.actions.push(Action::Move { range, from, to });
             self.taken.insert(range);
-        } else if let Some(heir) = self.heir(seen, from) {
-            self.transfer(range, from, heir);
-        }
+            Some(leader)
+        };
+        take_part(&mut self.busy, sends, Some(to));
         self.slots = self.slots.saturating_sub(1);
         shift(&mut self.replicas, from, to);
         true
@@ -469,6 +532,17 @@ fn holds(range: &RangeView, node: ServerId) -> bool {
 fn count(loads: &mut BTreeMap<ServerId, usize>, node: ServerId) {
     if let Some(load) = loads.get_mut(&node) {
         *load += 1;
+    }
+}
+
+/// One move more for the node that leads the range and sends the replica, and for the one that
+/// receives it. Where the two are one node, it is one move.
+fn take_part(busy: &mut BTreeMap<ServerId, usize>, leader: Option<ServerId>, to: Option<ServerId>) {
+    for node in leader
+        .into_iter()
+        .chain(to.filter(|to| Some(*to) != leader))
+    {
+        *busy.entry(node).or_default() += 1;
     }
 }
 
@@ -709,6 +783,14 @@ mod tests {
         under_way(&mut view, 2, Pending::Move { from: N2, to: N4 });
         under_way(&mut view, 3, Pending::Change);
         under_way(&mut view, 4, Pending::Transfer { to: N2 });
+        // This is about the cap alone, so one node may take part in all four.
+        let next = |view: &View| {
+            let settings = Settings {
+                per_node: 4,
+                ..Settings::default()
+            };
+            checked(view, &settings)
+        };
         // Two slots are free. Node 2 has given one already, so node 1 and node 3 have more.
         // Range 2, 3 and 4 have something under way. Node 1 leads what is left: the hand-over
         // that its move needs takes the step's only transfer, and the slot.
@@ -717,6 +799,115 @@ mod tests {
         under_way(&mut view, 6, Pending::Change);
         // Four are in flight, so no move begins. The leaders are evened out all the same.
         assert_eq!(next(&view), [hands(7, N1, N3)]);
+    }
+
+    /// Six user ranges, led by nodes 3, 1 and 2 in turn, on a cluster of `nodes`.
+    fn in_turn(nodes: u64) -> View {
+        led(nodes, 6, |id| [N1, N2, N3][id as usize % 3])
+    }
+
+    /// Puts something under way for a range.
+    fn under_way(view: &mut View, id: u64, pending: Pending) {
+        change(view, id, |range| range.pending = Some(pending));
+    }
+
+    /// Node 4 receives two replicas and gets no third, whether both have begun before the step or
+    /// in it, although two slots are free. Node 5, if there is one, gets them.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_node_that_receives_two_replicas_gets_no_third() {
+        let lead = hands(6, N1, N2);
+        let two = [moves(2, N1, N4), moves(3, N2, N4), lead];
+        assert_eq!(next(&in_turn(4)), two);
+        let to_4 = |mut view: View| {
+            under_way(&mut view, 2, Pending::Move { from: N1, to: N4 });
+            under_way(&mut view, 3, Pending::Move { from: N2, to: N4 });
+            view
+        };
+        assert_eq!(next(&to_4(in_turn(4))), [lead]);
+        let others = [moves(4, N3, N5), moves(5, N1, N5), lead];
+        assert_eq!(next(&to_4(in_turn(5))), others);
+    }
+
+    /// Node 2 leads two ranges whose changes an operator asked for: nobody told the rebalancer
+    /// where they go. Range 4, which node 2 leads too, is passed over for the next one on node 1.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_leader_with_two_changes_in_flight_sends_no_third() {
+        let mut view = led(5, 6, |id| if id < 5 { N2 } else { N3 });
+        under_way(&mut view, 2, Pending::Change);
+        let first = |view: &View| next(view).first().copied();
+        assert_eq!(first(&view), Some(moves(3, N1, N4)), "with one change");
+        under_way(&mut view, 3, Pending::Change);
+        assert_eq!(next(&view), [moves(5, N1, N4), moves(6, N2, N5)]);
+    }
+
+    /// Node 3 leads every user range and node 4 is the only empty one. After two moves both are
+    /// full, and the other two slots stay free. With a fifth node a range that node 3 leaves itself
+    /// is handed over, because the node that will send it has a place.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_full_leader_and_a_full_destination_leave_slots_free() {
+        let hand_over = hands(4, N3, N2);
+        let four = [moves(2, N1, N4), moves(3, N2, N4), hand_over];
+        assert_eq!(next(&led(4, 6, |_| N3)), four);
+        let five = [moves(2, N1, N4), moves(3, N2, N5), hand_over];
+        assert_eq!(next(&led(5, 6, |_| N3)), five);
+    }
+
+    /// Node 3 is to go and leads range 2. Node 1 is the only one that can lead it instead. With two
+    /// changes in flight it is not handed the range, which it could not send on.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_full_node_is_not_handed_a_range_that_it_would_send() {
+        let mut view = led(4, 3, |id| if id == 2 { N3 } else { N1 });
+        node(&mut view, N2).silent = true;
+        node(&mut view, N3).draining = true;
+        under_way(&mut view, 3, Pending::Change);
+        assert_eq!(next(&view), [hands(2, N3, N1)]);
+        under_way(&mut view, 4, Pending::Change);
+        assert_eq!(next(&view), [moves(2, N1, N4)]);
+    }
+
+    /// Nobody is known to lead range 2 while it moves. It counts for node 4 all the same.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_move_without_a_known_leader_counts_for_its_destination() {
+        let mut view = in_turn(4);
+        under_way(&mut view, 2, Pending::Move { from: N1, to: N4 });
+        change(&mut view, 2, |range| range.leader = None);
+        assert_eq!(next(&view), [moves(3, N2, N4), hands(6, N1, N3)]);
+    }
+
+    /// Forty-five replicas on five nodes. Node 5 has the fewest and is full, node 4 has its share
+    /// of nine, and nodes 1 to 3 have more. Nothing goes to node 4, which would only have to give
+    /// it to node 5 later. With one fewer it gets that one and no other.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn a_node_with_its_share_gets_nothing_in_the_place_of_a_full_one() {
+        let on_4 = |last: u64| {
+            let mut view = led(5, 13, |id| [N2, N3, N1][id as usize % 3]);
+            for id in 2..=last {
+                change(&mut view, id, |range| {
+                    range.voters.remove(&[N1, N2, N3][id as usize % 3]);
+                    range.voters.insert(N4);
+                });
+            }
+            for id in [13, 14] {
+                under_way(&mut view, id, Pending::Move { from: N2, to: N5 });
+            }
+            view
+        };
+        let settings = Settings {
+            leaders: false,
+            ..Settings::default()
+        };
+        let view = on_4(10);
+        assert_eq!(loads(&view)[&N4].0, 9);
+        assert_eq!(checked(&view, &settings), []);
+        let view = on_4(9);
+        assert_eq!(loads(&view)[&N4].0, 8);
+        assert_eq!(checked(&view, &settings), [moves(10, N1, N4)]);
     }
 
     #[test]
@@ -747,8 +938,10 @@ mod tests {
         node(&mut view, N2).reseeded = true;
         node(&mut view, N5).reseeded = true;
         node(&mut view, N3).draining = true;
+        // All of them have one leader and one destination, which would be full with two.
         let only = |moves| Settings {
             moves,
+            per_node: 3,
             leaders: false,
             ..Settings::default()
         };
@@ -915,8 +1108,15 @@ mod tests {
             ("three ranges, add", 4, 3, Events { adds: 1, ..none }),
         ];
         for (what, nodes, user, events) in cases {
-            let states = every_order(as_splits_leave_it(nodes, user), events, &settings);
-            println!("{what}: {states} states");
+            // With two moves for one node the cap is met first. With one it is the other way round.
+            for per_node in [2, 1] {
+                let settings = Settings {
+                    per_node,
+                    ..settings
+                };
+                let states = every_order(as_splits_leave_it(nodes, user), events, &settings);
+                println!("{what}, {per_node} for one node: {states} states");
+            }
         }
     }
 
