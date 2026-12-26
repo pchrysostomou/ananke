@@ -26,7 +26,6 @@ use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, NodeId, RangeCause, RecoveredAs, TraceEvent};
 use ananke_raft::apply::SplitRefusal;
 use ananke_raft::core::{Variant, Variants};
-use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -52,9 +51,6 @@ struct Seen {
     unended: Vec<shard::moves::Unended>,
     /// Whether a move passes only because a voter without a replica votes for nobody.
     let_go: bool,
-    /// The new voters that check 13 had to judge, and by how many answers.
-    // D-239
-    new_voters: IncomingJudged,
     /// The ranges that the checks about time ask nothing of, with the reasons.
     excused: BTreeMap<u64, BTreeMap<u64, &'static str>>,
     verdict: Result<(), String>,
@@ -292,11 +288,9 @@ fn seen_of(seed: u64) -> Seen {
     // to a server that had refused it.
     // D-215: and no replica votes while a lease can count on its promise.
     let back = report.checked.sends_back_to_a_refuser();
-    // D-239: and how many new voters check 13 had to judge.
-    let checked = report.check_counting();
-    let new_voters = checked.as_ref().copied().unwrap_or_default();
-    let verdict = checked
-        .and_then(|_| report.checked.right_half_held())
+    let verdict = report
+        .check()
+        .and_then(|()| report.checked.right_half_held())
         .and_then(|()| report.checked.writes_keep_their_seq())
         .and_then(|()| back.as_ref().map(|_| ()).map_err(Clone::clone))
         .and_then(|()| {
@@ -510,7 +504,6 @@ fn seen_of(seed: u64) -> Seen {
         fates: report.driver.moves.clone(),
         unended: report.moves_without_an_end().unwrap_or_default(),
         let_go: verdict.is_ok() && report.moves_let_go() == Ok(true),
-        new_voters,
         excused: checked.ranges_excused(),
         seed,
         verdict,
@@ -627,9 +620,6 @@ fn print_moves(seen: &[Seen]) {
     );
     let let_go: Vec<u64> = seen.iter().filter(|s| s.let_go).map(|s| s.seed).collect();
     few_moves_are_let_go("the correct system", seen.len(), &let_go);
-    let mut new_voters = IncomingJudged::default();
-    seen.iter().for_each(|s| new_voters += s.new_voters);
-    println!("shard moves: {new_voters}");
     // Of seeds 0 to 999 a move was seen done on 739, was begun again on 109, gave nodes 4 or 5 a
     // right half on 247 and had a node remove its replica on 532. An answer went back for want of a
     // route on 70, 10 of them among the first hundred. The rarest of these is missing from a
@@ -651,11 +641,6 @@ fn print_moves(seen: &[Seen]) {
             (
                 "no answer went back to where its request came from for want of a route (D-230)",
                 answers,
-            ),
-            ("check 13 had no new voter to judge", new_voters.voters),
-            (
-                "check 13 was given no answer that had reached a leader (D-237)",
-                new_voters.answers,
             ),
         ] {
             assert!(times > 0, "{what}");

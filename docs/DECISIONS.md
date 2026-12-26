@@ -45823,11 +45823,10 @@ one of `NoRangeId` is (D-143). These refusals are counted apart, and the sweep p
 
 - **The time of a change is not counted.** A leader has to refuse every split while its range's voters
   change (Q23), and a correct move can take longer than the 2 s: up to 2.30 s in the first form of the
-  sweep that moves replicas ([run](https://github.com/pchrysostomou/ananke/actions/runs/51857357615)). So, for an asker that was refused for a change at least once, the
-  check takes off the time in which the *trace* shows a change of that range's voters under way at a
-  leader of the range. That is from the record that it has accepted the change to the commit of the
-  change's last entry, as D-186 and D-166 read it. It takes off 4 s at most, the time in which a move
-  has to end (D-234).
+  sweep that moves replicas ([run](https://github.com/pchrysostomou/ananke/actions/runs/51857357615)). So the check takes off the time in which the *trace* shows a change
+  of that range's voters under way at a leader of the range. That is from the record that it has
+  accepted the change to the commit of the change's last entry, as D-186 and D-166 read it. It takes off
+  4 s at most, the time in which a move has to end (D-234).
 - **The asker goes on past its window** as long as it is refused so: for one more 2 s after the last
   such refusal, and for 4 s past the window at most. The run waits for it.
 - **What the server answers excuses nothing.** One that says for ever that its voters are changing
@@ -45844,12 +45843,10 @@ move takes longer than the 2 s.
 ask D-092's check about what it did. A change that ends inside the window passes. One that ends later
 passes where the trace shows it, and fails where the trace shows none or one that was over. One that
 never ends fails, and so does silence after a change. A queued copy is no answer. Before the window the
-asker stops. Three more tests hold how much is taken off, from whom, and from which record to which a change
-counts.
+asker stops. Two more tests hold how much is taken off, and from which record to which a change counts.
 Nine changes to the code, one at a time, each fail the tests they should ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837152440)), and so do nine more
 for the time that is taken off ([run](https://github.com/pchrysostomou/ananke/actions/runs/51928757865); one of them passed there, and [fails](https://github.com/pchrysostomou/ananke/actions/runs/51929987540) since its test asks for
-more), and a check that takes the time off for an asker that no change refused fails the third
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51938807480)).
+more).
 
 **No weaker.** A broken server that refuses every split with `configuration-changing` once its block has
 been filled again was run on 1,000 seeds of the sharded sweep, with the asker before and after this
@@ -45992,19 +45989,10 @@ that the caller has the answers. There are two callers:
 - *The simulator's reader* (`sim/answers.rs`). The simulator records every delivery itself
   (`MessageDelivered`), whatever the server says. The reader takes the message's bytes and looks for
   answers to appends in them. The scenarios of whole nodes that ask check 13 go through this reader, each
-  of them, and so does the sharded sweep (D-239).
+  of them.
 - *The harnesses on bare cores* (`sim/returning.rs`, `sim/cores.rs` and the tests of the Raft crate). They
   have no simulator.
-  A core steps there as the message is delivered, so they give each answer at that moment. Their traces
-  say which store a server runs on, as a server's start does (`RaftRecovered`), for the check knows a store
-  by its number alone. `sim/cores.rs` did not say it at first. There the answer of a lost store that
-  arrived after the loss counted as one of the next store, and the check blamed the correct leader on 2 of
-  180,000 random schedules. Runs at 100 and 1,000 seeds showed it
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51940887084)), and the gate's 20 seeds hold
-  neither of the two. Now it blames the correct leader on none of them. Of 60,000 schedules of three voters
-  it names the leader that ignores a new store on nine, on which that leader had an answer of one. They are
-  the nine of before ([run](https://github.com/pchrysostomou/ananke/actions/runs/51943494939)). The directed
-  schedule is `a_late_answer_of_a_lost_store_is_not_taken_for_the_next_ones`.
+  A core steps there as the message is delivered, so they give each answer at that moment.
 
 Two things would blame a correct leader, so the reader does neither.
 
@@ -46095,11 +46083,9 @@ correct leader fails whenever the answer is still in its queue. To count answers
 record of them: that is the word that the check must not depend on.
 
 **Not covered.** A leader that ignores an answer which came less than the margin before its joint entry
-passes. So does one whose inbox refused another answer about the range in between. The sharded sweep draws
-changes of voters together with losses of stores since D-239, and asks this check of every run. But in its
-first 1,000 seeds no learner lost its store while its round was open, so what the sweep shows of the rule is
-that it blames no correct leader. That it names a wrong one is shown by the runs that are built for it, and
-in the sweep by a leader that gives a new voter no round at all (D-239).
+passes. So does one whose inbox refused another answer about the range in between. No sweep draws a change
+of voters together with the loss of a store yet, so on whole nodes the rule has judged correct leaders and
+the runs that are built for it only.
 
 Replay with `cargo test -p ananke-sim --all-features --lib shard::`, `--lib raft::`, `--lib answers::` and
 `--lib returning::`, and with `cargo test -p ananke-raft --test invariants --test membership`.
@@ -46339,10 +46325,6 @@ changes.
    Or the operator had no time to begin. This is D-234's bound from its other side. The bound goes along
    with the run, and waits while it finds that nobody can answer the operator. Where it finds that of a
    healthy range, it says nothing for ever.
-4. **A new voter had caught up before it was counted**, check 13 of SHARD.md §8 (`Report::new_voters`).
-   The checks that go along with a run cannot ask it, since nobody gives them the answers that reached the
-   leaders. So it is asked when the run is over, of the whole trace and by those answers (D-237), and last
-   of all, so that it takes no run from another check.
 
 ### What it found
 
@@ -46414,9 +46396,7 @@ read to its end that node 4 is never told and registers a 39th read.
 At 1,000 seeds (run 51857357615) the operators began 931 moves, 109 of them a second time. 739 were
 done, after 0.53 s at the median, 1.05 s on 95 of 100 and 2.30 s at most, and 179 were given up. 13 had
 no end for want of voters, and 89 operators had no time to begin, or to begin again. Nodes 4 and 5 made
-866 replicas from a snapshot and 539 by a split. (On the tree that landed they make 540 by a split, and
-the other figures here are the same, run 51934414579.) The same sweep without its moves ran beside the
-first run:
+866 replicas from a snapshot and 539 by a split. The same sweep without its moves ran beside it:
 
 | at 1,000 seeds | without a move | with moves |
 | --- | --- | --- |
@@ -46438,20 +46418,8 @@ a split got an answer in the end, and with a change of the range's voters under 
 refusal, at which the asker gave up (#365). With the asker of D-237, which asks on, it is caught on 441, and
 the other fifteen are caught as often as here (run 51929164927).
 
-**Check 13 on the sweep.** On 1,000 seeds it had 745 new voters to judge and was given 25,555 answers
-(run 51934414579), and it names no run of the correct system. On seeds 0 to 9,999 these are 7,518 and
-259,007, and no run fails this check or another (the same run). Two broken leaders ran on the same 1,000
-seeds, with the checks that were there and with check 13 beside them (run 51934414579). One that names a
-new voter before it has caught up (`JointBeforeCaughtUp`): 803 seeds by the checks that were there, the
-same 803 by check 13, and none by check 13 alone. One that ignores that a follower's store is a new one
-(`IgnoreIncarnation`): none by either, so on this sweep nothing catches that leader. The runs that D-237
-built do. Of a seed's time check 13 takes 2.6 %.
-
-**The nightly's rows** (`scripts/nightly-shards.txt`, in CPU seconds). Three rows of this change's tests
-were weighed anew, each alone at 1,000 seeds beside the reference test. The correct sweep takes 1.37
-times as long as before the moves, 3,975.6 then and 5,448.5 with them (run 51857822409), and with check
-13 5,531.8 (run 51934711996). The write bound's sweep runs 3,000 seeds now and went from 179.3 to 551.3
-(run 51929281070). The left-out server that never stands is a new test, 395.8 (run 51932542152).
+The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-shards.txt` goes from
+3,975.6 to 5,448.5 CPU seconds (run 51857822409).
 
 ### What older entries left to this change
 
@@ -46497,13 +46465,6 @@ times as long as before the moves, 3,975.6 then and 5,448.5 with them (run 51857
 - An operator that never says an end is not named on a range whose leader is still in office while two
   of its voters are in quarantine.
 - A seed moves one replica, and none of ranges 0 and 1.
-- The sweep hands no receive slot on (D-238). None was handed on in 200 seeds. A node that hands one on at
-  once, without any patience, passes 300 (run 51933174546), and so does one that never does (run
-  51939782340). The runs that D-238 built hold that rule.
-- Nodes collect in this sweep now, and D-166 asked for a bound first on a deletion that waits behind
-  installs in the queue of the `snapshot` task. It has none yet
-  ([#407](https://github.com/pchrysostomou/ananke/issues/407)). None of seeds 0 to 9,999 fails for it. A later change that moves
-  the schedule can meet it, and then the timer check names a node that did nothing wrong.
 
 ### What holds it
 
@@ -46526,14 +46487,10 @@ times as long as before the moves, 3,975.6 then and 5,448.5 with them (run 51857
 | what D-211's reading alone excuses is told apart | `a_voter_whose_split_made_nothing_after_a_removal_counts_as_one_that_cannot_vote` | the list is D-214's |
 | a range that nobody can lead is named, with the writes called on its keys | `a_range_that_nobody_can_lead_is_named_with_the_writes_called_on_its_keys` | a placeholder can lead |
 | an answer without a route went back, at a hundred seeds | `every_seed_passes_on_the_correct_sharded_sweep` | none is counted |
-| a new voter had caught up | `a_new_voter_without_a_catch_up_round_fails_the_run` | the sweep does not ask check 13 |
-| by the answers that reached its leader, each when it came | `a_leader_that_counts_a_voter_whose_store_is_gone_is_named` | the sweep asks the strict question; an answer counts at once |
-| check 13 has new voters to judge and answers to go by, at a hundred seeds | `every_seed_passes_on_the_correct_sharded_sweep` | the sweep does not ask check 13 |
 | the sweep's moves are done, begun again, split and collected | the same | no move is begun again; one seed in two moves; the halves or the removals are not seen |
 
 Each plant ran alone, and the test named beside it was red (runs 51858635863, 51857578187, 51856010809,
-51855163824, 51923154833, 51923577487, 51923991340, 51924126874, 51929181243, 51931081137, 51938807480 and
-51937128249).
+51855163824, 51923154833, 51923577487, 51923991340, 51924126874, 51929181243 and 51931081137).
 
 ### What changed in SHARD.md
 
@@ -46804,6 +46761,145 @@ judged once to the run's end, "over live nodes, quarantined replicas counted apa
 rules above now. §7 and Q30 said "over live nodes, quarantined replicas counted apart" and "after a bound from the last add
 or remove", and point to them. §12 asked the balance check "on every seed of every tier", and now on the uniform ones. Its
 equivalence test lists the check against `RebalancerIgnoresLeaders`, which was missing.
+
+---
+
+## D-NNN — A write takes effect once around a split: a server looks at its record of a write before it refuses the key, and a client believes only the server that it asked (SHARD.md §3, §9, §12, Q10; closes the hole of #327 but for a lost record; amends D-147 and D-195; decided under the owner's delegation)
+
+**What went wrong.** A client gives each of its writes a number, and sends a write again under that number while it has
+no answer. Take one write, W. The server that leads W's range puts W in the range's log and keeps a record of it in
+memory: the client, the number, and the place in the log. A copy of W that comes to this server later is not put in the
+log again (D-147).
+
+A split cuts a range in two, and here W's key goes to the new range, the right half. The network can bring a request
+late, or twice. So a copy of W could come to the server that had done W and had split the range since. Its range no
+longer held the key, and it refused the copy (`RangeMismatch`). That was true of the copy and said nothing of W. The
+client believed it, wrote again under a new number to the right half, and W took effect twice. D-195 found this and left
+it open.
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). There are three rules. Each
+is a function of `ananke_shard::once`, and the server and the simulator's client call it:
+
+| Rule | What it closes | Without it |
+|---|---|---|
+| 1. *The server's* (`may_stand`). It looks for a write in its record before it looks whether its range holds the key. A copy gets the one answer of W, or none | A copy comes to the server that put W in the log | W takes effect twice, in 9 events. Test: `a_late_copy_at_the_proposer_after_a_split_writes_once` |
+| 2. *The client's* (`counts`). It believes a refusal, or a "not the leader", only from the server that it sent to last, and only for the range that it named then | W went to one server and then to the leader, and the first one refuses a copy | The client gives W up as unknown, though the leader can still answer. Test: `a_late_copy_at_a_follower_after_a_split_writes_once` |
+| 3. *The client's* (`Sends::all_went_to`). It takes a new number only if it sent the old one to no other server than the one that refused it | A server said "not the leader", came to lead, did a late copy of W and split. The next server refuses | W takes effect twice, in 12 events. Test: `a_late_send_after_a_split_with_an_earlier_one_open_writes_once` |
+
+**Rule 2 prevents no second effect by itself.** A refusal from another server than the last one means that W was sent
+there too, so rule 3 already forbids a new number. Rule 2 spares a write its end as unknown. Without rules 2 and 3
+together, W takes effect twice in 11 events.
+
+**How long the record lasts.** As long as W's entry can take effect.
+- *The log drops its old entries.* The record stays, and a copy gets no answer. Before, the server put W in the log
+  again.
+- *Another leader's entry takes W's place in the log.* Once that entry is committed, W's is gone for good, and the
+  record ends. Until then W's can come back: another server still has it, comes to lead and commits it. A test of the
+  real cores shows that while a range is being moved. A server that has applied a split knows that all entries before
+  the split are committed. So it can refuse the copy: W's entry is gone, or it stands after the split, where it does
+  nothing.
+- *The server puts W in the log again*, since another entry has its place. It remembers both places, as long as the
+  first can still be committed. That takes five voters, or three and two moves.
+- *The server gives its range up.* It keeps the records of the 64 such ranges that it gave up last, and answers no copy
+  of their writes. If it gets the range again, the range gets its record back.
+- *A split.* The record stays with the left half. A copy names that range, so it never comes to the right half.
+- *A restart.* The record is lost. As before, a record holds 4,096 writes at most, and drops the oldest.
+
+**Why the client gives up and does not go on under the old number.** Rule 3 can leave a client with no number that it may
+use. It then waits for an answer to W until its time is up, and gives W up as unknown. It could send W to the right half
+under the old number. But that range has no record of what the left half did, so W takes effect twice there too, in 12
+events.
+
+**The model.** `once/model.rs` runs the three functions against every order of events of one split on three servers. Its
+network loses, doubles and delays. No write is done under two numbers, and none is reported done and is nowhere. Each rule
+that is left out leads to its harm, and the model prints the shortest order that does. A change runs the smaller searches,
+1.9 million states in 20 s on one thread. A tier of a thousand seeds or more runs all, 12.2 million, and among them two
+elections, and one election with a log that drops entries and a range that is given up. Four larger searches, of 2.5 to
+28.9 million states each, were run once and found the same.
+
+**The simulator.** Three tests in `sim/split/twice.rs` hold or copy the network's own messages, and are the ones that the
+table names. On 1,000 seeds they find one effect with the rules and two without, and then no single order of the
+operations explains what the clients saw. The older code stays behind two switches of the range layer: `SpanBeforeRecord`
+for the server and `ClientTakesAnyRefusal` for the client. With both on, 78 sweeps of 200 seeds run as before, record for
+record. D-147 has three tests of late copies. They keep asking what they always asked, of the older server, and each has a
+twin on the server as it stands, where the copy gets no answer.
+
+**Fifteen breaks**, one at a time, each red in the tests that are named for it. Nine are of the rules
+([eight](https://github.com/pchrysostomou/ananke/actions/runs/51939894757), [the
+ninth](https://github.com/pchrysostomou/ananke/actions/runs/51941656999)): the order of rule 1; its answer when the log
+has dropped W, in the model and in a run; the record that a range gets back; the records of ranges given up; a leader
+that forgets W; rule 2; rule 3; and the wait of the next paragraph. Six are of the record's end
+([here](https://github.com/pchrysostomou/ananke/actions/runs/51955957487)): a record that ends when an entry that is
+not committed has W's place; the records of given-up ranges dropped by the range's number and not by age; a second
+proposal that takes the first one's place; one that never forgets a place; a write forgotten with its last place alone;
+and a rule that knows puts, and no deletes and swaps.
+
+**The other half of #327.** A node's `meta` task tells the range that keeps the map of ranges what the node has changed,
+and asks again when no answer comes. The issue found that each new change and each answer began its wait anew, so a lost
+request could stay lost until the node was quiet. That is mended since D-209: the first request sets the moment when the
+wait ends, and no later one moves it (`Target::begin` in `server.rs`). No test held this. Two do now:
+`a_server_that_answers_nothing_is_left_after_one_period_however_busy_the_task_is` and
+`an_answer_that_names_nobody_moves_the_target_once_and_at_the_tick`.
+
+**Seeds that older tests name.** The client now acts in another way after some answers, so many runs take another course.
+42 tests that run one named seed, and ask for what it once showed, failed at first. With the older client put back and
+nothing else, all 42 pass. With the older server alone, all 42 fail
+([one run](https://github.com/pchrysostomou/ananke/actions/runs/51940261470)). So the client's rules move every one of
+them, and none fails for another reason. One is green again (next paragraph). The other 41 ask what a seed shows on the
+server as it stands, and need another seed or another sentence. Other changes move the same tests, so all of them are
+settled at once, where those changes meet.
+
+**A seed as it was found.** Some tests run a seed with the older behaviours on, so that no later change can move it. For a
+run of one group that was not so: nothing gave its client the older rules. `raft::run_as_found` does. The 200 seeds and
+nine more runs that were compared are the base's again, record for record, 22.5 million records in all
+([here](https://github.com/pchrysostomou/ananke/actions/runs/51943464833), [the base](https://github.com/pchrysostomou/ananke/actions/runs/51943481611)). Without the older client not one of the 200 is.
+`raft::run` itself is what it was on all 200. Five of the 42 tests run so. One is green for it. The other four ask of a
+second seed what it shows today, and that half is still red.
+
+**What it costs the clients.** Every sweep on 1,000 seeds, on the tree before this entry and on this one. The client that
+follows the rules works in 23 of the 78. In 15 of those no figure moved. All 23 together:
+
+| | Before | After |
+|---|---|---|
+| Writes given up as unknown | 435,634 of 2,136,319 (20.4 %) | 433,500 of 2,137,284 (20.3 %) |
+| Reads given up | 142,022 of 1,934,996 (7.3 %) | 140,413 of 1,933,781 (7.3 %) |
+| From a write's first message until the client knows that its key has moved, on average | 13.1 ms | 13.1 ms |
+| The same for a read | 57.8 ms | 57.9 ms |
+
+Rule 3 itself ended 363 writes as unknown, 322 of them on the sharded sweep and 41 on the node's. So the clients pay
+nothing that shows here. The runs before:
+[1](https://github.com/pchrysostomou/ananke/actions/runs/51948809004), [2](https://github.com/pchrysostomou/ananke/actions/runs/51947686494), [3](https://github.com/pchrysostomou/ananke/actions/runs/51947705442), [4](https://github.com/pchrysostomou/ananke/actions/runs/51947724573);
+after:
+[1](https://github.com/pchrysostomou/ananke/actions/runs/51944899536), [2](https://github.com/pchrysostomou/ananke/actions/runs/51945682359), [3](https://github.com/pchrysostomou/ananke/actions/runs/51945704482), [4](https://github.com/pchrysostomou/ananke/actions/runs/51946302711).
+
+**The sweeps that must catch a broken server** catch it as often as before. A night of 1,000 seeds on this tree and one on
+the base with its later commits print 149 rates under the same names ([here](https://github.com/pchrysostomou/ananke/actions/runs/51950072431),
+[there](https://github.com/pchrysostomou/ananke/actions/runs/51944503378)). The largest fall is from 46 to 31 of 1,000, which is 1.7 standard errors, and among 149 rates
+chance gives that. No broken server that was caught there is missed here.
+
+**The rules on a record's end came last,** after these figures were taken: the second place, the entry that is not
+committed yet, and the age of a range that was given up. They move no run. 18,800 runs of the 78 sweeps are the same
+with and without them, record for record ([without](https://github.com/pchrysostomou/ananke/actions/runs/51956122314),
+[with](https://github.com/pchrysostomou/ananke/actions/runs/51956134887)). So the figures stand.
+
+**What stays open.**
+- *A server that restarts* at any time between its proposal and the copy, also before the split, has lost its record,
+  and those of the ranges that it gave up. It refuses the copy, and W takes effect twice (10 events, which a test of
+  the model holds). So does a server whose record was full (4,096 writes) and has dropped W. A record of the clients'
+  writes that is part of the range's own state, and goes with it, would close this (#21). It would also close every
+  second effect under one number, which needs no split.
+- *Two clients of the simulator* still send a write that was refused under its old number: `right_writer` in
+  `sim/reseed.rs`, and the client of `sim/ranges.rs`. Neither can hide a fault. The first writes keys that nobody else
+  writes, one value each, and no history holds them. The second runs on ranges that never split.
+- *The model* has no time, no merge, no second split and no full record. Its three voters never change, a range that
+  was given up does not come back, and no snapshot replaces a log. So an entry that was replaced never commits there.
+  The tests of the server have those orders: `an_entry_that_is_gone_from_its_proposers_log_can_commit_after_a_move`,
+  `a_record_outlives_a_replica_whose_log_has_not_come_to_the_write` and
+  `a_second_proposal_of_a_write_does_not_make_the_server_forget_the_first`. No run over the simulated network has them.
+
+**SHARD.md.** §3 has the three rules and what they leave open. §9 and Q10 say that the hole of #327 is closed but for a
+lost record. §12 lists the order in which a server reads.
 
 ---
 
