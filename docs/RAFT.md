@@ -218,6 +218,15 @@ vote, and a round would have nobody to ask. The mark is for the one election tha
 leader asked for. If the server is not elected, its next election is an ordinary one, and
 its voters keep their promises.
 
+*A leader takes no new write while it hands over (D-NNN).* From the operator's request on it
+refuses a write and a change of voters, as a server that does not lead does, and names the
+server that is to take over (thesis §3.10). A write that came between the last append and
+the vote request would make the leader's own log the better one, and it would refuse its
+vote. The hand-over ends with the leader's office. If nobody has taken over after one
+minimum election timeout by the leader's own ticks, or if the other server is no voter any
+more, the leader takes writes again. Its lease does not come back in that term (D-215). Its
+own entries go on meanwhile, and so does a change that it had accepted before.
+
 A promise is in the memory of the follower's process, and it outlives that process. So a
 server that starts keeps the longest one that it can have made: for one minimum election
 timeout, by its own ticks from its start, it ignores vote requests and refuses pre-votes,
@@ -359,7 +368,11 @@ always a fresh version, unless a take is already in flight, which the stream the
 waits for rather than asking for another (D-043). A leader takes a snapshot when its
 log past its last take exceeds `snapshot_threshold` entries and it has applied past
 that take, once it has led for two minimum election timeouts (D-030); a follower that
-needs a snapshot before one exists gets one taken on demand.
+needs a snapshot before one exists gets one taken on demand. While a leader streams its
+last snapshot it takes no new one by the threshold, until its log holds four times
+`snapshot_threshold` entries behind that snapshot (D-NNN): the server at the other end
+needs those entries next. A stream that was given up holds nothing back, nor does the next
+one to that server until something has come from it.
 
 `InstallSnapshot` streams the checkpoint's files in order, in chunks of
 `snapshot_chunk` bytes, each chunk naming the take, the file, its offset and the total,
@@ -490,7 +503,9 @@ whose previous index is 0: index 0 is consistent with every log, so only a serve
 no log rejects it, which is a refused server asking to be re-seeded (§3). A designated
 follower, or one whose `next_index` falls at or below the compacted prefix, is fed
 through the snapshot path; a successful append acknowledgement, a completed install or
-a change of the follower's store incarnation clears the designation.
+a change of the follower's store incarnation clears the designation. A leader does not
+compact past a snapshot that it is streaming either, up to the same four thresholds
+(D-NNN): a take can have been under way when the stream began.
 
 A follower compacts too, to its own applied index, and takes a checkpoint only when it
 must stream one (D-065). Once its log is more than `snapshot_threshold` entries past
@@ -575,6 +590,8 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftReadsConfirmable` | a follower's latest word showed a leader's reads changing sides: it and the followers able to confirm stopped, or started again, to form a majority of every voter set in force, or that word dropped reads with no change of side (D-129). An AppendEntries answer is one such word; a completed install is the other, which forgets what the follower's old store said (D-042) and so can only widen the side to `true` | `term`, `confirmable`, `follower`: whose word showed it, `dropped`: the pending reads it dropped |
 | `RaftReadRefused` | a leader refused a read no round can ever confirm (D-129) | `term` |
 | `RaftTransfer` | a leader sent TimeoutNow. From here to the end of its term it has no lease, unless it is the only voter (D-215) | `to` |
+| `RaftHandOver` | a leader began to hand over, on an operator's request. From here on it takes no new write and no change of voters (D-NNN) | `to` |
+| `RaftHandOverEnded` | a leader that handed over was not replaced: one minimum election timeout has passed by its ticks, or the other server is no voter any more. It takes writes again (D-NNN) | `to` |
 | `RaftRecovered` | a server starts on what its store held | `term`, `applied`, `last_index`, `incarnation` |
 | `RaftProposed` | a leader made a client's request an entry | `client`, `seq`, `index`, `term` |
 | `RaftRefused` | a server's store lost state, or its staged install is damaged, and it waits to be re-seeded (§3) | `reason` |
@@ -1112,7 +1129,8 @@ chooses. The workload's clients are tasks too, on their own nodes, talking to th
 cluster over the simulated network.
 
 Client requests share the servers' socket and inbox, told apart by their first byte.
-A server that is not the leader answers `NotLeader` with the leader it knows; the
+A server that is not the leader answers `NotLeader` with the leader it knows, and a leader
+that hands over answers a write with the server that is to take over (D-NNN). Otherwise the
 leader answers once the entry applies, with the same term it was proposed in, and
 never otherwise, since an entry replaced by a later leader's may still commit
 elsewhere. The network delivers at least once, so a leader keeps the index and term
@@ -1279,6 +1297,8 @@ no known-buggy variant: its crash test,
 | `LateTicksAfterMessages` | §1: an append of the core's own term or of a later one waits for the ticks of a late loop (D-215); the variant's loop draws by lot which goes first, both servers as built before. It is a rule of the two loops, and the core ignores the variant | promises are kept (§2), and linearizability: a follower votes within a promise that counted old ticks, and a read by the old leader's lease misses a write. Where the follower stood still, 420 and 347 of 1 000 seeds on one group, and 502 and 334 on the node. Where its disk was slow, 404 and 187 on one group. The node's loop does not wait for its disk | a follower that is late for 80 to 90 ms while a heartbeat waits for it, and the leader cut off with a reading client once it has the answer: `lease::late_voter` |
 | `AnswerToAnEarlierTermCounts` | §1: a leader takes nothing from an answer to an append of an earlier term (D-215); the variant takes it for an answer to its present office, the core as built before | linearizability: the lease lasts about as long as the leader's last process was up, and a read by it misses a write, on 866 of 1 000 seeds on one group and on 876 on the node; and a new group commits nothing, on every seed of both | a leader whose process and clock start again while a heartbeat is under way, and which is cut off with a reading client once it has that heartbeat's answer: `lease::earlier_office`. A new group with one server down, whose first append comes when its leader leads for the second time: `lease::late_first_append` |
 | `StreamOfNoTake` | §1: a snapshot stream is known by its take as well (D-226); the variant's chunks and answers name no take, both servers as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: a follower that holds a part of an older take installs a store without its user keys, or asks for a file that is gone for ever. The sweeps do not see it: 0 of 10,000 seeds of the one-group sweep met the endless stream, and seed 21 does where servers stand still for up to 400 ms | two takes at one index and term with a flush or a compaction between them, and a follower that holds a part of the first |
+| `TakesWhileItStreams` | §1: a leader takes no snapshot while it streams the last one, nor compacts past it, up to four thresholds (D-NNN); the variant does both, the core as built before | tests of the cores, `crates/ananke-raft/tests/snapshot.rs`: the entry that a fed server needs next is not in the leader's log. The sweeps see it as time alone: on 3 of 50,000 seeds of the membership scenario the servers that join were fed one snapshot after another until its driver stopped | a server whose install lasts longer than the leader needs for `snapshot_threshold` entries |
+| `WritesDuringAHandOver` | §1: a leader takes no new write while it hands over (D-NNN); the variant takes them, the core as built before | tests of the cores, `crates/ananke-raft/tests/hand_over.rs`: the leader appends a write after the operator's request. It breaks no safety and no liveness check of the sweeps | a write between the leader's last append to the server that is to take over and that server's vote request |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's
