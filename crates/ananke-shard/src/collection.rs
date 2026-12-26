@@ -47,7 +47,14 @@ pub struct Candidate {
     pub(crate) last_contact: Instant,
 }
 
-/// One clock per local user range, shared by the existing net and Raft tasks.
+/// The longest election timeouts that a replica hears no leader before its node asks about it, and
+/// that the node waits before it asks again.
+pub(crate) const ASKS_AFTER: u32 = 10;
+
+/// One clock per local user range, shared by the existing net and Raft tasks: when a leader was
+/// last heard, and when the next question about the replica is due. A word and a question both put
+/// that [`ASKS_AFTER`] timeouts on. A replica that stands in the way of a new one is asked about
+/// sooner ([`QuietRanges::in_the_way`]).
 pub(crate) struct QuietRanges {
     interval: Duration,
     ranges: BTreeMap<RangeId, (Instant, Instant)>,
@@ -92,6 +99,28 @@ impl QuietRanges {
         due
     }
 
+    /// The replica of `range` stands in the way of a new one, which this node has just refused to
+    /// make over its span. Its question is due now, and so asked at the next tick, where for one
+    /// longest election timeout there was neither a word of a leader nor a question about it. A
+    /// word and a question both make the next one due [`ASKS_AFTER`] timeouts later, so that is
+    /// one comparison. A range without a clock is left alone: a system range never has one, and a
+    /// replica gets its own at the first tick that sees it.
+    ///
+    /// **The length of the silence before a question proves nothing**, and so it may be short. What
+    /// the leader's answer is worth rests on the silence from the question to the deletion
+    /// ([`refusal`], [`QuietRanges::still_quiet`]), and this moves no last word.
+    // D-254
+    pub(crate) fn in_the_way(&mut self, range: RangeId, now: Instant) {
+        let one = self.interval / ASKS_AFTER;
+        if let Some((_, next)) = self.ranges.get_mut(&range)
+            && now
+                .checked_add(self.interval.saturating_sub(one))
+                .is_some_and(|by| *next <= by)
+        {
+            *next = now.min(*next);
+        }
+    }
+
     pub(crate) fn still_quiet(&self, candidate: &Candidate) -> bool {
         self.ranges
             .get(&candidate.descriptor.range)
@@ -109,6 +138,23 @@ impl QuietRanges {
         quiet.ranges.insert(range, (last_contact, last_contact));
         quiet
     }
+}
+
+/// A follower for each of `ranges`, on node 3 of three voters, as its node holds them.
+#[cfg(test)]
+pub(crate) fn followers(ranges: &[RangeId]) -> Cores {
+    use ananke_raft::{Configuration, RaftConfig};
+
+    let voters = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+    let mut cores = Cores::new(crate::variant::NodeVariants::correct());
+    for range in ranges {
+        let raft = RaftConfig {
+            range: range.get(),
+            ..RaftConfig::default()
+        };
+        cores.insert(*range, Raft::new(ServerId(3), voters.clone(), raft, 7));
+    }
+    cores
 }
 
 /// What the range's leader answered, where it proves that the range dropped the replica
@@ -191,9 +237,11 @@ impl Collection {
 /// appends can, and that leader can be there before this one answers, since this one may still
 /// be applying what it confirmed. But a majority acknowledged this one in a round that it sent
 /// at or after the question, by its own clock (`ServerHost::local_input`). So the later leader
-/// was elected after the question came, when the asker had been silent for ten timeouts, and
-/// the asker has acknowledged nothing of its. A collector that has heard from it by the time it
-/// deletes deletes nothing ([`QuietRanges::still_quiet`]).
+/// was elected after the question came. The asker had not heard it when it asked, and
+/// acknowledges nothing of its before it hears it. A collector that has heard a leader since it
+/// asked deletes nothing ([`QuietRanges::still_quiet`]). How long the asker had been silent before
+/// it asked does not matter: one that stands in the way of a new replica asks after one timeout
+/// ([`QuietRanges::in_the_way`]).
 ///
 /// **Why the lease may not answer.** It gives no such order. It runs by the leader's own
 /// clock, and a machine that was suspended can wake with a clock that stood still. Its lease is
@@ -284,9 +332,11 @@ impl Mark {
 /// task writes them and asks them at an install, the `apply` task asks them at a split, and a
 /// start reads them back from the files' names. Nothing takes a mark away or lowers it.
 ///
-/// **They are asked where a replica is made**, and nowhere else. While the node holds a replica of
-/// the range, that replica is the later word.
+/// **They are asked where a replica is made**, and where a placeholder is asked for its vote, which
+/// it gives for no range that the node has left. While the node holds a replica of the range, that
+/// replica is the later word.
 // D-211
+// D-251: the placeholder's vote.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Marks(Arc<Mutex<BTreeMap<RangeId, Mark>>>);
 
@@ -708,10 +758,12 @@ mod tests {
 
     use super::*;
     use crate::install::tests::on_a_node;
+    use crate::variant::NodeVariants;
     use ananke_env::RangeState;
     use ananke_env::sim::{Sim, SimConfig, SimEnv};
     use ananke_raft::apply::user_key;
     use ananke_raft::client::Response;
+    use ananke_raft::{Configuration, Input, RaftConfig};
 
     fn candidate() -> Candidate {
         Candidate {
@@ -769,6 +821,86 @@ mod tests {
             term,
             vote: vote.map(ServerId),
         }
+    }
+
+    fn at(millis: u64) -> Instant {
+        Instant::from_nanos(millis * 1_000_000)
+    }
+
+    /// A replica that stands in the way of a new one is asked about at the next tick, where for
+    /// one longest election timeout, 200 ms here, there was neither a word of a leader nor a
+    /// question. One nanosecond less is too soon, for a word and for a question alike. The
+    /// question names the last word as it was, so that the proof can be held against the silence
+    /// since. A replica in nobody's way still waits ten.
+    // D-254
+    #[test]
+    fn a_replica_in_the_way_is_asked_about_after_one_timeout_without_a_word_or_a_question() {
+        let (old, other) = (RangeId(2), RangeId(7));
+        let cores = followers(&[META_RANGE, old, other]);
+        let mut quiet = QuietRanges::new(Duration::from_secs(2));
+        let early = |millis: u64| Instant::from_nanos(millis * 1_000_000 - 1);
+        // Before its first tick a replica has no clock, and nothing is asked of it.
+        quiet.in_the_way(old, at(50));
+        assert!(quiet.due(&cores, at(100)).is_empty());
+
+        // The clock began at the first tick. The meta range never has one.
+        for range in [META_RANGE, old] {
+            quiet.in_the_way(range, early(300));
+        }
+        assert!(quiet.due(&cores, early(300)).is_empty());
+        for range in [META_RANGE, old] {
+            quiet.in_the_way(range, at(300));
+        }
+        assert_eq!(quiet.due(&cores, at(310)), [(old, at(100))]);
+
+        // The last question is young, and then it is not. The last word stays what it was.
+        quiet.in_the_way(old, early(510));
+        assert!(quiet.due(&cores, early(510)).is_empty());
+        quiet.in_the_way(old, at(510));
+        assert_eq!(quiet.due(&cores, at(510)), [(old, at(100))]);
+
+        // A leader's word is young, and then it is not.
+        quiet.heard(old, at(520));
+        quiet.in_the_way(old, early(720));
+        assert!(quiet.due(&cores, early(720)).is_empty());
+        quiet.in_the_way(old, at(720));
+        assert_eq!(quiet.due(&cores, at(720)), [(old, at(520))]);
+        let asked = |last_contact| Candidate {
+            last_contact,
+            ..candidate()
+        };
+        assert!(quiet.still_quiet(&asked(at(520))));
+        quiet.heard(old, at(730));
+        assert!(!quiet.still_quiet(&asked(at(520))));
+
+        // Whoever stands in nobody's way is asked about ten timeouts after its last word.
+        assert!(quiet.due(&cores, early(2100)).is_empty());
+        assert_eq!(quiet.due(&cores, at(2100)), [(other, at(100))]);
+    }
+
+    /// Whoever leads its range hears its leader at every tick, and is asked about by nobody,
+    /// however long the node's ticks were held up before it stood in the way.
+    // D-254
+    #[test]
+    fn a_leader_in_the_way_is_never_asked_about() {
+        let old = RangeId(2);
+        let mut cores = Cores::new(NodeVariants::correct());
+        let raft = RaftConfig {
+            range: old.get(),
+            ..RaftConfig::default()
+        };
+        let mut leader = Raft::new(ServerId(3), Configuration::of(&[ServerId(3)]), raft, 7);
+        for _ in 0..200 {
+            leader.step(Input::Tick);
+        }
+        assert_eq!(leader.role(), Role::Leader);
+        cores.insert(old, leader);
+        let mut quiet = QuietRanges::new(Duration::from_secs(2));
+        assert!(quiet.due(&cores, at(100)).is_empty());
+        quiet.in_the_way(old, at(5_000));
+        assert!(quiet.due(&cores, at(5_000)).is_empty());
+        quiet.in_the_way(old, at(5_100));
+        assert!(quiet.due(&cores, at(5_100)).is_empty());
     }
 
     /// A mark's file name says all of it and is read back to that. It belongs to one engine:
