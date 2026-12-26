@@ -46890,7 +46890,7 @@ Over seeds 0 to 999, before anything was drawn for them
 | a | a node that is no voter applies a split, so it must drop the right half's keys and make no replica of it (D-228) | 43 | drawn: `Kind::AfterSplit` |
 | b | the leader crashes while the node that comes catches up, and the change is lost with it (D-032, D-234) | 62 | drawn: `Kind::LeaderLost` |
 | c | a split is asked for while a move is under way, and the leader refuses it (Q23) | 104 | counted, not drawn |
-| d | a node is given back a range that it had moved away and deleted (Q26) | 37 | drawn: `Kind::Back` |
+| d | a node is given a range again whose replica it had deleted, because the range had left it or because a move to it had come to nothing (Q26) | 37 | drawn: `Kind::Back` |
 
 A hundred seeds, the tier of CI, miss a situation that 104 of 1,000 reach once in 58,000 tries. So (c) needs no draw.
 The bar for the other three is 67 of 1,000: a hundred seeds miss that once in 1,000 tries.
@@ -46930,18 +46930,29 @@ Seeds 0 to 9,999, the full check ([run](https://github.com/pchrysostomou/ananke/
 | d, back | 1,079 | 705 | 1,274 | 1,500 |
 | c, a split refused | not drawn | | 1,156 | 216,000 |
 
+On (d) the table counts both ways to it. A plain move never brings a range back, so it reaches (d) only by a move that
+came to nothing and was begun again. Of the 105 seeds below 1,000 that draw `Kind::Back`, 67 come to (d): 58 give the
+range back to the node that it had left, and 9 only begin a failed move again
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51965808172)).
+
 Of the 861 seeds below 1,000 that move something, 432 make the plain move. A seed with a harder one is good for the
 plain one's checks too, for each of them begins as a plain move or ends as one. The sweep now takes 5,735.7 CPU
 seconds at 10,000 seeds, by D-206's recipe on three machines
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957803208)). It was 5,227.5.
 
-- **What is asserted**, from a hundred seeds on: each draw came to its situation on a seed that drew it, and a split
-  was refused while a node caught up. On every run: no replica applied a split as nothing under a joint configuration,
-  the one in force while the voters change, for a leader refuses such a split.
+- **What is asserted.** From a hundred seeds on, each draw came to its situation on a seed that drew it, and a split
+  was refused while a node caught up. From a thousand on, more than one in six of the seeds that drew (a) came to it,
+  and more than one in three of those that drew (b) or (d). On every run, no replica applied a split as nothing under
+  a joint configuration, the one in force while the voters change, for a leader refuses such a split.
+- **What a hundred seeds do not hold.** A seed whose draw does nothing still comes to its situation now and then, as a
+  plain move does. A hundred seeds draw (a) about 26 times. An operator that asks for no split came to (a) on 2 of
+  them, and CI is green under it. The tiers of 1,000 and 10,000 seeds are not: on 1,000 it is 12 of 213, against 82.
 - **The breaks.** Each draw switched off, each count blind: seven breaks, each red by the assertion made for it, and
-  the control green ([run](https://github.com/pchrysostomou/ananke/actions/runs/51944253663)). A leader that lets a
-  split through under a joint configuration is red by the last assertion, on seed 96
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957659855)).
+  the control green ([run](https://github.com/pchrysostomou/ananke/actions/runs/51944253663)). Then four in which the
+  draw stays and its part goes, at 1,000 seeds: no split is asked for, the split's left half is given a wrong
+  generation, the range never goes back, another node than the leader crashes. Each is red by the bar of a thousand
+  seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51968274370)). A leader that lets a split through under a joint configuration is red by the last
+  assertion, on seed 96 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957659855)).
 
 ### What the harder moves found
 
@@ -46972,7 +46983,10 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
   check 18 like the others ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962088176); its page is red
   for a third case that never ran, since its patch did not apply), and
   `an_answer_that_says_more_than_the_log_holds_stops_no_leader` holds the core: with the difference as it was it is red
-  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962187785)).
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962187785)). A follower that acknowledges all that it
+  has, and not only what it was sent, comes to that line too. With one, the old line panics on six seeds of the first
+  1,000 of the membership sweep. The new one lets the run go on, and the check on a commit's majority names eleven,
+  those six among them ([run](https://github.com/pchrysostomou/ananke/actions/runs/51966969115)).
 
 **Check 22.** A leader may take a change of voters only after it has applied the first entry of its own term. The first lines of
 `Raft::on_change` alone decide that. By reading, none of Stage D's twelve broken servers changes them, what the leader

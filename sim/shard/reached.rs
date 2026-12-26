@@ -7,7 +7,8 @@
 //!   change goes with it (D-032), and the move's operator has to begin it again (D-234);
 //! - a split is asked for while the range's voters change. Its leader refuses it (Q23), and no
 //!   replica ever finds a joint configuration in force where it applies a split;
-//! - a node is given a range again whose replica it had removed (Q26, D-211).
+//! - a node is given a range again whose replica it had removed (Q26, D-211), because the range had
+//!   left it or because a move to it had come to nothing.
 
 use ananke_env::{ApplyEffect, RangeRemovedCause, RebalancePhase};
 
@@ -50,7 +51,8 @@ pub struct Reached {
     /// The changes whose leader crashed while the node that they bring was catching up.
     pub leaders_lost: Vec<LeaderLost>,
     /// Splits that applied as nothing on a replica whose configuration in force at the split was
-    /// joint, each as the range, the split's index and the node.
+    /// joint, each as the range, the split's index and the node. A node's registration that is
+    /// refused applies as nothing too, in the meta range alone, which no move here touches.
     pub refused_under_joint: Vec<(u64, u64, u64)>,
     /// The replicas that a node was given after it had removed one of the same range, each as the
     /// range and the node.

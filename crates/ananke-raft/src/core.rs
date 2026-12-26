@@ -2225,8 +2225,9 @@ impl Raft {
                 let mut designated = false;
                 for progress in self.progress.values_mut() {
                     progress.quiet_ticks += 1;
-                    // D-NNN: a follower that says it has more than this log holds is not behind.
-                    // Only two groups under one range id bring that about, and the checks name it.
+                    // D-NNN: a follower that says it has more than this log holds is not behind. No
+                    // correct one says so. Two groups under one range id do (check 18), and so does
+                    // one that acknowledges more than it was sent (a commit without a majority).
                     if !progress.needs_snapshot
                         && last.saturating_sub(progress.matched) > threshold
                         && progress.quiet_ticks >= quiet

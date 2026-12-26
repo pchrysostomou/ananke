@@ -483,8 +483,9 @@ fn a_lagging_follower_blocks_compaction_until_it_is_designated() {
 }
 
 /// A follower that acknowledges more than the leader's log holds stops no leader. No correct
-/// cluster has one: it takes two groups that go by one range id, as `IdBlockResumed` makes them.
-/// The checks name that fault, and they can only if the run goes on.
+/// cluster has one. Two groups that go by one range id bring it about, as `IdBlockResumed` makes
+/// them, and so does a follower that acknowledges more than it was sent. The checks name both
+/// faults, and they can only if the run goes on.
 // D-NNN
 #[test]
 fn an_answer_that_says_more_than_the_log_holds_stops_no_leader() {

@@ -635,10 +635,10 @@ fn print_moves(seen: &[Seen]) {
     );
     let let_go: Vec<u64> = seen.iter().filter(|s| s.let_go).map(|s| s.seed).collect();
     few_moves_are_let_go("the correct system", seen.len(), &let_go);
-    // Of seeds 0 to 999 a move was seen done on 739, was begun again on 109, gave nodes 4 or 5 a
-    // right half on 247 and had a node remove its replica on 532. An answer went back for want of a
-    // route on 70, 10 of them among the first hundred. The rarest of these is missing from a
-    // hundred seeds about once in 1,400 times (D-061).
+    // Of seeds 0 to 999 a move was seen done on 753, was begun again on 218, gave nodes 4 or 5 a
+    // right half on 286 and had a node remove its replica on 604. An answer went back for want of a
+    // route on 86, 10 of them among the first hundred. The rarest of these is missing from a
+    // hundred seeds about once in 8,000 times (D-061).
     if seen.len() >= 100 {
         let on = seen.iter().filter(|s| s.moves.done > 0).count();
         assert!(
@@ -704,37 +704,50 @@ fn print_reached(seen: &[Seen]) {
     count("of those, the move begun again", &|s| {
         s.reached.0.leaders_lost.iter().filter(|l| l.again).count()
     });
-    // What each harder move is drawn for, and on how many of its seeds the run came to that.
+    // What each harder move is drawn for, on how many of its seeds the run came to that, and the
+    // part of them, one in so many, that has to be passed from a thousand seeds on.
     type Of<T> = fn(&Seen) -> T;
-    let drawn: [(&str, Of<bool>, Of<usize>); 3] = [
+    let drawn: [(&str, Of<bool>, Of<usize>, usize); 3] = [
         (
             "a move just after its range split",
             |s| matches!(s.kind, Some(Kind::AfterSplit(_))),
             |s| s.reached.0.on_non_voters.len(),
+            6,
         ),
         (
             "a move back to the node that the range left",
             |s| matches!(s.kind, Some(Kind::Back(_))),
             |s| s.reached.0.readds.len(),
+            3,
         ),
         (
             "a crash of the leader that brings the new server up to date",
             |s| matches!(s.kind, Some(Kind::LeaderLost)),
             |s| s.reached.0.leaders_lost.len(),
+            3,
         ),
     ];
-    for (what, drew, came) in drawn {
+    for (what, drew, came, one_in) in drawn {
         let drew: Vec<&Seen> = seen.iter().filter(|s| drew(s)).collect();
         let reached = drew.iter().filter(|s| came(s) > 0).count();
         println!(
             "shard reached: {what}: drawn on {} seeds, reached on {reached} of them",
             drew.len(),
         );
-        // The plain move comes to each of the three on 37 to 62 of 1,000 seeds, so the sum over all
-        // seeds says nothing of the draw. This does.
+        // The plain move comes to each of the three on 37 to 62 of 1,000 seeds, and so does a seed
+        // whose draw does nothing. A hundred seeds draw each too seldom to tell the two apart, so
+        // they are asked for one alone. Of a thousand, 82 of 213 came to the first, 67 of 105 to
+        // the second and 88 of 111 to the third. With no split asked for, no way back and another
+        // node crashed it was 12, 13 and 3.
         assert!(
             seen.len() < 100 || reached > 0,
             "{what} came to nothing on each of the {} seeds that drew it",
+            drew.len()
+        );
+        assert!(
+            seen.len() < 1_000 || one_in * reached > drew.len(),
+            "{what} came about on {reached} of the {} seeds that drew it, not on more than one in \
+             {one_in}, as it does where the draw does its part",
             drew.len()
         );
     }
