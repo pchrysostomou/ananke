@@ -246,6 +246,12 @@ pub struct RunHeader {
 }
 
 impl RunHeader {
+    /// Measurement only.
+    #[must_use]
+    pub fn seed(&self) -> u64 {
+        self.config.seed
+    }
+
     fn from_state(st: &State) -> Self {
         Self {
             config: st.config.clone(),
