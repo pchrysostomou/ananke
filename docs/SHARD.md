@@ -1729,30 +1729,44 @@ only when its consequence lands.
 18. **Descriptor lineage.** Fold `RangeSplit`, `RangeCreated`, `RangeMerged` and
     `RangeDescriptor` with check 7's map and check 11's configuration history, at the
     first apply of each (range, index). At a split of P at `s` with key `k`, where P's
-    descriptor before `s` is `[x, y)` at g: P's value at `s` is `[x, k)` at g + 1 with
-    P's voters, and R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with the
-    voters of P's plain configuration in force at `s`, floor index `s` and floor term 1
-    (Q20). At a merge of
-    R into L at `m`: L's value at `m` is `[L's start, R's end at f)` at max(g_L', g_R) +
-    1 with L's voters. At any other change of a range's value at index `i`: the span is
-    unchanged; the generation rises by exactly one where the entry at `i` is a plain
-    configuration following a joint one, and the voters then equal that configuration's;
-    anywhere else generation and voters are unchanged and only the state moves, along
-    `Live`→`Merging`→`Live` or `Live`→`Subsumed`→`Live`. Installs and restatements are
-    check 7's. And the right half's id is fresh (Q17, §5): folding also `RangeIdsLeased`
-    by the first apply of each of range 0's indices, and check 1's map, no two
-    `RangeIdsLeased` grant a common id; at the first apply of a split of P that took
-    effect, with `right` R, no `RangeCreated` of R and no `RangeSplit` whose `range` or
-    `right` is R was traced before that split's first `RangeSplit`, and R lies in a
-    block a `RangeIdsLeased` traced before it granted to the node that led P in the
-    split entry's term, carrying the run that node's last `RangesRestated` before it
-    took office in that term stated (D-137: the run, not only the node, §5's second
-    rule). The clauses on values and on configurations wait, as in check 9, where the
-    replica had stated a value below the change that no apply has traced, or where no
-    apply has traced the latest configuration below it. A node can have a range before
-    the split that makes it is traced, by an install or as the parent of a split. That
-    split then lies at or below the replica's index, and the map comes to the replica's
-    generation. If not, the id was taken twice (D-224). Cheap, exact.
+    descriptor before `s` is `[x, y)` at g, `Live`: P's value at `s` is `[x, k)` at g +
+    1 with P's voters, and R's `RangeCreated { cause: split }` is `[k, y)` at g + 1 with
+    the voters of P's plain configuration in force at `s`, floor index `s` and floor
+    term 1 (Q20). A split that finds P merging or frozen is a violation, whatever it
+    leaves: only the merge's own entries take effect there (§6). At a merge of R into L
+    at `m`: L was in the attempt that the merge names, and L's value at `m` is `[L's
+    start, R's end at f)` at max(g_L', g_R) + 1 with L's voters. At any other change of
+    a range's value at index `i`: the span is unchanged; the generation rises by exactly
+    one where the entry at `i` is a plain configuration following a joint one, and the
+    voters then equal that configuration's; anywhere else generation and voters are
+    unchanged and only the state moves, along `Live`→`Merging`→`Live` or
+    `Live`→`Subsumed`→`Live`. Installs and restatements are check 7's. And the right
+    half's id is fresh (Q17, §5): folding also `RangeIdsLeased` by the first apply of
+    each of range 0's indices, and check 1's map, no two `RangeIdsLeased` grant a common
+    id; at the first apply of a split of P that took effect, with `right` R, no
+    `RangeCreated` of R and no `RangeSplit` whose `range` or `right` is R was traced
+    before that split's first `RangeSplit`, and R lies in a block a `RangeIdsLeased`
+    traced before it granted to the node that led P in the split entry's term, carrying
+    the run that node's last `RangesRestated` before it took office in that term stated
+    (D-137: the run, not only the node, §5's second rule). The clauses on values and on
+    configurations wait, as in check 9, where the replica had stated a value below the
+    change that no apply has traced, or where no apply has traced the latest
+    configuration below it. A merge waits as well until the map has R at the generation
+    that its record names. And all of them wait for a change of the state, which keeps
+    the generation (D-NNN): where the replica had stated another state than the map has,
+    and where an install made it, whose record says no state, above a value that is not
+    live, until every entry between the two has been traced. Only a live range takes a
+    split or new voters, so above a live value these two are judged at once, and the
+    state that the split found is asked again when those entries have been traced. Where
+    the run ends first, a change that waits for the state alone is judged by what its
+    replica had stated, and an installed replica had the state that the change can start
+    from: a correct run ends so where a crash cut the trace of every replica that
+    applied the change below. Any other change that still waits is a violation where it
+    was one when it began to wait, or where the map as it stands makes it one. A node
+    can have a range before the split that makes it is traced, by an install or as the
+    parent of a split. That split then lies at or below the replica's index, and the map
+    comes to the replica's generation. If not, the id was taken twice (D-224). Cheap,
+    exact.
 19. **The ranges tile the keyspace.** Fold check 7's map, in record order by first apply:
     the latest value of every range, with a range dropped at the first `RangeMerged` that
     names it as `right` until a later new value of it is traced. After every event no two
