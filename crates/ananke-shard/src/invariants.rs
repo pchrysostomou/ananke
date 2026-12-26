@@ -2169,6 +2169,10 @@ impl OneOwnerPerKey {
     }
 }
 
+/// How check 12's words begin.
+// D-NNN
+const FREEZE_ENDS: &str = "freeze ends:";
+
 /// How the folds that wait for a change end their words at a run's end.
 // D-224
 const UNTRACED: &str = "judged where the run ends, for no apply had traced the change that it \
@@ -4663,6 +4667,12 @@ pub enum Fold {
     /// have no number.
     // D-234
     MoveBound,
+    /// Check 12: a freeze ends by its merge, or by an unfreeze after its attempt's abort.
+    // D-244, D-NNN
+    FreezeEnds,
+    /// Check 22's clause that no change of voters is accepted on a merging or frozen range.
+    // D-244, D-NNN
+    ChangeWhileMerging,
     /// Check 24: an install puts down what its take held. It is asked at a run's end
     /// ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
     // D-216
@@ -4671,12 +4681,12 @@ pub enum Fold {
 
 impl Fold {
     /// Every fold, in the order [`Checker::verdict`] asks them — 7, 9, 10, 16, 17, 18, 20,
-    /// check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, then check 19 — and then check
-    /// 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]).
+    /// check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, then check 19, check 12 and check 22's clause on a
+    /// merge — and then check 8's right half's clause and check 24, which it does not ask ([`Fold::VERDICT`]).
     // PROPOSED(D-140): check 19.
     // D-216: check 24.
     // D-228: check 8's clause on a non-voter.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4696,6 +4706,8 @@ impl Fold {
         Self::ReturnAfterRemoval,
         Self::MoveBound,
         Self::Tiling,
+        Self::FreezeEnds,
+        Self::ChangeWhileMerging,
         Self::RightHalf,
         Self::InstalledState,
     ];
@@ -4714,7 +4726,7 @@ impl Fold {
     // D-116: the created-twice clause.
     // D-228: the clause on a non-voter, last of check 8's.
     // PROPOSED(D-140): check 19 after every other.
-    pub const VERDICT: [Self; 19] = [
+    pub const VERDICT: [Self; 21] = [
         Self::DescriptorAgreement,
         Self::ServingWithinSpan,
         Self::GenerationsRise,
@@ -4734,6 +4746,8 @@ impl Fold {
         Self::ReturnAfterRemoval,
         Self::MoveBound,
         Self::Tiling,
+        Self::FreezeEnds,
+        Self::ChangeWhileMerging,
     ];
 
     /// The check of SHARD.md §8 the fold is; check 8 is five folds and check 18 two. The bound on
@@ -4760,6 +4774,8 @@ impl Fold {
             Self::RemovalDurability => 21,
             Self::ReturnAfterRemoval => 23,
             Self::MoveBound => 0,
+            Self::FreezeEnds => 12,
+            Self::ChangeWhileMerging => 22,
             Self::InstalledState => 24,
         }
     }
@@ -4789,6 +4805,8 @@ impl Fold {
             Self::RemovalDurability => "removal durability:",
             Self::ReturnAfterRemoval => "return after removal:",
             Self::MoveBound => "move bound:",
+            Self::FreezeEnds => FREEZE_ENDS,
+            Self::ChangeWhileMerging => "membership change on a merging or frozen range:",
             Self::InstalledState => "installed state:",
         }
     }
@@ -4817,7 +4835,7 @@ impl std::fmt::Display for Fold {
     }
 }
 
-/// The range layer's folds — checks 7 to 10, 14 to 17 and 19 to 25, and check 18's two
+/// The range layer's folds — checks 7 to 10, 12, 14 to 17 and 19 to 25, and check 18's two
 /// clauses — as one incremental checker: fed the records since its last look, with a verdict at
 /// any prefix that is what the folds over the whole prefix report, in the same words
 /// (D-046), for each fold on its own ([`Checker::verdict_of`], check 8 a verdict per
@@ -4854,6 +4872,8 @@ pub struct Checker {
     factor: Option<factor::ReplicationFactor>,
     // D-234
     moves: moves::MoveBound,
+    // D-244, D-NNN
+    merges: merge::Merges,
     readd: ReaddWindow,
     // D-223
     routes: Routes,
@@ -4915,6 +4935,7 @@ impl Checker {
             factor.push(record);
         }
         self.moves.push(record);
+        self.merges.push(record);
         self.readd.push(record);
         self.routes.push(record);
     }
@@ -4924,6 +4945,14 @@ impl Checker {
     #[must_use]
     pub fn routes(&self) -> &Routes {
         &self.routes
+    }
+
+    /// The freezes and what ended them. A run asks from this how long a range stayed frozen
+    /// ([`merge::Merges::bound_verdict`]), for only the caller knows the bound.
+    // D-244, D-NNN
+    #[must_use]
+    pub const fn merges(&self) -> &merge::Merges {
+        &self.merges
     }
 
     /// The longest that an operator took of the bound on a move ([`Fold::MoveBound`]) before it
@@ -5001,6 +5030,10 @@ impl Checker {
             Fold::RemovalDurability => self.durability.verdict(),
             Fold::ReturnAfterRemoval => self.returning.verdict(),
             Fold::MoveBound => self.moves.error.clone().map_or(Ok(()), Err),
+            Fold::FreezeEnds => {
+                (self.merges.verdict()).map_err(|fault| format!("{FREEZE_ENDS} {fault}"))
+            }
+            Fold::ChangeWhileMerging => self.merges.change_verdict(),
             Fold::InstalledState => self.installed.verdict(),
         }
     }
@@ -5008,7 +5041,7 @@ impl Checker {
     /// Every fold's own verdict, in [`Fold::ALL`]'s order.
     // D-106: a verdict per fold.
     // PROPOSED(D-140): and check 19's.
-    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 21] {
+    pub fn verdicts(&self) -> [(Fold, Result<(), String>); 23] {
         Fold::ALL.map(|fold| (fold, self.verdict_of(fold)))
     }
 
@@ -5128,13 +5161,15 @@ impl Checker {
             | Fold::RemovalDurability
             | Fold::ReturnAfterRemoval
             | Fold::MoveBound
+            | Fold::FreezeEnds
+            | Fold::ChangeWhileMerging
             | Fold::InstalledState => self.verdict_of(fold),
         }
     }
 
     /// Every fold's own verdict on a whole run, in [`Fold::ALL`]'s order.
     // D-224
-    pub fn ends(&self) -> [(Fold, Result<(), String>); 21] {
+    pub fn ends(&self) -> [(Fold, Result<(), String>); 23] {
         Fold::ALL.map(|fold| (fold, self.ended_of(fold)))
     }
 }
@@ -9208,14 +9243,14 @@ mod tests {
         assert_eq!(
             Fold::VERDICT.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22
             ],
             "the order the checker's verdict asks the folds in"
         );
         assert_eq!(
             Fold::ALL.map(Fold::check),
             [
-                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 8, 24
+                7, 9, 10, 16, 17, 18, 18, 20, 8, 8, 8, 8, 22, 14, 15, 21, 23, 0, 19, 12, 22, 8, 24
             ],
             "every fold: the verdict's, check 8's right half's clause, check 24"
         );

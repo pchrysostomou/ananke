@@ -64,7 +64,14 @@ fn restarts(node: u64, index: u64, state: &RangeState) -> Vec<TraceRecord> {
 /// Range 2 on three nodes. `node` applies the first five entries of its log. The fourth leaves
 /// the range in `state`, and the others are puts.
 fn five_entries(nodes: &[u64], state: &RangeState) -> Vec<TraceRecord> {
-    let mut records = Vec::new();
+    // The attempt that a frozen range is let go from (check 12).
+    let abort = TraceEvent::RangeMergeAborted {
+        range: 4,
+        right: 2,
+        begun: 9,
+        index: 12,
+    };
+    let mut records = vec![record(2, abort)];
     for node in nodes {
         records.extend((1..=3).map(|index| puts(*node, index, &RangeState::Live)));
         if *state == RangeState::Live {
@@ -315,5 +322,35 @@ fn a_replica_that_acts_against_the_state_it_stated_is_named_at_once() {
             "{ended}"
         );
         assert!(ended.ends_with(UNTRACED), "{ended}");
+    }
+}
+
+#[test]
+fn the_checker_asks_what_ended_a_freeze_and_whether_a_frozen_range_took_new_voters() {
+    let mut begin = vec![created(2, 2, b"a", b"k", 1, &[1, 2, 3]), restated(2, &[2])];
+    begin.extend(five_entries(&[2], &frozen(4)));
+    let unfrozen = [begin.clone(), changes(2, 6, &RangeState::Live)].concat();
+    judged(&unfrozen, None);
+    let change = TraceEvent::RaftChangeAccepted {
+        range: 2,
+        voters: vec![1, 2, 4],
+        applied: 5,
+        term: 1,
+    };
+    let voters = [begin, vec![record(2, change)]].concat();
+    let mut unasked = unfrozen;
+    let abort = unasked.remove(2);
+    assert!(matches!(abort.event, TraceEvent::RangeMergeAborted { .. }));
+    for (fold, records) in [
+        (Fold::FreezeEnds, unasked),
+        (Fold::ChangeWhileMerging, voters),
+    ] {
+        let checker = folded(&records);
+        assert_eq!(checker.merges().freezes().count(), 1);
+        for said in [checker.verdict_of(fold), checker.ended_of(fold)] {
+            let said = said.expect_err("a violation");
+            assert!(said.starts_with(fold.words()), "{said}");
+        }
+        assert!(checker.verdict().is_err());
     }
 }
