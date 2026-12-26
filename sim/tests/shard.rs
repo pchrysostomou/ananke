@@ -108,6 +108,8 @@ struct Seen {
     retries_answered: Vec<(&'static str, bool, bool)>,
     /// The holds of a core for an install (D-237).
     install_holds: Vec<raft::InstallHold>,
+    // D-247: and for a deletion.
+    deletion_holds: Vec<raft::DeletionHold>,
     /// The first install whose hold has no record where it began (D-237).
     install_unstarted: Option<String>,
     /// The askers refused `NoRangeId` that stopped with no answer, asked of or not (D-143).
@@ -422,6 +424,7 @@ fn seen_of(seed: u64) -> Seen {
             .filter(|(_, changing, refused)| !changing.is_zero() || *refused > 0)
             .collect(),
         install_holds: report.checked.install_holds(),
+        deletion_holds: raft::deletion_holds(&report.checked.records, &report.checked.run),
         install_unstarted: report.checked.install_holds_have_their_start().err(),
         retries_unanswered: report
             .driver
@@ -751,6 +754,11 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         judged += s.judged;
     }
     println!("shard: {judged}");
+    // D-251: a leader counts no answer that says more than its own log holds.
+    assert_eq!(
+        judged.beyond, 0,
+        "an answer said more than its leader's log holds"
+    );
     // D-195: printed at every tier, not asserted.
     let mut unheld = raft::UnheldAnswers::default();
     let mut clients = raft::ClientStats::default();
@@ -935,6 +943,11 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         .flat_map(|(seed, s)| s.install_holds.iter().map(move |hold| (*hold, seed)))
         .collect();
     println!("{}", raft::holds_of_a_sweep("shard", &holds));
+    let holds: Vec<(raft::DeletionHold, u64)> = (0u64..)
+        .zip(&seen)
+        .flat_map(|(seed, s)| s.deletion_holds.iter().map(move |hold| (*hold, seed)))
+        .collect();
+    println!("{}", raft::deletions_of_a_sweep("shard", &holds));
     let unstarted: Vec<&String> = seen
         .iter()
         .filter_map(|s| s.install_unstarted.as_ref())
@@ -1788,7 +1801,7 @@ struct PlaceholderGrants {
 fn placeholder_grants_judged(records: &[TraceRecord]) -> PlaceholderGrants {
     let mut found = PlaceholderGrants::default();
     // Check 20 fed every record but the grants, cloned at each grant to judge it alone.
-    let mut fold = invariants::PlaceholderGrantsNothing::default();
+    let mut fold = invariants::PlaceholderVotesOnce::default();
     let mut placeholders: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut restated: BTreeSet<(u64, u64)> = BTreeSet::new();
     // (node, range): restated before the node's refusal, and nothing since.
@@ -5937,4 +5950,467 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
 
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+// --- Trial only, never merged: the searches of the audit of the pins (group C).
+
+fn pins_number(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |n| n.parse().expect("a number"))
+}
+
+fn pins_cut(text: &str, most: usize) -> String {
+    text.chars()
+        .take(most)
+        .collect::<String>()
+        .replace('\n', " ")
+}
+
+fn pins_fails(what: impl FnOnce()) -> Option<String> {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(what)).err()?;
+    let said = caught
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| caught.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    Some(pins_cut(&said, 260))
+}
+
+/// The sets with the rules of `off` taken out: 249, 250 and 251.
+fn pins_off(off: &str, cores: Variants, range: RangeVariants) -> (Variants, RangeVariants) {
+    let (mut cores, mut range) = (cores, range);
+    if off.contains("249") {
+        range = range
+            .with(RangeVariant::ClientTakesAnyRefusal)
+            .with(RangeVariant::SpanBeforeRecord);
+    }
+    if off.contains("250") {
+        cores = cores
+            .with(Variant::TakesWhileItStreams)
+            .with(Variant::WritesDuringAHandOver);
+    }
+    if off.contains("251") {
+        range = range.with(RangeVariant::PlaceholderNeverVotes);
+    }
+    (cores, range)
+}
+
+fn pins_env() -> String {
+    std::env::var("OFF").unwrap_or_default()
+}
+
+fn pins_plain(seed: u64, off: &str, cores: Variants) -> shard::Report {
+    let (cores, range) = pins_off(off, cores, RangeVariants::correct());
+    pinned_of(seed, cores, NodeVariants::correct(), range)
+}
+
+fn pins_search(what: &str, count: u64, run: impl Fn(u64) -> Vec<String> + Sync + Send) {
+    assert!(count <= 1000, "a case has 1,000 seeds at most");
+    let from = pins_number("FROM", 0);
+    std::panic::set_hook(Box::new(|_| {}));
+    let found = sweep(count, |n| (from + n, run(from + n)));
+    for (seed, said) in &found {
+        for line in said {
+            println!("PIN|{what}|{seed}|{line}");
+        }
+    }
+    println!(
+        "PIN|{what}|runs {} from {from} off {:?}",
+        found.len(),
+        pins_env()
+    );
+}
+
+/// Each right half whose voters had the shape of the old exception, or whose leader needed a placeholder's vote.
+fn pins_halves(report: &shard::Report) -> Vec<String> {
+    let mut said = Vec::new();
+    let records = report.records();
+    let lags = report.meta_lags_of_live_ranges();
+    let halves = report.right_halves();
+    let bound = report.meta_converges_without_the_exception().err();
+    for (range, half) in &halves {
+        let lag = lags.iter().find(|lag| lag.range == *range);
+        if half.excused() {
+            said.push(format!(
+                "HALF range {range} still {} named {:?} of {:?} bound {:?} {half:?}",
+                half.still_excused(),
+                lag.and_then(|lag| lag.named),
+                lag.map(|lag| (lag.generation, lag.due)),
+                bound.as_ref().map(|why| pins_cut(why, 160))
+            ));
+        }
+    }
+    for (at, record) in records.iter().enumerate() {
+        let TraceEvent::RaftLeader {
+            server,
+            range,
+            term,
+            ..
+        } = record.event
+        else {
+            continue;
+        };
+        if !halves.contains_key(&range) {
+            continue;
+        }
+        let gave = |node: u64| {
+            records[..at].iter().any(|r| matches!(r.event,
+            TraceEvent::RaftVote { server: of, range: g, term: t, candidate, granted: true, pre: false }
+                if (of, g, t, candidate) == (node, range, term, server)))
+        };
+        let promised = |node: u64| {
+            records[..at].iter().any(|r| node_of(r) == Some(node) && matches!(r.event,
+            TraceEvent::RangePromised { range: g, term: t, vote: Some(v) } if (g, t, v) == (range, term, server)))
+        };
+        let voters: Vec<u64> = (1..=8).filter(|n| *n != server && gave(*n)).collect();
+        let empty: Vec<u64> = (1..=8).filter(|n| *n != server && promised(*n)).collect();
+        if !empty.is_empty() && voters.iter().all(|n| empty.contains(n)) {
+            said.push(format!(
+                "LED range {range} by {server} in term {term} at {:?}, placeholders' votes {empty:?}, replicas' {voters:?}, healed {:?}, named {:?}",
+                record.at, report.last_fault_healed, lags.iter().find(|lag| lag.range == range).map(|lag| (lag.due, lag.named))
+            ));
+        }
+    }
+    said
+}
+
+/// The situations of the plain pins in one run. `whole` asks the tests' own functions too, which run the variants.
+fn pins_said_of_a_plain(report: &shard::Report, off: &str, whole: bool) -> Vec<String> {
+    let mut said = Vec::new();
+    let seed = report.seed;
+    if let Err(why) = report.check() {
+        said.push(format!("FAILS {}", pins_cut(&why, 300)));
+    }
+    let empties = report.no_range_ids();
+    if report.refusals().is_empty()
+        && empties
+            .iter()
+            .any(|empty| empty.restarted.is_some() && !empty.leased_since_restart)
+    {
+        let why = pins_fails(|| a_new_runs_empty_block_refuses_a_split(report, empties[0].node));
+        said.push(format!(
+            "EMPTY {} on node {} holds {why:?}",
+            empties.len(),
+            empties[0].node
+        ));
+    } else if empties.iter().any(|empty| empty.leased_since_restart) {
+        said.push(format!("EMPTY-GRANTED {empties:?}"));
+    }
+    let made = right_halves_made_quarantined(report);
+    let (cores, _) = pins_off(off, Variants::default(), RangeVariants::correct());
+    if !made.is_empty() {
+        said.push(format!(
+            "QUARANTINED {made:?} refused {:?}",
+            report.refusals().iter().map(|r| r.0).collect::<Vec<_>>()
+        ));
+        for (node, split) in &made {
+            if !whole {
+                break;
+            }
+            let why = pins_fails(|| {
+                a_restart_restates_a_quarantine_taken_at_a_split(seed, cores, *node, *split)
+            });
+            said.push(format!(
+                "RESTATES node {node} split {split:?} holds {why:?}"
+            ));
+        }
+        for (node, first) in &made {
+            for (_, second) in made.iter().filter(|(on, s)| on == node && s.0 == first.1) {
+                for (_, third) in made.iter().filter(|(on, t)| on == node && t.0 == second.1) {
+                    let chain = [*first, *second, *third];
+                    let why = if whole {
+                        pins_fails(|| {
+                            a_chain_of_splits_carries_a_quarantine_down(seed, cores, *node, chain)
+                        })
+                    } else {
+                        None
+                    };
+                    said.push(format!(
+                        "CHAIN node {node} {chain:?} asked {whole} holds {why:?}"
+                    ));
+                }
+            }
+        }
+    }
+    let records = report.records();
+    let refused = records
+        .iter()
+        .filter(|r| matches!(r.event, TraceEvent::RaftReadRefused { .. }))
+        .count();
+    let unable = records.iter().any(|r| {
+        matches!(
+            r.event,
+            TraceEvent::RaftReadsConfirmable {
+                confirmable: false,
+                ..
+            }
+        )
+    });
+    if refused > 0 || unable {
+        let kept = pins_plain(seed, off, Variant::UnconfirmableReadKept.into())
+            .check()
+            .err();
+        said.push(format!(
+            "READS stores {} refused {refused} unable {unable} kept {:?}",
+            report.refusals().len(),
+            kept.map(|why| pins_cut(&why, 150))
+        ));
+    } else if report.refusals().len() > 1 {
+        said.push(format!(
+            "TWO-STORES {:?}",
+            report.refusals().iter().map(|r| r.0).collect::<Vec<_>>()
+        ));
+    }
+    said.extend(pins_halves(report));
+    said
+}
+
+/// Seed 7745's situation: a placeholder's rejection sent back drops the leader's reads.
+fn pins_returned(seed: u64, off: &str) -> Vec<String> {
+    let run = |node: NodeVariants, whole: bool| {
+        let (cores, range) = pins_off(off, Variants::default(), RangeVariants::correct());
+        if whole {
+            shard::run_to_the_end(seed, cores, node, range)
+        } else {
+            shard::run_of(seed, cores, node, range)
+        }
+    };
+    let report = run(NodeVariants::correct(), false);
+    let mut said = Vec::new();
+    if let Err(why) = report.check() {
+        said.push(format!("FAILS {}", pins_cut(&why, 300)));
+    }
+    let records = report.records();
+    let mut seen = BTreeSet::new();
+    for (at, record) in records.iter().enumerate() {
+        let TraceEvent::PlaceholderRefusalReturned {
+            server,
+            leader,
+            range,
+            ..
+        } = record.event
+        else {
+            continue;
+        };
+        if !seen.insert((server, leader, range)) {
+            continue;
+        }
+        let told = records[at..].iter().position(|r| matches!(r.event,
+            TraceEvent::RaftReadsConfirmable { server: s, range: g, follower, confirmable: false, .. }
+                if (s, g, follower) == (leader, range, server)));
+        let Some(told) = told.map(|told| at + told) else {
+            said.push(format!(
+                "RETURNED node {server} leader {leader} range {range} told nothing"
+            ));
+            continue;
+        };
+        let TraceEvent::RaftReadsConfirmable { dropped, .. } = records[told].event else {
+            continue;
+        };
+        let count = |want: &dyn Fn(&TraceEvent) -> bool| {
+            records[told..].iter().filter(|r| want(&r.event)).count()
+        };
+        let refused =
+            count(&|e| matches!(e, TraceEvent::RaftReadRefused { range: g, .. } if *g == range));
+        let confirmed =
+            count(&|e| matches!(e, TraceEvent::RaftRead { range: g, .. } if *g == range));
+        let mut line = format!(
+            "RETURNED node {server} leader {leader} range {range} dropped {dropped} refused {refused} confirmed {confirmed}"
+        );
+        if dropped > 0 && refused > 0 {
+            let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
+            let named = run(node, false).check().err();
+            let whole = run(node, true);
+            let failed = whole.records().iter().find_map(|r| match &r.event {
+                TraceEvent::RaftServerFailed {
+                    server: s, reason, ..
+                } if *s == leader => Some(pins_cut(reason, 120)),
+                _ => None,
+            });
+            line = format!(
+                "{line} NAMED {:?} FAILED {failed:?}",
+                named.map(|why| pins_cut(&why, 200))
+            );
+        }
+        said.push(line);
+    }
+    said
+}
+
+fn pins_refill(seed: u64, off: &str) -> Vec<String> {
+    let (cores, range) = pins_off(
+        off,
+        Variants::default(),
+        RangeVariants::of(&[RangeVariant::RefusedAfterRefill]),
+    );
+    let report = shard::run_without_moves(seed, cores, NodeVariants::correct(), range);
+    let asked = report.retries_asked();
+    let Some(retried) = asked
+        .iter()
+        .find(|r| r.refusal == Some(SplitRefusal::NotLive))
+    else {
+        return Vec::new();
+    };
+    let why = if off.is_empty() {
+        pins_fails(|| {
+            a_retry_refused_once_the_refill_lands_takes_no_effect(seed, Variants::default())
+        })
+    } else {
+        Some("not asked".to_owned())
+    };
+    vec![format!(
+        "REFILL range {} key {:?} holds {why:?}",
+        retried.range, retried.key
+    )]
+}
+
+fn pins_bound(seed: u64, off: &str) -> Vec<String> {
+    let (cores, range) = pins_off(
+        off,
+        Variants::default(),
+        RangeVariants::of(&[RangeVariant::ClientIgnoresMismatch]),
+    );
+    let report = shard::run_to_the_end_with(
+        seed,
+        shard::Schedule::without_moves(seed),
+        cores,
+        NodeVariants::correct(),
+        range,
+    );
+    let said = report.checked.liveness_by_final_range();
+    let own = if off.is_empty() {
+        Some(write_bound_under_a_client_that_ignores_a_mismatch(
+            seed,
+            shard::Schedule::without_moves(seed),
+        ))
+    } else {
+        None
+    };
+    if !report.checked.uniform() || said.is_ok() && own.as_ref().is_none_or(|own| own.1.is_none()) {
+        return Vec::new();
+    }
+    vec![format!(
+        "BOUND {:?} the test's own {own:?}",
+        said.err().map(|why| pins_cut(&why, 200))
+    )]
+}
+
+#[test]
+fn pins_plain_search() {
+    let off = pins_env();
+    pins_search("plain", pins_number("COUNT", 1000), |seed| {
+        pins_said_of_a_plain(
+            &pins_plain(seed, &off, Variants::default()),
+            &off,
+            off.is_empty(),
+        )
+    });
+}
+
+#[test]
+fn pins_refill_search() {
+    let off = pins_env();
+    pins_search("refill", pins_number("COUNT", 1000), |seed| {
+        pins_refill(seed, &off)
+    });
+}
+
+#[test]
+fn pins_bound_search() {
+    let off = pins_env();
+    pins_search("bound", pins_number("COUNT", 1000), |seed| {
+        pins_bound(seed, &off)
+    });
+}
+
+#[test]
+fn pins_returned_search() {
+    let off = pins_env();
+    pins_search("returned", pins_number("COUNT", 1000), |seed| {
+        pins_returned(seed, &off)
+    });
+}
+
+/// What the old seeds do now and with each rule taken out or left alone.
+#[test]
+fn pins_old() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let sets = [
+        "249-250-251",
+        "",
+        "249",
+        "250",
+        "251",
+        "250-251",
+        "249-251",
+        "249-250",
+    ];
+    for seed in [
+        128, 643, 986, 657, 286, 2805, 300, 546, 313, 423, 2272, 7949,
+    ] {
+        let before = pins_plain(seed, sets[0], Variants::default());
+        for off in sets {
+            let now = pins_plain(seed, off, Variants::default());
+            let (a, b) = (before.records(), now.records());
+            let first = a.iter().zip(b).position(|(a, b)| a != b);
+            let show = |r: Option<&TraceRecord>| {
+                r.map(|r| {
+                    format!(
+                        "{:?} {:?} {}",
+                        r.at,
+                        r.node,
+                        pins_cut(&format!("{:?}", r.event), 130)
+                    )
+                })
+            };
+            println!(
+                "PIN|old plain|{seed}|off {off:?}|stores {:?}|first {first:?} was {:?} is {:?}|{:?}",
+                now.refusals().iter().map(|r| r.0).collect::<Vec<_>>(),
+                first.and_then(|at| show(a.get(at))),
+                first.and_then(|at| show(b.get(at))),
+                pins_said_of_a_plain(&now, off, off.is_empty())
+            );
+        }
+    }
+    for off in sets {
+        for seed in [0, 156] {
+            println!(
+                "PIN|old refill|{seed}|off {off:?}|{:?}",
+                pins_refill(seed, off)
+            );
+        }
+        for seed in [257, 264, 309, 868, 925] {
+            println!(
+                "PIN|old bound|{seed}|off {off:?}|{:?}",
+                pins_bound(seed, off)
+            );
+        }
+        println!(
+            "PIN|old returned|7745|off {off:?}|{:?}",
+            pins_returned(7745, off)
+        );
+        let (cores, range) = pins_off(off, Variants::default(), RangeVariants::correct());
+        let sweep = shard::run_without_moves(1137, cores, NodeVariants::correct(), range);
+        println!(
+            "PIN|old 1137|off {off:?}|check {:?}|{:?}",
+            sweep.check(),
+            pins_halves(&sweep)
+        );
+    }
+    // As the two seeds were found, the exception's readings and what the other checks say.
+    for (name, report) in [
+        ("2272", pinned_as_found(2272)),
+        ("1137 drawn", run_as_found(1137)),
+    ] {
+        println!(
+            "PIN|as found|{name}|check {:?}|retries {:?} moves {:?} losses {:?} votes {:?} new {:?}|stores {:?}|{:?}",
+            report.check(),
+            report.retries_take_effect(),
+            report.moves_without_an_end().map(|u| u.len()),
+            report.losses_are_named(),
+            report.checked.no_vote_after_a_loss(),
+            report.new_voters().map(|_| ()),
+            report.refusals().iter().map(|r| r.0).collect::<Vec<_>>(),
+            pins_halves(&report)
+        );
+    }
 }
