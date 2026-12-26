@@ -1410,16 +1410,17 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(
 /// bound any more, which is asserted.
 ///
 /// All five pins run the schedule without moves, as they were found, and so did the counts above.
-/// The sweep behind them moves replicas (D-239).
+///
+/// **The sweep behind them moves replicas** (D-239), and there the bound trips on 2 of the first
+/// thousand seeds and on 8 of seeds 0 to 2999, of 1,500 uniform ones, each time because no write
+/// completed. At this rate a thousand seeds would miss it about one time in 14, and three thousand
+/// about one time in 3,000. So the sweep takes three thousand at both larger tiers.
 // D-113: §10's second catch, and the reading from the heal on a variant.
 // D-221: a pin for each arm, and the two together over the thousand.
 #[test]
 fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep() {
-    let run = if seeds() >= 1000 {
-        seeds().min(1000)
-    } else {
-        share()
-    };
+    // D-239: three thousand at both larger tiers.
+    let run = if seeds() >= 1000 { 3000 } else { share() };
     let bound = write_bound_under_a_client_that_ignores_a_mismatch;
     // D-239: a pin runs the schedule that it was found on.
     let pinned = |seed| bound(seed, shard::Schedule::without_moves(seed));
@@ -1464,7 +1465,7 @@ fn a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep()
     if seeds() >= 1000 {
         assert!(
             nothing + late > 0,
-            "no client that ignores a mismatch tripped the write bound over the thousand"
+            "no client that ignores a mismatch tripped the write bound over the three thousand"
         );
     }
 }
