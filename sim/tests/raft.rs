@@ -376,6 +376,131 @@ fn seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the
     );
 }
 
+#[allow(clippy::all, unused)]
+fn zz_8261_255(seed: u64) {
+    let report = raft::run(2605, Variant::Correct);
+    report.check().unwrap();
+    assert!(
+        !report.adoption_windows().is_empty(),
+        "seed 2605 adopts no install at all, so the absence below says nothing: re-audit the pin"
+    );
+    let gaps = report.timer_gaps_rescued_by_adoption();
+    assert!(
+        gaps.is_empty(),
+        "seed 2605 reaches an adoption window inside a timer gap again: {gaps:?}; pin the \
+         mechanism — that gap present, holding one completed install, and the check green"
+    );
+    assert_eq!(
+        report.timer_gaps(TimerResets::WITHOUT_ADOPTION),
+        Vec::new(),
+        "the check as it stood on 1a1cad2 flags a stretch on seed 2605 again, which D-063's \
+         arm may or may not exempt: re-audit the pin"
+    );
+
+    // D-231: the window, on a seed that reaches it.
+    let reached = raft::run(seed, Variant::Correct);
+    reached.check().unwrap();
+    let gaps = reached.timer_gaps_rescued_by_adoption();
+    let [gap] = gaps.as_slice() else {
+        panic!(
+            "seed seed no longer has exactly one timer gap that holds a completed install: \
+             {gaps:?}; pin another seed that has one"
+        );
+    };
+    assert_eq!(
+        (gap.server, gap.adoptions, gap.since, gap.at),
+        (
+            1,
+            1,
+            Instant::from_nanos(8_068_384_106),
+            Instant::from_nanos(8_365_046_486)
+        ),
+        "seed seed's gap has moved: {gap:?}"
+    );
+
+    // The pair, a catch again since D-078: the majority is up at the run's end, so the
+    // timer bound is asked of it. The liveness check is asked first (D-231).
+    // PROPOSED(D-078): a follower compacts its log to its own applied index.
+    let buggy = raft::run(2605, Variant::ResetTimerOnAnyRpc);
+    assert_eq!(
+        buggy.check(),
+        Err(
+            "seed 2605: liveness: no client write completed after the last heal at \
+             Instant(46.044s)"
+                .to_owned()
+        ),
+        "seed 2605's catch of ResetTimerOnAnyRpc has moved: re-audit the pin"
+    );
+    assert!(
+        buggy.majority_up(),
+        "seed 2605 under ResetTimerOnAnyRpc no longer ends with its majority up, so the timer \
+         bound is withheld from the run (D-035) and the catch above cannot be the reason: \
+         re-audit the pin"
+    );
+    let gaps = buggy.timer_gaps(TimerResets::ALL);
+    assert_eq!(
+        (gaps.len(), gaps.first().map(|gap| gap.violation())),
+        (
+            9,
+            Some(
+                "timers: server 1's replica of range 2 heard from no leader of its term and \
+                 granted no vote since Instant(6.250177793s) and had not campaigned by \
+                 Instant(7.817764515s)"
+                    .to_owned()
+            )
+        ),
+        "seed 2605's replay no longer finds the variant out nine times over: {gaps:?}; \
+         re-audit the pin"
+    );
+    // D-231: the last of them lasts to the end of the run, which is why no write completes.
+    let last = gaps.last().expect("nine gaps");
+    assert_eq!(
+        (last.server, last.since),
+        (1, Instant::from_nanos(43_476_094_037)),
+        "seed 2605's last gap has moved: {last:?}; re-audit the pin"
+    );
+    assert!(
+        !buggy
+            .records
+            .iter()
+            .any(|r| r.at > last.at && matches!(r.event, TraceEvent::RaftTerm { server: 1, .. })),
+        "server 1 of seed 2605 campaigns, or takes a term, after its last gap at {:?}, so the \
+         liveness verdict may have another cause: re-audit the pin",
+        last.at
+    );
+    assert!(
+        buggy.records.iter().any(|r| r.at > buggy.last_heal
+            && matches!(
+                r.event,
+                TraceEvent::RaftVote {
+                    server: 1,
+                    candidate: 2,
+                    granted: false,
+                    pre: true,
+                    ..
+                }
+            )),
+        "server 1 of seed 2605 hears no pre-vote of server 2 after the last heal, which is what \
+         keeps it from campaigning under the variant: re-audit the pin"
+    );
+    assert_eq!(
+        buggy.impaired_voters().get(&2),
+        Some(&BTreeSet::from([3])),
+        "seed 2605 under ResetTimerOnAnyRpc no longer ends with server 3 alone impaired: re-audit \
+         the pin"
+    );
+    assert!(
+        gaps.iter().all(|gap| gap.adoptions == 0),
+        "a gap of ResetTimerOnAnyRpc on seed 2605 now rests on a stretch holding a completed \
+         install, which D-063 exempts: {gaps:?}"
+    );
+    assert_eq!(
+        buggy.timer_gaps(TimerResets::WITHOUT_ADOPTION),
+        gaps,
+        "D-063's arm moved what the timer check finds under ResetTimerOnAnyRpc on seed 2605"
+    );
+}
+
 /// The ten-thousand-seed nightly's seed 7381, on ea6fe7d: server 2 held snapshots
 /// through index 128 when it was crashed at 6.304 s, leading term 7, by a Figure 8
 /// driver. Its restart was refused at 6.641 s, `MANIFEST-000005` unreadable, and
@@ -554,6 +679,87 @@ fn seed_6325_which_the_nightly_found_stays_green() {
     }
 }
 
+#[allow(clippy::all, unused)]
+fn zz_6325_477(seed: u64) {
+    let crashed = |report: &raft::Report| -> Vec<(u64, Instant)> {
+        let windows = report.adoption_windows();
+        assert!(
+            !windows.is_empty(),
+            "seed {} under {:?} adopts no install at all: what is said of its adoptions means \
+             nothing",
+            report.seed,
+            report.variants
+        );
+        windows
+            .iter()
+            .filter_map(|w| w.crashed.map(|at| (w.server, at)))
+            .collect()
+    };
+
+    // D-231: as the server stands.
+    let correct = raft::run(seed, Variant::Correct);
+    assert_eq!(
+        (crashed(&correct), correct.check()),
+        (Vec::new(), Ok(())),
+        "seed seed crashes a correct server inside an adoption, or fails: re-audit the pin"
+    );
+    let built = raft::run(seed, Variant::AdoptionAsBuilt);
+    let at = Instant::from_nanos(18_491_000_000);
+    assert_eq!(
+        (crashed(&built), built.check()),
+        (vec![(1, at)], Ok(())),
+        "seed seed as built no longer crashes server 1 alone inside an adoption, or is caught: \
+         re-audit the pin"
+    );
+    assert!(
+        built.records.iter().any(|r| r.at > at
+            && matches!(&r.event, TraceEvent::RaftRefused { server: 1, reason } if reason.starts_with(LOST_STATE))),
+        "seed seed as built no longer refuses server 1's store for lost state after the crash, \
+         which is why the run passes: re-audit the pin"
+    );
+
+    // D-231: the whole mechanism, on a seed that reaches it under both servers.
+    let built = raft::run(6, Variant::AdoptionAsBuilt);
+    let violation = built.check().expect_err("seed 6 as built is caught");
+    assert!(
+        violation.starts_with(
+            "seed 6: committed entries stay: server 1 truncated group 2 from index 1 with commit \
+             index 265"
+        ),
+        "seed 6 as built is caught over something else: {violation}"
+    );
+    let correct = raft::run(6, Variant::Correct);
+    correct.check().unwrap();
+    for report in [&built, &correct] {
+        assert!(
+            crashed(report).iter().any(|&(server, _)| server == 1),
+            "seed 6 under {:?} no longer crashes server 1 inside an adoption: pin another seed",
+            report.variants
+        );
+    }
+
+    // As the seed was before D-231.
+    for variant in [Variant::Correct, Variant::AdoptionAsBuilt] {
+        let report = raft::run(seed, before_d_231(variant));
+        let windows = report.adoption_windows();
+        assert!(
+            !windows.is_empty(),
+            "seed seed under {variant:?} adopts no install at all: the absence below means nothing"
+        );
+        let crashed: Vec<_> = windows.iter().filter(|w| w.crashed.is_some()).collect();
+        assert!(
+            crashed.is_empty(),
+            "seed seed under {variant:?} crashes a server inside an adoption again: {crashed:?}; \
+             pin the mechanism rather than the green"
+        );
+        assert_eq!(
+            report.check().err(),
+            None,
+            "seed seed under {variant:?} no longer passes: re-audit the pin"
+        );
+    }
+}
+
 /// Seed 5909's wedge, the nightly's (run 34496762339, on ea6fe7d), and what the
 /// correct server does with the seed today.
 ///
@@ -610,6 +816,26 @@ fn seed_5909_which_the_nightly_found_stays_green() {
     assert!(
         report.refusal_reset_reseed(3).is_some(),
         "seed 5909 no longer refuses server 3, resets the leader's progress for it and \
+         re-seeds it: the D-042 path this pin asserts is gone; re-audit the pin"
+    );
+    assert_no_stream_wedge(&report);
+}
+
+#[allow(clippy::all, unused)]
+fn zz_5909_599(seed: u64) {
+    let now = raft::run(seed, Variant::Correct);
+    now.check().unwrap();
+    assert!(
+        refusals(&now).is_empty(),
+        "seed seed refuses a store again on the server as it stands: assert D-042's path there"
+    );
+    assert_no_stream_wedge(&now);
+
+    let report = raft::run(seed, before_d_231(Variant::Correct));
+    report.check().unwrap();
+    assert!(
+        report.refusal_reset_reseed(3).is_some(),
+        "seed seed no longer refuses server 3, resets the leader's progress for it and \
          re-seeds it: the D-042 path this pin asserts is gone; re-audit the pin"
     );
     assert_no_stream_wedge(&report);
@@ -1056,6 +1282,94 @@ fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge
     );
 }
 
+#[allow(clippy::all, unused)]
+fn zz_132_972(seed: u64) {
+    let paired = raft::run(
+        seed,
+        Variants::of(&[Variant::IgnoreIncarnation, Variant::SharedSnapshotDir]),
+    );
+    let stream = raft::run(seed, Variant::SharedSnapshotDir);
+    let incarnation = raft::run(seed, Variant::IgnoreIncarnation);
+    let correct = raft::run(seed, Variant::Correct);
+    for report in [&paired, &stream, &incarnation, &correct] {
+        assert_eq!(
+            report.check().err(),
+            None,
+            "seed seed under {:?} is caught again: re-audit the pin, and whether the combined \
+             variant should be pinned here once more",
+            report.variants
+        );
+        // Why the stream half is out of reach: no index is taken twice (D-231), so nothing
+        // is taken again under a live stream. Both are asserted, over takes that are asserted
+        // to be there, since a fold that found no take at all would pass them silently
+        // (D-060's re-audit). From D-078 to D-231 the two runs that share one directory per
+        // index took an index twice, under no live stream.
+        let takes = report.snapshot_takes();
+        assert!(
+            !takes.is_empty(),
+            "seed seed under {:?} takes no snapshot at all, so the claims below say nothing: \
+             re-audit the pin and `snapshot_takes`",
+            report.variants
+        );
+        assert!(
+            !took_an_index_twice(&takes),
+            "seed seed under {:?} takes an index twice again, which is the first step of the \
+             wedge's stream half: re-audit the pin",
+            report.variants
+        );
+        assert!(
+            report.retakes_under_streams().is_empty(),
+            "seed seed under {:?} re-takes under a live stream again ({:?}), so the wedge's \
+             second half is reachable here: re-audit the pin",
+            report.variants,
+            report.retakes_under_streams()
+        );
+        assert_no_stream_wedge(report);
+    }
+    // The runs that refuse a store are the two that share one snapshot directory (D-221;
+    // under D-078 they were the other two). Each run's stale set, uncounted set and refusal
+    // count is asserted, so a move either way is seen (CLAUDE.md:58-67), and the stale sets
+    // of the runs that refuse nothing are asserted empty *for that reason*, not silently.
+    for report in [&paired, &stream, &incarnation, &correct] {
+        let refuses = !refusals(report).is_empty();
+        assert_eq!(
+            refuses,
+            report.variants.contains(Variant::SharedSnapshotDir),
+            "seed seed under {:?} no longer refuses a store exactly when it shares one \
+             snapshot directory ({:?}): re-audit the pin and the refusal matcher",
+            report.variants,
+            refusals(report)
+        );
+        let stale: Vec<u64> = (1..=raft::SERVERS)
+            .filter(|&s| report.stale_progress(s).is_some())
+            .collect();
+        let expected: &[u64] = if report.variants == paired.variants {
+            &[2]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            stale, expected,
+            "seed seed under {:?} no longer leaves exactly {expected:?} stale: re-audit the pin",
+            report.variants
+        );
+        assert_eq!(
+            report.uncounted_after_heal(),
+            expected.iter().copied().collect::<BTreeSet<u64>>(),
+            "seed seed under {:?} no longer leaves exactly {expected:?} uncounted after the \
+             last heal: re-audit the pin",
+            report.variants
+        );
+    }
+    // And the fix, where the leader keeps D-042's rule: the refusal, the leader's reset and
+    // the re-seed. The correct server refuses nothing here any more, so it is not asked.
+    assert!(
+        stream.refusal_reset_reseed(2).is_some(),
+        "seed seed under SharedSnapshotDir alone no longer refuses server 2, resets the leader's \
+         progress for it and re-seeds it: re-audit the pin"
+    );
+}
+
 /// Seed 680, which pinned the combined variant before D-056's send queue moved every
 /// schedule, and what it does now, re-audited again on the tree with the key layout and
 /// the store's format record (D-059, D-060), which moved every raft schedule once more
@@ -1217,6 +1531,96 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
             assert!(
                 report.refusal_reset_reseed(server).is_some(),
                 "seed 680 under {variants:?} no longer refuses server {server}, resets the leader's \
+                 progress for it and re-seeds it: re-audit the pin"
+            );
+        }
+        assert_no_stream_wedge(&report);
+    }
+}
+
+#[allow(clippy::all, unused)]
+fn zz_680_1138(seed: u64) {
+    for variants in [
+        Variants::of(&[Variant::IgnoreIncarnation, Variant::SharedSnapshotDir]),
+        Variants::from(Variant::SharedSnapshotDir),
+        Variants::from(Variant::IgnoreIncarnation),
+        Variants::from(Variant::Correct),
+    ] {
+        let report = raft::run(seed, variants);
+        assert_eq!(
+            report.check().err(),
+            None,
+            "seed seed under {variants:?} is caught again: re-audit the pin, and whether it \
+             should pin the combined variant once more"
+        );
+        // What the stream half reaches on this seed, asserted per variant: the
+        // re-take at an index already taken and the streams it lands under, where
+        // the variant is carried, and neither where it is not.
+        let takes = report.snapshot_takes();
+        assert!(
+            !takes.is_empty(),
+            "seed seed under {variants:?} takes no snapshot at all: every claim below is \
+             vacuous, so re-audit the pin and `snapshot_takes`"
+        );
+        // D-231: `SharedSnapshotDir` alone takes one index twice, and no run takes one again
+        // under a live stream, which is what the stream half needs. Both are asserted, over
+        // takes asserted non-empty just above, so neither goes vacuous.
+        let ignores = variants.contains(Variant::IgnoreIncarnation);
+        let shares = variants.contains(Variant::SharedSnapshotDir);
+        assert_eq!(
+            took_an_index_twice(&takes),
+            shares && !ignores,
+            "seed seed under {variants:?}: which runs take an index twice has moved ({takes:?}): \
+             re-audit the pin"
+        );
+        let under = report.retakes_under_streams();
+        assert!(
+            under.is_empty(),
+            "seed seed under {variants:?} re-takes under a live stream ({under:?}) again: the \
+             shape this pin asserts the absence of is back, so pin it rather than the absence"
+        );
+        // D-042's half: one refused follower's progress left stale, and that follower alone
+        // uncounted after the last heal, wherever the leader ignores the incarnation (D-231).
+        let expected: &[u64] = if ignores { &[3] } else { &[] };
+        let uncounted: Vec<u64> = report.uncounted_after_heal().into_iter().collect();
+        assert_eq!(
+            uncounted, expected,
+            "seed seed under {variants:?} no longer leaves exactly {expected:?} uncounted after \
+             the last heal: re-audit the pin"
+        );
+        let stale: Vec<u64> = (1..=raft::SERVERS)
+            .filter(|&s| report.stale_progress(s).is_some())
+            .collect();
+        assert_eq!(
+            stale, expected,
+            "seed seed under {variants:?} no longer leaves exactly {expected:?} stale: re-audit \
+             the pin"
+        );
+        // The server that each run refuses.
+        let server = 3;
+        if ignores {
+            // That the leader never resets means nothing unless the server is refused at all,
+            // and `refusal_reset_reseed` answers `None` to both.
+            let refused: Vec<&TraceEvent> = refusals(&report)
+                .into_iter()
+                .filter(|e| matches!(e, TraceEvent::RaftRefused { server: s, .. } if *s == server))
+                .collect();
+            assert!(
+                !refused.is_empty(),
+                "seed seed under {variants:?} no longer refuses server {server} at all, so the absence \
+                 below says nothing about the leader's progress: re-audit the pin"
+            );
+            assert!(
+                report.refusal_reset_reseed(server).is_none(),
+                "seed seed under {variants:?}: the leader as built forgot a refused follower's \
+                 progress, which is the fix the variant turns off: re-audit the pin"
+            );
+        } else {
+            // D-042's fix, under the correct server and under the stream half alone:
+            // the refusal, the leader's reset and the re-seed.
+            assert!(
+                report.refusal_reset_reseed(server).is_some(),
+                "seed seed under {variants:?} no longer refuses server {server}, resets the leader's \
                  progress for it and re-seeds it: re-audit the pin"
             );
         }
@@ -1493,6 +1897,189 @@ fn seed_687_which_the_premerge_found_stays_green() {
     );
 }
 
+#[allow(clippy::all, unused)]
+fn zz_687_1314(seed: u64) {
+    use ananke_env::NodeId;
+    let node = Some(NodeId::new(1));
+    let lost_state = |report: &raft::Report| -> Vec<(u64, ananke_env::Instant)> {
+        report
+            .records
+            .iter()
+            .filter_map(|r| match &r.event {
+                TraceEvent::RaftRefused { server, reason } if reason.starts_with(LOST_STATE) => {
+                    Some((*server, r.at))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // D-231: on the server as it stands the seed reaches both halves, on server 3. As built,
+    // up to the laundering: no open of that store succeeds, and an install replaces it.
+    let now = raft::run(seed, Variant::RefusalNotDurable);
+    let at = ananke_env::Instant::from_nanos(17_288_212_432);
+    assert_eq!(
+        (now.check().err(), lost_state(&now)),
+        (None, vec![(3, at)]),
+        "seed seed as built is caught, or no longer refuses server 3 alone for lost state, on the \
+         server as it stands: re-audit the pin"
+    );
+    assert!(
+        crashes_while_refused(&now) > 0 && !now.restarts_after_lost_state_refusal().is_empty(),
+        "seed seed as built no longer crashes the refused server and starts it again on the server \
+         as it stands: re-audit the pin"
+    );
+    let opened = now.records.iter().find(|r| {
+        r.at > at
+            && matches!(
+                r.event,
+                TraceEvent::RaftRecovered { server: 3, .. }
+                    | TraceEvent::RaftAdopted { server: 3, .. }
+            )
+    });
+    assert!(
+        !opened.is_some_and(|r| matches!(r.event, TraceEvent::RaftRecovered { .. })),
+        "seed seed as built opens the store that lost state again before an install replaces it, on \
+         the server as it stands, so the loss may be laundered: {opened:?}; re-audit the pin"
+    );
+    let now = raft::run(seed, Variant::Correct);
+    now.check().unwrap();
+    refused_on_its_marker_after_a_loss(&now, 3, "the marker itself cannot be read");
+
+    // The bug's half, absent with its reason: nothing is dropped, so no engine reports
+    // lost state and there is no refusal for a flush to launder.
+    let built = raft::run(seed, raft_as_found(Variant::RefusalNotDurable));
+    assert_eq!(
+        built.check().err(),
+        None,
+        "seed seed as built no longer passes: re-audit the pin"
+    );
+    let refused_as_built = lost_state(&built);
+    assert!(
+        refused_as_built.is_empty(),
+        "seed seed as built refuses a server for lost state again ({refused_as_built:?}): the \
+         laundered store may be reachable here, so pin the mechanism — state machine safety \
+         reporting the restatement"
+    );
+    assert_eq!(
+        crashes_while_refused(&built),
+        0,
+        "seed seed as built crashes a refused server again, which is the fault the bug's half \
+         needs: re-audit the pin"
+    );
+    assert!(
+        built.restarts_after_lost_state_refusal().is_empty(),
+        "seed seed as built restarts a server after a refusal for lost state again: re-audit \
+         the pin"
+    );
+
+    // Server 1 quiesces the damaged engine. After the restart its next open finds the
+    // loss again and refuses the store. The engine does no work between the quiesce
+    // and that refusal.
+    let correct = raft::run(seed, raft_as_found(Variant::Correct));
+    assert_eq!(
+        correct.check().err(),
+        None,
+        "seed seed under the correct server no longer passes: re-audit the pin"
+    );
+    let dropped: Vec<u64> = correct
+        .records
+        .iter()
+        .filter_map(|r| match r.event {
+            TraceEvent::SstDropped { number, .. } => Some(number),
+            _ => None,
+        })
+        .collect();
+    // PROPOSED(D-078): a follower's compaction moved the disk draws, so the recovery
+    // that loses writes here now drops table 74 twice — once at each of the two starts
+    // the seed makes on that store — where it dropped tables 21 and 34 before. What the
+    // pin needs of this is that the recovery really lost tables, which is what quiesces
+    // the engine below; the numbers are asserted so a run that stops losing any says so.
+    assert_eq!(
+        dropped,
+        vec![74, 74],
+        "seed seed under the correct server no longer drops table 74 twice: {dropped:?}; \
+         re-audit the pin"
+    );
+    let quiesced = correct
+        .records
+        .iter()
+        .find(|r| r.node == node && matches!(r.event, TraceEvent::EngineQuiesced { .. }))
+        .map(|r| r.at)
+        .expect(
+            "seed seed under the correct server no longer quiesces server 1's engine over a \
+             recovery that lost writes: re-audit the pin",
+        );
+    // PROPOSED(D-078): the second open finds the loss itself, so it refuses for lost
+    // state rather than on the mark the first refusal wrote. The mark's own survival
+    // across a crash is shown by the earlier refusal of the same store, asserted below.
+    let refused_again = correct
+        .records
+        .iter()
+        .find(|r| {
+            r.at > quiesced
+                && matches!(&r.event, TraceEvent::RaftRefused { server: 1, reason }
+                    if reason.starts_with(LOST_STATE))
+        })
+        .map(|r| r.at)
+        .expect(
+            "seed seed under the correct server no longer refuses server 1's store again after \
+             the quiesce: re-audit the pin",
+        );
+    assert!(
+        !correct.records.iter().any(|r| {
+            r.at > quiesced
+                && matches!(&r.event, TraceEvent::RaftRefused { server: 1, reason }
+                    if reason.contains("the RAFT-STORE marker says this store lost state"))
+        }),
+        "seed seed under the correct server refuses server 1's store on the durable mark after \
+         the quiesce again: pin that, which is the stronger statement, rather than the second \
+         open finding the loss itself"
+    );
+    // The marker does survive a crash on this run, shown by the earlier refusal of the
+    // same store at a later start: the absence just above is of the mark's *lost state*
+    // clause, not of the marker being read at all.
+    assert!(
+        correct.records.iter().any(|r| {
+            r.at < quiesced
+                && matches!(&r.event, TraceEvent::RaftRefused { server: 1, reason }
+                    if reason.contains(STORE_MARKER))
+        }),
+        "seed seed under the correct server no longer refuses server 1's store on a marker it \
+         finds at a start, so the absence above says nothing about the marker: re-audit the pin"
+    );
+    let restarted = correct.records.iter().any(|r| {
+        r.at > quiesced
+            && r.at < refused_again
+            && matches!(r.event, TraceEvent::NodeRestarted { .. })
+    });
+    assert!(
+        restarted,
+        "seed seed under the correct server no longer restarts the node between the quiesce at \
+         {quiesced:?} and the second refusal at {refused_again:?}, so the refusal is the same \
+         open's: re-audit the pin"
+    );
+    let worked = correct.records.iter().any(|r| {
+        r.at > quiesced
+            && r.at < refused_again
+            && r.node == node
+            && matches!(
+                r.event,
+                TraceEvent::ManifestWritten { .. }
+                    | TraceEvent::CurrentSwitched { .. }
+                    | TraceEvent::WalSegmentDeleted { .. }
+                    | TraceEvent::RaftRecovered { server: 1, .. }
+            )
+    });
+    assert!(
+        !worked,
+        "seed seed under the correct server writes a manifest, switches CURRENT, deletes a log \
+         segment or opens server 1's store clean between the quiesce at {quiesced:?} and the \
+         refusal at {refused_again:?}: the quiesced engine is doing work (D-044); re-audit \
+         the pin"
+    );
+}
+
 /// What the store's marker says at a refusal on it, if `reason` is such a refusal's. Any marker
 /// that is not exactly a whole store's refuses the store, because a crash can cut short the write
 /// that marks a loss (D-044). So the words after the refusal tell what was left of the mark: the
@@ -1571,6 +2158,62 @@ fn seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark() {
     assert!(
         refusals(&now).is_empty(),
         "seed 5 refuses a store again on the server as it stands: see whether the pin fits there"
+    );
+
+    let report = raft::run(10, Variant::Correct);
+    report.check().unwrap();
+    let records = &report.records;
+    let on = |r: &TraceRecord| r.node.map(|at| u64::from(at.get())) == Some(2);
+    let refused = |r: &TraceRecord, why: &str| matches!(&r.event, TraceEvent::RaftRefused { server: 2, reason } if reason.contains(why));
+    let next = |from: usize, what: &str, is: &dyn Fn(&TraceRecord) -> bool| {
+        from + records[from..].iter().position(is).unwrap_or_else(|| {
+            panic!("seed 10 no longer has {what}: pin another seed that reaches the mark")
+        })
+    };
+    let lost = next(0, "a refusal of server 2 for lost state", &|r| {
+        refused(r, LOST_STATE)
+    });
+    assert!(
+        records[..lost]
+            .iter()
+            .any(|r| on(r) && matches!(r.event, TraceEvent::EngineQuiesced { .. })),
+        "seed 10 refuses server 2 for lost state without a quiesced engine"
+    );
+    let restarted = next(
+        lost,
+        "a restart of server 2 after it",
+        &|r| matches!(r.event, TraceEvent::NodeRestarted { node } if node.get() == 2),
+    );
+    let again = next(
+        restarted,
+        "a second refusal on the mark",
+        &|r| matches!(&r.event, TraceEvent::RaftRefused { server: 2, reason } if marker_says(reason).is_some_and(|mark| mark.starts_with(LOST_STATE))),
+    );
+    let worked = records[lost..again].iter().find(|r| {
+        on(r)
+            && matches!(
+                r.event,
+                TraceEvent::ManifestWritten { .. }
+                    | TraceEvent::CurrentSwitched { .. }
+                    | TraceEvent::WalSegmentDeleted { .. }
+                    | TraceEvent::RaftRecovered { .. }
+                    | TraceEvent::RaftReseeded { .. }
+            )
+    });
+    assert_eq!(
+        worked, None,
+        "seed 10's quiesced engine does work between the two refusals (D-044), or an install \
+         replaced the store"
+    );
+}
+
+#[allow(clippy::all, unused)]
+fn zz_5_1568(seed: u64) {
+    let now = raft::run(seed, Variant::Correct);
+    now.check().unwrap();
+    assert!(
+        refusals(&now).is_empty(),
+        "seed seed refuses a store again on the server as it stands: see whether the pin fits there"
     );
 
     let report = raft::run(10, Variant::Correct);
@@ -3137,6 +3780,69 @@ fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
     }
 }
 
+#[allow(clippy::all, unused)]
+fn zz_1596_3078(seed: u64) {
+    let bound = raft::FOLLOWER_LOG_BOUND;
+
+    let now = raft::run(FOLLOWER_LOG_SEED_AS_FOUND, Variant::FollowerNeverCompacts);
+    assert_eq!(
+        now.check().err(),
+        None,
+        "seed {FOLLOWER_LOG_SEED_AS_FOUND} outgrows the bound again on the server as it stands: \
+         run the pin there"
+    );
+    for (seed, broken, correct) in [
+        (
+            seed,
+            Variants::from(Variant::FollowerNeverCompacts),
+            Variants::default(),
+        ),
+        (
+            FOLLOWER_LOG_SEED_AS_FOUND,
+            raft_as_found(Variant::FollowerNeverCompacts),
+            raft_as_found(Variant::Correct),
+        ),
+    ] {
+        let broken = raft::run(seed, broken);
+        let (longest, server) = broken.largest_follower_log();
+        let violation = broken.check().expect_err(&format!(
+            "seed {seed} under FollowerNeverCompacts passed every check; its \
+             largest follower log was {longest} entries against the {bound} of the bound"
+        ));
+        assert!(
+            violation.contains("follower log:"),
+            "seed {seed} under FollowerNeverCompacts is caught, but by something \
+             else first — the pin asserts this bound's own mechanism: {violation}"
+        );
+        assert!(
+            longest > bound,
+            "the violation names the bound, so the log must be past it: {longest} of {bound} \
+             on server {server}"
+        );
+        eprintln!(
+            "FollowerNeverCompacts: seed {seed} held {longest} entries on server \
+             {server}, past the bound's {bound}"
+        );
+
+        let correct = raft::run(seed, correct);
+        let (longest, server) = correct.largest_follower_log();
+        assert!(
+            correct.check().is_ok(),
+            "the correct half of the pair must pass: {:?}",
+            correct.check().err()
+        );
+        assert!(
+            longest <= bound,
+            "the correct server's own log is what the bound is about: {longest} of {bound} \
+             on server {server}"
+        );
+        eprintln!(
+            "Correct: seed {seed} held {longest} entries on server {server}, \
+             inside the {bound} of the bound"
+        );
+    }
+}
+
 #[test]
 fn a_leader_that_commits_an_older_terms_entry_by_count_is_caught() {
     is_caught(Variant::CountOlderTermForCommit);
@@ -3333,6 +4039,23 @@ fn seed_21_a_refused_followers_zero_opens_no_window() {
     );
     a_refused_followers_zero_opens_no_window(
         &raft::run(21, raft_as_found(Variant::RefusalNotDurable)),
+        2,
+        293,
+    );
+    a_refused_followers_zero_opens_no_window(&raft::run(0, Variant::RefusalNotDurable), 2, 402);
+}
+
+#[allow(clippy::all, unused)]
+fn zz_21_3326(seed: u64) {
+    let now = raft::run(seed, Variant::RefusalNotDurable);
+    assert!(
+        !refusals(&now).iter().any(
+            |e| matches!(e, TraceEvent::RaftRefused { reason, .. } if reason.starts_with(LOST_STATE))
+        ) && raft::match_starts_are_first_rises(&now.records).is_ok(),
+        "seed seed refuses a store for lost state again on the server as it stands: run the pin there"
+    );
+    a_refused_followers_zero_opens_no_window(
+        &raft::run(seed, raft_as_found(Variant::RefusalNotDurable)),
         2,
         293,
     );
@@ -3545,6 +4268,97 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
     raft::run(3905, Variant::Correct).check().unwrap();
 }
 
+#[allow(clippy::all, unused)]
+fn zz_102_3458(seed: u64) {
+    let lost_state = |report: &raft::Report| -> Vec<(u64, Instant)> {
+        report
+            .records
+            .iter()
+            .filter_map(|r| match &r.event {
+                TraceEvent::RaftRefused { server, reason } if reason.starts_with(LOST_STATE) => {
+                    Some((*server, r.at))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    // The refusal of server 1 that lives in the process alone, and what the schedule does to
+    // it: the server goes down and starts again before an install replaces the store.
+    let laundering_begins = |report: &raft::Report| {
+        let seed = report.seed;
+        let lost = lost_state(report);
+        let refused = lost
+            .iter()
+            .find(|(server, _)| *server == 1)
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| {
+                panic!(
+                    "seed {seed} as built no longer refuses server 1 for lost state: {lost:?}; \
+                     re-audit the pin"
+                )
+            });
+        assert!(
+            crashes_while_refused(report) > 0,
+            "seed {seed} as built no longer crashes a refused server: re-audit the pin"
+        );
+        let restarts = report.restarts_after_lost_state_refusal();
+        assert!(
+            restarts
+                .iter()
+                .any(|&(server, from, _)| (server, from) == (1, refused)),
+            "seed {seed} as built no longer restarts server 1 between its refusal for lost state \
+             and an install: {restarts:?}; re-audit the pin"
+        );
+        refused
+    };
+
+    let built = raft::run(seed, Variant::RefusalNotDurable);
+    assert_eq!(
+        built.check().err(),
+        None,
+        "seed seed as built is caught again: assert the catch here, as on seed 3905"
+    );
+    let refused = laundering_begins(&built);
+    let drops: Vec<(usize, u64)> = built
+        .records
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| match r.event {
+            TraceEvent::SstDropped { number, .. } => Some((i, number)),
+            _ => None,
+        })
+        .collect();
+    let numbers: Vec<u64> = drops.iter().map(|(_, number)| *number).collect();
+    assert_eq!(
+        numbers,
+        [12, 12, 13, 13],
+        "seed seed as built: the opens no longer lose table 12 and then forget it: re-audit the pin"
+    );
+    assert!(
+        built.records[..drops[2].0].iter().any(|r| r.at > refused
+            && r.node.map(|at| u64::from(at.get())) == Some(1)
+            && matches!(r.event, TraceEvent::ManifestWritten { .. })),
+        "seed seed as built: the refused engine writes no manifest before the open that has \
+         forgotten table 12, so something else forgot it: re-audit the pin"
+    );
+    let correct = raft::run(seed, Variant::Correct);
+    correct.check().unwrap();
+    refused_on_its_marker_after_a_loss(&correct, 1, "the engine's recovery lost sta");
+
+    // D-231: the catch, on a seed where nothing else refuses the store again.
+    let built = raft::run(3905, Variant::RefusalNotDurable);
+    laundering_begins(&built);
+    let violation = built.check().expect_err("seed 3905 as built is caught");
+    assert!(
+        violation.starts_with(
+            "seed 3905: state machine safety: server 1 recovered an applied index of 316 in group \
+             2 but its log does not hold index 1"
+        ),
+        "seed 3905 as built is caught over something else: {violation}"
+    );
+    raft::run(3905, Variant::Correct).check().unwrap();
+}
+
 /// Seed 158, which held the pin above from the key layout and the store's format record
 /// (D-059, D-060) until D-069 moved every raft schedule that serves a read (the read is
 /// served at one engine version now, an extra engine read on the path), and what it does
@@ -3621,6 +4435,60 @@ fn seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_l
             TraceEvent::SstDropped { .. } | TraceEvent::EngineQuiesced { .. }
         )),
         "seed 158 under {:?} drops a table or quiesces an engine again: re-audit the pin",
+        report.variants
+    );
+}
+
+#[allow(clippy::all, unused)]
+fn zz_158_3575(seed: u64)
+ {
+    let lost_state = |report: &raft::Report| -> Vec<(u64, ananke_env::Instant)> {
+        report
+            .records
+            .iter()
+            .filter_map(|r| match &r.event {
+                TraceEvent::RaftRefused { server, reason } if reason.starts_with(LOST_STATE) => {
+                    Some((*server, r.at))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let built = raft::run(seed, Variant::RefusalNotDurable);
+    let correct = raft::run(seed, Variant::Correct);
+    assert_eq!(
+        built.check().err(),
+        None,
+        "seed seed as built is caught again: pin the mechanism rather than this absence"
+    );
+    assert_eq!(
+        correct.check().err(),
+        None,
+        "seed seed under the correct server no longer passes: re-audit the pin"
+    );
+    refused_on_its_marker_after_a_loss(&correct, 3, "the marker itself cannot be read");
+    let report = &built;
+    // The companion: the seed does refuse, so the absence below is of lost state
+    // and not of the matcher finding anything at all.
+    assert!(
+        !refusals(report).is_empty(),
+        "seed seed under {:?} refuses no store at all, so the absence below says nothing: \
+         re-audit the pin and the refusal matcher",
+        report.variants
+    );
+    let lost = lost_state(report);
+    assert!(
+        lost.is_empty(),
+        "seed seed under {:?} refuses a server for lost state again ({lost:?}): the two \
+         halves of D-044's pair are reachable here, so pin them",
+        report.variants
+    );
+    assert!(
+        !report.records.iter().any(|r| matches!(
+            r.event,
+            TraceEvent::SstDropped { .. } | TraceEvent::EngineQuiesced { .. }
+        )),
+        "seed seed under {:?} drops a table or quiesces an engine again: re-audit the pin",
         report.variants
     );
 }
@@ -3720,6 +4588,75 @@ fn seed_119_which_pinned_the_refusal_that_is_not_durable_before_the_layout_refus
     assert_ne!(
         built.records, correct.records,
         "seed 119's two runs are record for record the same again: say so in the pin, since it \
+         is a stronger statement than the one asserted here"
+    );
+}
+
+#[allow(clippy::all, unused)]
+fn zz_119_3659(seed: u64) {
+    for variant in [Variant::RefusalNotDurable, Variant::Correct] {
+        let now = raft::run(seed, variant);
+        now.check().unwrap();
+        assert!(
+            !now.records.iter().any(|r| matches!(
+                r.event,
+                TraceEvent::RaftRefused { .. }
+                    | TraceEvent::SstDropped { .. }
+                    | TraceEvent::EngineQuiesced { .. }
+            )),
+            "seed seed under {variant:?} refuses a store or loses a table again on the server as it \
+             stands: re-audit the pin"
+        );
+    }
+    let built = raft::run(seed, before_d_231(Variant::RefusalNotDurable));
+    let correct = raft::run(seed, before_d_231(Variant::Correct));
+    assert_eq!(
+        built.check().err(),
+        None,
+        "seed seed as built is caught again: re-audit the pin"
+    );
+    assert_eq!(
+        correct.check().err(),
+        None,
+        "seed seed under the correct server no longer passes: re-audit the pin"
+    );
+    for report in [&built, &correct] {
+        // The companion: the seed does refuse, so the absence below is of lost state
+        // and not of the matcher finding anything at all.
+        let found = refusals(report);
+        assert!(
+            !found.is_empty(),
+            "seed seed under {:?} refuses no store at all, so the absence below says nothing: \
+             re-audit the pin and the refusal matcher",
+            report.variants
+        );
+        assert!(
+            found.iter().all(|event| matches!(
+                event,
+                TraceEvent::RaftRefused { reason, .. } if !reason.starts_with(LOST_STATE)
+            )),
+            "seed seed under {:?} refuses a server for lost state again ({found:?}): the variant \
+             now has something to do here, so pin what it does",
+            report.variants
+        );
+        assert!(
+            !report.records.iter().any(|r| matches!(
+                r.event,
+                TraceEvent::SstDropped { .. } | TraceEvent::EngineQuiesced { .. }
+            )),
+            "seed seed under {:?} drops a table or quiesces an engine again: a recovery here \
+             lost writes, which is what the variant is about, so pin it",
+            report.variants
+        );
+    }
+    assert_eq!(
+        crashes_while_refused(&built),
+        0,
+        "seed seed as built: a crash lands on a refused server again; re-audit the pin"
+    );
+    assert_ne!(
+        built.records, correct.records,
+        "seed seed's two runs are record for record the same again: say so in the pin, since it \
          is a stronger statement than the one asserted here"
     );
 }
@@ -5605,4 +6542,59 @@ fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count(
             );
         }
     }
+}
+
+#[allow(clippy::all)]
+fn zz_search(tests: &[(&str, fn(u64))]) {
+    use std::io::Write;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    thread_local!(static SAID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+    std::panic::set_hook(Box::new(|info| {
+        let said = info.payload();
+        let said = said.downcast_ref::<String>().cloned().or_else(|| said.downcast_ref::<&str>().map(|s| s.to_string()));
+        SAID.with(|last| *last.borrow_mut() = said.unwrap_or_default());
+    }));
+    for (name, test) in tests {
+        let from = std::time::Instant::now();
+        let next = AtomicU64::new(0);
+        let passed = Mutex::new(Vec::new());
+        let failed = Mutex::new(std::collections::BTreeMap::<String, (u64, u64)>::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    loop {
+                        let seed = next.fetch_add(1, Ordering::Relaxed);
+                        if seed >= 10_000 || passed.lock().unwrap().len() >= 3 || from.elapsed().as_secs() > 7 * 60 {
+                            break;
+                        }
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(seed))).is_ok() {
+                            passed.lock().unwrap().push(seed);
+                        } else {
+                            let said = SAID.with(|last| last.borrow().clone());
+                            let said: String = said.chars().filter(|c| !c.is_ascii_digit() && *c != '\n').take(110).collect();
+                            failed.lock().unwrap().entry(said).or_insert((0, seed)).0 += 1;
+                        }
+                    }
+                });
+            }
+        });
+        let mut failed: Vec<_> = failed.into_inner().unwrap().into_iter().collect();
+        failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        let tried = next.into_inner().min(10_000);
+        let _ = writeln!(std::io::stderr(), "ZZ {name} | tried {tried} | passed {:?} | {} s", passed.into_inner().unwrap(), from.elapsed().as_secs());
+        for (said, (n, seed)) in failed.iter().take(4) {
+            let _ = writeln!(std::io::stderr(), "ZZ     {n} such as {seed}: {said}");
+        }
+    }
+}
+
+#[test]
+fn zz_raft_0() {
+    zz_search(&[("a_replica_that_never_compacts_outgrows_the_follower_log_bound", zz_1596_3078), ("seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it", zz_102_3458), ("seed_119_which_pinned_the_refusal_that_is_not_durable_before_the_layout_refuses_nothing", zz_119_3659), ("seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge", zz_132_972), ("seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing_as_built", zz_158_3575), ("seed_21_a_refused_followers_zero_opens_no_window", zz_21_3326)]);
+}
+
+#[test]
+fn zz_raft_1() {
+    zz_search(&[("seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the_variant", zz_8261_255), ("seed_5909_which_the_nightly_found_stays_green", zz_5909_599), ("seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark", zz_5_1568), ("seed_6325_which_the_nightly_found_stays_green", zz_6325_477), ("seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges", zz_680_1138), ("seed_687_which_the_premerge_found_stays_green", zz_687_1314)]);
 }

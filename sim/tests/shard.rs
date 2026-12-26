@@ -2916,6 +2916,30 @@ fn seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands() {
     a_new_runs_empty_block_refuses_a_split(&pinned(2805), 1);
 }
 
+#[allow(clippy::all, unused)]
+fn zz_286_2896(seed: u64) {
+    let report = pinned_as_found(seed);
+    // D-195: the situation, absent from the correct node's run.
+    let now = pinned(seed);
+    now.check().unwrap();
+    moved_by_d195(
+        &report,
+        &now,
+        "a split on a node's new run refused `NoRangeId` before a block was granted to it, with no \
+         store refused",
+        |report| {
+            report.refusals().is_empty()
+                && report
+                    .no_range_ids()
+                    .iter()
+                    .any(|empty| empty.restarted.is_some() && !empty.leased_since_restart)
+        },
+    );
+    a_new_runs_empty_block_refuses_a_split(&report, 1);
+    // D-231: the mechanism on the correct node.
+    a_new_runs_empty_block_refuses_a_split(&pinned(2805), 1);
+}
+
 /// The mechanism of seed 286's pin: the one `NoRangeId` of the run is `node`'s, on a new run of it
 /// that no block was granted to yet.
 // D-113
@@ -3121,6 +3145,42 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
 #[test]
 fn seed_657_a_leader_refuses_the_reads_it_can_never_confirm() {
     let seed = 657;
+    let report = pinned(seed);
+    report.check().unwrap();
+    assert_eq!(report.refusals().len(), 2, "two stores refused");
+    let refused = report
+        .records()
+        .iter()
+        .filter(|record| matches!(record.event, TraceEvent::RaftReadRefused { .. }))
+        .count();
+    assert!(refused > 0, "no read was refused");
+    assert!(
+        report.records().iter().any(|record| matches!(
+            record.event,
+            TraceEvent::RaftReadsConfirmable {
+                confirmable: false,
+                ..
+            }
+        )),
+        "no leader was traced unable to confirm a read"
+    );
+    let why = pinned_of(
+        seed,
+        Variant::UnconfirmableReadKept,
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    )
+    .check()
+    .expect_err("the variant fails the seed");
+    assert!(
+        why.contains("registered reads"),
+        "the violation seed {seed} is pinned for: {why}"
+    );
+}
+
+#[allow(clippy::all, unused)]
+fn zz_657_3122(seed: u64) {
+    let seed = seed;
     let report = pinned(seed);
     report.check().unwrap();
     assert_eq!(report.refusals().len(), 2, "two stores refused");
@@ -4006,6 +4066,31 @@ fn seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split() {
     );
 }
 
+#[allow(clippy::all, unused)]
+fn zz_313_3985(seed: u64) {
+    let (found, split) = (before_d231(Variants::default()), (2, 13, 101));
+    a_restart_restates_a_quarantine_taken_at_a_split(seed, found, 3, split);
+    a_restart_restates_a_quarantine_taken_at_a_split(423, Variants::default(), 1, (2, 11, 132));
+    // D-231: the situation, absent from the correct node's run.
+    let run = |cores: Variants| {
+        pinned_of(
+            seed,
+            cores,
+            NodeVariants::correct(),
+            RangeVariants::correct(),
+        )
+    };
+    assert!(right_halves_made_quarantined(&run(found)).contains(&(3, split)));
+    let now = run(Variants::default());
+    now.check().unwrap();
+    assert!(now.refusals().iter().any(|(node, _)| *node == 3));
+    let made = right_halves_made_quarantined(&now);
+    assert!(
+        made.is_empty(),
+        "seed seed makes a quarantined right half again: run the pin there (CLAUDE.md): {made:?}"
+    );
+}
+
 /// The right halves that a node made by a split after its store was refused, and that took the
 /// quarantine there: the node, and the parent, the right half and the split's index.
 // D-130
@@ -4204,6 +4289,22 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
     assert!(
         now.refusals().is_empty(),
         "seed 300 has a store refused again: run the pin there (CLAUDE.md)"
+    );
+}
+
+#[allow(clippy::all, unused)]
+fn zz_300_4195(seed: u64) {
+    let found = before_d231(Variants::default());
+    let chain = [(2, 35, 112), (35, 19, 214), (19, 20, 245)];
+    a_chain_of_splits_carries_a_quarantine_down(seed, found, 2, chain);
+    let chain = [(2, 27, 61), (27, 11, 89), (11, 12, 105)];
+    a_chain_of_splits_carries_a_quarantine_down(546, Variants::default(), 3, chain);
+    // D-231: the situation, absent from the correct node's run.
+    let now = pinned(seed);
+    now.check().unwrap();
+    assert!(
+        now.refusals().is_empty(),
+        "seed seed has a store refused again: run the pin there (CLAUDE.md)"
     );
 }
 
@@ -4534,6 +4635,134 @@ fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bou
              run's verdict: assert what it stands in front of here: {lag:?}"
         );
         println!("seed 2272 on the correct node: {lag:?}, {half:?}");
+    }
+    assert_eq!(now.meta_converges_without_the_exception(), Ok(()));
+    // Seed 7949 carried the shape until PROPOSED D-127 moved its schedule: the bound holds on it
+    // without the exception now.
+    // PROPOSED(D-127)
+    let report = pinned(7949);
+    report.check().unwrap();
+    assert_eq!(
+        report.meta_converges_without_the_exception(),
+        Ok(()),
+        "seed 7949 fails the meta convergence bound without the exception again: its shape may be \
+         back, so re-audit the pin"
+    );
+}
+
+#[allow(clippy::all, unused)]
+fn zz_2272_4425(seed: u64) {
+    use shard::Stuck::{NoParent, ParentPastTheSplit as Past};
+    for (seed, first_failure, pins) in [(
+        seed,
+        36,
+        vec![
+            (36, 2, 119, [(1, Past(119)), (3, Past(123))]),
+            (37, 36, 123, [(1, NoParent), (3, NoParent)]),
+        ],
+    )] {
+        let report = pinned_as_found(seed);
+        report.check().unwrap();
+        report.meta_converges().unwrap();
+        assert!(
+            report.refusals().iter().any(|(node, _)| *node == 3),
+            "seed {seed}: node 3's store was not refused: read its trace"
+        );
+        let live = report.checked.ranges_with_a_majority_up();
+        let halves = report.right_halves();
+        for (range, parent, split, stuck) in pins {
+            let half = &halves[&range];
+            assert!(
+                live.contains(&range),
+                "seed {seed}: range {range} is live by the majority rule, which the exception \
+                 leaves alone"
+            );
+            assert_eq!((half.parent, half.split), (parent, split), "seed {seed}");
+
+            assert_eq!(
+                half.able,
+                BTreeSet::from([2]),
+                "seed {seed}, range {range}: condition one, fewer than two voters able to vote"
+            );
+
+            assert_eq!(
+                (half.led_since_heal, half.leader_at_end),
+                (0, None),
+                "seed {seed}, range {range}: condition two, no leader since the heal or at the end"
+            );
+            let leaders: Vec<_> = report
+                .records()
+                .iter()
+                .filter(
+                    |r| matches!(r.event, TraceEvent::RaftLeader { range: of, .. } if of == range),
+                )
+                .collect();
+            assert!(
+                !leaders.is_empty() && leaders.iter().all(|r| r.at < report.last_fault_healed),
+                "seed {seed}, range {range}: the trace's leaders, all before the last fault healed"
+            );
+
+            assert_eq!(
+                half.stuck,
+                BTreeMap::from(stuck),
+                "seed {seed}, range {range}: condition three, every other voter a placeholder no \
+                 apply can end"
+            );
+            assert!(half.others.is_empty(), "seed {seed}, range {range}");
+
+            assert!(half.excused(), "seed {seed}, range {range}");
+            let lag_of = |lags: Vec<shard::MetaLag>| lags.iter().any(|lag| lag.range == range);
+            assert!(lag_of(report.meta_lags_excused()), "seed {seed}");
+            assert!(lag_of(report.meta_lags_of_live_ranges()), "seed {seed}");
+            assert!(!lag_of(report.meta_lags_asked()), "seed {seed}");
+        }
+        let without = report
+            .meta_converges_without_the_exception()
+            .expect_err("the bound fails this seed without the exception");
+        assert!(
+            without.contains(&format!("meta does not name range {first_failure} ")),
+            "seed {seed}: the failure the exception stands in front of: {without}"
+        );
+    }
+    // D-221: the correct node's run. D-231: the right halves that it excuses, one by one.
+    let now = pinned(seed);
+    now.check().unwrap();
+    now.meta_converges().unwrap();
+    let excused = now.meta_lags_excused();
+    let pins = [
+        (36, (2, 148), [(1, Past(157)), (3, Past(157))]),
+        (37, (36, 152), [(1, NoParent), (3, NoParent)]),
+    ];
+    assert_eq!(
+        excused.iter().map(|lag| lag.range).collect::<Vec<_>>(),
+        [36, 37],
+        "seed seed's run on the correct node excuses other right halves from the meta bound now: \
+         assert what it has, with the reason (CLAUDE.md)"
+    );
+    let halves = now.right_halves();
+    for (lag, (range, split, stuck)) in excused.iter().zip(pins) {
+        let half = &halves[&range];
+        assert_eq!((half.parent, half.split), split, "range {range}: {half:?}");
+        assert_eq!(
+            half.able,
+            BTreeSet::from([2]),
+            "range {range}, condition one: {half:?}"
+        );
+        assert_eq!(
+            (half.led_since_heal, half.leader_at_end),
+            (0, None),
+            "range {range}, condition two: {half:?}"
+        );
+        assert!(
+            half.others.is_empty() && half.stuck == BTreeMap::from(stuck),
+            "range {range}, condition three: {half:?}"
+        );
+        assert!(
+            lag.named.is_some_and(|named| named <= lag.due),
+            "meta did not name range {range} before it was owed it, so the exception decides this \
+             run's verdict: assert what it stands in front of here: {lag:?}"
+        );
+        println!("seed seed on the correct node: {lag:?}, {half:?}");
     }
     assert_eq!(now.meta_converges_without_the_exception(), Ok(()));
     // Seed 7949 carried the shape until PROPOSED D-127 moved its schedule: the bound holds on it
@@ -5224,6 +5453,27 @@ fn seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_
             .iter()
             .all(|retried| retried.refusal != Some(SplitRefusal::NotLive)),
         "seed 156 has a retry refused `NotLive` again: run the pin there (CLAUDE.md): {asked:?}"
+    );
+}
+
+#[allow(clippy::all, unused)]
+fn zz_156_5210(seed: u64) {
+    let found = before_d231(Variants::default());
+    a_retry_refused_once_the_refill_lands_takes_no_effect(seed, found);
+    a_retry_refused_once_the_refill_lands_takes_no_effect(0, Variants::default());
+    // D-231: the situation, absent from the variant's run as it stands.
+    let now = shard::run_without_moves(
+        seed,
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::of(&[RangeVariant::RefusedAfterRefill]),
+    );
+    let asked = now.retries_asked();
+    assert!(
+        asked
+            .iter()
+            .all(|retried| retried.refusal != Some(SplitRefusal::NotLive)),
+        "seed seed has a retry refused `NotLive` again: run the pin there (CLAUDE.md): {asked:?}"
     );
 }
 
@@ -5920,6 +6170,219 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
     );
 }
 
+#[allow(clippy::all, unused)]
+fn zz_7745_5791(seed: u64) {
+    #[allow(non_snake_case)] let SEED = seed;
+    const LEADER: u64 = 4;
+    const HOLDER: u64 = 1;
+    const RANGE: u64 = 28;
+    let first = |records: &[TraceRecord], from: usize, want: &dyn Fn(&TraceEvent) -> bool| {
+        let at = records[from..]
+            .iter()
+            .position(|record| want(&record.event));
+        at.map(|at| from + at)
+    };
+    let tells = |event: &TraceEvent| {
+        matches!(
+            event,
+            TraceEvent::RaftReadsConfirmable {
+                server: LEADER,
+                range: RANGE,
+                follower: HOLDER,
+                confirmable: false,
+                ..
+            }
+        )
+    };
+
+    let report = shard::run(SEED);
+    let records = report.records();
+    let returned = first(records, 0, &|event| {
+        matches!(
+            event,
+            TraceEvent::PlaceholderRefusalReturned {
+                server: HOLDER,
+                leader: LEADER,
+                range: RANGE,
+                ..
+            }
+        )
+    })
+    .expect("node 1's placeholder sent no rejection back");
+    let heard = first(records, returned, &|event| {
+        matches!(event, TraceEvent::MessageDelivered { from, to, .. }
+            if (*from, *to) == (raft::server_addr(HOLDER), raft::server_addr(LEADER)))
+    })
+    .expect("no rejection arrived");
+    let told = first(records, returned, &tells).expect("node 4 was not told");
+    let reset = first(records, returned, &|event| {
+        matches!(
+            event,
+            TraceEvent::RaftProgressReset {
+                server: LEADER,
+                range: RANGE,
+                follower: HOLDER,
+                incarnation: 0,
+            }
+        )
+    })
+    .expect("node 4 kept what it knew of the lost store");
+    // 1: both in the step that takes the first rejection.
+    assert_eq!(records[told].decided, records[heard].at);
+    assert_eq!(records[reset].decided, records[heard].at);
+    let TraceEvent::RaftReadsConfirmable { dropped, .. } = records[told].event else {
+        unreachable!("`tells` finds nothing else")
+    };
+    assert!(dropped > 0, "no read had waited on node 1");
+    // 2: no later read of the range is confirmed, and those that come are refused.
+    let later = |want: &dyn Fn(&TraceEvent) -> bool| {
+        let after = &records[told..];
+        after.iter().filter(|record| want(&record.event)).count()
+    };
+    let refused = later(&|event| matches!(event, TraceEvent::RaftReadRefused { range: RANGE, .. }));
+    let confirmed = later(&|event| matches!(event, TraceEvent::RaftRead { range: RANGE, .. }));
+    assert!(refused > 0 && confirmed == 0, "{refused}, {confirmed}");
+    // 3: it stays within the bound of its registered reads, which is the reads' of one range.
+    let most = |records: &[TraceRecord]| {
+        let held = records.iter().filter_map(|record| match record.event {
+            TraceEvent::RaftReadsOutstanding {
+                range: RANGE,
+                outstanding,
+                ..
+            } => Some(outstanding),
+            _ => None,
+        });
+        held.max().unwrap_or(0)
+    };
+    let held = most(records);
+    assert!(held <= 38, "{held}");
+    // 4: the sweep's whole verdict.
+    let checked = &report.checked;
+    report.check().unwrap();
+    checked.right_half_held().unwrap();
+    checked.writes_keep_their_seq().unwrap();
+    checked.sends_back_to_a_refuser().unwrap();
+    lease::promises_kept(SEED, records, &checked.schedule.drifts).unwrap();
+
+    // 5: the node that drops it.
+    let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
+    let named = shard::run_of(SEED, Variants::default(), node, RangeVariants::correct());
+    let why = named.check().unwrap_err();
+    assert!(
+        why.contains(
+            "server 1 has no address of server 4, which asked it about range 28: it dropped the \
+             answer"
+        ),
+        "{why}"
+    );
+    let unrouted =
+        |event: &TraceEvent| matches!(event, TraceEvent::FrameUnrouted { answer: true, .. });
+    let dropped_at = first(named.records(), 0, &unrouted).expect("check 25 read one");
+    assert_eq!(
+        named.records()[dropped_at].decided,
+        records[returned].decided,
+        "check 25 did not name the first rejection that was dropped"
+    );
+    let whole = shard::run_to_the_end(SEED, Variants::default(), node, RangeVariants::correct());
+    let whole = whole.records();
+    let dropped_at = first(whole, 0, &unrouted).expect("the same run");
+    let failed = first(whole, dropped_at, &|event| {
+        matches!(event, TraceEvent::RaftServerFailed { server: LEADER, reason, .. }
+            if reason.contains("range 28 holds 39 registered reads, over the 38"))
+    })
+    .expect("node 4 stayed within its bound with nobody to tell it");
+    assert!(
+        first(&whole[..failed], dropped_at, &tells).is_none(),
+        "node 4 was told all the same"
+    );
+    println!(
+        "shard: seed 7745: {dropped} reads dropped, {refused} refused, {held} held at most; with \
+         the rejection dropped {} held at most, the bound passed at {:?}",
+        most(whole),
+        whole[failed].at
+    );
+}
+
 fn node_id(node: u64) -> Option<NodeId> {
     Some(NodeId::new(u32::try_from(node).expect("small")))
+}
+
+#[allow(clippy::all)]
+fn zz_search(tests: &[(&str, fn(u64))]) {
+    use std::io::Write;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    thread_local!(static SAID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+    std::panic::set_hook(Box::new(|info| {
+        let said = info.payload();
+        let said = said.downcast_ref::<String>().cloned().or_else(|| said.downcast_ref::<&str>().map(|s| s.to_string()));
+        SAID.with(|last| *last.borrow_mut() = said.unwrap_or_default());
+    }));
+    for (name, test) in tests {
+        let from = std::time::Instant::now();
+        let next = AtomicU64::new(0);
+        let passed = Mutex::new(Vec::new());
+        let failed = Mutex::new(std::collections::BTreeMap::<String, (u64, u64)>::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    loop {
+                        let seed = next.fetch_add(1, Ordering::Relaxed);
+                        if seed >= 10_000 || passed.lock().unwrap().len() >= 3 || from.elapsed().as_secs() > 43 * 60 {
+                            break;
+                        }
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(seed))).is_ok() {
+                            passed.lock().unwrap().push(seed);
+                        } else {
+                            let said = SAID.with(|last| last.borrow().clone());
+                            let said: String = said.chars().filter(|c| !c.is_ascii_digit() && *c != '\n').take(110).collect();
+                            failed.lock().unwrap().entry(said).or_insert((0, seed)).0 += 1;
+                        }
+                    }
+                });
+            }
+        });
+        let mut failed: Vec<_> = failed.into_inner().unwrap().into_iter().collect();
+        failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        let tried = next.into_inner().min(10_000);
+        let _ = writeln!(std::io::stderr(), "ZZ {name} | tried {tried} | passed {:?} | {} s", passed.into_inner().unwrap(), from.elapsed().as_secs());
+        for (said, (n, seed)) in failed.iter().take(4) {
+            let _ = writeln!(std::io::stderr(), "ZZ     {n} such as {seed}: {said}");
+        }
+    }
+}
+
+#[test]
+fn zz_shard_0() {
+    zz_search(&[("seed_156_a_retry_refused_once_the_refill_lands_takes_no_effect_and_the_check_says_so", zz_156_5210)]);
+}
+
+#[test]
+fn zz_shard_1() {
+    zz_search(&[("seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound", zz_2272_4425)]);
+}
+
+#[test]
+fn zz_shard_2() {
+    zz_search(&[("seed_286_a_new_runs_empty_block_refuses_a_split_until_its_refill_lands", zz_286_2896)]);
+}
+
+#[test]
+fn zz_shard_3() {
+    zz_search(&[("seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_too", zz_300_4195)]);
+}
+
+#[test]
+fn zz_shard_4() {
+    zz_search(&[("seed_313_a_restart_restates_the_quarantine_a_right_half_took_at_its_split", zz_313_3985)]);
+}
+
+#[test]
+fn zz_shard_5() {
+    zz_search(&[("seed_657_a_leader_refuses_the_reads_it_can_never_confirm", zz_657_3122)]);
+}
+
+#[test]
+fn zz_shard_6() {
+    zz_search(&[("seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read", zz_7745_5791)]);
 }

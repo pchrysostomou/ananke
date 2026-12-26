@@ -5476,6 +5476,252 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
     );
 }
 
+#[allow(clippy::all, unused)]
+fn zz_1889_5234(seed: u64) {
+    let (seed, node, index, right) = (522u64, 1u32, 50u64, 14u64);
+    let on = |record: &TraceRecord| record.node.is_some_and(|n| n.get() == node);
+    let buggy = ranges_as_found(RangeVariants::of(&[RangeVariant::SnapshotOverlapsReplica]));
+    // The seed's schedule, with `quiet` between its stale sender and its first split.
+    let run = |quiet, cores: Variants, nodes: NodeVariants, variants| {
+        let mut schedule = raft::Schedule::draw_on_the_node(seed);
+        assert!(matches!(
+            schedule.faults[3],
+            raft::Fault::StaleSender { .. }
+        ));
+        assert!(matches!(schedule.faults[4], raft::Fault::Split { .. }));
+        assert_eq!(schedule.gaps[3], Duration::from_millis(608));
+        schedule.gaps[3] = quiet;
+        raft::run_on(Cluster::Node, seed, schedule, cores, nodes, variants)
+    };
+    let under_the_variant = |quiet| {
+        run(
+            quiet,
+            raft_as_found(Variants::correct()),
+            node_as_found(NodeVariants::correct()),
+            buggy,
+        )
+    };
+    // D-166: the situation, absent from the drawn schedule even with the variant.
+    let drawn = under_the_variant(Duration::from_millis(608));
+    drawn
+        .check()
+        .unwrap_or_else(|violation| panic!("seed {seed} as drawn: {violation}"));
+    let drawn_creations: Vec<_> = drawn
+        .records
+        .iter()
+        .filter(|record| on(record))
+        .filter_map(|record| match record.event {
+            TraceEvent::RangeCreated {
+                range,
+                cause,
+                floor_index,
+                ..
+            } if range == right => Some((cause, floor_index)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        drawn_creations,
+        [(ananke_env::RangeCause::Split, 54)],
+        "seed {seed} as drawn: node {node}'s creations of {right} under SnapshotOverlapsReplica"
+    );
+    let variant = under_the_variant(Duration::from_micros(1_500));
+    let records = &variant.records;
+    // The range whose split at `index` makes the right half.
+    // PROPOSED(D-127)
+    let parent = records
+        .iter()
+        .find_map(|record| match record.event {
+            TraceEvent::RangeSplit {
+                range,
+                right: made,
+                index: at,
+                ..
+            } if made == right && at == index => Some(range),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("seed {seed}: no split at {index} made range {right}"));
+    let find = |what: &str, from: usize, matches: &dyn Fn(&TraceEvent) -> bool| {
+        from + records[from..]
+            .iter()
+            .position(|record| on(record) && matches(&record.event))
+            .unwrap_or_else(|| {
+                panic!(
+                    "seed {seed} under SnapshotOverlapsReplica: node {node} never traced {what}; \
+                     the schedule has moved off the pin's shape, so re-audit it (CLAUDE.md)"
+                )
+            })
+    };
+    let placeholder = find(
+        "a placeholder of the right half",
+        0,
+        &|event| matches!(event, TraceEvent::RangeReplicaCreated { range } if *range == right),
+    );
+    let by_split = find(
+        "the right half's creation by the split",
+        placeholder,
+        &|event| {
+            matches!(event, TraceEvent::RangeCreated {
+            range, cause: ananke_env::RangeCause::Split, parent: Some(p), floor_index, ..
+        } if (*range, *p, *floor_index) == (right, parent, index))
+        },
+    );
+    let by_install = find(
+        "a second creation of the right half",
+        by_split + 1,
+        &|event| matches!(event, TraceEvent::RangeCreated { range, .. } if *range == right),
+    );
+    let floor = match &records[by_install].event {
+        TraceEvent::RangeCreated {
+            cause: ananke_env::RangeCause::Snapshot,
+            floor_index,
+            ..
+        } => *floor_index,
+        other => panic!(
+            "seed {seed}: node {node}'s second creation of {right} is not an install's: {other:?}"
+        ),
+    };
+    assert!(
+        !records[..by_split].iter().any(|record| on(record)
+            && matches!(&record.event, TraceEvent::RangeCreated { range, .. } if *range == right)),
+        "seed {seed}: node {node} created {right} before its split's apply did"
+    );
+    let dropped = records[by_split + 1..by_install].iter().find(|record| {
+        matches!(&record.event, TraceEvent::NodeCrashed { node: n } if n.get() == node)
+            || (on(record)
+                && matches!(
+                    &record.event,
+                    TraceEvent::RaftRefused { .. } | TraceEvent::RangeRemoved { .. }
+                ))
+    });
+    assert!(
+        dropped.is_none(),
+        "seed {seed}: between node {node}'s two creations of {right} it let it go: {dropped:?}"
+    );
+    // The clause, one record at a time: first in violation at the install's creation.
+    let mut owners = invariants::OneOwnerPerKey::default();
+    let tripped = records.iter().position(|record| {
+        owners.push(record);
+        owners.created_twice_verdict().is_err()
+    });
+    assert_eq!(
+        tripped,
+        Some(by_install),
+        "seed {seed}: check 8's created-twice clause did not first trip at node {node}'s \
+         second creation of {right}"
+    );
+    let checker = invariants::folded(records);
+    assert_eq!(
+        checker.verdict_of(Fold::CreatedTwice),
+        Err(format!(
+            "one owner per key: node {node} traced a `RangeCreated {{ cause: snapshot }}` of \
+             range {right} at floor index {floor} while it holds range {right} initialised, \
+             created by a split at floor index {index}, with no `RangeRemoved` of it, crash or \
+             refusal of the node between: a replica created twice on one node (SHARD.md §5, \
+             the apply's \"R already initialised here\"; §8, check 8)"
+        )),
+        "seed {seed}: check 8's created-twice clause"
+    );
+    assert_eq!(
+        checker.verdict_of(Fold::Overlap),
+        Ok(()),
+        "seed {seed}: check 8's overlap clause, which the split's shrinking of {parent} keeps \
+         green here"
+    );
+    // Raft's state machine safety sees the harm later, at the re-apply.
+    // On seed 219 the raft checker tripped after the second creation, node 3 applying an
+    // index again, and that was the run's verdict. On this seed it never trips: the
+    // created-twice clause is the only check that sees the run, and the run's verdict.
+    // PROPOSED(D-127)
+    let mut log = ananke_sim::judging(
+        ananke_raft::invariants::Checker::new(raft::SERVERS as usize),
+        variant.variants,
+    );
+    let raft_tripped = records.iter().position(|record| {
+        log.extend(ananke_sim::traced(std::slice::from_ref(record)));
+        log.verdict().is_err()
+    });
+    assert_eq!(
+        raft_tripped, None,
+        "seed {seed}: the raft checker tripped, at record {raft_tripped:?}: re-read what sees \
+         node {node}'s second creation of {right} at {by_install}"
+    );
+    let why = variant
+        .check()
+        .expect_err("the seed fails under SnapshotOverlapsReplica");
+    assert!(
+        why.contains("a replica created twice on one node"),
+        "seed {seed}: the run's verdict under SnapshotOverlapsReplica: {why}"
+    );
+    // The correct node: the install refused for overlap, and one creation.
+    // On seed 219 the correct node refused the install while its parent still covered the
+    // right half, before the split's apply; on this seed the stream completes after the
+    // apply made the range, and the refusal is the one of a range made here meanwhile
+    // (`a_placeholders_install_of_a_range_made_here_meanwhile_is_refused`, D-110).
+    // PROPOSED(D-127)
+    // D-166: with a longer quiet the refusal is seed 219's, where the variant makes it twice too.
+    let longer = under_the_variant(Duration::from_micros(12_500));
+    let why = invariants::folded(&longer.records)
+        .verdict_of(Fold::CreatedTwice)
+        .expect_err("the variant makes a range twice with the longer quiet too");
+    assert!(
+        why.contains(&format!(
+            "node {node} traced a `RangeCreated {{ cause: snapshot }}` of range {right} "
+        )) && why.contains(&format!("created by a split at floor index {index}")),
+        "seed {seed}: with the longer quiet: {why}"
+    );
+    // D-221: absent from the node as it stands.
+    let refuses_none = |what: &str, now: &raft::Report| {
+        checked(now).unwrap_or_else(|violation| panic!("{what} fails: {violation}"));
+        assert_eq!(
+            refused_beside_a_split(now),
+            BTreeSet::new(),
+            "{what}: a node refuses an install of a range that its split makes again: run the \
+             correct half there (CLAUDE.md)"
+        );
+    };
+    let mut refusals = Vec::new();
+    for (quiet, after) in [(1_500, true), (12_500, false)] {
+        let quiet = Duration::from_micros(quiet);
+        let (cores, nodes) = (Variants::correct(), NodeVariants::correct());
+        let found = run(
+            quiet,
+            raft_as_found(cores),
+            node_as_found(nodes),
+            ranges_as_found(RangeVariants::correct()),
+        );
+        let (refused, at) = made_once_beside_a_refusal(&found, node, right, after);
+        assert_eq!(at, index, "seed {seed}, {quiet:?}: the split's index");
+        refusals.push(refused);
+        let now = run(quiet, cores, nodes, RangeVariants::correct());
+        refuses_none(&format!("seed {seed}, {quiet:?}"), &now);
+    }
+    // D-231: and from the seeds that had one of the two orders before it.
+    for seed in [47, 8, 568] {
+        refuses_none(&format!("seed {seed}"), &correct(seed));
+    }
+    // D-221: each order on the node as it stands, on the drawn schedule.
+    for (seed, node, right, after) in [(seed, 3, 54, false), (3, 1, 22, true)] {
+        let (refused, at) = made_once_beside_a_refusal(&correct(seed), node, right, after);
+        println!(
+            "seed {seed}: the correct node {node} created {right} once, by the split at {at}, and \
+             refused its install for overlap at {refused:?}"
+        );
+    }
+    println!(
+        "seed {seed}: under SnapshotOverlapsReplica node {node} made a placeholder of {right} at \
+         {:?}, created it by the split at {:?} and by the install at {:?}, which check 8's \
+         created-twice clause trips at and the run's verdict names; the correct node created \
+         {right} once and refused the install for overlap at {:?}, and with the longer quiet at \
+         {:?}",
+        records[placeholder].at,
+        records[by_split].at,
+        records[by_install].at,
+        refusals[0],
+        refusals[1]
+    );
+}
+
 /// The nodes that refused an install for overlap, each with the range, where the node made that
 /// range by its split's apply.
 // D-221
@@ -6971,6 +7217,220 @@ fn seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_th
     );
 }
 
+#[allow(clippy::all, unused)]
+fn zz_2994_6761(seed: u64) {
+    let seed = 2994u64;
+    let (group, index, candidate, term) = (2u64, 9u64, 1u64, 2u64);
+    let report = quorum::node_run(
+        seed,
+        Variants::default(),
+        NodeVariants::of(&[NodeVariant::RefuseOneRangeOnly]),
+    );
+    let violation = report
+        .check()
+        .expect_err("seed seed is no longer caught under RefuseOneRangeOnly");
+    assert_eq!(
+        violation,
+        format!(
+            "seed {seed}: state machine safety: index 2 of group 1 was applied to effect none \
+             on one server and took on server 2"
+        ),
+        "seed {seed}'s schedule has moved again. If this is leader completeness of group \
+         {group}, the amnesiac vote's harm is back: assert it here as D-101 did"
+    );
+    assert_eq!(leader_completeness_group(&violation), None);
+    let cast = report.cast.as_ref().expect("the cast was taken");
+    let victim = cast.victim;
+    assert_ne!(
+        cast.leaders[&ananke_sim::ranges::ROOT_RANGE],
+        victim,
+        "seed {seed}: the cut left the root naming the victim, which is what D-119's wait stops"
+    );
+    let records = &report.records;
+    let refusal = records
+        .iter()
+        .position(|r| matches!(r.event, TraceEvent::RaftRefused { server, .. } if server == victim))
+        .expect("the victim was refused");
+    // Before the crash: the entry was committed, and the victim held it.
+    let before = &records[..refusal];
+    assert!(
+        before.iter().any(|r| matches!(
+            r.event,
+            TraceEvent::RaftCommit { range, index: i, .. } if range == group && i >= index
+        )),
+        "seed {seed}: index {index} of group {group} was not committed before the refusal"
+    );
+    assert!(
+        before.iter().any(|r| matches!(
+            r.event,
+            TraceEvent::RaftAppend { server, range, index: i, entry_term: 1, .. }
+                if server == victim && range == group && i == index
+        )),
+        "seed {seed}: the victim did not hold index {index} of group {group} before its crash"
+    );
+    // The refusal: range 0 alone, and the victim's replica of the group re-created
+    // empty and unmarked.
+    let after = &records[refusal..];
+    let refused: BTreeSet<u64> = after
+        .iter()
+        .filter_map(|r| match r.event {
+            TraceEvent::RaftReplicaRefused { server, range } if server == victim => Some(range),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        BTreeSet::from([0]),
+        "seed {seed}: the variant refused {refused:?}, not the root alone"
+    );
+    let recovered = after
+        .iter()
+        .find_map(|r| match &r.event {
+            TraceEvent::RaftRecovered {
+                server,
+                range,
+                term,
+                last_index,
+                incarnation,
+                state,
+                ..
+            } if *server == victim && *range == group => {
+                Some((*term, *last_index, *incarnation, *state))
+            }
+            _ => None,
+        })
+        .expect("the victim's replica of the group restated after the refusal");
+    assert_eq!(
+        recovered,
+        (0, 0, 1, RecoveredAs::Neither),
+        "seed {seed}: the victim's replica of group {group} did not come back empty, at \
+         incarnation 1 and unmarked"
+    );
+    // The vote, and the leader it made.
+    let elected = after
+        .iter()
+        .position(|r| {
+            matches!(
+                r.event,
+                TraceEvent::RaftLeader { server, range, term: t, .. }
+                    if server == candidate && range == group && t == term
+            )
+        })
+        .expect("the candidate was elected");
+    let TraceEvent::RaftLeader { last_index, .. } = after[elected].event else {
+        unreachable!("found as a leader record")
+    };
+    assert!(
+        last_index >= index,
+        "seed {seed}: server {candidate} was elected with index {last_index} as its last, \
+         without index {index}: the amnesiac vote's harm is back, so upgrade this pin"
+    );
+    let granted: BTreeSet<u64> = after[..elected]
+        .iter()
+        .filter_map(|r| match r.event {
+            TraceEvent::RaftVote {
+                server,
+                range,
+                term: t,
+                candidate: c,
+                granted: true,
+                pre: false,
+            } if range == group && t == term && c == candidate && server != candidate => {
+                Some(server)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        granted,
+        BTreeSet::from([victim]),
+        "seed {seed}: server {candidate}'s term {term} of group {group} was granted by \
+         {granted:?}, where the pin asserts the victim's empty replica alone made its \
+         majority"
+    );
+    // The correct node on the same seed: the same victim, its replica refused, no vote
+    // granted after the refusal, and the seed green.
+    let control = quorum::node_run(seed, Variants::default(), NodeVariants::correct());
+    control
+        .check()
+        .unwrap_or_else(|violation| panic!("the correct node fails seed {seed}: {violation}"));
+    assert_eq!(
+        control.cast.as_ref().expect("the cast was taken").victim,
+        victim,
+        "seed {seed}: the correct node's run chose another victim"
+    );
+    let refusal = control
+        .records
+        .iter()
+        .position(|r| matches!(r.event, TraceEvent::RaftRefused { server, .. } if server == victim))
+        .expect("the victim was refused");
+    let after = &control.records[refusal..];
+    assert!(
+        after.iter().any(|r| matches!(
+            r.event,
+            TraceEvent::RaftReplicaRefused { server, range } if server == victim && range == group
+        )),
+        "seed {seed}: the correct node did not refuse the victim's replica of group {group}"
+    );
+    let (at, restated) = after
+        .iter()
+        .enumerate()
+        .find_map(|(at, r)| match &r.event {
+            TraceEvent::RaftRecovered {
+                server,
+                range,
+                incarnation,
+                state,
+                ..
+            } if *server == victim && *range == group => Some((at, (*incarnation, *state))),
+            _ => None,
+        })
+        .expect("the victim's replica of the group restated after the refusal");
+    assert!(
+        restated.0 != 1 && restated.1 == RecoveredAs::Quarantined,
+        "seed {seed}: the correct node's replica of group {group} restated as {restated:?}, \
+         not quarantined on an incarnation of its own"
+    );
+    // D-225: an install made it. The node makes no replica of a user range itself.
+    assert!(
+        after[..at].iter().any(|r| matches!(
+            r.event,
+            TraceEvent::RangeCreated { range, cause: ananke_env::RangeCause::Snapshot, .. }
+                if range == group && r.node.is_some_and(|node| u64::from(node.get()) == victim)
+        )),
+        "seed {seed}: the correct node's replica of group {group} was there before an install \
+         made it"
+    );
+    let votes: Vec<bool> = after
+        .iter()
+        .filter_map(|r| match r.event {
+            TraceEvent::RaftVote {
+                server,
+                range,
+                granted,
+                ..
+            } if server == victim && range == group => Some(granted),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !votes.is_empty(),
+        "seed {seed}: the correct node's refused replica of group {group} was asked for no \
+         vote, so the control no longer reaches the situation the variant's vote decided"
+    );
+    assert!(
+        !votes.contains(&true),
+        "seed {seed}: the correct node's refused replica of group {group} granted a vote"
+    );
+    println!(
+        "seed {seed}: server {victim}'s empty, unmarked replica of group {group} granted the \
+         one vote that elected server {candidate} in term {term} with index {last_index} as \
+         its last, so holding index {index}; the correct node refused it and it voted {} \
+         times, granting none",
+        votes.len()
+    );
+}
+
 /// D-049's rule **has a site on the node now**, and its pair is measured there:
 /// what the mark buys, and the one thing the pair still waits for.
 ///
@@ -7254,6 +7714,40 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
 fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it()
 {
     const SEED: u64 = 12;
+    restarts_onto_a_switch_without_its_repair(
+        &buggy_as_found(SEED, Variant::SnapshotWithoutCurrentLast),
+        SwitchWithoutRepair {
+            server: 2,
+            range: 22,
+            crashed: 12_789_000_000,
+            before: (50, 50),
+            after: (59, 59),
+            unheld: 51,
+            others: &[(1, (40, false)), (3, (54, true))],
+        },
+    );
+    // D-231: the node as it stands.
+    restarts_onto_a_switch_without_its_repair(
+        &buggy(SEED, Variant::SnapshotWithoutCurrentLast),
+        SwitchWithoutRepair {
+            server: 1,
+            range: 3,
+            crashed: 12_814_000_000,
+            before: (60, 60),
+            after: (61, 61),
+            unheld: 61,
+            others: &[(1, (24, false)), (2, (36, true))],
+        },
+    );
+
+    // The pair.
+    checked(&correct(SEED)).expect("the correct node passes the seed the variant is caught on");
+}
+
+#[allow(clippy::all, unused)]
+fn zz_12_7254(seed: u64)
+{
+    #[allow(non_snake_case)] let SEED = seed;
     restarts_onto_a_switch_without_its_repair(
         &buggy_as_found(SEED, Variant::SnapshotWithoutCurrentLast),
         SwitchWithoutRepair {
@@ -7982,6 +8476,56 @@ fn seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal() {
     assert!(answers[operation].duration_since(*call) < Duration::from_millis(50));
 }
 
+#[allow(clippy::all, unused)]
+fn zz_4377_7936(seed: u64) {
+    const RANGE: u64 = 4;
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let report = correct(seed);
+    report
+        .check()
+        .expect("the correct node passes seed seed, whose range 4 is asked for no write in time");
+    let took = report.writes_after_heal_by_starting_range()[&RANGE]
+        .expect("range 4 completes a write after the last heal");
+    assert!(took > bound, "{took:?} after the heal, within {bound:?}");
+    assert_eq!(report.first_writes_asked_late(), [(RANGE, took)]);
+    // What the clients asked range 4 for from the heal until then, and when it answered.
+    let mut calls: BTreeMap<(u64, u64), (ananke_env::Instant, bool)> = BTreeMap::new();
+    let mut answers: BTreeMap<(u64, u64), ananke_env::Instant> = BTreeMap::new();
+    for record in &report.records {
+        if record.at < report.last_heal || record.at > report.last_heal + took {
+            continue;
+        }
+        match &record.event {
+            TraceEvent::ClientInvoke { client, seq, op }
+                if (report.key_range)(op.key()) == RANGE =>
+            {
+                calls.insert((*client, *seq), (record.at, op.is_write()));
+            }
+            TraceEvent::ClientReturn { client, seq, .. } => {
+                answers.insert((*client, *seq), record.at);
+            }
+            _ => {}
+        }
+    }
+    let unanswered: Vec<_> = calls
+        .keys()
+        .filter(|it| !answers.contains_key(it))
+        .collect();
+    assert!(
+        unanswered.is_empty(),
+        "range 4 answers all it is asked for: {unanswered:?}"
+    );
+    let writes: Vec<_> = calls.iter().filter(|(_, (_, write))| *write).collect();
+    assert_eq!((writes.len(), calls.len()), (1, 16), "one write, 15 reads");
+    let (operation, (call, _)) = writes[0];
+    assert!(
+        *call > report.last_heal + bound,
+        "the write is asked for {:?} after the heal, within {bound:?}",
+        call.duration_since(report.last_heal)
+    );
+    assert!(answers[operation].duration_since(*call) < Duration::from_millis(50));
+}
+
 /// Seed 2809 of the correct node's sweep on fdc5fc0, which the exemption's range
 /// evidence **alone** fails, and why a write its client is still waiting for is no
 /// evidence on any range (PROPOSED D-102).
@@ -8396,6 +8940,75 @@ fn seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_i
     correct_run
         .check()
         .unwrap_or_else(|violation| panic!("the correct node fails seed 137: {violation}"));
+}
+
+#[allow(clippy::all, unused)]
+fn zz_137_8333(seed: u64) {
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let report = buggy(seed, Variant::SharedSnapshotDir);
+    assert!(report.uniform(), "seed seed is a uniform schedule");
+    let (left, right) = a_split_leaves_a_wedged_half_beside_its_live_sibling(&report).expect(
+        "seed seed no longer leaves a half wedged beside its live sibling: assert the absence, with \
+         its reason, and run the pin as it was found (CLAUDE.md)",
+    );
+    let live = report.ranges_with_a_majority_up();
+    assert!(
+        live.contains(&left) && live.contains(&right),
+        "seed seed: both halves are asked of: {live:?}"
+    );
+    let starting = report.writes_after_heal_by_starting_range();
+    let halves = report.recoveries_by_final_range();
+    println!(
+        "seed seed: range {left} and its right half {right}: from the starting map {:?}; by the \
+         range serving each write {:?} and {:?}",
+        starting.get(&left),
+        halves.get(&left),
+        halves.get(&right)
+    );
+    assert!(
+        starting
+            .get(&left)
+            .copied()
+            .flatten()
+            .is_some_and(|took| took <= bound),
+        "seed seed: the starting map no longer reads range {left} live, so it hides nothing: {:?}",
+        starting.get(&left)
+    );
+    assert_eq!(
+        halves.get(&left).map(|recovery| recovery.first_completed),
+        Some(None),
+        "seed seed: the left half is not read wedged"
+    );
+    let answered = halves.get(&right).and_then(|recovery| {
+        recovery
+            .first_completed
+            .map(|completed| completed.duration_since(recovery.first_call.max(report.last_heal)))
+    });
+    assert!(
+        answered.is_some_and(|took| took <= bound),
+        "seed seed: the right half is not read live: {answered:?}"
+    );
+    // The per-range answer is the reading from the heal's, on another range, so the halves
+    // move no verdict of this run, and it is not counted as a half alone failing it.
+    let answer = report
+        .liveness_of_the_ranges()
+        .expect_err("seed seed: the reading from the heal passes every range");
+    assert!(
+        answer.starts_with("liveness: no client write to range ")
+            && !answer.starts_with(&format!("liveness: no client write to range {left} ")),
+        "seed seed: the reading from the heal does not fail another range than {left} first: {answer}"
+    );
+    assert!(!a_half_alone_fails_the_per_range_answer(&report));
+
+    // The pair: the correct node on the seed, whose every half answers.
+    let correct_run = correct(seed);
+    correct_run
+        .liveness_of_the_ranges()
+        .unwrap_or_else(|violation| panic!("the correct node's ranges on seed seed: {violation}"));
+    assert!(!a_half_alone_fails_the_per_range_answer(&correct_run));
+    correct_run
+        .check()
+        .unwrap_or_else(|violation| panic!("the correct node fails seed seed: {violation}"));
 }
 
 /// Seed 189 under `SharedSnapshotDir` (seed 69 until the Stage C integration): **a run
@@ -8851,6 +9464,140 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
     }
 }
 
+#[allow(clippy::all, unused)]
+fn zz_1684_8721(seed: u64) {
+    #[allow(non_snake_case)] let SEED = seed;
+    const BESIDE: u64 = 1314;
+    let shared: Variants = Variant::SharedSnapshotDir.into();
+    // A node that does not empty its staging directory at a restart, as before D-226.
+    let over = |seed, cores: Variants, engines: fn(u64) -> EngineVariant| {
+        raft::run_on_engine(
+            engines,
+            Cluster::Node,
+            seed,
+            raft::Schedule::draw_on_the_node(seed),
+            cores,
+            NodeVariants::of(&[NodeVariant::StreamOfNoTake]),
+            RangeVariants::correct(),
+        )
+    };
+    let mut report = over(SEED, before_d231(shared), |_| {
+        EngineVariant::OpenIgnoresEntry
+    });
+    let shape = older_table(&report)
+        .unwrap_or_else(|| panic!("seed {SEED}: no install holds an older snapshot's table"));
+
+    // Node 3 over the engine as it stands, and the others as found. The two runs are the same,
+    // record for record, until node 3 has read the store that it is about to install. As found it
+    // installs it. Over the engine as it stands it refuses it, and asks for the stream again.
+    let compared = over(SEED, before_d231(shared), |id| match id {
+        3 => EngineVariant::Correct,
+        _ => EngineVariant::OpenIgnoresEntry,
+    });
+    let mut both = compared.records.iter().zip(&report.records);
+    let parted = both.position(|(now, found)| now != found);
+    let parted = parted.expect("the two runs are the same");
+    // What node 3 says next of a snapshot of range 3: that it is refused, or what it holds now.
+    let next = |report: &raft::Report, from: usize| {
+        let mut later = report.records.iter().enumerate().skip(from);
+        later.find_map(|(at, record)| match record.event {
+            TraceEvent::RaftSnapshotStartOver {
+                server: 3,
+                range: 3,
+                reason,
+                ..
+            } => Some((at, Err(reason))),
+            TraceEvent::RaftSnapshotState {
+                server: 3,
+                range: 3,
+                last_index,
+                user_keys,
+                ..
+            } => Some((at, Ok((last_index, user_keys)))),
+            _ => None,
+        })
+    };
+    let found = next(&report, parted);
+    assert_eq!(found, Some((shape.installed, Ok((227, 2)))), "as found");
+    let (refused, why) = next(&compared, parted).expect("node 3 answers");
+    assert_eq!(why, Err(StartOver::Unusable), "seed {SEED}, at {refused}");
+    // What node 3 answers from there on to the streams that follow.
+    let mut answers = Vec::new();
+    let mut from = refused;
+    while let Some((at, said)) = next(&compared, from) {
+        answers.push(said);
+        from = at + 1;
+    }
+    let streams = compared.records[refused..].iter().filter(|record| {
+        matches!(
+            record.event,
+            TraceEvent::RaftSnapshotStreams {
+                range: 3,
+                to: 3,
+                ..
+            }
+        )
+    });
+    println!(
+        "seed {SEED}, node 3 compares: parted at {parted}, refused at {refused}, {} streams later, \
+         answers {answers:?}, the run: {:?}",
+        streams.count(),
+        compared.check()
+    );
+    assert!(
+        !answers.contains(&Ok((227, 2))),
+        "seed {SEED}: the older table went in after all: {answers:?}"
+    );
+    // So it is where every node compares: no install puts an older table down. There node 2
+    // refuses another one ten seconds earlier, whose user keys were the right ones.
+    let all = over(SEED, before_d231(shared), |_| EngineVariant::Correct);
+    for (who, now) in [("node 3", &compared), ("every node", &all)] {
+        assert!(older_table(now).is_none(), "{who} compares: an older table");
+        assert!(!invariants::installs_compared(&now.records).is_empty());
+        invariants::folded(&now.records)
+            .verdict_of(Fold::InstalledState)
+            .unwrap_or_else(|violation| panic!("seed {SEED}, {who} compares: {violation}"));
+    }
+
+    check_24_names_an_older_table(&mut report, (3, 3, 227), (209, 2), (13, 2), true);
+    // D-231: the mechanism on the cores as they stand, where the first seed has it no more.
+    let mut beside = over(BESIDE, shared, |_| EngineVariant::OpenIgnoresEntry);
+    check_24_names_an_older_table(&mut beside, (2, 2, 38), (27, 70), (6, 2), false);
+    let moved = older_table(&over(SEED, shared, |_| EngineVariant::OpenIgnoresEntry));
+    assert!(
+        moved.is_none(),
+        "seed {SEED} has the shape again on the cores as they stand: run the pin there \
+         (CLAUDE.md): {moved:?}"
+    );
+
+    // The correct node installs on both seeds as well, and passes them.
+    for seed in [SEED, BESIDE] {
+        let stands = correct(seed);
+        assert!(!invariants::installs_compared(&stands.records).is_empty());
+        stands
+            .check()
+            .unwrap_or_else(|violation| panic!("the correct node fails seed {seed}: {violation}"));
+    }
+
+    // On the node as it stands, these seeds, and the one that was the pin before them: installs to
+    // compare, and none that check 24 names. D-231 left seed 3478 none to compare, so it runs
+    // without D-231's rules as well.
+    for (seed, cores, compares) in [
+        (SEED, shared, true),
+        (BESIDE, shared, true),
+        (3478, before_d231(shared), true),
+        (3478, shared, false),
+    ] {
+        let moved = buggy(seed, cores);
+        let compared = invariants::installs_compared(&moved.records).len();
+        assert_eq!(compared > 0, compares, "seed {seed}: {compared} installs");
+        assert!(older_table(&moved).is_none(), "seed {seed} has the shape");
+        invariants::folded(&moved.records)
+            .verdict_of(Fold::InstalledState)
+            .unwrap_or_else(|violation| panic!("seed {seed} has such an install: {violation}"));
+    }
+}
+
 /// Seed 32 of the correct node (seed 105 until the Stage C integration): **a half is read
 /// neither from the heal nor from a write no leader proposed** (PROPOSED D-121, #148). It is a
 /// range a split cut whose first completed post-heal write returns more than the bound after the
@@ -8906,6 +9653,63 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
     for (range, lost, report) in [
         (3, 0usize, found_after_d195(32, cores, node, ranges)),
         (30, 0, correct(44)),
+    ] {
+        is_a_half_past_the_bound_of_the_heal(&report, range, lost);
+    }
+    // Seed 300's shape, and seed 105's, absent from the seeds that had one before: no range a split
+    // cut serves one key written after the heal and returns its first post-heal write past the bound
+    // of the heal.
+    for report in [32, 300, 468, 612].map(correct) {
+        let seed = report.seed;
+        report
+            .check()
+            .unwrap_or_else(|violation| panic!("the correct node fails seed {seed}: {violation}"));
+        let cut: BTreeSet<u64> = report
+            .records
+            .iter()
+            .filter_map(|r| match &r.event {
+                TraceEvent::RangeSplit { range, right, .. } => Some([*range, *right]),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for range in cut {
+            let writes: Vec<&ananke_sim::lin::Op> = report
+                .history
+                .ops
+                .iter()
+                .filter(|op| {
+                    op.op.is_write()
+                        && op.call >= report.last_heal
+                        && report.final_range_of(op.op.key()) == range
+                })
+                .collect();
+            let keys: BTreeSet<&[u8]> = writes.iter().map(|op| op.op.key().as_ref()).collect();
+            let past = writes
+                .iter()
+                .filter_map(|op| op.ret)
+                .min()
+                .is_some_and(|first| first.duration_since(report.last_heal) > bound);
+            assert!(
+                !(keys.len() == 1 && past),
+                "seed {seed}: range {range}, a split's, returns its first post-heal write past the bound \
+             of the heal again: upgrade the pin back to its mechanism (PROPOSED D-121)"
+            );
+        }
+    }
+}
+
+#[allow(clippy::all, unused)]
+fn zz_44_8899(seed: u64) {
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let (cores, node, ranges) = (
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
+    for (range, lost, report) in [
+        (3, 0usize, found_after_d195(32, cores, node, ranges)),
+        (30, 0, correct(seed)),
     ] {
         is_a_half_past_the_bound_of_the_heal(&report, range, lost);
     }
@@ -9119,6 +9923,26 @@ fn seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_ex
         excused_by_older_evidence(&now),
         Vec::<String>::new(),
         "seed 145 reaches a stall that older evidence would excuse again on the node as it \
+         stands: run the pin there (CLAUDE.md)"
+    );
+}
+
+#[allow(clippy::all, unused)]
+fn zz_145_9107(seed: u64) {
+    let variant = NodeVariants::correct().with(NodeVariant::ApplyWaitsForEveryRange);
+    let (cores, ranges) = (Variants::default(), RangeVariants::correct());
+    is_a_stall_of_k1_that_older_evidence_would_excuse(
+        seed,
+        raft_as_found(cores),
+        node_as_found(variant),
+        ranges_as_found(ranges),
+    );
+    is_a_stall_of_k1_that_older_evidence_would_excuse(9, cores, variant, ranges);
+    let now = raft::run_on_the_node(seed, cores, variant, ranges);
+    assert_eq!(
+        excused_by_older_evidence(&now),
+        Vec::<String>::new(),
+        "seed seed reaches a stall that older evidence would excuse again on the node as it \
          stands: run the pin there (CLAUDE.md)"
     );
 }
@@ -10571,6 +11395,29 @@ fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
     );
     is_a_live_installs_hold(&found_after_d195(89, cores, node, ranges));
     is_a_live_installs_hold(&correct(1320));
+    for seed in [89, 394, 604] {
+        let now = correct(seed);
+        now.check()
+            .unwrap_or_else(|violation| panic!("seed {seed} no longer passes: {violation}"));
+        assert_eq!(now.timer_gaps_held_by_a_live_install(), [], "seed {seed}");
+        assert_eq!(
+            now.timer_gaps(raft::TimerResets::WITHOUT_LIVE_INSTALL),
+            [],
+            "seed {seed}"
+        );
+        live_installs_at_one_instant(seed, &now);
+    }
+}
+
+#[allow(clippy::all, unused)]
+fn zz_1320_10566(seed: u64) {
+    let (cores, node, ranges) = (
+        Variants::default(),
+        NodeVariants::correct(),
+        RangeVariants::correct(),
+    );
+    is_a_live_installs_hold(&found_after_d195(89, cores, node, ranges));
+    is_a_live_installs_hold(&correct(seed));
     for seed in [89, 394, 604] {
         let now = correct(seed);
         now.check()
@@ -12604,4 +13451,74 @@ fn a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8() {
         panic!("{violation}");
     }
     println!("move, the replayed split: {seeds} seeds, the variant caught by check 8 on every one");
+}
+
+#[allow(clippy::all)]
+fn zz_search(tests: &[(&str, fn(u64))]) {
+    use std::io::Write;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    thread_local!(static SAID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+    std::panic::set_hook(Box::new(|info| {
+        let said = info.payload();
+        let said = said.downcast_ref::<String>().cloned().or_else(|| said.downcast_ref::<&str>().map(|s| s.to_string()));
+        SAID.with(|last| *last.borrow_mut() = said.unwrap_or_default());
+    }));
+    for (name, test) in tests {
+        let from = std::time::Instant::now();
+        let next = AtomicU64::new(0);
+        let passed = Mutex::new(Vec::new());
+        let failed = Mutex::new(std::collections::BTreeMap::<String, (u64, u64)>::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    loop {
+                        let seed = next.fetch_add(1, Ordering::Relaxed);
+                        if seed >= 10_000 || passed.lock().unwrap().len() >= 3 || from.elapsed().as_secs() > 21 * 60 {
+                            break;
+                        }
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(seed))).is_ok() {
+                            passed.lock().unwrap().push(seed);
+                        } else {
+                            let said = SAID.with(|last| last.borrow().clone());
+                            let said: String = said.chars().filter(|c| !c.is_ascii_digit() && *c != '\n').take(110).collect();
+                            failed.lock().unwrap().entry(said).or_insert((0, seed)).0 += 1;
+                        }
+                    }
+                });
+            }
+        });
+        let mut failed: Vec<_> = failed.into_inner().unwrap().into_iter().collect();
+        failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        let tried = next.into_inner().min(10_000);
+        let _ = writeln!(std::io::stderr(), "ZZ {name} | tried {tried} | passed {:?} | {} s", passed.into_inner().unwrap(), from.elapsed().as_secs());
+        for (said, (n, seed)) in failed.iter().take(4) {
+            let _ = writeln!(std::io::stderr(), "ZZ     {n} such as {seed}: {said}");
+        }
+    }
+}
+
+#[test]
+fn zz_node_0() {
+    zz_search(&[("seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it", zz_12_7254), ("seed_137_under_a_shared_snapshot_dir_reads_the_wedged_half_as_wedged_beside_its_live_sibling", zz_137_8333)]);
+}
+
+#[test]
+fn zz_node_1() {
+    zz_search(&[("seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse", zz_145_9107), ("seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it", zz_1684_8721)]);
+}
+
+#[test]
+fn zz_node_2() {
+    zz_search(&[("seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_the_entry", zz_2994_6761), ("seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is", zz_44_8899)]);
+}
+
+#[test]
+fn zz_node_3() {
+    zz_search(&[("seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal", zz_4377_7936), ("seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second", zz_1889_5234)]);
+}
+
+#[test]
+fn zz_node_4() {
+    zz_search(&[("seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it", zz_1320_10566)]);
 }
