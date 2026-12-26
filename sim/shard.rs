@@ -681,6 +681,7 @@ pub fn client_keys() -> ClientKeys {
         count: KEYS,
         name: key,
         fallback: first_range_of_key,
+        write: crate::raft::WRITE_TIMEOUT,
     }
 }
 
