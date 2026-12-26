@@ -1460,7 +1460,7 @@ fn rm3a_a_write_behind_an_unfreeze_that_only_a_start_states() {
     };
     let mut records: Vec<_> = (1..=3).map(|node| created(node, 2, b"a", b"z", 1, &[1, 2, 3])).collect();
     records.extend((1..=3).map(|node| restated(node, &[2])));
-    let frozen = RangeState::Subsumed { into: 4, begun: 10, index: 20 };
+    let frozen = RangeState::Subsumed;
     records.extend((1..=3).map(|node| shown(node, 20, frozen)));
     records.extend([crashed(3), recovered(3, 2, 22), shown(3, 22, RangeState::Live), restated(3, &[2])]);
     records.extend([leader(3, 2, 3, 22), applied(3, 2, 23, b"x", ApplyEffect::Applied)]);
