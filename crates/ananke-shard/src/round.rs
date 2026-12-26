@@ -222,7 +222,9 @@ struct Slot {
     /// already queue and every other range on the node goes on stepping.
     // PROPOSED(D-083): a range is held across its live install as it is held across a
     // persist, so no step of the replaced core writes above the installed state.
-    installing: bool,
+    /// Why the core is held, where it is.
+    // D-NNN: a hold has a reason.
+    held_for: Option<HeldFor>,
     /// The outputs that follow this core's `Persist`, in order, to be executed when
     /// that persist resolves.
     deferred: Vec<Act>,
@@ -240,7 +242,7 @@ impl Slot {
         Self {
             core,
             persisting: false,
-            installing: false,
+            held_for: None,
             deferred: Vec::new(),
             held: VecDeque::new(),
             questions: BTreeMap::new(),
@@ -289,6 +291,20 @@ pub struct Meters {
     /// the window it skipped happened to be empty.
     // PROPOSED(D-083): a range is held across its live install.
     pub ranges_held_for_install: u64,
+}
+
+/// Why a core is held, which is to say why nothing is stepped into it ([`Cores::hold_for`]). Its
+/// messages and its node's own inputs wait meanwhile, as they do behind a persist. One that has
+/// the hold ends it, and nobody else does.
+// D-NNN: a hold has a reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldFor {
+    /// A snapshot that is complete is being installed over its replica (D-083).
+    Install,
+    /// Its replica here is being deleted, since the range has left the node (D-166).
+    Removal,
+    /// The range on its left is about to take the range in (SHARD.md §6, step 3).
+    Merge,
 }
 
 /// Every core on the node, keyed by range, and the order they are stepped in
@@ -429,7 +445,10 @@ impl Cores {
     /// answer ([`Unheld`]).
     pub(crate) fn remove(&mut self, range: RangeId) {
         if let Some(slot) = self.slots.remove(&range) {
-            debug_assert!(slot.installing && !slot.persisting);
+            debug_assert!(
+                matches!(slot.held_for, Some(HeldFor::Removal | HeldFor::Merge))
+                    && !slot.persisting
+            );
             self.held_bytes = self
                 .held_bytes
                 .saturating_sub(slot.held.iter().map(|message| message.bytes).sum());
@@ -466,17 +485,33 @@ impl Cores {
     /// stream's completion and the replica the switch builds.
     #[must_use]
     pub fn installing(&self, range: RangeId) -> bool {
-        self.slots.get(&range).is_some_and(|slot| slot.installing)
+        self.held_for(range) == Some(HeldFor::Install)
     }
 
-    /// Whether `range`'s core steps nothing now: its persist is outstanding, or its
-    /// live install is between its decision and its switch. Both hold the same way
-    /// and queue the same work.
+    /// Why `range`'s core is held, where it is held at all. A persist that is under way is no
+    /// such hold ([`persisting`](Self::persisting)).
+    // D-NNN: a hold has a reason.
+    #[must_use]
+    pub fn held_for(&self, range: RangeId) -> Option<HeldFor> {
+        self.slots.get(&range).and_then(|slot| slot.held_for)
+    }
+
+    /// Whether a hold keeps the inputs of `range` from its core now. Every hold does.
+    /// [`NodeVariant::StepWhileInstalling`] steps through an install's.
+    // D-NNN: a hold has a reason.
+    pub(crate) fn stands_still(&self, range: RangeId) -> bool {
+        self.held_for(range).is_some_and(|reason| {
+            reason != HeldFor::Install || !self.variants.contains(NodeVariant::StepWhileInstalling)
+        })
+    }
+
+    /// Whether `range`'s core steps nothing now: its persist is outstanding, or it is held for
+    /// its live install, its removal or a merge. All hold the same way and queue the same work.
     #[must_use]
     pub fn held(&self, range: RangeId) -> bool {
         self.slots
             .get(&range)
-            .is_some_and(|slot| slot.persisting || slot.installing)
+            .is_some_and(|slot| slot.persisting || slot.held_for.is_some())
     }
 
     /// Holds `range` across a live install: from here its messages and its node-local
@@ -492,12 +527,22 @@ impl Cores {
     /// (SHARD.md §11, storage 5).
     // PROPOSED(D-083): a range is held across its live install.
     pub fn hold_for_install(&mut self, range: RangeId) {
+        self.hold_for(range, HeldFor::Install);
+    }
+
+    /// Holds `range`'s core for `reason`, until the one that asked for it lets it go. A hold is
+    /// asked for in the core's own queue of inputs, so it comes when no persist is under way and
+    /// no other hold stands. Where one does, which is [`NodeVariant::InstallHoldsEveryRange`]
+    /// alone, it stays the hold that it is.
+    // D-NNN: a hold has a reason.
+    pub fn hold_for(&mut self, range: RangeId, reason: HeldFor) {
         let Some(slot) = self.slots.get_mut(&range) else {
             self.meters.messages_for_ranges_not_held += 1;
             return;
         };
-        slot.installing = true;
-        self.meters.ranges_held_for_install += 1;
+        if *slot.held_for.get_or_insert(reason) == HeldFor::Install {
+            self.meters.ranges_held_for_install += 1;
+        }
     }
 
     /// Lets `range` go without replacing its core: the hold was taken on a range that
@@ -506,13 +551,21 @@ impl Cores {
     /// along, so the variant costs that range the install's length and nothing else.
     // PROPOSED(D-083): the hold is one range's.
     pub fn release_install<E: Environment>(&mut self, env: &E, range: RangeId) -> Round {
+        self.release(env, range, HeldFor::Install)
+    }
+
+    /// Ends the hold that `range`'s core has for `reason`, and steps into the core what was held
+    /// meanwhile. A core that is held for something else stays held: the end of an install never
+    /// lets go of a core that is being deleted, nor of one that a merge has.
+    // D-NNN: a hold has a reason.
+    pub fn release<E: Environment>(&mut self, env: &E, range: RangeId, reason: HeldFor) -> Round {
         let mut round = Round::default();
         let Some(slot) = self.slots.get_mut(&range) else {
             return round;
         };
-        slot.installing = false;
+        slot.held_for.take_if(|held| *held == reason);
         while let Some(slot) = self.slots.get_mut(&range) {
-            if slot.persisting || slot.installing {
+            if slot.persisting || slot.held_for.is_some() {
                 break;
             }
             let Some(held) = slot.held.pop_front() else {
@@ -556,14 +609,17 @@ impl Cores {
             addresses.read(core.membership());
         }
         slot.core = core;
-        slot.installing = false;
+        // The core is replaced in any case, since the store has the snapshot. A hold that is not
+        // the install's stays, on the new core.
+        // D-NNN: a hold has a reason.
+        slot.held_for.take_if(|held| *held == HeldFor::Install);
         // The outputs of the replaced core's last persist are not the new core's:
         // that core is gone, and what it was waiting to do with a log the switch has
         // replaced cannot be executed against the replica that replaced it.
         slot.deferred.clear();
         slot.persisting = false;
         while let Some(slot) = self.slots.get_mut(&range) {
-            if slot.persisting || slot.installing {
+            if slot.persisting || slot.held_for.is_some() {
                 break;
             }
             let Some(held) = slot.held.pop_front() else {
@@ -670,7 +726,7 @@ impl Cores {
     ) {
         let variants = self.variants;
         let hold = (self.persisting(range) && !variants.contains(NodeVariant::StepWhilePersisting))
-            || (self.installing(range) && !variants.contains(NodeVariant::StepWhileInstalling));
+            || self.stands_still(range);
         if !hold {
             self.step(env, range, input, receipt, round);
             return;
@@ -938,6 +994,7 @@ pub fn describe(output: &Output) -> &'static str {
         Output::ReadDropped { .. } => "read-dropped",
         Output::Trace(_) => "trace",
         Output::Snapshot(SnapshotAction::Take) => "snapshot-take",
+        Output::Snapshot(SnapshotAction::Stop { .. }) => "snapshot-stop",
         Output::Snapshot(_) => "snapshot-stream",
     }
 }
@@ -1626,6 +1683,36 @@ mod tests {
         assert_eq!(told.told(JOINED), None, "the snapshot is not switched to");
         cores.installed(&env(), R1, of_a_snapshot(R1));
         assert_eq!(told.told(JOINED).as_deref(), Some(JOINED_AT));
+    }
+
+    /// The end of an install ends an install's hold and no other, and so do the ends of a removal and
+    /// of a merge. Where a switch comes for a core that is held for something else, the core is
+    /// replaced all the same, since the store has the snapshot, and the new one stays held.
+    // D-NNN: a hold has a reason.
+    #[test]
+    fn a_hold_ends_for_its_own_reason_alone() {
+        const REASONS: [HeldFor; 3] = [HeldFor::Install, HeldFor::Removal, HeldFor::Merge];
+        for reason in REASONS {
+            let (mut cores, told) = cores_that_share();
+            cores.hold_for(R1, reason);
+            for other in REASONS.into_iter().filter(|other| *other != reason) {
+                let round = cores.release(&env(), R1, other);
+                assert!(round.is_empty());
+                assert_eq!(
+                    cores.held_for(R1),
+                    Some(reason),
+                    "the end of {other:?} let go of a core that is held for {reason:?}"
+                );
+            }
+            if reason != HeldFor::Install {
+                cores.installed(&env(), R1, of_a_snapshot(R1));
+                assert_eq!(told.told(JOINED).as_deref(), Some(JOINED_AT), "it is new");
+                assert_eq!(cores.held_for(R1), Some(reason), "a switch let go of it");
+            }
+            assert!(cores.held(R1));
+            cores.release(&env(), R1, reason);
+            assert_eq!(cores.held_for(R1), None);
+        }
     }
 
     /// That range 0 has no record of a server stands for the change that asked, and no longer.
