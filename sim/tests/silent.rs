@@ -170,9 +170,10 @@ fn an_operator_that_cannot_reach_the_leader_ends_its_move_on_metas_word() {
     completes_late(true);
 }
 
-/// The new server takes the range's snapshot in chunks of a few bytes, which lasts longer than a
-/// quarter over the time after which a leader gives a silent server up. It is admitted, and no
-/// change is given up. On every seed.
+/// The new server takes the range's snapshot in chunks of a few bytes. For longer than a quarter
+/// over the time after which a leader gives a silent server up, its answers to appends are lost,
+/// and only its answers to the chunks say that it is there. It is admitted, and no change is given
+/// up. On every seed.
 #[test]
 fn a_server_that_is_slow_is_never_given_up() {
     let runs = each(seeds(), |seed| {
@@ -184,20 +185,23 @@ fn a_server_that_is_slow_is_never_given_up() {
             "node 4 is admitted",
         )?;
         let fed = run.fed()?;
-        if fed.lasted < silence() + silence() / 4 {
-            return Err(format!("seed {seed}: node 4 was fed too fast: {fed:?}"));
+        if fed.on_chunks < silence() + silence() / 4 {
+            return Err(format!(
+                "seed {seed}: node 4 answered appends beside the chunks: {fed:?}"
+            ));
         }
         run.check()?;
         Ok(fed)
     });
     println!(
         "move-silent: a slow node 4, {} seeds: fed in {:?}, by {:?} chunks, with {:?} answers to \
-         appends beside them, and never silent for longer than {:?} of the {:?} that the leader \
-         waits",
+         appends beside them, none for {:?} of it, and never silent for longer than {:?} of the \
+         {:?} that the leader waits",
         runs.len(),
         spread(&runs, |fed| fed.lasted),
         spread(&runs, |fed| fed.chunks),
         spread(&runs, |fed| fed.answers),
+        spread(&runs, |fed| fed.on_chunks),
         spread(&runs, |fed| fed.silent),
         Duration::max(silence(), TICK),
     );

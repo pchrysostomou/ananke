@@ -12,7 +12,8 @@
 //!   address that it has, and learns from meta who has X now. It may be cut off from node 4 too,
 //!   and then meta's word has to do.
 //! - [`feed_slowly`]: node 4 takes X's snapshot in chunks of [`SLOW_CHUNK`] bytes. That lasts longer
-//!   than the leader waits for a server that is silent, and node 4 is admitted all the same.
+//!   than the leader waits for a server that is silent, and node 4 is admitted all the same. While
+//!   the snapshot's table goes over, only node 4's answers to the chunks reach the leader.
 //!
 //! [`Silent::check`] is every check of the whole run, as for shape (a), the bound on a move among
 //! them.
@@ -86,6 +87,9 @@ pub struct Fed {
     pub answers: usize,
     /// The longest that the leader had neither of those nor an answer to a chunk.
     pub silent: Duration,
+    /// The longest that the leader had no answer to an append, and so only the answers to the
+    /// chunks.
+    pub on_chunks: Duration,
 }
 
 impl Silent {
@@ -217,13 +221,17 @@ impl Silent {
     pub fn fed(&self) -> Result<Fed, String> {
         let (leader, incoming) = (server_addr(self.leader), server_addr(INCOMING));
         let mut under_way: BTreeMap<_, Vec<(u64, Message)>> = BTreeMap::new();
-        let (mut accepted, mut heard) = (None, None);
-        let (mut chunks, mut answers, mut silent) = (0, 0, Duration::ZERO);
+        let (mut accepted, mut heard, mut appended) = (None, None, None);
+        let (mut chunks, mut answers) = (0, 0);
+        let (mut silent, mut on_chunks) = (Duration::ZERO, Duration::ZERO);
         for record in &self.records[self.asked..] {
             match &record.event {
                 TraceEvent::RaftChangeAccepted {
                     range: FIRST_RANGE, ..
-                } if accepted.is_none() => (accepted, heard) = (Some(record.at), Some(record.at)),
+                } if accepted.is_none() => {
+                    (accepted, heard, appended) =
+                        (Some(record.at), Some(record.at), Some(record.at));
+                }
                 TraceEvent::MessageSent {
                     id,
                     from,
@@ -242,6 +250,9 @@ impl Silent {
                             }
                             Message::AppendEntriesResponse { .. } => {
                                 answers += 1;
+                                if let Some(last) = appended.replace(record.at) {
+                                    on_chunks = on_chunks.max(record.at.duration_since(last));
+                                }
                                 true
                             }
                             Message::InstallSnapshotResponse { .. } => true,
@@ -262,6 +273,7 @@ impl Silent {
                             chunks,
                             answers,
                             silent,
+                            on_chunks,
                         });
                     }
                 }
@@ -301,6 +313,44 @@ fn gives_up(record: &TraceRecord) -> bool {
             ..
         }
     )
+}
+
+/// Whether `file` of a snapshot is a table, which holds the keys.
+fn table(file: &[u8]) -> bool {
+    file.ends_with(b".sst")
+}
+
+/// The length of the frame that `record` sends from node 4 to X's leader, if an answer to a chunk
+/// of the table in X's snapshot is all that is in it.
+fn chunk_answered(record: &TraceRecord, leader: u64) -> Option<usize> {
+    let TraceEvent::MessageSent {
+        from, to, payload, ..
+    } = &record.event
+    else {
+        return None;
+    };
+    ((*from, *to) == (server_addr(INCOMING), server_addr(leader))
+        && matches!(
+            messages_of(payload)[..],
+            [(FIRST_RANGE, Message::InstallSnapshotResponse { ref file, .. })] if table(file)
+        ))
+    .then(|| payload.len())
+}
+
+/// Whether X's leader sends node 4 the end of the table in X's snapshot in `record`.
+fn table_sent(record: &TraceRecord, leader: u64) -> bool {
+    let TraceEvent::MessageSent {
+        from, to, payload, ..
+    } = &record.event
+    else {
+        return false;
+    };
+    (*from, *to) == (server_addr(leader), server_addr(INCOMING))
+        && messages_of(payload).iter().any(|(range, message)| {
+            *range == FIRST_RANGE
+                && matches!(message, Message::InstallSnapshot { file, offset, total, data, .. }
+                    if table(file) && offset + data.len() as u64 == *total)
+        })
 }
 
 /// Moves X from node 3 to node `to` and says how that ended. The operator gives the move up after
@@ -534,7 +584,10 @@ pub fn complete_late(seed: u64, hidden: bool) -> Silent {
     run.finish(None)
 }
 
-/// The slow server on one seed: X's snapshot goes to node 4 in chunks of [`SLOW_CHUNK`] bytes.
+/// The slow server on one seed: X's snapshot goes to node 4 in chunks of [`SLOW_CHUNK`] bytes. From
+/// node 4's first answer to a chunk of the table until the table's last chunk is on its way, every
+/// longer frame from node 4 to the leader is lost. An answer to an append is one: 83 bytes, and an
+/// answer to a chunk names its file and has 81 for `000001.sst`. [`Fed::on_chunks`] says that it held.
 ///
 /// # Panics
 ///
@@ -545,6 +598,19 @@ pub fn feed_slowly(seed: u64) -> Silent {
     run.begin(INCOMING, PATIENCE);
     let accepted = run.accepted();
     let leader = run.leader;
+    let answered = run.step(
+        accepted,
+        "node 4 answered no chunk of the table",
+        |record| chunk_answered(record, leader).is_some(),
+    );
+    let longest = chunk_answered(&run.cluster.sim.trace_from(answered)[0], leader);
+    let (node, lead) = (run.cluster.node(INCOMING).0, run.cluster.node(leader).0);
+    let longest = longest.expect("the record that was found");
+    run.cluster.sim.limit_frames(node, lead, longest);
+    let _ = run.until(answered, STEP * 2, |record| {
+        gives_up(record) || table_sent(record, leader)
+    });
+    run.cluster.sim.heal();
     // Whether the leader admits node 4 or gives it up is for the test to see.
     let _ = run.until(accepted, STEP * 2, |record| {
         gives_up(record)
