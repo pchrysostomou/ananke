@@ -1111,7 +1111,10 @@ stay frozen for it, and no abort record of it would ever be written. Each replic
 re-checks at its apply, at index `f`, that R is `Live` at generation `right_generation`
 and that its configuration at `f`, the latest at or below `f` in its log, is plain with
 exactly `voters`, and sets R's state to `Subsumed { into: L, into_start: a, begun: h,
-index: f }` in the apply batch. From `f` on, R applies every command as nothing, serves
+index: f }` in the apply batch. It does not check `into_start`, which it cannot know: with
+another one the coordinator does not take the freeze for its own and gives the attempt up
+at its bound, and R's leader frees R by the abort record on its node, or asks with that key
+and R's own (below). Check 12 of §8 holds it against L's descriptor at `h`. From `f` on, R applies every command as nothing, serves
 no read, refuses splits and changes, and answers requests `RangeMismatch` (§3). Only a
 copy of a write that the replica has proposed itself gets no answer: the freeze can end,
 and a server that still holds the write can lead then (D-NNN). R's Raft group keeps
