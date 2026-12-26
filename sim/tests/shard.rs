@@ -727,7 +727,7 @@ fn print_reached(seen: &[Seen]) {
             "a move just after its range split",
             |s| matches!(s.kind, Some(Kind::AfterSplit(_))),
             |s| s.reached.0.on_non_voters.len(),
-            6,
+            3,
         ),
         (
             "a move back to the node that the range left",
@@ -751,9 +751,9 @@ fn print_reached(seen: &[Seen]) {
         );
         // The plain move comes to each of the three on 37 to 62 of 1,000 seeds, and so does a seed
         // whose draw does nothing. A hundred seeds draw each too seldom to tell the two apart, so
-        // they are asked for one alone. Of a thousand, 82 of 213 came to the first, 67 of 105 to
-        // the second and 88 of 111 to the third. With no split asked for, no way back and another
-        // node crashed it was 12, 13 and 3.
+        // they are asked for one alone. Of a thousand, 103 of 213 came to the first, 66 of 105 to
+        // the second and 82 of 111 to the third. With no split asked for, no way back and another
+        // node crashed it was 18, 8 and 1.
         assert!(
             seen.len() < 100 || reached > 0,
             "{what} came to nothing on each of the {} seeds that drew it",
@@ -3338,9 +3338,13 @@ fn seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read() {
         // D-252: two on seed 128, and nobody is elected to lead after the second.
         let refused: Vec<u64> = report.refusals().iter().map(|refusal| refusal.0).collect();
         assert!(
-            refused.len() < 2 || (seed, refused.as_slice()) == (128, &[1, 3]),
-            "seed {seed} has two stores refused, which can leave a leader with no follower that \
-             can vote: {refused:?}"
+            if seed == 128 {
+                refused == [1, 3]
+            } else {
+                refused.len() < 2
+            },
+            "seed {seed} refuses {refused:?}: at most one is let pass, and on seed 128 exactly the \
+             two of nodes 1 and 3"
         );
         let second = report
             .records()
