@@ -1373,9 +1373,8 @@ pub enum TraceEvent {
         /// (D-166).
         // PROPOSED(D-137): the run stated at the node's start.
         run: u64,
-        /// Every range that the node has collected a replica of, sorted, with the generation
-        /// at which it was told that it is out: the marks that the start read back (SHARD.md
-        /// §7). No replica of the range is made on the node from a state below that. The
+        /// Every range that the node has left, sorted, with the generation at which it was told
+        /// that it is out: the marks that the start read back (SHARD.md §7). No replica of the range is made on the node from a state below that. The
         /// deletion that a mark was written for may not have happened, and the node may hold
         /// the range again since. Then it is in `ranges` too. A range that has ended has its
         /// mark at `u64::MAX`, which stands for *never* ([`RemovalKept::excluded_at`]).
@@ -1552,8 +1551,9 @@ pub enum TraceEvent {
         cause: RangeRemovedCause,
         /// What the node keeps of a collected replica, durable before this. One that is collected
         /// because its range has ended ([`RangeRemovedCause::Ended`]) names the answer of the
-        /// other range here, and keeps a mark at *never*. A replica that a merge or an install
-        /// ends leaves nothing.
+        /// other range here, and keeps a mark at *never*. One that a merge or an install ends says
+        /// nothing here: its range has ended too, so its node raised the mark to *never* before,
+        /// and the next start states it.
         // D-211
         kept: Option<RemovalKept>,
     },

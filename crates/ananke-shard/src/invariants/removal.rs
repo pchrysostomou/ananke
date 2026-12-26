@@ -88,7 +88,7 @@ const READS_OF_A_RUN: u64 = 1 << 32;
 /// The generation of a mark that lets no state of its range in: the range has ended
 /// ([`RemovalKept::excluded_at`]).
 // D-NNN
-const NEVER: u64 = u64::MAX;
+pub(super) const NEVER: u64 = u64::MAX;
 
 /// Whom a replica's records name as its range's voters.
 #[derive(Clone, Debug, Default)]
