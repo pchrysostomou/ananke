@@ -87,8 +87,10 @@
 
 mod changing;
 pub mod moves;
+pub mod reached;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -285,6 +287,18 @@ pub enum Fault {
         /// From the transfer to the second split's ask.
         split_after: Duration,
     },
+    /// The crash of a range's leader while the node that a move brings catches up (SHARD.md §12,
+    /// Stage D; stream `shard-moves`). The arm begins as its move fires ([`moves::Kind::LeaderLost`]).
+    /// The move's operator says which node it sent the change to, and `after` that this node
+    /// crashes. It is down until the arm ends, for `down` at the least. Where the operator has sent
+    /// no change within half a second, nothing crashes.
+    // PROPOSED(D-253): §12, Stage D's crash of the leader.
+    CrashFeeding {
+        /// From the operator's word to the crash.
+        after: Duration,
+        /// The least time that the node is down.
+        down: Duration,
+    },
 }
 
 impl Fault {
@@ -299,6 +313,7 @@ impl Fault {
             | Self::CrashLeader { down }
             | Self::SplitFromRestarted { down, .. } => *down,
             Self::MetaReorder { .. } => META_REORDER_HOLD,
+            Self::CrashFeeding { after, down } => moves::SENT_WITHIN + *after + *down,
         }
     }
 }
@@ -405,12 +420,24 @@ impl Schedule {
     /// The schedule the sweep runs for `seed`: [`Schedule::without_moves`] and, on every seed that
     /// draws its shapes, one move of a replica from stream `shard-moves` at an instant in the
     /// faults' span. The one seed in [`PLAIN_ONE_IN`] that draws no shape moves nothing either.
-    // D-239: §12, Stage D's moves.
     #[must_use]
     pub fn draw(seed: u64) -> Self {
         let mut schedule = Self::without_moves(seed);
         if !Self::draws_no_shape(seed) {
             moves::draw(seed, &mut schedule);
+        }
+        schedule
+    }
+
+    /// The schedule of a sweep whose only move is the plain one: [`Schedule::without_moves`] and, on
+    /// every seed that draws its shapes, one move of a replica ([`moves::Kind::Replace`]). The pin
+    /// found on it runs it.
+    // D-239: §12, Stage D's moves.
+    #[must_use]
+    pub fn moving_plainly(seed: u64) -> Self {
+        let mut schedule = Self::without_moves(seed);
+        if !Self::draws_no_shape(seed) {
+            moves::draw_plain(seed, &mut schedule);
         }
         schedule
     }
@@ -908,6 +935,9 @@ pub struct DriverStats {
     pub refused: BTreeMap<&'static str, u64>,
     /// Every `NoRangeId` answer, as (the node that answered, when).
     pub no_range_id: Vec<(u64, Instant)>,
+    /// Every `configuration-changing` answer, as the range, the node asked and the time on the
+    /// asker's clock.
+    pub while_changing: Vec<(u64, u64, Instant)>,
     /// Every split a `NoRangeId` answered at least once: what its asker's retries came to
     /// (D-092's per-seed assertion).
     pub retried: Vec<Retried>,
@@ -922,6 +952,9 @@ pub struct DriverStats {
     /// What became of each drawn move, as its operator saw it, in the order in which they ended.
     // D-239
     pub moves: Vec<moves::Fate>,
+    /// Where the drawn move's operator sent the change when it first began it: the range's leader.
+    // PROPOSED(D-253)
+    pub sent_to: Option<SocketAddr>,
     /// Admins still asking.
     pub outstanding: u64,
     /// Operators of a move still at work. The liveness window does not wait for them: a range takes
@@ -1339,6 +1372,10 @@ async fn split_admin<E: Environment>(
         let Some(reply) = reply_to(n, bytes) else {
             continue;
         };
+        if let Reply::Outcome(Outcome::Refused(SplitRefusal::ConfigurationChanging)) = &reply {
+            let answer = (range, target, env.clock().now());
+            lock(&stats).while_changing.push(answer);
+        }
         match reply {
             Reply::Outcome(Outcome::Refused(reason))
                 if asks_again(reason, first_refused.is_some()) =>
@@ -1688,6 +1725,52 @@ fn advance(sim: &mut Sim, duration: Duration, watch: &mut Watch) {
     raft::advance_with(sim, duration, checks, |checks, sim| {
         checks.look(sim, |records| spans.extend(records));
     });
+}
+
+/// An open [`Fault::CrashFeeding`].
+#[derive(Clone, Copy, Debug)]
+enum Feeding {
+    /// The operator has not said where it sent the change, and may take until then.
+    Waits(Instant),
+    /// This node crashes at that time.
+    Takes(u64, Instant),
+    /// Its node has crashed, or nothing was sent in time.
+    Over,
+}
+
+/// Goes on to `at` as [`advance_to`] does, and crashes the node that took the drawn move's change
+/// when its time has come. Says which one, if it does.
+// PROPOSED(D-253)
+fn advance_feeding(
+    sim: &mut Sim,
+    at: Instant,
+    watch: &mut Watch,
+    feeding: &mut Feeding,
+    after: Duration,
+    driver: &Driver,
+) -> Option<u64> {
+    while sim.now() < at && watch.checks.stopped.is_none() {
+        match *feeding {
+            Feeding::Waits(until) if sim.now() >= until => *feeding = Feeding::Over,
+            Feeding::Waits(until) => {
+                advance_to(sim, at.min(until).min(sim.now() + TICK), watch);
+                let sent = lock(driver).sent_to;
+                if let Some(node) = (1..=NODES).find(|id| sent == Some(server_addr(*id))) {
+                    *feeding = Feeding::Takes(node, sim.now() + after);
+                }
+            }
+            Feeding::Takes(node, crash) => {
+                advance_to(sim, at.min(crash), watch);
+                if sim.now() >= crash && watch.checks.stopped.is_none() {
+                    sim.crash(node_id(node));
+                    *feeding = Feeding::Over;
+                    return Some(node);
+                }
+            }
+            Feeding::Over => advance_to(sim, at, watch),
+        }
+    }
+    None
 }
 
 /// Advances the run to `at`, if it is ahead.
@@ -2053,8 +2136,14 @@ fn run_watched(
     let mut aimed: Vec<Option<Aimed>> = vec![None; schedule.actions.len()];
     let mut restart_arms: Vec<Option<RestartArm>> = vec![None; schedule.faults.len()];
     let mut meta_arms: Vec<Option<MetaArm>> = vec![None; schedule.faults.len()];
+    let mut feeding: Option<(Feeding, Duration)> = None;
     let mut last_heal = sim.now();
     for (at, _, step) in steps {
+        if let Some((arm, after)) = &mut feeding
+            && let Some(node) = advance_feeding(&mut sim, at, &mut watch, arm, *after, &driver)
+        {
+            open = Some((node, sim.now()));
+        }
         advance_to(&mut sim, at, &mut watch);
         if watch.checks.stopped.is_some() {
             break;
@@ -2135,9 +2224,15 @@ fn run_watched(
                         );
                         open = None;
                     }
+                    // PROPOSED(D-253): the move's operator starts at this same instant.
+                    Fault::CrashFeeding { after, .. } => {
+                        feeding = Some((Feeding::Waits(sim.now() + moves::SENT_WITHIN), after));
+                        open = None;
+                    }
                 }
             }
             Step::End(i) => {
+                feeding = None;
                 match schedule.faults[i] {
                     Fault::Isolate { .. } | Fault::IsolateLeader { .. } => {
                         sim.heal();
@@ -2148,7 +2243,8 @@ fn run_watched(
                     Fault::OneWay { .. } | Fault::MetaReorder { .. } => sim.heal(),
                     Fault::Crash { .. }
                     | Fault::CrashLeader { .. }
-                    | Fault::SplitFromRestarted { .. } => {
+                    | Fault::SplitFromRestarted { .. }
+                    | Fault::CrashFeeding { .. } => {
                         if let Some((node, _)) = open.take() {
                             sim.restart(nodes[node as usize - 1]);
                             spawn(&sim, config_of(node));
@@ -2186,6 +2282,7 @@ fn run_watched(
                         schedule.moves[i],
                         range_variants,
                         until,
+                        heal,
                         driver.clone(),
                     ),
                 );
@@ -4414,6 +4511,20 @@ impl Report {
     // D-239
     pub fn moves_without_an_end(&self) -> Result<Vec<moves::Unended>, String> {
         moves::unended(self).map_err(|why| format!("seed {}: {why}", self.seed))
+    }
+
+    /// What the run reached of the harder situations of SHARD.md §12 ([`reached::Reached`]), and
+    /// how the change of its range's voters stood for each split that was refused for one.
+    #[must_use]
+    pub fn reached(&self) -> (reached::Reached, Vec<reached::Phase>) {
+        let reached = reached::Reached::of(self.records());
+        let clock = |at: Instant| {
+            (self.checked.run.node_time(self.admin, at)).expect("the admins' node is the run's")
+        };
+        let refused = (self.driver.while_changing.iter())
+            .map(|(range, node, at)| reached.phase_at(*range, *node, *at, clock))
+            .collect();
+        (reached, refused)
     }
 
     /// Whether a move of this run passes only because a voter that holds no replica of the range
@@ -6671,6 +6782,45 @@ mod tests {
     /// D-135).
     // PROPOSED(D-131)
     #[test]
+    fn a_harder_move_is_drawn_behind_the_plain_one() {
+        let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+        for seed in 0..4096 {
+            let plain = Schedule::moving_plainly(seed);
+            let mut drawn = Schedule::draw(seed);
+            let Some(moved) = drawn.moves.pop() else {
+                assert_eq!(drawn, plain);
+                continue;
+            };
+            let was = plain.moves[0];
+            let numbers = |of: moves::Move| (of.key, of.from, of.to);
+            assert_eq!(numbers(moved), numbers(was));
+            let (kind, at) = match moved.kind {
+                moves::Kind::Replace => ("plain", was.at),
+                moves::Kind::Back(_) => ("back", was.at / 3),
+                moves::Kind::AfterSplit(_) => ("split", was.at / 2),
+                // The arm goes in as the other ones do, and its move fires as it begins.
+                moves::Kind::LeaderLost => {
+                    let arm = |fault: &Fault| matches!(fault, Fault::CrashFeeding { .. });
+                    let i = drawn.faults.iter().position(arm).expect("the arm");
+                    drawn.faults.remove(i);
+                    drawn.gaps.remove(i);
+                    drawn.picks.remove(i);
+                    assert!(2 * i <= drawn.faults.len());
+                    let before = drawn.faults.iter().zip(&drawn.gaps).take(i);
+                    let at = before.map(|(fault, gap)| fault.length() + *gap).sum();
+                    ("lost", at)
+                }
+            };
+            assert_eq!(moved.at, at);
+            assert_eq!(drawn, Schedule::without_moves(seed));
+            *kinds.entry(kind).or_default() += 1;
+        }
+        let all: usize = kinds.values().sum();
+        assert_eq!(kinds.len(), 4, "{kinds:?}");
+        assert!(2 * kinds["plain"] > all, "{kinds:?}");
+    }
+
+    #[test]
     fn the_shapes_are_drawn_over_the_plain_schedule_from_streams_of_their_own() {
         let mut none = 0;
         let (mut clients, mut writes, mut reads, mut stale, mut arms) = (0, 0, 0, 0, 0);
@@ -6687,9 +6837,10 @@ mod tests {
                     .iter()
                     .any(|f| matches!(f, Fault::SplitFromRestarted { .. }))
             );
-            let mut drawn = Schedule::draw(seed);
+            let mut drawn = Schedule::moving_plainly(seed);
             if drawn == plain {
                 none += 1;
+                assert_eq!(Schedule::draw(seed), plain);
                 continue;
             }
             // D-239: one move over the schedule that has none, every other draw where it fell.
