@@ -1249,6 +1249,7 @@ pub(super) fn silent(env: &SimEnv, host: &mut ServerHost<SimEnv>) -> RemovalProo
     RemovalProof {
         excluded_at: descriptor.generation + 1,
         seq: 1,
+        open: Vec::new(),
         candidate: RemovalCandidate {
             descriptor,
             node: host.id,

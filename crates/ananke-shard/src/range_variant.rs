@@ -890,7 +890,7 @@ mod tests {
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, D-251's four for a placeholder's
         // vote, and D-254's one for a replica in the way of a new one, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 44);
+        assert_eq!(RangeVariant::BUGS.len(), 45);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
