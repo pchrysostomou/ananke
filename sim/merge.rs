@@ -1,0 +1,553 @@
+//! Two neighbouring ranges of a whole cluster, of which the right one is frozen for a merge and
+//! freed again (SHARD.md §6).
+//!
+//! The nodes are the ranges' sweep's three ([`crate::ranges`]), so [`LEFT`] and [`RIGHT`] have the
+//! same voters. The sweeps' clients work on the keys of both. A driver does by hand what the
+//! coordinator of a merge does: it proposes each entry to the leader of its range, and the next one
+//! only once the trace shows that the one before took effect on every replica. The network loses,
+//! repeats and delays messages, so the driver proposes an entry again until then. It also sends
+//! entries again that have taken effect, and asks for changes of voters that a merge forbids.
+// D-NNN
+
+use std::time::Duration;
+
+use ananke_env::sim::{SimConfig, TraceRecord};
+use ananke_env::{ApplyEffect, ClientOp, Environment, Instant, NodeId, RangeState, TraceEvent};
+use ananke_raft::ServerId;
+use ananke_raft::apply::Command;
+use ananke_shard::client::Cache;
+use ananke_shard::descriptor::RangeDescriptor;
+use ananke_shard::invariants::merge::{AfterHeal, Merges, merges};
+use ananke_shard::range::RangeId;
+use ananke_shard::range_variant::RangeVariants;
+use ananke_shard::system::META_RANGE;
+use bytes::Bytes;
+
+use crate::raft::{
+    self, ClientKeys, ClientStats, Script, Scripted, SharedStats, client_with, node_range_of_key,
+};
+use crate::ranges::fixture::{self, Cluster};
+use crate::ranges::{FIRST_RANGE, NODES};
+use crate::split::watch;
+
+/// The range that would take its neighbour in.
+pub const LEFT: u64 = FIRST_RANGE;
+/// Its neighbour to the right, which is frozen for it.
+pub const RIGHT: u64 = FIRST_RANGE + 1;
+/// The clients.
+const CLIENTS: u64 = 3;
+/// The keys they draw from: `k0` and `k1` in [`LEFT`], `k2` and `k3` in [`RIGHT`].
+const KEYS: u64 = 4;
+/// After this long without an effect the driver proposes an entry again.
+const AGAIN: Duration = Duration::from_millis(100);
+/// The most that one entry may take until every replica has applied it.
+const STEP: Duration = Duration::from_secs(5);
+/// Longer than a message's longest way, and so the time in which a copy has reached its server.
+const LANDS: Duration = Duration::from_millis(20);
+/// How often the driver looks at the trace.
+const SLICE: Duration = Duration::from_millis(1);
+
+/// The cluster, its clients and the driver of a merge.
+pub struct Pair {
+    pub(crate) cluster: Cluster,
+    stats: SharedStats,
+    /// The entries that the driver has proposed, each with its range.
+    proposed: Vec<(u64, Command)>,
+}
+
+impl Pair {
+    /// Three nodes that have elected, and three clients at work, on the network and the disk of the
+    /// ranges' sweep.
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        let mut pair = Self::quiet(seed, 0.05);
+        for n in 1..=CLIENTS {
+            let at = pair.cluster.sim.add_node();
+            pair.client(at, n, raft::Cluster::Node.initial_cache(n), None);
+        }
+        pair
+    }
+
+    /// The nodes without a client, on a network that loses and repeats a message with chance
+    /// `faults` each.
+    #[must_use]
+    pub fn quiet(seed: u64, faults: f64) -> Self {
+        let mut config = SimConfig::new(seed);
+        config.net.p_drop = faults;
+        config.net.p_duplicate = faults;
+        config.net.delay_min = Duration::from_millis(1);
+        config.net.delay_max = Duration::from_millis(10);
+        config.fs.latency_min = Duration::from_micros(100);
+        config.fs.latency_max = Duration::from_millis(2);
+        let nodes = (1..=NODES).map(fixture::config);
+        Self {
+            cluster: Cluster::with_sim(config, nodes, fixture::start),
+            stats: SharedStats::default(),
+            proposed: Vec::new(),
+        }
+    }
+
+    /// The sweeps' client `n` on node `at`, on `script` or without end.
+    pub(crate) fn client(&self, at: NodeId, n: u64, cache: Cache, script: Option<Script>) {
+        let env = self.cluster.sim.env(at);
+        env.clone().spawn(
+            "client",
+            client_with(
+                raft::Cluster::Node,
+                env,
+                (n, NODES),
+                self.stats.clone(),
+                RangeVariants::correct(),
+                ClientKeys {
+                    count: KEYS,
+                    ..raft::Cluster::Node.client_keys()
+                },
+                cache,
+                script,
+            ),
+        );
+    }
+
+    /// Lets the cluster and its clients run.
+    pub fn run_for(&mut self, long: Duration) {
+        self.cluster.sim.run_for(long);
+    }
+
+    /// `MergeBegin` in [`LEFT`]'s log. Returns its index, which names the attempt.
+    pub fn begin(&mut self) -> u64 {
+        let right = self.descriptor(RIGHT);
+        let command = Command::MergeBegin {
+            right: RIGHT,
+            right_generation: right.generation,
+            boundary: right.start,
+            voters: right.voters.iter().map(|voter| voter.0).collect(),
+        };
+        self.takes_effect(LEFT, &command, |event| match event {
+            TraceEvent::RangeDescriptor {
+                range: LEFT,
+                state: RangeState::Merging { begun, .. },
+                ..
+            } => Some(*begun),
+            _ => None,
+        })
+    }
+
+    /// `Subsume` in [`RIGHT`]'s log, for the attempt `begun`. Returns its index.
+    pub fn freeze(&mut self, begun: u64) -> u64 {
+        let right = self.descriptor(RIGHT);
+        let command = Command::Subsume {
+            into: LEFT,
+            into_start: self.descriptor(LEFT).start,
+            begun,
+            right_generation: right.generation,
+            voters: right.voters.iter().map(|voter| voter.0).collect(),
+        };
+        self.takes_effect(RIGHT, &command, |event| match event {
+            TraceEvent::RangeSubsumed {
+                range: RIGHT,
+                begun: of,
+                index,
+                ..
+            } if *of == begun => Some(*index),
+            _ => None,
+        })
+    }
+
+    /// `MergeAbort` in [`LEFT`]'s log, which gives the attempt `begun` up.
+    pub fn abort(&mut self, begun: u64) {
+        let command = Command::MergeAbort {
+            right: RIGHT,
+            begun,
+        };
+        self.takes_effect(LEFT, &command, |event| {
+            matches!(event, TraceEvent::RangeMergeAborted { range: LEFT, begun: of, .. }
+                if *of == begun)
+            .then_some(())
+        });
+    }
+
+    /// `Unfreeze` in [`RIGHT`]'s log, which ends the freeze at `index`.
+    pub fn unfreeze(&mut self, begun: u64, index: u64) {
+        let command = Command::Unfreeze {
+            from: LEFT,
+            begun,
+            index,
+        };
+        self.takes_effect(RIGHT, &command, |event| {
+            matches!(event, TraceEvent::RangeUnfrozen { range: RIGHT, subsumed, .. }
+                if *subsumed == index)
+            .then_some(())
+        });
+    }
+
+    /// Sends the entries that have taken effect and that `which` takes once more, each to the
+    /// leader of its range, as the network can bring a late copy.
+    pub fn send_again(&mut self, which: impl Fn(&Command) -> bool) {
+        for (range, command) in self.proposed.clone() {
+            if which(&command) {
+                self.send(range, command);
+            }
+        }
+    }
+
+    /// Asks the leader of `range` to take its last voter out.
+    pub fn ask_for_a_change(&mut self, range: u64) {
+        let mut voters: Vec<u64> = (1..=NODES).collect();
+        voters.pop();
+        self.send(range, Command::Change { voters });
+    }
+
+    fn send(&mut self, range: u64, command: Command) {
+        let leader = raft::leader_of_range(&self.cluster.sim, range);
+        self.cluster
+            .send_at(range, command, raft::server_addr(leader));
+    }
+
+    /// Ends a run in which a wait ran out. What the checks name comes first: it can be the reason.
+    fn give_up(&self, waited_for: &str) -> ! {
+        let report = self.so_far();
+        if let Err(violation) = report.check() {
+            panic!("{violation}; and {waited_for}");
+        }
+        panic!("seed {}: {waited_for}", report.seed)
+    }
+
+    /// Runs until `operations` of the clients' operations have returned in all.
+    fn returns(&mut self, operations: u64) {
+        let limit = self.cluster.sim.now() + STEP;
+        while self.stats.lock().unwrap().completed < operations {
+            if self.cluster.sim.now() >= limit {
+                let counted = self.stats.lock().unwrap().clone();
+                self.give_up(&format!(
+                    "fewer than {operations} operations returned within {STEP:?}: {counted:?}"
+                ));
+            }
+            self.run_for(SLICE);
+        }
+    }
+
+    /// Ends the run.
+    #[must_use]
+    pub fn end(self) -> Report {
+        self.so_far()
+    }
+
+    /// What the run has left until now.
+    fn so_far(&self) -> Report {
+        let stats = self.stats.lock().unwrap().clone();
+        Report {
+            seed: self.cluster.sim.seed(),
+            records: self.cluster.sim.trace(),
+            stats,
+        }
+    }
+
+    /// `range`'s newest descriptor in the trace.
+    fn descriptor(&self, range: u64) -> RangeDescriptor {
+        let records = self.cluster.sim.trace();
+        let shown = records.iter().filter_map(|record| match &record.event {
+            TraceEvent::RangeDescriptor {
+                range: of,
+                start,
+                end,
+                generation,
+                voters,
+                state,
+                ..
+            } if *of == range => Some(RangeDescriptor {
+                range: RangeId(range),
+                start: start.clone(),
+                end: end.clone(),
+                generation: *generation,
+                voters: voters.iter().copied().map(ServerId).collect(),
+                state: state.clone(),
+            }),
+            _ => None,
+        });
+        shown
+            .max_by_key(|own| own.generation)
+            .expect("every node states its ranges when it starts")
+    }
+
+    /// Proposes `command` to `range`'s leader, and again after every [`AGAIN`], until `shown` has
+    /// found its effect in a record of every node. Returns what it found.
+    fn takes_effect<T>(
+        &mut self,
+        range: u64,
+        command: &Command,
+        shown: impl Fn(&TraceEvent) -> Option<T>,
+    ) -> T {
+        let from = self.cluster.sim.trace_len();
+        let limit = self.cluster.sim.now() + STEP;
+        while self.cluster.sim.now() < limit {
+            self.send(range, command.clone());
+            let mut nodes = Vec::new();
+            let found = watch(&mut self.cluster.sim, from, AGAIN, SLICE, |record| {
+                let found = shown(&record.event)?;
+                if !nodes.contains(&record.node) {
+                    nodes.push(record.node);
+                }
+                (nodes.len() == self.cluster.nodes.len()).then_some(found)
+            });
+            if let Some(found) = found {
+                self.proposed.push((range, command.clone()));
+                return found;
+            }
+        }
+        self.give_up(&format!(
+            "{command:?} did not take effect on every node within {STEP:?}"
+        ))
+    }
+}
+
+/// What a run left.
+pub struct Report {
+    /// The run's seed.
+    pub seed: u64,
+    /// Its trace.
+    pub records: Vec<TraceRecord>,
+    /// What its clients counted.
+    pub stats: ClientStats,
+}
+
+impl Report {
+    /// The checks of the split's directed runs, checks 12 and 22's clause on a merge (SHARD.md §8),
+    /// and one linearizability check over every client's operations.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the seed.
+    pub fn check(&self) -> Result<(), String> {
+        let named = |violation: String| format!("seed {}: {violation}", self.seed);
+        crate::split::checked(self.seed, &self.records)?;
+        let merges = self.merges();
+        merges.verdict().map_err(named)?;
+        merges.change_verdict().map_err(named)?;
+        crate::lin::check(&crate::lin::History::from_trace(&self.records))
+            .map_err(|violation| named(violation.to_string()))
+    }
+
+    /// The merges and the freezes that the trace shows.
+    #[must_use]
+    pub fn merges(&self) -> Merges {
+        merges(&self.records)
+    }
+
+    /// The part of the run in which a freeze is timed: all of it, since no node is cut off or
+    /// crashes in it.
+    ///
+    /// # Panics
+    ///
+    /// If the trace is empty.
+    #[must_use]
+    pub fn whole(&self) -> AfterHeal {
+        AfterHeal {
+            healed: self.records.first().expect("a trace").at,
+            until: self.records.last().expect("a trace").at,
+        }
+    }
+
+    /// The client commands that applied as nothing because their range was frozen.
+    #[must_use]
+    pub fn applied_frozen(&self) -> usize {
+        let frozen = |record: &&TraceRecord| {
+            matches!(&record.event, TraceEvent::RaftApply { effect, .. }
+                if *effect == ApplyEffect::Frozen)
+        };
+        self.records.iter().filter(frozen).count()
+    }
+
+    /// The entries of a merge that applied as nothing on [`LEFT`] or [`RIGHT`], each counted once:
+    /// those that came late, or a second time.
+    #[must_use]
+    pub fn applied_as_nothing(&self) -> usize {
+        let refused = |record: &TraceRecord| match &record.event {
+            TraceEvent::RaftApply {
+                range: range @ (LEFT | RIGHT),
+                index,
+                effect: ApplyEffect::Refused,
+                ..
+            } => Some((*range, *index)),
+            _ => None,
+        };
+        let entries: std::collections::BTreeSet<_> =
+            self.records.iter().filter_map(refused).collect();
+        entries.len()
+    }
+
+    /// How many entries that client `n` sent took effect in [`RIGHT`], each counted once.
+    fn effects_of(&self, n: u64) -> usize {
+        let mut proposed = Vec::new();
+        let mut applied = std::collections::BTreeSet::new();
+        for record in &self.records {
+            match &record.event {
+                TraceEvent::RaftProposed {
+                    range: RIGHT,
+                    client,
+                    index,
+                    ..
+                } if client >> 32 == n => proposed.push(*index),
+                TraceEvent::RaftApply {
+                    range: RIGHT,
+                    index,
+                    effect: ApplyEffect::Applied,
+                    ..
+                } if proposed.contains(index) => {
+                    applied.insert(*index);
+                }
+                _ => {}
+            }
+        }
+        applied.len()
+    }
+
+    /// How long after `since` the first operation returned to a client that asked for it after
+    /// `since` on a key of `range`: `None` if none did.
+    #[must_use]
+    pub fn serves_after(&self, range: u64, since: Instant) -> Option<Duration> {
+        let mut asked = Vec::new();
+        let after = self.records.iter().filter(|record| record.at >= since);
+        for record in after {
+            match &record.event {
+                TraceEvent::ClientInvoke { client, seq, op }
+                    if node_range_of_key(op.key()) == range =>
+                {
+                    asked.push((*client, *seq));
+                }
+                TraceEvent::ClientReturn { client, seq, .. }
+                    if asked.contains(&(*client, *seq)) =>
+                {
+                    return Some(record.at.duration_since(since));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// Two attempts at a merge that are given up while the clients work: each begins, freezes
+/// [`RIGHT`] for `held` and 20 ms, aborts and frees it. Then a second in which both ranges serve.
+///
+/// While [`RIGHT`] is frozen, each range is asked for a change of its voters, and every entry so
+/// far comes a second time. After each thaw the aborts and the unfreezes come once more. A late
+/// `MergeBegin` or `Subsume` would take effect there: it begins or freezes anew, and only a
+/// coordinator ends that (SHARD.md §6).
+#[must_use]
+pub fn frozen_and_freed_twice(seed: u64, held: Duration) -> Report {
+    let mut pair = Pair::new(seed);
+    pair.run_for(Duration::from_millis(300));
+    for _ in 0..2 {
+        let begun = pair.begin();
+        let index = pair.freeze(begun);
+        pair.ask_for_a_change(LEFT);
+        pair.ask_for_a_change(RIGHT);
+        pair.send_again(|_| true);
+        pair.run_for(LANDS + held);
+        pair.abort(begun);
+        pair.unfreeze(begun, index);
+        pair.send_again(|command| {
+            matches!(
+                command,
+                Command::MergeAbort { .. } | Command::Unfreeze { .. }
+            )
+        });
+        pair.run_for(Duration::from_millis(300));
+    }
+    pair.run_for(Duration::from_secs(1));
+    pair.end()
+}
+
+/// The key of the write that the network doubles, in [`RIGHT`].
+const DOUBLED: &str = "k2";
+/// The writer, whose clock runs so slowly that its wait after a refusal takes two thirds of a
+/// second, and its patience two seconds. An abort and an unfreeze fit into the wait.
+const WRITER: u64 = 1;
+const WRITER_DRIFT: i64 = -970_000;
+/// Far shorter than a message's shortest way, and longer than a request takes to leave its socket.
+const FINE: Duration = Duration::from_micros(100);
+
+/// What the network's second copy of a write did.
+pub struct Doubled {
+    /// The run.
+    pub run: Report,
+    /// How many entries of the writer's took effect in [`RIGHT`].
+    pub effects: usize,
+    /// Whether the copy reached the server.
+    pub copied: bool,
+}
+
+/// A write that the network brings twice around a freeze, on a network without other faults.
+///
+/// 1. [`RIGHT`] is frozen. The writer puts one of its keys at its leader, and the network keeps a
+///    second copy. The first one is refused.
+/// 2. The attempt is given up and the range is freed. The writer's put goes again and returns.
+/// 3. A second client reads it and puts a value of its own.
+/// 4. The kept copy arrives, and a third client reads the key.
+///
+/// The writer may take a new number only after a final refusal ([`ananke_shard::once::is_final`]).
+/// If it took the frozen range's for one, the server would propose the copy as a new write: two
+/// effects, and the second client's value is gone. It would ask meta first, so its cache holds that
+/// range and its leader: one round trip, where a pause of 20 ms on its clock would end its patience.
+#[must_use]
+pub fn doubled_write(seed: u64) -> Doubled {
+    let mut pair = Pair::quiet(seed, 0.0);
+    let begun = pair.begin();
+    let index = pair.freeze(begun);
+    let leader = raft::leader_of_range(&pair.cluster.sim, RIGHT);
+    let server = pair.cluster.node(leader).0;
+    let writer = pair.cluster.sim.add_node_with_clock(0, WRITER_DRIFT);
+    let others = pair.cluster.sim.add_node();
+    let key = || Bytes::from_static(DOUBLED.as_bytes());
+    let put = |value: &'static str| Scripted {
+        op: ClientOp::Put {
+            key: key(),
+            value: Bytes::from_static(value.as_bytes()),
+        },
+        first: Some(leader),
+    };
+    let get = || Scripted::op(ClientOp::Get { key: key() });
+    let cache = || Cache::seeded(&raft::node_descriptors());
+    let mut knows_meta = cache();
+    knows_meta.learn(&pair.descriptor(META_RANGE.get()));
+    let answers = raft::leader_of_range(&pair.cluster.sim, META_RANGE.get());
+    knows_meta.set_hint(META_RANGE, ServerId(answers));
+    let from = pair.cluster.sim.trace_len();
+    pair.client(writer, WRITER, knows_meta, Some(vec![put("w")]));
+    let sim = &mut pair.cluster.sim;
+    let sent = |record: &TraceRecord| {
+        matches!(&record.event, TraceEvent::MessageSent { from, to, .. }
+            if *from == raft::client_addr(WRITER) && *to == raft::server_addr(leader))
+        .then_some(())
+    };
+    watch(sim, from, AGAIN, FINE, sent).expect("the writer sends its put");
+    sim.run_for(FINE);
+    assert_eq!(sim.copy_frames(writer, server), 1, "seed {seed}: no copy");
+    let refused = |record: &TraceRecord| {
+        matches!(record.event, TraceEvent::ClientMismatch { .. }).then_some(())
+    };
+    watch(sim, from, STEP, SLICE, refused).expect("the frozen range refuses the put");
+    pair.abort(begun);
+    pair.unfreeze(begun, index);
+    pair.returns(1);
+    pair.client(others, 2, cache(), Some(vec![get(), put("v")]));
+    pair.returns(3);
+    let from = pair.cluster.sim.trace_len();
+    let released = pair.cluster.sim.release_frames(writer, server);
+    assert_eq!(released, 1, "seed {seed}: no copy was kept");
+    let arrived = |record: &TraceRecord| {
+        matches!(&record.event, TraceEvent::MessageDelivered { from, to, .. }
+            if *from == raft::client_addr(WRITER) && *to == raft::server_addr(leader))
+        .then_some(())
+    };
+    let copied = watch(&mut pair.cluster.sim, from, STEP, SLICE, arrived).is_some();
+    pair.run_for(Duration::from_millis(500));
+    pair.client(others, 3, cache(), Some(vec![get()]));
+    pair.returns(4);
+    let run = pair.end();
+    Doubled {
+        effects: run.effects_of(WRITER),
+        run,
+        copied,
+    }
+}

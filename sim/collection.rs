@@ -2725,7 +2725,6 @@ impl Bench {
                     count: 1,
                     name: |_| Bytes::from_static(CLIENT_KEY.as_bytes()),
                     fallback: crate::ranges::range_of_key,
-                    write: crate::raft::WRITE_TIMEOUT,
                 },
                 cache,
                 Some(script),

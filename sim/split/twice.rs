@@ -70,7 +70,6 @@ fn client(
                 count: 1,
                 name: |_| Bytes::from_static(LATE_COPY_KEY.as_bytes()),
                 fallback: crate::ranges::range_of_key,
-                write: crate::raft::WRITE_TIMEOUT,
             },
             Cache::seeded(&crate::raft::node_descriptors()),
             Some(script),
