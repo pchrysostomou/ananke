@@ -1261,6 +1261,24 @@ DECISIONS.md:1099-1104). The rebalancer's state is volatile; a new one starts by
 reading descriptors, and treats a move it did not start as in flight until it is done
 or until the move bound passes, when it traces the move abandoned (Q29).
 
+**A round (D-NNN).** A node runs the rebalancer's task only if it is configured with it. The
+host tells the task at every tick whether the node's replica of range 0 leads, and in which
+term. The task looks at that before each thing that it sends, so a node that was deposed
+asks for nothing more from the tick on in which it learns of it. Every 500 ms, a setting, the
+task reads the register of nodes and the ranges from its own replicas of ranges 0 and 1. It
+asks every registered node what the node holds (Q31), and waits for the answers, but no longer
+than the minimum election timeout. A node that has not answered by then is silent for this
+round: no leader is handed to it, and none is taken from it. Then the task asks for the one
+leader transfer that the policy below names. It begins no moves yet. The first round comes
+some time after the node's start, 500 ms if nothing else is set, so that the task does not
+move leaders that a starting cluster is still electing.
+
+Nothing tells a leader, or the rebalancer, that a leader transfer came to nothing (D-246). So
+the task counts one as under way for two minimum election timeouts after it asked, or after it
+first saw the leader's word of it. It then leaves the range alone for five rounds, so that a
+transfer that never works does not take the place of the others, and after that the leader's
+word of that term counts for nothing.
+
 **What it optimises (SPEC §4: "range count and leader count").** For each node in range
 0's node records (Q8), the replicas it holds and the ranges it leads. The goal is SPEC's
 "within 10%": each node's replica count and leader count, separately, within 10 % of
@@ -1489,6 +1507,8 @@ New events:
 | `RangeCollectionAnswered` | a leader answered a replica that asks whether X has dropped it (§7, step 5; D-166) | `range`, `asker`, `seq`, `index`, `applied`, `generation`, `voters`, and `lease`: whether a lease confirmed the answer and no round (D-211) |
 | `RangeCollectionRefused` | a leader refused such a question or took back one that waited at it, or a replica got one that does not carry its asker's client (§7, step 5; D-166). A replica that does not lead refuses it as any read, and traces nothing | `range`, `asker`, and `cause`: `named`, `in-change`, `voided` or `mismatch` |
 | `RangeDescriptorRead` | a leader answered a `DescribeRange` of an operator or a move's driver (Q31), which it refuses for no change | `range`, `index`, `lease`, `applied`, `generation`, `voters` |
+| `RebalancerOffice` | the rebalancer learned that its node leads range 0, or leads it no more (§7, Q29; D-NNN). A node that was deposed and has not heard of it has traced no end | `term`, range 0's, and `began` |
+| `LeaderTransferDecided` | the rebalancer decided on a leader transfer and is about to ask the range's leader for it (§7, Q42; D-NNN). It does not say that the leader hands over | `range`, `from`, `to`, and `term`, range 0's |
 | `RangeCollectionHeld` | a node holds the core of its own replica, which it is about to delete on such an answer (§7, step 5; D-166) | `range` |
 | `RangeCollectionReleased` | the node let that hold go with nothing deleted, because something had changed since the answer or because the mark or the deletion failed (D-166). A deletion's `RangeRemoved` ends it otherwise, or the stop of the node: at a crash, or on an error, such as a deletion that quiesces the engine | `range` |
 | `RaftSnapshotHeld` | a node holds the core of its own replica for a live install of the range, traced in the step that takes the hold (§11, D-066; D-237) | `server`, `range` |
@@ -2294,7 +2314,8 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
   checks 7 to 25, linearizability and the re-add window assertion (D-208), but not the
-  timer check (Q39).
+  timer check (Q39). So far it has sixty ranges on three nodes, whose leaders alone are
+  spread out, and a small run on five (D-NNN).
 
 | Variant | The rule it breaks | What catches it | Needs |
 |---|---|---|---|
@@ -3872,7 +3893,10 @@ the loss is settled (RAFT.md §1, D-212).
 **Q29. Where the rebalancer runs.** _Tunable._ The rebalancer runs on the node whose
 replica of range 0 leads, for as long as it leads; a new leader's rebalancer reads
 descriptors and treats moves it did not start as in flight until done or until the move
-bound passes (traced abandoned). Reason: SPEC's "leaseholder-elected node" names a lease
+bound passes (traced abandoned). What it remembers ends with the lead. A leader transfer that
+it did not ask for counts as under way for two minimum election timeouts after it first saw
+it, and its range is then left alone for five rounds (D-NNN). Reason: SPEC's
+"leaseholder-elected node" names a lease
 the tree does not define, and two rebalancers at once cost liveness, not safety, since
 one change is in flight per group (D-029, DECISIONS.md:1099-1104).
 
