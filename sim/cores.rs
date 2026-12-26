@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use ananke_env::TraceEvent;
+use ananke_env::{RecoveredAs, TraceEvent};
 use ananke_raft::core::{Input, Output, Persist, Raft, RaftConfig, Role, SnapshotAction, Variants};
 use ananke_raft::invariants::{self, Answer};
 use ananke_raft::message::Message;
@@ -189,7 +189,10 @@ impl Group {
         group
     }
 
-    /// A core over what the disk of `id` holds.
+    /// A core over what the disk of `id` holds. The server says what it starts on, and with that
+    /// the number of its store. By that number check 13 tells an answer that a lost store left on
+    /// the way from one of the next store.
+    // D-237
     fn start(&mut self, id: u64) {
         let store = self.stores[&id].clone();
         self.numbers += 1;
@@ -212,8 +215,22 @@ impl Group {
         if store.settled {
             core.settle();
         }
+        let recovered = TraceEvent::RaftRecovered {
+            server: id,
+            range: core.config().range,
+            term: core.term(),
+            applied: 0,
+            last_index: core.last_index(),
+            incarnation: store.incarnation,
+            state: if core.quarantined() {
+                RecoveredAs::Quarantined
+            } else {
+                RecoveredAs::Neither
+            },
+        };
         self.cores.insert(id, core);
         self.compared.insert(id, 0);
+        self.trace(id, recovered);
     }
 
     /// The process of `id` ends and starts again on its store. What was under way to it is
@@ -227,6 +244,16 @@ impl Group {
     /// built, empty, marked, and with an incarnation of its own. What it sent before stays
     /// under way.
     fn lose(&mut self, id: u64) {
+        let range = self.core(id).config().range;
+        self.trace(
+            id,
+            TraceEvent::RaftRefused {
+                server: id,
+                reason: "the store lost its state".to_owned(),
+            },
+        );
+        self.emptied(id);
+        self.trace(id, TraceEvent::RaftReseeded { server: id, range });
         self.numbers += 1;
         let initial = self.stores[&id].initial.clone();
         self.stores.insert(
@@ -238,16 +265,6 @@ impl Group {
             },
         );
         self.restart(id);
-        let range = self.core(id).config().range;
-        self.trace(
-            id,
-            TraceEvent::RaftRefused {
-                server: id,
-                reason: "the store lost its state".to_owned(),
-            },
-        );
-        self.emptied(id);
-        self.trace(id, TraceEvent::RaftReseeded { server: id, range });
     }
 
     fn trace(&mut self, id: u64, event: TraceEvent) {

@@ -460,6 +460,38 @@ impl Run {
         self.records
     }
 
+    /// The records of a run that the check on how evenly the cluster is loaded judges from the third
+    /// node's registration on. Each range then has another leader and the first one again, and one of
+    /// its replicas goes and comes back, so no node is ever off the mean by more than one. At the end
+    /// node 1 crashes, says what it has and loses its store.
+    pub fn balanced(mut self) -> Vec<(Option<u64>, TraceEvent)> {
+        let last = self.entries;
+        let ranges = self.begun();
+        self.say(1, TraceEvent::NodeAdded { node: 3 });
+        for &range in &ranges {
+            let [first, second, third] = Self::cast(range);
+            for (term, leader) in [(2, second), (3, first)] {
+                self.term(first + second - leader, range, term, "follower");
+                self.elected(range, term, leader, third, last);
+            }
+            let removed = TraceEvent::RangeRemoved {
+                range,
+                generation: 1,
+                incarnation: 1_000_000_000 + range * 10 + third,
+                cause: RangeRemovedCause::Collected,
+                kept: None,
+            };
+            self.say(third, removed);
+            self.created(third, range, 2, (last, 1));
+        }
+        let node = NodeId::new(1);
+        self.say(1, TraceEvent::NodeCrashed { node });
+        self.restated(1, 2, ranges);
+        let reason = "the store is lost".to_owned();
+        self.say(1, TraceEvent::RaftRefused { server: 1, reason });
+        self.records
+    }
+
     /// `range` moves a replica to node 4, in the order in which `sim/move.rs` has a move happen:
     /// the operator asks, the leader takes the change and has no route yet, node 4 makes a
     /// placeholder and is given a snapshot, follows the log and has caught up, and the joint

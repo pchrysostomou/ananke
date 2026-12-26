@@ -8701,16 +8701,17 @@ fn check_24_names_an_older_table(
 ///
 /// **The pin was seed 3478** until D-221. There no other check failed the run. That run cannot be
 /// made any more: a node that holds a silent replica asks the range's leader about it since D-166,
-/// which moved the seed, and no variant takes the question out. On the node as it stands check 24
-/// compares installs on that seed and names none, which is asserted.
+/// which moved the seed, and no variant takes the question out. Without D-231's rules check 24
+/// compares installs on that seed and names none. With them it has none to compare. Both are
+/// asserted.
 ///
 /// **D-231 moved the run as well**: a leader serves a confirmed read after a rejection too. With
-/// `StreamOfNoTake` alone no install of seed 1684 holds an older table, which is asserted, so what
-/// D-231 changed is off in the pin's run too. Beside it stands the lowest of seeds 0 to 4999 with the
-/// mechanism on the cores as they stand, seed 1314: node 3 takes range 2's snapshot at 38 seventy
-/// times into the one directory, and node 2 installs the table of the one at 27. No node fails on the
-/// read bound there, so without the one record the run passes every check, as seed 3478's did. The
-/// others are 1368, 1977 and 3622, with ten takes or more each; none has two.
+/// `StreamOfNoTake` and `OpenIgnoresEntry` alone no install of seed 1684 holds an older table, which
+/// is asserted, so what D-231 changed is off in the pin's run too. Beside it stands the lowest of
+/// seeds 0 to 4999 with the mechanism on the cores as they stand, seed 1314: node 3 takes range 2's
+/// snapshot at 38 seventy times into the one directory, and node 2 installs the table of the one at
+/// 27. No node fails on the read bound there, so without the one record the run passes every check,
+/// as seed 3478's did. The others are 1368, 1977 and 3622, with ten takes or more each; none has two.
 // D-216
 // D-221: from seed 3478, on the node as it stood.
 // D-226: run as found; the situation asserted absent from the node as it stands.

@@ -8,12 +8,14 @@
 //! words of the checks at the places where each looks at less than everything.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, Instant, NodeId, RangeCause, RangeState, RecoveredAs, TraceEvent};
 use ananke_raft::invariants::{Checker, Traced};
 use ananke_raft::steps::taken;
 use ananke_shard::invariants as range_checks;
+use ananke_shard::invariants::balance::{After, Balance};
 use bytes::Bytes;
 
 #[path = "support/legal.rs"]
@@ -632,6 +634,37 @@ fn the_range_checks_cost_the_same(run: Written) {
             eprintln!(
                 "steps: range layer, {ranges} ranges, {kind}: at most {most}, on average {mean}"
             );
+        }
+    }
+    let grown = what_grows(
+        &now,
+        RANGES.map(|ranges| ranges / RANGES[0]),
+        &ABOUT_ITS_RANGES,
+    );
+    assert!(grown.is_empty(), "{grown:#?}");
+}
+
+/// The same of the check on how evenly the cluster is loaded, which judges it at every change in a
+/// window. It asks the nodes how much each has, and no range.
+#[test]
+fn a_record_costs_the_balance_check_the_same_at_three_thousand_ranges_as_at_thirty() {
+    let mut now = Vec::new();
+    for ranges in RANGES.map(|ranges| 3 * ranges) {
+        let records = recorded(legal::Run::new(ranges, 1).balanced());
+        let mut check = Balance::new([1, 2], Duration::ZERO, [After::Added(3)]);
+        now.push(cost(
+            &records,
+            |record| &record.event,
+            |record| check.push(record),
+        ));
+        assert_eq!(check.verdict(), Ok(()), "{ranges} ranges");
+        let judged = check.windows().last().expect("a window").judged;
+        assert!(
+            judged as u64 > 10 * ranges,
+            "{ranges} ranges, {judged} times"
+        );
+        for (kind, (most, mean)) in &now[now.len() - 1] {
+            eprintln!("steps: balance, {ranges} ranges, {kind}: at most {most}, on average {mean}");
         }
     }
     let grown = what_grows(

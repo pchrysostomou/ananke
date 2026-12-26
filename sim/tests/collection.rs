@@ -1315,7 +1315,7 @@ fn a_verdict_beside_the_readd_window_asks_what_waits_at_the_runs_end() {
             end: ananke_raft::apply::user_key(b"zzzzz"),
             generation: last.generation + 1,
             voters: last.voters.clone(),
-            state: last.state,
+            state: last.state.clone(),
         };
         let mut read = wrong.clone();
         read.event = TraceEvent::RaftRead {
