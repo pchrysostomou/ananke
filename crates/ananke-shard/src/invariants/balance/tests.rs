@@ -924,9 +924,14 @@ fn the_cap_alone() -> Settings {
 }
 
 /// The bound of a thousand ranges with two moves for each node, in ticks. An added node is the only
-/// one that gets replicas, so it gets them two at a time and not four. In the model a move lasts as
-/// long whatever else its nodes do, so there it takes longer: 1,655 ticks at most on twenty seeds,
-/// and 753 with the cap alone. The bound is a fifth more than the longest.
+/// one that gets replicas, so it gets them two at a time and not four, and rest takes 1,393 to 1,655
+/// ticks on twenty seeds where the cap alone takes 646 to 753. The bound is a fifth more than the
+/// longest.
+///
+/// That is the model's price and not a cluster's: the model has no queue on a node, so a move lasts
+/// as long whatever else its nodes do. On the server a node does one job of a move after the other.
+/// There one empty node beside three gets its share in 17 s with two moves at once and in 25 s with
+/// four, and two empty nodes get theirs in 18 s and 15 s (the middle of a hundred seeds).
 // PROPOSED(D-NNN)
 const TWO_AT_ONCE: u64 = 2_000;
 
