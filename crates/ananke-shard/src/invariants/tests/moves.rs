@@ -1,6 +1,7 @@
 //! §8's bound on a move, on traces written by hand (D-234).
 //!
-//! Range 6 has the voters 1, 2 and 3. Node 9 is an operator, and moves it from node 3 to node 4.
+//! Range 6 has the voters 1, 2 and 3, and each holds a replica of it if a test does not say
+//! otherwise. Node 9 is an operator, and moves the range from node 3 to node 4.
 
 use std::time::Duration;
 
@@ -18,13 +19,27 @@ fn node(id: u64) -> NodeId {
 
 /// The records of `events`, each at so many milliseconds and on so many a node.
 fn run(events: impl IntoIterator<Item = (u64, u64, TraceEvent)>) -> Vec<TraceRecord> {
-    let start = created(1, 6, b"a", b"z", 5, &[1, 2, 3]);
+    run_with(&[1, 2, 3], events)
+}
+
+/// [`run`] of a range of which only `holders` hold a replica. Its other voters have a placeholder.
+fn run_with(
+    holders: &[u64],
+    events: impl IntoIterator<Item = (u64, u64, TraceEvent)>,
+) -> Vec<TraceRecord> {
+    let start = [1, 2, 3].map(|on| {
+        if holders.contains(&on) {
+            created(on, 6, b"a", b"z", 5, &[1, 2, 3])
+        } else {
+            record(on, TraceEvent::RangeReplicaCreated { range: 6 })
+        }
+    });
     let events = events.into_iter().map(|(ms, on, event)| {
         let mut record = record(on, event);
         record.at = Instant::from_nanos(ms * 1_000_000);
         record
     });
-    std::iter::once(start).chain(events).collect()
+    start.into_iter().chain(events).collect()
 }
 
 fn moved(phase: RebalancePhase) -> TraceEvent {
@@ -62,11 +77,20 @@ fn bound(records: &[TraceRecord]) -> Result<(), String> {
 /// When a run of a move that nobody ends is first found out, in milliseconds after `events`, or
 /// `None` if it is not in an hour.
 fn found_out(events: &[(u64, u64, TraceEvent)]) -> Option<u64> {
+    found_out_by(bound, &[1, 2, 3], events)
+}
+
+/// [`found_out`] by `verdict`, where only `holders` hold a replica.
+fn found_out_by(
+    verdict: impl Fn(&[TraceRecord]) -> Result<(), String>,
+    holders: &[u64],
+    events: &[(u64, u64, TraceEvent)],
+) -> Option<u64> {
     let last = events.last().expect("an event").0;
     let at = |ms: u64| {
         let mut events = events.to_vec();
         events.push((last + ms, 8, tick()));
-        bound(&run(events)).is_err()
+        verdict(&run_with(holders, events)).is_err()
     };
     let ms = u64::try_from(MOVE_BOUND.as_millis()).expect("small");
     if !at(3_600_000) {
@@ -397,6 +421,78 @@ fn the_time_stands_still_while_too_few_can_vote() {
         let events = [(10, OPERATOR, moved(Began)), (1000, on, other)];
         assert_eq!(found_out(&events), RUNS_ON, "node {on} and range {range}");
     }
+}
+
+/// A voter that holds a placeholder of the range, or nothing of it, votes for nobody (check 20). Two
+/// such voters of three are #220's wedge: nobody leads, and no operator can hear how its move ended.
+/// So the time stands still, and it begins at the record with which a second voter holds a replica.
+/// Two holders of three are asked from the start. Each case is also read as if a placeholder voted:
+/// that this names the move says that nothing else lets it go.
+// D-239
+#[test]
+fn the_time_stands_still_while_too_few_voters_hold_a_replica() {
+    let counted = move_bound_counting_placeholders;
+    let begun = (10, OPERATOR, moved(Began));
+    let alone = std::slice::from_ref(&begun);
+    for holders in [&[1][..], &[2], &[3]] {
+        assert_eq!(found_out_by(bound, holders, alone), None, "{holders:?}");
+        assert_eq!(found_out_by(counted, holders, alone), IN_TIME);
+    }
+    for holders in [&[1, 2][..], &[1, 3], &[2, 3]] {
+        assert_eq!(found_out_by(bound, holders, alone), IN_TIME, "{holders:?}");
+    }
+    // Node 1 or 2 is given the range, or its start is the first record that says so (D-187). Another
+    // node's replica, or one of another range, helps nobody.
+    let made = |on, range| {
+        (
+            9000,
+            on,
+            created(on, range, b"a", b"z", 5, &[1, 2, 3]).event,
+        )
+    };
+    let recovered = TraceEvent::RaftRecovered {
+        server: 2,
+        range: 6,
+        term: 1,
+        applied: 1,
+        last_index: 1,
+        incarnation: 1,
+        state: ananke_env::RecoveredAs::Neither,
+    };
+    for (given, found) in [
+        (made(1, 6), IN_TIME),
+        (made(2, 6), IN_TIME),
+        ((9000, 2, recovered), IN_TIME),
+        (made(5, 6), None),
+        (made(2, 7), None),
+    ] {
+        let events = [begun.clone(), given.clone()];
+        assert_eq!(found_out_by(bound, &[3], &events), found, "{given:?}");
+    }
+    // Of two holders one loses its store, and has a placeholder at most from there.
+    let refused = TraceEvent::RaftRefused {
+        server: 1,
+        reason: "its log has a hole".to_owned(),
+    };
+    let events = [begun.clone(), (1000, 1, refused)];
+    assert_eq!(found_out_by(bound, &[1, 2], &events), None);
+    assert_eq!(found_out_by(counted, &[1, 2], &events), Some(3011));
+    // One that holds nothing does not lead, so its links are no fault.
+    let events = [begun, (1000, 0, blocked(1, 3))];
+    assert_eq!(found_out_by(bound, &[1, 2], &events), IN_TIME);
+}
+
+/// The node that a move brings the range to is no voter before it has caught up. That it holds
+/// nothing yet keeps no leader from the operator, even where one of the voters that stay is silent.
+// D-239
+#[test]
+fn a_destination_that_holds_nothing_yet_keeps_no_leader_from_the_operator() {
+    let silent = TraceEvent::RaftReseeded {
+        server: 1,
+        range: 6,
+    };
+    let events = [(10, OPERATOR, moved(Began)), (1000, 1, silent)];
+    assert_eq!(found_out(&events), Some(3011));
 }
 
 /// Once the change is made the destination may lead, and only its word says how the move stands. So
