@@ -213,7 +213,7 @@ fn the_raft_checks_say_what_they_said_on_the_node_sweep() {
 
 #[test]
 fn the_raft_checks_say_what_they_said_on_the_sharded_sweep() {
-    let run = |seed, core, node, range| shard::run_of(seed, core, node, range).records;
+    let run = |seed, core, node, range| shard::run_of(seed, core, node, range).records().to_vec();
     compare(
         "sharded",
         raft::SERVERS,
