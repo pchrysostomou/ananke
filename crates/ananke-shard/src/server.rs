@@ -11067,6 +11067,9 @@ mod tests {
     /// before D-209, each lookup begins the period again, so there is no tick at all and
     /// nothing is sent a second time while the lookups last.
     ///
+    /// Nor does a request of the same errand put its tick off. Otherwise updates that come faster
+    /// than one in a period would all go to a silent server for ever.
+    ///
     /// A name with no address in the node's configuration is a server that says nothing: the
     /// tick that follows it sends nothing, and the next one drops it. The variant sends nothing
     /// ever again.
@@ -11094,6 +11097,30 @@ mod tests {
         };
         assert_eq!(no_address(&[]), [(1, 1, 2), (201, 2, 2), (301, 3, 2)]);
         assert_eq!(no_address(&[OUTLIVES]), [(1, 1, 2)]);
+
+        // Four updates, none of them a period after the one before: each goes out at once, and the
+        // ticks come where the first one put them.
+        let script = vec![
+            (0, update(5)),
+            (60, update(6)),
+            (130, update(7)),
+            (190, update(8)),
+        ];
+        assert_eq!(
+            meta_task(&[], 220, script).0,
+            [
+                (1, 1, 2),
+                (61, 1, 3),
+                (101, 2, 2),
+                (101, 2, 3),
+                (131, 2, 4),
+                (191, 2, 5),
+                (201, 3, 2),
+                (201, 3, 3),
+                (201, 3, 4),
+                (201, 3, 5),
+            ]
+        );
     }
 
     /// An answer that names nobody moves the target once, at the tick (issue #260). It moves
