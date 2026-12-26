@@ -364,6 +364,7 @@ mod tests {
             range: 2,
             term: 2,
             role: "follower",
+            received: None,
         };
         for none in [
             vec![accepted(10, 1, &[3, 2, 1]), crashed(30, 1)],
@@ -388,7 +389,7 @@ mod tests {
             config(20, 1, 6, &[1, 2, 3], &[1, 2, 4]),
             config(30, 1, 7, &[1, 2, 4], &[]),
         ]);
-        let at = |ms, node| {
+        let at = |ms: u64, node| {
             let at = Instant::from_nanos(ms * 1_000_000);
             reached.phase_at(2, node, at, |at| at)
         };
