@@ -42895,6 +42895,7 @@ bring the task that builds the view and carries the answer out.
 | Order: ranges with two quarantined replicas, with one, nodes that are to go, balance | A range with two can lose its leader and then not be moved at all (#44) | `quarantined_replicas_go_first_then_drains_and_then_the_balance` |
 | A leader hands over before its own replica goes | It would stand down at the end of the move, and nobody would lead until an election | `a_leader_hands_over_before_its_own_replica_goes` |
 | Nothing goes to a node that has the range or something left of it, that is to go, or whose engine a re-seed built | A replica that is installed there never votes (D-035) | `no_replica_goes_where_the_range_is_or_where_it_cannot_stay` |
+| Where the lowest range that a node could give cannot begin, the next one is asked | A range with one voter has nobody to hand over to, and would hold up its two nodes. Every range has three (Q32), so this is a precaution | `a_range_with_one_voter_holds_up_no_other` |
 | Ranges 0 and 1, and a range that is merging or frozen, that has something in flight or no known leader, are left alone. Ranges 0 and 1 count | Q9, D-208, and only a leader can carry out a move | `a_range_that_is_left_alone_holds_up_no_other` |
 
 A *quarantined* replica is one on an engine that was built anew after its node had lost its store. It never votes.
@@ -42916,7 +42917,8 @@ asked for every rule above.
   that all go well: the added node costs 273 moves and 100 transfers in 102 steps, the removed one 273 moves
   and 146 transfers in 151. From the state that splits leave, everything on three nodes and led by one, the ten nodes
   are even after 2 103 moves and 902 transfers. The plan's own model gave 273 moves and 107 transfers for the added node, and 273 and 78
-  for the removed one. The moves agree, and there can be no fewer.
+  for the removed one. The moves agree, and from this start there can be no fewer. Where ten ranges on ten nodes were each
+  split in a hundred in place, the removal costs 289 to 299 moves, since a replica often cannot go to the emptiest node.
   The added node has seven transfers less here, since ranges that need no hand-over go first. The removed node has 68
   more. It led about 91 ranges, and each of them needs a hand-over, so 78 cannot have counted those. The others even out
   what the hand-overs left. With moves of up to twenty steps of which one in ten fails, and a node that crashes on
@@ -42927,14 +42929,25 @@ asked for every rule above.
 allowed; what is in flight left out of the cap, or out of the loads; a target that has a leftover, whose store was
 rebuilt, or that is to go; ranges 0 and 1, a frozen range, or a range with something in flight taken; a leader's own
 replica moved at once; drains put before quarantined replicas; and only the two nodes that are furthest apart asked. With
-a difference of one the model finds a state that comes back. The number of transfers a step has no break of its own: it
-is a setting, and the model asks for it at each step.
+a difference of one the model finds a state that comes back. The number of transfers a step is a setting, and the model
+asks for it at each step. That a transfer counts in its own step is held by
+`two_transfers_of_one_step_go_to_two_nodes`.
 
 **Not covered.** How the view is built, and that it is right: R3 and R4. When a move is given up: R5. The model takes a
 move that was given up as ended, and it deletes the learner that such a move can leave behind. Today that learner stays
-(#316), and its node cannot be chosen again for the range. A node that crashes and stays down is not noticed (Q8), so
-the policy may choose it. The broken policy `RebalancerIgnoresLeaders` is the setting `leaders: false` until R4 gives it
-its place among the range layer's variants.
+(#316), and its node cannot be chosen again for the range. The policy counts votes only, so it does not see such a
+learner. The check of D-MMM counts every replica, and so it does.
+
+A node that crashes and stays down is not noticed (Q8). It leads nothing, so while it is down a range that it votes on is
+handed to it first. That fails and is asked again at every step, and it takes the step's only transfer: no leader is
+evened out, and a node that is to go cannot hand over its other ranges. Moves go to the node that is down once it has the
+fewest replicas. In a model with a thousand ranges a drain made 31 of its 301 moves in 3 000 steps, where 873 are enough
+with every node up. It ends when the node is back, or when an operator asks for its removal, which a bootstrap node
+cannot have (Q9). The view has no word for a node that is counted, is given nothing and loses nothing. R4, which learns
+which nodes give no answer, settles whether it gets one.
+
+The broken policy `RebalancerIgnoresLeaders` is the setting `leaders: false` until R4 gives it its place among the range
+layer's variants.
 
 **SHARD.md.** §7's list of a step was "Replicas: take the node holding the most and the node holding the fewest; choose
 the range with the lowest id", then "Leaders", then "A node being removed (Q8) has every replica moved off, and a
@@ -42979,8 +42992,9 @@ and a thousand ranges and at the small sizes below. The policy that ignores lead
 Thirty-four breaks of the check, one at a time, each failed the test beside its rule.
 
 **The small scenario's size.** `sim/balance.rs` is to start with five nodes, add a sixth and remove one, with 58 or 118
-user ranges. The policy lets two nodes stay two leaders apart if they have no range in common that would even them out,
-so its rest could have been outside the band. In 2 000 seeds of each size, with a crash after each change, none was:
+user ranges. The policy lets two nodes stay two leaders apart, and in larger clusters three, if they have no range in
+common that would even them out, so its rest could have been outside the band. (With 11 to 13 leaders a node on nine nodes
+or more it can be: 12 to 14 at a mean of 12.7.) In 2 000 seeds of each size, with a crash after each change, none was:
 
 | User ranges | After | Band of leaders | Leaders at rest | Rests with two nodes exactly two apart |
 |---|---|---|---|---|
@@ -42994,7 +43008,9 @@ election that no fault caused puts the cluster outside until the policy has repa
 or show that no such election comes in its windows. The band stays SPEC's.
 
 **Not chosen.** *Only the end of the run*: it says nothing about the add. *A wider band for few ranges*: SPEC gives the
-number. *No window while a range has no leader*: a leader that is missing for good would then never be seen.
+number. *No window while a range has no leader*: one election would end the window. As it is, a range without a leader is
+in no node's count, and the check does not see it while the counts stay even. X1 asserts that every range has a leader, or
+names the check that does.
 
 **Not covered.** The check is not part of the checker that every run has (`Fold`) until X1 joins it, and no run of the real
 node has met it. The bound is the scenario's to measure (Q39): the model's ticks are no time. In the model the policy was

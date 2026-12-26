@@ -15,9 +15,11 @@
 //! and is not balanced.
 //!
 //! **What it does not see.** A trace without a window passes, and the verdict does not say so:
-//! [`Balance::windows`] does. A disk that was made slow is no fault here, since no record says
-//! that it is fast again. And a node that is registered once more after its removal is still a
-//! removed node: the check takes the later `NodeAdded` for a copy of the first, and fails.
+//! [`Balance::windows`] does. A range that has no leader is in no node's count, so it is seen only
+//! if that takes a node out of the band. A disk that was made slow is no fault here, since no
+//! record says that it is fast again. And a node that is registered once more after its removal
+//! is still a removed node: the check takes the later `NodeAdded` for a copy of the first, and
+//! fails.
 // D-MMM
 
 use std::collections::{BTreeMap, BTreeSet};

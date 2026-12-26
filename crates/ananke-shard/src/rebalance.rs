@@ -248,13 +248,12 @@ impl<'a> Plan<'a> {
             .apart(&self.replicas)
             .into_iter()
             .find_map(|(from, to)| {
-                let (id, range, leader) = self
-                    .free()
+                self.free()
                     .filter(|(_, range, _)| range.voters.contains(&from) && !holds(range, to))
+                    .filter(|(_, range, leader)| self.can_begin(range, *leader, from))
                     // One that `from` does not lead goes first: it needs no hand-over.
-                    .min_by_key(|(id, _, leader)| (*leader == from, *id))?;
-                self.can_begin(range, leader, from)
-                    .then_some((id, range, leader, from, to))
+                    .min_by_key(|(id, _, leader)| (*leader == from, *id))
+                    .map(|(id, range, leader)| (id, range, leader, from, to))
             });
         self.begin(found)
     }
@@ -515,6 +514,27 @@ mod tests {
         assert_eq!(checked(&view, &none), [moves(5, N2, N4)]);
         change(&mut view, 5, |range| range.pending = Some(Pending::Change));
         assert_eq!(next(&view), [], "nothing is left to touch");
+    }
+
+    #[test]
+    fn a_range_with_one_voter_holds_up_no_other() {
+        // Node 1 is alone on range 2, so nobody can take the lead from it, and that range cannot
+        // begin. Range 3 can, and it is next.
+        let mut view = led(4, 2, |_| N1);
+        change(&mut view, 2, |range| range.voters = [N1].into());
+        assert_eq!(next(&view), [hands(3, N1, N2)]);
+    }
+
+    #[test]
+    fn two_transfers_of_one_step_go_to_two_nodes() {
+        // Nodes 2 and 3 lead nothing. The first transfer counts at once, so the second goes to the
+        // other one.
+        let view = led(3, 8, |_| N1);
+        let two = Settings {
+            transfers: 2,
+            ..Settings::default()
+        };
+        assert_eq!(checked(&view, &two), [hands(2, N1, N2), hands(3, N1, N3)]);
     }
 
     #[test]
