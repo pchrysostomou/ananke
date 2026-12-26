@@ -51,6 +51,7 @@ pub mod raft;
 pub mod ranges;
 pub mod reseed;
 pub mod reseed_cut_short;
+pub mod resets;
 pub mod returning;
 pub mod shard;
 pub mod split;
