@@ -1145,7 +1145,10 @@ fn asks_again(reason: SplitRefusal, opened: bool) -> bool {
     match reason {
         SplitRefusal::NoRangeId => true,
         SplitRefusal::ConfigurationChanging => opened,
-        SplitRefusal::KeyOutsideSpan | SplitRefusal::NotLive | SplitRefusal::SystemRange => false,
+        SplitRefusal::KeyOutsideSpan
+        | SplitRefusal::NotLive
+        | SplitRefusal::SystemRange
+        | SplitRefusal::NoMergeWait => false,
     }
 }
 

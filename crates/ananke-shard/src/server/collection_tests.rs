@@ -174,6 +174,7 @@ pub(super) async fn server_over(
         placeholders: Arc::default(),
         on_a_reseed: false,
         switching: applier.switching.clone(),
+        merges: Merges::new(super::tests::client_addr(), None),
     };
     (host, applier)
 }
