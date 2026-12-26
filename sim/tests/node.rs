@@ -82,6 +82,7 @@ use ananke_sim::answers::Judge;
 use ananke_sim::collection;
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
+use ananke_sim::resets::Resets;
 use ananke_sim::split::crash::crash_splitting;
 use ananke_sim::switch::SwitchWaits;
 use ananke_sim::{
@@ -9602,48 +9603,50 @@ fn a_leader_that_ignores_incarnations_has_an_incarnation_to_ignore_only_where_a_
     // with the fresh incarnation its creation drew (Q26), a change the leader forgets the
     // follower's progress at, as D-042 says it must (D-109). That change is one
     // per placeholder and per leader, so the placeholder explains **the first** reset of
-    // the follower by each leader of the range after it, and nothing more: a second
-    // reset by the same leader after the same placeholder is unexplained (#173's review,
-    // N1; measured at 0 of the correct node's first thousand seeds when it was bounded).
-    let resets_unexplained = |report: &raft::Report| {
-        let (explained, unexplained) = resets_past_placeholders(&report.records);
-        (unexplained, explained)
-    };
-    let outcomes: Vec<(u64, usize, usize, usize, usize, usize)> = sweep(seeds, |seed| {
+    // the follower by each leader of the range after it (#173's review, N1). It explains two
+    // more where an answer that it gave arrives behind the replica's first: the leader goes
+    // back to 0 and then to the replica's number again (D-254; seed 901, the one of the first
+    // thousand). `Resets` reads the answers themselves, and explains nothing else.
+    let outcomes: Vec<(u64, Resets, usize, usize, usize)> = sweep(seeds, |seed| {
         let correct = correct(seed);
         let buggy = buggy(seed, Variant::IgnoreIncarnation);
         let resets = |report: &raft::Report| {
             report.count(|e| matches!(e, ananke_env::TraceEvent::RaftProgressReset { .. }))
         };
-        let (unexplained, by_placeholders) = resets_unexplained(&correct);
         (
             seed,
-            unexplained,
+            Resets::of(&correct.records),
             resets(&buggy),
             correct.refused.len(),
             correct.snapshot_actions(),
-            by_placeholders,
         )
     });
-    let correct_resets: usize = outcomes.iter().map(|(_, c, _, _, _, _)| c).sum();
-    let buggy_resets: usize = outcomes.iter().map(|(_, _, b, _, _, _)| b).sum();
-    let refusals: usize = outcomes.iter().map(|(_, _, _, r, _, _)| r).sum();
-    let actions: usize = outcomes.iter().map(|(_, _, _, _, a, _)| a).sum();
-    let by_placeholders: usize = outcomes.iter().map(|(_, _, _, _, _, p)| p).sum();
+    let correct_resets: usize = outcomes.iter().map(|(_, c, _, _, _)| c.unexplained).sum();
+    let buggy_resets: usize = outcomes.iter().map(|(_, _, b, _, _)| b).sum();
+    let refusals: usize = outcomes.iter().map(|(_, _, _, r, _)| r).sum();
+    let actions: usize = outcomes.iter().map(|(_, _, _, _, a)| a).sum();
+    let by_placeholders: usize = outcomes.iter().map(|(_, c, _, _, _)| c.explained).sum();
+    let late_answers: Vec<(u64, usize)> = outcomes
+        .iter()
+        .filter(|(_, c, _, _, _)| c.late > 0)
+        .map(|(seed, c, _, _, _)| (*seed, c.late))
+        .collect();
     let refused_seeds: Vec<(u64, usize)> = outcomes
         .iter()
-        .filter(|(_, _, _, r, _, _)| *r > 0)
-        .map(|(seed, c, _, _, _, _)| (*seed, *c))
+        .filter(|(_, _, _, r, _)| *r > 0)
+        .map(|(seed, c, _, _, _)| (*seed, c.unexplained))
         .collect();
     let reset_without_a_refusal: Vec<(u64, usize)> = outcomes
         .iter()
-        .filter(|(_, c, _, r, _, _)| *c > 0 && *r == 0)
-        .map(|(seed, c, _, _, _, _)| (*seed, *c))
+        .filter(|(_, c, _, r, _)| c.unexplained > 0 && *r == 0)
+        .map(|(seed, c, _, _, _)| (*seed, c.unexplained))
         .collect();
     println!(
         "node: IgnoreIncarnation over {seeds} seeds — the correct node reset a follower's \
-         progress {correct_resets} times past the {by_placeholders} its placeholders explain, \
-         and the variant {buggy_resets}, over {refusals} store refusals (seeds and the correct \
+         progress {correct_resets} times past the {by_placeholders} its placeholders explain \
+         (seeds and resets where a placeholder's answer arrived behind its replica's: \
+         {late_answers:?}), and the variant {buggy_resets}, over {refusals} store refusals \
+         (seeds and the correct \
          node's resets on them: {refused_seeds:?}) and {actions} snapshot actions. A leader \
          resets on a *change* of store incarnation: a re-seed rebuilds a store with a fresh \
          one (D-077), a live install keeps it (D-042), and a replica made where its node \
@@ -9745,7 +9748,7 @@ struct Outcome {
     /// the seed: the variant's load on a bound that counts retries (issue #125).
     load: usize,
     /// Resets under `SharedSnapshotDir` alone that a placeholder explains
-    /// ([`resets_past_placeholders`]): what the incarnation half ignores on this node
+    /// ([`Resets`]): what the incarnation half ignores on this node
     /// where no store is refused (D-109; D-111).
     placeholder_resets: usize,
     /// Whether the pair's run is the stream half's record for record up to the stream
@@ -9754,51 +9757,6 @@ struct Outcome {
     /// Store refusals on the two compared runs, the pair's and the stream half's: where
     /// the incarnation half has a re-seed to ignore (#179's review, N2).
     refused_compared: usize,
-}
-
-/// A leader's `RaftProgressReset`s in `records`, split into those a placeholder explains
-/// and the rest: (explained, unexplained). A placeholder answers with store incarnation
-/// 0, and the replica its node then makes answers with the fresh incarnation its
-/// creation drew (Q26), a change the leader forgets the follower's progress at (D-042).
-/// That change is one per placeholder and per leader, so a placeholder explains **the
-/// first** reset of its follower by each leader of the range after it, and nothing more
-/// (#173's review, N1). The incarnation test and the pair's test read the one function,
-/// so the two bounds cannot drift apart (#179's review, N3).
-// D-111
-fn resets_past_placeholders(records: &[TraceRecord]) -> (usize, usize) {
-    // (range, node) → how many placeholders the node has made of the range.
-    let mut placeholders: BTreeMap<(u64, u64), usize> = BTreeMap::new();
-    // (leader, range, follower, placeholder) already explained.
-    let mut used: BTreeSet<(u64, u64, u64, usize)> = BTreeSet::new();
-    let (mut explained, mut unexplained) = (0usize, 0usize);
-    for record in records {
-        match &record.event {
-            TraceEvent::RangeReplicaCreated { range } => {
-                if let Some(node) = record.node {
-                    *placeholders
-                        .entry((*range, u64::from(node.get())))
-                        .or_default() += 1;
-                }
-            }
-            TraceEvent::RaftProgressReset {
-                server,
-                range,
-                follower,
-                ..
-            } => {
-                if placeholders
-                    .get(&(*range, *follower))
-                    .is_some_and(|made| used.insert((*server, *range, *follower, *made)))
-                {
-                    explained += 1;
-                } else {
-                    unexplained += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    (explained, unexplained)
 }
 
 /// Where `stream`'s first `RaftProgressReset` stands, if it has one.
@@ -9906,7 +9864,7 @@ fn the_pair_on_the_node_is_the_stream_half_alone_where_no_store_is_refused_and_n
             otherwise: [a, b, c].into_iter().flatten().collect(),
             read_bound_on_wedge: usize::from(a_bound) + usize::from(b_bound) + usize::from(c_bound),
             load: usize::from(a_load) + usize::from(b_load) + usize::from(c_load),
-            placeholder_resets: resets_past_placeholders(&under_stream.records).0,
+            placeholder_resets: Resets::of(&under_stream.records).explained,
             same_up_to_the_reset: the_pair_is_the_stream_half_up_to_its_first_reset(
                 &under_both.records,
                 &under_stream.records,
@@ -10326,7 +10284,7 @@ fn seed_57_the_pair_is_the_stream_halfs_wedge_on_a_schedule_its_skipped_reset_mo
             "seed {seed}: a store was refused, which is the incarnation half's other path"
         );
     }
-    let (past_placeholders, _) = resets_past_placeholders(&stream.records);
+    let past_placeholders = Resets::of(&stream.records).explained;
     let pair_outcome = VariantOutcome::reported(checked(&pair));
     assert_decided([&pair_outcome]);
     println!(
