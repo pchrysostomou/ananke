@@ -84,6 +84,7 @@ pub mod ids;
 pub mod inbox;
 pub mod install;
 pub mod invariants;
+pub mod merge;
 pub mod meta;
 pub mod movement;
 pub mod node;
@@ -97,6 +98,7 @@ mod returned;
 pub mod round;
 pub mod server;
 pub mod snapshot;
+pub mod summary;
 pub mod system;
 pub mod variant;
 
