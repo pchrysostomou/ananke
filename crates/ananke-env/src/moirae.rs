@@ -42,6 +42,7 @@
 //! | `RaftReadsOutstanding`                     | `log` `ananke.raft.reads-outstanding`           |
 //! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
+//! | `RaftHandOver` / `RaftHandOverEnded` | `log` `ananke.raft.hand-over` / `.hand-over-ended` |
 //! | `RaftConfig` / `RaftSnapshot`            | `log` `ananke.raft.config` / `.snapshot`      |
 //! | `RaftCompacted` / `RaftReseeded` / `RaftSnapshotResumed` / `RaftAdopted` | `log` `ananke.raft.compacted` / `.reseeded` / `.snapshot-resumed` / `.adopted` |
 //! | `RaftProgressReset`                      | `log` `ananke.raft.progress-reset`            |
@@ -1047,6 +1048,22 @@ fn convert(
         ),
         TraceEvent::RaftTransfer { server, range, to } => log(
             "ananke.raft.transfer",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+            ])),
+        ),
+        TraceEvent::RaftHandOver { server, range, to } => log(
+            "ananke.raft.hand-over",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+            ])),
+        ),
+        TraceEvent::RaftHandOverEnded { server, range, to } => log(
+            "ananke.raft.hand-over-ended",
             Some(Json::obj(vec![
                 ("server", int(*server)),
                 ("range", int(*range)),
