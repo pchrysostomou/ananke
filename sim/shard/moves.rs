@@ -1090,7 +1090,7 @@ mod tests {
             record(ms, node, event)
         };
         let mut records: Vec<TraceRecord> = (1..=3)
-            .flat_map(|node| [0, 1, 2].map(|range| made(0, node, range, RangeCause::Bootstrap, 1)))
+            .map(|node| made(0, node, range, RangeCause::Bootstrap, 1))
             .collect();
         let leads = TraceEvent::RaftLeader {
             server,
@@ -1120,6 +1120,7 @@ mod tests {
             took(50, 4),
         ]);
         if let Some(ms) = answer {
+            records.push(made(ms - 2, 4, range, RangeCause::Snapshot, 8));
             let message = Message::AppendEntriesResponse {
                 term,
                 success: false,
@@ -1176,20 +1177,36 @@ mod tests {
         records
     }
 
-    /// A run of the sweep fails where a leader counts a new voter that has not caught up, or whose
-    /// caught-up store it knows to be gone (check 13). No other check says a word of it, and the
-    /// watch over the run does not ask. An answer that comes less than the margin before says
+    /// The verdict of the sweep asks check 13. A run passes as it is, and fails once no record says
+    /// that the node which came had caught up. No other check of the sweep reads those records.
+    // D-239
+    #[test]
+    fn a_new_voter_without_a_catch_up_round_fails_the_run() {
+        let mut report = crate::shard::run(0);
+        let judged = report
+            .check_counting()
+            .expect("the run is correct as it is");
+        assert!(judged.voters > 0 && judged.answers > 0, "{judged}");
+        let done = |record: &TraceRecord| {
+            let event = &record.event;
+            matches!(event, TraceEvent::RaftLearnerRound { caught_up, .. } if *caught_up)
+        };
+        report.checked.records.retain(|record| !done(record));
+        let hasty = report.check().expect_err("nobody has caught up");
+        let words = "without a completed catch-up round";
+        assert!(hasty.contains(words), "{hasty}");
+    }
+
+    /// The sweep's check 13 names a leader that counts a new voter without a round, or whose
+    /// caught-up store it knows to be gone. An answer that comes less than the margin before says
     /// nothing (D-237), so the answers are read, and at the time at which they were delivered.
     // D-239
     #[test]
-    fn a_new_voter_that_has_not_caught_up_fails_the_run() {
+    fn a_leader_that_counts_a_voter_whose_store_is_gone_is_named() {
         let mut report = crate::shard::run(0);
-        // The checks about time are for a run whose nodes go on.
-        report.checked.policy = moirae_sched::Policy::Pct { depth: 1 };
-        report.driver = DriverStats::default();
         let mut says = |round, answer| {
             report.checked.records = counted(round, answer);
-            report.check_counting()
+            report.new_voters()
         };
         let judged = |answers| IncomingJudged {
             voters: 1,
