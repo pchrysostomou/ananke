@@ -455,19 +455,20 @@ fn shows_at_night(setting: Setting, rule: Rule, harm: Harm) {
 }
 
 /// Under `rules`, which leave out what `without` names, there is an order that ends in `harm`.
-fn finds(without: &str, setting: Setting, rules: Rules, harm: Harm) {
+fn finds(without: &str, setting: Setting, rules: Rules, harm: Harm) -> Vec<Step> {
     let name = format!("{} ({})", setting.name, setting.start.left);
     let run = Model { rules, setting }.run(Some(harm));
     println!(
         "without {without}: {name}, {harm:?}: {} states, {:?}",
         run.states, run.found
     );
-    assert!(run.found.is_some(), "{name}: no {harm:?}");
+    let found = run.found.unwrap_or_else(|| panic!("{name}: no {harm:?}"));
+    found.1
 }
 
-/// Without `rule` there is an order that ends in `harm`.
-fn shows(setting: Setting, rule: Rule, harm: Harm) {
-    finds(&format!("{rule:?}"), setting, Rules::without(rule), harm);
+/// Without `rule` there is an order that ends in `harm`: one of the shortest.
+fn shows(setting: Setting, rule: Rule, harm: Harm) -> Vec<Step> {
+    finds(&format!("{rule:?}"), setting, Rules::without(rule), harm)
 }
 
 #[test]
@@ -797,15 +798,21 @@ fn the_read_of_r_is_linearizable() {
     shows_at_night(voters_change(true), rule, Harm::GenerationNotAbove);
 }
 
-/// Node 2 leads R without the joint entry, sees the freeze and no change in flight, and loses the office.
+/// A node leads R without the joint entry, sees the freeze and no change in flight, and loses the office.
 /// It leads R again and has the entry now. The read is linearizable and shows R as it was named, since the
 /// change has not ended. (The model gives the entry back with the office. A real log needs one more
 /// leader in between.)
 #[test]
 fn a_question_ends_with_the_office_of_rs_leader() {
     let rule = Rule::LooksInOneTerm;
-    let near = a_joint_entry_above_the_freeze();
-    shows(near, rule, Harm::DifferentVoters);
+    let way = shows(
+        a_joint_entry_above_the_freeze(),
+        rule,
+        Harm::DifferentVoters,
+    );
+    // The looks are in the memory of one node, so no other can go on with them. Node 1 leads R at first.
+    let another = |step: &Step| matches!(step, Step::Elect(R, node, ..) if *node != 1);
+    assert!(!way.iter().any(another), "{way:?}");
 }
 
 #[test]

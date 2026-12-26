@@ -44531,19 +44531,19 @@ left over. And from every state such an end can be reached, so nothing goes roun
 
 ### What it has shown
 
-With all the rules there is no harm in any state. In the tests that run with every change, 26 runs go
-through 162,674 states, each to its end. At night 37 runs go through 1,875,819, and the largest has 393,488
-([both](https://github.com/pchrysostomou/ananke/actions/runs/51842998882)). Among them are the few that
+With all the rules there is no harm in any state. In the tests that run with every change, 30 runs go
+through 211,441 states, each to its end. At night 41 runs go through 1,970,542, and the largest has 407,084
+([both](https://github.com/pchrysostomou/ananke/actions/runs/51927065329)). Among them are the few that
 leave out a rule which does no harm, below.
 
 D-208's point 6 asks for seven things. The model runs without each of them, and here is what it finds:
 
 | What D-208 asks for | What is left out | What goes wrong, and after how many states it is found |
 |---|---|---|
-| 1. How the coordinator reads R | it reads R as it was at `f`, and not last | The merged range gets a generation that R has too, so clients can miss its right part (1,061) |
-| | R's leader looks for a change of voters before it looks at the freeze | the same (1,346) |
-| | the read is not confirmed by a majority | the same (8,033) |
-| | R's leader loses its office between the looks, has it again, and goes on with what it saw before | The two merge though their voters differ (@ONETERM@) |
+| 1. How the coordinator reads R | it reads R as it was at `f`, and not last | The merged range gets a generation that R has too, so clients can miss its right part (1,087) |
+| | R's leader looks for a change of voters before it looks at the freeze | the same (1,502) |
+| | the read is not confirmed by a majority | the same (13,526) |
+| | R's leader loses its office between the looks, has it again, and goes on with what it saw before | The two merge though their voters differ (12,963) |
 | 2. When R is frozen | `Subsume` goes out before `h` has applied | R is frozen for good, for an attempt that never was (145) |
 | 3. The abort record | it does not name L | R is unfrozen beside the range that has its keys. Both own them (3,406) |
 | | it does not go along when L is merged | R stays frozen for good (2,997) |
@@ -44551,9 +44551,9 @@ D-208's point 6 asks for seven things. The model runs without each of them, and 
 | 4. Who asks for the record | R's leader asks once | R stays frozen for good (143) |
 | | it does not ask with R's own start key | two replicas of R stay for good, though R has ended (441) |
 | 5. When a node may delete an R that was merged | the answer need not cover R's start key at a higher generation | a voter of a live range deletes its replica (7) |
-| | the node's own L may still need that R | that L cannot apply `m` and stands still, though no disk was lost (1,285). With one node more gone for good, L never has a leader again (24,015) |
+| | the node's own L may still need that R | that L cannot apply `m` and stands still, though no disk was lost (1,285). With one node more gone for good, L never has a leader again (23,470) |
 | | that, and the answer's voters may name the node | L stands still (280) |
-| 6. A server that joins L after a merge | it counts once it has the log, applied or not | the new voter stands still at `m` (21). With one node more gone L never has a leader again (220). The same for a node that was a voter of L before (367 and 13,428) |
+| 6. A server that joins L after a merge | it counts once it has the log, applied or not | the new voter stands still at `m` (21). With one node more gone L never has a leader again (220). The same for a node that was a voter of L before (367 and 12,521) |
 | 7. An R that the merge left behind | a snapshot of another range does not end it | the new range never comes to that node (14,749) |
 | | it ends even an R that the node's L needs | that L stands still (12,443) |
 | | an L without data counts as one that needs it | the new range never comes to that node (36,580) |
@@ -44562,8 +44562,8 @@ D-208's point 6 asks for seven things. The model runs without each of them, and 
 The third line of part 5 leaves out two rules at once. The rule that spares a needed R covers what the other
 is for. With that one alone left out the model shows no harm, in four settings.
 
-The five variants of a merge that SHARD.md §10 names are found too: `MergeDivergentReplicas` (1,514 states),
-`MergeBeforeRightApplied` (257), `MergeTakesLeftGeneration` (214), `UnfreezeBeforeAbortCommitted` (777) and
+The five variants of a merge that SHARD.md §10 names are found too: `MergeDivergentReplicas` (1,549 states),
+`MergeBeforeRightApplied` (257), `MergeTakesLeftGeneration` (214), `UnfreezeBeforeAbortCommitted` (771) and
 `MergeNotResumed` (100).
 
 **Three rules do no harm when they are left out.** One is D-208's gate, by which a new leader proposes
@@ -44634,7 +44634,7 @@ can be the right half. R would stay frozen for good.
 
 ### Which settings run when
 
-The small settings run at every tier. The tests take 3.5 s in a debug build, where the limit was ten. The
+The small settings run at every tier. The tests take @TIME@ s in a debug build, where the limit was ten. The
 large ones run where a tier has 1,000 seeds or more, since those tiers build optimized. That is every night,
 and before a merge.
 
@@ -44645,8 +44645,8 @@ from the start:
   a store that is lost before the freeze, a split of L before the merge, or an attempt that is given up.
   (36,580 states and not 222,566)
 - *The read is not confirmed.* It begins with a change of R to one new set of voters, whose first entry
-  stands just above `f`. So it does not visit a change that comes at another time or to other voters. (8,033
-  states and not 94,410)
+  stands just above `f`. So it does not visit a change that comes at another time or to other voters. (13,526
+  states and not 115,588)
 
 ### What holds it
 
@@ -44659,8 +44659,9 @@ the gate, the waits, and the order of the looks. One break or more was planted i
 The model is held too. Each run that goes to its end names how many states it has and how many of them are
 ends, so a model that leaves out a step, or takes two states for one, fails. Each kind of harm is found by at
 least one run, and so is a model that goes round for ever. The review had broken the model in 17 places and
-the rules in 24, and 16 of the 41 went unnoticed. Planted again, with @OWN@ more, all but @QUIET@ fail a test
-([run](https://github.com/pchrysostomou/ananke/actions/runs/@RUN@)). @WHY@
+the rules in 24, and 16 of the 41 went unnoticed. Planted again, with nine more for the new rule, all but four fail a test
+([run](https://github.com/pchrysostomou/ananke/actions/runs/@RUN@)). Those four
+change nothing, since what each of them leaves out is held a second time in another place.
 
 ### SHARD.md
 
