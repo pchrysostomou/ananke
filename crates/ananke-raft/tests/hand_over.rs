@@ -220,3 +220,29 @@ fn the_leaders_own_entries_go_on_while_it_hands_over() {
     assert!(three.leader().membership().new_voters.is_none(), "new");
     assert_eq!(three.writes(), Some(Some(ServerId(2))));
 }
+
+/// A change that was accepted before leaves out the server that the leader hands over to. Once
+/// it is in force nobody would take over, so the leader takes writes again at once. A leader
+/// that is the only voter then refuses nothing.
+#[test]
+fn a_hand_over_ends_when_its_server_is_no_voter_any_more() {
+    for voters in [&[1, 3][..], &[1]] {
+        let mut three = Three::new(Variant::Correct);
+        three.silent = [2, 3].into();
+        let voters: Vec<ServerId> = voters.iter().copied().map(ServerId).collect();
+        assert_eq!(three.steps(Input::Change(voters.clone())), None);
+        three.hands_over(2);
+        assert_eq!(three.writes(), Some(Some(ServerId(2))), "it still votes");
+        three.silent.clear();
+        let mut ticks = 0;
+        while three.leader().membership().new_voters.is_some() {
+            assert_eq!(three.traced, [begun(2)]);
+            three.steps(Input::Tick);
+            ticks += 1;
+        }
+        assert!(ticks < 10, "the time was not up: {ticks} ticks");
+        assert_eq!(three.leader().membership(), &Configuration::of(&voters));
+        assert_eq!(three.traced, [begun(2), ended(2)]);
+        assert_eq!(three.writes(), None);
+    }
+}

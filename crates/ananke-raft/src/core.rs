@@ -1974,8 +1974,9 @@ impl Raft {
     /// Leadership transfer (thesis §3.10): the target gets TimeoutNow as soon as its
     /// log matches the leader's, and starts an election without a pre-vote. The lease ends
     /// when TimeoutNow leaves, not when the operator asks. New writes end when the operator
-    /// asks, for one minimum election timeout at most. A request for the same server within
-    /// that time does not lengthen it, and one for another server begins a hand-over of its own.
+    /// asks, for one minimum election timeout at most, and for no longer than the target is a
+    /// voter. A request for the same server within that time does not lengthen it, and one for
+    /// another server begins a hand-over of its own.
     fn on_transfer(&mut self, to: ServerId) {
         if self.role != Role::Leader {
             self.outputs.push(Output::Rejected {
@@ -2024,10 +2025,14 @@ impl Raft {
     /// other server may have been too far behind, or the request, or its election, was lost.
     /// Its lease does not come back in this term ([`Raft::lease_end`]), since the vote request
     /// can still be on its way.
+    ///
+    /// A hand-over ends before its time where a change of voters that the leader had accepted
+    /// earlier leaves the other server out: nobody would take over then. A leader that is left as
+    /// the only voter refuses nothing.
     // D-NNN: a leader takes no new write while it hands over.
     fn end_hand_over(&mut self) {
         if let Some(HandOver { to, until }) = self.handing_over
-            && self.ticks >= until
+            && (self.ticks >= until || !self.membership.is_voter(to))
         {
             self.handing_over = None;
             self.transferee = None;
@@ -2645,6 +2650,7 @@ impl Raft {
         self.membership = config;
         self.membership_index = index;
         self.config_changed = true;
+        self.end_hand_over();
     }
 
     /// Removes entries from `from` on, in the log and in the step's persist. A

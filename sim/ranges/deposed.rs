@@ -9,7 +9,13 @@
 //! elections and the order of the tasks. Every message takes [`DELAY`], the disk takes no time,
 //! and the run asks each leader at the moment that makes the two cross. The server itself keeps
 //! quiet meanwhile, because the crossing begins when it has just asked for votes.
-// D-216
+//!
+//! The next leader is elected by a hand-over, and the old one takes a change right after it, as
+//! the cores did before D-NNN ([`Variant::WritesDuringAHandOver`]). A leader refuses that now for
+//! the shortest election timeout, and once it is cut off it leads for hardly longer than that. An
+//! election without a hand-over can still bring the same two joint entries, but not at a moment
+//! that a run could choose.
+// D-216, D-NNN
 
 use std::time::Duration;
 
@@ -18,6 +24,7 @@ use ananke_env::sim::{SimConfig, TraceRecord};
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
+use ananke_raft::core::Variant;
 use ananke_raft::invariants::{Checker, IncomingJudged};
 use bytes::Bytes;
 
@@ -44,6 +51,7 @@ fn run(seed: u64) -> (u64, u64, Vec<TraceRecord>) {
     let configs = (1..=TAKEN_ON).map(|id| {
         let mut config = config(id);
         config.servers.clone_from(&servers);
+        config.raft.variants = Variant::WritesDuringAHandOver.into();
         config
     });
     let mut cluster = Cluster::with_sim(sim, configs, start);

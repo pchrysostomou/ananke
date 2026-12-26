@@ -51,7 +51,7 @@ use ananke_env::{
     ApplyEffect, Instant, NodeId, RangeCause, RangeRemovedCause, RecoveredAs, RemovalKept,
     TraceEvent,
 };
-use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction};
+use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction, Variant, Variants};
 use ananke_raft::invariants::{self, Answer, Checker, IncomingJudged, Traced};
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
@@ -82,6 +82,11 @@ pub struct Rules {
     /// no answer from before the change ends it.
     // D-216
     pub noop: bool,
+    /// The cores are the ones of before D-NNN: a leader takes a snapshot while it streams the last
+    /// one, and it takes writes while it hands over. The walks that this file's tests name by
+    /// their number were found on them, and go as they went then.
+    // D-NNN
+    pub as_found: bool,
 }
 
 impl Rules {
@@ -92,6 +97,7 @@ impl Rules {
         vote: true,
         by_lease: false,
         noop: true,
+        as_found: false,
     };
 }
 
@@ -294,6 +300,11 @@ impl Group {
                 max_batch: 4,
                 snapshot_threshold: threshold,
                 round_before_the_noop: !rules.noop,
+                variants: if rules.as_found {
+                    Variants::of(&[Variant::TakesWhileItStreams, Variant::WritesDuringAHandOver])
+                } else {
+                    Variants::correct()
+                },
                 ..RaftConfig::default()
             },
             servers: BTreeMap::new(),
@@ -1858,6 +1869,13 @@ mod tests {
 
     use super::*;
 
+    /// The rules of the walks that are named by their number.
+    // D-NNN
+    const AS_FOUND: Rules = Rules {
+        as_found: true,
+        ..Rules::CORRECT
+    };
+
     /// The first record after `after` that is a `what`. How a walk goes is a chain of these.
     fn next(
         trace: &[TraceRecord],
@@ -1883,12 +1901,12 @@ mod tests {
     #[test]
     fn a_learner_that_lost_its_log_while_its_leader_stood_still_fails_the_strict_question_alone() {
         const WALK: u64 = 44_239;
-        let own = walk_with_leaders_that_stand_still(WALK, Rules::CORRECT);
+        let own = walk_with_leaders_that_stand_still(WALK, AS_FOUND);
         assert_eq!(own.broken, None);
         assert_eq!(own.returned_wrongly, None);
 
         // The same trace by the strict question.
-        let group = played(WALK, Rules::CORRECT, true);
+        let group = played(WALK, AS_FOUND, true);
         let named = "incoming voters: leader 5 added 3 to group 2 in term 16 when the learner's \
                      own log no longer held its round target 51";
         assert_eq!(group.strictly().as_deref(), Some(named));
@@ -1979,9 +1997,9 @@ mod tests {
     #[test]
     fn a_plain_walk_that_the_strict_question_fails_passes_by_the_answers() {
         const WALK: u64 = 2_581_982;
-        let own = walk(WALK, Rules::CORRECT);
+        let own = walk(WALK, AS_FOUND);
         assert_eq!((own.broken, own.returned_wrongly), (None, None));
-        let strictly = played(WALK, Rules::CORRECT, false).strictly();
+        let strictly = played(WALK, AS_FOUND, false).strictly();
         let lost = "when the learner's own log no longer held its round target";
         assert!(strictly.is_some_and(|why| why.contains(lost)));
     }
@@ -1999,7 +2017,7 @@ mod tests {
         const WALK: u64 = 885_718;
         let any_checkpoint = Rules {
             generation: false,
-            ..Rules::CORRECT
+            ..AS_FOUND
         };
         let group = played(WALK, any_checkpoint, false);
         let named = "incoming voters: leader 1 added 3 to group 2 in term 4 when the learner's \
