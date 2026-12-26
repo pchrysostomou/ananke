@@ -113,8 +113,8 @@
 5	reseed	0.4	seed_0_a_crash_inside_the_write_that_ends_a_reseed_refuses_the_node_by_its_marker	3
 5	raft	0.2	seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark	1
 5	ranges	0.1	a_loss_in_the_shared_engine_refuses_the_whole_node_and_reseeds_beside_it	2
-# shard 6: 8015.8 cpu s
-6	shard	5227.5	every_seed_passes_on_the_correct_sharded_sweep	1
+# shard 6: 8524.0 cpu s
+6	shard	5735.7	every_seed_passes_on_the_correct_sharded_sweep	1
 6	raft	1008.1	a_leader_that_counts_nothing_from_a_refused_follower_is_caught	2
 6	split	624.9	after_a_split_a_client_passes_a_node_with_no_replica_of_the_right_half_without_going_below_its_generation	4
 6	raft	415.2	a_server_that_applies_before_commit_compacts_past_its_commit_index	5
