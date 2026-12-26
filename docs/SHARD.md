@@ -971,7 +971,9 @@ An install is refused with a new answer, `Overlaps`, on which the leader ends th
 and, after a minimum election timeout, streams again: from a fresh take if its
 checkpoint lies below the last split or merge its range applied, since only a newer
 snapshot can stop overlapping, and otherwise from the same checkpoint, since the overlap
-is the receiver's to clear (Q27). A snapshot that installs onto a replica that is already
+is the receiver's to clear (Q27). Where the install was to make a replica, the receiver
+asks at once whether the old one in its way has left its range (§7, step 5; D-255).
+A snapshot that installs onto a replica that is already
 initialised, P's post-split snapshot onto a lagging P for instance, changes that
 replica's descriptor and is traced as a `RangeDescriptor` at the snapshot's last index
 (§8). Its switch replaces the span the host's descriptor names at the switch, not the span
@@ -1448,7 +1450,11 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
    can keep the deletion and leave no such record, and then the mark alone says at the
    next start that X has left (D-167). From before the mark until X is out of the node's
    tables `s` holds X's span, so that a split's apply there comes before all of this or
-   after it (§5). The ten timeouts are unmeasured and open to change (Q27). §10's
+   after it (§5). The ten timeouts are measured and stay (D-234). They are too long where
+   `s`'s replica stands in the way of another range's new one, since that range can be
+   without a majority until then. There `s` asks after one timeout of silence, then two,
+   four and eight timeouts after its last question, and at most ten (D-255). Its proof rests
+   on the silence from the question to the deletion, and never on the silence before it. §10's
    `GcBeforeRemovalCommitted` collects it early.
 6. The rebalancer learns completion by reading X's descriptor from X's leader. `Change`
    is answered `Done` on accept and its completion shows only as configuration entries
@@ -2459,7 +2465,11 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   back streams or the wire has kept; after a restart or a lost store, and after a second
   removal; out of a split that the log brings again; and in a term that the group has not
   reached. Two of its shapes crash a node inside the switch that deletes its right half,
-  where the disk can keep the deletion and the trace has no record of it (D-167).
+  where the disk can keep the deletion and the trace has no record of it (D-167). In
+  `collection-in-the-way` a node's old replica lies over the span of a new range's: the
+  node asks at its first refusal, deletes the old one on the answer and has the new one
+  within 1 s, or within 2 s where the first answer is lost. Where the new range needs the
+  node for its majority, that is 1.3 s and 2.5 s (D-255).
 - `sim/balance.rs`: a thousand ranges made by driver splits (Q18) on ten nodes, an
   eleventh added and a non-bootstrap node removed, under Phase 2's network faults with
   every crash restarted, at most four moves across the cluster and one per range at
@@ -2499,6 +2509,10 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `MoveNeverRetried` | §7: a rebalancer that finds the old voters after a bound traces the move abandoned and may begin it again; the variant keeps waiting on a change a leadership change abandoned (D-032), counted in flight, and traces nothing | the bound of §8 on a move being traced done or abandoned | `sim/move.rs`, a move begun again, whose leader crashes while it feeds the learner; the sharded sweep's leader crash during a learner's catch-up |
 | `RebalancerIgnoresLeaders` | SPEC §4: the rebalancer balances range count and leader count; the variant balances replicas only | the balance check of §8: leaders gathered where splits put them (Q21) stay there | `sim/balance.rs` |
 | `MetaOverwritesByArrival` | §1: the meta range keeps, per key, the descriptor of the highest generation; the variant stores each update as it arrives | check 16 at the first key whose named generation falls; the meta convergence bound of §8 when the regressed record names a range that no longer exists | `Fault::MetaReorder` |
+
+`ReplicaInTheWayWaits` (D-255) is an instrument outside this count. A node that refuses a
+new replica for an old one in its way asks nothing for it, and the old one waits its ten
+timeouts, as before D-255.
 
 The checks about time in §8 are bounds, not properties: chosen so the correct system
 never trips them over ten thousand seeds, as RAFT.md §5 chooses its own. A bound the
@@ -3455,7 +3469,8 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   printed (§10).
 - Measured before asserted (Q39): (a)'s hold, the move bound, and the time from a
   `C_new`'s commit to its collection, against Q27's ten maximum election timeouts. All
-  three are measured, and the ten timeouts stay as they are (D-234).
+  three are measured, and the ten timeouts stay as they are (D-234), but for a replica that
+  stands in the way of a new one (D-255).
 - The equivalence test, each fold against the variant of this stage that trips it:
   check 7, built in Stage C, against `SplitNotAtomicWithDescriptor`, which trips check 8's
   right half's clause and check 9 too (D-181); check 8's non-voter
@@ -4037,7 +4052,8 @@ not replace that L too (§6, D-208). The leader answers a collector after a roun
 never by its lease, and the node keeps a mark of the range for good, below which it
 takes no state of it (§5, §7; D-211): a late message has no bound on its age. Trigger:
 after ten maximum election timeouts with no message from a leader of its range, the
-replica asks the voters that meta names for the range (unmeasured, open to change). Meta
+replica asks the voters that meta names for the range (measured, D-234), and after one
+where it stands in the way of a new replica (D-255). Meta
 names no leader, and of those voters only the range's leader answers (D-166); a replica
 silent that long finds its range's leader only through meta. Reason: D-029 leaves
 removed servers "never told to shut down" (DECISIONS.md:1157-1159), a replica emptied
@@ -4204,7 +4220,8 @@ states it.
   "Its range's leader", the approval's wording, and "the leader meta names" coincide in
   practice: a replica silent that long can find its range's leader only through meta. The
   implementing entry (Stage D) says so. As built, meta names a range's voters and no leader.
-  The replica asks each of them, and only the leader answers (D-166).
+  The replica asks each of them, and only the leader answers (D-166). One that stands in
+  the way of a new replica asks much sooner (D-255).
 
 [raft-check-quorum]: https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L375-L389
 [raft-snapshot-fed]: https://github.com/pchrysostomou/ananke/blob/b65e193432930c977522b731bd48495d0127e521/docs/RAFT.md?plain=1#L338-L346

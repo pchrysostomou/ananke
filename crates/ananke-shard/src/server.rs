@@ -71,8 +71,8 @@ use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use crate::collection::{
-    Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries, QuietRanges,
-    RemovalProof, refusal,
+    ASKS_AFTER, Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries,
+    QuietRanges, RemovalProof, refusal,
 };
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
@@ -5022,7 +5022,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let silence = Duration::from_nanos(
         raft.tick_nanos
             .saturating_mul(raft.election_ticks.1)
-            .saturating_mul(10),
+            .saturating_mul(u64::from(ASKS_AFTER)),
     );
     let quiet = Arc::new(Mutex::new(QuietRanges::new(silence)));
     // Set while the `snapshot` task makes an install, which it answers nothing during.

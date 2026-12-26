@@ -22,6 +22,8 @@
 //! checks of its shape, and each shape prints what the two had to judge ([`Judged`]).
 // D-166
 
+use std::time::Duration;
+
 use ananke_env::sim::TraceRecord;
 use ananke_env::{CollectionRefusal, RebalancePhase, StartOver, TraceEvent};
 use ananke_raft::client::Reply;
@@ -1975,4 +1977,76 @@ fn a_leader_whose_clock_all_but_stands_still_tells_no_voter_that_it_is_out() {
             leads_without_a_committed_entry(report, led.ok_or("node 4 never led")?)
         },
     );
+}
+
+/// An old replica stands over the span of a new range's replica, and its node learns that its
+/// range dropped it by asking. It asks as soon as it has refused the new one, and again where the
+/// answer is lost.
+///
+/// **The bound** is on the time from the first refusal to the new replica. The question goes out at
+/// the next tick, and its proof took 69 ms at most. Then the new range's next stream has to come:
+/// its leader begins one a minimum election timeout after the refused one ended. Where the first
+/// answer is lost, the node asks again at the first refusal two timeouts later. On 1,000 seeds an
+/// arm that took 546 ms at most, and 1,052 ms with the answer lost. The bounds are 1 s and 2 s.
+///
+/// **Where the new range needs the node for its majority**, a refused stream costs it more. Its
+/// leader hears no majority, gives up its office, and the next one begins the stream anew (#410).
+/// That took 879 ms at most, and 1,646 ms with the answer lost. The bounds are 1.3 s and 2.5 s. On
+/// the slowest seed, 300, the leaders of five terms each began a stream, and the node took the
+/// fifth. It had also asked 23 ms before the cut ended, so the first refusal did not ask.
+///
+/// The node that waits (`ReplicaInTheWayWaits`) has only the question of every ten timeouts. It
+/// missed the four bounds on 504, 992, 402 and 796 of the 1,000 seeds. The test asks for one seed in
+/// four, and for one in two where the answer is lost.
+// D-255
+#[test]
+fn an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once() {
+    for (needed, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+        let shape = Shape::InTheWay { needed, lost };
+        let within = Duration::from_millis(match (needed, lost) {
+            (false, false) => 1_000,
+            (true, false) => 1_300,
+            (false, true) => 2_000,
+            (true, true) => 2_500,
+        });
+        for waits in [false, true] {
+            let variants = match waits {
+                false => RangeVariants::correct(),
+                true => RangeVariants::of(&[RangeVariant::ReplicaInTheWayWaits]),
+            };
+            let runs = swept(shape, variants, |report| {
+                report.built()?;
+                report.check()?;
+                match report.in_the_way()? {
+                    Some(run) if !waits && run.made > within => Err(format!(
+                        "the new replica came {:?} after the first refusal, and not within \
+                         {within:?}: {run:?}",
+                        run.made
+                    )),
+                    run => Ok(run),
+                }
+            });
+            let met: Vec<_> = runs.iter().flatten().collect();
+            let late = met.iter().filter(|run| run.made > within).count();
+            let one_in = if lost { 2 } else { 4 };
+            assert!(
+                !waits || late * one_in >= runs.len(),
+                "{}: the node that waits missed {within:?} on {late} of {} seeds, and not on one \
+                 in {one_in}",
+                shape.name(),
+                runs.len()
+            );
+            println!(
+                "{}, {}: {} of {} seeds refused, {late} past {within:?}; to the new replica {} ms; \
+                 questions {}; from the one that counted to its proof {} ms",
+                shape.name(),
+                if waits { "waits" } else { "correct" },
+                met.len(),
+                runs.len(),
+                spread_of(met.iter().map(|run| run.made.as_millis())),
+                spread_of(met.iter().map(|run| run.questions as u128)),
+                spread_of(met.iter().map(|run| run.answered.as_millis())),
+            );
+        }
+    }
 }
