@@ -651,6 +651,7 @@ pub fn node_server_config(
         // PROPOSED(D-108): `AnyFreshNodeBootstraps` is the one range-layer variant this
         // scenario runs.
         range_variants: range,
+        rebalance: None,
     }
 }
 
