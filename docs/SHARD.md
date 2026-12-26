@@ -285,9 +285,10 @@ with the original's (§9), and the leader keeps its record of the original (Q10)
 send to another server is open, the client sends nothing more, waits out the write's
 deadline for its outcome from any server, and abandons it as pending if none comes. To go
 on at the other half under the old number would write twice as well, since that range has
-no record of what this one did. What is left open is a proposer that has lost its record,
-by a restart or because the record was full. It refuses a copy of a write that took
-effect, and the client writes again (issue #21).
+no record of what this one did. What is left open is a proposer that has lost its record:
+by a restart, because the record was full, or because the node has given up 64 other
+ranges since. It refuses a copy of a write that took effect, and the client writes again
+(issue #21).
 
 A refusal from a node with no replica of the range is likewise definite for that delivery
 alone. At each such refusal, and nowhere else, the client asks whether the write goes on
