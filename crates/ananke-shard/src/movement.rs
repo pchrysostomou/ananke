@@ -10,7 +10,7 @@ use ananke_env::{
     Clock, Either, Environment, Instant, Network, RebalancePhase, Socket, TraceEvent, race,
 };
 use ananke_raft::ServerId;
-use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::apply::{Command, Outcome, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request};
 use bytes::Bytes;
 
@@ -19,7 +19,7 @@ use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::NodeRecord;
-use crate::system::ROOT_RANGE;
+use crate::system::{META_RANGE, ROOT_RANGE};
 
 /// How long the operators of the directed runs let a move go on. At their first look after it that
 /// still finds the old voters they say that it came to nothing. SHARD.md §8's bound on a move is
@@ -60,6 +60,10 @@ pub enum MoveStart {
 pub struct MoveAttempt {
     range: RangeId,
     generation: u64,
+    /// The first key of the range's span, for a lookup of meta. The range holds it for as long as
+    /// it lives, since a split takes the right end away.
+    // D-NNN: an operator that hears no leader reads the descriptor again.
+    key: Bytes,
     from: ServerId,
     to: ServerId,
     voters: Vec<ServerId>,
@@ -205,6 +209,57 @@ impl<E: Environment> MoveDriver<E> {
         Ok(None)
     }
 
+    /// Registers `id` at `address` in range 0 (SHARD.md §2, Q8), which a move onto a node outside
+    /// the bootstrap needs: the leader puts the address from there into the configuration that
+    /// takes the node in. Says whether range 0 answered with that very record. No answer leaves it
+    /// open, and to ask again does no harm.
+    ///
+    /// # Errors
+    ///
+    /// A socket error, a malformed record, or an exhausted request sequence.
+    // D-239
+    pub async fn register_node(&mut self, id: ServerId, address: SocketAddr) -> io::Result<bool> {
+        let roots = self.roots.values().copied().collect();
+        let command = Command::AddNode {
+            node: id.0,
+            address: Bytes::from(address.to_string()),
+        };
+        let Some((_, Some(value))) = self
+            .read(&roots, ROOT_RANGE, FIRST_GENERATION, command)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let held = NodeRecord::decode(&value)?;
+        Ok(held.address == address && !held.draining)
+    }
+
+    /// The descriptor that the meta range has of the range which holds `key`, a key as a client
+    /// writes it. Meta can lag, so [`begin`](Self::begin) asks the range's leader whether it still
+    /// holds. `None` where nobody answered, or where the answer's span does not have the key.
+    ///
+    /// # Errors
+    ///
+    /// A socket error, a malformed descriptor, or an exhausted request sequence.
+    // D-239
+    pub async fn range_for_key(&mut self, key: Bytes) -> io::Result<Option<RangeDescriptor>> {
+        let roots = self.roots.values().copied().collect();
+        let encoded = user_key(&key);
+        let Some((_, Some(value))) = self
+            .read(
+                &roots,
+                META_RANGE,
+                FIRST_GENERATION,
+                Command::Lookup { key },
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let descriptor = RangeDescriptor::decode(value)?;
+        Ok(descriptor.contains(&encoded).then_some(descriptor))
+    }
+
     async fn lookup(&mut self, id: ServerId) -> io::Result<Option<NodeRecord>> {
         let roots = self.roots.values().copied().collect();
         let reply = self
@@ -221,6 +276,15 @@ impl<E: Environment> MoveDriver<E> {
             .transpose()
     }
 
+    /// Where server `id` is: the operator knows the root voters, and the root registered the
+    /// others.
+    async fn address(&mut self, id: ServerId) -> io::Result<Option<SocketAddr>> {
+        if let Some(addr) = self.roots.get(&id) {
+            return Ok(Some(*addr));
+        }
+        Ok(self.lookup(id).await?.map(|record| record.address))
+    }
+
     async fn descriptor(
         &mut self,
         targets: &BTreeSet<SocketAddr>,
@@ -235,6 +299,34 @@ impl<E: Environment> MoveDriver<E> {
         };
         let observed = RangeDescriptor::decode(value)?;
         Ok((observed.range == range).then_some((sender, observed)))
+    }
+
+    /// The descriptor of the attempt's range as meta has it now. From here on the attempt asks the
+    /// voters that it names too, beside those that it asked before. `None` if meta did not answer.
+    // D-NNN: an operator that hears no leader reads the descriptor again.
+    async fn located_again(
+        &mut self,
+        attempt: &mut MoveAttempt,
+    ) -> io::Result<Option<RangeDescriptor>> {
+        // Meta is a system range, so its voters are the root's.
+        let meta = self.roots.values().copied().collect();
+        let key = attempt.key.clone();
+        let found = self
+            .read(&meta, META_RANGE, FIRST_GENERATION, Command::Lookup { key })
+            .await?;
+        let Some((_, Some(value))) = found else {
+            return Ok(None);
+        };
+        let now = RangeDescriptor::decode(value)?;
+        if now.range != attempt.range {
+            return Ok(None);
+        }
+        for id in &now.voters {
+            if let Some(addr) = self.address(*id).await? {
+                attempt.endpoints.insert(addr);
+            }
+        }
+        Ok(Some(now))
     }
 
     /// Check the descriptor supplied by meta against the range leader and the
@@ -259,6 +351,9 @@ impl<E: Environment> MoveDriver<E> {
         };
         let range = initial.range;
         let generation = initial.generation;
+        let Some(key) = user_key_of(&initial.start).map(Bytes::copy_from_slice) else {
+            return Ok(MoveStart::Ineligible);
+        };
         let Some(target) = self.lookup(to).await? else {
             return Ok(MoveStart::Unavailable);
         };
@@ -278,13 +373,10 @@ impl<E: Environment> MoveDriver<E> {
         };
         let mut endpoints = BTreeSet::new();
         for id in &initial.voters {
-            if let Some(addr) = self.roots.get(id) {
-                endpoints.insert(*addr);
-            } else if let Some(record) = self.lookup(*id).await? {
-                endpoints.insert(record.address);
-            } else {
+            let Some(addr) = self.address(*id).await? else {
                 return Ok(MoveStart::Unavailable);
-            }
+            };
+            endpoints.insert(addr);
         }
         let Some((leader, descriptor)) = self.descriptor(&endpoints, range, generation).await?
         else {
@@ -323,6 +415,7 @@ impl<E: Environment> MoveDriver<E> {
         let mut attempt = MoveAttempt {
             range,
             generation,
+            key,
             from,
             to,
             voters,
@@ -338,18 +431,44 @@ impl<E: Environment> MoveDriver<E> {
     /// Observe completion from the moved range's leader. An accepted request
     /// alone supplies no evidence. An unanswered read can be retried after a heal.
     ///
+    /// The range can have other voters by now than when the move began, since an earlier move that
+    /// the operator gave up can complete after all. Its leader is then one that the operator does
+    /// not know. So an operator that hears no leader within its patience reads the descriptor again
+    /// from meta, and asks the voters that it names too. If no leader answers then either, meta's
+    /// word is enough to say that the move came to nothing: a range that is past the generation of
+    /// the move, with other voters than the move was for, takes no such request any more; one that
+    /// it took before can still complete.
+    ///
     /// # Errors
     ///
     /// A socket error, malformed descriptor, or exhausted request sequence.
     pub async fn poll(&mut self, attempt: &mut MoveAttempt) -> io::Result<RebalancePhase> {
-        if attempt.phase == RebalancePhase::Began
-            && let Some((leader, observed)) = self
-                .descriptor(&attempt.endpoints, attempt.range, attempt.generation)
-                .await?
+        if attempt.phase != RebalancePhase::Began {
+            return Ok(attempt.phase);
+        }
+        let (range, generation) = (attempt.range, attempt.generation);
+        let mut heard = self
+            .descriptor(&attempt.endpoints, range, generation)
+            .await?;
+        let mut left_behind = false;
+        // D-NNN: an operator that hears no leader reads the descriptor again.
+        if heard.is_none()
+            && self.env.clock().now() >= attempt.deadline
+            && let Some(now) = self.located_again(attempt).await?
         {
+            left_behind = now.generation > generation
+                && now.voters != attempt.voters
+                && !attempt.awaiting_add;
+            heard = self
+                .descriptor(&attempt.endpoints, range, generation)
+                .await?;
+        }
+        if let Some((leader, observed)) = heard {
             if observed.generation > attempt.generation && observed.voters == attempt.voters {
                 attempt.record(&self.env, RebalancePhase::Done);
-            } else if attempt.awaiting_add
+                return Ok(attempt.phase);
+            }
+            if attempt.awaiting_add
                 && observed.generation == attempt.generation + 1
                 && observed
                     .voters
@@ -366,13 +485,16 @@ impl<E: Environment> MoveDriver<E> {
                 )
                 .await?;
                 attempt.awaiting_add = false;
-            } else if observed.generation >= attempt.generation
-                && self.env.clock().now() >= attempt.deadline
-                && !self.variants.contains(RangeVariant::MoveNeverRetried)
-            {
-                // D-234: the variant waits on, and says nothing.
-                attempt.record(&self.env, RebalancePhase::Abandoned);
+                return Ok(attempt.phase);
             }
+            left_behind = observed.generation >= attempt.generation;
+        }
+        // D-234: the variant waits on, and says nothing.
+        if left_behind
+            && self.env.clock().now() >= attempt.deadline
+            && !self.variants.contains(RangeVariant::MoveNeverRetried)
+        {
+            attempt.record(&self.env, RebalancePhase::Abandoned);
         }
         Ok(attempt.phase)
     }
