@@ -1000,6 +1000,12 @@ pub struct OneOwnerPerKey {
     /// Every restatement closed so far, in order.
     // D-218
     closed: Vec<Restatement>,
+    /// How far each of them stated each range at most: (range, that index, place in `closed`).
+    // D-NNN
+    stated_to: Set<(u64, u64, usize)>,
+    /// The ranges that each of them owed and did not hold: (range, place in `closed`).
+    // D-NNN
+    lost_in: Set<(u64, usize)>,
     /// The highest generation at which each node is known to have left each range, by (node,
     /// range): what its collections say that it keeps, and what its starts find.
     // D-211
@@ -1268,10 +1274,14 @@ impl OneOwnerPerKey {
         self.splits
             .insert((parent, index), (right, voters.to_vec()));
         self.makers.insert((right, parent, index));
-        let answers = self
-            .closed
-            .iter()
-            .map(|closed| closed.ask(self, parent, index, right, voters))
+        // D-NNN: any other says nothing of this split. It had not stated the parent past it, and
+        // had not lost the right half.
+        let past = (parent, index, 0)..=(parent, u64::MAX, usize::MAX);
+        let past = self.stated_to.range(past).map(|(.., place)| *place);
+        let lost = self.lost_in.range((right, 0)..=(right, usize::MAX));
+        let places: Set<usize> = past.chain(lost.map(|(_, place)| *place)).collect();
+        let answers = (places.iter())
+            .map(|place| self.closed[*place].ask(self, parent, index, right, voters))
             .collect();
         self.answered(answers);
         // PROPOSED(D-141): a node whose P an install put at or past the split is an
@@ -1346,6 +1356,15 @@ impl OneOwnerPerKey {
             })
             .collect();
         self.answered(answers);
+        // D-NNN
+        let place = self.closed.len();
+        for (range, statements) in &closed.stated {
+            let furthest = statements.iter().map(|statement| statement.at).max();
+            self.stated_to
+                .extend(furthest.map(|at| (*range, at, place)));
+        }
+        let lost = closed.lost.iter().map(|range| (*range, place));
+        self.lost_in.extend(lost);
         self.closed.push(closed);
     }
 
@@ -3874,9 +3893,14 @@ impl Tiling {
             return;
         }
         let mut waiting = std::mem::take(&mut self.waiting);
+        // D-NNN: a gap is asked of the spans that it meets.
+        let apart = self.overlaps.is_empty();
         let mut overlaps = std::mem::take(&mut self.overlaps);
-        let spans = self.spans();
         waiting.retain(|gap| {
+            let met = self.placed.may_overlap(&gap.start, &gap.end, apart);
+            let met = met.iter().filter_map(|range| self.placed.of.get(range));
+            let mut spans: Vec<_> = met.map(|(start, end)| (start, end)).collect();
+            spans.sort();
             let landed = (gap.stated.iter())
                 .filter(|(range, statement)| descriptors.landed(*range, statement));
             let landed = in_order(landed.map(|(_, statement)| &statement.held));

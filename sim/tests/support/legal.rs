@@ -62,6 +62,8 @@ pub fn kind(event: &TraceEvent) -> String {
 pub struct Run {
     ranges: u64,
     entries: u64,
+    /// How often node 3 starts again before any range has a leader.
+    starts: u64,
     records: Vec<(Option<u64>, TraceEvent)>,
 }
 
@@ -70,8 +72,15 @@ impl Run {
         Self {
             ranges,
             entries,
+            starts: 0,
             records: Vec::new(),
         }
+    }
+
+    /// The same run, in which node 3 crashes and starts again `starts` times before any range has
+    /// a leader.
+    pub fn starting(self, starts: u64) -> Self {
+        Self { starts, ..self }
     }
 
     /// The records said so far, for a run that a test writes by hand.
@@ -155,7 +164,12 @@ impl Run {
 
     /// The descriptor of `range` since the splits, as `node` has it applied at `index`.
     fn described(&mut self, node: u64, range: u64, index: u64) {
-        let (start, end) = Self::span(range, true);
+        self.described_as(node, range, index, true);
+    }
+
+    /// The same, or the first descriptor of `range`.
+    fn described_as(&mut self, node: u64, range: u64, index: u64, split: bool) {
+        let (start, end) = Self::span(range, split);
         self.say(
             node,
             TraceEvent::RangeDescriptor {
@@ -164,7 +178,7 @@ impl Run {
                 applied: index,
                 start,
                 end,
-                generation: 2,
+                generation: if split { 2 } else { 1 },
                 voters: NODES.to_vec(),
                 state: RangeState::Live,
             },
@@ -402,6 +416,15 @@ impl Run {
                 self.created(node, range, 1, (0, 0));
             }
             self.restated(node, 1, ranges.clone());
+        }
+        for run in (0..self.starts).map(|start| start + 3) {
+            let node = NodeId::new(3);
+            self.say(3, TraceEvent::NodeCrashed { node });
+            for &range in &ranges {
+                self.recovered(3, range, run * 1_000_000_000 + range * 10 + 3, (0, 0));
+                self.described_as(3, range, 0, false);
+            }
+            self.restated(3, run, ranges.clone());
         }
         for &range in &ranges {
             let [leader, voter, _] = Self::cast(range);

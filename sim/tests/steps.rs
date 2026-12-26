@@ -891,6 +891,36 @@ fn recorded(records: Vec<(Option<u64>, TraceEvent)>) -> Vec<TraceRecord> {
     records.into_iter().map(record).collect()
 }
 
+/// How many ranges the runs have whose records' costs are compared.
+const RANGES: [u64; 3] = [10, 100, 1000];
+
+/// Every kind of record that costs something else in the later runs than in the first, in words,
+/// with how much `larger` each run is than the first. A kind that is `about` all ranges of a node
+/// may cost as much more as the run is larger, and nothing beyond that.
+fn what_grows(
+    costs: &[BTreeMap<String, (u64, u64)>],
+    larger: [u64; 3],
+    about: &[&str],
+) -> Vec<String> {
+    let mut grown = Vec::new();
+    for (many, times) in costs.iter().zip(larger).skip(1) {
+        assert!(many.keys().eq(costs[0].keys()), "the same kinds of record");
+        for (kind, (few, _)) in &costs[0] {
+            let most = many[kind].0;
+            let same = match about.contains(&kind.as_str()) {
+                true => most <= few * times,
+                false => most == *few,
+            };
+            if !same {
+                grown.push(format!(
+                    "{kind}: {few} steps, and {most} where {times} times as large"
+                ));
+            }
+        }
+    }
+    grown
+}
+
 /// The kinds of record whose cost grows with what they say, and not with the run: a crash and a
 /// refusal speak of every replica of a node.
 const ABOUT_A_NODE: [&str; 2] = ["NodeCrashed", "RaftRefused"];
@@ -913,7 +943,7 @@ fn a_record_of_a_move_costs_the_raft_checks_the_same_at_a_thousand_ranges_as_at_
 
 fn the_raft_checks_cost_the_same(run: Written) {
     let mut now = Vec::new();
-    for ranges in [10, 100, 1000] {
+    for ranges in RANGES {
         let records = run(legal::Run::new(ranges, 8));
         let mut checker = Checker::for_membership(3, 10);
         now.push(cost_of_raft(&records, |record| checker.push(record)));
@@ -928,14 +958,8 @@ fn the_raft_checks_cost_the_same(run: Written) {
             );
         }
     }
-    for (kind, few) in &now[0] {
-        if ABOUT_A_NODE.contains(&kind.as_str()) {
-            continue;
-        }
-        for (ranges, many) in [(100, &now[1]), (1000, &now[2])] {
-            assert_eq!(many[kind].0, few.0, "{kind} at {ranges} ranges and at 10");
-        }
-    }
+    let grown = what_grows(&now, RANGES.map(|ranges| ranges / RANGES[0]), &ABOUT_A_NODE);
+    assert!(grown.is_empty(), "{grown:#?}");
 }
 
 /// The kinds of record at which a check of the range layer goes over what a node holds: a start
@@ -956,7 +980,7 @@ fn a_record_of_a_move_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at
 
 fn the_range_checks_cost_the_same(run: Written) {
     let mut now = Vec::new();
-    for ranges in [10, 100, 1000] {
+    for ranges in RANGES {
         let records = recorded(run(legal::Run::new(ranges, 8)));
         let mut checker = range_checks::Checker::new(true);
         now.push(cost(
@@ -983,14 +1007,40 @@ fn the_range_checks_cost_the_same(run: Written) {
             );
         }
     }
-    for (kind, few) in &now[0] {
-        if ABOUT_ITS_RANGES.contains(&kind.as_str()) {
-            continue;
-        }
-        for (ranges, many) in [(100, &now[1]), (1000, &now[2])] {
-            assert_eq!(many[kind].0, few.0, "{kind} at {ranges} ranges and at 10");
+    let grown = what_grows(
+        &now,
+        RANGES.map(|ranges| ranges / RANGES[0]),
+        &ABOUT_ITS_RANGES,
+    );
+    assert!(grown.is_empty(), "{grown:#?}");
+}
+
+/// What a start of a node costs the records behind it: nothing. A split is asked of the starts
+/// before it that said something of it, and of no other.
+#[test]
+fn a_record_costs_the_checks_the_same_after_a_thousand_starts_as_after_none() {
+    let (mut of_ranges, mut of_raft) = (Vec::new(), Vec::new());
+    for starts in [1, 100, 1000] {
+        let written = legal::Run::new(10, 8).starting(starts).records();
+        let mut checker = Checker::for_membership(3, 10);
+        of_raft.push(cost_of_raft(&written, |record| checker.push(record)));
+        assert_eq!(checker.verdict(), Ok(()), "{starts} starts");
+        let mut checker = range_checks::Checker::new(true);
+        let push = |record: &TraceRecord| {
+            checker.push(record);
+        };
+        of_ranges.push(cost(&recorded(written), |record| &record.event, push));
+        assert_eq!(checker.ended(), Ok(()), "{starts} starts");
+        for (layer, costs) in [("raft", &of_raft), ("range", &of_ranges)] {
+            for (kind, (most, mean)) in &costs[costs.len() - 1] {
+                eprintln!(
+                    "steps: {layer} layer, {starts} starts, {kind}: at most {most}, on average {mean}"
+                );
+            }
         }
     }
+    let grown = [of_raft, of_ranges].map(|costs| what_grows(&costs, [1, 1, 1], &[]));
+    assert!(grown.concat().is_empty(), "{grown:#?}");
 }
 
 /// A commit, an append and a cut cost the same steps in a group with a log of a thousand
