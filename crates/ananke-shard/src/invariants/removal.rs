@@ -8,8 +8,11 @@
 //! from its `RaftChangeAccepted` to the leader's next `RaftConfig` or `RaftTerm` of the range.
 //! A `RaftConfig` puts in force the joint entry the change became, or the configuration that
 //! ends it, and speaks for itself from there. A `RaftTerm` is a role taken or left, which
-//! clears a change in flight and states no configuration. Nothing else ends a change: a leader
-//! that comes to give one up must trace that it did. A replica's creation and its removal begin
+//! clears a change in flight and states no configuration. A leader that gives a change up
+//! traces that it did (`RaftChangeGivenUp`, D-245), and that ends it too, if it is the change
+//! that the leader has open: to give up another one is a violation. From there only the
+//! configuration in force is asked. A joint entry that the leader still brings in for the
+//! change is check 13's to name. Nothing else ends a change. A replica's creation and its removal begin
 //! its records afresh, and until its first `RaftConfig` the creation's voters are its
 //! configuration: a split's right half traces no other.
 //!
@@ -41,11 +44,11 @@
 //! one that can see what that does ([`super::ReaddWindow`]).
 // D-166
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included};
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{RangeRemovedCause, TraceEvent};
+use ananke_raft::steps::{Map, Set};
 
 use super::Descriptors;
 
@@ -60,9 +63,9 @@ const READS_OF_A_RUN: u64 = 1 << 32;
 #[derive(Clone, Debug, Default)]
 struct Names {
     /// The voters of its configuration in force, of both sides while it is joint.
-    in_force: BTreeSet<u64>,
+    in_force: Set<u64>,
     /// The voters of every change it accepted, as a leader, that is still open.
-    open: BTreeSet<u64>,
+    open: Set<u64>,
 }
 
 impl Names {
@@ -70,7 +73,7 @@ impl Names {
     fn of<'a>(voters: impl IntoIterator<Item = &'a u64>) -> Self {
         Self {
             in_force: voters.into_iter().copied().collect(),
-            open: BTreeSet::new(),
+            open: Set::new(),
         }
     }
 }
@@ -78,17 +81,17 @@ impl Names {
 /// Check 14's fold: this module's documentation says what it holds.
 #[derive(Clone, Debug, Default)]
 pub(super) struct RemovalEvidence {
-    names: BTreeMap<Replica, Names>,
+    names: Map<Replica, Names>,
     /// The generation of each replica's own descriptor, as its node last stated it, where that
     /// descriptor leaves the node out.
-    own: BTreeMap<Replica, u64>,
+    own: Map<Replica, u64>,
     /// The run each node last stated.
-    runs: BTreeMap<u64, u64>,
+    runs: Map<u64, u64>,
     /// The latest generation at which each node was answered that its range leaves it out, in
     /// its present run and about the replica it holds now.
-    answered: BTreeMap<Replica, u64>,
+    answered: Map<Replica, u64>,
     /// The right range of the merge that is each node's last record, where it is one.
-    merged_right: BTreeMap<u64, u64>,
+    merged_right: Map<u64, u64>,
     violation: Option<String>,
 }
 
@@ -127,6 +130,21 @@ impl RemovalEvidence {
                 if let Some(node) = node {
                     let names = self.names.entry((node, *range)).or_default();
                     names.open.extend(voters);
+                }
+            }
+            // D-245: a change whose new server is silent is given up.
+            TraceEvent::RaftChangeGivenUp { range, voters, .. } => {
+                if let Some(node) = node {
+                    let names = self.names.entry((node, *range)).or_default();
+                    let open = std::mem::take(&mut names.open);
+                    if !voters.iter().all(|voter| open.contains(voter)) {
+                        self.violation.get_or_insert_with(|| {
+                            format!(
+                                "removal proof: node {node} gave up a change of range {range} to \
+                                 {voters:?} that it had not open"
+                            )
+                        });
+                    }
                 }
             }
             TraceEvent::RangeCreated {
