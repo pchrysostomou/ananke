@@ -12950,6 +12950,10 @@ pub(crate) fn advance_with(
 
 #[cfg(test)]
 mod tests {
+    //! The checks' reasoning on records written by hand: each shape a removal can
+    //! take, and the "every" in D-050's excuse.
+
+    use super::*;
     #[allow(clippy::all, clippy::pedantic, missing_docs, dead_code)]
     mod last4 {
     use super::*;
@@ -13174,10 +13178,6 @@ mod tests {
         }
     }
     }
-    //! The checks' reasoning on records written by hand: each shape a removal can
-    //! take, and the "every" in D-050's excuse.
-
-    use super::*;
     use ananke_env::Decision;
     use ananke_raft::core::Variant;
     use ananke_raft::node::SINGLE_GROUP;
