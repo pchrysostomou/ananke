@@ -3527,10 +3527,7 @@ impl Raft {
     /// Takes the word that the entry `index` of `term` is committed ([`Input::Committed`]).
     // D-NNN
     fn on_committed(&mut self, index: Index, term: Term) {
-        if self.role == Role::Leader
-            || index <= self.commit
-            || self.term_at(index) != Some(term)
-        {
+        if self.role == Role::Leader || index <= self.commit || self.term_at(index) != Some(term) {
             return;
         }
         self.commit = index;
