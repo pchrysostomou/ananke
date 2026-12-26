@@ -454,23 +454,25 @@ fn shows_at_night(setting: Setting, rule: Rule, harm: Harm) {
     }
 }
 
-/// Without `rules` there is an order that ends in `harm`.
-fn finds(setting: Setting, rules: Rules, harm: Harm) {
+/// Under `rules`, which leave out what `without` names, there is an order that ends in `harm`.
+fn finds(without: &str, setting: Setting, rules: Rules, harm: Harm) {
     let name = format!("{} ({})", setting.name, setting.start.left);
     let run = Model { rules, setting }.run(Some(harm));
-    println!("{name}, {harm:?}: {} states, {:?}", run.states, run.found);
+    println!(
+        "without {without}: {name}, {harm:?}: {} states, {:?}",
+        run.states, run.found
+    );
     assert!(run.found.is_some(), "{name}: no {harm:?}");
 }
 
 /// Without `rule` there is an order that ends in `harm`.
 fn shows(setting: Setting, rule: Rule, harm: Harm) {
-    print!("without {rule:?}: ");
-    finds(setting, Rules::without(rule), harm);
+    finds(&format!("{rule:?}"), setting, Rules::without(rule), harm);
 }
 
 #[test]
 fn one_merge_l_loses_its_leader() {
-    holds(one_merge([1, 0, 1, 0, 0]), Rules::ALL, (0, 1002));
+    holds(one_merge([1, 0, 1, 0, 0]), Rules::ALL, (3_878, 142));
 }
 
 #[test]
@@ -478,13 +480,13 @@ fn one_merge_l_loses_its_leader_without_the_gate() {
     holds(
         one_merge([1, 0, 1, 0, 0]),
         Rules::without(Rule::Gate),
-        (0, 1003),
+        (7_969, 270),
     );
 }
 
 #[test]
 fn one_merge_r_loses_its_leader() {
-    holds(one_merge([0, 1, 1, 0, 0]), Rules::ALL, (0, 1004));
+    holds(one_merge([0, 1, 1, 0, 0]), Rules::ALL, (4_475, 138));
 }
 
 #[test]
@@ -492,13 +494,13 @@ fn one_merge_r_loses_its_leader_without_the_gate() {
     holds(
         one_merge([0, 1, 1, 0, 0]),
         Rules::without(Rule::Gate),
-        (0, 1005),
+        (4_754, 150),
     );
 }
 
 #[test]
 fn one_merge_both_lose_their_leaders() {
-    holds(one_merge([1, 1, 0, 0, 0]), Rules::ALL, (0, 1006));
+    holds(one_merge([1, 1, 0, 0, 0]), Rules::ALL, (4_747, 610));
 }
 
 #[test]
@@ -506,33 +508,33 @@ fn one_merge_both_lose_their_leaders_without_the_gate() {
     holds(
         one_merge([1, 1, 0, 0, 0]),
         Rules::without(Rule::Gate),
-        (0, 1007),
+        (8_709, 1_017),
     );
 }
 
 #[test]
 fn one_merge_and_a_copy() {
-    holds(one_merge([1, 0, 0, 1, 0]), Rules::ALL, (0, 1008));
+    holds(one_merge([1, 0, 0, 1, 0]), Rules::ALL, (4_205, 551));
     holds(
         one_merge([1, 0, 0, 1, 0]),
         Rules::without(Rule::Gate),
-        (0, 1009),
+        (11_002, 1_345),
     );
 }
 
 #[test]
 fn one_merge_and_a_split() {
-    holds(one_merge([1, 0, 0, 0, 1]), Rules::ALL, (0, 1010));
+    holds(one_merge([1, 0, 0, 0, 1]), Rules::ALL, (7_154, 357));
     holds(
         one_merge([1, 0, 0, 0, 1]),
         Rules::without(Rule::Gate),
-        (0, 1011),
+        (11_530, 604),
     );
 }
 
 #[test]
 fn one_merge_copies_and_a_split() {
-    holds_at_night(one_merge([1, 0, 0, 1, 1]), Rules::ALL, (0, 1012));
+    holds_at_night(one_merge([1, 0, 0, 1, 1]), Rules::ALL, (76_691, 2_873));
 }
 
 #[test]
@@ -540,38 +542,38 @@ fn one_merge_copies_and_a_split_without_the_gate() {
     holds_at_night(
         one_merge([1, 0, 0, 1, 1]),
         Rules::without(Rule::Gate),
-        (0, 1013),
+        (149_228, 6_370),
     );
 }
 
 #[test]
 fn a_change_of_voters_is_right() {
-    holds(voters_change(false), Rules::ALL, (0, 1014));
+    holds(voters_change(false), Rules::ALL, (1_812, 70));
 }
 
 #[test]
 fn a_change_of_voters_with_forks_is_right() {
-    holds_at_night(voters_change(true), Rules::ALL, (0, 1015));
+    holds_at_night(voters_change(true), Rules::ALL, (152_485, 4_124));
 }
 
 #[test]
 fn a_node_left_behind_is_right() {
-    holds_at_night(left_behind(0, 1), Rules::ALL, (0, 1016));
+    holds_at_night(left_behind(0, 1), Rules::ALL, (160_743, 234));
 }
 
 #[test]
 fn a_node_left_behind_that_lost_its_store_is_right() {
-    holds_at_night(left_behind(1, 1), Rules::ALL, (0, 1017));
+    holds_at_night(left_behind(1, 1), Rules::ALL, (230_893, 471));
 }
 
 #[test]
 fn three_ranges_is_right() {
-    holds_at_night(records(), Rules::ALL, (0, 1018));
+    holds_at_night(records(), Rules::ALL, (407_084, 7_875));
 }
 
 #[test]
 fn a_split_after_the_merge_is_right() {
-    holds(split_after_it(), Rules::ALL, (0, 1019));
+    holds(split_after_it(), Rules::ALL, (1_294, 28));
 }
 
 #[test]
@@ -682,7 +684,7 @@ fn a_collector_takes_the_r_that_its_own_l_still_needs() {
 
 #[test]
 fn a_node_that_dies_after_the_merge_is_right() {
-    holds(a_node_dies_after_it(), Rules::ALL, (0, 1020));
+    holds(a_node_dies_after_it(), Rules::ALL, (34_818, 322));
 }
 
 /// D-225 asks whether a merge brings D-214's case back, a split that finds its right half on the node. L's
@@ -690,8 +692,8 @@ fn a_node_that_dies_after_the_merge_is_right() {
 /// `m` is what stops L there.
 #[test]
 fn a_node_that_lost_its_store_takes_no_merge_without_r() {
-    holds(both_come_back_from_below(1, 1), Rules::ALL, (0, 1021));
-    holds_at_night(both_come_back_from_below(1, 2), Rules::ALL, (0, 1022));
+    holds(both_come_back_from_below(1, 1), Rules::ALL, (8_627, 93));
+    holds_at_night(both_come_back_from_below(1, 2), Rules::ALL, (10_701, 121));
     let rule = Rule::EveryRightApplied;
     shows(both_come_back_from_below(1, 1), rule, Harm::TwoOnOneNode);
     shows(both_come_back_from_below(1, 1), rule, Harm::SplitFindsHalf);
@@ -699,7 +701,7 @@ fn a_node_that_lost_its_store_takes_no_merge_without_r() {
 
 #[test]
 fn an_r_from_below_the_freeze_ends_with_the_snapshot_of_l() {
-    holds(both_come_back_from_below(0, 2), Rules::ALL, (0, 1023));
+    holds(both_come_back_from_below(0, 2), Rules::ALL, (84, 7));
 }
 
 /// A leader of L began to bring node 3 in and lost office. Node 3 has an L from before the merge, and no
@@ -709,7 +711,7 @@ fn a_replica_from_before_the_merge_joins_after_it() {
     let rule = Rule::JoinsPastMerge;
     shows(joins_again(0), rule, Harm::NeedlessStall);
     shows(joins_again(1), rule, Harm::NoLeader);
-    holds(joins_again(1), Rules::ALL, (0, 1024));
+    holds(joins_again(1), Rules::ALL, (314, 25));
 }
 
 /// The same with a node that was a voter of L once and left before the merge.
@@ -719,17 +721,17 @@ fn a_replica_that_left_before_the_merge_joins_after_it() {
     let one = one_that_left_joins_again;
     shows(one(0), rule, Harm::NeedlessStall);
     shows(one(1), rule, Harm::NoLeader);
-    holds(one(1), Rules::ALL, (0, 1025));
+    holds(one(1), Rules::ALL, (18_550, 386));
 }
 
 /// Without the rule on takes the new voter stalls while it catches up, and needs a second snapshot.
 #[test]
 fn a_move_of_l_after_the_merge_is_right() {
-    holds(l_moves_after_the_merge(), Rules::ALL, (0, 1026));
+    holds(l_moves_after_the_merge(), Rules::ALL, (16, 2));
     holds(
         l_moves_after_the_merge(),
         Rules::without(Rule::FreshTake),
-        (0, 1027),
+        (34, 3),
     );
 }
 
@@ -738,9 +740,9 @@ fn an_abort_record_names_l() {
     let none = [0; RANGES];
     let setting = an_heir_with_a_record_of_its_own(none);
     shows(setting, Rule::RecordNamesLeft, Harm::TwoOwners);
-    holds(setting, Rules::ALL, (0, 1028));
+    holds(setting, Rules::ALL, (4_068, 6));
     let more = an_heir_with_a_record_of_its_own([0, 0, 1, 0, 0]);
-    holds_at_night(more, Rules::ALL, (0, 1029));
+    holds_at_night(more, Rules::ALL, (22_832, 24));
 }
 
 #[test]
@@ -751,25 +753,25 @@ fn the_leader_of_r_asks_by_its_own_start_key_too() {
         shows(setting, Rule::AskByOwnStart, Harm::LeftOver);
     }
     let any = &[(L, 3), (L, 4), (L, 5)];
-    holds(a_majority_of_r_is_left(any, none), Rules::ALL, (0, 1030));
+    holds(a_majority_of_r_is_left(any, none), Rules::ALL, (1_314, 10));
     let more = a_majority_of_r_is_left(any, [0, 1, 1, 1, 0]);
-    holds_at_night(more, Rules::ALL, (0, 1031));
+    holds_at_night(more, Rules::ALL, (282_508, 784));
 }
 
 #[test]
 fn an_l_that_the_same_snapshot_ends_needs_no_r() {
     let none = an_heir_moves_onto_the_node([0; RANGES]);
     shows(none, Rule::NeedyEndsToo, Harm::MoveNeverEnds);
-    holds(none, Rules::ALL, (0, 1032));
+    holds(none, Rules::ALL, (816, 12));
     let more = an_heir_moves_onto_the_node([1, 1, 0, 0, 0]);
-    holds_at_night(more, Rules::ALL, (0, 1033));
+    holds_at_night(more, Rules::ALL, (184_279, 1_651));
 }
 
 #[test]
 fn the_record_of_l_goes_with_its_start_key() {
-    holds(the_record_moves(0, 1), Rules::ALL, (0, 1034));
-    holds(the_record_moves(1, 0), Rules::ALL, (0, 1035));
-    holds_at_night(the_record_moves(1, 1), Rules::ALL, (0, 1036));
+    holds(the_record_moves(0, 1), Rules::ALL, (7_953, 136));
+    holds(the_record_moves(1, 0), Rules::ALL, (2_307, 62));
+    holds_at_night(the_record_moves(1, 1), Rules::ALL, (81_657, 368));
 }
 
 #[test]
@@ -791,7 +793,7 @@ fn the_read_of_r_is_linearizable() {
     let rule = Rule::ConfirmedRead;
     let near = a_joint_entry_above_the_freeze();
     shows(near, rule, Harm::GenerationNotAbove);
-    holds(near, Rules::ALL, (0, 1037));
+    holds(near, Rules::ALL, (15_635, 595));
     shows_at_night(voters_change(true), rule, Harm::GenerationNotAbove);
 }
 
@@ -804,7 +806,6 @@ fn a_question_ends_with_the_office_of_rs_leader() {
     let rule = Rule::LooksInOneTerm;
     let near = a_joint_entry_above_the_freeze();
     shows(near, rule, Harm::DifferentVoters);
-    shows(near, rule, Harm::GenerationCaughtUp);
 }
 
 #[test]
@@ -837,14 +838,15 @@ fn a_placeholder_of_l_needs_no_r() {
 #[test]
 fn a_collectors_proof_leaves_its_node_out() {
     let one = Rules::without(Rule::ProofLeavesNodeOut);
-    holds(one_merge([0, 0, 1, 0, 0]), one, (0, 1039));
-    holds(split_after_it(), one, (0, 1040));
-    holds(a_node_dies_after_it(), one, (0, 1041));
-    holds(both_come_back_from_below(1, 1), one, (0, 1042));
+    holds(one_merge([0, 0, 1, 0, 0]), one, (275, 12));
+    holds(split_after_it(), one, (1_294, 28));
+    holds(a_node_dies_after_it(), one, (34_818, 322));
+    holds(both_come_back_from_below(1, 1), one, (8_714, 93));
     let three = Rules::without(Rule::ProofSparesNeeded);
-    holds(one_merge([0, 0, 1, 0, 0]), three, (0, 1038));
+    holds(one_merge([0, 0, 1, 0, 0]), three, (275, 12));
     let two = three.and_without(Rule::ProofLeavesNodeOut);
-    finds(one_merge([0, 0, 1, 0, 0]), two, Harm::NeedlessStall);
+    let both = "both conditions";
+    finds(both, one_merge([0, 0, 1, 0, 0]), two, Harm::NeedlessStall);
 }
 
 #[test]

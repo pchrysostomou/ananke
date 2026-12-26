@@ -762,7 +762,9 @@ impl World {
     ///
     /// - The change that it was catching up for. The core keeps it for one term (`Change` in
     ///   `ananke_raft::core`, D-032), and a later leader starts with none.
-    /// - Its coordinator, which a node drops with the office ([`Coordinator`]).
+    /// - Its coordinator, which a node drops with the office ([`Coordinator`]), and with it the question that
+    ///   this one had on its way. An answer that still came would do no harm: it says what stays true of R
+    ///   for as long as R is frozen, and a later coordinator asks for itself.
     /// - Without [`Rule::AskAgain`], that it has asked: its ticks count from when it took office.
     ///
     /// A [`Question`] that came to it does not go. It stays in the node's memory, and only

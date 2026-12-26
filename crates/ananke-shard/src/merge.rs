@@ -208,7 +208,8 @@ impl Entry {
     }
 }
 
-/// The rules that can be left out, each with the harm that follows. The model shows each of them.
+/// The rules that can be left out, each with the harm that follows. The model shows each harm, but for the
+/// three rules that say so: [`Rule::Gate`], [`Rule::ProofLeavesNodeOut`] and [`Rule::FreshTake`].
 /// The first five are the merge's known-buggy variants (SHARD.md §10). The rest are never left out
 /// by a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,8 +263,9 @@ pub enum Rule {
     /// It asks with R's own start key too. Left out, two replicas of R that L's voters have left
     /// behind go on without an end.
     AskByOwnStart,
-    /// A collector's second proof leaves its node out. Left out, voters of L delete the R that
-    /// they still need, and L can end with no leader.
+    /// A collector's second proof leaves its node out. Left out it does no harm in the model, since
+    /// [`Rule::ProofSparesNeeded`] holds alone. Without both, voters of L delete the R that they still need,
+    /// and L can end with no leader.
     ProofLeavesNodeOut,
     /// The proof covers R's start key at a higher generation than R's. Left out, a voter of a live
     /// range deletes its replica.
@@ -284,7 +286,8 @@ pub enum Rule {
     /// the range out that took it in, as long as that range's leader lives.
     NeedyEndsToo,
     /// L's leader sends no snapshot from below a merge that it has applied. Left out, a node that joins
-    /// L later comes to `m` without R (SHARD.md §6, what the merged range inherits).
+    /// L later comes to `m` without R (SHARD.md §6, what the merged range inherits). That does no harm in the
+    /// model, where [`Rule::JoinsPastMerge`] keeps it from voting: it costs one snapshot more.
     FreshTake,
     /// A server that a change adds counts as caught up only once it has *applied* the last merge that
     /// the leader has applied, or has installed a snapshot from at or above it, and not when it has the
