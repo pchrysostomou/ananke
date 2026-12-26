@@ -46799,6 +46799,14 @@ The run is [51930886555](https://github.com/pchrysostomou/ananke/actions/runs/51
    the node's replicas. A vote looks at that table after it has the hold. So no vote's write lands after the maker's.
 5. The answer leaves after the sync. A node that dies before it has told nobody.
 
+**What shows it.** Two tests of the host put a vote's write in the way of whoever makes the replica. In
+`a_placeholders_vote_is_written_before_its_answer_and_before_a_maker_reads_it` the test makes it. In
+`a_replica_is_made_with_the_vote_that_is_on_its_way_to_the_disk_whoever_makes_it` the node's own makers do, an install into the
+placeholder and `ServerApplier::split`. Each waits, and R starts in the vote's term and with the vote. The second test fails where the
+split's apply lets the promise go before it has read it, and where either maker reads it before it has the hold. For an install, that
+test is all there is: no directed run reaches `ReplicaForgetsPromise` there, because the install's stream brings the leader's term,
+and then a second candidate of that term is refused its pre-vote.
+
 An append from a term before the promise's is refused with the promise's term, as at any server, so its leader steps down. An append
 raises no promise. A pre-vote is granted for a later term, unless the node has heard a leader within a minimum election timeout or has
 not run for that long (D-215).

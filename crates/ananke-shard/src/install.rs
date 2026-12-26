@@ -8031,6 +8031,113 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whoever makes a replica of a range waits for the vote that the node's placeholder of it is
+    /// writing, and makes the replica with that vote (SHARD.md §5, Q22). Both makers are the
+    /// node's own: an install into the placeholder, and a split's apply. Each comes while the write
+    /// has the hold of the range. The placeholder had promised an earlier term before, and that is
+    /// what a maker that reads the promise before it has the hold gives its replica.
+    // D-NNN
+    #[test]
+    fn a_replica_is_made_with_the_vote_that_is_on_its_way_to_the_disk_whoever_makes_it() {
+        use crate::promise::Promise;
+
+        const SPLIT: Index = 9;
+        let promise = |term, vote| Promise {
+            term,
+            vote: Some(ServerId(vote)),
+        };
+        for by_split in [false, true] {
+            let (steps, trace) = on_a_node(move |env| async move {
+                let (mut task, store, _local, _follower) = task_on(&env, R2, &[]).await;
+                for index in 1..SPLIT {
+                    let nothing = ananke_storage::WriteBatch::new();
+                    store.apply(index, nothing).await.expect("an apply");
+                }
+                let steps: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+                let say = |what: String| lock(&steps).push(what);
+                let prefix = KeyPrefix::group(R9.get());
+                let switching = task.switching.clone();
+                switching.promised(R9, promise(3, 2));
+                let hold = switching.try_enter(R9).expect("nobody has R9");
+                env.spawn("vote", {
+                    let (env, steps, prefix) = (env.clone(), steps.clone(), prefix.clone());
+                    let (store, switching) = (store.clone(), switching.clone());
+                    async move {
+                        env.clock().sleep(Duration::from_millis(20)).await;
+                        let mut batch = ananke_storage::WriteBatch::new();
+                        let vote = Some(ServerId(3));
+                        ananke_raft::store::promise_into(&prefix, 5, vote, &mut batch);
+                        store.engine().write(batch, true).await.expect("written");
+                        lock(&steps).push("the vote is written".to_owned());
+                        switching.promised(R9, promise(5, 3));
+                        hold.voted();
+                    }
+                });
+                if by_split {
+                    let wired = (
+                        task.descriptors.clone(),
+                        task.snaps.clone(),
+                        switching.clone(),
+                        NodeVariants::correct(),
+                    );
+                    let by = crate::server::SplitBy {
+                        id: ServerId(1),
+                        range_variants: RangeVariants::correct(),
+                        configured: [(R2, described(R2, "k0", "k9", 1))].into(),
+                        marks: task.marks.clone(),
+                    };
+                    let split = (SPLIT, &b"k5"[..]);
+                    let ranges = (R2, R9);
+                    let took =
+                        crate::server::split_applied_by(&env, &store, wired, by, ranges, split);
+                    assert!(took.await, "the split takes");
+                } else {
+                    let source = PathBuf::from("/n1/staging-r9-s3");
+                    let right = described(R9, "k5", "k9", 2);
+                    checkpoint_of(&env, R9, 40, Some(&right), &source).await;
+                    let install = Install {
+                        range: R9,
+                        from: FOLLOWER,
+                        at: Identity {
+                            term: 2,
+                            last_index: 40,
+                            last_term: 2,
+                            take: TAKE,
+                        },
+                        source,
+                        spans: vec![prefix.span()],
+                        repair_in_switch: true,
+                        reopens_engine: false,
+                        adopted: false,
+                    };
+                    task.install_placeholder(R9, asker(FOLLOWER), install).await;
+                }
+                let (made, _) = store.open_sibling(prefix).await.expect("a store of R9");
+                say(format!("R9 is in {:?}", (made.term(), made.vote())));
+                say(format!(
+                    "the node promises {:?}",
+                    switching.promise(R9).term
+                ));
+                assert!(!switching.holds(R9), "the maker lets R9 go");
+                let steps = lock(&steps).clone();
+                steps
+            });
+            assert_eq!(
+                steps,
+                [
+                    "the vote is written",
+                    "R9 is in (5, Some(ServerId(3)))",
+                    "the node promises 0",
+                ],
+                "by a split: {by_split}"
+            );
+            let made = trace.iter().filter(|record| {
+                matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == R9.get())
+            });
+            assert_eq!(made.count(), 1, "by a split: {by_split}");
+        }
+    }
+
     /// A split, and the collection of a range that the split's right half has split into, come one
     /// after the other (D-167). Node 1 is back from the loss of its store. It got R12, over
     /// `[k7, k9)`, before R2's log reached the split at `k5` that makes R9, and R12's group has
