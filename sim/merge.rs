@@ -42,6 +42,8 @@ const KEYS: u64 = 4;
 const AGAIN: Duration = Duration::from_millis(100);
 /// The most that one entry may take until every replica has applied it.
 const STEP: Duration = Duration::from_secs(5);
+/// Longer than a message's longest way, and so the time in which a copy has reached its server.
+const LANDS: Duration = Duration::from_millis(20);
 /// How often the driver looks at the trace.
 const SLICE: Duration = Duration::from_millis(1);
 
@@ -425,12 +427,12 @@ impl Report {
 }
 
 /// Two attempts at a merge that are given up while the clients work: each begins, freezes
-/// [`RIGHT`] for `held`, aborts and frees it. Then a second in which both ranges serve.
+/// [`RIGHT`] for `held` and 20 ms, aborts and frees it. Then a second in which both ranges serve.
 ///
 /// While [`RIGHT`] is frozen, each range is asked for a change of its voters, and every entry so
 /// far comes a second time. After each thaw the aborts and the unfreezes come once more. A late
-/// `MergeBegin` or `Subsume` would take effect there: it begins or freezes anew, and the coordinator
-/// gives that up.
+/// `MergeBegin` or `Subsume` would take effect there: it begins or freezes anew, and only a
+/// coordinator ends that (SHARD.md §6).
 #[must_use]
 pub fn frozen_and_freed_twice(seed: u64, held: Duration) -> Report {
     let mut pair = Pair::new(seed);
@@ -441,7 +443,7 @@ pub fn frozen_and_freed_twice(seed: u64, held: Duration) -> Report {
         pair.ask_for_a_change(LEFT);
         pair.ask_for_a_change(RIGHT);
         pair.send_again(|_| true);
-        pair.run_for(held);
+        pair.run_for(LANDS + held);
         pair.abort(begun);
         pair.unfreeze(begun, index);
         pair.send_again(|command| {
