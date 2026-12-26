@@ -46400,6 +46400,25 @@ of the first 100 seeds with the moves (run 51859457820), as on 46 of them on `ma
 The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-shards.txt` goes from
 3,975.6 to 5,448.5 CPU seconds (run 51857822409).
 
+### What older entries left to this change
+
+- **A node that leaves the parent of a right half** (#220's exception to the meta bound, D-113 section 6).
+  The exception excuses a right half that can never elect anybody. It counts for that a voter that holds
+  nothing of the right half and that no apply of the split can give it any more. It read what a node made
+  and which stores were refused, and no removal. So a voter whose node had left the parent before it
+  applied the split counted as one that the parent could still give the right half, and the bound asked
+  the range for what it can never do. A removal ends the parent's replica there now, and so does a start
+  that says that the node has left the parent.
+- **A part of the right half that a node has left** is read the same way. The apply of a split makes no right
+  half beside a part of it (D-214), and a part that has gone is none. Here the bound asks more than before.
+- **The right half's own replica** is read as before. A voter whose node removed it keeps the range asked,
+  since no node that is right removes the replica of a voter.
+- **Seeds 4126 and 14975 of #319** (D-224) are not pinned here. D-232's scenario builds their shape on every
+  seed, and `invariants/tests/restated.rs` holds it by a trace written by hand.
+- **Check 21 and a crash before `RangeCreated`** (D-174, rule 4) agree. Check 21 has read the incarnation since
+  D-216, so a start that states such a replica passes, and the majority rule takes that start for the end
+  of the removal (D-187).
+
 ### What is not covered
 
 - SHARD.md §12 wants four more draws: a move just after a split, a crash of the leader while the new
