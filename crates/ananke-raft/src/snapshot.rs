@@ -711,6 +711,10 @@ pub struct Sender {
     /// [`of_take`](Self::of_take) names one.
     // D-226: a stream is known by its take as well.
     pub take: u32,
+    /// What the layer above says of the state that the files hold, as
+    /// [`naming`](Self::naming) was given it.
+    // D-NNN
+    open: Bytes,
     dir: PathBuf,
     /// The checkpoint's files in directory order, each with its size.
     files: Vec<(Bytes, u64)>,
@@ -770,6 +774,7 @@ impl Sender {
             last_term,
             term,
             take: 0,
+            open: Bytes::new(),
             dir: dir.to_path_buf(),
             files,
             file: 0,
@@ -783,6 +788,15 @@ impl Sender {
     #[must_use]
     pub fn of_take(mut self, take: u64) -> Self {
         self.take = take_mark(take);
+        self
+    }
+
+    /// The same stream, which says `open` of the state that its files hold: what an assembly
+    /// begins with says it, the first byte of each file ([`Message::InstallSnapshot`]).
+    // D-NNN
+    #[must_use]
+    pub fn naming(mut self, open: Bytes) -> Self {
+        self.open = open;
         self
     }
 
@@ -813,6 +827,11 @@ impl Sender {
             last_index: self.last_index,
             last_term: self.last_term,
             take: self.take,
+            open: if offset == 0 {
+                self.open.clone()
+            } else {
+                Bytes::new()
+            },
             file: name.clone(),
             offset,
             total: *total,

@@ -76,8 +76,11 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
+use crate::open_splits::{self, OpenSplit, OpenSplits};
+use crate::promise::Promise;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
+use crate::round::Unheld;
 use crate::server::lock;
 use crate::snapshot::{Identity, Install, Landing, Moment, Route, Snapshots, Started};
 use crate::variant::{NodeVariant, NodeVariants};
@@ -146,6 +149,16 @@ pub enum SnapJob {
         /// queues an install per range and the last one's hold began a queue ago.
         // D-098
         held: Decision,
+    },
+    /// The `raft` task's other answer to a stream that completed: the replica holds the entry of a
+    /// split that the stream names, and applies it first. The range is not held, the assembly goes,
+    /// and the sender starts over.
+    // D-NNN
+    SplitFirst {
+        /// The range that was to be installed.
+        range: RangeId,
+        /// The sender whose stream completed.
+        from: ServerId,
     },
     /// A take of `range` completed: its versions are swept, and only its own
     /// (D-075).
@@ -222,6 +235,9 @@ pub enum SnapAnswer {
         from: ServerId,
         /// The snapshot.
         at: Identity,
+        /// The index and the term of each entry that the stream named as an open split's.
+        // D-NNN
+        open: Vec<(Index, Term)>,
     },
     /// The install switched: the range's replica is replaced by the one it built.
     Switched {
@@ -702,14 +718,29 @@ pub(crate) fn admission(
     if variants.contains(RangeVariant::SnapshotOverlapsReplica) {
         return Admission::Install;
     }
-    let overlaps = held.iter().any(|(other, held)| {
-        *other != range && held.start < streamed.end && streamed.start < held.end
-    });
-    if overlaps {
+    if over_the_span(range, streamed, held).next().is_some() {
         Admission::Overlaps
     } else {
         Admission::Install
     }
+}
+
+/// The replicas among `held` that lie over the span of `streamed`, a snapshot of `range`. The
+/// overlap rule refuses the snapshot for them ([`admission`]), and it is them that the node asks
+/// about when it has refused a new replica for them (`SnapshotTask::ask_about`), so that the two
+/// name the same.
+// D-110
+// D-254: the node asks about them.
+fn over_the_span<'a>(
+    range: RangeId,
+    streamed: &'a RangeDescriptor,
+    held: &'a BTreeMap<RangeId, RangeDescriptor>,
+) -> impl Iterator<Item = RangeId> + 'a {
+    held.iter()
+        .filter(move |&(other, held)| {
+            *other != range && held.start < streamed.end && streamed.start < held.end
+        })
+        .map(|(other, _)| *other)
 }
 
 /// The spans the switch of an install onto a store of `prefix` replaces, where the host
@@ -832,6 +863,9 @@ fn switched_spans(
 #[derive(Debug, Default)]
 pub struct SwitchOrSplit {
     state: std::sync::Mutex<Holds>,
+    /// The open splits of every range here. Whoever writes a range's record holds the range.
+    // D-NNN
+    pub(crate) open: OpenSplits,
 }
 
 /// The ranges a [`SwitchOrSplit`] holds, and of those the switched ones the host lets go of
@@ -844,10 +878,24 @@ struct Holds {
     until_switched: BTreeSet<RangeId>,
     // D-214, D-167, D-220
     spans: BTreeMap<RangeId, KeyRange<Bytes>>,
+    /// What the node has promised of the ranges that it holds nothing of yet, as the engine has
+    /// it (SHARD.md §5, Q22).
+    // D-251: a placeholder votes where its engine has never held the range.
+    promises: BTreeMap<RangeId, Promise>,
+    /// The request for a vote that came for a range while another held it, or while its new core
+    /// was on its way to the `raft` task. One a range, and none outlives what it waits for.
+    // D-251
+    asked: BTreeMap<RangeId, Unheld>,
+    /// The ranges that have a new replica here whose core the `raft` task does not have yet.
+    // D-251
+    made: BTreeSet<RangeId>,
 }
 
 impl SwitchOrSplit {
-    fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
+    /// Holds `range` if no one does. A placeholder's vote is given and written under this hold:
+    /// the `raft` task waits for nobody, so where another has the range it stays silent.
+    // D-251
+    pub(crate) fn try_enter(self: &Arc<Self>, range: RangeId) -> Option<Inside> {
         lock(&self.state).held.insert(range).then(|| Inside {
             owner: Some(self.clone()),
             range,
@@ -937,6 +985,81 @@ impl SwitchOrSplit {
         }
     }
 
+    /// What the node has promised of `range`, of which it holds nothing (SHARD.md §5, Q22).
+    /// It stands still for whoever holds the range.
+    // D-251
+    pub(crate) fn promise(&self, range: RangeId) -> Promise {
+        let state = lock(&self.state);
+        state.promises.get(&range).copied().unwrap_or_default()
+    }
+
+    /// `promise` is on the disk. The start says so of what it found there, and a placeholder's
+    /// vote once it is written, under its hold.
+    // D-251
+    pub(crate) fn promised(&self, range: RangeId, promise: Promise) {
+        lock(&self.state).promises.insert(range, promise);
+    }
+
+    /// The term and the vote that a replica of `range` starts with, where whoever makes it, under
+    /// the hold of the range, would write `hard`: the later term, and the promise's own vote with
+    /// the promise's term ([`Promise::replica`]). `ReplicaForgetsPromise` writes `hard`.
+    // D-251
+    pub(crate) fn hard_state(
+        &self,
+        range: RangeId,
+        hard: (Term, Option<ServerId>),
+        variants: RangeVariants,
+    ) -> (Term, Option<ServerId>) {
+        if variants.contains(RangeVariant::ReplicaForgetsPromise) {
+            return hard;
+        }
+        let (term, vote) = self.promise(range).replica(hard.0);
+        if (term, vote) == (hard.0, None) {
+            hard
+        } else {
+            (term, vote)
+        }
+    }
+
+    /// The replica of `range` is made, and its own hard state holds the promise from here on.
+    // D-251
+    pub(crate) fn kept(&self, range: RangeId) {
+        let mut state = lock(&self.state);
+        state.promises.remove(&range);
+        state.made.insert(range);
+    }
+
+    /// Keeps `request`, which asks for a vote, while its range is held or its new core is on its
+    /// way. A server gives its vote to the first that asks in a term, so the one that is kept
+    /// goes only for one of a later term. The `raft` task has it from [`asked`](Self::asked). It
+    /// goes unanswered where the hold ends with no replica and no vote ([`Inside`]).
+    // D-251
+    pub(crate) fn keep(&self, request: Unheld) {
+        let term = |of: &Unheld| match of.message {
+            Message::RequestVote { term, .. } => term,
+            _ => 0,
+        };
+        let mut state = lock(&self.state);
+        let range = request.range;
+        let waits = state.held.contains(&range) || state.made.contains(&range);
+        let kept = state.asked.get(&range).map_or(0, term);
+        if waits && term(&request) > kept {
+            state.asked.insert(range, request);
+        }
+    }
+
+    /// The request that was kept for `range`, once.
+    // D-251
+    pub(crate) fn asked(&self, range: RangeId) -> Option<Unheld> {
+        lock(&self.state).asked.remove(&range)
+    }
+
+    /// The `raft` task has the core of `range`, and what comes for it from here on is the core's.
+    // D-251
+    pub(crate) fn taken(&self, range: RangeId) {
+        lock(&self.state).made.remove(&range);
+    }
+
     /// Whether anyone holds `range` now: what a directed test waits on.
     #[cfg(test)]
     pub(crate) fn holds(&self, range: RangeId) -> bool {
@@ -970,12 +1093,27 @@ impl Inside {
     }
 }
 
+impl Inside {
+    /// Lets go of the range once a placeholder's vote is written. The request that came meanwhile
+    /// stays, and the `raft` task asks for it as soon as it has the write's end.
+    // D-251
+    pub(crate) fn voted(mut self) {
+        if let Some(owner) = self.owner.take() {
+            lock(&owner.state).held.remove(&self.range);
+        }
+    }
+}
+
 impl Drop for Inside {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.take() {
             let mut state = lock(&owner.state);
             state.held.remove(&self.range);
             state.spans.remove(&self.range);
+            // D-251
+            if !state.made.contains(&self.range) {
+                state.asked.remove(&self.range);
+            }
         }
     }
 }
@@ -1040,6 +1178,10 @@ struct Inbound {
     /// install's answer is that chunk's, and it waits until the install is durable.
     // D-230: an answer without a route goes back to its request's sender.
     pending: Option<(Box<Install>, SocketAddr)>,
+    /// The splits of the range that the stream named as open with the chunk that this assembly
+    /// began with (SHARD.md §5). The install puts them on record here.
+    // D-NNN
+    open: Vec<OpenSplit>,
 }
 
 /// In which staging directories something may lie. Those an assembly empties before it begins,
@@ -1333,6 +1475,7 @@ impl<E: Environment> Task<E> {
                 self.finish(range, from, *repair, held).await;
                 self.installed_since(began);
             }
+            SnapJob::SplitFirst { range, from } => self.split_first(range, from).await,
             SnapJob::Taken { range, version } => self.sweep(range, version).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
@@ -1455,7 +1598,34 @@ impl<E: Environment> Task<E> {
             let _ = self.empty(&dir).await;
         }
         self.sweep_versions(range, &BTreeSet::new()).await;
+        // The range's record went with its keys. And what the range came out of has that split
+        // open no more: an entry of the range's own put this node out of it.
+        // D-NNN
+        self.switching.open.set(range, Vec::new());
+        open_splits::close(&self.switching, &self.stores, range, Index::MAX).await?;
         Ok(true)
+    }
+
+    /// The splits of `range` that the stream from `from` named as open, but for those that this node
+    /// knows to be closed: what an install of the stream puts on record here, and what the
+    /// table has from then on. `None` where no split is named.
+    // D-NNN
+    fn named(&self, range: RangeId, from: ServerId) -> Option<Vec<OpenSplit>> {
+        let unnamed = RangeVariant::OpenSplitsUnnamed;
+        (!self.range_variants.contains(unnamed)).then(|| {
+            let inbound = self.receiving.get(&(range, from));
+            let mut named = inbound.map_or_else(Vec::new, |inbound| inbound.open.clone());
+            open_splits::retain_open(&mut named, &self.stores, &self.marks);
+            named
+        })
+    }
+
+    /// The replica of `range` here is at the entry `installed`. Where a split made `range` and this
+    /// node has that split open, an entry past it closes it. A write that fails here says nothing:
+    /// the engine takes no other after it, and the next one that asks for its answer ends the node.
+    // D-NNN
+    async fn closes(&self, range: RangeId, installed: Index) {
+        let _ = open_splits::close(&self.switching, &self.stores, range, installed).await;
     }
 
     /// The deletion of [`RangeVariant::RemovalNotDurable`]: a tombstone for each key that
@@ -1682,7 +1852,11 @@ impl<E: Environment> Task<E> {
             return self.give_up(range, to);
         }
         let sender = match Sender::open(&self.env, &dir, to, index, term, at.term).await {
-            Ok(sender) => sender.of_take(take),
+            // D-NNN: and it says which splits behind the snapshot may not be on a majority yet, as
+            // this node has them now.
+            Ok(sender) => sender.of_take(take).naming(open_splits::encode(
+                &self.switching.open.up_to(range, index),
+            )),
             Err(_) => {
                 self.plan.sent(range, to);
                 return self.retake(range, to);
@@ -1768,6 +1942,7 @@ impl<E: Environment> Task<E> {
             last_index,
             last_term,
             take,
+            open,
             file,
             offset,
             total,
@@ -1878,8 +2053,12 @@ impl<E: Environment> Task<E> {
             None
         };
         if let Some(dir) = into {
+            // D-NNN: the chunk that an assembly begins with names the open splits.
+            let open = open_splits::decode(open);
             let refused = if offset != 0 {
                 Some(StartOver::Identity)
+            } else if open.is_err() {
+                Some(StartOver::Unusable)
             } else if self.stagings.may_hold(dir) && self.empty(dir).await.is_err() {
                 Some(StartOver::Unusable)
             } else {
@@ -1891,7 +2070,11 @@ impl<E: Environment> Task<E> {
                     .start_over(range, asker, reason, held_term(), echoed)
                     .await;
             }
-            self.receiving.insert((range, from), Inbound::default());
+            let began = Inbound {
+                open: open.unwrap_or_default(),
+                ..Inbound::default()
+            };
+            self.receiving.insert((range, from), began);
         }
         match landing {
             Landing::Waiting { .. } => {
@@ -1981,8 +2164,10 @@ impl<E: Environment> Task<E> {
                     self.install_placeholder(range, asker, *install).await;
                     return self.installed_since(began);
                 }
-                self.receiving.entry((range, from)).or_default().pending =
-                    Some((install, asker.sender));
+                let inbound = self.receiving.entry((range, from)).or_default();
+                inbound.pending = Some((install, asker.sender));
+                let open = inbound.open.iter().map(|split| (split.index, split.term));
+                let open = open.collect();
                 // The `raft` task holds the range and builds the repair from its core;
                 // the switch waits for it. Nothing here may write to this range's store
                 // until that hold is taken (D-066).
@@ -1991,6 +2176,7 @@ impl<E: Environment> Task<E> {
                         range,
                         from,
                         at,
+                        open,
                     }));
             }
         }
@@ -2314,7 +2500,7 @@ impl<E: Environment> Task<E> {
             &streamed,
             self.variants,
         );
-        let batch = snapshot::repair_writes(
+        let mut batch = snapshot::repair_writes(
             store.prefix(),
             &repair,
             install.at.last_index,
@@ -2325,6 +2511,13 @@ impl<E: Environment> Task<E> {
             // the repair's tail is all that goes back (D-083).
             &BTreeSet::new(),
         );
+        // What the stream named is this node's record from here on, and the sender's own, which the
+        // files can hold, goes.
+        // D-NNN
+        let named = self.named(range, from);
+        if let Some(named) = &named {
+            open_splits::record_into(store.prefix(), named, &mut batch);
+        }
         // Phase 2's `SnapshotWithoutCurrentLast` on the node's install path, by its own
         // bit (Q37). RAFT.md:694 has it break "the staged `CURRENT` written last, after
         // the repair"; on the node the commit point of an install is this manifest
@@ -2447,6 +2640,9 @@ impl<E: Environment> Task<E> {
         if !keeps_the_store {
             store.installed_at(install.at.last_index);
         }
+        if let Some(named) = named {
+            self.switching.open.set(range, named);
+        }
         if let Ok(mut applied) = self.applied.lock() {
             let kept = applied
                 .get(&range)
@@ -2479,6 +2675,7 @@ impl<E: Environment> Task<E> {
         inside.until_switched(had.clone());
         // D-217: what this install replaced is from before it.
         self.installed.insert(range, install.at.last_index);
+        self.closes(range, install.at.last_index).await;
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -2702,8 +2899,11 @@ impl<E: Environment> Task<E> {
         );
         let descriptor = match (admitted.refused(), descriptor) {
             (None, Some(descriptor)) => descriptor,
-            (reason, _) => {
+            (reason, descriptor) => {
                 let reason = reason.unwrap_or(StartOver::Unusable);
+                if let Some(descriptor) = descriptor {
+                    self.ask_about(range, &descriptor, reason);
+                }
                 return self
                     .placeholder_refused(range, asker, &install, reason)
                     .await;
@@ -2743,6 +2943,7 @@ impl<E: Environment> Task<E> {
                 self.range_variants,
             );
             if let Some(reason) = admitted.refused() {
+                self.ask_about(range, &descriptor, reason);
                 drop(inside);
                 drop(source);
                 return self
@@ -2755,7 +2956,11 @@ impl<E: Environment> Task<E> {
         let incarnation = self.range_variants.new_incarnation(&self.env, range.get());
         // The term and the vote go on from the replica that this node collected, if it did.
         // D-211
-        let (term, vote) = self.marks.hard_state(range, at.term, self.range_variants);
+        let hard = self.marks.hard_state(range, at.term, self.range_variants);
+        // Or from what its placeholder has promised here. The two never stand side by side, since
+        // a node that has left the range promises nothing of it.
+        // D-251
+        let (term, vote) = self.switching.hard_state(range, hard, self.range_variants);
         let repair = Repair {
             term,
             vote,
@@ -2765,7 +2970,7 @@ impl<E: Environment> Task<E> {
             settled: false,
             incarnation,
         };
-        let batch = snapshot::repair_writes(
+        let mut batch = snapshot::repair_writes(
             &prefix,
             &repair,
             at.last_index,
@@ -2773,6 +2978,11 @@ impl<E: Environment> Task<E> {
             &config,
             &BTreeSet::new(),
         );
+        // D-NNN
+        let named = self.named(range, from);
+        if let Some(named) = &named {
+            open_splits::record_into(&prefix, named, &mut batch);
+        }
         let spans = vec![
             prefix.span(),
             descriptor.start.clone()..descriptor.end.clone(),
@@ -2821,6 +3031,11 @@ impl<E: Environment> Task<E> {
         // host's receipt check reads from here on.
         // D-109
         lock(&self.descriptors).insert(range, descriptor.clone());
+        // D-251
+        self.switching.kept(range);
+        if let Some(named) = named {
+            self.switching.open.set(range, named);
+        }
         // A split that waited, of the range's parent or of a range before it, finds the range
         // here now (D-214).
         drop(inside);
@@ -2881,6 +3096,7 @@ impl<E: Environment> Task<E> {
         }
         // D-217: a clean-up of a replica that this node removed can wait in the queue still.
         self.installed.insert(range, at.last_index);
+        self.closes(range, at.last_index).await;
         self.clear_staging(&install.source).await;
         self.plan.finish(range, from);
         self.receiving.remove(&(range, from));
@@ -2933,6 +3149,33 @@ impl<E: Environment> Task<E> {
         .await;
     }
 
+    /// The node has just refused, for `reason`, to make a replica of `range` with the span of
+    /// `streamed`. Where that is for replicas of its own over that span, each may be one that its
+    /// range dropped and that nobody feeds any more, and until it is gone `range` has no replica
+    /// here. So the node asks at once whether it is still a voter there
+    /// ([`QuietRanges::in_the_way`](crate::collection::QuietRanges::in_the_way)). The stream comes
+    /// again after every wait of its leader's, so where a question or its answer is lost, a later
+    /// refusal asks again.
+    ///
+    /// **An install onto a replica that the node holds asks nobody.** What it is refused for is as
+    /// a rule the replica that belongs there, a right half beside its parent's old snapshot, and a
+    /// newer take of the parent ends it. `ReplicaInTheWayWaits` asks nobody here either.
+    // D-254
+    fn ask_about(&self, range: RangeId, streamed: &RangeDescriptor, reason: StartOver) {
+        if reason != StartOver::Overlaps
+            || (self.range_variants).contains(RangeVariant::ReplicaInTheWayWaits)
+        {
+            return;
+        }
+        let Some(quiet) = &self.quiet else { return };
+        let in_the_way: Vec<RangeId> =
+            over_the_span(range, streamed, &lock(&self.descriptors)).collect();
+        let now = self.env.clock().now();
+        for old in in_the_way {
+            lock(quiet).in_the_way(old, now);
+        }
+    }
+
     /// The install did not switch: the staging directory starts over, the sender is
     /// asked for the stream again, and the range's hold, taken at `decided`, is
     /// released.
@@ -2960,6 +3203,25 @@ impl<E: Environment> Task<E> {
                 range,
                 decided,
             }));
+    }
+
+    /// Lets the assembly of `range` from `from` go, complete as it is: the replica here applies a
+    /// split of its own log first ([`SnapJob::SplitFirst`]). The assembly begins again in the slot
+    /// that it has, so its last chunk, sent again, is not answered as installed.
+    // D-NNN
+    async fn split_first(&mut self, range: RangeId, from: ServerId) {
+        self.plan.not_begun(range, from);
+        let inbound = self.receiving.remove(&(range, from));
+        let Some((install, sender)) = inbound.and_then(|inbound| inbound.pending) else {
+            return;
+        };
+        let Some(term) = lock(&self.stores).get(&range).map(|store| store.term()) else {
+            return;
+        };
+        let asker = Asker { id: from, sender };
+        let echoed = install.at.echoed();
+        self.start_over(range, asker, StartOver::SplitFirst, term, echoed)
+            .await;
     }
 
     /// Lets a held range go without a switch: the hold taken at `decided`.
@@ -5432,6 +5694,7 @@ pub(crate) mod tests {
             last_index: 30,
             last_term: 2,
             take: TAKE,
+            open: Bytes::new(),
             file: Bytes::from_static(b"CURRENT"),
             offset: 0,
             total: 16,
@@ -5592,6 +5855,7 @@ pub(crate) mod tests {
                     last_index: 30,
                     last_term: 2,
                     take: TAKE,
+                    open: Bytes::new(),
                     file: Bytes::from_static(b"CURRENT"),
                     offset: 0,
                     total: 16,
@@ -5760,6 +6024,7 @@ pub(crate) mod tests {
                     last_index: 30,
                     last_term: 2,
                     take,
+                    open: Bytes::new(),
                     file: Bytes::from_static(b"CURRENT"),
                     offset,
                     total: 16,
@@ -5810,6 +6075,7 @@ pub(crate) mod tests {
                     last_index: 30,
                     last_term: 2,
                     take,
+                    open: Bytes::new(),
                     file: Bytes::from_static(file),
                     offset: 0,
                     total: 16,
@@ -6697,6 +6963,8 @@ pub(crate) mod tests {
     // D-211: the mark that nothing asks.
     #[test]
     fn an_install_onto_a_held_replica_is_refused_where_it_overlaps_another_or_names_no_span() {
+        use crate::collection::{QuietRanges, followers};
+
         let before = described(R2, "k0", "k2", 1);
         let left = described(R2, "k0", "k1", 2);
         let right = described(R9, "k1", "k2", 2);
@@ -6714,6 +6982,13 @@ pub(crate) mod tests {
                     vote: None,
                 };
                 task.marks = Marks::as_left(&[(R2, mark)]);
+                // D-254: what refuses this install asks about nobody, however long the silence.
+                let quiet = QuietRanges::new(Duration::from_secs(2));
+                let quiet = Arc::new(std::sync::Mutex::new(quiet));
+                task.quiet = Some(quiet.clone());
+                let cores = followers(&[R2, R9]);
+                assert!(lock(&quiet).due(&cores, env.clock().now()).is_empty());
+                env.clock().sleep(Duration::from_secs(1)).await;
                 let from = FOLLOWER;
                 let source = PathBuf::from("/n1/staging-r2-s3");
                 checkpoint_of(&env, R2, 30, streamed.as_ref(), &source).await;
@@ -6753,6 +7028,7 @@ pub(crate) mod tests {
                     crate::server::Local::Snapshot(SnapAnswer::Switched { .. }) => "switched",
                     _ => "something else",
                 });
+                assert!(lock(&quiet).due(&cores, env.clock().now()).is_empty());
                 let sent = answered(&env, &follower).await;
                 (let_go, store.applied(), sent)
             });
@@ -7978,6 +8254,112 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whoever makes a replica of a range waits for the vote that the node's placeholder of it is
+    /// writing, and makes the replica with that vote (SHARD.md §5, Q22). Both makers are the
+    /// node's own: an install into the placeholder, and a split's apply. Each comes while the write
+    /// has the hold of the range. The placeholder had promised an earlier term before, and that is
+    /// what a maker that reads the promise before it has the hold gives its replica.
+    // D-251
+    #[test]
+    fn a_replica_is_made_with_the_vote_that_is_on_its_way_to_the_disk_whoever_makes_it() {
+        use crate::promise::Promise;
+
+        const SPLIT: Index = 9;
+        let promise = |term, vote| Promise {
+            term,
+            vote: Some(ServerId(vote)),
+        };
+        for by_split in [false, true] {
+            let (steps, trace) = on_a_node(move |env| async move {
+                let (mut task, store, _local, _follower) = task_on(&env, R2, &[]).await;
+                for index in 1..SPLIT {
+                    let nothing = ananke_storage::WriteBatch::new();
+                    store.apply(index, nothing).await.expect("an apply");
+                }
+                let steps: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+                let say = |what: String| lock(&steps).push(what);
+                let prefix = KeyPrefix::group(R9.get());
+                let switching = task.switching.clone();
+                switching.promised(R9, promise(3, 2));
+                let hold = switching.try_enter(R9).expect("nobody has R9");
+                env.spawn("vote", {
+                    let (env, steps, prefix) = (env.clone(), steps.clone(), prefix.clone());
+                    let (store, switching) = (store.clone(), switching.clone());
+                    async move {
+                        env.clock().sleep(Duration::from_millis(20)).await;
+                        let mut batch = ananke_storage::WriteBatch::new();
+                        let vote = Some(ServerId(3));
+                        ananke_raft::store::promise_into(&prefix, 5, vote, &mut batch);
+                        store.engine().write(batch, true).await.expect("written");
+                        lock(&steps).push("the vote is written".to_owned());
+                        switching.promised(R9, promise(5, 3));
+                        hold.voted();
+                    }
+                });
+                if by_split {
+                    let wired = (
+                        task.descriptors.clone(),
+                        task.snaps.clone(),
+                        switching.clone(),
+                        NodeVariants::correct(),
+                    );
+                    let by = crate::server::SplitBy {
+                        id: ServerId(1),
+                        range_variants: RangeVariants::correct(),
+                        configured: [(R2, described(R2, "k0", "k9", 1))].into(),
+                        marks: task.marks.clone(),
+                    };
+                    let split = (SPLIT, &b"k5"[..]);
+                    let ranges = (R2, R9);
+                    let took =
+                        crate::server::split_applied_by(&env, &store, wired, by, ranges, split);
+                    assert!(took.await, "the split takes");
+                } else {
+                    let source = PathBuf::from("/n1/staging-r9-s3");
+                    let right = described(R9, "k5", "k9", 2);
+                    checkpoint_of(&env, R9, 40, Some(&right), &source).await;
+                    let install = Install {
+                        range: R9,
+                        from: FOLLOWER,
+                        at: Identity {
+                            term: 2,
+                            last_index: 40,
+                            last_term: 2,
+                            take: TAKE,
+                        },
+                        source,
+                        spans: vec![prefix.span()],
+                        repair_in_switch: true,
+                        reopens_engine: false,
+                        adopted: false,
+                    };
+                    task.install_placeholder(R9, asker(FOLLOWER), install).await;
+                }
+                let (made, _) = store.open_sibling(prefix).await.expect("a store of R9");
+                say(format!("R9 is in {:?}", (made.term(), made.vote())));
+                say(format!(
+                    "the node promises {:?}",
+                    switching.promise(R9).term
+                ));
+                assert!(!switching.holds(R9), "the maker lets R9 go");
+                lock(&steps).clone()
+            });
+            assert_eq!(
+                steps,
+                [
+                    "the vote is written",
+                    "R9 is in (5, Some(ServerId(3)))",
+                    "the node promises 0",
+                ],
+                "by a split: {by_split}"
+            );
+            let made = trace.iter().filter(|record| {
+                matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == R9.get())
+            });
+            assert_eq!(made.count(), 1, "by a split: {by_split}");
+        }
+    }
+
     /// A split, and the collection of a range that the split's right half has split into, come one
     /// after the other (D-167). Node 1 is back from the loss of its store. It got R12, over
     /// `[k7, k9)`, before R2's log reached the split at `k5` that makes R9, and R12's group has
@@ -9124,6 +9506,123 @@ pub(crate) mod tests {
                     (Some(SnapshotStatus::Installed), true, true),
                     "the same install where the range is not held creates it"
                 );
+            }
+        }
+    }
+
+    /// A refused placeholder's install has its node ask about the old replica over that span, at
+    /// the next tick, and about no other. It asks none that heard a leader less than one longest
+    /// election timeout ago (200 ms here), nor again while its last question is younger than two
+    /// of them, and it asks at whichever ask of the overlap rule the refusal comes. Nothing is
+    /// asked where the range itself is there, for a system range, nor under
+    /// `ReplicaInTheWayWaits`.
+    // D-254
+    #[test]
+    fn a_refused_new_replica_has_its_node_ask_about_the_old_one_in_its_way_at_the_next_tick() {
+        use crate::collection::{QuietRanges, followers};
+        use crate::system::META_RANGE as META;
+
+        const R7: RangeId = RangeId(7);
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Case {
+            /// P's old replica is there from the start: the first ask refuses.
+            FirstAsk,
+            /// It gets its descriptor as the switch is near: the second ask refuses.
+            SecondAsk,
+            /// The range is there itself.
+            HereAlready,
+            /// What lies over the span is a system range.
+            System,
+            /// The variant.
+            Waits,
+        }
+        let millis = |n| Duration::from_millis(n);
+        for case in [
+            Case::FirstAsk,
+            Case::SecondAsk,
+            Case::HereAlready,
+            Case::System,
+            Case::Waits,
+        ] {
+            let (asked, trace) = on_a_node(move |env| async move {
+                let over = |range| described(range, "k0", "k9", 1);
+                // R7 is held too and lies elsewhere.
+                let beside = described(R7, "m0", "m9", 1);
+                let mut held = vec![beside.clone()];
+                match case {
+                    Case::FirstAsk | Case::Waits => held.push(over(R2)),
+                    Case::SecondAsk => {}
+                    Case::HereAlready => held.push(described(R9, "k1", "k2", 2)),
+                    Case::System => held.push(over(META)),
+                }
+                let (mut task, _store, _local, _follower) = task_on(&env, R7, &held).await;
+                if case == Case::Waits {
+                    task.range_variants = RangeVariants::of(&[RangeVariant::ReplicaInTheWayWaits]);
+                }
+                let quiet = Arc::new(std::sync::Mutex::new(QuietRanges::new(millis(2_000))));
+                task.quiet = Some(quiet.clone());
+                let cores = followers(&[META, R2, R7, R9]);
+                let began = env.clock().now();
+                assert!(lock(&quiet).due(&cores, began).is_empty());
+                let streamed = described(R9, "k1", "k2", 2);
+                let mut asked = Vec::new();
+                for attempt in 1..=6 {
+                    env.clock().sleep(millis(100)).await;
+                    let source = PathBuf::from(format!("/n1/staging-r9-s3-{attempt}"));
+                    checkpoint_of(&env, R9, 40, Some(&streamed), &source).await;
+                    let install = Install {
+                        range: R9,
+                        from: FOLLOWER,
+                        at: Identity {
+                            term: 2,
+                            last_index: 40,
+                            last_term: 2,
+                            take: TAKE,
+                        },
+                        source,
+                        spans: vec![KeyPrefix::group(R9.get()).span()],
+                        repair_in_switch: true,
+                        reopens_engine: false,
+                        adopted: false,
+                    };
+                    if case == Case::SecondAsk {
+                        lock(&task.descriptors).remove(&R2);
+                        let descriptors = task.descriptors.clone();
+                        let old = over(R2);
+                        *lock(&task.at_the_switch) = Some(Box::pin(async move {
+                            lock(&descriptors).insert(R2, old);
+                        }));
+                    }
+                    task.install_placeholder(R9, asker(FOLLOWER), install).await;
+                    let now = env.clock().now();
+                    asked.push(lock(&quiet).due(&cores, now));
+                }
+                let old = vec![(R2, began)];
+                (asked, old)
+            });
+            let refused = trace
+                .iter()
+                .filter(|record| {
+                    matches!(
+                        &record.event,
+                        TraceEvent::RaftSnapshotStartOver {
+                            reason: StartOver::Overlaps,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(refused, 6, "every install was refused for overlap");
+            let (asked, old) = asked;
+            let when: Vec<usize> = (1..=6).filter(|&n| !asked[n - 1].is_empty()).collect();
+            match case {
+                // After 200 ms and after 600 ms.
+                Case::FirstAsk | Case::SecondAsk => {
+                    assert_eq!(when, [2, 6]);
+                    assert_eq!([&asked[1], &asked[5]], [&old, &old]);
+                }
+                Case::HereAlready | Case::System | Case::Waits => assert!(when.is_empty()),
             }
         }
     }
