@@ -48580,7 +48580,7 @@ of every stage, was held for a part of what it names and is held for all of it n
 | the move begun again, its crash in the part that the seed picked | `a_move_whose_leader_crashed_is_given_up_and_begun_again` |
 | `sim/split.rs` (iii), the crash at the first sync after the commit, and how often it shows the variant | `a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves`, `a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write` |
 | the three times of Q39 measured | D-234; the test of (a) prints them |
-| each fold agrees with its one-pass form under the variant that trips it | the tests above for checks 13, 14, 15 and 21, `a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8`, those of `sim/tests/node.rs` named `the_range_layers_folds_agree_one_by_one_...` for 7 and for 14's answers, and `deriving_the_stream_again_reuses_the_collected_incarnation_after_restart` for the re-add window; **check 23 is new**, see 1 |
+| each fold agrees with its one-pass form under the variant that trips it | the tests above for checks 13, 14, 15 and 21, `a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8`, those of `sim/tests/node.rs` named `the_range_layers_folds_agree_one_by_one_...` for 7 and for 14's answers, and `deriving_the_stream_again_reuses_the_collected_incarnation_after_restart` for the re-add window; check 25 against `JointBeforeCaughtUp`, in shape (a) of `sim/move.rs`, where it is the first check in violation; the bound on a move against `MoveNeverRetried`, in the move begun again, where it is the only fold in violation; **check 23 is new**, see 1 |
 | every new scenario joins the determinism test (what every stage's exit asks) | `sim/tests/parallel.rs`, whose tests run each scenario alone and among its neighbours; **three of its five tests are new**, see 4 |
 
 Each of the stage's twelve variants is caught by the check that §12 names for it. One of them had no
@@ -48599,8 +48599,8 @@ rate on the sharded sweep, as §12 asks, and has it now, see 2.
    `a_learner_that_makes_a_right_half_is_caught_by_check_8_on_the_sharded_sweep` catches it on 4 of 20,
    19 of 100 and 152 of 1,000 seeds, each time by check 8's clause on a node that is no voter, and as
    the first violation. One seed is asked of a hundred, and more than one in ten of a thousand (D-061).
-   A plain move alone would bring 37 to 62 of a thousand, so the second number also holds the draw of
-   D-253.
+   Plain moves alone brought a learner to a split on 43 of a thousand seeds (D-253), and without the
+   moves just after a split the test counts 68, so the second number also holds that draw.
 3. **A leader that reads a deleted replica's answer was printed, and nothing failed.** §12 wanted the
    first such seed pinned. The first ten thousand have none (D-253). The sweep now asserts that, so
    the first one that comes fails and is pinned then. D-165 says so in a note.
@@ -48645,10 +48645,9 @@ last break is in the next one; [the learner and the deleted replica's answer](ht
 determinism test](https://github.com/pchrysostomou/ananke/actions/runs/51984409089), with [its runs that name no decoder](https://github.com/pchrysostomou/ananke/actions/runs/51985709281) and [the header as it was](https://github.com/pchrysostomou/ananke/actions/runs/51982123029); and the correct
 sweep at a thousand seeds with [the rates](https://github.com/pchrysostomou/ananke/actions/runs/51979286043).
 
-The premerge of `main` at the merge of pull request 408 took 25 jobs, 673 s in its longest step and
-9,568 s in all of them ([run](https://github.com/pchrysostomou/ananke/actions/runs/51951692060)). The last
-one recorded took 17 jobs, 421 s and 4,631 s (D-197). The longest job, 691 s with its build, stays
-under the fifteen minutes of §12.
+The premerge of this tree took P_JOBS jobs, P_LONGEST s in its longest step and P_SUM s in all of
+them (PREMERGE_RUN). The last one recorded took 17 jobs, 421 s and 4,631 s (D-197). The longest job,
+P_JOB s with its build, stays under the fifteen minutes of §12.
 
 ### What stays open
 
@@ -48664,9 +48663,9 @@ None of these makes a clause untrue. They are limits of what "every seed" says.
 - Two seconds after the last heal may be too short for a range that only a slow clock can lead (#401).
 - That no variant of this stage breaks check 22's clause on the first entry is shown by reading (D-253).
 
-**Stage D ends here.** Every clause of its exit holds on this tree, and the ten thousand seeds of the
-night are green on it (NIGHT_RUN). What comes next is Stage E: the merge of two ranges, and the
-rebalancer.
+**Stage D ends here.** Every clause of its exit holds on this tree. Its ten thousand seeds ran before
+the merge, and that run is named in the text of pull request PR_NUMBER. What comes next is Stage E:
+the merge of two ranges, and the rebalancer.
 
 ---
 

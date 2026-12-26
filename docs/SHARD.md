@@ -3380,7 +3380,10 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   check 14 against `GcBeforeRemovalCommitted`, and its clause on a leader's answer against
   `CollectionAnswersNamedAsker` (D-166); check 15 against `RemoveBeforeCaughtUp`;
   check 21 against `RemovalNotDurable`; check 23 against `ReturnsBelowRemoval`,
-  `LeaseAnswersACollector` and `ReturnsInTheStreamsTerm`; the re-add window assertion against
+  `LeaseAnswersACollector` and `ReturnsInTheStreamsTerm`; check 25 against
+  `JointBeforeCaughtUp`, in shape (a) of `sim/move.rs`, where it is the first check in
+  violation; the bound on a move against `MoveNeverRetried`, in the move begun again, where
+  it is the only fold in violation; the re-add window assertion against
   the variant question 1 approves. Check 22 runs under the test over the correct system and this
   stage's variants; no variant of this stage trips its first-entry clause, and it is
   asserted against `ChangeWhileFrozen` in Stage E, which builds that variant.
@@ -3453,8 +3456,8 @@ range's leader (Q31) and the move bound as measured. Collection (Q27), with the 
 time as measured, and the note that the trigger asks every voter that meta names, of whom
 only the range's leader answers (D-166). Q23's rule on accepting a change. Q26's,
 which records the re-add assertion, its variant (question 1) and its pinned seed. D-211,
-which says why a re-added replica is safe. The two draws this plan adds to `sim/shard.rs`'s
-workload.
+which says why a re-added replica is safe. The draw this plan adds to `sim/shard.rs`'s
+workload (D-253).
 
 ### Stage E — Merge, the rebalancer, and SPEC §4's exit criteria
 
