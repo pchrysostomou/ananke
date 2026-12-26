@@ -19,6 +19,8 @@ struct Three {
     traced: Vec<TraceEvent>,
     /// The servers that the leader has asked to take over. The requests are lost.
     asked: Vec<u64>,
+    /// What every server's clock reads, in nanoseconds. It moves with the leader's ticks.
+    now: u64,
 }
 
 impl Three {
@@ -37,6 +39,7 @@ impl Three {
             silent: BTreeSet::new(),
             traced: Vec::new(),
             asked: Vec::new(),
+            now: 1,
         };
         // The others' promises from before their start run out, and they do not stand.
         for id in [2, 3] {
@@ -45,6 +48,10 @@ impl Three {
             }
         }
         while three.leader().role() != Role::Leader {
+            three.steps(Input::Tick);
+        }
+        // A leader has a lease once it has watched the others' clocks for a while.
+        for _ in 0..100 {
             three.steps(Input::Tick);
         }
         assert!(three.writes().is_none());
@@ -58,6 +65,10 @@ impl Three {
     /// Steps the leader with `input` and delivers every message. The server that the leader
     /// names where it refuses.
     fn steps(&mut self, input: Input) -> Option<Option<ServerId>> {
+        if input == Input::Tick {
+            self.now += RaftConfig::default().tick_nanos;
+        }
+        let now = self.now;
         let mut refused = None;
         let mut left = vec![(1, input)];
         while !left.is_empty() {
@@ -70,16 +81,17 @@ impl Three {
                         | TraceEvent::RaftHandOverEnded { .. }),
                     ) => self.traced.push(event),
                     Output::Send { to, mut message } => {
-                        // A server stamps what its core sends: without it no answer is a
+                        // The clocks are the servers' to stamp. Without them no answer is a
                         // promise, and there is no lease to lose.
-                        if let Message::AppendEntries { sent, .. } = &mut message {
-                            *sent = 1;
+                        match &mut message {
+                            Message::AppendEntries { sent, .. } => *sent = now,
+                            Message::AppendEntriesResponse { local, .. } => *local = now,
+                            _ => {}
                         }
                         if matches!(message, Message::TimeoutNow { .. }) {
                             self.asked.push(to.0);
                         } else if !self.silent.contains(&to.0) && !self.silent.contains(&id) {
                             let from = ServerId(id);
-                            let now = 1;
                             left.push((to.0, Input::Message { from, message, now }));
                         }
                     }
