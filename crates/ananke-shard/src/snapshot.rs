@@ -1680,10 +1680,8 @@ mod tests {
             task.on_chunk(range, S1, AT, 16, false, &ONCE);
         }
         assert_eq!(task.meters().waiting, 2);
-        // S1 is replaced as the leader of r1 and r2. The node ends the assemblies it
-        // held: that is the node's rule for a leader change it observes
-        // (RAFT.md:222-225), and not something this check may assume — what the module
-        // can prove for itself, a higher term on the *same* range, is
+        // S1 is replaced as the leader of r1 and r2, and both of its streams end here. What
+        // the module can prove for itself, a higher term on the *same* range, is
         // `an_assembly_whose_leader_its_range_superseded_gives_up_its_slot`. Its two
         // waiters never send again.
         task.finish(RangeId(1), S1);
@@ -2196,8 +2194,8 @@ mod tests {
             "one assembly displaced, none queued, the cap still two"
         );
         // Only that range's. A chunk of r1 is no evidence about who leads r2, whose
-        // Raft is its own: r2's assembly keeps its slot and its bytes, and the node
-        // ends it itself when it learns r2's leader changed (RAFT.md:222-225).
+        // Raft is its own: r2's assembly keeps its slot and its bytes. If r2's leader is gone
+        // too, its stream stands still, and the slot goes to one that asks (D-NNN).
         assert!(matches!(
             task.on_chunk(RangeId(2), S1, AT, 16, false, &ONCE),
             Landing::Staged { staged: 32, .. }

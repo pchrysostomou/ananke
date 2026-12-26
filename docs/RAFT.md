@@ -377,9 +377,9 @@ installs once: the receiver remembers the identity each assembly completed until
 node ends that assembly, which it does only once it has answered the sender. The slot
 an admitted assembly holds is given up when that range's own Raft supersedes its
 sender — a chunk of that range from a leader at a higher term takes it — and a slot
-whose stream has got no further for twice as long as a leader goes on with a chunk that
-nobody answers goes to the next stream that asks and finds every slot taken (Q14; D-075,
-D-NNN). On the node a chunk the receiver holds is never left unanswered, since its
+that has come to hold no more of a snapshot than it ever did, for twice as long as a
+leader goes on with a chunk that nobody answers, goes to the next stream that asks and
+finds every slot taken (Q14; D-075, D-NNN). On the node a chunk the receiver holds is never left unanswered, since its
 sender cannot tell silence from loss and counts it against the resend bound: a chunk of
 a stream whose install is pending is answered `Waiting`, and a chunk that arrives while
 the `snapshot` task makes an install, which it answers nothing during, is answered

@@ -155,6 +155,48 @@ fn a_slot_whose_range_goes_on_by_the_next_leaders_log_goes_to_a_stream_that_asks
     }
 }
 
+/// A leader begins its stream again before the end, as after a cut that lasted longer than it goes
+/// on unanswered. It hears an answer to every chunk of its second pass, and what it sends has been
+/// in the slot before, so the stream stands still. Its slot goes to one that asks as if no chunk had
+/// come. If the second pass comes one chunk further than the first, the stream has all its time
+/// again. A leader whose link goes down again and again would keep the slot otherwise, and never end.
+// D-NNN: a slot whose stream stands still goes to one that asks.
+#[test]
+fn a_stream_that_is_begun_again_has_to_come_further_than_before() {
+    for further in [false, true] {
+        let (_, trace) = on_a_node(move |env| async move {
+            let (mut receiver, answered) = capped(&env, 1, NodeVariants::correct()).await;
+            let patience = receiver.slot_patience();
+            let mut fed = Fed::open(&env).await;
+            // The first pass ends with the second file, which comes in more than one chunk.
+            let mut chunks = 0;
+            while fed.sender.acknowledged() != (2, 0) {
+                let (_, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+                assert_eq!(step, Step::Resume);
+                chunks += 1;
+            }
+            assert!(chunks > 2, "a file in several chunks: {chunks}");
+            let since = env.clock().now();
+            env.clock().sleep(patience / 2).await;
+            fed.sender.restart();
+            for _ in 0..chunks + usize::from(further) {
+                let (_, step) = fed.step(&env, (&mut receiver, &answered), false).await;
+                assert_eq!(step, Step::Resume);
+            }
+            assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (1, 1));
+            let gone = env.clock().now().duration_since(since);
+            assert!(gone < patience, "asked too late: {gone:?}");
+            let rest = patience - gone + Duration::from_millis(1);
+            env.clock().sleep(rest).await;
+            let waiting = usize::from(further);
+            assert_eq!(first_chunk(&mut receiver, OTHERS[0]).await, (1, waiting));
+        });
+        let handed_on = ((R2.get(), FOLLOWER.0), (OTHERS[0].get(), DEAF.0));
+        let expected = if further { vec![] } else { vec![handed_on] };
+        assert_eq!(passed(&trace), expected, "one chunk further: {further}");
+    }
+}
+
 /// The node was too busy to take a stream's next chunk, and it waits in the node's queue. Its
 /// stream did not stand still. If the chunk is a step on, the stream has all its time again.
 // D-NNN: a slot whose stream stands still goes to one that asks.
@@ -182,6 +224,16 @@ fn a_chunk_in_the_nodes_queue_keeps_the_slot_of_its_stream() {
         assert_eq!(first_chunk(&mut receiver, OTHERS[1]).await, (1, 1));
         assert_eq!(receiver.plan.meters().passed_on, 0, "it got further");
         env.clock().sleep(longer).await;
+        // Another stream's chunk keeps nothing, be it of the same leader or of the same range.
+        for (range, from) in [(OTHERS[2], from), (OTHERS[0], FOLLOWER)] {
+            let message = first_of(3, 1, "000001.sst");
+            receiver.snaps.push(SnapJob::Chunk {
+                range,
+                from,
+                sender,
+                message,
+            });
+        }
         assert_eq!(first_chunk(&mut receiver, OTHERS[1]).await, (1, 0));
     });
     let [lost, next] = [OTHERS[0], OTHERS[1]].map(|range| (range.get(), DEAF.0));

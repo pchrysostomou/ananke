@@ -44940,7 +44940,8 @@ stand still for longer than its leader goes on unanswered, and a stream that is 
 the loss costs a round and no data, and by itself never a new snapshot.
 
 The files that it had written stay where they are, as after D-075's change of hands. The next assembly in that
-directory empties it first (D-226), and the removal of the range does.
+directory empties it first (D-226), and so does the removal of a range that has a core. In case 2 neither comes, and by
+reading nobody else looks there, a start of the process included: the files of such a stream stay, as they did before.
 
 Each time the node traces `RaftSnapshotSlotPassed`, with the stream that lost the slot and the one that got it.
 
@@ -44952,25 +44953,33 @@ Each time the node traces `RaftSnapshotSlotPassed`, with the stream that lost th
 - **A timer for each slot.** It would free slots that nobody asks for, and move every run.
 - **To count from the last chunk that was heard.** The leader of case 3 is heard all the time.
 - **To give each pass of a stream a count of its own**, so that a leader that begins again after a cut need not come
-  as far as before. That is the smaller form of rule 2, and it was not needed: one run of the node sweep's thousand
-  lost the slot of a stream that its leader was still sending.
+  as far as before. That is the smaller form of rule 2, and it leaves a slot taken for good. Node 1 had two streams to
+  a node with two slots, over a link that went down for 300 ms after every 200 ms or 400 ms, so that neither stream
+  ever ended. With the smaller form, as on the node before, node 2's two ranges did not come back in 15 s on any of 60
+  seeds. With the rule both did, on 60 and on 54 seeds ([51858848446](https://github.com/pchrysostomou/ananke/actions/runs/51858848446)).
+  Nor does it save the slots of streams that their leaders go on with. On 9,000 seeds of the node sweep the rule took
+  seven of these, in 3 runs, and the smaller form six, in the same 3 runs (same link). They went just behind a cut, and
+  all but one of them before a pass had got past its first two chunks. Their streams had a slot again after 16 to 805 ms,
+  or needed none any more, and started over once at most.
 
 ### What changed in the documents
 
 RAFT.md §1, old: "and on a leader change the node observes for a range, the node ends the assembly the old leader
 held, since a chunk of one range is no evidence about who leads another (Q14; D-075, proposed)."
 
-New: "and a slot whose stream has got no further for twice as long as a leader goes on with a chunk that nobody
-answers goes to the next stream that asks and finds every slot taken (Q14; D-075, D-NNN)."
+New: "and a slot that has come to hold no more of a snapshot than it ever did, for twice as long as a leader goes on
+with a chunk that nobody answers, goes to the next stream that asks and finds every slot taken (Q14; D-075, D-NNN)."
 
 SHARD.md does not repeat the old sentence. Comments in `snapshot.rs` and `variant.rs` said that nothing there has a
 clock. The planner still reads none. It is told the time with each chunk.
 
 ### What holds each rule
 
-Each break was made on its own and turned the test beside it red. The unbroken tree is green in all 512 library
-tests of `ananke-shard` ([51852425424](https://github.com/pchrysostomou/ananke/actions/runs/51852425424)). The breaks ran there, in
-[51849094565](https://github.com/pchrysostomou/ananke/actions/runs/51849094565) and in [51852890689](https://github.com/pchrysostomou/ananke/actions/runs/51852890689).
+Each break was made on its own and turned the test beside it red. `StuckSlotIsKept` is a break that its tests make
+themselves. The unbroken tree is green in every library test of `ananke-shard` ([51852425424](https://github.com/pchrysostomou/ananke/actions/runs/51852425424)). The breaks ran there, in
+[51849094565](https://github.com/pchrysostomou/ananke/actions/runs/51849094565) and in [51852890689](https://github.com/pchrysostomou/ananke/actions/runs/51852890689),
+and those of the review in [51861195875](https://github.com/pchrysostomou/ananke/actions/runs/51861195875),
+[51861633863](https://github.com/pchrysostomou/ananke/actions/runs/51861633863) and [51862398773](https://github.com/pchrysostomou/ananke/actions/runs/51862398773).
 
 | Taken out | A test that turns red |
 |---|---|
@@ -44979,13 +44988,14 @@ tests of `ananke-shard` ([51852425424](https://github.com/pchrysostomou/ananke/a
 | it goes before a superseded leader's | `a_superseded_leaders_slot_goes_before_one_whose_stream_stands_still` |
 | **2.** every chunk counts | `a_stream_gets_further_when_its_slot_holds_more_of_a_snapshot_than_ever`, and the real task's test |
 | the first chunk of a newer snapshot counts | `a_stream_gets_further_when_its_slot_holds_more_of_a_snapshot_than_ever` |
+| each pass counts for itself, or a file that comes again counts twice | `a_stream_that_is_begun_again_has_to_come_further_than_before`, on the real task |
 | **3.** the bound is not doubled, or one sending is left out | `a_leader_that_hears_no_answer_loses_its_slot_to_the_next_stream_that_asks` |
 | **4.** a complete stream's slot goes | `a_stream_whose_install_waits_keeps_its_slot` |
-| the queue is not asked | `a_chunk_in_the_nodes_queue_keeps_the_slot_of_its_stream` |
+| the queue is not asked, or a chunk of another stream keeps the slot | `a_chunk_in_the_nodes_queue_keeps_the_slot_of_its_stream` |
 | **5.** the install's time counts | `the_time_of_an_install_counts_against_no_stream`, `a_long_install_costs_no_other_stream_its_slot` |
 | **6.** the planner is not told | `a_stream_whose_last_chunk_cannot_be_written_is_not_installed_before_it_is_sent_again` |
 | a removal leaves the slots taken (`Snapshots::forget`) | `a_range_that_leaves_the_node_gives_its_slots_back` |
-| the bound of start-overs | `a_stream_that_lost_its_slot_starts_over_once_and_installs` |
+| a slot that is passed on has no time of its own | `a_stream_that_lost_its_slot_starts_over_once_and_installs` |
 | **1.** in a whole run, with #395's case | `a_range_comes_back_to_a_node_whose_slots_are_held_for_ranges_that_left_it`, and its pair under `StuckSlotIsKept` |
 | **1.** with #394's case | `a_slot_whose_range_goes_on_by_the_next_leaders_log_goes_to_a_stream_that_asks`, on the real task |
 
@@ -45028,7 +45038,8 @@ seed 80. Every range of that run that a snapshot was begun for was installed by 
 its stream up and began it again later. At the end of that run two ranges count as answered and not installed, and
 before the rule none did. Both were installed. A last `Waiting` went out 3.1 ms after the one install and 32 ms after the
 other, and the count read it as a new beginning. Both ranges apply entries afterwards
-([51856229831](https://github.com/pchrysostomou/ananke/actions/runs/51856229831)). The sweeps do not show that a range comes back sooner. The case above
+([51856229831](https://github.com/pchrysostomou/ananke/actions/runs/51856229831)). The one range that counts so on seed 615 and did not before is the same case
+([51858848446](https://github.com/pchrysostomou/ananke/actions/runs/51858848446)). The sweeps do not show that a range comes back sooner. The case above
 does. Since runs move, `StuckSlotIsKept` stays in the set of faults that the as-found node has.
 
 ### What is not covered
@@ -45038,6 +45049,11 @@ does. Since runs move, `StuckSlotIsKept` stays in the set of faults that the as-
 - The time that the task spends on other work than an install counts, such as a removal. Rule 4 covers the chunks
   that came meanwhile.
 - A stream that its leader began again has to come as far as before within the bound, or it can lose its slot.
+- A leader that lets more than the bound pass between two chunks, again and again, loses the slot each time that
+  another stream asks. With one such stream more than there are slots they take the slots from each other, and none
+  ends. The node before ended them one after the other. Two streams at one slot, each asking 0.5 s behind the other's
+  chunk, changed hands 15 times in 8 s and did not end, and before they had both ended after 6.1 s ([51858848446](https://github.com/pchrysostomou/ananke/actions/runs/51858848446)).
+  So slow is only a leader whose own `snapshot` task is busy, with installs or with more streams than it can serve.
 - By reading: two builds in one cluster change nothing here. No message has changed.
 
 ---
