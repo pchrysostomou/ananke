@@ -194,13 +194,13 @@ pub enum RangeVariant {
     IncarnationPerRangeStream,
     /// A placeholder grants votes: a node that holds no replica of a range answers
     /// that range's `PreVote` and `RequestVote` granted, every one it receives, with
-    /// nothing durable, where SHARD.md §5 has a placeholder grant nothing (Q22) and
-    /// D-033's usual rules were written for a server with a store to hold a vote in.
-    /// Check 20 sees the first grant: a `RaftVote` granted for a range its node has
-    /// traced no `RangeCreated` of (SHARD.md §8, §10). A placeholder that keeps no
-    /// vote can give one term's vote to two candidates, and a right half whose other
-    /// replicas are down elects with it.
+    /// nothing durable, also where its engine has held the range or was built anew, where
+    /// SHARD.md §5 has it silent (Q22). Check 20 sees the first grant: a `RaftVote` granted
+    /// for a range its node has traced no `RangeCreated` of, with no `RangePromised` before it
+    /// (SHARD.md §8, §10). A placeholder that keeps no vote can give one term's vote to two
+    /// candidates.
     // D-109
+    // D-NNN: a correct one votes too, and says what it keeps.
     UninitialisedReplicaVotes,
     /// A node installs every snapshot it is streamed, where SHARD.md §5's overlap rule
     /// (Q27) installs one only if its span overlaps no other initialised replica on the

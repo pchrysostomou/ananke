@@ -1657,7 +1657,7 @@ struct PlaceholderGrants {
 fn placeholder_grants_judged(records: &[TraceRecord]) -> PlaceholderGrants {
     let mut found = PlaceholderGrants::default();
     // Check 20 fed every record but the grants, cloned at each grant to judge it alone.
-    let mut fold = invariants::PlaceholderGrantsNothing::default();
+    let mut fold = invariants::PlaceholderVotesOnce::default();
     let mut placeholders: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut restated: BTreeSet<(u64, u64)> = BTreeSet::new();
     // (node, range): restated before the node's refusal, and nothing since.
