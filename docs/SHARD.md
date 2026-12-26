@@ -1319,16 +1319,17 @@ touches no range that is 0 or 1 (Q9), is not `Live`, has something in flight, or
 known leader. Ranges 0 and 1 count towards their nodes' loads.
 
 The rebalancer touches no range that is merging or frozen: it moves no replica of it and
-asks for no transfer of its leadership. It goes on with the other ranges meanwhile. How it
-learns of such a range is open, since meta never gets that state and a node answers with
-counts (Q31, D-208). Before `MergeBegin` it may still move a replica of either range. The
+asks for no transfer of its leadership. It goes on with the other ranges meanwhile. Meta
+never gets that state. The node that leads the range says it: a node answers for each of its
+replicas whether the descriptor that it has applied is live (Q31, D-246). Before `MergeBegin` it may still move a replica of either range. The
 merge is then refused and the operator asks again, which costs an attempt and never safety
 (D-208).
 
 At most four moves are in flight across the cluster and one per range (Q30). The
-rebalancer learns replica sets from meta, which lags by one update, and each node's
-replica, leader and quarantined counts by asking the node, answered from its memory, not
-from a Raft write; a move's completion it reads from the moved range's leader (Q31).
+rebalancer learns the voters of each range from meta, which lags by one update. It asks
+each node which replicas the node holds, which of them lead, which are quarantined, and
+where a change of voters or a hand-over is under way. The node answers from its memory, not
+from a Raft write (D-246). A move's completion it reads from the moved range's leader (Q31).
 
 **A move, made safe by joint consensus (SPEC §4: "Uses joint consensus per move").**
 Moving range X's replica from node `s` to node `d` is one change: the rebalancer sends
@@ -1541,7 +1542,12 @@ The checks run where RAFT.md §2's do: the folds in one incremental checker, fed
 records since its last look every ten slices of fifty milliseconds and stopping the run
 at its first violation, and re-run over the whole trace at the end (D-046); the rest in
 `sim/` at the end. Checks 1 to 4 live in `ananke-raft`, over a generic group key, and
-checks 7 to 25 in `ananke-shard` (Q40). RAFT.md §2's checks carry over
+checks 7 to 25 in `ananke-shard` (Q40). A record of one range costs a fold as much in a
+run of 1 000 ranges as in one of ten. Three kinds cost more, by the number of their node's
+ranges: a crash, a refusal, and a start's `RangesRestated`. So does a record while an
+overlap waits for the record that parts it (D-224). The folds keep their state in maps that
+count each lookup and each entry of a walk, and `sim/tests/steps.rs` holds the counts, on
+runs that it writes (D-248). RAFT.md §2's checks carry over
 with their state keyed by range first:
 
 1. **Election safety**, from a map of (range, term) to server. Today the key is the term
@@ -1967,11 +1973,13 @@ install, from its `RaftSnapshotHeld` to its restatement at the switch or to its
 `RaftSnapshotReleased`, where a hold longer than ten maximum election timeouts is a gap itself,
 however it ends (D-091, D-134, D-237); one whose node holds its core to delete it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to
 its `RangeCollectionReleased`, where its clock goes on without that time, if the node ends the
-hold within three minimum election timeouts of its clock (D-166); and one after its
+hold within three minimum election timeouts of its clock from the deletion's turn (D-166), and
+within ten maximum ones in all. The turn is where the node last ended an install of another
+range in the hold, or a take of one that it had begun before the hold (D-247); and one after its
 `RangeRemoved`. A longer hold excuses nothing, nor does one that a crash cuts, and a second one
 before the replica campaigned, voted or heard its leader takes the excuse of the first back. A
 hold to delete a replica that neither record ends is a gap itself too, once it has lasted longer
-than the bound (D-166). A removed replica that waits ten
+than the bound from its turn, or than an install's in all (D-166, D-247). A removed replica that waits ten
 maximum election timeouts before asking for a newer descriptor (§7) is the first of
 these. While it does not know of the commit it stands for election as well, and an answer to
 that is no message from a leader. The membership scenario on the node, whose servers delete
@@ -3489,6 +3497,9 @@ laptop or the same merge. Question 1 is answered (D-191, D-208).
   Phase 2's network faults with every crash restarted, passes the checks above, without the
   timer check (Q39), on every seed of every tier that runs it, and the balance check on every
   one of them that is scheduled uniformly, as every check about time is asked (§8, D-242).
+  The folds can read such a run: a written one of 1 000 ranges takes both layers 0.2 s and
+  took them 2.6 s. What `sim/raft.rs` asks once at the end still walks the whole trace for
+  each range (D-248).
   The common rule's every tier does not apply to it. Its tiers are set by its measured
   cost within D-040's budget (Q30): it runs in CI, as D-011 requires of an exit criterion
   (DECISIONS.md:173-174), on the seed count its cost allows there, and at the gate, the
@@ -3908,11 +3919,12 @@ most four moves across the cluster and one per range at once; tier chosen by mea
 cost within D-040's budget. Reason: SPEC.md:308 gives the number and nothing else, and a
 bound the correct system has not been measured against checks nothing (D-039).
 
-**Q31. What the rebalancer reads.** _Tunable._ Replica sets from meta; each node's
-replica, leader and quarantined counts asked of the node and answered from memory; a
-move's completion read from the moved range's leader. Reason: SPEC is silent; meta lags
-by one update at most, and counts answered from memory put no write on any Raft group
-(§7).
+**Q31. What the rebalancer reads.** _Tunable._ The voters of each range from meta; which
+replicas each node holds, which of them lead and which are quarantined, asked of the node and
+answered from memory; a move's completion read from the moved range's leader. Reason: SPEC is
+silent; meta lags by one update at most, and an answer from memory puts no write on any Raft
+group (§7). A node answers with the ranges' ids and not with counts, since the policy has to
+name a range that a node leads (D-246).
 
 **Q32. The replication factor.** _Tunable._ Three replicas for every range, three
 bootstrap nodes. Reason: no document named one; Phase 2's scenarios run three and five

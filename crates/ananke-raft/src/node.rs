@@ -1247,6 +1247,7 @@ async fn incarnation<E: Environment>(
                         request.command,
                         Command::DescribeRange
                             | Command::ProbeReplica
+                            | Command::NodeSummary
                             | Command::MoveReplica { .. }
                     )
                 {

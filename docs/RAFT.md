@@ -286,10 +286,10 @@ A server that is gone would hold the group so for as long as the leader leads. S
 gives the change up once a server that it adds has answered nothing for ten maximum election
 timeouts, in the leader's own ticks and from the acceptance on (thesis §4.2.1). An answer is
 whatever the leader takes from that server: any answer to an append, or word that the snapshot
-streamed to it has got further than before. So a server that is slow is never cut off, unless
-its answers to appends are lost as well while a stream that started over covers the same ground
-for ten timeouts. One that answers and never catches up keeps its change. Silence of a voter in
-force ends no change.
+streamed to it has got further than before. So a server that is slow is cut off in two cases
+only. Its answers to appends are lost while a stream that started over covers the same ground
+for ten timeouts. Or it takes longer than that to switch to a snapshot that it has whole. One
+that answers and never catches up keeps its change. Silence of a voter in force ends no change.
 With the change go the learners and what the leader knew of them, a stream to one of them
 ends, and a late answer counts for nobody. The configuration in force is what it was, and the
 change's no-op stays in the log. The operator asks again if it wants the change still.
@@ -770,14 +770,18 @@ Holds of one replica that follow each other, each released and the next one take
 a minimum election timeout later, count as one (D-237). A node also holds a replica of its own that it is about to delete
 (SHARD.md §7, step 5), and the bound is not asked of that one from its
 `RangeCollectionHeld` on, if the node ends the hold within three minimum election timeouts of
-its clock. Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its
+its clock, counted from the deletion's turn, and within ten maximum ones in all. The turn is
+where the node last ended an install of another range in the hold, or a take of one that it had
+begun before the hold, and else the hold's beginning. The node's own deletion of another range
+does not move it (D-247). Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its
 clock goes on without the time of the hold. The core needs no longer than that: as the hold
 ends, it steps the ticks that it missed. A longer hold excuses nothing, nor does one that a
 crash cuts: the replica is silent for all of its time. A second hold before the replica has
 campaigned, voted or heard its leader excuses nothing either, and takes the excuse of the first
 back. A term that the node states of a follower in the hold is none of these, and no start of
 the replica. A hold of this kind that neither the deletion nor the release ends fails the check
-itself too, once it has lasted longer than the bound (D-166). One check is
+itself too, once it has lasted longer than the bound from its turn, or than an install's in all
+(D-166, D-247). One check is
 pre-vote's own property (thesis §9.6), asked of each of the isolated node's replicas
 (PROPOSED D-071): a replica on a server the schedule isolated has, at the heal,
 the term it had when the isolation began — a term is a range's, and one range's
