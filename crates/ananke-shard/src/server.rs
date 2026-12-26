@@ -1245,8 +1245,9 @@ impl<E: Environment> ServerHost<E> {
     ///
     /// Only a write that is gone for good is left out ([`once::is_gone`]). The replica may not have
     /// applied a split, so its log says nothing for certain above its commit. It can be behind and
-    /// not have come to the write yet. Or another leader's entry has the write's place in it, and
-    /// the write commits at a server that this one never heard of, since the range is being moved.
+    /// not have come to the write yet. Or another leader's entry has the write's place in it, and a
+    /// server that still has the write's own entry leads later and commits it. That can happen while
+    /// the range is being moved, which is also when a node gives it up.
     // D-NNN
     fn keep_record(&self, range: RangeId, core: &Raft, replica: &mut Replica) {
         if self.range_variants.contains(RangeVariant::SpanBeforeRecord) {
