@@ -2986,18 +2986,25 @@ mod tests {
     /// range 0 about servers 4 and 5 before they join, so every run of this scenario is another
     /// one, and none of a hundred thousand uniform ones has such a range. Since D-230 servers 4
     /// and 5 answer a leader that they have no address of.
+    ///
+    /// D-249 changed what the clients do with a refusal, so that every run of this scenario is
+    /// another one again, and D-250 changed when a leader takes a snapshot and a write. The
+    /// clients and the cores are those from before as well.
     // D-222: a write that no server heard is no evidence. D-223, D-230: the run as it was found.
+    // D-249, D-250: the run as it was found, as before.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
         const RANGE: u64 = 2;
         let report = run_on_node(
             Cluster::Node,
             4088,
-            Variant::Correct,
+            Variants::of(&[Variant::TakesWhileItStreams, Variant::WritesDuringAHandOver]),
             NodeVariants::correct(),
             RangeVariants::of(&[
                 RangeVariant::EntryLeavesOutAddresses,
                 RangeVariant::UnroutedAnswerDropped,
+                RangeVariant::ClientTakesAnyRefusal,
+                RangeVariant::SpanBeforeRecord,
             ]),
         );
         assert!(report.uniform(), "seed 4088 is uniformly scheduled");
