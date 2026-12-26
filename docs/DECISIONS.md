@@ -47155,9 +47155,10 @@ moment the node does not name it, where a `ProbeReplica` would find it already.
 the one to believe: no two servers lead in one term. What an old answer can cost is an attempt, or a replica in a poor
 place, and never safety, since every step is looked at again by the one who carries it out. A move names the generation it was
 decided at, and the range's leader refuses it at another one. The destination is asked again whether it holds a replica (D-163,
-D-234). A leader refuses a second change while one is under way (D-029). A hand-over is refused by a server that does not
-lead, and to one that is no voter. A node that loses its store after it has answered can be given a replica that never votes.
-It counts for commits behind a fence (D-212), and the next answer has it moved away again.
+D-234). A leader refuses a second change while one is under way (D-029). A server that does not lead refuses a
+hand-over. A leader that is asked for one to a server that is no voter does nothing, and does not say so. A node that
+loses its store after it has answered can be given a replica that never votes. It counts for commits behind a fence
+(D-212), and the next answer has it moved away again.
 
 **What is refused.** The decoder takes nothing that the encoder does not give: a cut anywhere, a byte too many, a flag
 that it does not know, and ranges that do not ascend, so also one that is named twice. An unknown flag is no reason to go on
@@ -47167,8 +47168,8 @@ an empty list.
 
 **A node of an older build** does not know tag 23. Its `net` task reads the packet as a request, as a collector's read
 and as an answer, and drops it as none of them. It counts nothing, traces nothing and answers nothing. The asker's time
-runs out, and the node stands in the view as one that did not answer. A one-group server of this build answers that it has no
-such range.
+runs out, and the node stands in the view as one that did not answer. This is known from reading the code alone: no run
+has an older build in it. A one-group server of this build answers that it has no such range.
 
 **The view.** `View::of` puts meta's records and the answers together. The voters are meta's. A node that has a replica
 and is none of them has a leftover. What is under way, and whether the range is live, is the word of the leader with the
