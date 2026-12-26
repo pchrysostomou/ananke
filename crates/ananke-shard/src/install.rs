@@ -704,14 +704,29 @@ pub(crate) fn admission(
     if variants.contains(RangeVariant::SnapshotOverlapsReplica) {
         return Admission::Install;
     }
-    let overlaps = held.iter().any(|(other, held)| {
-        *other != range && held.start < streamed.end && streamed.start < held.end
-    });
-    if overlaps {
+    if over_the_span(range, streamed, held).next().is_some() {
         Admission::Overlaps
     } else {
         Admission::Install
     }
+}
+
+/// The replicas among `held` that lie over the span of `streamed`, a snapshot of `range`. The
+/// overlap rule refuses the snapshot for them ([`admission`]), and it is them that the node asks
+/// about when it has refused a new replica for them (`SnapshotTask::ask_about`), so that the two
+/// name the same.
+// D-110
+// D-254: the node asks about them.
+fn over_the_span<'a>(
+    range: RangeId,
+    streamed: &'a RangeDescriptor,
+    held: &'a BTreeMap<RangeId, RangeDescriptor>,
+) -> impl Iterator<Item = RangeId> + 'a {
+    held.iter()
+        .filter(move |&(other, held)| {
+            *other != range && held.start < streamed.end && streamed.start < held.end
+        })
+        .map(|(other, _)| *other)
 }
 
 /// The spans the switch of an install onto a store of `prefix` replaces, where the host
@@ -2808,8 +2823,11 @@ impl<E: Environment> Task<E> {
         );
         let descriptor = match (admitted.refused(), descriptor) {
             (None, Some(descriptor)) => descriptor,
-            (reason, _) => {
+            (reason, descriptor) => {
                 let reason = reason.unwrap_or(StartOver::Unusable);
+                if let Some(descriptor) = descriptor {
+                    self.ask_about(range, &descriptor, reason);
+                }
                 return self
                     .placeholder_refused(range, asker, &install, reason)
                     .await;
@@ -2849,6 +2867,7 @@ impl<E: Environment> Task<E> {
                 self.range_variants,
             );
             if let Some(reason) = admitted.refused() {
+                self.ask_about(range, &descriptor, reason);
                 drop(inside);
                 drop(source);
                 return self
@@ -3043,6 +3062,33 @@ impl<E: Environment> Task<E> {
             install.at.echoed(),
         )
         .await;
+    }
+
+    /// The node has just refused, for `reason`, to make a replica of `range` with the span of
+    /// `streamed`. Where that is for replicas of its own over that span, each may be one that its
+    /// range dropped and that nobody feeds any more, and until it is gone `range` has no replica
+    /// here. So the node asks at once whether it is still a voter there
+    /// ([`QuietRanges::in_the_way`](crate::collection::QuietRanges::in_the_way)). The stream comes
+    /// again after every wait of its leader's, so where a question or its answer is lost, the next
+    /// refusal asks again.
+    ///
+    /// **An install onto a replica that the node holds asks nobody.** What it is refused for is as
+    /// a rule the replica that belongs there, a right half beside its parent's old snapshot, and a
+    /// newer take of the parent ends it. `ReplicaInTheWayWaits` asks nobody here either.
+    // D-254
+    fn ask_about(&self, range: RangeId, streamed: &RangeDescriptor, reason: StartOver) {
+        if reason != StartOver::Overlaps
+            || (self.range_variants).contains(RangeVariant::ReplicaInTheWayWaits)
+        {
+            return;
+        }
+        let Some(quiet) = &self.quiet else { return };
+        let in_the_way: Vec<RangeId> =
+            over_the_span(range, streamed, &lock(&self.descriptors)).collect();
+        let now = self.env.clock().now();
+        for old in in_the_way {
+            lock(quiet).in_the_way(old, now);
+        }
     }
 
     /// The install did not switch: the staging directory starts over, the sender is
@@ -6809,6 +6855,8 @@ pub(crate) mod tests {
     // D-211: the mark that nothing asks.
     #[test]
     fn an_install_onto_a_held_replica_is_refused_where_it_overlaps_another_or_names_no_span() {
+        use crate::collection::{QuietRanges, followers};
+
         let before = described(R2, "k0", "k2", 1);
         let left = described(R2, "k0", "k1", 2);
         let right = described(R9, "k1", "k2", 2);
@@ -6826,6 +6874,13 @@ pub(crate) mod tests {
                     vote: None,
                 };
                 task.marks = Marks::as_left(&[(R2, mark)]);
+                // D-254: what refuses this install asks about nobody, however long the silence.
+                let quiet = QuietRanges::new(Duration::from_secs(2));
+                let quiet = Arc::new(std::sync::Mutex::new(quiet));
+                task.quiet = Some(quiet.clone());
+                let cores = followers(&[R2, R9]);
+                assert!(lock(&quiet).due(&cores, env.clock().now()).is_empty());
+                env.clock().sleep(Duration::from_secs(1)).await;
                 let from = FOLLOWER;
                 let source = PathBuf::from("/n1/staging-r2-s3");
                 checkpoint_of(&env, R2, 30, streamed.as_ref(), &source).await;
@@ -6865,6 +6920,7 @@ pub(crate) mod tests {
                     crate::server::Local::Snapshot(SnapAnswer::Switched { .. }) => "switched",
                     _ => "something else",
                 });
+                assert!(lock(&quiet).due(&cores, env.clock().now()).is_empty());
                 let sent = answered(&env, &follower).await;
                 (let_go, store.applied(), sent)
             });
@@ -9342,6 +9398,123 @@ pub(crate) mod tests {
                     (Some(SnapshotStatus::Installed), true, true),
                     "the same install where the range is not held creates it"
                 );
+            }
+        }
+    }
+
+    /// A refused placeholder's install has its node ask about the old replica over that span, at
+    /// the next tick, and about no other. It asks none that heard a leader less than one longest
+    /// election timeout ago (200 ms here), nor again while its last question is younger than that,
+    /// and it asks at whichever ask of the overlap rule the refusal comes. Nothing is asked where
+    /// the range itself is there, for a system range, nor under `ReplicaInTheWayWaits`.
+    // D-254
+    #[test]
+    fn a_refused_new_replica_has_its_node_ask_about_the_old_one_in_its_way_at_the_next_tick() {
+        use crate::collection::{QuietRanges, followers};
+        use crate::system::META_RANGE as META;
+
+        const R7: RangeId = RangeId(7);
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Case {
+            /// P's old replica is there from the start: the first ask refuses.
+            FirstAsk,
+            /// It gets its descriptor as the switch is near: the second ask refuses.
+            SecondAsk,
+            /// The range is there itself.
+            HereAlready,
+            /// What lies over the span is a system range.
+            System,
+            /// The variant.
+            Waits,
+        }
+        let millis = |n| Duration::from_millis(n);
+        for case in [
+            Case::FirstAsk,
+            Case::SecondAsk,
+            Case::HereAlready,
+            Case::System,
+            Case::Waits,
+        ] {
+            let (asked, trace) = on_a_node(move |env| async move {
+                let over = |range| described(range, "k0", "k9", 1);
+                // R7 is held too and lies elsewhere.
+                let beside = described(R7, "m0", "m9", 1);
+                let mut held = vec![beside.clone()];
+                match case {
+                    Case::FirstAsk | Case::Waits => held.push(over(R2)),
+                    Case::SecondAsk => {}
+                    Case::HereAlready => held.push(described(R9, "k1", "k2", 2)),
+                    Case::System => held.push(over(META)),
+                }
+                let (mut task, _store, _local, _follower) = task_on(&env, R7, &held).await;
+                if case == Case::Waits {
+                    task.range_variants = RangeVariants::of(&[RangeVariant::ReplicaInTheWayWaits]);
+                }
+                let quiet = Arc::new(std::sync::Mutex::new(QuietRanges::new(millis(2_000))));
+                task.quiet = Some(quiet.clone());
+                let cores = followers(&[META, R2, R7, R9]);
+                let began = env.clock().now();
+                assert!(lock(&quiet).due(&cores, began).is_empty());
+                let streamed = described(R9, "k1", "k2", 2);
+                let mut asked = Vec::new();
+                for attempt in 1..=4 {
+                    env.clock().sleep(millis(100)).await;
+                    let source = PathBuf::from(format!("/n1/staging-r9-s3-{attempt}"));
+                    checkpoint_of(&env, R9, 40, Some(&streamed), &source).await;
+                    let install = Install {
+                        range: R9,
+                        from: FOLLOWER,
+                        at: Identity {
+                            term: 2,
+                            last_index: 40,
+                            last_term: 2,
+                            take: TAKE,
+                        },
+                        source,
+                        spans: vec![KeyPrefix::group(R9.get()).span()],
+                        repair_in_switch: true,
+                        reopens_engine: false,
+                        adopted: false,
+                    };
+                    if case == Case::SecondAsk {
+                        lock(&task.descriptors).remove(&R2);
+                        let descriptors = task.descriptors.clone();
+                        let old = over(R2);
+                        *lock(&task.at_the_switch) = Some(Box::pin(async move {
+                            lock(&descriptors).insert(R2, old);
+                        }));
+                    }
+                    task.install_placeholder(R9, asker(FOLLOWER), install).await;
+                    let now = env.clock().now();
+                    asked.push(lock(&quiet).due(&cores, now));
+                }
+                let old = vec![(R2, began)];
+                (asked, old)
+            });
+            let refused = trace
+                .iter()
+                .filter(|record| {
+                    matches!(
+                        &record.event,
+                        TraceEvent::RaftSnapshotStartOver {
+                            reason: StartOver::Overlaps,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(refused, 4, "every install was refused for overlap");
+            let (asked, old) = asked;
+            let none = Vec::new();
+            match case {
+                // After 100 ms, 200 ms, 300 ms and 400 ms.
+                Case::FirstAsk | Case::SecondAsk => {
+                    assert_eq!(asked, [none.clone(), old.clone(), none, old]);
+                }
+                Case::HereAlready | Case::System | Case::Waits => {
+                    assert_eq!(asked, [none.clone(), none.clone(), none.clone(), none]);
+                }
             }
         }
     }
