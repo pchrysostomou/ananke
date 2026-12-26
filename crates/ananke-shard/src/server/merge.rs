@@ -104,7 +104,7 @@ fn effect_of(
                     begun: subsume.begun,
                     index,
                     generation: descriptor.generation,
-                    voters: at.voters.iter().map(|voter| voter.0).collect(),
+                    voters: subsume.voters.iter().map(|voter| voter.0).collect(),
                 };
                 Effect {
                     descriptor,

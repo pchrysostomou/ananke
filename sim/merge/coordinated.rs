@@ -157,7 +157,7 @@ impl Pair {
 
     /// Every node fails and starts again on what its disk holds, one after the other. Each has a second
     /// for it, in which the three of them elect.
-    fn start_again(&mut self) {
+    fn each_starts_again(&mut self) {
         for (node, config) in self.cluster.nodes.clone() {
             self.cluster.sim.crash(node);
             self.cluster.sim.restart(node);
@@ -230,7 +230,7 @@ pub fn attempt(seed: u64, shape: Shape) -> Attempt {
         }
         Shape::LateSubsume | Shape::LateSubsumeAfterStart => {
             if shape == Shape::LateSubsumeAfterStart {
-                pair.start_again();
+                pair.each_starts_again();
             }
             pair.repeats(RIGHT, &subsume, from, |record| {
                 takes(At::Frozen, &record.event, begun).then_some(())

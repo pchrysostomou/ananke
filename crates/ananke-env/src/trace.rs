@@ -1547,7 +1547,7 @@ pub enum TraceEvent {
         index: u64,
         /// The merge's right generation.
         generation: u64,
-        /// The voters at the subsume.
+        /// The voters that the entry names. They are the range's own, or it takes no effect.
         voters: Vec<u64>,
     },
     /// A replica of L applied a `Merge` that took effect (SHARD.md §6).
