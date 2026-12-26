@@ -673,13 +673,13 @@ pub fn complete_late(seed: u64, hidden: bool) -> Silent {
     run.finish(None)
 }
 
-/// The operator reaches meta and no voter of X, on one seed. X moves from node 3 to node 4 first,
-/// and node 3 gets the lead of range 0 and of meta. Then X is to move from node 4 to node 5. As its
-/// leader accepts that, the operator is cut off from every node but node 3, for so much longer than
-/// its patience that it reads meta twice in between. The patience is half of the time that the
-/// leader waits, and the move completes within it. With `held` node 5 is cut off from the other
-/// nodes as well, and so the move completes only afterwards. The operator reaches the other nodes
-/// again as soon as X's leader has the new descriptor.
+/// The operator reaches meta and no voter of X, on one seed. Node 3 gets the lead of range 0 and of
+/// meta first, and X moves from node 3 to node 4. Once meta has heard of that, X is to move from
+/// node 4 to node 5. As its leader accepts this, the operator is cut off from every node but node 3,
+/// for so much longer than its patience that it reads meta twice in between. The patience is half of
+/// the time that the leader waits, and the move completes within it. With `held` node 5 is cut off
+/// from the other nodes as well, and so the move completes only afterwards. The operator reaches the
+/// other nodes again as soon as X's leader has the new descriptor.
 ///
 /// # Panics
 ///
@@ -688,11 +688,16 @@ pub fn complete_late(seed: u64, hidden: bool) -> Silent {
 pub fn leave_only_meta(seed: u64, held: bool) -> Silent {
     let chunk = RaftConfig::default().snapshot_chunk;
     let mut run = Run::new(seed, Variants::correct(), chunk);
-    run.begin(INCOMING, PATIENCE);
-    run.ended();
     run.hand_over(ROOT_RANGE);
     run.hand_over(META_RANGE);
-    run.initial = described(&mut run.cluster);
+    run.begin(INCOMING, PATIENCE);
+    run.ended();
+    // X's leader tells meta, and asks again after a while if nobody answers.
+    let heard = (0..10).any(|_| {
+        run.initial = described(&mut run.cluster);
+        run.initial.voters.contains(&ServerId(INCOMING))
+    });
+    assert!(heard, "seed {seed}: meta has not heard that X is on node 4");
     let from = run.cluster.sim.trace_len();
     run.begin_from(INCOMING, OTHER, silence() / 2);
     run.accepted(OTHER);
