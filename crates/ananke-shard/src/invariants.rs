@@ -166,7 +166,7 @@ use removal::RemovalEvidence;
 mod returning;
 use returning::Returning;
 
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
@@ -234,9 +234,17 @@ pub struct Descriptors {
     restated: Set<u64>,
     /// Every statement a value is held to, per range: a restatement and an install,
     /// each at its index. Judged when it is traced and again at every later value of
-    /// its range, so a value traced after it at or below its index is held to it too.
+    /// its range that can say something else of it ([`Descriptors::touched`]), so a value
+    /// traced after it at or below its index is held to it too.
     // D-107
     statements: Map<u64, Vec<Statement>>,
+    /// Where each statement was made: (range, index, place in `statements`).
+    // D-NNN
+    stated_at: Set<(u64, u64, usize)>,
+    /// The statements that were found ahead of the value under them: (range, their later
+    /// generation, place in `statements`).
+    // D-NNN
+    ahead: Set<(u64, u64, usize)>,
     /// What each replica last stated of itself, by (node, range): its applied index and its
     /// descriptor. It ends with the replica, and where a creation gives the replica a value.
     // D-224
@@ -359,11 +367,13 @@ impl Descriptors {
         let at = self.by_range.entry(range).or_default();
         match at.get(&index) {
             None => {
+                let generation = held.generation;
                 self.by_generation
-                    .entry((range, held.generation))
+                    .entry((range, generation))
                     .or_insert_with(|| held.clone());
                 at.insert(index, held);
-                self.judge(range);
+                let touched = self.touched(range, index, generation);
+                self.judge(range, touched);
             }
             Some(agreed) if *agreed == held => {}
             Some(agreed) => {
@@ -402,18 +412,40 @@ impl Descriptors {
         if let Some(node) = node {
             self.own.insert((node, range), (index, held.clone()));
         }
-        self.statements.entry(range).or_default().push(Statement {
+        let statements = self.statements.entry(range).or_default();
+        let place = statements.len();
+        statements.push(Statement {
             index,
             held,
             node,
             what,
         });
-        self.judge(range);
+        self.stated_at.insert((range, index, place));
+        self.judge(range, [place]);
     }
 
-    /// Judges every statement of `range` against the map as it stands.
+    /// The statements of `range` of which the value just put at `index`, of `generation`, can say
+    /// something new, by their places: those that it is now the value under, and those that were
+    /// ahead of the value under them and wait for its generation. Any other has the value under
+    /// it that it had when it was last judged, and does not wait for this one.
+    // D-NNN
+    fn touched(&self, range: u64, index: u64, generation: u64) -> Set<usize> {
+        let later = (Excluded(index), Unbounded);
+        let next = (self.by_range.get(&range)).and_then(|values| values.range(later).next());
+        let to = match next {
+            Some((next, _)) => Excluded((range, *next, 0)),
+            None => Included((range, u64::MAX, usize::MAX)),
+        };
+        let under = self.stated_at.range((Included((range, index, 0)), to));
+        let ahead = (range, generation, 0)..=(range, generation, usize::MAX);
+        let ahead = self.ahead.range(ahead);
+        under.chain(ahead).map(|(.., place)| *place).collect()
+    }
+
+    /// Judges the statements of `range` at `places`, in the order in which they were traced,
+    /// against the map as it stands.
     // D-107
-    fn judge(&mut self, range: u64) {
+    fn judge(&mut self, range: u64, places: impl IntoIterator<Item = usize>) {
         if self.violation.is_some() {
             return;
         }
@@ -423,7 +455,8 @@ impl Descriptors {
             return;
         };
         let mut violation = None;
-        for statement in statements {
+        for place in places {
+            let statement = &statements[place];
             let Some((_, agreed)) = values.range(..=statement.index).next_back() else {
                 continue;
             };
@@ -437,6 +470,7 @@ impl Descriptors {
                 statement.what,
             );
             if held.generation > agreed.generation {
+                self.ahead.insert((range, held.generation, place));
                 if let Some((taken, _)) = values
                     .range((Excluded(index), Unbounded))
                     .find(|(_, value)| value.generation == held.generation)
@@ -5461,6 +5495,44 @@ mod tests {
         later.extend(&split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6));
         let why = later.verdict().unwrap_err();
         assert!(why.contains("restated at index 12"), "{why}");
+    }
+
+    /// Two statements that one value makes wrong: the clause names the one traced first, whichever
+    /// was made at the lower index.
+    // D-NNN
+    #[test]
+    fn of_two_statements_that_a_value_makes_wrong_the_first_traced_is_named() {
+        for (first, second) in [((2, 12), (3, 11)), ((3, 11), (2, 12))] {
+            let mut checker = Checker::new(true);
+            checker.extend(&before_a_split());
+            for (node, at) in [first, second] {
+                checker.push(&recovered(node, 2, at));
+                checker.push(&stated(node, 2, at, b"a", b"z", 1));
+            }
+            assert!(checker.verdict().is_ok(), "{:?}", checker.verdict());
+            checker.extend(&split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6));
+            let (node, at) = first;
+            let named =
+                format!("node Some({node})'s replica of range 2 was restated at index {at} ");
+            let why = checker.verdict().unwrap_err();
+            assert!(why.contains(&named), "{why}");
+        }
+    }
+
+    /// A statement ahead of the map goes on waiting when a value that is not of its generation is
+    /// put under it, and is wrong once the range takes its generation past its index.
+    // D-NNN
+    #[test]
+    fn a_statement_ahead_of_a_value_put_under_it_still_waits_for_its_generation() {
+        let mut checker = Checker::new(true);
+        checker.extend(&before_a_split());
+        checker.push(&recovered(2, 2, 12));
+        checker.push(&stated(2, 2, 12, b"a", b"g", 3));
+        checker.extend(&split_records(1, 2, 9, 2, b"m", b"a", b"z", 1, 6));
+        assert!(checker.verdict().is_ok(), "{:?}", checker.verdict());
+        checker.extend(&split_records(1, 2, 15, 2, b"g", b"a", b"m", 2, 7));
+        let why = checker.verdict().unwrap_err();
+        assert!(why.contains("took only at index 15"), "{why}");
     }
 
     #[test]

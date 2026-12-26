@@ -630,7 +630,7 @@ impl Run {
         self.say(OPERATOR, phase(RebalancePhase::Done));
 
         // A run's reads are numbered from the nonce that its start states.
-        let seq = 10 + from + range;
+        let seq = self.run_of(from) + range;
         let answered = TraceEvent::RangeCollectionAnswered {
             server: leader,
             range,
@@ -646,7 +646,7 @@ impl Run {
         let removed = TraceEvent::RangeRemoved {
             range,
             generation: 1,
-            incarnation: 1_000_000_000 + range * 10 + from,
+            incarnation: self.run_of(from) / 10 * 1_000_000_000 + range * 10 + from,
             cause: RangeRemovedCause::Collected,
             kept: Some(RemovalKept {
                 seq,
