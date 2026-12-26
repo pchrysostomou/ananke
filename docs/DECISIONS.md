@@ -47015,11 +47015,13 @@ too, and on 32 of seeds 0 to 199 it came first, so node 4 crashed before its app
 
 The bound on how soon meta names every range (D-113 §6) excused a right half that nobody can lead, because of #220 and until it is
 mended. Now it excuses such a range only where the votes of its placeholders do not make a majority either
-(`RightHalf::still_excused`): two voters lost their stores, or one did and the other had left the range, or no voter has it. #220's own
-shape is asked like any range. A voter whose split made no R beside a part of it (D-214) is not among those that vote: its
-replica of P is quarantined, so its node has lost a store. Over 1,000 seeds of the sharded sweep the exception takes no range,
-and none ends with nobody who can lead it. Without the rule 21 ranges on 17 of the same seeds do ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957242894)). The bound itself holds
-on all of them either way, so what shows the narrower exception is a unit test.
+(`RightHalf::still_excused`): two voters lost their stores, or one did and the other had left the range, or no voter has it. In the
+first two cases the rule on majorities already counts the range as one that can elect nobody, and the bound asks nothing of it. So
+the exception decides in the third alone, where every voter that could vote has nothing of the range. #220's own shape is asked like
+any range. A voter whose split made no R beside a part of it (D-214) is not among those that vote: its replica of P is quarantined,
+so its node has lost a store. Over 1,000 seeds of the sharded sweep the exception takes no range, and none ends with nobody who can
+lead it. Without the rule 21 ranges on 17 of the same seeds do ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957242894)). The bound itself holds on all of them either way, so what
+shows the narrower exception is a unit test.
 
 ### What the pre-vote check reads of a promise
 
