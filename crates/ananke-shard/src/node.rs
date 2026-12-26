@@ -52,7 +52,7 @@ use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::returned::{Asked, Returns, is_a_placeholders_rejection};
-use crate::round::{Act, Cores, Meters, Receipt, Round, Unheld};
+use crate::round::{Act, Cores, HeldFor, Meters, Receipt, Round, Unheld};
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// A future a host hands back, borrowing the host and awaited before the task takes
@@ -81,9 +81,10 @@ pub trait Host {
     /// stepped or held, so a client's request waits for its own range's persist and
     /// for no other's (SHARD.md §4).
     fn local_range(&self, local: &Self::Local) -> RangeId;
-    /// Answers a node-local inventory request, including for a range with no core.
-    /// The Raft task only drains its queue after initial recovery.
-    fn inspect_local(&self, _local: &Self::Local, _has_core: bool) -> bool {
+    /// Answers a node-local inventory request, including for a range with no core, and one
+    /// about every core of the node. The Raft task only drains its queue after initial
+    /// recovery.
+    fn inspect_local(&self, _local: &Self::Local, _cores: &Cores) -> bool {
         false
     }
 
@@ -213,14 +214,26 @@ pub trait Host {
     /// A message for a range this node holds no replica of (SHARD.md §5, Q22): the host
     /// keeps a *placeholder* for the range — no descriptor, no span, no Raft state —
     /// and hands back what the placeholder does with the message, which the node
-    /// executes as a core's early outputs, before the round's sync: a placeholder has
-    /// nothing to persist. The correct placeholder answers an `AppendEntries` as a
-    /// refused server does and grants nothing. The default, a host with no
-    /// placeholders, does nothing with it.
+    /// executes. The correct placeholder answers an `AppendEntries` as a refused server
+    /// does. It votes by the rules of a server with an empty log where the node's engine has
+    /// never held the range, and such an answer waits for its write ([`Answer::persist`]).
+    /// The default, a host with no placeholders, does nothing with it.
     // D-109: a message for a range not held is the placeholder's.
-    fn unheld(&self, range: RangeId, from: ServerId, message: Message) -> Vec<Output> {
-        let _ = (range, from, message);
-        Vec::new()
+    // D-251: and it votes where its engine has never held the range.
+    fn unheld(&self, unheld: Unheld) -> Answer {
+        let _ = unheld;
+        Answer::default()
+    }
+
+    /// The request for a vote that the host kept for `range`, once. A candidate asks once in a
+    /// term, so one that comes while the range's replica is being made here must not be lost. The
+    /// node asks for it when it has the range's core, which takes it before anything else, and
+    /// when a placeholder's vote of the range is on the disk, and then hands it to
+    /// [`Host::unheld`] again. The default, a host that keeps none, has none.
+    // D-251
+    fn asked(&self, range: RangeId) -> Option<Unheld> {
+        let _ = range;
+        None
     }
 
     /// A node-local input for a range this node holds no core of, already counted as
@@ -244,6 +257,34 @@ pub trait Host {
     fn failed(&self, reason: String);
 }
 
+/// What a placeholder does with one message ([`Host::unheld`]), in the order that a core's step
+/// has: what leaves now, what goes to the disk, and what leaves once it is there.
+// D-251: a placeholder votes where its engine has never held the range.
+#[derive(Default)]
+pub struct Answer {
+    /// Executed as a core's early outputs are, before the round's sync.
+    pub early: Vec<Output>,
+    /// The vote, on its way to the disk. It is submitted with the round's persists, and a range
+    /// has one at a time.
+    pub persist: Option<BoxedPersist>,
+    /// Executed once `persist` has resolved.
+    pub later: Vec<Output>,
+}
+
+impl Answer {
+    /// An answer that waits for nothing.
+    #[must_use]
+    pub fn early(early: Vec<Output>) -> Self {
+        Self {
+            early,
+            ..Self::default()
+        }
+    }
+}
+
+/// A placeholder's vote that is not on the disk yet: its range, the write, and what leaves then.
+type Vote = (RangeId, BoxedPersist, Vec<Act>);
+
 /// What a node-local input asks of the range's core ([`Host::local_core`]).
 ///
 /// It is deliberately not an `Input`: the two things a live install needs of a core
@@ -253,7 +294,8 @@ pub trait Host {
 pub enum CoreWork {
     /// A storage switch left the shared engine quiesced. Recovery must reopen it.
     Failed(io::Error),
-    /// A proved collection completed its durable switch. Retire this incarnation. The
+    /// The range's replica is off the disk and out of the node's tables: a collection's, once it is
+    /// proved, or a merge's, whose left neighbour took it in. Retire this incarnation. The
     /// inputs held across the switch are then inputs for a range not held
     /// ([`Host::unheld_local`]).
     Remove,
@@ -263,8 +305,10 @@ pub enum CoreWork {
     /// core's already queue, and nothing steps it until a [`Restore`](Self::Restore)
     /// arrives. A hold asked for while that range's persist is outstanding waits its
     /// turn behind it, like any other local input, so the install never switches under
-    /// a write that is still in flight.
-    Hold,
+    /// a write that is still in flight. A removal and a merge hold a range's core in the same way,
+    /// each with a reason of its own, and only its own end lets the core go.
+    // D-NNN: a hold has a reason.
+    Hold(HeldFor),
     /// The install switched: this is the replica it built, and it replaces the one that
     /// was there. The hold is released with it and the range's held work is stepped
     /// into the new core, in the order it arrived.
@@ -277,7 +321,11 @@ pub enum CoreWork {
     /// already there, because the two differ in what they leave behind: a restore
     /// replaces the replica and a release does not, and a release that quietly
     /// re-restored would hide an install that failed as one that worked.
-    Release,
+    ///
+    /// A removal that did not take place ends so too, and a merge that left the range alone. Each
+    /// names the hold that it ends, and a core that is held for anything else stays held.
+    // D-NNN: a hold has a reason.
+    Release(HeldFor),
 }
 
 /// What the node's `apply` task runs, one job at a time.
@@ -296,6 +344,16 @@ pub enum ApplyWork {
     Collect(crate::collection::Collection),
     /// Committed entries to apply in order.
     Entries(Vec<Entry>),
+    /// Apply the `Merge` that the host parked until R's core stood still (SHARD.md §6, step 3).
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    Merge {
+        /// The entry.
+        entry: Entry,
+        /// The range that it takes in, R.
+        right: RangeId,
+        /// Whether the node had a core of R, which is held for this job. The job's end lets it go.
+        held: bool,
+    },
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
     ///
     /// D-043's *re*take — a fresh checkpoint even at the recorded index, because the
@@ -412,6 +470,11 @@ pub struct Node<E: Environment, H: Host> {
     /// The node's own inputs held for a core whose persist is outstanding, in the
     /// order they arrived (SHARD.md §4).
     deferred: BTreeMap<RangeId, VecDeque<H::Local>>,
+    /// What leaves once a placeholder's vote is on the disk, by its range and the round that
+    /// submitted it. A core that the range gets in between persists in a later round, so its
+    /// resolution is told from this one.
+    // D-251
+    votes: BTreeMap<(RangeId, u64), Vec<Act>>,
     /// Ranges whose persist resolved *inside* [`Node::drive`] rather than through
     /// [`Event::Resolved`], which is only the `PersistsOneAtATime` variant's doing.
     /// The loop drains their held inputs when `drive` hands back, so that variant
@@ -444,6 +507,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             open: BTreeMap::new(),
             frames: Frames::default(),
             deferred: BTreeMap::new(),
+            votes: BTreeMap::new(),
             resolved_inside: VecDeque::new(),
             unrouted: BTreeMap::new(),
         }
@@ -581,7 +645,11 @@ impl<E: Environment, H: Host> Node<E, H> {
                     }
                     // The core's later outputs, then the work held while its persist
                     // was outstanding: the flush that follows is this round's.
-                    let resolved = self.cores.resolved(&self.env, range);
+                    let resolved = match self.votes.remove(&(range, round)) {
+                        // A placeholder's vote, and no core's step (D-251).
+                        Some(early) => self.voted(range, early),
+                        None => self.cores.resolved(&self.env, range),
+                    };
                     self.drive(resolved, Some(round), &mut persists).await?;
                     // The node's own inputs for that core were held beside its
                     // messages, and are stepped in the order they arrived.
@@ -641,10 +709,7 @@ impl<E: Environment, H: Host> Node<E, H> {
     // of its range is.
     async fn local(&mut self, mine: H::Local, persists: &mut Persists) -> io::Result<()> {
         let range = self.host.local_range(&mine);
-        if self
-            .host
-            .inspect_local(&mine, self.cores.core(range).is_some())
-        {
+        if self.host.inspect_local(&mine, &self.cores) {
             return Ok(());
         }
         // A live install's two asks of the core are not steps of it (D-066). The
@@ -664,12 +729,7 @@ impl<E: Environment, H: Host> Node<E, H> {
         // was still in flight would switch the store under that write. What ends a
         // hold is the one thing that must not be queued behind it.
         // PROPOSED(D-083): a live install holds one range and replaces its replica.
-        let held = self.cores.persisting(range)
-            || (self.cores.installing(range)
-                && !self
-                    .config
-                    .variants
-                    .contains(NodeVariant::StepWhileInstalling));
+        let held = self.cores.persisting(range) || self.cores.stands_still(range);
         if self
             .config
             .variants
@@ -719,10 +779,17 @@ impl<E: Environment, H: Host> Node<E, H> {
                 }
                 return Ok(());
             }
-            CoreWork::Restore(core) => return self.restore(range, Some(*core), persists).await,
-            CoreWork::Release => return self.restore(range, None, persists).await,
-            CoreWork::Hold => {
+            CoreWork::Restore(core) => {
+                let ends = HeldFor::Install;
+                return self.restore(range, Some(*core), ends, persists).await;
+            }
+            CoreWork::Release(ends) => return self.restore(range, None, ends, persists).await,
+            CoreWork::Hold(HeldFor::Install) => {
                 self.hold_for_install(range);
+                return Ok(());
+            }
+            CoreWork::Hold(reason) => {
+                self.cores.hold_for(range, reason);
                 return Ok(());
             }
             CoreWork::Step => {}
@@ -740,7 +807,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                 // D-109
                 let Some(parent) = parent else {
                     self.cores.insert(range, *core);
-                    return Ok(());
+                    return self.step_asked(range, persists).await;
                 };
                 let led = self
                     .cores
@@ -748,6 +815,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                     .is_some_and(|core| core.role() == ananke_raft::core::Role::Leader);
                 self.cores.insert(range, *core);
                 self.host.range_added(range, parent, led);
+                self.step_asked(range, persists).await?;
                 if led {
                     let round = self
                         .cores
@@ -774,6 +842,38 @@ impl<E: Environment, H: Host> Node<E, H> {
             self.host.local_stepped(range, core, decided);
         }
         Ok(())
+    }
+
+    /// Steps the request for a vote that came while the replica of `range` was being made here
+    /// into its core, which the node has just now ([`Host::asked`]).
+    // D-251
+    async fn step_asked(&mut self, range: RangeId, persists: &mut Persists) -> io::Result<()> {
+        let Some(asked) = self.host.asked(range) else {
+            return Ok(());
+        };
+        let input = Input::Message {
+            from: asked.from,
+            message: asked.message,
+            now: now_nanos(&self.env),
+        };
+        let receipt = Receipt {
+            at: asked.stamps.received,
+            sender: asked.sender,
+        };
+        // It costs the inbox nothing: this core holds nothing yet, so it is stepped now.
+        let round = self.cores.drained(&self.env, [(range, input, receipt, 0)]);
+        self.drive(round, None, persists).await
+    }
+
+    /// The round once a placeholder's vote of `range` is on the disk: what waited for that, and
+    /// the request that came meanwhile, which the placeholder is asked anew.
+    // D-251
+    fn voted(&self, range: RangeId, early: Vec<Act>) -> Round {
+        Round {
+            early,
+            unheld: self.host.asked(range).into_iter().collect(),
+            ..Round::default()
+        }
     }
 
     /// A node-local input for a range this node holds no core of: counted as an input
@@ -814,12 +914,14 @@ impl<E: Environment, H: Host> Node<E, H> {
 
     /// `range`'s live install switched: `core` is the replica it built. It takes the
     /// place of the one it replaced, the hold goes, and the work held while the install
-    /// ran is stepped into it ([`CoreWork::Restore`]).
+    /// ran is stepped into it ([`CoreWork::Restore`]). With no `core` the hold that `range` has for
+    /// `ends` ends, and the work is stepped into the core that was there ([`CoreWork::Release`]).
     // PROPOSED(D-083): the replica a switch builds replaces the one it replaced.
     async fn restore(
         &mut self,
         range: RangeId,
         core: Option<Raft>,
+        ends: HeldFor,
         persists: &mut Persists,
     ) -> io::Result<()> {
         let round = match core {
@@ -835,7 +937,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             // store holds the snapshot and the core goes on from the log it had — the
             // half of an install a server gets for free by reopening its store (D-066).
             // And the ordinary failure path, which replaces nothing on purpose.
-            _ => self.cores.release_install(&self.env, range),
+            _ => self.cores.release(&self.env, range, ends),
         };
         self.drive(round, None, persists).await?;
         // The range's *own* inputs were held beside its messages and are stepped in
@@ -844,10 +946,11 @@ impl<E: Environment, H: Host> Node<E, H> {
         // *held* one is never a restore — a restore is taken before the hold is
         // consulted — but the type system cannot see that.
         Box::pin(self.replay_held(range, persists)).await?;
-        if self
-            .config
-            .variants
-            .contains(NodeVariant::InstallHoldsEveryRange)
+        if ends == HeldFor::Install
+            && self
+                .config
+                .variants
+                .contains(NodeVariant::InstallHoldsEveryRange)
         {
             // The variant's hold is the node's, so its release is too: every other
             // range is let go here, which is what keeps the variant a cost and not a
@@ -875,15 +978,17 @@ impl<E: Environment, H: Host> Node<E, H> {
     ) -> io::Result<()> {
         let mut queue = VecDeque::from([(first, credit)]);
         while let Some((mut round, credit)) = queue.pop_front() {
-            // The placeholders' answers first: they wait on nothing (SHARD.md §5, Q22). A
+            // The placeholders' answers first: all but a vote wait on nothing (SHARD.md §5, Q22). A
             // message a placeholder sends nothing for leaves the round as empty as it was,
             // so a round of those alone flushes nothing, as it never did.
             // D-109: a message for a range not held is the placeholder's.
             let mut answered = false;
+            let mut votes = Vec::new();
             for unheld in std::mem::take(&mut round.unheld) {
-                answered |= self.answer_unheld(unheld).await?;
+                answered |= self.answer_unheld(unheld, &mut votes).await?;
             }
-            if round.is_empty() && !answered && credit.is_none() {
+            let submits = round.persists.len() + votes.len();
+            if round.is_empty() && !answered && submits == 0 && credit.is_none() {
                 continue;
             }
             let sends_early = round.sends_early();
@@ -905,13 +1010,13 @@ impl<E: Environment, H: Host> Node<E, H> {
             }
             match credit {
                 Some(id) => self.credit(id, &frames),
-                None if round.persists.is_empty() => {
+                None if submits == 0 => {
                     self.frames.rounds_without_persists += 1;
                     self.fold(&frames, 1);
                 }
                 None => {}
             }
-            if round.persists.is_empty() {
+            if submits == 0 {
                 continue;
             }
             let id = self.next_round;
@@ -923,7 +1028,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             self.open.insert(
                 id,
                 Open {
-                    outstanding: round.persists.len(),
+                    outstanding: submits,
                     frames: if credit.is_none() {
                         frames
                     } else {
@@ -948,6 +1053,13 @@ impl<E: Environment, H: Host> Node<E, H> {
                     let resolved = self.cores.resolved(&self.env, range);
                     queue.push_back((resolved, Some(id)));
                 }
+                for (range, vote, early) in votes {
+                    if let Err(error) = vote.await {
+                        self.host.failed(error.to_string());
+                        return Err(error);
+                    }
+                    queue.push_back((self.voted(range, early), Some(id)));
+                }
                 continue;
             }
             // Submitted together, then armed in one pass with no await between them,
@@ -958,6 +1070,10 @@ impl<E: Environment, H: Host> Node<E, H> {
                 let future = self.host.persist(range, submission.persist);
                 persists.submit(range, id, future);
             }
+            for (range, vote, later) in votes {
+                self.votes.insert((range, id), later);
+                persists.submit(range, id, vote);
+            }
             if !self.config.variants.contains(NodeVariant::PersistsNotArmed) {
                 persists.arm().await;
             }
@@ -966,38 +1082,41 @@ impl<E: Environment, H: Host> Node<E, H> {
     }
 
     /// What a placeholder does with one message (SHARD.md §5, Q22), executed as a core's
-    /// early outputs are. `true` if it answered.
+    /// early outputs are. `true` if it answered. A vote that has to go to the disk first is put
+    /// in `votes`, with what leaves then (D-251).
     ///
     /// Its answer goes the way every answer does ([`Node::act`]): over the route to the server
     /// that asked, and back to the sender of the request's frame where there is none.
     // D-180
     // D-230: an answer without a route goes back to its request's sender.
-    async fn answer_unheld(&mut self, unheld: Unheld) -> io::Result<bool> {
-        let Unheld {
-            range,
-            from,
-            sender,
-            message,
-            stamps,
-        } = unheld;
-        let mut asked = Asked::of(from, sender, &message);
-        let mut answered = false;
-        for output in self.host.unheld(range, from, message) {
+    async fn answer_unheld(&mut self, unheld: Unheld, votes: &mut Vec<Vote>) -> io::Result<bool> {
+        let (range, stamps) = (unheld.range, unheld.stamps);
+        let mut asked = Asked::of(unheld.from, unheld.sender, &unheld.message);
+        let mut act = |output: Output| {
             let mut back = None;
             if let Output::Send { to, message } = &output {
-                answered = true;
                 back = asked
                     .take_if(|asked| asked.is_answered_by(*to, message))
                     .map(|asked| asked.sender);
             }
-            self.act(Act {
+            Act {
                 range,
                 stamps,
                 output,
                 back,
                 entries: None,
-            })
-            .await?;
+            }
+        };
+        let answer = self.host.unheld(unheld);
+        let early: Vec<Act> = answer.early.into_iter().map(&mut act).collect();
+        let later: Vec<Act> = answer.later.into_iter().map(&mut act).collect();
+        if let Some(vote) = answer.persist {
+            votes.push((range, vote, later));
+        }
+        let mut answered = false;
+        for act in early {
+            answered |= matches!(act.output, Output::Send { .. });
+            self.act(act).await?;
         }
         Ok(answered)
     }
@@ -1567,6 +1686,8 @@ mod tests {
     enum Work {
         Step,
         Hold,
+        /// What the server returns for a collection that it has asked for.
+        HoldToRemove,
         Restore,
         Abandon,
         /// What the server returns for a collection whose switch is durable.
@@ -1606,6 +1727,7 @@ mod tests {
                 ApplyWork::Entries(entries) => {
                     Job::Entries(entries.iter().map(|entry| entry.index).collect())
                 }
+                ApplyWork::Merge { entry, .. } => Job::Entries(vec![entry.index]),
                 ApplyWork::Take => Job::Take,
                 ApplyWork::Record => Job::Record,
             }
@@ -1715,12 +1837,16 @@ mod tests {
                 Work::Step => CoreWork::Step,
                 Work::Hold => {
                     self.note(Note::Held(mine.range));
-                    CoreWork::Hold
+                    CoreWork::Hold(HeldFor::Install)
+                }
+                Work::HoldToRemove => {
+                    self.note(Note::Held(mine.range));
+                    CoreWork::Hold(HeldFor::Removal)
                 }
                 // PROPOSED(D-134): the server returns Release for SnapAnswer::Abandoned.
                 Work::Abandon => {
                     self.note(Note::Abandoned(mine.range));
-                    CoreWork::Release
+                    CoreWork::Release(HeldFor::Install)
                 }
                 Work::Remove => {
                     self.note(Note::Removed(mine.range));
@@ -1753,9 +1879,12 @@ mod tests {
             self.note(Note::Unheld(mine.range, mine.n));
         }
 
-        fn unheld(&self, _range: RangeId, from: ServerId, message: Message) -> Vec<Output> {
-            self.placeholder
-                .map_or_else(Vec::new, |answers| answers(from, &message))
+        fn unheld(&self, unheld: Unheld) -> Answer {
+            let early = {
+                self.placeholder
+                    .map_or_else(Vec::new, |answers| answers(unheld.from, &unheld.message))
+            };
+            Answer::early(early)
         }
 
         fn local_input(&self, mine: Self::Local, _core: &Raft) -> Option<Input> {
@@ -2908,7 +3037,7 @@ mod tests {
         let delays: [(RangeId, Duration); 0] = [];
         let mine = |range, n, work| Mine { range, n, work };
         let locals = [
-            (Duration::from_millis(1), mine(R1, 0, Work::Hold)),
+            (Duration::from_millis(1), mine(R1, 0, Work::HoldToRemove)),
             (Duration::from_millis(2), mine(R1, 1, Work::Step)),
             (Duration::from_millis(3), mine(R1, 2, Work::Step)),
             (Duration::from_millis(4), mine(R2, 9, Work::Step)),
