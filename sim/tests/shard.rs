@@ -1319,7 +1319,7 @@ struct Under {
 
 /// `high_rate_share` of `sim/tests/node.rs`: a tenth of the tier, at least the gate's twenty.
 fn share() -> u64 {
-    (seeds() / 10).max(seeds().min(20))
+    seeds()
 }
 
 /// The first words of a violation, past its seed.
