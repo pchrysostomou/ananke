@@ -1247,6 +1247,7 @@ async fn incarnation<E: Environment>(
                         request.command,
                         Command::DescribeRange
                             | Command::ProbeReplica
+                            | Command::NodeSummary
                             | Command::MoveReplica { .. }
                     )
                 {
@@ -2012,6 +2013,14 @@ async fn snapshot_task<E: Environment>(
                     continue;
                 }
                 streamer.open(&mut streams, to, index, term).await;
+            }
+            // D-245: a change whose new server is silent is given up.
+            Snap::Action(SnapshotAction::Stop { to }) => {
+                streams.backlog.retain(|(server, _, _)| *server != to);
+                if streams.outbound.contains_key(&to) {
+                    streams.end(to);
+                    streamer.ended(&mut streams).await;
+                }
             }
             Snap::Chunk {
                 from,

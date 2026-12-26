@@ -159,6 +159,8 @@ mod moves;
 pub use moves::{MOVE_BOUND, move_bound_counting_placeholders};
 mod nonvoter;
 use nonvoter::NonVoters;
+mod placeholder;
+pub use placeholder::PlaceholderVotesOnce;
 mod readd;
 pub use installed::{InstallCounts, Installed, installs_compared};
 pub use judged::{Judged, judged};
@@ -267,11 +269,11 @@ pub struct Descriptors {
     // D-107
     statements: Map<u64, Vec<Statement>>,
     /// Where each statement was made: (range, index, place in `statements`).
-    // D-NNN
+    // D-248
     stated_at: Set<(u64, u64, usize)>,
     /// The statements that were found ahead of the value under them: (range, their later
     /// generation, place in `statements`).
-    // D-NNN
+    // D-248
     ahead: Set<(u64, u64, usize)>,
     /// What each replica last stated of itself, by (node, range): its applied index and its
     /// descriptor. It ends with the replica, and where a creation gives the replica a value.
@@ -620,7 +622,7 @@ impl Descriptors {
     /// something new, by their places: those that it is now the value under, and those that were
     /// ahead of the value under them and wait for its generation. Any other has the value under
     /// it that it had when it was last judged, and does not wait for this one.
-    // D-NNN
+    // D-248
     fn touched(&self, range: u64, index: u64, generation: u64) -> Set<usize> {
         let later = (Excluded(index), Unbounded);
         let next = (self.by_range.get(&range)).and_then(|values| values.range(later).next());
@@ -952,7 +954,7 @@ impl Restatement {
     // PROPOSED(D-141): what an install excuses.
     // D-214: a part of the right half.
     // D-211: a right half that the node had left.
-    // D-NNN: the parts, read last.
+    // D-248: the parts, read last.
     fn ask(
         &self,
         owners: &OneOwnerPerKey,
@@ -1230,10 +1232,10 @@ pub struct OneOwnerPerKey {
     owed: Set<(u64, u64)>,
     /// The replicas that a node owes and holds none of: (node, range), what is in `owed` and not
     /// among `spans`.
-    // D-NNN
+    // D-248
     absent: Set<(u64, u64)>,
     /// Which splits make a range: (right half, parent, index) for each of `splits`.
-    // D-NNN
+    // D-248
     makers: Set<(u64, u64, u64)>,
     /// The replicas a node removed and has not held since: (node, range).
     // D-218
@@ -1250,10 +1252,10 @@ pub struct OneOwnerPerKey {
     // D-218
     closed: Vec<Restatement>,
     /// How far each of them stated each range at most: (range, that index, place in `closed`).
-    // D-NNN
+    // D-248
     stated_to: Set<(u64, u64, usize)>,
     /// The ranges that each of them owed and did not hold: (range, place in `closed`).
-    // D-NNN
+    // D-248
     lost_in: Set<(u64, usize)>,
     /// The highest generation at which each node is known to have left each range, by (node,
     /// range): what its collections say that it keeps, and what its starts find.
@@ -1296,7 +1298,7 @@ pub struct OneOwnerPerKey {
     // PROPOSED(D-141)
     installed_voters: Vec<InstalledVoter>,
     /// The waits that are open: (node, right half, place in `installed_voters`).
-    // D-NNN
+    // D-248
     open_waits: Set<(u64, u64, usize)>,
     /// Every restatement of a voter's P past a split which the restated form did not read as
     /// an apply that made the right half: an install had put P at or past the split, or P had
@@ -1338,7 +1340,7 @@ struct LastStated {
 
 /// The span of each range of a set, and beside it the spans in the order of their starts: what
 /// overlaps a span is then found next to it, without a walk over all of them.
-// D-NNN
+// D-248
 #[derive(Clone, Debug, Default)]
 struct Spans {
     /// Each range's span: its first key, and the key it ends before.
@@ -1441,7 +1443,7 @@ impl OneOwnerPerKey {
     fn owe(&mut self, node: u64, range: u64) {
         self.owed.insert((node, range));
         self.released.remove(&(node, range));
-        // D-NNN
+        // D-248
         if self.holds(node, range) {
             self.absent.remove(&(node, range));
         } else {
@@ -1509,7 +1511,7 @@ impl OneOwnerPerKey {
     /// generation that the replica had stated: a crash cut its `RangeRemoved` from the trace.
     // D-211
     fn starts_without(&mut self, node: u64, ranges: &[u64], departed: &[(u64, u64)]) {
-        // D-NNN
+        // D-248
         let ranges: Set<u64> = ranges.iter().copied().collect();
         for &(range, at) in departed {
             self.leave(node, range, at);
@@ -1614,7 +1616,7 @@ impl OneOwnerPerKey {
         self.splits
             .insert((parent, index), (right, voters.to_vec()));
         self.makers.insert((right, parent, index));
-        // D-NNN: any other says nothing of this split. It had not stated the parent past it, and
+        // D-248: any other says nothing of this split. It had not stated the parent past it, and
         // had not lost the right half.
         let past = (parent, index, 0)..=(parent, u64::MAX, usize::MAX);
         let past = self.stated_to.range(past).map(|(.., place)| *place);
@@ -1696,7 +1698,7 @@ impl OneOwnerPerKey {
             })
             .collect();
         self.answered(answers);
-        // D-NNN
+        // D-248
         let place = self.closed.len();
         for (range, statements) in &closed.stated {
             let furthest = statements.iter().map(|statement| statement.at).max();
@@ -1748,7 +1750,7 @@ impl OneOwnerPerKey {
     }
 
     /// The waits of `node` that are open, for a right half among `rights`.
-    // D-NNN
+    // D-248
     fn waits_of(
         &self,
         node: u64,
@@ -1808,7 +1810,7 @@ impl OneOwnerPerKey {
         if self.overlap.is_some() {
             return;
         }
-        // D-NNN: no two of the node's other spans overlap, or the clause would have said so.
+        // D-248: no two of the node's other spans overlap, or the clause would have said so.
         let held = &self.spans[&node];
         if let Some((other, from, to)) = held.overlapped((start, end), true, |other| other != range)
         {
@@ -1835,7 +1837,7 @@ impl OneOwnerPerKey {
             .iter()
             .filter_map(|(start, _)| raft_group_of(start))
             .collect();
-        // D-NNN
+        // D-248
         let apart = self.overlap.is_none();
         self.install = spans
             .iter()
@@ -1890,7 +1892,7 @@ impl OneOwnerPerKey {
     /// traced apply should have made, so the reason is an apply.
     fn owed_and_missing(&self, node: u64, at: &str) -> Option<String> {
         let server = self.server_of(node);
-        // D-NNN: of each range that the node owes and has none of, the splits that make it.
+        // D-248: of each range that the node owes and has none of, the splits that make it.
         let absent = self.absent.range((node, 0)..=(node, u64::MAX));
         let (parent, index, right) = absent
             .flat_map(|&(_, right)| {
@@ -2093,7 +2095,7 @@ impl OneOwnerPerKey {
             }
             TraceEvent::NodeCrashed { .. } => {
                 self.spans.remove(&node);
-                // D-NNN: it holds nothing of what it owes until it states it again.
+                // D-248: it holds nothing of what it owes until it states it again.
                 let owed = self.owed.range((node, 0)..=(node, u64::MAX));
                 self.absent.extend(owed);
                 self.held_since.retain(|(of, _), _| *of != node);
@@ -2836,7 +2838,7 @@ impl IdsUnique {
     /// while the blocks are disjoint, none if no block holds it.
     // D-106: the grants folded after the clause's violation.
     // PROPOSED(D-137): a holder is a node's run, not the node.
-    // D-NNN: while the blocks are disjoint, one that holds `id` is the last that starts there or
+    // D-248: while the blocks are disjoint, one that holds `id` is the last that starts there or
     // before.
     #[must_use]
     pub fn holders_of(&self, id: u64) -> Vec<(u64, u64)> {
@@ -4086,124 +4088,6 @@ impl ClientRefreshes {
     }
 }
 
-/// Check 20, a placeholder grants nothing (SHARD.md §8, Q22): a `RaftVote` granted,
-/// vote or pre-vote, of range R on node `n` when `n` has traced neither a `RangeCreated`
-/// of R nor a `RangesRestated` naming R since its last `RangeRemoved` of R or its last
-/// `RaftRefused`, whichever came later, is a violation. A replica outlives its node's
-/// crash, so a crash ends nothing here; a placeholder is what a node keeps for a range
-/// it holds no replica of, and the only thing on a node that could grant for such a
-/// range. `RangeReplicaCreated` is folded for the words: a grant that follows one is
-/// named a placeholder's.
-///
-/// A restatement is evidence of its own, because a creation can be durable and never
-/// traced. A node crashed with a split's batch durable and its `RangeSplit` and
-/// `RangeCreated` not yet traced restates the right half at its next start, a replica
-/// with a descriptor, a log and a core, and goes on to grant for it with no creation in
-/// the trace at all: seed 3291 of the sharded sweep, the window seed 88 showed the
-/// payload oracle (D-113 §5). `RangesRestated` names the initialised replicas
-/// only and no placeholder survives a restart, so the restatement itself names nothing a
-/// placeholder could grant for at the time it is traced.
-///
-/// A refusal ends every replica its node held, created or restated (RAFT.md §3, Q15):
-/// the node's state is lost, its replicas are re-seeded empty in a fresh engine, and
-/// a re-seeded user range has no descriptor until its install, which traces its
-/// `RangeCreated` anew. So a range held before the node's `RaftRefused` is not held
-/// after it. A refused node can host a placeholder of a range it restated or created
-/// before its loss, and until PROPOSED D-136 that placeholder's grants went unseen
-/// here: 1 064 of `UninitialisedReplicaVotes`'s 10 427 placeholders' grants over 1 000
-/// sharded seeds, every one on a refused node (issue #221). The re-seed's own start
-/// traces its `RangesRestated` after its `RaftRefused`, so the system ranges the re-seed
-/// writes a descriptor for are held again from there.
-///
-/// Since PROPOSED D-138, which landed beside D-136 at the Stage C integration, a re-seeded
-/// user range whose log brought it back can hold a descriptor with no install: its split's
-/// apply writes the parent's left half from the descriptor configuration names, and traces
-/// no `RangeCreated` of the parent. This fold leaves the parent unheld on that node. That is
-/// right only because such a replica is quarantined, and the quarantine refuses every vote it
-/// could grant (`quarantine_refuses_votes` in `ananke-raft`'s core). A change that lifts the
-/// quarantine has to revisit this check.
-// D-109
-// PROPOSED(D-136): a refusal ends what the node held.
-#[derive(Clone, Debug, Default)]
-pub struct PlaceholderGrantsNothing {
-    /// The replicas each node holds: (node, range), from its `RangeCreated` of the range
-    /// or a `RangesRestated` naming it, to its `RangeRemoved` of it or its node's
-    /// `RaftRefused`.
-    held: Set<(u64, u64)>,
-    /// The placeholders each node has made: (node, range), from its
-    /// `RangeReplicaCreated` to the range's creation there.
-    placeholders: Set<(u64, u64)>,
-    violation: Option<String>,
-}
-
-impl PlaceholderGrantsNothing {
-    /// Folds one record.
-    pub fn push(&mut self, record: &TraceRecord) {
-        if self.violation.is_some() {
-            return;
-        }
-        let Some(node) = record.node.map(|node| u64::from(node.get())) else {
-            return;
-        };
-        match &record.event {
-            TraceEvent::RangeCreated { range, .. } => {
-                self.held.insert((node, *range));
-                self.placeholders.remove(&(node, *range));
-            }
-            // D-113: a replica durable before its creation was traced.
-            TraceEvent::RangesRestated { ranges, .. } => {
-                for range in ranges {
-                    self.held.insert((node, *range));
-                    self.placeholders.remove(&(node, *range));
-                }
-            }
-            TraceEvent::RangeRemoved { range, .. } => {
-                self.held.remove(&(node, *range));
-            }
-            // PROPOSED(D-136): the node's loss is every replica's; what it holds after
-            // is what its re-seed restates or an install creates.
-            TraceEvent::RaftRefused { .. } => {
-                self.held.retain(|(of, _)| *of != node);
-            }
-            TraceEvent::RangeReplicaCreated { range } => {
-                self.placeholders.insert((node, *range));
-            }
-            TraceEvent::RaftVote {
-                range,
-                term,
-                candidate,
-                granted: true,
-                pre,
-                ..
-            } if !self.held.contains(&(node, *range)) => {
-                let what = if *pre { "pre-vote" } else { "vote" };
-                let whose = if self.placeholders.contains(&(node, *range)) {
-                    "its placeholder"
-                } else {
-                    "a node that holds no replica of it"
-                };
-                self.violation = Some(format!(
-                    "placeholder grants nothing: node {node} granted range {range}'s {what} \
-                     in term {term} to node {candidate} from {whose}, having traced no \
-                     `RangeCreated` of range {range} and no `RangesRestated` naming it since \
-                     its last `RangeRemoved` of it or its last `RaftRefused` \
-                     (SHARD.md §5, §8, check 20; Q22)"
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    /// The first violation, if one was folded.
-    ///
-    /// # Errors
-    ///
-    /// The violation, in words naming it.
-    pub fn verdict(&self) -> Result<(), String> {
-        self.violation.clone().map_or(Ok(()), Err)
-    }
-}
-
 /// Check 19, the ranges tile the keyspace (SHARD.md §8), over check 7's map: the latest
 /// value of every range — the value at the highest index the map holds for it — with a
 /// range dropped at the first `RangeMerged` that names it as `right` until a value of it
@@ -4265,17 +4149,17 @@ pub struct Tiling {
     /// and moves no latest span, as in a split's parent.
     dropped: Map<u64, u64>,
     /// The latest spans that count: those of the ranges that are not in `dropped`.
-    // D-NNN
+    // D-248
     placed: Spans,
     /// Where a span of `placed` that holds a key ends, and how many do.
-    // D-NNN
+    // D-248
     ends: Map<Bytes, usize>,
     /// The places of the keyspace where a gap begins: each start of the keyspace, and each end
     /// of a span within it, that no span holds. The first uncovered key after such a place or
     /// at it is the place itself, so the spans tile the keyspace while there is none. Where two
     /// spans overlap, a place can be here that one of them holds. A look at all the spans that
     /// finds no gap takes it out.
-    // D-NNN
+    // D-248
     bare: Set<Bytes>,
     /// The gaps that wait, in trace order.
     // D-224
@@ -4470,7 +4354,7 @@ impl Tiling {
         let moved = self.place(range);
         if (changed || back) && !self.dropped.contains_key(&range) {
             let mut waits = Vec::new();
-            // D-NNN: while no overlap waits, no two of the spans that count overlap.
+            // D-248: while no overlap waits, no two of the spans that count overlap.
             let apart = self.overlaps.is_empty();
             for other in &self.placed.may_overlap(&tile.start, &tile.end, apart) {
                 let Some(held) = self.latest.get(other) else {
@@ -4516,7 +4400,7 @@ impl Tiling {
 
     /// Brings `placed` and `ends` up to `range`'s latest span, and gives back the span that stood
     /// there before and the one that does now.
-    // D-NNN
+    // D-248
     fn place(&mut self, range: u64) -> Vec<(Bytes, Bytes)> {
         let tile = self.latest.get(&range);
         let now = tile
@@ -4541,7 +4425,7 @@ impl Tiling {
     }
 
     /// Asks again, of each place within `spans` or at an end of one, whether a gap begins there.
-    // D-NNN
+    // D-248
     fn look_again(&mut self, spans: impl IntoIterator<Item = (Bytes, Bytes)>) {
         for (start, end) in spans {
             let within = || start.clone()..=start.clone().max(end.clone());
@@ -4564,7 +4448,7 @@ impl Tiling {
 
     /// Whether the last of the latest spans that starts at the key `at` or before holds it. While
     /// no two of them overlap, no other can.
-    // D-NNN
+    // D-248
     fn is_held(&self, at: &Bytes) -> bool {
         let mut before = self.placed.live.range(..=(at.clone(), u64::MAX));
         before.next_back().is_some_and(|(_, end)| end > at)
@@ -4579,7 +4463,7 @@ impl Tiling {
             return;
         }
         let mut waiting = std::mem::take(&mut self.waiting);
-        // D-NNN: a gap is asked of the spans that it meets.
+        // D-248: a gap is asked of the spans that it meets.
         let apart = self.overlaps.is_empty();
         let mut overlaps = std::mem::take(&mut self.overlaps);
         waiting.retain(|gap| {
@@ -4798,7 +4682,7 @@ pub enum Fold {
     /// asked by [`Checker::verdict`] of every run, last of check 8's.
     // D-228
     NonVoterSplit,
-    /// Check 20, a placeholder grants nothing ([`PlaceholderGrantsNothing`]).
+    /// Check 20, a placeholder votes once ([`PlaceholderVotesOnce`]).
     // D-109
     PlaceholderGrants,
     /// Check 19, the ranges tile the keyspace ([`Tiling`]): asked by [`Checker::verdict`]
@@ -4957,7 +4841,7 @@ impl Fold {
             | Self::InstallSpan
             | Self::CreatedTwice
             | Self::NonVoterSplit => "one owner per key:",
-            Self::PlaceholderGrants => "placeholder grants nothing:",
+            Self::PlaceholderGrants => "placeholder votes once:",
             Self::Tiling => "ranges tile the keyspace:",
             Self::ChangeAfterFirstApply => "membership change before first apply:",
             Self::RemovalProof => "removal proof:",
@@ -5017,7 +4901,7 @@ pub struct Checker {
     // D-228
     nonvoters: NonVoters,
     // D-109
-    placeholders: PlaceholderGrantsNothing,
+    placeholders: PlaceholderVotesOnce,
     // PROPOSED(D-140)
     tiling: Tiling,
     changes: ChangeAfterFirstApply,
@@ -5392,6 +5276,8 @@ mod tests {
     mod lineage;
     mod moves;
     mod nonvoter;
+    mod placeholder;
+    mod readd;
     mod removal;
     mod restated;
     mod returning;
@@ -6242,7 +6128,7 @@ mod tests {
 
     /// Two statements that one value makes wrong: the clause names the one traced first, whichever
     /// was made at the lower index.
-    // D-NNN
+    // D-248
     #[test]
     fn of_two_statements_that_a_value_makes_wrong_the_first_traced_is_named() {
         for (first, second) in [((2, 12), (3, 11)), ((3, 11), (2, 12))] {
@@ -6264,7 +6150,7 @@ mod tests {
 
     /// A statement ahead of the map goes on waiting when a value that is not of its generation is
     /// put under it, and is wrong once the range takes its generation past its index.
-    // D-NNN
+    // D-248
     #[test]
     fn a_statement_ahead_of_a_value_put_under_it_still_waits_for_its_generation() {
         let mut checker = Checker::new(true);
@@ -6279,7 +6165,7 @@ mod tests {
     }
 
     /// A value traced later is asked of a statement made at its very index.
-    // D-NNN
+    // D-248
     #[test]
     fn a_statement_at_the_very_index_of_a_later_value_is_judged_by_it() {
         let mut checker = Checker::new(true);
@@ -6294,7 +6180,7 @@ mod tests {
 
     /// A statement that had no value under it when it was made, and is ahead of the first one that
     /// lands there, waits for its generation as any other does.
-    // D-NNN
+    // D-248
     #[test]
     fn a_statement_ahead_of_the_first_value_under_it_waits_for_its_generation() {
         let mut descriptors = Descriptors::default();
@@ -10566,7 +10452,7 @@ mod tests {
 
     /// Check 20 over `records`, the fold alone.
     fn check_20(records: &[TraceRecord]) -> Result<(), String> {
-        let mut fold = PlaceholderGrantsNothing::default();
+        let mut fold = PlaceholderVotesOnce::default();
         for record in records {
             fold.push(record);
         }

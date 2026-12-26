@@ -2836,3 +2836,85 @@ fn a_store_that_is_told_a_second_time_is_a_violation() {
          again in term 4 on the same store"
     );
 }
+
+/// Check 13 holds a leader to the change that it says it gave up. It is the one that the leader
+/// has open. A joint entry after it needs an acceptance and a round of its own. And the leader
+/// takes no answer of the silent server until it accepts a change that names it again.
+// D-245: a change whose new server is silent is given up.
+#[test]
+fn a_change_that_is_given_up_is_open_and_stays_given_up() {
+    let leads = leader(1, 9, 4);
+    let given_up = |voters: &[u64]| TraceEvent::RaftChangeGivenUp {
+        range: 9,
+        voters: voters.to_vec(),
+        silent: 4,
+        term: 4,
+    };
+    let matched = TraceEvent::RaftMatchStarted {
+        range: 9,
+        follower: 4,
+        incarnation: 1,
+        matched: 7,
+    };
+    let of_1 = |events: &[&TraceEvent]| {
+        let events: Vec<_> = events.iter().map(|&event| (1, event.clone())).collect();
+        incoming_verdict(&events)
+    };
+    let asked = accepted(9, &[1, 2, 4], 4);
+    let up = given_up(&[1, 2, 4]);
+    assert_eq!(of_1(&[&leads, &asked, &up]), Ok(()));
+    assert_eq!(of_1(&[&leads, &asked, &up, &asked, &matched]), Ok(()));
+
+    let not_open = "that it had not accepted";
+    let took = "after it had given up the change that was to add it";
+    let no_round = "without a completed catch-up round";
+    let round = learner_round(9, 4, 3, true);
+    let joint = joint(1, 9, &[1, 2, 4]);
+    for (events, why) in [
+        (vec![&leads, &up], not_open),
+        (vec![&leads, &asked, &given_up(&[1, 2, 5])], not_open),
+        (vec![&leads, &asked, &up, &up], not_open),
+        (vec![&leads, &asked, &up, &matched], took),
+        (vec![&leads, &asked, &up, &round], took),
+        (vec![&leads, &asked, &round, &up, &joint], no_round),
+        (vec![&leads, &asked, &round, &up, &asked, &joint], no_round),
+    ] {
+        let said = of_1(&events).expect_err(why);
+        assert!(said.contains(why), "{said}");
+    }
+}
+
+/// What a leader gave up counts in the term in which it did. A leader that comes back in a later
+/// term takes an answer of the server that was silent, also once it has given up a change there
+/// for another one's silence. Of that other one it takes none.
+// D-248
+#[test]
+fn what_a_leader_gave_up_in_an_older_term_is_forgotten_in_a_later_one() {
+    let given_up = |silent: u64, term: u64| TraceEvent::RaftChangeGivenUp {
+        range: 9,
+        voters: vec![1, 2, silent],
+        silent,
+        term,
+    };
+    let matched = |follower: u64| TraceEvent::RaftMatchStarted {
+        range: 9,
+        follower,
+        incarnation: 1,
+        matched: 7,
+    };
+    let mut events = vec![
+        (1, leader(1, 9, 4)),
+        (1, accepted(9, &[1, 2, 4], 4)),
+        (1, given_up(4, 4)),
+        (1, leader(1, 9, 6)),
+        (1, matched(4)),
+    ];
+    assert_eq!(incoming_verdict(&events), Ok(()));
+    events.push((1, accepted(9, &[1, 2, 5], 6)));
+    events.push((1, given_up(5, 6)));
+    events.push((1, matched(4)));
+    assert_eq!(incoming_verdict(&events), Ok(()));
+    events.push((1, matched(5)));
+    let said = incoming_verdict(&events).expect_err("the server is silent in this term");
+    assert!(said.contains("took an answer of 5"), "{said}");
+}
