@@ -443,6 +443,21 @@ impl Descriptors {
         })
     }
 
+    /// Whether the map has at `index` all that `own` states but its state, and check 7 lets that
+    /// wait ([`Descriptors::lacks_a_change_of_state`]). A replica that an install made did not say
+    /// its state: an entry has to be left in which it can have changed.
+    // D-NNN
+    fn lacks_the_state(&self, range: u64, index: u64, own: &Own) -> bool {
+        let values = self.by_range.get(&range);
+        let value = values.and_then(|values| values.range(..=index).next_back());
+        value.is_some_and(|(at, value)| {
+            !self.has_come_to(range, index, own)
+                && own.held.is_but_for_its_state(value)
+                && (!own.names_state
+                    || self.lacks_a_change_of_state(range, *at, value, own.index, &own.held))
+        })
+    }
+
     /// Whether the map has come to what `ahead` states, at the index that it was stated at.
     // D-NNN
     fn has_landed(&self, range: u64, ahead: &Ahead) -> bool {
@@ -564,8 +579,8 @@ impl Descriptors {
         self.judge(range, [place]);
     }
 
-    /// Whether `statement` can be right though the map has `value`, put at `from`, under it: only
-    /// the record of a change of the state is missing. The rest of the two is the same. An index
+    /// Whether a statement of `held` at `index` can be right though the map has `value`, put at
+    /// `from`, under it: only the record of a change of the state is missing. The rest of the two is the same. An index
     /// that no replica has traced the apply of is left for the change, after the value and not
     /// after the statement: for a begin or a freeze the one that the state names. Where a replica
     /// has shown the value's state, the change lies above the last index that shows it.
@@ -578,22 +593,23 @@ impl Descriptors {
         range: u64,
         from: u64,
         value: &Held,
-        statement: &Statement,
+        index: u64,
+        held: &Held,
     ) -> bool {
         let left = |from, to| self.untraced.any_within(range, from, to);
         let was = began(&value.state);
         let later = was.and_then(|began| self.shown.get(&(range, began)));
         let from = later.map_or(from, |last| from.max(*last));
-        let place = match began(&statement.held.state) {
-            None => left(from + 1, statement.index),
+        let place = match began(&held.state) {
+            None => left(from + 1, index),
             Some(began) => {
                 from < began
-                    && began <= statement.index
+                    && began <= index
                     && left(began, began)
                     && (was.is_none() || left(from + 1, began - 1))
             }
         };
-        statement.held.is_but_for_its_state(value) && place
+        held.is_but_for_its_state(value) && place
     }
 
     /// Judges again the statements of `range` that wait for a change of state: another index has
@@ -679,7 +695,7 @@ impl Descriptors {
                 continue;
             }
             // D-NNN
-            if self.lacks_a_change_of_state(range, *from, agreed, statement) {
+            if self.lacks_a_change_of_state(range, *from, agreed, index, held) {
                 self.cut.insert((range, place));
                 continue;
             }
@@ -2290,8 +2306,9 @@ const UNTRACED: &str = "judged where the run ends, for no apply had traced the c
 /// to agree with the statement, and waits. It is judged against the map once the map has a
 /// value of the statement's generation there, and again at each later value of the range. If none
 /// lands, it is a violation at the run's end where it was one at once
-/// ([`ServingWithinSpan::ended`]). So a statement defers a verdict and never gives one, as in
-/// check 16 (D-192).
+/// ([`ServingWithinSpan::ended`]). So a statement of a generation defers a verdict and never gives
+/// one, as in check 16 (D-192). A run may end while the map lacks a change of the state alone. The
+/// key's use then stands by the statement, which has been asked already (D-NNN).
 // D-224: what a replica serves by a descriptor that only it has stated.
 #[derive(Clone, Debug, Default)]
 pub struct ServingWithinSpan {
@@ -2403,6 +2420,13 @@ impl Served {
         self.fault(Some(&own.held))
     }
 
+    /// Whether the map lacks nothing but a change of the state of what its replica stated. The map
+    /// is read where the key was used: a change traced above the statement is in force there.
+    // D-NNN
+    fn lacks_the_state(&self, ahead: &Ahead, descriptors: &Descriptors) -> bool {
+        descriptors.lacks_the_state(self.range, self.after(), &ahead.own)
+    }
+
     /// Whether it would be right in another state of `held`, where `held` makes it wrong.
     // D-NNN
     fn is_right_in_another_state(&self, held: Option<&Held>) -> bool {
@@ -2496,20 +2520,33 @@ impl ServingWithinSpan {
 
     /// Check 9's verdict on a whole run: [`ServingWithinSpan::verdict`], and then what still
     /// waits. It is a violation where the map made it one when it began to wait, and where the
-    /// map as it stands does. A statement that nothing confirmed excuses nothing, whatever else
-    /// landed since. Never asked of a prefix (D-192).
+    /// map as it stands does. A statement of a generation that nothing confirmed excuses nothing,
+    /// whatever else landed since. Never asked of a prefix (D-192).
+    ///
+    /// What waits only for a cut change of the state stands by what its replica had stated: it was
+    /// a violation at once where the two disagreed. A correct run can end so, where every replica
+    /// that applied the change was cut ([`Checker::cut_states`]).
     ///
     /// # Errors
     ///
     /// The violation, in words naming it.
-    // D-224
+    // D-224, D-NNN
     pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
         self.verdict()?;
         (self.waiting.iter())
+            .filter(|(ahead, served, _)| !served.lacks_the_state(ahead, descriptors))
             .find_map(|(_, served, at_once)| {
                 (at_once.clone()).or_else(|| served.fault(served.held(descriptors)))
             })
             .map_or(Ok(()), |fault| Err(format!("{fault}; {UNTRACED}")))
+    }
+
+    /// How many uses of a key wait for nothing but a change of the state that no replica has traced.
+    // D-NNN
+    fn above_a_cut_state(&self, descriptors: &Descriptors) -> usize {
+        (self.waiting.iter())
+            .filter(|(ahead, served, _)| served.lacks_the_state(ahead, descriptors))
+            .count()
     }
 
     /// The first violation, if one was folded.
@@ -5132,14 +5169,16 @@ impl Checker {
         ]
     }
 
-    /// How many statements of a replica (check 7) and changes of a range (check 18) wait for a
-    /// change of the range's state that no replica has traced, or for the entries in which one can
-    /// lie. A run may end with some, for a crash can have cut the trace of every replica that
+    /// How many statements of a replica (check 7), uses of a key (check 9) and changes of a range
+    /// (check 18) wait for a change of the range's state that no replica has traced, or for the
+    /// entries in which one can lie. A run may end with some, for a crash can have cut the trace of every replica that
     /// applied the change. So a run that is to end quietly asks that there are none.
     // D-NNN
     #[must_use]
     pub fn cut_states(&self) -> usize {
-        self.descriptors.cut.len() + self.lineage.above_a_cut_state(&self.descriptors)
+        self.descriptors.cut.len()
+            + self.serving.above_a_cut_state(&self.descriptors)
+            + self.lineage.above_a_cut_state(&self.descriptors)
     }
 
     /// The verdict of a whole run: [`Checker::verdict`], then what checks 9 and 10 still have
