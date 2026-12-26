@@ -68,6 +68,7 @@
 //! | `AnswerReturned`                         | `log` `ananke.range.answer-returned`          |
 //! | `FrameUnrouted`                          | `log` `ananke.range.frame-unrouted`           |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
+//! | `RebalancerOffice` / `LeaderTransferDecided` | `log` `ananke.rebalance.office` / `.transfer` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
 //! | `ClientSend` / `ClientMismatch`          | `log` `ananke.client.send` / `.mismatch`      |
@@ -1939,6 +1940,27 @@ fn convert(
                 ("from", int(*from)),
                 ("to", int(*to)),
                 ("phase", Json::str(phase.as_str())),
+            ])),
+        ),
+        TraceEvent::RebalancerOffice { term, began } => log(
+            "ananke.rebalance.office",
+            Some(Json::obj(vec![
+                ("term", int(*term)),
+                ("began", Json::Bool(*began)),
+            ])),
+        ),
+        TraceEvent::LeaderTransferDecided {
+            range,
+            from,
+            to,
+            term,
+        } => log(
+            "ananke.rebalance.transfer",
+            Some(Json::obj(vec![
+                ("range", int(*range)),
+                ("from", int(*from)),
+                ("to", int(*to)),
+                ("term", int(*term)),
             ])),
         ),
         TraceEvent::NodeAdded { node } => log(

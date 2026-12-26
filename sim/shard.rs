@@ -744,6 +744,7 @@ pub fn server_config(
         refill_at: REFILL_AT,
         node,
         range_variants,
+        rebalance: None,
     }
 }
 
