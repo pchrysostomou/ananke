@@ -2397,7 +2397,7 @@ fn a_take_that_was_under_way_does_not_cut_the_log_past_a_stream() {
         let all = feeding.leader().last_index();
         assert_eq!(feeding.servers[&3].last_index() == all, streams == 2);
     }
-    // The bound: the first take that is done past it cuts the log.
+    // The bound: once the log is past it, it is cut to the last snapshot that is done.
     let mut feeding = Feeding::new(Variant::Correct, &[3]);
     feeding.given_up(3);
     feeding.silent.insert(3);
@@ -2405,13 +2405,17 @@ fn a_take_that_was_under_way_does_not_cut_the_log_past_a_stream() {
     feeding.silent.clear();
     feeding.leader_steps(Input::Tick);
     feeding.leader_steps(Input::Tick);
-    let mut longest = 0;
+    let (mut done, mut longest) = (0, 0);
     while feeding.leader().first_index() == FIRST_SNAPSHOT + 1 {
-        longest = feeding.leader().last_index() - FIRST_SNAPSHOT;
-        feeding.taken();
-        feeding.grows_to(FIRST_SNAPSHOT + 100);
+        let last = feeding.leader().last_index();
+        longest = last - FIRST_SNAPSHOT;
+        if feeding.takes() > done {
+            feeding.taken();
+            done += 1;
+        }
+        feeding.grows_to(last + 1);
     }
-    assert_eq!(longest, (STREAM_ROOM + 1) * FED_THRESHOLD);
+    assert_eq!(longest, STREAM_ROOM * FED_THRESHOLD);
 }
 
 /// A server that is gone holds nothing back. Its stream is given up in the end, and the leader
