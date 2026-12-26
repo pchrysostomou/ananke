@@ -134,7 +134,7 @@ fn short(text: String, most: usize) -> String {
 
 /// What `payload` says about `range`, or about where a node is.
 fn told(payload: &bytes::Bytes, range: u64) -> Vec<String> {
-    use ananke_raft::types::Message as M;
+    use ananke_raft::Message as M;
     let mut out = Vec::new();
     if ananke_shard::is_ranged(payload) {
         if let Ok(asked) = ananke_shard::RangedRequest::decode(payload.clone()) {
