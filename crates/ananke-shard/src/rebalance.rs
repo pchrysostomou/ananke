@@ -128,8 +128,9 @@ impl View {
     /// - A range that meta does not have, as the right half of a split has none at first, is not in
     ///   the view.
     ///
-    /// All of it can be old. What is asked of a leader on the strength of it names the generation
-    /// that it was decided at, and the leader looks again (D-163).
+    /// All of it can be old. A move that is asked of a leader on the strength of it names the
+    /// generation that it was decided at, and the leader looks again (D-163). For a hand-over nobody
+    /// compares the generation: the leader looks whether it leads and whether the other node votes.
     // D-246
     #[must_use]
     pub fn of(

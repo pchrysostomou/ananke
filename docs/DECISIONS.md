@@ -47497,7 +47497,8 @@ it yet, only the simulation.
 range 0 and the ranges from its own replica of range 1, both as they are applied there and perhaps old. It asks every
 registered node which replicas it holds, and waits until all have answered, but never longer than the shortest
 election timeout (100 ms in the simulation). From this it makes the policy's view, and asks one leader at most to hand
-over, at the generation of meta's record.
+over. The request names the generation of meta's record, but no server compares it for a hand-over: the leader looks
+only whether it leads and whether the chosen node votes.
 
 **What it never does.** It writes nothing, and reads nothing through a Raft log. It moves no replica: it gives the
 policy no slot for a move. It hands over neither range 0 nor range 1 (Q9), nor a range that is merging or frozen
@@ -47506,7 +47507,7 @@ policy no slot for a move. It hands over neither range 0 nor range 1 (Q9), nor a
 | Point | Why |
 |---|---|
 | The task runs on every node that has the setting, and works where range 0 leads | Any bootstrap node can come to lead it |
-| The host writes the term of the office into a cell at every tick. The task reads it before each question, after the answers, and before the request to a leader | A node that has lost range 0 asks for nothing more once it knows. The cell can be one tick old, which the runs allow, and no more |
+| The host writes the term of the office into a cell at every tick. The task reads it before each question, after the answers, and before the request to a leader | A node that has lost range 0 asks for nothing more once it knows. The cell is one tick old at most while the node's loop keeps its ticks, as in these runs. A loop that waits for its disk writes nothing for as long, and the task goes on in the old office |
 | What the task remembers ends with the office | The next one hears from the nodes themselves where a hand-over is under way |
 | `wait`: the first round begins 500 ms after the node's start | A cluster that starts elects its leaders one after the other. A rebalancer that acts meanwhile moves leaders that are still settling, and moves them twice |
 | A node that has not answered in time is *silent* for this round. No leader goes to it and none is taken from it | It can be down, or wait for its snapshots, and what it leads is not known. An answer with no value (D-246) counts as silence |
@@ -47516,9 +47517,14 @@ policy no slot for a move. It hands over neither range 0 nor range 1 (Q9), nor a
 | The answer to the request is not waited for, a refusal neither | The next round's answers say who leads, and the limit ends the rest |
 | Two events: `RebalancerOffice` as the task learns that its office began or ended, `LeaderTransferDecided` before each request | The checks count and time what was decided, not only what came of it |
 
-**Two at once.** A node that has lost range 0 and does not know it runs a second rebalancer for a while. That costs an
-attempt and never safety: a node that does not lead the range refuses the request, and the one that does looks again
+**Two at once.** A node that has lost range 0 and does not know it runs a second rebalancer for a while. That costs
+attempts and never safety: a node that does not lead the range refuses the request, and the one that does looks again
 before it hands over (Q29).
+
+**A hand-over that comes to nothing costs more than the attempt.** A leader that has sent `TimeoutNow` has no lease
+for the rest of its term (D-215), so every read of the range needs a round of messages until the range has a new term.
+The task asks for the same range again only if its turn comes while the nodes are still uneven. With 1 % of the
+messages lost, 3 of 20 runs of Calm ended with such a leader, and with 5 % 4 of 20 (51977586471).
 
 **The simulated cluster** (`sim/balance.rs`). Three nodes have 58 user ranges and the two system ranges, each with a
 replica on every node, so the sixty leaders are twenty for each node, and the balance check allows 19 to 21. Rounds
@@ -47540,6 +47546,10 @@ none came to nothing. **The bound is 6 s**, half as long again as the longest. I
 after 721 to 945 ms, and **the bound is 1.4 s**, again about half more. Five to seven other ranges come in between,
 and at least five are asserted. That number has no margin, because it is the rule's own: each of the five rounds
 counts only once the leader has answered, and always finds another range.
+
+The longest of Cut is seed 834. After the heal node 1 stood still for longer than an election timeout and lost the
+quorum of ten of its ranges at once, so half of the work was done again. No second rebalancer had a part in it. Why
+the node stood still was not looked for.
 
 **What each run asserts:** every check of the range layer and of Raft; the balance check of D-242, in a window that
 opens one bound after the last fault and has to be there; no hand-over from then on; each hand-over in the office that
@@ -47582,6 +47592,13 @@ record for record (51967025226, 51967915103). A seed of Calm has 94 132 records 
 - No run has a merge beside the task. The policy leaves a merging or frozen range alone, by its unit tests and the
   leader's word.
 - The runs have 60 ranges on three nodes and a tick of 10 ms. §4's thousand ranges on ten nodes come with the moves.
+- A leader whose hand-over came to nothing has no lease until its range has a new term. Nothing gives it back sooner,
+  and the task does not look for it.
+- What the task remembers of a hand-over ends with the leader's term. A range whose new leader loses it again at once
+  is asked for again in every round, as the lowest one. That is one change of leader in a round at most, but nothing
+  ends it.
+- No run had two rebalancers that both decided. Twenty runs with a slow disk under the old office did not come to it
+  (51977586471).
 
 **SHARD.md.** §7 has the round, the two times and what silence means; §8 the two events; Q29 what the task remembers;
 §10 says what `sim/balance.rs` has so far.

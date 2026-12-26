@@ -4,8 +4,9 @@
 //! whose replica of range 0 leads. That lead is its office. The host writes the term of it into an
 //! [`Office`] at every tick, and the task reads it before each thing that it sends. So a node that
 //! has lost range 0 asks for nothing more once it knows. While it does not know, two rebalancers
-//! can be at work. That costs an attempt and never safety, because a leader looks again before it
-//! hands over (Q29).
+//! can be at work. That costs attempts and never safety, because a leader looks before it hands
+//! over whether it leads and whether the other node votes (Q29). An attempt has its price: a leader
+//! that has sent `TimeoutNow` in vain has no lease until its term ends (D-215).
 //!
 //! A round begins every [`RebalanceConfig::every`]. It reads the register of nodes from this node's
 //! replica of range 0 and the ranges from its replica of range 1, both as they are applied here and
@@ -182,9 +183,12 @@ fn term_of(
     leader: ServerId,
     range: RangeId,
 ) -> Option<Term> {
+    // An answer names its ranges in order, and one that does not is refused on receipt (D-246).
     let said = &answers.get(&leader)?.replicas;
-    let found = said.iter().find(|replica| replica.range == range)?;
-    Some(found.term)
+    let at = said
+        .binary_search_by_key(&range, |replica| replica.range)
+        .ok()?;
+    Some(said[at].term)
 }
 
 /// What a round reads of this node's own tables, at one version of the engine.
@@ -566,6 +570,29 @@ mod tests {
             assert_eq!(word, Some(Pending::HandOver));
         }
         assert_eq!(pending(&mut memory, 400, 7, true), None);
+    }
+
+    /// A range whose leader says that its voters are changing is left alone, whatever the task
+    /// remembers of a hand-over of it: before the limit, at it and long after it.
+    // D-NNN
+    #[test]
+    fn a_change_of_voters_stands_before_a_hand_over() {
+        let mut memory = Memory::default();
+        let asked = HandOver {
+            leader: ServerId(1),
+            term: 4,
+            to: Some(ServerId(2)),
+            since: at(0),
+            left_alone: None,
+        };
+        memory.asked(RANGE, asked);
+        let change = Some(Pending::Change);
+        for now in [100, 300, 5_000] {
+            let (mut view, answers) = seen(4, true);
+            view.ranges.get_mut(&RANGE).expect("it is there").pending = change;
+            memory.settle(&mut view, &answers, at(now), LIMIT);
+            assert_eq!(view.ranges[&RANGE].pending, change, "after {now} ms");
+        }
     }
 
     /// The task's number is its node's alone, and none of the node's other tasks has it.
