@@ -117,10 +117,21 @@ impl Group {
                 )
             })
             .collect();
+        // A server's start states which store it runs on, and check 13 knows a store by that.
+        // D-237
+        let starts = members.iter().map(|&(id, _)| TraceEvent::RaftRecovered {
+            server: id,
+            range: config.range,
+            term: 0,
+            applied: 0,
+            last_index: 0,
+            incarnation: 1,
+            state: RecoveredAs::Neither,
+        });
         Self {
             cores,
             inbox: Vec::new(),
-            events: Vec::new(),
+            events: starts.collect(),
             incarnations: BTreeMap::new(),
             ready: Vec::new(),
             now: 0,
@@ -1143,17 +1154,6 @@ fn adding(learners: &[u64], config: &RaftConfig) -> (Group, Index) {
     let mut members = vec![(1, voters), (2, voters), (3, voters)];
     members.extend(learners.iter().map(|id| (*id, &[][..])));
     let mut group = Group::with_config(&members, config);
-    // A node's start states which store it has.
-    let starts = learners.iter().map(|id| TraceEvent::RaftRecovered {
-        server: *id,
-        range: config.range,
-        term: 0,
-        applied: 0,
-        last_index: 0,
-        incarnation: 1,
-        state: RecoveredAs::Neither,
-    });
-    group.events.extend(starts);
     group.elect(s(1));
     group.settle();
     group.apply_committed(s(1));
@@ -4611,4 +4611,82 @@ fn only_a_leader_that_a_newer_term_deposes_waits() {
     let next = stands(&mut stays);
     assert!(next.is_some(), "within one election timeout");
     assert_eq!(stands(&mut back), next);
+}
+
+/// Ticks `id` until it leads. Every other server has waited for as long as a vote needs. Of the
+/// messages only those that `allow` names arrive.
+fn elect_where(
+    group: &mut Group,
+    id: ServerId,
+    allow: impl Fn(ServerId, ServerId, &Message) -> bool,
+) {
+    let least = group.cores[&id].config().election_ticks.0;
+    let others: Vec<ServerId> = group.cores.keys().copied().filter(|&o| o != id).collect();
+    for other in others {
+        group.tick(other, least);
+    }
+    group.inbox.clear();
+    for _ in 0..200 {
+        group.tick(id, 1);
+        group.settle_where(&allow);
+        if group.cores[&id].role() == Role::Leader {
+            return;
+        }
+    }
+    panic!("{id} was not elected");
+}
+
+/// **An entry that another one has replaced in its proposer's log can still commit**, as long as the
+/// commit has not come to its place. So a server that forgets what it proposed there forgets a write
+/// that can take effect ([SHARD.md](../../../docs/SHARD.md) §3).
+///
+/// Server 1 leads {1, 2, 3} while the range moves from it to server 4, and proposes W, which reaches
+/// server 4 alone. Server 2 is elected, and server 1 alone hears its first entry: that takes W's
+/// place there. Then server 4 is elected in {2, 3, 4}, with W in its log, and W commits.
+// D-249
+#[test]
+fn an_entry_that_is_gone_from_its_proposers_log_can_commit_after_a_move() {
+    let mut group = before_the_change(Variant::Correct);
+    let outputs = group.step(s(1), Input::Change(ids(&[2, 3, 4])));
+    assert!(!rejected(&outputs), "the move of the replica from 1 to 4");
+    group.settle_where(|_, _, message| !carries_config(message));
+    let joint = group.cores[&s(1)].membership_index();
+    assert!(group.membership(s(1)).new_voters.is_some());
+    // The joint entry reaches servers 2 and 4, and what follows it server 4 alone.
+    let brings = |message: &Message, index: Index| {
+        matches!(message, Message::AppendEntries { entries, .. }
+            if entries.iter().any(|entry| entry.index >= index))
+    };
+    let flows = |_: ServerId, to: ServerId, message: &Message| {
+        !(to == s(3) && brings(message, joint)) && !(to == s(2) && brings(message, joint + 1))
+    };
+    group.settle_where(flows);
+    assert!(group.commit(s(1)) >= joint, "the joint entry is committed");
+    assert_eq!(group.membership(s(1)).voters, ids(&[2, 3, 4]));
+    group.propose(s(1), "W");
+    let (w, term) = (group.cores[&s(1)].last_index(), group.cores[&s(1)].term());
+    group.settle_where(flows);
+    let at_w = |group: &Group, ids: [u64; 2]| ids.map(|id| group.cores[&s(id)].term_at(w));
+    assert_eq!(at_w(&group, [1, 4]), [Some(term); 2]);
+    assert_eq!(at_w(&group, [2, 3]), [None; 2]);
+
+    elect_where(&mut group, s(2), |_, _, message| {
+        !matches!(message, Message::AppendEntries { .. })
+    });
+    let second = group.cores[&s(2)].term();
+    assert!(second > term);
+    let pair = [s(1), s(2)];
+    group.settle_where(|from, to, _| pair.contains(&from) && pair.contains(&to));
+    let (found, commit) = (group.cores[&s(1)].term_at(w), group.commit(s(1)));
+    assert_ne!(found, Some(term), "W is gone from server 1's log");
+    assert!(commit < w, "and the commit has not come to its place");
+    group.inbox.clear();
+
+    let pair = [s(3), s(4)];
+    elect_where(&mut group, s(4), |from, to, _| {
+        pair.contains(&from) && pair.contains(&to)
+    });
+    group.settle_where(|from, to, _| pair.contains(&from) && pair.contains(&to));
+    assert_eq!(at_w(&group, [3, 4]), [Some(term); 2]);
+    assert!(group.commit(s(4)) >= w, "W is committed");
 }
