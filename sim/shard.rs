@@ -85,6 +85,7 @@
 // D-113: `sim/shard.rs`, Stage C's sharded sweep.
 // D-239: and the moves of Stage D.
 
+mod changing;
 pub mod moves;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,6 +107,7 @@ use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::store::KeyPrefix;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::invariants::MOVE_BOUND;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::{Range, ServerConfig};
@@ -968,7 +970,9 @@ pub struct Retried {
     pub refusal: Option<SplitRefusal>,
     /// When each retry came back refused `configuration-changing`: a change of the range's voters
     /// was under way at its leader. Such a refusal ends with the change, so the asker asked again
-    /// after each one, inside the window that `NoRangeId` had opened.
+    /// after each one, inside the window that `NoRangeId` had opened. The last of them says how long
+    /// it asked ([`stops_asking`]), and none of them excuses anything: what a change of the voters
+    /// excuses is read off the trace ([`SplitFate::changing`]).
     // D-237: a change of the voters ends by itself, as an empty block does.
     pub changing: Vec<Instant>,
 }
@@ -1003,8 +1007,11 @@ impl Retried {
     ///
     /// An answer alone was enough until #222: a retry refused for another reason, the split
     /// never applied, passed. A refusal while a change of the range's voters is under way is no
-    /// answer in this sense since #365: the asker asks again after it. So the change has to end
-    /// inside the window, and one that does not leaves the asker with no answer.
+    /// answer in this sense since #365: the asker asks again after it. The time in which the trace
+    /// shows such a change under way ([`SplitFate::changing`]) is not counted against the bound,
+    /// for a leader has to refuse every split in it (Q23). It is let go for at most [`MOVE_BOUND`],
+    /// the time in which a move has to end. An asker with no answer is let go nothing: it asked for
+    /// a whole bound after the last such refusal, or past the end of all that could be let go.
     // D-092: answer A; the asker retries.
     // D-113: read from the heal, §8.
     // PROPOSED(D-137): the retry takes effect, not only gets an answer.
@@ -1047,10 +1054,17 @@ impl Retried {
                 self.range, self.key, self.refused, self.ended
             ));
         }
-        (took > bound).then(|| {
+        // D-237: no split of the range can be taken while its voters change.
+        let counted = took.saturating_sub(fate.changing.min(MOVE_BOUND));
+        (counted > bound).then(|| {
+            let changing = if fate.changing.is_zero() {
+                String::new()
+            } else {
+                format!(", {counted:?} of it with no change of the range's voters let go")
+            };
             format!(
                 "the split of range {} refused at {:?} was answered {took:?} past the last heal \
-                 at {heal:?}, over {bound:?}",
+                 at {heal:?}{changing}, over {bound:?}",
                 self.range, self.refused
             )
         })
@@ -1070,6 +1084,10 @@ pub struct SplitFate {
     /// of that range at that key can take effect, since Stage C has no merge, and
     /// `KeyOutsideSpan` is the true answer to it.
     pub outside: Option<Instant>,
+    /// For how long, from the last fault's heal or the asker's first refusal if that came later to
+    /// the asker's end, a change of the range's voters was under way.
+    // D-237
+    pub changing: Duration,
 }
 
 type Driver = Arc<Mutex<DriverStats>>;
@@ -1090,6 +1108,19 @@ fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[must_use]
 pub fn window_closes(heal: Instant, refused: Instant) -> Instant {
     heal.max(refused) + election_max() * LIVENESS_TIMEOUTS + RETRY_WAIT
+}
+
+/// When a split's asker stops asking: when its window closes ([`window_closes`]), or later where
+/// `changing`, the last of its retries that was refused `configuration-changing`, says that a change
+/// of the range's voters was under way. Then it asks for one bound more past that refusal, and in
+/// all for at most [`MOVE_BOUND`] past the window. It reads no trace, so it cannot know when the
+/// change ended or whether there was one. That is the check's to find ([`SplitFate::changing`]).
+// D-237
+#[must_use]
+pub fn stops_asking(heal: Instant, refused: Instant, changing: Option<Instant>) -> Instant {
+    let closes = window_closes(heal, refused);
+    let told = changing.map_or(closes, |last| window_closes(last, last));
+    closes.max(told.min(closes + MOVE_BOUND))
 }
 
 /// Whether a split's asker asks again after a refusal for `reason`, its window open (`opened`) or
@@ -1191,8 +1222,9 @@ fn queued(sock: &impl Socket) -> Vec<Bytes> {
 ///
 /// Inside its window it asks again after `configuration-changing` as it does after `NoRangeId`,
 /// and drops a queued copy the same way: a change of the range's voters was under way at the
-/// leader, and that ends by itself. The window stays the one that the first `NoRangeId` opened, so
-/// a change that outlasts it leaves the asker with no answer, which D-092's check reports. Seed 896
+/// leader, and that ends by itself. A correct move can last longer than the window, so while it is
+/// refused so it asks on, past the window too ([`stops_asking`]). A change that never ends leaves it
+/// with no answer, which D-092's check reports. Seed 896
 /// of a workload that moves replicas found it: the asker stopped 143 ms past the heal, on a move
 /// that was under way (#365; D-237).
 // D-092: answer A; the asker retries.
@@ -1250,7 +1282,12 @@ async fn split_admin<E: Environment>(
             // D-143: the retries ask until the window closes; see above.
             // PROPOSED(D-143): the window gates asks only; the last answer may be awaited past
             // it (P6).
-            Some(refused) if env.clock().now() >= window_closes(heal, refused) => break,
+            // D-237: and longer while the range's voters change.
+            Some(refused)
+                if env.clock().now() >= stops_asking(heal, refused, changing.last().copied()) =>
+            {
+                break;
+            }
             Some(_) => {}
         }
         let request = RangedRequest {
@@ -2268,7 +2305,14 @@ fn run_watched(
     // nothing of an operator that never says how its move ended. So the run goes on, its clients
     // too, until each operator has finished or its time is up (D-239). The window above has closed.
     let drain = (last_step + DRIVER_DRAIN).max(sim.now());
-    while watch.checks.stopped.is_none() && lock(&driver).operating > 0 && sim.now() < drain {
+    // An asker whose range's voters change asks for up to `MOVE_BOUND` past its window. Nothing is
+    // asked of one that the run does not see to its end, so the run waits for it too (D-237).
+    let asked_out = window_closes(drain, drain) + MOVE_BOUND;
+    while watch.checks.stopped.is_none() && {
+        let driver = lock(&driver);
+        (driver.operating > 0 && sim.now() < drain)
+            || (driver.outstanding > 0 && sim.now() < asked_out)
+    } {
         advance(&mut sim, SLICE, &mut watch);
     }
     let ended = sim.now();
@@ -3965,7 +4009,7 @@ impl Report {
     }
 
     /// The askers refused `NoRangeId` that stopped with no answer before their window closed
-    /// ([`window_closes`]): none on any run, an asker refused asking until its window closes
+    /// ([`stops_asking`]): none on any run, an asker refused asking until its window closes
     /// unless an answer ends it first (D-143). A run a check stopped has its heal read where it
     /// stopped, at or before the one the askers were given, so it can only find fewer.
     // D-143
@@ -3976,7 +4020,8 @@ impl Report {
             .retried
             .iter()
             .filter(|retried| {
-                !retried.answered && retried.ended < window_closes(heal, retried.refused)
+                let last = retried.changing.last().copied();
+                !retried.answered && retried.ended < stops_asking(heal, retried.refused, last)
             })
             .cloned()
             .collect()
@@ -4040,6 +4085,16 @@ impl Report {
                 _ => {}
             }
         }
+        // D-237: read from where the asker's time is ([`Retried::took`]).
+        let from = retried.refused.max(self.last_fault_healed);
+        fate.changing = changing::under_way(self.records(), retried.range)
+            .into_iter()
+            .map(|(began, over)| {
+                let over = over.map_or(retried.ended, on_the_admins_clock);
+                let began = on_the_admins_clock(began).max(from);
+                over.min(retried.ended).duration_since(began)
+            })
+            .sum();
         fate
     }
 
@@ -4408,6 +4463,7 @@ mod tests {
             let fate = SplitFate {
                 applied: Some(of.ended),
                 outside: Some(of.ended),
+                changing: Duration::ZERO,
             };
             of.took_no_effect(heal, bound, fate)
         };
@@ -4455,6 +4511,7 @@ mod tests {
         let fate = |applied: Option<u64>, outside: Option<u64>| SplitFate {
             applied: applied.map(at),
             outside: outside.map(at),
+            changing: Duration::ZERO,
         };
         let not_live = asker(5300, Some(SplitRefusal::NotLive));
         let why = not_live
@@ -6475,8 +6532,9 @@ mod tests {
     /// one after another from the ask's arrival.
     type Script = dyn Fn(usize, u64) -> Vec<(u64, Reply)> + Send + Sync;
 
-    /// The number the scripted asker asks under.
+    /// The number the scripted asker asks under, and the range that it asks to split.
     const ASKER: u64 = 7;
+    const ASKED: u64 = 20;
 
     /// One split's asker against three scripted servers on a network with neither drops nor
     /// duplicates, its window opened from a heal at `heal` ms (D-143): every ask the servers
@@ -6521,7 +6579,7 @@ mod tests {
                 inner,
                 ASKER,
                 1,
-                20,
+                ASKED,
                 FIRST_GENERATION,
                 key(5),
                 driver.clone(),
@@ -6725,6 +6783,16 @@ mod tests {
     /// the split it asked for applied at `applied`, if it did. The check has to ask of it, so that
     /// its silence means something.
     fn verdict_on(stats: &DriverStats, applied: Option<Instant>) -> Result<(), String> {
+        verdict_beside(stats, applied, Vec::new())
+    }
+
+    /// [`verdict_on`], where the trace holds the records of `change` too.
+    // D-237
+    fn verdict_beside(
+        stats: &DriverStats,
+        applied: Option<Instant>,
+        change: Vec<TraceRecord>,
+    ) -> Result<(), String> {
         let retried = &stats.retried[0];
         let mut records = vec![
             recovered(100, 1, ROOT_RANGE, RecoveredAs::Neither),
@@ -6742,6 +6810,8 @@ mod tests {
                 ..record(0, 2, split)
             }
         }));
+        records.extend(change);
+        records.sort_by_key(|record| record.at);
         let mut report = report_over(records, 0);
         report.driver = stats.clone();
         assert_eq!(
@@ -6808,9 +6878,226 @@ mod tests {
         verdict_on(&stats, Some(applied)).unwrap();
     }
 
+    /// `node`'s record that it holds the asker's range under `voters`, or that its configuration at
+    /// `index` is that one, joint with `new` where that is not empty.
+    fn configured(ms: u64, node: u32, index: u64, voters: &[u64], new: &[u64]) -> TraceRecord {
+        let event = TraceEvent::RaftConfig {
+            server: u64::from(node),
+            range: ASKED,
+            index,
+            old: voters.to_vec(),
+            new: new.to_vec(),
+            joint: !new.is_empty(),
+            learners: Vec::new(),
+        };
+        record(ms, node, event)
+    }
+
+    /// `node` takes office in the asker's range, or leaves it.
+    fn office(ms: u64, node: u32, role: &'static str) -> TraceRecord {
+        let event = TraceEvent::RaftTerm {
+            server: u64::from(node),
+            range: ASKED,
+            term: 2,
+            role,
+            received: None,
+        };
+        record(ms, node, event)
+    }
+
+    fn accepted(ms: u64, node: u32, voters: &[u64]) -> TraceRecord {
+        let event = TraceEvent::RaftChangeAccepted {
+            range: ASKED,
+            voters: voters.to_vec(),
+            applied: 5,
+            term: 2,
+        };
+        record(ms, node, event)
+    }
+
+    fn committed(ms: u64, node: u32, index: u64) -> TraceRecord {
+        let event = TraceEvent::RaftCommit {
+            server: u64::from(node),
+            range: ASKED,
+            term: 2,
+            index,
+        };
+        record(ms, node, event)
+    }
+
+    /// Server 2 leads the asker's range and accepts at `began` that node 4 takes node 1's place. The
+    /// change is committed at `over`, if it ends.
+    fn a_change(began: u64, over: Option<u64>) -> Vec<TraceRecord> {
+        let mut records = vec![
+            configured(110, 2, 0, &[1, 2, 3], &[]),
+            office(120, 2, "leader"),
+            accepted(began, 2, &[2, 3, 4]),
+            configured(began + 10, 2, 40, &[1, 2, 3], &[2, 3, 4]),
+        ];
+        if let Some(over) = over {
+            records.push(configured(over - 10, 2, 41, &[2, 3, 4], &[]));
+            records.push(committed(over, 2, 41));
+        }
+        records
+    }
+
+    fn ms_of(at: Instant) -> u64 {
+        u64::try_from(at.duration_since(Instant::ZERO).as_millis()).expect("small")
+    }
+
+    /// The time in which a change of the voters is under way is not counted: a correct move can last
+    /// longer than the bound on a retry. The leader refuses 24 retries `configuration-changing`, the
+    /// last 2.5 s and more past the heal, and then the split is done. The asker asks past its window
+    /// for it. With the change in the trace the check passes. The same answers fail it where the
+    /// trace has no change, and where it has one that was over at the heal.
+    // D-237
+    #[test]
+    fn a_change_of_voters_longer_than_the_bound_lets_the_retry_take_effect() {
+        let refusals = 24;
+        let (_, stats) = asker_against(
+            HEAL,
+            Arc::new(move |k, _| match k {
+                0 => vec![(0, no_range_id())],
+                k if k <= refusals => vec![(0, voters_changing())],
+                _ => vec![(40, split_done())],
+            }),
+        );
+        let retried = &stats.retried[0];
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        assert_eq!(
+            (retried.answered, retried.changing.len()),
+            (true, refusals),
+            "{retried:?}"
+        );
+        let last = retried.changing[refusals - 1];
+        assert!(
+            last > window_closes(at(HEAL), retried.refused),
+            "it is refused past its window: {retried:?}"
+        );
+        let applied = Some(retried.ended - Duration::from_millis(60));
+        let while_it_lasts = a_change(200, Some(ms_of(last) + 1));
+        verdict_beside(&stats, applied, while_it_lasts).unwrap();
+        for change in [Vec::new(), a_change(200, Some(HEAL))] {
+            let why =
+                verdict_beside(&stats, applied, change).expect_err("late, and nothing let go");
+            assert!(why.ends_with(&format!(", over {bound:?}")), "{why}");
+        }
+    }
+
+    /// A leader that answers nothing once its change is over is reported, whatever the trace has of
+    /// the change: the asker asks for a whole bound past the last refusal, and has no answer.
+    // D-237
+    #[test]
+    fn silence_after_a_change_of_voters_is_reported() {
+        let refusals = 24;
+        let (_, stats) = asker_against(
+            HEAL,
+            Arc::new(move |k, _| match k {
+                0 => vec![(0, no_range_id())],
+                k if k <= refusals => vec![(0, voters_changing())],
+                _ => Vec::new(),
+            }),
+        );
+        let retried = &stats.retried[0];
+        let last = retried.changing[refusals - 1];
+        let asked = retried.ended.duration_since(last);
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        assert!(
+            !retried.answered && asked > bound && asked < bound + 3 * RETRY_WAIT,
+            "one bound past the last refusal: {asked:?}, {retried:?}"
+        );
+        for over in [Some(ms_of(last) + 1), None] {
+            let why = verdict_beside(&stats, None, a_change(200, over)).expect_err("no answer");
+            assert!(why.contains("with no answer"), "{why}");
+        }
+    }
+
+    /// What a change of the voters lets go is its time in the trace and at most the bound on a move.
+    // D-237
+    #[test]
+    fn a_change_of_voters_counts_for_at_most_the_bound_on_a_move() {
+        let heal = at(HEAL);
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        let late = |took: Duration, changing: Duration| {
+            let ended = heal + took;
+            let asker = Retried {
+                range: ASKED,
+                key: key(4),
+                refused: at(900),
+                ended,
+                answered: true,
+                refusal: None,
+                changing: vec![ended],
+            };
+            let fate = SplitFate {
+                applied: Some(ended),
+                outside: None,
+                changing,
+            };
+            asker.took_no_effect(heal, bound, fate).is_some()
+        };
+        let ms = Duration::from_millis;
+        for (changing, let_go) in [
+            (Duration::ZERO, Duration::ZERO),
+            (ms(700), ms(700)),
+            (MOVE_BOUND, MOVE_BOUND),
+            (MOVE_BOUND + ms(500), MOVE_BOUND),
+        ] {
+            assert!(!late(bound + let_go, changing), "{changing:?}");
+            assert!(late(bound + let_go + ms(1), changing), "{changing:?}");
+        }
+    }
+
+    /// From which record to which a change of a range's voters is under way (`changing::under_way`),
+    /// one shape each.
+    // D-237
+    #[test]
+    fn a_change_of_voters_is_under_way_by_its_leaders_own_records() {
+        let spans = |records: &[TraceRecord]| -> Vec<(u64, Option<u64>)> {
+            let read = changing::under_way(records, ASKED).into_iter();
+            read.map(|(began, over)| (ms_of(began), over.map(ms_of)))
+                .collect()
+        };
+        let started = [
+            configured(110, 2, 0, &[1, 2, 3], &[]),
+            office(120, 2, "leader"),
+        ];
+        let with = |more: Vec<TraceRecord>| -> Vec<TraceRecord> {
+            started.iter().cloned().chain(more).collect()
+        };
+        assert_eq!(spans(&a_change(200, Some(900))), [(200, Some(900))]);
+        assert_eq!(spans(&a_change(200, None)), [(200, None)]);
+        assert!(spans(&started).is_empty(), "a leader with no change");
+        // A change that is not in the log yet goes with its leader's office, or with its node.
+        let crash = TraceEvent::NodeCrashed {
+            node: NodeId::new(2),
+        };
+        for end in [office(500, 2, "follower"), record(500, 2, crash)] {
+            let given_up = with(vec![accepted(200, 2, &[2, 3, 4]), end]);
+            assert_eq!(spans(&given_up), [(200, Some(500))]);
+        }
+        // Asked for the voters that it has, a leader accepts that and changes nothing.
+        let same = with(vec![accepted(200, 2, &[1, 2, 3])]);
+        assert!(spans(&same).is_empty(), "{:?}", spans(&same));
+        // The new configuration in the log is not enough: it has to be committed.
+        let mut uncommitted = a_change(200, Some(900));
+        uncommitted.pop();
+        assert_eq!(spans(&uncommitted), [(200, None)]);
+        // A server that does not lead refuses no split, joint or not. One that takes office with the
+        // joint entry in its log does.
+        let joint = configured(300, 3, 40, &[1, 2, 3], &[2, 3, 4]);
+        let mut follows = vec![joint];
+        assert!(spans(&follows).is_empty(), "{:?}", spans(&follows));
+        follows.push(office(400, 3, "leader"));
+        assert_eq!(spans(&follows), [(400, None)]);
+        // Another range's change is no change of this one.
+        assert!(changing::under_way(&a_change(200, None), RIGHT).is_empty());
+    }
+
     /// #365, the other half: a change that never ends is still reported. Every retry is refused
-    /// `configuration-changing`; the asker asks until its window closes, stops with no answer, and
-    /// D-092's check says so and names the refusals.
+    /// `configuration-changing`; the asker asks for the bound on a move past its window, stops with
+    /// no answer, and D-092's check says so and names the refusals, whether the trace has a change
+    /// or none.
     // D-237
     #[test]
     fn a_change_of_voters_that_never_ends_is_still_reported() {
@@ -6823,14 +7110,15 @@ mod tests {
         );
         let retried = &stats.retried[0];
         assert!(!retried.answered, "{retried:?}");
-        let closes = window_closes(at(HEAL), retried.refused);
+        let closes = window_closes(at(HEAL), retried.refused) + MOVE_BOUND;
         assert!(
             asks.iter().all(|ask| ask.0 < closes) && retried.ended >= closes,
-            "it asks until its window closes at {closes:?}: {retried:?}, {asks:?}"
+            "it asks until {closes:?} and no longer: {retried:?}, {asks:?}"
         );
         assert_eq!(retried.changing.len(), asks.len() - 1, "{retried:?}");
         assert_eq!(stats.splits_unanswered, 1, "{stats:?}");
         let why = verdict_on(&stats, None).expect_err("the retry never took effect");
+        verdict_beside(&stats, None, a_change(200, None)).expect_err("the change never ends");
         let named = format!(
             "with no answer; {} of its retries were refused `configuration-changing`, the last at \
              {:?}",
