@@ -791,6 +791,18 @@ pub enum Input {
         /// The follower.
         to: ServerId,
     },
+    /// The entry `index` of `term` is committed: the word of a node that applied it, or that was
+    /// given a state from after it. It came beside the log's own messages. A log that holds this
+    /// very entry holds everything before it as well (Log Matching, §5.3), so the commit index
+    /// goes up to it. A log that ends before it, or holds an entry of another term there, takes
+    /// nothing from the word, and no commit index goes back.
+    // D-NNN
+    Committed {
+        /// The entry's index.
+        index: Index,
+        /// The entry's term.
+        term: Term,
+    },
 }
 
 /// A change to persistent state: what must be durable before anything after it.
@@ -1774,6 +1786,7 @@ impl Raft {
             } => self.on_snapshot_installed(to, index, incarnation),
             Input::SnapshotFailed { to, retake } => self.on_snapshot_failed(to, retake),
             Input::SnapshotAcked { to } => self.on_snapshot_acked(to),
+            Input::Committed { index, term } => self.on_committed(index, term),
             Input::Message { from, message, now } => self.on_message(from, message, now),
         }
         self.finish()
@@ -3508,6 +3521,23 @@ impl Raft {
             self.trace(round);
         }
         self.propose_joint();
+    }
+
+    /// Takes the word that the entry `index` of `term` is committed ([`Input::Committed`]).
+    // D-NNN
+    fn on_committed(&mut self, index: Index, term: Term) {
+        if index <= self.commit || self.term_at(index) != Some(term) {
+            return;
+        }
+        self.commit = index;
+        self.trace(TraceEvent::RaftCommit {
+            server: self.id.0,
+            range: self.config.range,
+            term: self.term,
+            index,
+        });
+        self.outputs.push(Output::Apply { through: index });
+        self.after_commit();
     }
 
     /// What a leader's advancing commit index obliges of a change (thesis §4.3):

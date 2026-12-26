@@ -93,7 +93,11 @@ compared for inequality only.
 **Commit (paper §5.4.2).** The commit index advances to the highest index replicated on
 a majority whose term is the leader's current term, and to nothing older on its own.
 A new leader appends a no-op entry for its term at once (thesis §6.4), so earlier
-entries commit without waiting for a client.
+entries commit without waiting for a client. A server can also be told that an entry is
+committed by a node that applied it, beside the log's own messages (`Input::Committed`;
+D-NNN). A log that holds an entry of that index and term is the committed one up to there
+(paper §5.3), and the commit index goes up to it. An entry of another term, or an index past
+the log, raises nothing, and no commit index goes back.
 
 A follower that lost its store counts for this again only behind a *fence* (#348, D-212).
 The lost store may have voted for a candidate of a higher term that this leader has not
