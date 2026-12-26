@@ -634,6 +634,26 @@ fn thawed() -> Command {
     Entry::Unfreeze(unfreeze).command()
 }
 
+/// **One node can lead both ranges.** What its task asks of R then comes back to it over the network, under
+/// numbers that its tick never gave out. Its core takes that as from any other node. What its tick asked for
+/// and does not want any more is dropped.
+#[test]
+fn a_node_that_leads_both_ranges_takes_what_its_own_task_asks() {
+    let mut led = led(WAIT);
+    let ask = |led: &Led, client| Local::Request {
+        range: led.left.range,
+        from: client_addr(),
+        request: Request {
+            client,
+            seq: 1,
+            command: thawed(),
+        },
+    };
+    let (task, tick) = (merge_client(led.host.id), merge_tick_client(led.host.id));
+    assert!(!led.steps(ask(&led, tick)), "the tick asked for nothing");
+    assert!(led.steps(ask(&led, task)));
+}
+
 /// The two requests that ask meta for whom to ask, as `(to, number)`: by L's start key and by R's own.
 fn looks(led: &Led, millis: u64) -> [(u64, u64); 2] {
     let sent = led.sent(millis);

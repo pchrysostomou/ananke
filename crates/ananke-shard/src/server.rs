@@ -70,7 +70,8 @@ use ananke_raft::{Input, Message, Output, Persist, Raft};
 use ananke_storage::{EngineConfig, WriteBatch};
 use bytes::Bytes;
 
-use self::merge::coordinate::{Merges, merge_client};
+use self::merge::coordinate::Merges;
+pub use self::merge::coordinate::{merge_client, merge_tick_client};
 use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use crate::collection::{
     Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries, QuietRanges,
@@ -2472,7 +2473,7 @@ impl<E: Environment> Host for ServerHost<E> {
             }
             // What the tick asked of its own core for a merge and does not want any more.
             // D-NNN
-            _ if request.client == merge_client(self.id)
+            _ if request.client == merge_tick_client(self.id)
                 && !self.merges.wants(range, core.term(), request.seq) =>
             {
                 None
@@ -2712,7 +2713,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 if begins {
                     state.begin = Some((index, term));
                 }
-                let of_a_merge = client == merge_client(self.id);
+                let of_a_merge = client == merge_tick_client(self.id);
                 let ends = of_a_merge.then(|| self.merges.proposed(range, core, seq));
                 self.env.trace_decided(
                     decided,

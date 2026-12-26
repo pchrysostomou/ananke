@@ -47,10 +47,20 @@ use crate::system::META_RANGE;
 #[cfg(test)]
 mod tests;
 
-/// The client id under which a node asks for what a merge needs, of others and of itself. The answers
-/// are for its `merge` task alone.
-pub(in crate::server) fn merge_client(id: ServerId) -> u64 {
+/// The client id under which a node's `merge` task asks other ranges for what a merge needs. The leader
+/// of such a range can be the same node. The answers are for that task alone.
+#[must_use]
+pub fn merge_client(id: ServerId) -> u64 {
     meta_client(id) ^ (1 << 59)
+}
+
+/// The client id under which the tick of a node asks one of its own cores to append an entry of a merge:
+/// the end of an attempt, or the `Unfreeze` of a range whose leader has found out by itself that the
+/// attempt is over. It is not [`merge_client`]: a request that the tick does not want any more is
+/// dropped, and one that the node's own task sent to it is not.
+#[must_use]
+pub fn merge_tick_client(id: ServerId) -> u64 {
+    merge_client(id) ^ (1 << 58)
 }
 
 /// An index that no entry has. Asked with it, a range says how it stands while no attempt names it.
@@ -559,7 +569,7 @@ impl<E: Environment> ServerHost<E> {
             range,
             from: self.merges.own,
             request: Request {
-                client: merge_client(self.id),
+                client: merge_tick_client(self.id),
                 seq: state.seq,
                 command,
             },
