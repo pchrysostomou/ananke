@@ -302,7 +302,7 @@ fn a_done_move_whose_record_is_late_is_seen_as_done() {
     assert_eq!(moves.later.get(&RANGE), Some(&after));
     let mut records = vec![described(5, [1, 2, 3])];
     moves.correct(&mut records, &BTreeMap::new());
-    assert_eq!(records, [after.clone()]);
+    assert_eq!(records, std::slice::from_ref(&after));
     let mut records = vec![after.clone()];
     moves.correct(&mut records, &BTreeMap::new());
     assert_eq!(records, [after]);
