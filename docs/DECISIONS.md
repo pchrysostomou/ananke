@@ -48493,9 +48493,9 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957803208)). It was 5,227.5.
 
 - **What is asserted.** From a hundred seeds on, each draw came to its situation on a seed that drew it, and a split
-  was refused while a node caught up. From a thousand on, more than one in six of the seeds that drew (a) came to it,
-  and more than one in three of those that drew (b) or (d). On every run, no replica applied a split as nothing under
-  a joint configuration, the one in force while the voters change, for a leader refuses such a split.
+  was refused while a node caught up. From a thousand on, more than one in three of the seeds that drew each of the
+  three came to it. On every run, no replica applied a split as nothing under a joint configuration, the one in force
+  while the voters change, for a leader refuses such a split.
 - **What a hundred seeds do not hold.** A seed whose draw does nothing still comes to its situation now and then, as a
   plain move does. A hundred seeds draw (a) about 26 times. An operator that asks for no split came to (a) on 2 of
   them, and CI is green under it. The tiers of 1,000 and 10,000 seeds are not: on 1,000 it is 12 of 213, against 82.
@@ -48504,7 +48504,10 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
   draw stays and its part goes, at 1,000 seeds: no split is asked for, the split's left half is given a wrong
   generation, the range never goes back, another node than the leader crashes. Each is red by the bar of a thousand
   seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51968274370)). A leader that lets a split through under a joint configuration is red by the last
-  assertion, on seed 96 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957659855)).
+  assertion, on seed 96 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957659855)). On the tree that joins
+  D-249 to D-253 the correct draw comes to (a) on 103 of 213 seeds and the one with a wrong generation on 37
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51981464793)). A bar of one in six let that pass, so it is
+  one in three.
 
 ### What the harder moves found
 
