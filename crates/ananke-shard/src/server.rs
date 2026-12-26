@@ -91,6 +91,7 @@ use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
 use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
+use crate::summary::NodeSummary;
 use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord, ROOT_RANGE};
 use crate::variant::{NodeVariant, NodeVariants};
 
@@ -217,6 +218,11 @@ pub struct ServerConfig {
     // D-105: the range layer's own variant set.
     // PROPOSED(D-108): and its two instruments, read at the start and at a creation.
     pub range_variants: RangeVariants,
+    /// The rebalancer (SHARD.md §7, Q29), which works on the node that leads range 0. `None` runs
+    /// none: no task is started, nobody is asked and nothing is traced. Every node of a cluster
+    /// that is to be rebalanced needs it, since any bootstrap node can come to lead range 0.
+    // D-NNN
+    pub rebalance: Option<RebalanceConfig>,
 }
 
 /// How many bootstrap nodes a cluster has: exactly as many as the replication factor,
@@ -919,6 +925,10 @@ pub struct ServerHost<E: Environment> {
     /// (D-035, Q26).
     // D-109: a re-seeded node's placeholders' installs are quarantined.
     on_a_reseed: bool,
+    /// Where the rebalancer's task reads the term in which this node leads range 0. `None` on a
+    /// node without a rebalancer.
+    // D-NNN
+    office: Option<rebalance::Office>,
     /// Shared with the `apply` task and the `snapshot` task: a switched range's hold
     /// against its jobs is let go here, at `Switched` (PROPOSED D-133, D-220).
     switching: Arc<install::SwitchOrSplit>,
@@ -1182,6 +1192,22 @@ impl<E: Environment> ServerHost<E> {
                 range.get()
             ));
         }
+    }
+
+    /// The replicas this node holds, as its cores and its tables have them now. The tables are
+    /// read one after the other, since another task may hold one while it waits for the other.
+    // D-246
+    fn summary(&self, cores: &Cores) -> NodeSummary {
+        let live = |held: &RangeDescriptor| held.state == RangeState::Live;
+        let described: BTreeMap<_, _> = lock(&self.descriptors)
+            .iter()
+            .map(|(range, held)| (*range, live(held)))
+            .collect();
+        let held: BTreeSet<_> = lock(&self.stores).keys().copied().collect();
+        NodeSummary::read(cores, self.on_a_reseed, |range| {
+            let held = held.contains(&range);
+            held.then(|| described.get(&range).copied().unwrap_or(false))
+        })
     }
 
     /// Queues one answer for the node's `answers` task.
@@ -1635,6 +1661,12 @@ impl<E: Environment> Host for ServerHost<E> {
     type Local = Local;
 
     fn ticked(&self, cores: &Cores) {
+        // D-NNN: the rebalancer's office is the lead of range 0.
+        if let Some(office) = &self.office {
+            let root = cores.core(ROOT_RANGE);
+            let leads = root.filter(|core| core.role() == Role::Leader);
+            office.set(leads.map(Raft::term));
+        }
         let Some(quiet) = &self.quiet else { return };
         let due = lock(quiet).due(cores, self.env.clock().now());
         for (range, last_contact) in due {
@@ -1668,7 +1700,7 @@ impl<E: Environment> Host for ServerHost<E> {
         }
     }
 
-    fn inspect_local(&self, local: &Self::Local, has_core: bool) -> bool {
+    fn inspect_local(&self, local: &Self::Local, cores: &Cores) -> bool {
         let Local::Request {
             range,
             from,
@@ -1677,6 +1709,12 @@ impl<E: Environment> Host for ServerHost<E> {
         else {
             return false;
         };
+        if request.command == Command::NodeSummary {
+            // D-246: no value is the answer of a node whose replicas no frame can name.
+            let reply = Reply::Outcome(Outcome::Value(self.summary(cores).encode()));
+            self.answer_later(*range, *from, request.client, request.seq, reply);
+            return true;
+        }
         if request.command != Command::ProbeReplica {
             return false;
         }
@@ -1685,6 +1723,7 @@ impl<E: Environment> Host for ServerHost<E> {
         let descriptor = lock(&self.descriptors)
             .get(range)
             .map(RangeDescriptor::encode);
+        let has_core = cores.core(*range).is_some();
         let reply = if descriptor.is_none() && (has_core || lock(&self.stores).contains_key(range))
         {
             Reply::NotLeader { leader: None }
@@ -4704,6 +4743,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         refill_at,
         node: node_variants,
         range_variants,
+        rebalance,
     } = config;
     // D-169: every core of this server is built from this configuration, at a start, at an
     // install and at a split.
@@ -4804,7 +4844,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // Set while the `snapshot` task makes an install, which it answers nothing during.
     // PROPOSED(D-127)
     let installing = install::Installing::default();
+    // D-NNN: what the rebalancer's task shares with the host and with the `net` task.
+    let office = rebalance.map(|_| rebalance::Office::default());
+    let rebalance_answers = rebalance.map(|_| Queue::new());
     env.spawn("net", {
+        let rebalance_answers = rebalance_answers.clone();
         let env = env.clone();
         let sock = sock.clone();
         let inbox = inbox.clone();
@@ -4847,6 +4891,11 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                             // An answer to one of the node's own requests, for the `meta`
                             // task (D-098).
                             meta_answers.push(answered);
+                        } else if let Some(answers) = &rebalance_answers
+                            && answered.response.client == rebalance::rebalance_client(id)
+                        {
+                            // D-NNN
+                            answers.push(answered);
                         }
                     }
                     continue;
@@ -5370,6 +5419,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         applied: applied_at.clone(),
         placeholders: placeholders.clone(),
         on_a_reseed,
+        office: office.clone(),
         switching: switching.clone(),
     };
     // The node's lease record, read back at the start (SHARD.md §5's second rule): a
@@ -5440,6 +5490,14 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             .await;
         }
     });
+    // The rebalancer (SHARD.md §7, Q29), on a node that is configured with it.
+    // D-NNN
+    if let (Some(config), Some(office), Some(answers)) = (rebalance, office, &rebalance_answers) {
+        let nonce = lock(&ids).run();
+        let task =
+            rebalance::Rebalancer::new(&host, office, answers.clone(), config, resend, nonce);
+        env.spawn("rebalance", task.run());
+    }
     let jobs = host.jobs.clone();
     env.spawn("apply", {
         let applier = ServerApplier {
@@ -5548,6 +5606,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     jobs.close();
     answers.close();
     snaps.close();
+    if let Some(answers) = rebalance_answers {
+        answers.close();
+    }
     ran
 }
 
@@ -6261,6 +6322,9 @@ pub(crate) async fn take_made<E: Environment>(
     };
     applier.take(range, &store, true).await;
 }
+
+mod rebalance;
+pub use rebalance::RebalanceConfig;
 
 #[cfg(test)]
 mod collection_tests;
@@ -7125,6 +7189,7 @@ mod tests {
             )),
             placeholders: Arc::default(),
             on_a_reseed: false,
+            office: None,
             switching: Arc::default(),
         }
     }
@@ -8029,6 +8094,7 @@ mod tests {
                 refill_at: 2,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
+                rebalance: None,
             };
             let mut sim = Sim::new(SimConfig::new(7));
             let (node, other) = (sim.add_node(), sim.add_node());
@@ -8417,6 +8483,7 @@ mod tests {
             applied: Arc::default(),
             placeholders: Arc::default(),
             on_a_reseed: false,
+            office: None,
             switching: Arc::default(),
         };
         // The store half of the guard: Q's store in place and no descriptor of Q, a state
@@ -8639,6 +8706,7 @@ mod tests {
             applied: Arc::default(),
             placeholders: Arc::default(),
             on_a_reseed: false,
+            office: None,
             switching: Arc::default(),
         };
         let ask = |core: &Raft, seq: u64| -> Asked {
