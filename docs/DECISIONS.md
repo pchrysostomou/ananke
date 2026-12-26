@@ -46927,7 +46927,7 @@ second one, since its trace has a new event.
 `a_take_that_was_under_way_does_not_cut_the_log_past_a_stream`, `a_stream_to_a_server_that_is_gone_holds_no_snapshot_back`
 (crates/ananke-raft/tests/snapshot.rs), and the seven tests of crates/ananke-raft/tests/hand_over.rs. A split asked while a leader hands over is in
 `a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id`. Fourteen breaks, one for each part of the two rules, turn
-them red (runs 51930315935, 51931145545, 51931594893, RUNREV). A break of check 13 turns its directed run red (51937410675).
+them red (runs 51930315935, 51931145545, 51931594893, 51960312695). A break of check 13 turns its directed run red (51937410675).
 
 The operator of the node's sweep now asks for a hand-over every 150 ms, until the server that it names has led once. `IdBlockResumed` needs a server
 that starts again and then does a second split, and the operator asks for that server right after its start. Asked once, the leader gave the hand-over up
