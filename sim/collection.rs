@@ -155,6 +155,25 @@ pub fn silence() -> Duration {
     election_max() * 10
 }
 
+/// The least time from `word`, the step in which `leader` had its last word of a server, to the
+/// step in which it may give up the change that was to add it: [`silence`], counted in the leader's
+/// ticks. The first of them can fall due right after the word, so it is one tick less. A loop that
+/// was busy as the word came takes it late, and a tick that fell due meanwhile can come after it.
+/// That costs one tick more. The loop was idle if the word was stepped at the time of a delivery.
+///
+/// Both steps are read from [`TraceRecord::decided`]. The record of an acceptance is written once
+/// the change's no-op is on disk, some milliseconds after the leader began to count (D-047).
+// D-NNN
+#[must_use]
+pub fn least_silence(records: &[TraceRecord], leader: Option<NodeId>, word: Instant) -> Duration {
+    let idle = records.iter().any(|record| {
+        record.at == word
+            && record.node == leader
+            && matches!(record.event, TraceEvent::MessageDelivered { .. })
+    });
+    silence() - raft::TICK * if idle { 1 } else { 2 }
+}
+
 /// The key the operator writes in X, and in X's left half once it split.
 const KEY: &str = "k0-operator";
 /// The key X splits at in [`Shape::SplitBorn`], and the operator's key past it.

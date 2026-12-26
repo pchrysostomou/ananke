@@ -81,14 +81,12 @@ fn a_range_whose_new_server_is_down_moves_elsewhere_and_splits() {
         hold(&run, split && run.splits() > 0, "X splits")?;
         let voters = run.voters().unwrap_or_default();
         hold(&run, voters == [1, 2, OTHER], "X is on nodes 1, 2 and 5")?;
-        let waited = run.waited().unwrap_or_default();
-        // The leader counts its ticks, and the trace has the time. The first tick can come right
-        // after the acceptance, and another can be due already where the leader's loop is late.
+        let (waited, least) = run.waited().unwrap_or_default();
         // The clocks of these runs do not drift.
         hold(
             &run,
-            waited >= silence() - TICK * 2,
-            "the leader waits its time",
+            waited >= least && waited > Duration::ZERO && waited <= silence() + TICK,
+            "the leader waits its time and no longer",
         )?;
         let judged = run.check()?;
         Ok((waited, judged.voters))

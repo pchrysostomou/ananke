@@ -37,7 +37,7 @@ use ananke_shard::range_variant::RangeVariants;
 use bytes::Bytes;
 
 use super::{INCOMING, LOOK, OUTGOING, checked, compact_first_range, id, ready_cluster_to};
-use crate::collection::silence;
+use crate::collection::{least_silence, silence};
 use crate::raft::{admin_addr, leader_of_range, messages_of, server_addr};
 use crate::ranges::fixture::{Cluster, start};
 use crate::ranges::{FIRST_RANGE, NODES};
@@ -121,9 +121,10 @@ impl Silent {
         .collect()
     }
 
-    /// How long after X's leader had accepted the first change it gave it up.
+    /// How long after X's leader had accepted the first change it gave it up, from step to step,
+    /// and the least that this may be ([`least_silence`]).
     #[must_use]
-    pub fn waited(&self) -> Option<Duration> {
+    pub fn waited(&self) -> Option<(Duration, Duration)> {
         let accepted = self.since_asked(|record| {
             matches!(
                 record.event,
@@ -132,11 +133,12 @@ impl Silent {
                     ..
                 }
             )
-            .then_some(record.at)
+            .then_some((record.node, record.decided))
         });
-        let given_up = self.since_asked(|record| gives_up(record).then_some(record.at));
-        let accepted = accepted.take(1).last()?;
-        Some(given_up.take(1).last()?.duration_since(accepted))
+        let given_up = self.since_asked(|record| gives_up(record).then_some(record.decided));
+        let (leader, accepted) = accepted.take(1).last()?;
+        let waited = given_up.take(1).last()?.duration_since(accepted);
+        Some((waited, least_silence(&self.records, leader, accepted)))
     }
 
     /// How often X split.

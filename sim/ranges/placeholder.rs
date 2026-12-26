@@ -35,7 +35,7 @@ use ananke_env::{Environment, Instant, NodeId, RangeCause, StartOver, TraceEvent
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
-use ananke_raft::core::{SILENT_TIMEOUTS, Variant};
+use ananke_raft::core::Variant;
 use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::message::{Message, SnapshotStatus};
 use ananke_raft::store::mark_store_lost;
@@ -48,7 +48,8 @@ use bytes::Bytes;
 
 use super::fixture::{self, Cluster};
 use super::{FIRST_RANGE, NODES, ROOT_RANGE};
-use crate::raft::{self, TICK, election_max, messages_of, server_addr};
+use crate::collection::{least_silence, silence};
+use crate::raft::{self, TICK, messages_of, server_addr};
 use crate::reseed::{self, ReadersHeard};
 
 /// The node that leads the ranges these runs are about. It joined, so no configuration
@@ -905,14 +906,9 @@ impl Cut {
             (streams > 0) == heard && (chunks > 0) == heard,
             "the rejection draws a stream",
         );
-        // The leader counts its ticks, and the trace has the time. The first tick can come right
-        // after its last word of node 5, and another can be due already where its loop is late, by
-        // a write to its disk. The clocks of these runs do not drift.
-        let least = election_max() * u32::try_from(SILENT_TIMEOUTS).expect("small") - TICK * 2;
         hold(
-            gave_up_after.is_some() == arm.gives_up()
-                && gave_up_after.is_none_or(|after| after >= least),
-            "the leader gives up the change of a node that is silent, and no sooner than it may",
+            gave_up_after.is_some() == arm.gives_up(),
+            "the leader gives up the change of a node that is silent",
         );
         if wrong.is_empty() {
             Ok(traffic)
@@ -1098,7 +1094,7 @@ impl Cut {
                     voters,
                     ..
                 } if on(record, LEADER) && voters.contains(&HOLDER) => {
-                    waits = Some(record.at);
+                    waits = Some(record.decided);
                 }
                 TraceEvent::RaftChangeGivenUp {
                     range: JOINED,
@@ -1110,7 +1106,16 @@ impl Cut {
                     else {
                         return Err(format!("a change that nobody waits for: {record:?}"));
                     };
-                    traffic.gave_up_after = Some(record.at.duration_since(since));
+                    // The clocks of these runs do not drift.
+                    let after = record.decided.duration_since(since);
+                    let least = least_silence(&self.records, record.node, since);
+                    if after < least || after > silence() + TICK {
+                        return Err(format!(
+                            "node 4 gave the change up {after:?} after its last word of node 5, and \
+                             {least:?} is the least"
+                        ));
+                    }
+                    traffic.gave_up_after = Some(after);
                 }
                 TraceEvent::RaftSnapshotStreams {
                     server: LEADER,
