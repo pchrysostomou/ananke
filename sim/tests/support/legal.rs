@@ -43,6 +43,8 @@ const NODES: [u64; 3] = [1, 2, 3];
 const JOINS: u64 = 4;
 /// The node whose operator asks for the moves.
 const OPERATOR: u64 = 5;
+/// The server that says nothing, to which each range was to move a replica first.
+const SILENT: u64 = 6;
 
 /// What kind of record `event` is: its name, and for a snapshot whether the replica took it or
 /// was given it.
@@ -450,11 +452,13 @@ impl Run {
     }
 
     /// The records of a run in which node 4 starts with nothing and every range, one after the
-    /// other, moves the replica there of the node that leads it never.
+    /// other, moves the replica there of the node that leads it never. The operator tried a server
+    /// that says nothing first, and the leader gave that change up.
     pub fn moves(mut self) -> Vec<(Option<u64>, TraceEvent)> {
         let ranges = self.begun();
         self.restated(JOINS, 1, Vec::new());
         for range in ranges {
+            self.given_up(range);
             self.moved(range);
         }
         self.records
@@ -490,6 +494,36 @@ impl Run {
         let reason = "the store is lost".to_owned();
         self.say(1, TraceEvent::RaftRefused { server: 1, reason });
         self.records
+    }
+
+    /// `range` was to move a replica to a server that never answers (D-245): the leader takes the
+    /// change, hears nothing of the server for as long as it waits, and gives the change up.
+    fn given_up(&mut self, range: u64) {
+        let [leader, voter, from] = Self::cast(range);
+        let mut voters = vec![leader, voter, SILENT];
+        voters.sort_unstable();
+        let phase = |phase| TraceEvent::RebalanceMove {
+            range,
+            from,
+            to: SILENT,
+            phase,
+        };
+        self.say(OPERATOR, phase(RebalancePhase::Began));
+        let change = TraceEvent::RaftChangeAccepted {
+            range,
+            voters: voters.clone(),
+            applied: self.entries,
+            term: 1,
+        };
+        self.say(leader, change);
+        let given_up = TraceEvent::RaftChangeGivenUp {
+            range,
+            voters,
+            silent: SILENT,
+            term: 1,
+        };
+        self.say(leader, given_up);
+        self.say(OPERATOR, phase(RebalancePhase::Abandoned));
     }
 
     /// `range` moves a replica to node 4, in the order in which `sim/move.rs` has a move happen:
