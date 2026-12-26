@@ -3213,9 +3213,9 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   split asked for while a move is under way needs no draw: the driver's splits meet one
   on about one seed in ten, and the leader refuses them (Q23). It appends none while the
   voters change, so no replica applies a split with a joint configuration in force
-  (D-146, D-NNN). On half of the seeds that draw a shape, and on a few more, the move is
-  the ordinary one (D-239): a voter of one user range gives its place to a node that has
-  none, at an instant in the faults' span. The others draw one of the three (D-NNN).
+  (D-146, D-NNN). On half of the seeds that draw a shape the move is the ordinary one
+  (D-239): a voter of one user range gives its place to a node that has none, at an
+  instant in the faults' span. The others draw one of the three (D-NNN).
   Such a run goes on until the move's operator has finished. Nodes 4 and 5 hold only what a
   move brought, and a move that has no end when the run is over needs a reason for that.
 - `sim/move.rs` (a), (b) and (c), with `Fault::CrashCollecting` on stream `collect-crash`,
