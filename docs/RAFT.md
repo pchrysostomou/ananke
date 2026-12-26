@@ -280,6 +280,20 @@ abandons the change, and the operator asks again, which a request for the same v
 makes harmless (D-029); from the joint entry on, the change is in the log and drives
 itself on whichever leader holds it. One change is in flight at a time.
 
+*A new server that is silent (D-245).* Before the joint entry the leader waits for the
+servers that it adds, and until it has them it refuses every other change and every split.
+A server that is gone would hold the group so for as long as the leader leads. So the leader
+gives the change up once a server that it adds has answered nothing for ten maximum election
+timeouts, in the leader's own ticks and from the acceptance on (thesis §4.2.1). An answer is
+whatever the leader takes from that server: any answer to an append, or word that the snapshot
+streamed to it has got further than before. So a server that is slow but answers is cut off in
+two cases only. Its answers to appends are lost while a stream that started over covers the
+same ground for ten timeouts. Or it takes longer than that to switch to a snapshot that it has
+whole. One that answers and never catches up keeps its change. Silence of a voter in force ends
+no change. With the change go the learners and what the leader knew of them, a stream to one of them
+ends, and a late answer counts for nobody. The configuration in force is what it was, and the
+change's no-op stays in the log. The operator asks again if it wants the change still.
+
 *A server that its configuration leaves out (D-213).* It stands for election all the
 same, until it knows that the group can do without it (thesis §4.2.2). After a change
 that stopped half way its log can be the best one, and then nobody is elected without
@@ -756,14 +770,18 @@ Holds of one replica that follow each other, each released and the next one take
 a minimum election timeout later, count as one (D-237). A node also holds a replica of its own that it is about to delete
 (SHARD.md §7, step 5), and the bound is not asked of that one from its
 `RangeCollectionHeld` on, if the node ends the hold within three minimum election timeouts of
-its clock. Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its
+its clock, counted from the deletion's turn, and within ten maximum ones in all. The turn is
+where the node last ended an install of another range in the hold, or a take of one that it had
+begun before the hold, and else the hold's beginning. The node's own deletion of another range
+does not move it (D-247). Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its
 clock goes on without the time of the hold. The core needs no longer than that: as the hold
 ends, it steps the ticks that it missed. A longer hold excuses nothing, nor does one that a
 crash cuts: the replica is silent for all of its time. A second hold before the replica has
 campaigned, voted or heard its leader excuses nothing either, and takes the excuse of the first
 back. A term that the node states of a follower in the hold is none of these, and no start of
 the replica. A hold of this kind that neither the deletion nor the release ends fails the check
-itself too, once it has lasted longer than the bound (D-166). One check is
+itself too, once it has lasted longer than the bound from its turn, or than an install's in all
+(D-166, D-247). One check is
 pre-vote's own property (thesis §9.6), asked of each of the isolated node's replicas
 (PROPOSED D-071): a replica on a server the schedule isolated has, at the heal,
 the term it had when the isolation began — a term is a range's, and one range's
@@ -1235,7 +1253,7 @@ a hundred seeds, that the sweep reached the state its wedge is built on (D-042).
 test prints its catch rate. A variant the sweep does not catch is a hole in the sweep,
 not a variant to delete.
 
-The table's thirty-four rows are `Variant::BUGS` (D-053). Two rules have no variant of their
+The table's rows are `Variant::BUGS` (D-053). Two rules have no variant of their
 own. The term and the vote durable before a vote is answered is `SendBeforePersist`'s
 rule, since that variant sends every message of a step, a vote's answer included, before
 the step's persist. The applied index written in the batch of its entry's writes (§3) has
@@ -1276,6 +1294,10 @@ no known-buggy variant: its crash test,
 | `LeftOutForgetsItsTail` | §1: before it is silent, a server that is left out also knows an entry of the last term in its log to be committed (D-213); the variant asks for the entry of its configuration alone | a test of the cores, `a_left_out_server_with_a_tail_of_its_own_stands_though_its_removal_is_committed`: nobody leads in twenty maximum election timeouts, with a majority up on each side | a removed server that won a term, and whose entry of that term nobody took. A checkpoint then tells it that its removal is committed, and it keeps the entry. Lost messages and one restart lead there |
 | `DeposedLeaderStandsAtOnce` | §1: a leader that an answer in a newer term deposes counts its timer from zero (D-219); the variant keeps the timer that it had in office, which is the core as built before | the lead stays where it was handed: the old leader stands at its next tick and takes it back, on every seed of `left_out::handed_over`, on both clusters. It breaks no safety and no liveness check of the sweeps | a leader that hands over and hears of the new term from an answer, before the new leader's vote request or its first append |
 | `SilentServerKeepsItsLeader` | §1: a server that may not stand forgets its leader when its timer runs out (D-213); the variant keeps the name and refuses its vote for one more minimum timeout, which is the core as built before | the worlds: a server names a leader that it has not heard for two maximum election timeouts, on every seed. The election that waits for its vote is late: a live world without a leader in ten of them, in 14 worlds on 14 of 1 000 seeds, which is asserted from the thousand-seed tier (D-061) | an election that needs the votes of servers that may not stand, after the leader that they heard is gone |
+| `ConfirmedReadWaitsForSuccess` | §1: a rejection confirms a read as a success does, and the leader serves at once the reads that it has just confirmed (D-231); the variant leaves them to wait for a success, an apply or a later read (#375). The random schedules of the cores catch it on each of twenty seeds |
+| `JointEntryBesideAnOpenFence` | §1: a joint entry waits until every open fence has committed (D-231); the variant waits for a server that arrives and for no other, and the group can stop for good with every server up (#377). The same schedules catch it on each of twenty seeds |
+| `LostStoreEndsTheOpenRound` | §1: an answer from another store takes back what a learner's open round came to (D-231); the variant lets a late answer of a lost store end the round, and the joint entry names a voter that holds nothing (#377). Check 13 catches it, in a directed schedule: chance makes that order too rarely |
+| `SilentServerHoldsTheChange` | §1: a leader gives up a change whose new server has answered nothing for ten maximum election timeouts (D-245); the variant waits for as long as it leads, and refuses every other change and every split meanwhile (#317) |
 | `LateTicksAfterMessages` | §1: an append of the core's own term or of a later one waits for the ticks of a late loop (D-215); the variant's loop draws by lot which goes first, both servers as built before. It is a rule of the two loops, and the core ignores the variant | promises are kept (§2), and linearizability: a follower votes within a promise that counted old ticks, and a read by the old leader's lease misses a write. Where the follower stood still, 420 and 347 of 1 000 seeds on one group, and 502 and 334 on the node. Where its disk was slow, 404 and 187 on one group. The node's loop does not wait for its disk | a follower that is late for 80 to 90 ms while a heartbeat waits for it, and the leader cut off with a reading client once it has the answer: `lease::late_voter` |
 | `AnswerToAnEarlierTermCounts` | §1: a leader takes nothing from an answer to an append of an earlier term (D-215); the variant takes it for an answer to its present office, the core as built before | linearizability: the lease lasts about as long as the leader's last process was up, and a read by it misses a write, on 866 of 1 000 seeds on one group and on 876 on the node; and a new group commits nothing, on every seed of both | a leader whose process and clock start again while a heartbeat is under way, and which is cut off with a reading client once it has that heartbeat's answer: `lease::earlier_office`. A new group with one server down, whose first append comes when its leader leads for the second time: `lease::late_first_append` |
 | `StreamOfNoTake` | §1: a snapshot stream is known by its take as well (D-226); the variant's chunks and answers name no take, both servers as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: a follower that holds a part of an older take installs a store without its user keys, or asks for a file that is gone for ever. The sweeps do not see it: 0 of 10,000 seeds of the one-group sweep met the endless stream, and seed 21 does where servers stand still for up to 400 ms | two takes at one index and term with a flush or a compaction between them, and a follower that holds a part of the first |
