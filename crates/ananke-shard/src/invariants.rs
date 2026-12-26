@@ -180,6 +180,8 @@ use bytes::Bytes;
 
 use crate::range::RangeId;
 
+pub mod merge;
+
 /// A descriptor as check 7 holds it: what a creation or a `RangeDescriptor` carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
@@ -4407,7 +4409,30 @@ impl Checker {
 pub fn folded(records: &[TraceRecord]) -> Checker {
     let mut checker = Checker::new(true);
     checker.extend(records);
+    say(records, &checker, "");
     checker
+}
+
+/// A run's name: the same for the same records.
+#[must_use]
+pub fn name_of(records: &[TraceRecord]) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    for record in records {
+        format!("{record:?}").hash(&mut hasher);
+    }
+    format!("{:016x}.{}", hasher.finish(), records.len())
+}
+
+fn say(records: &[TraceRecord], checker: &Checker, moves: &str) {
+    let run = name_of(records);
+    let mut red = String::new();
+    for (fold, verdict) in checker.ends() {
+        if let Err(words) = verdict {
+            red += &format!(" | {fold:?}: {words}");
+        }
+    }
+    println!("\nJUDGED {run}{moves}{red}");
 }
 
 /// [`folded`] with check 15 asked too: what a run that moves or places replicas is
@@ -4417,6 +4442,7 @@ pub fn folded(records: &[TraceRecord]) -> Checker {
 pub fn folded_for_moves(records: &[TraceRecord]) -> Checker {
     let mut checker = Checker::for_moves();
     checker.extend(records);
+    say(records, &checker, " moves");
     checker
 }
 
@@ -4456,6 +4482,7 @@ mod tests {
     mod installed;
     mod moves;
     mod nonvoter;
+    mod readd;
     mod removal;
     mod restated;
     mod returning;
