@@ -9907,6 +9907,9 @@ the sweeps is the scenarios slice's to measure.
 
 **Amended by D-217.** The clean-up lists the directories before it reads the record.
 
+**Amended by D-238.** A slot whose stream has got no further for longer than it may goes to the next
+stream that asks and finds every slot taken.
+
 ---
 
 ## PROPOSED D-076 — Four ranges on every node: the ranges configuration fixes at bootstrap, the node that runs them, and the checks of §8 with something to be wrong about
@@ -17207,6 +17210,9 @@ them in place. The question remains the owner's. The block size and the threshol
 still eight and two, unmeasured: the measurement this entry places in `sim/shard.rs`
 waits for that scenario (D-099).
 Code line numbers in this note are those of commit 0284c13 (D-104).
+
+**Amended by D-237.** Inside its window the asker asks again after `configuration-changing` as well,
+since a change of the range's voters ends by itself.
 
 ---
 
@@ -28003,6 +28009,10 @@ Seeds 0 to 19 999 of the sharded sweep (`ANANKE_SEEDS=20000`), in release, ran o
 2. The reset at the release, which matches D-091's close rather than subtracting the held interval.
 3. The close also ending D-091's hold where a switch rebuilt no replica, a path no seed of the thousand above reached, closed by the same record rather than left with one fence.
 
+**Amended by D-237.** A hold has a record where it begins, `RaftSnapshotHeld`. The timer check
+leaves the core out from there on, and a hold that lasts longer than ten maximum election timeouts
+fails it.
+
 ---
 
 ## PROPOSED D-135 — `Fault::MetaReorder` on the sharded sweep: a split's update held from meta while its left half splits again through a third node, the hold measured, and `MetaOverwritesByArrival` caught under it by check 16 at every tier and by the meta convergence bound (S12)
@@ -28415,6 +28425,9 @@ The correct sharded sweep, `every_seed_passes_on_the_correct_sharded_sweep`, pas
 3. The retry's effect read from the trace on the asker's clock (`split_fate`, `RunHeader::node_time`), and a `KeyOutsideSpan` the trace shows true read as final where another split pre-empted the one asked for.
 4. `RefusedAfterRefill` at bit 11, an instrument, its catch asserted at the thousand with seed 992's pin at every tier, since the situation D-092's check asks about is reached on under 1 % of seeds.
 5. The heal read on the asker's clock as well, as a follow-up (#245).
+
+**Amended by D-237.** A retry that a change of the range's voters refuses is asked again inside the
+window. So it is not one that took no effect.
 
 ---
 
@@ -29152,6 +29165,9 @@ Every `shard` row and the two `node` rows that run the sharded sweep were weighe
 - P1 reaches only what is queued when the asker asks. A late answer still in flight then is read as the next ask's answer, and so it is across an ask anew too: there the number could tell them apart, but `reply_to` takes any number the asker has asked under, and refusing a superseded one would go past the ruling. So a late `NoRangeId` to the earlier number that lands in the wait after an ask anew is read as the new ask's refusal, counted, and filed in `no_range_id` under the node just asked, which never refused. It costs one `SPLIT_RETRY` and that misattributed row. It cannot make a false report or lose an answer: the new ask's own answer is read after it, by the next drain or as the next ask's answer (a directed probe at D-143's review, where it landed during the `SPLIT_RETRY` sleep and the drain took it).
 - An asker refused and still unanswered at the heal now keeps asking past it, so the check asks of it wherever it asks of its seed and range; D-131's count let some stop before the heal. Askers answered sooner are asked of less often: 67 askers over the sweep's 10 000 seeds against 72.
 - Unchanged: the check, the 2 s bound, `took_no_effect`, the variant test's "every failure at serving", the node sweep's asker in `sim/raft.rs`, and the system.
+
+**Amended by D-237.** Only `NoRangeId` opens the window, and only that. A refusal for a change of
+the range's voters neither opens it nor moves its end, and inside it the asker asks again.
 
 ---
 
@@ -44369,6 +44385,9 @@ answer sends back in one place, where it did so in several.
 
 **Amended by D-233.** An install refuses a staged table that is not the one its manifest names. So
 where a stream does not say its take, the older table is refused, and no key is lost by it.
+
+**Amended by D-238.** Where the last chunk of a stream cannot be written, the planner forgets that
+the stream was complete, and does not answer `Installed` to the next one.
 
 ---
 
