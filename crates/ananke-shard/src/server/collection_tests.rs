@@ -1452,7 +1452,7 @@ fn a_host_collects_on_a_durable_append_under_the_variant_alone() {
                 incarnation,
             };
             assert_eq!(order.out_at(), (0, 1), "no answer, and its own generation");
-            assert_eq!(job.work, ApplyWork::Collect(order));
+            assert_eq!(job.work, ApplyWork::Collect(Box::new(order)));
         });
         let holds = trace.iter().filter(|record| {
             matches!(record.event, TraceEvent::RangeCollectionHeld { server: 1, range }

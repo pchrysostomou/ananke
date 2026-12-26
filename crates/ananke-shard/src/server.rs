@@ -1049,7 +1049,7 @@ impl<E: Environment> ServerHost<E> {
         let range = order.descriptor().range;
         self.jobs.push(ApplyJob {
             range,
-            work: ApplyWork::Collect(order),
+            work: ApplyWork::Collect(Box::new(order)),
         });
         // The core takes no tick from here, and nothing else in the trace says so.
         self.env.trace(TraceEvent::RangeCollectionHeld {
@@ -3971,7 +3971,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
             let store = lock(&self.stores).get(&range).cloned();
             let (store, entries) = match (store, work) {
                 (_, ApplyWork::Collect(order)) => {
-                    self.snaps.push(SnapJob::Collect(order));
+                    self.snaps.push(SnapJob::Collect(*order));
                     return;
                 }
                 (None, _) => return,

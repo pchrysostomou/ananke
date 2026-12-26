@@ -2037,8 +2037,9 @@ pub enum StartOver {
     NotHosted,
     /// The stream completed, and it names a split whose entry this replica holds and has not
     /// applied (SHARD.md §5). The install would take the entry away, and the right half with it. So
-    /// nothing was installed: the replica was told that the entry is committed and applies its
-    /// log up to there, and the sender starts over.
+    /// the replica is told that the entry is committed and applies its log up to there. The stream
+    /// stays as it is meanwhile, and its sender is told to wait: this counts against no bound, as
+    /// [`Cap`](Self::Cap) does not.
     // D-NNN
     SplitFirst,
     /// The stream completed, and the snapshot's span overlaps another initialised

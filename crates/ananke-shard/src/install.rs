@@ -151,11 +151,11 @@ pub enum SnapJob {
         held: Decision,
     },
     /// The `raft` task's other answer to a stream that completed: the replica holds the entry of a
-    /// split that the stream names, and applies it first. The range is not held, the assembly goes,
-    /// and the sender starts over.
+    /// split that the stream names, and applies it first. The range is not held, and the stream
+    /// waits as it is.
     // D-NNN
     SplitFirst {
-        /// The range that was to be installed.
+        /// The range that is to be installed.
         range: RangeId,
         /// The sender whose stream completed.
         from: ServerId,
@@ -1182,6 +1182,10 @@ struct Inbound {
     /// began with (SHARD.md §5). The install puts them on record here.
     // D-NNN
     open: Vec<OpenSplit>,
+    /// Whether the install that is `pending` waits for the replica to apply one of those splits.
+    /// The next chunk of the stream has the `raft` task look again.
+    // D-NNN
+    split_first: bool,
 }
 
 /// In which staging directories something may lie. Those an assembly empties before it begins,
@@ -1996,6 +2000,14 @@ impl<E: Environment> Task<E> {
             let answer = snapshot::installed(held_term(), echoed);
             return self.answer(range, asker, answer, incarnation()).await;
         }
+        if let Some(inbound) = self.receiving.get_mut(&(range, from))
+            && std::mem::take(&mut inbound.split_first)
+        {
+            // The stream waits for a split of this replica's own log. Its sender asks, and so the
+            // `raft` task is asked again: what it finds is this chunk's answer.
+            // D-NNN
+            return self.ready(range, from);
+        }
         if self
             .receiving
             .get(&(range, from))
@@ -2037,6 +2049,11 @@ impl<E: Environment> Task<E> {
                 by_range: range.get(),
                 by: from.0,
             });
+            // D-NNN: a stream that waited for a split of its range begins again, as any that
+            // gave its slot up does.
+            if (self.receiving.get(&(passed, had))).is_some_and(|inbound| inbound.split_first) {
+                self.receiving.remove(&(passed, had));
+            }
         }
         // D-226: an assembly begins with the first byte of a file and in an empty directory.
         // What may lie there is of a stream that this task no longer holds: one from before the
@@ -2164,22 +2181,34 @@ impl<E: Environment> Task<E> {
                     self.install_placeholder(range, asker, *install).await;
                     return self.installed_since(began);
                 }
-                let inbound = self.receiving.entry((range, from)).or_default();
-                inbound.pending = Some((install, asker.sender));
-                let open = inbound.open.iter().map(|split| (split.index, split.term));
-                let open = open.collect();
-                // The `raft` task holds the range and builds the repair from its core;
-                // the switch waits for it. Nothing here may write to this range's store
-                // until that hold is taken (D-066).
-                self.local
-                    .push(crate::server::Local::Snapshot(SnapAnswer::Ready {
-                        range,
-                        from,
-                        at,
-                        open,
-                    }));
+                self.receiving.entry((range, from)).or_default().pending =
+                    Some((install, asker.sender));
+                self.ready(range, from);
             }
         }
+    }
+
+    /// Tells the `raft` task of the complete stream of `range` from `from`. That task holds the
+    /// range and builds the repair from its core, and the switch waits for it: nothing here may
+    /// write to this range's store until that hold is taken (D-066). Or it finds that the replica
+    /// has a split to apply first, and takes no hold ([`SnapJob::SplitFirst`]).
+    fn ready(&mut self, range: RangeId, from: ServerId) {
+        let Some(inbound) = self.receiving.get(&(range, from)) else {
+            return;
+        };
+        let Some((install, _)) = &inbound.pending else {
+            return;
+        };
+        // D-NNN
+        self.plan.split_first(range, from, false);
+        let open = inbound.open.iter().map(|split| (split.index, split.term));
+        self.local
+            .push(crate::server::Local::Snapshot(SnapAnswer::Ready {
+                range,
+                from,
+                at: install.at,
+                open: open.collect(),
+            }));
     }
 
     /// One arriving answer to a stream this node is sending.
@@ -3205,23 +3234,40 @@ impl<E: Environment> Task<E> {
             }));
     }
 
-    /// Lets the assembly of `range` from `from` go, complete as it is: the replica here applies a
-    /// split of its own log first ([`SnapJob::SplitFirst`]). The assembly begins again in the slot
-    /// that it has, so its last chunk, sent again, is not answered as installed.
+    /// Has the complete stream of `range` from `from` wait: the replica here applies a split of its
+    /// own log first ([`SnapJob::SplitFirst`]). The sender is told `Waiting`, held and nothing
+    /// changed, and each time that it asks again the `raft` task looks again.
+    ///
+    /// **It is not told to start over.** The split waits in the `apply` task's queue, behind the
+    /// entries and the takes of every range of the node, and for an install that is being made over
+    /// its right half's keys (D-214). A core that leads an older term takes nothing from the word
+    /// until it has stepped down. None of that is over sooner because the stream comes a second
+    /// time, and three streams of a small range are over long before one take is. The sender would
+    /// count the third as an unusable checkpoint ([`STREAM_RESTARTS`]) and take another one, which
+    /// names the same split.
+    ///
+    /// The stream may wait for as long as it takes, and its slot need not wait with it: a slot whose
+    /// stream stands still goes to one that asks (D-238), and this one stands still.
     // D-NNN
     async fn split_first(&mut self, range: RangeId, from: ServerId) {
-        self.plan.not_begun(range, from);
-        let inbound = self.receiving.remove(&(range, from));
-        let Some((install, sender)) = inbound.and_then(|inbound| inbound.pending) else {
+        let Some(inbound) = self.receiving.get_mut(&(range, from)) else {
             return;
         };
+        let Some((install, sender)) = &inbound.pending else {
+            return;
+        };
+        let asker = Asker {
+            id: from,
+            sender: *sender,
+        };
+        let echoed = install.at.echoed();
+        inbound.split_first = true;
+        self.plan.split_first(range, from, true);
         let Some(term) = lock(&self.stores).get(&range).map(|store| store.term()) else {
             return;
         };
-        let asker = Asker { id: from, sender };
-        let echoed = install.at.echoed();
-        self.start_over(range, asker, StartOver::SplitFirst, term, echoed)
-            .await;
+        let (wait, reason) = (SnapshotStatus::Waiting, StartOver::SplitFirst);
+        self.refuse(range, asker, wait, reason, term, echoed).await;
     }
 
     /// Lets a held range go without a switch: the hold taken at `decided`.
