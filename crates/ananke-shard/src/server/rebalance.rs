@@ -1,0 +1,591 @@
+//! The rebalancer's task: it asks, decides and has leaders handed over (SHARD.md §7; Q29, Q31).
+//!
+//! It runs on every node that is configured with it ([`RebalanceConfig`]) and works on the one
+//! whose replica of range 0 leads. That lead is its office. The host writes the term of it into an
+//! [`Office`] at every tick, and the task reads it before each thing that it sends. So a node that
+//! has lost range 0 asks for nothing more once it knows. While it does not know, two rebalancers
+//! can be at work. That costs an attempt and never safety, because a leader looks again before it
+//! hands over (Q29).
+//!
+//! A round begins every [`RebalanceConfig::every`]. It reads the register of nodes from this node's
+//! replica of range 0 and the ranges from its replica of range 1, both as they are applied here and
+//! perhaps old. It asks every registered node which replicas it holds (D-246), and waits until all
+//! have answered or one minimum election timeout has passed. A node that has not answered by then
+//! is silent for this round. Nothing is read through a Raft log, and nothing is written. Then the
+//! policy ([`crate::rebalance::step`]) names at most one hand-over. It gets no move slot, so it
+//! names no move.
+//!
+//! **A hand-over that came to nothing.** The leader's word that it hands over stays until its term
+//! ends (D-246), and nothing tells the leader that nobody took over. So the task has a limit of its
+//! own. Two minimum election timeouts after it asked, or first saw the word, the hand-over counts as
+//! ended. The range is then left alone for the next [`PASSED_OVER`] rounds, so that one hand-over
+//! that never works does not take every round's one transfer. After that the word of that term
+//! counts for nothing.
+//!
+//! What the task remembers ends with the office.
+// D-NNN
+
+use std::collections::BTreeMap;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ananke_env::{
+    Clock, Either, Environment, Instant, Network, RangeState, Socket, TraceEvent, race,
+};
+use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::client::{Reply, Request};
+use ananke_raft::queue::Queue;
+use ananke_raft::store::RaftStore;
+use ananke_raft::types::{ServerId, Term};
+use ananke_storage::Engine;
+
+use super::{ServerHost, lock, meta_client};
+use crate::client::{RangedRequest, RangedResponse};
+use crate::descriptor::RangeDescriptor;
+use crate::meta;
+use crate::range::RangeId;
+use crate::range_variant::RangeVariant;
+use crate::rebalance::{Action, Pending, Settings, View, step};
+use crate::registry::NodeRecord;
+use crate::summary::NodeSummary;
+use crate::system::{self, ROOT_RANGE};
+
+/// How many rounds a range is left alone after a hand-over of it that came to nothing.
+const PASSED_OVER: u32 = 5;
+
+/// What a node's rebalancer is configured with. A node without this runs none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RebalanceConfig {
+    /// How long after the beginning of one round the next one begins, by the node's clock. A round
+    /// that takes longer is followed at once by the next.
+    pub every: Duration,
+    /// How long after the node's start its first round begins. A cluster that starts elects its
+    /// leaders one after the other, and evening them out before that ends would move them twice.
+    pub wait: Duration,
+}
+
+impl Default for RebalanceConfig {
+    fn default() -> Self {
+        let every = Duration::from_millis(500);
+        Self { every, wait: every }
+    }
+}
+
+/// The client number that the rebalancer asks under. The answers go to its task and to nobody
+/// else.
+pub(super) fn rebalance_client(id: ServerId) -> u64 {
+    meta_client(id) ^ (1 << 60)
+}
+
+/// The term in which this node leads range 0, or none: the rebalancer's office. The host writes it
+/// at every tick, from the core of range 0 that it has then.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Office(Arc<Mutex<Option<Term>>>);
+
+impl Office {
+    pub(super) fn set(&self, term: Option<Term>) {
+        *lock(&self.0) = term;
+    }
+
+    fn held(&self) -> Option<Term> {
+        *lock(&self.0)
+    }
+}
+
+/// A hand-over of a range that the task asked for, or whose word it saw first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HandOver {
+    /// The leader and the term in which it leads. A later office of the range ends it.
+    leader: ServerId,
+    term: Term,
+    /// To whom, if this task asked.
+    to: Option<ServerId>,
+    /// When it was asked for, or first seen.
+    since: Instant,
+    /// `None` while it is taken to be under way. After its limit, for how many rounds more the
+    /// range is left alone. At zero the leader's word counts for nothing, for the rest of its term.
+    left_alone: Option<u32>,
+}
+
+/// What the task remembers for as long as its office lasts.
+#[derive(Debug, Default)]
+struct Memory {
+    term: Term,
+    hand_overs: BTreeMap<RangeId, HandOver>,
+}
+
+impl Memory {
+    /// Puts what the task knows of hand-overs into `view`, and forgets the ones whose leader has
+    /// another office since. `limit` is how long one is taken to be under way.
+    fn settle(
+        &mut self,
+        view: &mut View,
+        answers: &BTreeMap<ServerId, NodeSummary>,
+        now: Instant,
+        limit: Duration,
+    ) {
+        for (id, range) in &mut view.ranges {
+            let Some(leader) = range.leader else {
+                continue;
+            };
+            let Some(term) = term_of(answers, leader, *id) else {
+                continue;
+            };
+            let said = range.pending == Some(Pending::HandOver);
+            let known = self.hand_overs.get(id);
+            if known.is_some_and(|seen| (seen.leader, seen.term) != (leader, term)) {
+                self.hand_overs.remove(id);
+            }
+            if said && !self.hand_overs.contains_key(id) {
+                let seen = HandOver {
+                    leader,
+                    term,
+                    to: None,
+                    since: now,
+                    left_alone: None,
+                };
+                self.hand_overs.insert(*id, seen);
+            }
+            let Some(seen) = self.hand_overs.get_mut(id) else {
+                continue;
+            };
+            // A change of voters is the leader's word, and stands before a hand-over's.
+            if range.pending == Some(Pending::Change) {
+                continue;
+            }
+            if seen.left_alone.is_none() && now >= seen.since + limit {
+                seen.left_alone = Some(PASSED_OVER);
+            }
+            range.pending = match (&mut seen.left_alone, seen.to) {
+                (None, Some(to)) if range.voters.contains(&to) => Some(Pending::Transfer { to }),
+                (None, _) => Some(Pending::HandOver),
+                (Some(0), _) => None,
+                (Some(rounds), _) => {
+                    *rounds -= 1;
+                    Some(Pending::HandOver)
+                }
+            };
+        }
+    }
+
+    fn asked(&mut self, range: RangeId, hand_over: HandOver) {
+        self.hand_overs.insert(range, hand_over);
+    }
+}
+
+/// The term in which `leader` says it leads `range`.
+fn term_of(
+    answers: &BTreeMap<ServerId, NodeSummary>,
+    leader: ServerId,
+    range: RangeId,
+) -> Option<Term> {
+    let said = &answers.get(&leader)?.replicas;
+    let found = said.iter().find(|replica| replica.range == range)?;
+    Some(found.term)
+}
+
+/// What a round reads of this node's own tables, at one version of the engine.
+struct Tables {
+    /// Range 0's register.
+    nodes: BTreeMap<ServerId, NodeRecord>,
+    /// The ranges, as the meta range has them, and range 0, which it does not have.
+    ranges: Vec<RangeDescriptor>,
+}
+
+impl Tables {
+    async fn read<E: Environment>(
+        engine: &Engine<E>,
+        root: Option<RangeDescriptor>,
+    ) -> io::Result<Self> {
+        let version = engine.snapshot();
+        let span = system::node_span();
+        let mut nodes = BTreeMap::new();
+        for (key, value) in engine
+            .scan(&span.start[..]..&span.end[..], &version)
+            .await?
+        {
+            if let Some(id) = system::node_of(&key) {
+                nodes.insert(id, NodeRecord::decode(&value)?);
+            }
+        }
+        // Meta can hold two pieces of one range for a moment (§1). They have the same voters if they
+        // are of one generation, and otherwise the later one is right.
+        let mut ranges: BTreeMap<RangeId, RangeDescriptor> = BTreeMap::new();
+        for (end, record) in meta::records(engine, &version).await? {
+            let described = RangeDescriptor {
+                range: record.range,
+                start: record.start,
+                end,
+                generation: record.generation,
+                voters: record.voters,
+                // Meta never has a range's state (§7). The range's leader says it.
+                state: RangeState::Live,
+            };
+            let held = ranges.get(&described.range);
+            if held.is_none_or(|held| held.generation < described.generation) {
+                ranges.insert(described.range, described);
+            }
+        }
+        if let Some(root) = root {
+            ranges.entry(ROOT_RANGE).or_insert(root);
+        }
+        Ok(Self {
+            nodes,
+            ranges: ranges.into_values().collect(),
+        })
+    }
+}
+
+/// The task. See the module.
+pub(super) struct Rebalancer<E: Environment> {
+    env: E,
+    id: ServerId,
+    sock: Arc<<E::Net as Network>::Socket>,
+    stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
+    descriptors: Arc<Mutex<BTreeMap<RangeId, RangeDescriptor>>>,
+    office: Office,
+    answers: Queue<RangedResponse>,
+    config: RebalanceConfig,
+    /// The minimum election timeout: how long a round waits for the nodes' answers. Twice as long
+    /// is a hand-over taken to be under way.
+    timeout: Duration,
+    settings: Settings,
+    /// The number of the last request. It begins at the run's nonce, so that no answer to a
+    /// request of an earlier run is taken for one of this run's.
+    seq: u64,
+    memory: Option<Memory>,
+}
+
+impl<E: Environment> Rebalancer<E> {
+    /// The task of the node that `host` is of.
+    pub(super) fn new(
+        host: &ServerHost<E>,
+        office: Office,
+        answers: Queue<RangedResponse>,
+        config: RebalanceConfig,
+        timeout: Duration,
+        nonce: u64,
+    ) -> Self {
+        let ignores = RangeVariant::RebalancerIgnoresLeaders;
+        let leaders = !host.range_variants.contains(ignores);
+        Self {
+            env: host.env.clone(),
+            id: host.id,
+            sock: host.sock.clone(),
+            stores: host.stores.clone(),
+            descriptors: host.descriptors.clone(),
+            office,
+            answers,
+            config,
+            timeout,
+            // No move slot: moves are not carried out yet, so the policy is to name none.
+            settings: Settings {
+                moves: 0,
+                leaders,
+                ..Settings::default()
+            },
+            seq: nonce,
+            memory: None,
+        }
+    }
+
+    pub(super) async fn run(mut self) {
+        let mut due = self.env.clock().now() + self.config.wait;
+        loop {
+            // The queue closes when the node stops, and the task ends with it.
+            let closed = {
+                let timer = pin!(self.env.clock().sleep_until(due));
+                let answer = pin!(self.answers.pop());
+                match race(&self.env, answer, timer).await {
+                    // An answer that came too late for its round.
+                    Either::Left(late) => {
+                        if late.is_some() {
+                            continue;
+                        }
+                        true
+                    }
+                    Either::Right(()) => false,
+                }
+            };
+            if closed {
+                return;
+            }
+            due = self.env.clock().now() + self.config.every;
+            let Some(term) = self.in_office() else {
+                continue;
+            };
+            if self.round(term).await.is_none() {
+                return;
+            }
+        }
+    }
+
+    /// The term of the office that the node has now. Traces the end of the one it had and the
+    /// beginning of the one it has, where they differ, and forgets what it knew in the old one.
+    fn in_office(&mut self) -> Option<Term> {
+        let held = self.office.held();
+        let had = self.memory.as_ref().map(|memory| memory.term);
+        if held != had {
+            if let Some(term) = had {
+                self.memory = None;
+                self.env.trace(TraceEvent::RebalancerOffice {
+                    term: term.0,
+                    began: false,
+                });
+            }
+            if let Some(term) = held {
+                self.memory = Some(Memory {
+                    term,
+                    ..Memory::default()
+                });
+                self.env.trace(TraceEvent::RebalancerOffice {
+                    term: term.0,
+                    began: true,
+                });
+            }
+        }
+        held
+    }
+
+    /// One round in the office of `term`. `None` if the node has stopped.
+    async fn round(&mut self, term: Term) -> Option<()> {
+        let store = lock(&self.stores).get(&ROOT_RANGE).cloned();
+        let root = lock(&self.descriptors).get(&ROOT_RANGE).cloned();
+        let Some(store) = store else {
+            return Some(());
+        };
+        // An error of the engine is the node's end, and the task that writes to it says so.
+        let Ok(tables) = Tables::read(store.engine(), root).await else {
+            return Some(());
+        };
+        let Some(answers) = self.ask(term, &tables.nodes).await? else {
+            return Some(());
+        };
+        let mut view = View::of(&tables.nodes, &tables.ranges, &answers);
+        let now = self.env.clock().now();
+        let limit = self.timeout * 2;
+        if let Some(memory) = &mut self.memory {
+            memory.settle(&mut view, &answers, now, limit);
+        }
+        for action in step(&view, &self.settings) {
+            let Action::Transfer { range, from, to } = action else {
+                continue;
+            };
+            if self.in_office() != Some(term) {
+                return Some(());
+            }
+            let described = tables.ranges.iter().find(|held| held.range == range);
+            let (Some(address), Some(described), Some(led)) = (
+                tables.nodes.get(&from).map(|record| record.address),
+                described,
+                term_of(&answers, from, range),
+            ) else {
+                continue;
+            };
+            self.env.trace(TraceEvent::LeaderTransferDecided {
+                range: range.0,
+                from: from.0,
+                to: to.0,
+                term: term.0,
+            });
+            if let Some(memory) = &mut self.memory {
+                let hand_over = HandOver {
+                    leader: from,
+                    term: led,
+                    to: Some(to),
+                    since: self.env.clock().now(),
+                    left_alone: None,
+                };
+                memory.asked(range, hand_over);
+            }
+            let command = Command::Transfer { to: to.0 };
+            self.send(address, range, described.generation, command)
+                .await?;
+        }
+        Some(())
+    }
+
+    /// Asks every node in `nodes` which replicas it holds, and gives what those said that answered
+    /// in time. The inner `None` is an office that ended meanwhile, the outer one a node that has
+    /// stopped.
+    async fn ask(
+        &mut self,
+        term: Term,
+        nodes: &BTreeMap<ServerId, NodeRecord>,
+    ) -> Option<Option<BTreeMap<ServerId, NodeSummary>>> {
+        let deadline = self.env.clock().now() + self.timeout;
+        let mut asked: BTreeMap<u64, ServerId> = BTreeMap::new();
+        for (node, record) in nodes {
+            if self.in_office() != Some(term) {
+                return Some(None);
+            }
+            let number = self
+                .send(record.address, ROOT_RANGE, 0, Command::NodeSummary)
+                .await?;
+            asked.insert(number, *node);
+        }
+        let mut answers = BTreeMap::new();
+        while !asked.is_empty() {
+            let answer = {
+                let answer = pin!(self.answers.pop());
+                let timer = pin!(self.env.clock().sleep_until(deadline));
+                match race(&self.env, answer, timer).await {
+                    Either::Left(answer) => answer?,
+                    Either::Right(()) => break,
+                }
+            };
+            // An answer to an earlier round has another number.
+            let Some(node) = asked.remove(&answer.response.seq) else {
+                continue;
+            };
+            // Anything but the list is no answer: the node is silent.
+            if let Reply::Outcome(Outcome::Value(Some(bytes))) = answer.response.reply
+                && let Ok(summary) = NodeSummary::decode(bytes)
+            {
+                answers.insert(node, summary);
+            }
+        }
+        Some((self.in_office() == Some(term)).then_some(answers))
+    }
+
+    /// Sends `command` to the node at `to` and gives its number. `None` if the node has stopped.
+    async fn send(
+        &mut self,
+        to: SocketAddr,
+        range: RangeId,
+        generation: u64,
+        command: Command,
+    ) -> Option<u64> {
+        self.seq = self.seq.wrapping_add(1);
+        let request = RangedRequest {
+            range,
+            generation,
+            request: Request {
+                client: rebalance_client(self.id),
+                seq: self.seq,
+                command,
+            },
+        };
+        let sent = self.sock.send(to, request.encode()).await;
+        sent.is_ok().then_some(self.seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::rebalance::RangeView;
+    use crate::summary::ReplicaSummary;
+
+    const RANGE: RangeId = RangeId(2);
+    const LIMIT: Duration = Duration::from_millis(300);
+
+    fn at(ms: u64) -> Instant {
+        Instant::ZERO + Duration::from_millis(ms)
+    }
+
+    /// One range that node 1 leads in `term`, as the nodes' answers and the view have it.
+    fn seen(term: u64, handing_over: bool) -> (View, BTreeMap<ServerId, NodeSummary>) {
+        let mut view = View::default();
+        let range = RangeView {
+            voters: BTreeSet::from([1, 2, 3].map(ServerId)),
+            leftovers: BTreeSet::new(),
+            leader: Some(ServerId(1)),
+            live: true,
+            pending: handing_over.then_some(Pending::HandOver),
+        };
+        view.ranges.insert(RANGE, range);
+        let said = NodeSummary {
+            reseeded: false,
+            replicas: vec![ReplicaSummary {
+                range: RANGE,
+                term: Term(term),
+                leads: true,
+                quarantined: false,
+                changing: false,
+                handing_over,
+                live: true,
+            }],
+        };
+        (view, BTreeMap::from([(ServerId(1), said)]))
+    }
+
+    fn pending(memory: &mut Memory, now: u64, term: u64, handing_over: bool) -> Option<Pending> {
+        let (mut view, answers) = seen(term, handing_over);
+        memory.settle(&mut view, &answers, at(now), LIMIT);
+        view.ranges[&RANGE].pending
+    }
+
+    /// A hand-over that this task asked for is under way for its limit, then its range is left
+    /// alone for [`PASSED_OVER`] rounds, and then the leader's word of that term counts for
+    /// nothing. A later office of the range ends all of it.
+    // D-NNN
+    #[test]
+    fn a_hand_over_that_comes_to_nothing_ends_after_its_limit() {
+        let mut memory = Memory::default();
+        let asked = HandOver {
+            leader: ServerId(1),
+            term: Term(4),
+            to: Some(ServerId(2)),
+            since: at(0),
+            left_alone: None,
+        };
+        memory.asked(RANGE, asked);
+        let transfer = Some(Pending::Transfer { to: ServerId(2) });
+        assert_eq!(pending(&mut memory, 100, 4, false), transfer);
+        assert_eq!(pending(&mut memory, 299, 4, true), transfer);
+        for round in 0..u64::from(PASSED_OVER) {
+            let left = pending(&mut memory, 300 + 100 * round, 4, true);
+            assert_eq!(left, Some(Pending::HandOver), "round {round}");
+        }
+        for now in [900, 5_000] {
+            assert_eq!(pending(&mut memory, now, 4, true), None);
+        }
+        // The leader was elected again: its word is about another hand-over.
+        assert_eq!(
+            pending(&mut memory, 5_100, 5, true),
+            Some(Pending::HandOver)
+        );
+        assert_eq!(pending(&mut memory, 5_200, 6, false), None);
+        assert!(memory.hand_overs.is_empty());
+    }
+
+    /// The word of a hand-over that another rebalancer asked for is under way from the round in
+    /// which this task first saw it, and has the same limit.
+    // D-NNN
+    #[test]
+    fn a_word_that_this_task_did_not_ask_for_has_the_same_limit() {
+        let mut memory = Memory::default();
+        for now in [0, 299] {
+            let word = pending(&mut memory, now, 7, true);
+            assert_eq!(word, Some(Pending::HandOver));
+        }
+        for now in 0..u64::from(PASSED_OVER) {
+            let word = pending(&mut memory, 300 + now, 7, true);
+            assert_eq!(word, Some(Pending::HandOver));
+        }
+        assert_eq!(pending(&mut memory, 400, 7, true), None);
+    }
+
+    /// The task's number is its node's alone, and none of the node's other tasks has it.
+    // D-NNN
+    #[test]
+    fn the_rebalancer_asks_under_a_number_of_its_own() {
+        for id in [ServerId(1), ServerId(5)] {
+            let own = rebalance_client(id);
+            let others = [
+                meta_client(id),
+                crate::server::lookup_client(id),
+                crate::server::joining_client(id),
+                crate::server::collection_client(id),
+                rebalance_client(ServerId(id.0 + 1)),
+            ];
+            assert!(!others.contains(&own));
+        }
+    }
+}

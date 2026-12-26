@@ -1216,6 +1216,7 @@ pub fn server_config(id: u64, variants: impl Into<Variants>, node: NodeVariants)
         node,
         // D-105: no range-layer variant runs on this scenario.
         range_variants: RangeVariants::correct(),
+        rebalance: None,
     }
 }
 
