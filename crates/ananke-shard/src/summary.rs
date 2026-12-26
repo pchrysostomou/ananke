@@ -1,0 +1,460 @@
+//! What a node says of the replicas it holds, from its memory (SHARD.md §7, Q31).
+//!
+//! The rebalancer asks every node with
+//! [`Command::NodeSummary`](ananke_raft::apply::Command::NodeSummary), and
+//! [`View::of`](crate::rebalance::View::of) puts the answers beside meta's records. A node
+//! answers between two steps of its cores. It writes nothing for it, traces nothing and waits
+//! for no range's disk.
+//!
+//! An answer is a hint. It can be old by the time somebody reads it, and two nodes can say that
+//! they lead one range. The later term is the one to believe. Whoever is asked for a move or a
+//! hand-over on the strength of it looks again before anything changes (D-163).
+//!
+//! The bytes are the node's flags (1), how many replicas follow (4), and for each replica, by
+//! ascending range id, the range's id (8), the replica's term (8) and its flags (1). Integers are
+//! little-endian. A flag that this build does not know is refused and not passed over: the asker
+//! would not know what it missed.
+// D-NNN
+
+use std::io;
+
+use ananke_env::MAX_FRAME_LEN;
+use ananke_raft::Term;
+use ananke_raft::core::Role;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+
+use crate::range::RangeId;
+use crate::round::Cores;
+
+/// The bytes before the replicas: the node's flags and the count.
+const HEADER: usize = 1 + 4;
+/// The bytes of one replica.
+const RECORD: usize = 8 + 8 + 1;
+/// The bytes of the packet around an answer: a
+/// [`RangedResponse`](crate::client::RangedResponse) that carries a value.
+const ENVELOPE: usize = 32;
+
+/// How many replicas one answer can name: as many as fit in the largest frame that a socket
+/// takes. SHARD.md §4's ten thousand ranges need about one hundredth of it.
+pub const MOST_REPLICAS: usize = (MAX_FRAME_LEN - ENVELOPE - HEADER) / RECORD;
+
+/// The node's one flag.
+const RESEEDED: u8 = 1;
+
+const LEADS: u8 = 1;
+const QUARANTINED: u8 = 1 << 1;
+const CHANGING: u8 = 1 << 2;
+const HANDING_OVER: u8 = 1 << 3;
+const LIVE: u8 = 1 << 4;
+const KNOWN: u8 = LEADS | QUARANTINED | CHANGING | HANDING_OVER | LIVE;
+
+/// What a node says of one of its replicas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplicaSummary {
+    /// The range.
+    pub range: RangeId,
+    /// The replica's term. Of two nodes that say they lead the range, the one with the later
+    /// term is right.
+    pub term: Term,
+    /// Whether it leads its range. It says so of itself, by its own role, and not of the leader
+    /// that it last heard of.
+    pub leads: bool,
+    /// Whether it is quarantined: a re-seed built its store, and it never votes (D-035).
+    pub quarantined: bool,
+    /// Whether a change of voters is under way as this replica knows it
+    /// ([`Raft::changing`](ananke_raft::Raft::changing)). A follower that is behind can say so
+    /// after the change has ended.
+    pub changing: bool,
+    /// Whether it leads and was asked to hand over in its term
+    /// ([`Raft::handing_over`](ananke_raft::Raft::handing_over)).
+    pub handing_over: bool,
+    /// Whether the last descriptor that it has applied is live. One that has applied none yet,
+    /// as a re-seeded replica before its install, is not.
+    pub live: bool,
+}
+
+impl ReplicaSummary {
+    fn flags(&self) -> u8 {
+        [
+            (self.leads, LEADS),
+            (self.quarantined, QUARANTINED),
+            (self.changing, CHANGING),
+            (self.handing_over, HANDING_OVER),
+            (self.live, LIVE),
+        ]
+        .into_iter()
+        .filter_map(|(on, flag)| on.then_some(flag))
+        .sum()
+    }
+}
+
+/// What a node says of itself and of every replica that it holds. A placeholder is no replica,
+/// and is not named. A learner is one: that it does not vote is for meta to say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeSummary {
+    /// Whether a re-seed built the node's engine, in this run or before it
+    /// ([`NodeView::reseeded`](crate::rebalance::NodeView::reseeded)).
+    pub reseeded: bool,
+    /// Its replicas, by ascending range id.
+    pub replicas: Vec<ReplicaSummary>,
+}
+
+fn bad(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
+}
+
+impl NodeSummary {
+    /// What `cores` say now, on a node whose engine a re-seed built or not.
+    ///
+    /// `live` is the word of the node's tables for a range: whether the last descriptor that its
+    /// replica has applied is live, false where there is none, and `None` where they have the
+    /// replica no more. Its state is deleted then, and its core is about to go.
+    pub(crate) fn read(
+        cores: &Cores,
+        reseeded: bool,
+        live: impl Fn(RangeId) -> Option<bool>,
+    ) -> Self {
+        let replicas = cores.ranges().filter_map(|range| {
+            let live = live(range)?;
+            cores.core(range).map(|core| ReplicaSummary {
+                range,
+                term: core.term(),
+                leads: core.role() == Role::Leader,
+                quarantined: core.quarantined(),
+                changing: core.changing(),
+                handing_over: core.handing_over(),
+                live,
+            })
+        });
+        Self {
+            reseeded,
+            replicas: replicas.collect(),
+        }
+    }
+
+    /// The bytes. `None` for more than [`MOST_REPLICAS`] replicas: the node then answers with no
+    /// value, which nobody can take for a node that holds nothing.
+    #[must_use]
+    pub fn encode(&self) -> Option<Bytes> {
+        if self.replicas.len() > MOST_REPLICAS {
+            return None;
+        }
+        let count = u32::try_from(self.replicas.len()).expect("a frame's replicas fit u32");
+        let mut out = BytesMut::with_capacity(HEADER + RECORD * self.replicas.len());
+        out.put_u8(if self.reseeded { RESEEDED } else { 0 });
+        out.put_u32_le(count);
+        for replica in &self.replicas {
+            out.put_u64_le(replica.range.get());
+            out.put_u64_le(replica.term);
+            out.put_u8(replica.flags());
+        }
+        Some(out.freeze())
+    }
+
+    /// Parses an answer.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidData` for anything that [`encode`](Self::encode) does not give: bytes missing or
+    /// left over, a flag that is not known, and ranges that do not ascend, so also one that is
+    /// named twice.
+    pub fn decode(mut bytes: Bytes) -> io::Result<Self> {
+        if bytes.len() < HEADER {
+            return Err(bad("node summary cut short"));
+        }
+        let node = bytes.get_u8();
+        if node & !RESEEDED != 0 {
+            return Err(bad("node summary with an unknown flag"));
+        }
+        let count = bytes.get_u32_le() as usize;
+        if count > MOST_REPLICAS || bytes.len() != count * RECORD {
+            return Err(bad("node summary of another length than it says"));
+        }
+        let mut replicas: Vec<ReplicaSummary> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let range = RangeId(bytes.get_u64_le());
+            let term = bytes.get_u64_le();
+            let flags = bytes.get_u8();
+            if flags & !KNOWN != 0 {
+                return Err(bad("node summary with an unknown flag"));
+            }
+            if replicas.last().is_some_and(|last| last.range >= range) {
+                return Err(bad("node summary whose ranges do not ascend"));
+            }
+            replicas.push(ReplicaSummary {
+                range,
+                term,
+                leads: flags & LEADS != 0,
+                quarantined: flags & QUARANTINED != 0,
+                changing: flags & CHANGING != 0,
+                handing_over: flags & HANDING_OVER != 0,
+                live: flags & LIVE != 0,
+            });
+        }
+        Ok(Self {
+            reseeded: node & RESEEDED != 0,
+            replicas,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ananke_raft::apply::Outcome;
+    use ananke_raft::client::{Reply, Response};
+    use ananke_raft::message::Message;
+    use ananke_raft::types::{Configuration, Entry, Payload};
+    use ananke_raft::{Input, Raft, RaftConfig, ServerId};
+
+    use super::*;
+    use crate::client::RangedResponse;
+    use crate::variant::NodeVariants;
+
+    const ME: ServerId = ServerId(1);
+    const OTHER: ServerId = ServerId(2);
+
+    fn replica(range: u64, term: Term, flags: u8) -> ReplicaSummary {
+        ReplicaSummary {
+            range: RangeId(range),
+            term,
+            leads: flags & LEADS != 0,
+            quarantined: flags & QUARANTINED != 0,
+            changing: flags & CHANGING != 0,
+            handing_over: flags & HANDING_OVER != 0,
+            live: flags & LIVE != 0,
+        }
+    }
+
+    fn bytes(summary: &NodeSummary) -> Bytes {
+        summary.encode().expect("it fits in a frame")
+    }
+
+    /// The bytes written out by hand: the node's flags, the count, then the id, the term and the
+    /// flags of each replica.
+    #[test]
+    fn an_answer_has_its_bytes_and_reads_back() {
+        let summary = NodeSummary {
+            reseeded: true,
+            replicas: vec![
+                replica(1, 0x0102, LIVE | LEADS),
+                replica(300, 7, QUARANTINED),
+            ],
+        };
+        let written = b"\x01\x02\0\0\0\
+            \x01\0\0\0\0\0\0\0\x02\x01\0\0\0\0\0\0\x11\
+            \x2c\x01\0\0\0\0\0\0\x07\0\0\0\0\0\0\0\x02";
+        assert_eq!(bytes(&summary), &written[..]);
+        // Every mix of flags, on a node with and without the mark, and a node that holds nothing.
+        for reseeded in [false, true] {
+            let replicas = (0..=KNOWN).map(|flags| replica(u64::from(flags), 9, flags));
+            let every = NodeSummary {
+                reseeded,
+                replicas: replicas.collect(),
+            };
+            assert_eq!(NodeSummary::decode(bytes(&every)).unwrap(), every);
+            let nothing = NodeSummary {
+                reseeded,
+                replicas: Vec::new(),
+            };
+            assert_eq!(NodeSummary::decode(bytes(&nothing)).unwrap(), nothing);
+        }
+    }
+
+    /// Every cut is refused, a cut between two replicas too, and so is a byte after the last.
+    #[test]
+    fn a_cut_answer_is_refused_wherever_it_is_cut() {
+        let whole = bytes(&NodeSummary {
+            reseeded: false,
+            replicas: (0..4).map(|range| replica(range, 3, LIVE)).collect(),
+        });
+        for cut in 0..whole.len() {
+            assert!(NodeSummary::decode(whole.slice(..cut)).is_err(), "{cut}");
+        }
+        let longer = [&whole[..], b"\0"].concat();
+        assert!(NodeSummary::decode(Bytes::from(longer)).is_err());
+        // A count that no frame holds is refused before anything is reserved for it.
+        let mut counted = whole.to_vec();
+        counted[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(NodeSummary::decode(Bytes::from(counted)).is_err());
+    }
+
+    /// Every bit that no flag has is refused, on the node and on a replica, alone and beside the
+    /// ones that are known.
+    #[test]
+    fn an_unknown_flag_is_refused() {
+        let whole = bytes(&NodeSummary {
+            reseeded: true,
+            replicas: vec![replica(1, 3, KNOWN), replica(2, 3, 0)],
+        });
+        let (node, first, second) = (0, HEADER + RECORD - 1, HEADER + 2 * RECORD - 1);
+        for (at, known) in [(node, RESEEDED), (first, KNOWN), (second, KNOWN)] {
+            for bit in (0..8).map(|bit| 1u8 << bit) {
+                let mut changed = whole.to_vec();
+                changed[at] |= bit;
+                let read = NodeSummary::decode(Bytes::from(changed));
+                assert_eq!(read.is_ok(), known & bit != 0, "byte {at}, bit {bit:#x}");
+            }
+        }
+    }
+
+    /// A range that is named twice is refused, and so are ranges out of their order.
+    #[test]
+    fn a_range_named_twice_is_refused() {
+        for ranges in [[2, 2], [3, 2]] {
+            let summary = NodeSummary {
+                reseeded: false,
+                replicas: ranges.map(|range| replica(range, 3, LIVE)).to_vec(),
+            };
+            assert!(NodeSummary::decode(bytes(&summary)).is_err(), "{ranges:?}");
+        }
+    }
+
+    /// The most replicas that an answer names fill the largest frame, and one more does not fit.
+    /// A node that holds more answers with no value. Three hundred take about 5 kB.
+    #[test]
+    fn an_answer_names_as_many_replicas_as_a_frame_holds_and_no_more() {
+        let packet = |replicas: usize| {
+            let summary = NodeSummary {
+                reseeded: false,
+                replicas: (0..replicas as u64)
+                    .map(|range| replica(range, 1, LIVE))
+                    .collect(),
+            };
+            let reply = Reply::Outcome(Outcome::Value(summary.encode()));
+            let response = Response {
+                client: 1,
+                seq: 1,
+                reply,
+            };
+            let range = RangeId(0);
+            RangedResponse { range, response }.encode()
+        };
+        let most = packet(MOST_REPLICAS);
+        assert!(most.len() <= MAX_FRAME_LEN && most.len() + RECORD > MAX_FRAME_LEN);
+        let answered = RangedResponse::decode(most).unwrap().response.reply;
+        let Reply::Outcome(Outcome::Value(Some(value))) = answered else {
+            panic!("no value");
+        };
+        let read = NodeSummary::decode(value).unwrap();
+        assert_eq!(read.replicas.len(), MOST_REPLICAS);
+        let refused = RangedResponse::decode(packet(MOST_REPLICAS + 1)).unwrap();
+        assert_eq!(refused.response.reply, Reply::Outcome(Outcome::Value(None)));
+        assert_eq!(packet(300).len(), ENVELOPE + HEADER + 300 * RECORD);
+        assert_eq!(300 * RECORD, 5_100);
+    }
+
+    fn core(range: RangeId, voters: &[ServerId], quarantined: bool) -> Raft {
+        let config = RaftConfig {
+            range: range.get(),
+            ..RaftConfig::default()
+        };
+        let voters = Configuration::of(voters);
+        Raft::restore_compacted(
+            ME,
+            voters.clone(),
+            config,
+            7,
+            0,
+            None,
+            0,
+            0,
+            Some(voters),
+            Vec::new(),
+            quarantined,
+        )
+    }
+
+    /// An append of `entry` from the leader of term 1, which says that `commit` is committed.
+    fn append(entry: Payload, commit: u64) -> Input {
+        Input::Message {
+            from: OTHER,
+            message: Message::AppendEntries {
+                term: 1,
+                prev_index: 0,
+                prev_term: 0,
+                entries: vec![Entry {
+                    index: 1,
+                    term: 1,
+                    payload: entry,
+                }],
+                commit,
+                sent: 0,
+                settled: false,
+            },
+            now: 0,
+        }
+    }
+
+    /// What a node with this one core says of it.
+    fn said(core: Raft, live: Option<bool>) -> Option<ReplicaSummary> {
+        let range = RangeId(core.config().range);
+        let mut cores = Cores::new(NodeVariants::correct());
+        cores.insert(range, core);
+        let summary = NodeSummary::read(&cores, false, |asked| {
+            assert_eq!(asked, range);
+            live
+        });
+        assert!(summary.replicas.len() <= 1);
+        summary.replicas.into_iter().next()
+    }
+
+    /// A replica leads when its own role says so. One that has only heard of a leader does not.
+    #[test]
+    fn a_replica_that_knows_the_leader_does_not_say_that_it_leads() {
+        let mut follower = core(RangeId(2), &[ME, OTHER, ServerId(3)], false);
+        follower.step(append(Payload::Noop, 0));
+        assert_eq!(follower.leader(), Some(OTHER));
+        let said_by = said(follower, Some(true)).expect("held");
+        assert_eq!((said_by.term, said_by.leads), (1, false));
+        let mut leader = core(RangeId(2), &[ME], false);
+        leader.step(Input::Campaign);
+        assert_eq!(leader.role(), Role::Leader);
+        assert!(said(leader, Some(true)).expect("held").leads);
+    }
+
+    /// A change is under way until its last configuration is committed as the replica knows it,
+    /// long after its leader has put the joint entry in the log and is catching nobody up.
+    #[test]
+    fn a_change_is_under_way_until_its_last_configuration_is_committed() {
+        let plain = || Payload::Config(Configuration::of(&[ME, OTHER, ServerId(4)]));
+        for (commit, changing) in [(0, true), (1, false)] {
+            let mut follower = core(RangeId(2), &[ME, OTHER, ServerId(3)], false);
+            follower.step(append(plain(), commit));
+            assert!(follower.change_in_flight().is_none());
+            assert_eq!(follower.membership_index(), 1);
+            let said_by = said(follower, Some(true)).expect("held");
+            assert_eq!(said_by.changing, changing, "commit {commit}");
+        }
+        // The other end: a leader that is still catching the new voter up.
+        let mut leader = core(RangeId(2), &[ME], false);
+        leader.step(Input::Campaign);
+        let commit = leader.commit();
+        assert_eq!((commit, leader.changing()), (leader.last_index(), false));
+        // It takes no change on before it has applied an entry of its term.
+        leader.step(Input::Applied(commit));
+        leader.step(Input::Change(vec![ME, OTHER]));
+        assert!(leader.change_in_flight().is_some());
+        assert!(said(leader, Some(true)).expect("held").changing);
+    }
+
+    /// A replica on a store that a re-seed built says that it does not vote.
+    #[test]
+    fn a_replica_that_never_votes_says_so() {
+        for quarantined in [false, true] {
+            let voters = [ME, OTHER, ServerId(3)];
+            let said_by = said(core(RangeId(2), &voters, quarantined), Some(true));
+            assert_eq!(said_by.expect("held").quarantined, quarantined);
+        }
+    }
+
+    /// A replica whose state is deleted is named no more, though its core is still there. One
+    /// that has applied no descriptor is named, as not live.
+    #[test]
+    fn a_deleted_replica_is_not_named_and_one_without_a_descriptor_is_not_live() {
+        let one = || core(RangeId(2), &[ME, OTHER, ServerId(3)], false);
+        assert_eq!(said(one(), None), None);
+        for live in [false, true] {
+            assert_eq!(said(one(), Some(live)).expect("held").live, live);
+        }
+    }
+}
