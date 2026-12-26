@@ -11,6 +11,19 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use bytes::Bytes;
 
 
+trait Cut {
+    fn cut_from(&mut self, at: u64);
+    fn cut_through(&mut self, at: u64);
+}
+impl<V> Cut for Map<u64, V> {
+    fn cut_from(&mut self, at: u64) {
+        let _ = self.split_off(&at);
+    }
+    fn cut_through(&mut self, at: u64) {
+        *self = self.split_off(&(at + 1));
+    }
+}
+
 /// What the trace has said of the log of one replica.
 #[derive(Clone, Debug, Default)]
 struct Log {
