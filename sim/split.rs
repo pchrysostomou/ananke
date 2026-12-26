@@ -71,13 +71,20 @@
 //! run on the file's lossless network and on the sweeps' (1 to 10 ms, 5 % dropped and 5 %
 //! duplicated); T1 also runs with every message duplicated. T5, T6 and T7 ([`ClientCase`])
 //! are the writer alone and a second delivery of one of its sends, on the lossless network.
+//!
+//! Two shapes have files of their own and start with a move of P: [`crash`], shape (iii), whose
+//! follower crashes at its apply of the split, and [`restated`], whose leader crashes between the
+//! sync of that apply and the trace of it.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
 // D-116: the run cut off from the first start.
 // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
 // D-179: shape (iii).
+// D-232: the leader that comes back with a split no node has traced.
 
 pub mod crash;
+pub mod restated;
+pub mod twice;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -2976,6 +2983,9 @@ pub enum ClientCase {
         /// The server the write is first sent to.
         first: u64,
     },
+    /// [`twice::run`]: a copy of the write comes after the split, to the server that is named.
+    // D-NNN
+    Twice(twice::Refuser),
 }
 
 /// The range K4's exhaustion case names in the clients' cache: one no server holds, as a
@@ -3295,6 +3305,9 @@ pub fn run_unheld_client(
         ClientCase::LateDuplicateAtFollower { first } => {
             return run_unheld_copy_at_follower(seed, (range_variants, node), first);
         }
+        ClientCase::Twice(refuser) => {
+            return twice::run(seed, (range_variants, node), refuser);
+        }
         _ => {}
     }
     let DirectedNodes {
@@ -3399,8 +3412,9 @@ pub fn run_unheld_client(
         }
         ClientCase::CopyToLeader
         | ClientCase::LateDuplicate
-        | ClientCase::LateDuplicateAtFollower { .. } => {
-            unreachable!("T5, T6 and T7 are their own runs")
+        | ClientCase::LateDuplicateAtFollower { .. }
+        | ClientCase::Twice(_) => {
+            unreachable!("T5, T6, T7 and the late copies after a split are their own runs")
         }
     };
     let stats: [crate::raft::SharedStats; 2] = Default::default();
