@@ -1616,6 +1616,8 @@ pub mod lags;
 pub mod left;
 pub mod placeholder;
 pub mod queued;
+// D-238
+pub mod slots;
 // D-223
 pub mod waits;
 pub mod ways;
