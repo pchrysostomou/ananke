@@ -64,7 +64,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::shard::moves::placements;
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
 use ananke_sim::split::placeholder::{
-    AFTER_THE_LOSS, Between, Stood, run_lost_and_behind, run_two_candidates,
+    AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, Stood, run_lost_and_behind,
+    run_two_candidates,
 };
 use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
@@ -3002,7 +3003,7 @@ fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
 /// ananke#220 on the correct node, at every tier: R's leader loses its store, another voter is
 /// behind the split, and the voter that is left leads R with the vote of the one that is behind.
 /// On every seed that vote is a placeholder's, R's first leader since the loss is the node that
-/// has R, and a client's write to R is answered.
+/// has R, and a client's write to R is answered, each within its bound.
 // D-NNN
 #[test]
 fn a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again() {
@@ -3038,6 +3039,12 @@ fn a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again() {
          most) {:?}, to the first answered write {:?}",
         spread(|took| took.0),
         spread(|took| took.1)
+    );
+    let most = (spread(|took| took.0).1, spread(|took| took.1).1);
+    assert!(
+        most.0 <= LEADER_WITHIN && most.1 <= ANSWERED_WITHIN,
+        "the longest from the loss to a leader and to an answered write are {most:?}, and they \
+         should be within {LEADER_WITHIN:?} and {ANSWERED_WITHIN:?}"
     );
 }
 

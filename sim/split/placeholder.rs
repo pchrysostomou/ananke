@@ -45,6 +45,15 @@ pub const VOTE_FRAME: usize = 512;
 /// How long [`run_lost_and_behind`] runs from the loss on: more than twenty of the longest
 /// election timeouts.
 pub const AFTER_THE_LOSS: Duration = Duration::from_secs(8);
+/// How long after the loss R has a leader, at most: twice the longest of seeds 0 to 999, 206 ms on
+/// seed 849, and some more.
+pub const LEADER_WITHIN: Duration = Duration::from_millis(500);
+/// How long after the loss a client has its first answer to a write, at most: twice the longest of
+/// seeds 0 to 999, 766 ms on seed 858. The write waits for a second replica of R. A placeholder
+/// acknowledges nothing, so the leader streams its snapshot to `x` and to the store that was lost
+/// first. On 602 of those seeds it loses its office meanwhile, because it hears no voter with a
+/// replica for an election timeout, and is elected once more.
+pub const ANSWERED_WITHIN: Duration = Duration::from_millis(1_500);
 /// How long the second candidate has `x` alone.
 const APART: Duration = Duration::from_millis(1_500);
 
