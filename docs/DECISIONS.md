@@ -48278,8 +48278,8 @@ stays silent, once D-245's rule is off on both sides ([run](https://github.com/p
 
 **Two things came out that were no pins.** One is a check that would have failed the correct node on the first
 refused store that a run reached (below, "A refusal of the node's store"). The other is seed 612 of the sharded
-sweep, on which a range had a leader and committed nothing. An old replica stood in the way of the one that the
-range needed, and D-254 is what came of it.
+sweep, on which a range had a leader and committed nothing for 2.2 s. An old replica stood in the way of the one
+that the range needed (ananke#415).
 
 ### One group of servers
 
@@ -48493,9 +48493,9 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957803208)). It was 5,227.5.
 
 - **What is asserted.** From a hundred seeds on, each draw came to its situation on a seed that drew it, and a split
-  was refused while a node caught up. From a thousand on, more than one in six of the seeds that drew (a) came to it,
-  and more than one in three of those that drew (b) or (d). On every run, no replica applied a split as nothing under
-  a joint configuration, the one in force while the voters change, for a leader refuses such a split.
+  was refused while a node caught up. From a thousand on, more than one in three of the seeds that drew each of the
+  three came to it. On every run, no replica applied a split as nothing under a joint configuration, the one in force
+  while the voters change, for a leader refuses such a split.
 - **What a hundred seeds do not hold.** A seed whose draw does nothing still comes to its situation now and then, as a
   plain move does. A hundred seeds draw (a) about 26 times. An operator that asks for no split came to (a) on 2 of
   them, and CI is green under it. The tiers of 1,000 and 10,000 seeds are not: on 1,000 it is 12 of 213, against 82.
@@ -48504,7 +48504,10 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
   draw stays and its part goes, at 1,000 seeds: no split is asked for, the split's left half is given a wrong
   generation, the range never goes back, another node than the leader crashes. Each is red by the bar of a thousand
   seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51968274370)). A leader that lets a split through under a joint configuration is red by the last
-  assertion, on seed 96 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957659855)).
+  assertion, on seed 96 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957659855)). On the tree that joins
+  D-249 to D-253 the correct draw comes to (a) on 103 of 213 seeds and the one with a wrong generation on 37
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51981464793)). A bar of one in six let that pass, so it is
+  one in three.
 
 ### What the harder moves found
 
@@ -48723,11 +48726,13 @@ leads. That lead is its *office*. Without the setting nothing is started, asked 
 it yet, only the simulation.
 
 **A round** begins every 500 ms by the node's clock. The task reads the register of nodes from its own replica of
-range 0 and the ranges from its own replica of range 1, both as they are applied there and perhaps old. It asks every
-registered node which replicas it holds, and waits until all have answered, but never longer than the shortest
-election timeout (100 ms in the simulation). From this it makes the policy's view, and asks one leader at most to hand
-over. The request names the generation of meta's record, but no server compares it for a hand-over: the leader looks
-only whether it leads and whether the chosen node votes.
+range 0 and the user ranges from its own replica of range 1, both as they are applied there and perhaps old. Range 1
+has no record of ranges 0 and 1 (SHARD.md §1). Their leaders are never handed over, but they count, so the task takes
+these two from the descriptors of the same two replicas. It asks every registered node which replicas it holds, and
+waits until all have answered, but never longer than the shortest election timeout (100 ms in the simulation). From
+this it makes the policy's view, and asks one leader at most to hand over. The request names the generation of meta's
+record, but no server compares it for a hand-over: the leader looks only whether it leads and whether the chosen node
+votes.
 
 **What it never does.** It writes nothing, and reads nothing through a Raft log. It moves no replica: it gives the
 policy no slot for a move. It hands over neither range 0 nor range 1 (Q9), nor a range that is merging or frozen
@@ -48756,38 +48761,40 @@ The task asks for the same range again only if its turn comes while the nodes ar
 messages lost, 3 of 20 runs of Calm ended with such a leader, and with 5 % 4 of 20 (51977586471).
 
 **The simulated cluster** (`sim/balance.rs`). Three nodes have 58 user ranges and the two system ranges, each with a
-replica on every node, so the sixty leaders are twenty for each node, and the balance check allows 19 to 21. Rounds
-begin every 100 ms. The driver has all user ranges handed over to one node while the rebalancers wait. Then nobody but
-them hands anything over. Six shapes say what else happens. On 1,000 seeds of each (51965745125) a range had a new
-leader for the last time so long after the driver's last act, in milliseconds:
+replica on every node, so the sixty leaders are twenty for each node. The balance check allows 19 to 21, and a run
+asks for twenty on each besides. Rounds begin every 100 ms. The driver has all user ranges handed over to one node
+while the rebalancers wait. Then nobody but them hands anything over. Six shapes say what else happens. On 1,000 seeds
+of each (51984400419) a range had a new leader for the last time so long after the driver's last act, in milliseconds:
 
 | Shape | What happens | Median | Longest |
 |---|---|---|---|
-| Calm | nothing | 3 878 | 3 996 |
-| Crash | range 0's leader crashes after ten hand-overs and starts again two seconds later | 2 363 | 2 469 |
-| Cut | it is cut off instead, and does not know at first that another node leads range 0 | 1 836 | 3 306 |
-| HandedOver | it hands range 0 over while its rebalancer waits for an answer | 2 763 | 2 788 |
-| Silent | a node is away for five seconds from the start on: crashed on the even seeds, cut off on the odd | 2 157 | 2 488 |
-| Heir | the node that is to lead a range crashes just as the range's leader is asked | 2 361 | 2 488 |
+| Calm | nothing | 3 968 | 4 093 |
+| Crash | range 0's leader crashes after ten hand-overs and starts again two seconds later | 2 463 | 2 571 |
+| Cut | it is cut off instead, and does not know at first that another node leads range 0 | 1 937 | 3 314 |
+| HandedOver | it hands range 0 over while its rebalancer waits for an answer | 2 769 | 2 891 |
+| Silent | a node is away for five seconds from the start on: crashed on the even seeds, cut off on the odd | 2 262 | 2 590 |
+| Heir | the node that is to lead a range crashes just as the range's leader is asked | 2 462 | 2 580 |
 
-In Calm that is the pace of the rounds: 38 or 39 hand-overs for 38 to 40 leaders above the share, one in 100 ms, and
-none came to nothing. **The bound is 6 s**, half as long again as the longest. In Heir the range is decided on again
-after 721 to 945 ms, and **the bound is 1.4 s**, again about half more. Five to seven other ranges come in between,
-and at least five are asserted. That number has no margin, because it is the rule's own: each of the five rounds
-counts only once the leader has answered, and always finds another range.
+In Calm that is the pace of the rounds: one hand-over in 100 ms for each of the 38 to 40 leaders above the share, and
+none came to nothing. **The bound is 6 s**, about half as long again as the longest. In Heir the range is decided on
+again after 721 to 847 ms, and **the bound is 1.4 s**, more than half as long again. Five or six other ranges come in
+between, and at least five are asserted. That number has no margin, because it is the rule's own: each of the five
+rounds counts only once the leader has answered, and always finds another range.
 
-The longest of Cut is seed 834. After the heal node 1 stood still for longer than an election timeout and lost the
-quorum of ten of its ranges at once, so half of the work was done again. No second rebalancer had a part in it. Why
-the node stood still was not looked for.
+In the longest runs of Cut a part of the work is done twice: the four above 3 s decide on 56 to 60 hand-overs, and
+the middle one of the thousand on 47. One such run was read record by record, before range 1 was in the view (seed 834
+then, 51965745125). After the heal node 1 stood still for longer than an election timeout and lost the quorum of ten
+of its ranges at once. No second rebalancer had a part in it. Why the node stood still was not looked for.
 
 **What each run asserts:** every check of the range layer and of Raft; the balance check of D-242, in a window that
-opens one bound after the last fault and has to be there; no hand-over from then on; each hand-over in the office that
-it names, or one tick after it; no system range; nothing to or from a node that is away. Where no node goes away,
-there are no more hand-overs than leaders above the share and those that came to nothing. Where one does, its leaders
-are elected elsewhere, and what was above the share at first says nothing.
+opens one bound after the last fault and has to be there; no hand-over from then on, and twenty leaders on each node
+at the end; each hand-over in the office that it names, or one tick after it; no system range; nothing to or from a
+node that is away. Where no node goes away, there are no more hand-overs than leaders above the share and those that
+came to nothing. Where one does, its leaders are elected elsewhere, and what was above the share at first says
+nothing.
 
-**Five nodes** (`sim/balance/five.rs`, 20 seeds, 51965285487). Nodes 4 and 5 are registered later, and four user
-ranges take all five nodes for voters. Each of the two then leads one range on every seed, after three or four
+**Five nodes** (`sim/balance/five.rs`, 20 seeds, 51984400419). Nodes 4 and 5 are registered later, and four user
+ranges take all five nodes for voters. Each of the two then leads one range on every seed, after two to four
 hand-overs, the last within 0.35 s. The balance check cannot hold so few: six leaders on five nodes are 1.2 each, and
 no whole number is within 10 % of that. The run asserts what the policy calls rest, a difference of one at most.
 
@@ -48801,8 +48808,14 @@ no whole number is within 10 % of that. The run asserts what the policy calls re
 | A silent node is a place to go to | Silent, Heir, Crash and Cut, 20 of 20 each: a node that is away is named |
 | Ranges 0 and 1 are handed over too | the same four, 20 of 20 each, and Calm on 7 |
 | `RebalancerIgnoresLeaders` (§10), a test of the tree | the balance check, 20 of 20: a node with too few or too many leaders |
+| Range 1 is left out of the view (51984400419) | the count at the end, "a node rests with two leaders more than another": Crash, Silent and Heir on 20 of 20, Cut 19, Calm 15, HandedOver 14 |
 
-All five turn the same tests red with the bounds and the run on five nodes in the tree (51969358898).
+The first five turn the same tests red with the bounds and the run on five nodes in the tree (51969358898).
+
+**Range 1 was missing at first.** The task took range 0's descriptor beside the records of range 1, and nobody missed
+range 1 itself. So the policy saw 59 ranges of 60 and rested with 19, 20 and 21 leaders on the nodes. The balance check
+allows that, and it was the only one that asked. A run in which replicas move as well, which is being built on this one,
+showed it. The last row above puts the old form back.
 
 **The night.** Each shape takes a tenth of a tier's seeds, and at the gate all twenty, as the other directed runs do. So
 the night has the thousand on which the bounds were measured. Each of the eight tests ran alone on a thousand seeds

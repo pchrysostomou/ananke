@@ -1308,17 +1308,19 @@ DECISIONS.md:1099-1104). The rebalancer's state is volatile; a new one starts by
 reading descriptors, and treats a move it did not start as in flight until it is done
 or until the move bound passes, when it traces the move abandoned (Q29).
 
-**A round (D-256).** A node runs the rebalancer's task only if it is configured with it. The
-host tells the task at every tick whether the node's replica of range 0 leads, and in which
-term. The task looks at that before each thing that it sends, so a node that was deposed
-asks for nothing more from the tick on in which it learns of it. Every 500 ms, a setting, the
-task reads the register of nodes and the ranges from its own replicas of ranges 0 and 1. It
-asks every registered node what the node holds (Q31), and waits for the answers, but no longer
-than the minimum election timeout. A node that has not answered by then is silent for this
-round: no leader is handed to it, and none is taken from it. Then the task asks for the one
-leader transfer that the policy below names. It begins no moves yet. The first round comes
-some time after the node's start, 500 ms if nothing else is set, so that the task does not
-move leaders that a starting cluster is still electing.
+**A round (D-256).** A node runs the rebalancer's task only if it is configured with it.
+The host tells the task at every tick whether the node's replica of range 0 leads, and in
+which term. The task looks at that before each thing that it sends, so a node that was
+deposed asks for nothing more from the tick on in which it learns of it. Every 500 ms, a
+setting, the task reads the register of nodes and the user ranges from its own replicas of
+ranges 0 and 1. Those two have no record in range 1 (§1) and count as well, so it takes
+them from the descriptors of the same replicas. It asks every registered node what the node
+holds (Q31), and waits for the answers, but no longer than the minimum election timeout. A
+node that has not answered by then is silent for this round: no leader is handed to it, and
+none is taken from it. Then the task asks for the one leader transfer that the policy below
+names. It begins no moves yet. The first round comes some time after the node's start, 500
+ms if nothing else is set, so that the task does not move leaders that a starting cluster
+is still electing.
 
 Nothing tells a leader, or the rebalancer, that a leader transfer came to nothing (D-246). So
 the task counts one as under way for two minimum election timeouts after it asked, or after it

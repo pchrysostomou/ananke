@@ -11,7 +11,8 @@
 //! - every check of the range layer and of Raft, as for a run in which replicas move;
 //! - the balance check of SHARD.md §8, in a window that opens one bound after the rebalancers began
 //!   or the last fault ended, and which has to be there;
-//! - rest: once the window is open, no hand-over is decided any more;
+//! - rest: once the window is open, no hand-over is decided any more, and at the end no node leads
+//!   two ranges more than another. The balance check would let that pass;
 //! - in a run in which no node goes away, no more hand-overs are decided than there were leaders
 //!   above the share, and those that came to nothing;
 //! - a hand-over is decided only by the node that leads range 0, in the term that it names, or
@@ -327,6 +328,27 @@ fn lead(leaders: &mut BTreeMap<u64, (u64, u64)>, record: &TraceRecord) {
     }
 }
 
+/// How many ranges each of the nodes `1..=nodes` leads at the end of `records`.
+fn leads(records: &[TraceRecord], nodes: u64) -> BTreeMap<u64, usize> {
+    let mut leaders = BTreeMap::new();
+    for record in records {
+        lead(&mut leaders, record);
+    }
+    let mut led: BTreeMap<u64, usize> = (1..=nodes).map(|node| (node, 0)).collect();
+    for (server, _) in leaders.into_values() {
+        *led.entry(server).or_default() += 1;
+    }
+    led
+}
+
+/// Whether no node leads two ranges more than another: what the policy calls rest.
+fn even(led: &BTreeMap<u64, usize>) -> bool {
+    let (least, most) = (led.values().min(), led.values().max());
+    least
+        .zip(most)
+        .is_some_and(|(least, most)| most - least < 2)
+}
+
 /// The user ranges: `k00` to `k01`, `k01` to `k02` and so on.
 fn user_ranges() -> Vec<Range> {
     let ranges = (0..USER_RANGES).map(|n| Range {
@@ -516,9 +538,12 @@ impl Report {
         let opened = window.filter(|opened| *opened >= self.calm + bound);
         let opened = opened.ok_or_else(|| format!("no window at the end: {window:?}"))?;
         let late = self.decisions().into_iter().find(|late| late.at >= opened);
-        late.map_or(Ok(()), |late| {
-            Err(format!("no rest after {opened:?}: {late:?}"))
-        })
+        if let Some(late) = late {
+            return Err(format!("no rest after {opened:?}: {late:?}"));
+        }
+        let led = leads(&self.records, NODES);
+        let apart = || format!("a node rests with two leaders more than another: {led:?}");
+        even(&led).then_some(()).ok_or_else(apart)
     }
 
     /// In [`Shape::HandedOver`]: the round in which range 0 passed on waited for the answer that was

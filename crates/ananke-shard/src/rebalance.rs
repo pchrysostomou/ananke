@@ -112,7 +112,7 @@ pub struct View {
 
 impl View {
     /// The view that meta's records and the nodes' own answers give: `nodes` is range 0's
-    /// register, `ranges` the descriptors that the meta range has, and `answers` what each node
+    /// register, `ranges` the descriptors of all ranges, and `answers` what each node
     /// that answered said it holds.
     ///
     /// - A registered node with no answer is [silent](NodeView::silent). An answer of a node that

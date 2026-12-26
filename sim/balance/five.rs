@@ -17,7 +17,7 @@ use ananke_env::sim::{SimConfig, TraceRecord};
 use ananke_raft::apply::Command;
 use ananke_shard::server::RebalanceConfig;
 
-use super::{Decision, Driver, EVERY, lead};
+use super::{Decision, Driver, EVERY, even, leads};
 use crate::r#move::checked;
 use crate::raft::server_addr;
 use crate::ranges::fixture::{Cluster, config, start};
@@ -86,15 +86,7 @@ impl Five {
     /// How many ranges each node leads at the run's end.
     #[must_use]
     pub fn leads(&self) -> BTreeMap<u64, usize> {
-        let mut leaders = BTreeMap::new();
-        for record in &self.records {
-            lead(&mut leaders, record);
-        }
-        let mut led: BTreeMap<u64, usize> = (1..=ALL).map(|node| (node, 0)).collect();
-        for (server, _) in leaders.into_values() {
-            *led.entry(server).or_default() += 1;
-        }
-        led
+        leads(&self.records, ALL)
     }
 
     /// Every check of the range layer and of Raft. Then the leaders at the end, two of them on the
@@ -106,12 +98,8 @@ impl Five {
     pub fn check(&self, bound: Duration) -> Result<(), String> {
         checked(self.seed, &self.records)?;
         let (led, (count, last)) = (self.leads(), self.decided());
-        let (least, most) = (led.values().min(), led.values().max());
-        let even = least
-            .zip(most)
-            .is_some_and(|(least, most)| most - least < 2);
         let there = (NODES + 1..=ALL).all(|node| led.get(&node).is_some_and(|led| *led > 0));
-        if even && there && last < bound {
+        if even(&led) && there && last < bound {
             return Ok(());
         }
         Err(format!(
