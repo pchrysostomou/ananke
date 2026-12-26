@@ -139,6 +139,7 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     Variant::LostStoreEndsTheOpenRound,
     // D-NNN
     Variant::TakesWhileItStreams,
+    Variant::WritesDuringAHandOver,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as

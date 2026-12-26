@@ -313,6 +313,12 @@ pub enum Variant {
     /// (#382).
     // D-NNN: a leader does not outrun the snapshot that it streams.
     TakesWhileItStreams,
+    /// A leader that hands over goes on taking writes and changes of voters: the core as built
+    /// before D-NNN. A write that comes just before the vote request of the server that it
+    /// asked makes its own log the better one, so it refuses its vote and often leads again
+    /// itself (#299).
+    // D-NNN: a leader takes no new write while it hands over.
+    WritesDuringAHandOver,
 }
 
 impl Variant {
@@ -359,6 +365,7 @@ impl Variant {
         Variant::JointEntryBesideAnOpenFence,
         Variant::LostStoreEndsTheOpenRound,
         Variant::TakesWhileItStreams,
+        Variant::WritesDuringAHandOver,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -406,6 +413,7 @@ impl Variant {
             Variant::JointEntryBesideAnOpenFence => 1 << 35,
             Variant::LostStoreEndsTheOpenRound => 1 << 36,
             Variant::TakesWhileItStreams => 1 << 38,
+            Variant::WritesDuringAHandOver => 1 << 40,
         }
     }
 }
@@ -691,11 +699,14 @@ pub enum Input {
     },
     /// One tick of the server's timer passed.
     Tick,
-    /// A client proposes a command.
+    /// A client proposes a command. A leader that hands over refuses it, as a server that does
+    /// not lead does, and names the server that it hands over to (D-NNN).
     Propose(Bytes),
     /// An operator asks the leader to hand leadership to a follower (thesis
     /// §3.10): the leader sends it TimeoutNow once its log is caught up. From then on it has
-    /// no lease for the rest of its term, unless it is the only voter (D-215).
+    /// no lease for the rest of its term, unless it is the only voter (D-215). It takes no new
+    /// write from the request on, for one minimum election timeout or until it is replaced
+    /// (D-NNN).
     Transfer(ServerId),
     /// A client asks for a linearizable read (RAFT.md §1), answered with
     /// [`Output::ReadReady`] once the state to read is applied.
@@ -814,9 +825,10 @@ pub enum Output {
         /// The commit index.
         through: Index,
     },
-    /// A proposal or a read was refused because this server is not the leader.
+    /// A proposal or a read was refused because this server is not the leader, or a proposal or
+    /// a change because it hands over.
     Rejected {
-        /// The leader, if known.
+        /// The leader, if known, or the server that this leader hands over to.
         leader: Option<ServerId>,
     },
     /// The read `id` may be served from the state machine: every entry through
@@ -1038,6 +1050,16 @@ pub struct ChangeInFlight<'a> {
     pub learners: Vec<ServerId>,
 }
 
+/// A hand-over that a leader has begun and that nobody has ended yet.
+// D-NNN: a leader takes no new write while it hands over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HandOver {
+    /// The server that is to lead next.
+    to: ServerId,
+    /// The tick at which the leader stops, if it still leads then.
+    until: u64,
+}
+
 /// What a leader knows about a follower.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Progress {
@@ -1234,6 +1256,11 @@ pub struct Raft {
     reads: Vec<PendingRead>,
     /// The follower a transfer waits to catch up before TimeoutNow is sent.
     transferee: Option<ServerId>,
+    /// The hand-over under way, from the operator's request on. The leader takes no new write
+    /// and no change of voters meanwhile: with its log at rest the other server catches up,
+    /// and no vote of the leader's own is held back by an entry that the other one lacks.
+    // D-NNN: a leader takes no new write while it hands over.
+    handing_over: Option<HandOver>,
     /// Whether this leader, or the last one that this server was, has sent TimeoutNow in its
     /// term. Its lease is over then, for the rest of the term: the marked vote request that
     /// TimeoutNow brings about can be on its way for as long as the network holds it, and it
@@ -1382,6 +1409,7 @@ impl Raft {
             reads_confirmable: true,
             reads: Vec::new(),
             transferee: None,
+            handing_over: None,
             handed_over: false,
             transfer: false,
             rng: seed | 1,
@@ -1945,7 +1973,9 @@ impl Raft {
 
     /// Leadership transfer (thesis §3.10): the target gets TimeoutNow as soon as its
     /// log matches the leader's, and starts an election without a pre-vote. The lease ends
-    /// when TimeoutNow leaves, not when the operator asks.
+    /// when TimeoutNow leaves, not when the operator asks. New writes end when the operator
+    /// asks, for one minimum election timeout at most. A request for the same server within
+    /// that time does not lengthen it, and one for another server begins a hand-over of its own.
     fn on_transfer(&mut self, to: ServerId) {
         if self.role != Role::Leader {
             self.outputs.push(Output::Rejected {
@@ -1956,12 +1986,56 @@ impl Raft {
         if to == self.id || !self.progress.contains_key(&to) || !self.membership.is_voter(to) {
             return;
         }
+        // D-NNN: a leader takes no new write while it hands over.
+        if !self
+            .config
+            .variants
+            .contains(Variant::WritesDuringAHandOver)
+            && self.hands_over_to() != Some(to)
+        {
+            self.handing_over = Some(HandOver {
+                to,
+                until: self.ticks + self.config.election_ticks.0,
+            });
+            self.trace(TraceEvent::RaftHandOver {
+                server: self.id.0,
+                range: self.config.range,
+                to: to.0,
+            });
+        }
         let caught_up = self.progress[&to].matched == self.last_index();
         if caught_up {
             self.send_timeout_now(to);
         } else {
             self.transferee = Some(to);
             self.replicate(to, false);
+        }
+    }
+
+    /// The server that this leader hands over to, while it does. A leader takes no new write
+    /// then: a proposal and a change of voters are answered with [`Output::Rejected`].
+    // D-NNN: a leader takes no new write while it hands over.
+    #[must_use]
+    pub fn hands_over_to(&self) -> Option<ServerId> {
+        self.handing_over.map(|under_way| under_way.to)
+    }
+
+    /// Ends a hand-over whose time is up: the leader still leads, so it takes writes again. The
+    /// other server may have been too far behind, or the request, or its election, was lost.
+    /// Its lease does not come back in this term ([`Raft::lease_end`]), since the vote request
+    /// can still be on its way.
+    // D-NNN: a leader takes no new write while it hands over.
+    fn end_hand_over(&mut self) {
+        if let Some(HandOver { to, until }) = self.handing_over
+            && self.ticks >= until
+        {
+            self.handing_over = None;
+            self.transferee = None;
+            self.trace(TraceEvent::RaftHandOverEnded {
+                server: self.id.0,
+                range: self.config.range,
+                to: to.0,
+            });
         }
     }
 
@@ -2088,6 +2162,7 @@ impl Raft {
         self.granted.clear();
         self.progress.clear();
         self.transferee = None;
+        self.handing_over = None;
         self.transfer = false;
         self.change = None;
         self.drop_reads();
@@ -2216,6 +2291,7 @@ impl Raft {
         match self.role {
             Role::Leader => {
                 self.leader_ticks = self.leader_ticks.saturating_add(1);
+                self.end_hand_over();
                 if self.heartbeat_elapsed >= self.config.heartbeat_ticks {
                     self.heartbeat_elapsed = 0;
                     for peer in self.replication_peers() {
@@ -2467,6 +2543,7 @@ impl Raft {
         self.granted.clear();
         self.transfer = false;
         self.transferee = None;
+        self.handing_over = None;
         self.handed_over = false;
         self.change = None;
         self.set_role(Role::Leader);
@@ -2972,6 +3049,13 @@ impl Raft {
             });
             return;
         }
+        // D-NNN: a leader takes no new write while it hands over.
+        if let Some(leader) = self.hands_over_to() {
+            self.outputs.push(Output::Rejected {
+                leader: Some(leader),
+            });
+            return;
+        }
         let index = self.last_index() + 1;
         self.append_local(vec![Entry {
             term: self.term,
@@ -2994,12 +3078,20 @@ impl Raft {
     /// one is under way, or while the latest configuration entry is uncommitted, is
     /// refused the way a proposal to a non-leader is; a request for the voters of
     /// the change under way, or for the voters already in force, asks for what is
-    /// already true and changes nothing, no-op included (D-029).
+    /// already true and changes nothing, no-op included (D-029). A leader that hands over
+    /// refuses every request, and one that it has accepted goes on (D-NNN).
     fn on_change(&mut self, voters: Vec<ServerId>) {
         // Q23 also covers retries and requests for the voters already in force.
         if self.role != Role::Leader || self.applied < self.first_of_term {
             self.outputs.push(Output::Rejected {
                 leader: self.leader,
+            });
+            return;
+        }
+        // D-NNN: nor a change of voters. What it has accepted before goes on.
+        if let Some(leader) = self.hands_over_to() {
+            self.outputs.push(Output::Rejected {
+                leader: Some(leader),
             });
             return;
         }
