@@ -2232,3 +2232,91 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
     }
     assert_ne!(first.0, second.0, "the runs draw different nonces");
 }
+
+/// A `Merge` in L's log waits, with every later job of L, until the core of R stands still or this
+/// node turns out to have none, and what stands before it goes at once. Every way out ends the
+/// waiting, and a question that comes too late finds nothing and holds nothing.
+// D-NNN: a merge gets the core of R from the `raft` task.
+#[test]
+fn a_merge_waits_for_the_core_on_its_right_and_every_way_out_ends_the_waiting() {
+    const L: RangeId = RangeId(9);
+    let entry = |index, command: Command| Entry {
+        index,
+        term: 1,
+        payload: Payload::Command(command.encode()),
+    };
+    on_a_node(move |env| async move {
+        let right = described(1, &[1, 2, 3]);
+        let local = Queue::new();
+        let (host, _) = server_one(&env, &right, &local).await;
+        let core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
+        let job = |work| ApplyJob { range: L, work };
+        // Entries 4 to 6, of which 5 is the `Merge`, and then a take.
+        let hand_over = || {
+            let merge = Command::Merge {
+                right: right.encode(),
+                begun: 2,
+                right_index: 3,
+            };
+            let other = || Command::Delete {
+                key: Bytes::from_static(b"k"),
+            };
+            let entries = vec![entry(4, other()), entry(5, merge), entry(6, other())];
+            host.apply(job(ApplyWork::Entries(entries)));
+            host.apply(job(ApplyWork::Take));
+        };
+        // What the `apply` task has got: the indices, a `Merge` with whether R is held, a take.
+        let handed = || {
+            let mut handed = Vec::new();
+            while let Some(job) = host.jobs.remove_first(|_| true) {
+                handed.push(match job.work {
+                    ApplyWork::Entries(entries) => {
+                        let at: Vec<Index> = entries.iter().map(|entry| entry.index).collect();
+                        format!("{at:?}")
+                    }
+                    ApplyWork::Merge { entry, held, .. } => format!("{} {held}", entry.index),
+                    work => format!("{work:?}"),
+                });
+            }
+            handed
+        };
+        let asked = || local.remove_first(|_| true).expect("R's core is asked for");
+
+        hand_over();
+        assert_eq!(
+            handed(),
+            ["[4]"],
+            "what stands before the merge goes at once"
+        );
+        let question = asked();
+        assert_eq!(host.local_range(&question), X, "it is an input for R");
+        assert!(
+            !host.local_releases(&question),
+            "it waits behind a hold of R"
+        );
+        assert!(matches!(
+            host.local_core(&question, &core),
+            CoreWork::Hold(HeldFor::Merge)
+        ));
+        assert_eq!(handed(), ["5 true", "[6]", "Take"]);
+
+        hand_over();
+        let _ = handed();
+        host.unheld_local(asked());
+        assert_eq!(handed(), ["5 false", "[6]", "Take"], "this node has no R");
+
+        hand_over();
+        let _ = handed();
+        host.installed_past(L, 4);
+        assert!(handed().is_empty(), "the snapshot does not have the merge");
+        host.installed_past(L, 5);
+        assert_eq!(handed(), ["[6]", "Take"], "it has the merge");
+        assert!(matches!(host.local_core(&asked(), &core), CoreWork::Step));
+
+        hand_over();
+        let _ = handed();
+        host.drop_parked(L);
+        assert!(matches!(host.local_core(&asked(), &core), CoreWork::Step));
+        assert!(handed().is_empty(), "L has gone, and its jobs with it");
+    });
+}
