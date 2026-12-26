@@ -61,6 +61,7 @@ use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_sim::shard::moves::placements;
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
 use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
@@ -2952,6 +2953,32 @@ fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, Str
     ))
 }
 
+/// Whether node 4, onto which P has moved, makes R's placeholder before any record says that R was
+/// created. Node 3 asks for its vote in R, and has only restated what it holds. The sharded
+/// sweep's rule on what a node that joins may hold has to read R's place off that statement. A
+/// creation comes later in the run, and the rule would take the place from it too. So it is asked
+/// of the records before the first one as well.
+///
+/// # Errors
+///
+/// What that rule says of the run.
+// D-239
+fn a_joiners_placeholder_comes_first(run: &Restated, order: &Order) -> Result<bool, String> {
+    let right = order.right;
+    let asked = |records: &[TraceRecord]| {
+        placements(records).map_err(|why| format!("seed {}: {why}", run.seed))
+    };
+    asked(&run.records)?;
+    let created = |record: &TraceRecord| matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == right);
+    let first = run.records.iter().position(created);
+    let before = &run.records[..first.unwrap_or(run.records.len())];
+    asked(before)?;
+    Ok(before.iter().any(|record| {
+        record.node.map(|node| u64::from(node.get())) == Some(restated::FOLLOWER)
+            && matches!(record.event, TraceEvent::RangeReplicaCreated { range } if range == right)
+    }))
+}
+
 /// P's leader crashes once the split is on its disk and before it has traced it, with both
 /// followers down (`sim/split/restated.rs`). On every seed it says at its next start that it
 /// holds both halves, before any node has traced the split; the meta range applies what it says of
@@ -2959,24 +2986,37 @@ fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, Str
 /// Every check passes to the run's end. Check 20 holds the vote, and check 16 lets the meta
 /// range's descriptor wait, by the statement alone: without it each fails there. Before this,
 /// check 20 had one seed of the sharded sweep for it (9699), and check 16 had none.
+///
+/// Node 4 holds nothing but what a move brought. Where it makes the right half's placeholder first,
+/// the sharded sweep's rule on that takes it for one in its place.
 // D-232
+// D-239: the rule on what a node that joins may hold.
 #[test]
 fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range() {
     let count = seeds();
-    let outcomes = sweep(count, |seed| -> Result<usize, String> {
+    let outcomes = sweep(count, |seed| -> Result<(usize, bool), String> {
         let run = crash_before_the_trace(seed);
         run.check()?;
         let order = run.order()?;
         votes_by_its_restatement(&run, &order)?;
-        waits_for_the_first_apply(&run, &order)
+        let first = a_joiners_placeholder_comes_first(&run, &order)?;
+        Ok((waits_for_the_first_apply(&run, &order)?, first))
     });
-    let waited = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
-    let waited = waited.unwrap_or_else(|why| panic!("{why}"));
+    let outcomes = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let outcomes = outcomes.unwrap_or_else(|why| panic!("{why}"));
+    let waited = || outcomes.iter().map(|(waited, _)| *waited);
+    let first = outcomes.iter().filter(|(_, first)| *first).count();
     println!(
         "a restated split: {count} seeds; the meta range named the left half before its first \
-         trace {} times, {} of the seeds more than once",
-        waited.iter().sum::<usize>(),
-        waited.iter().filter(|times| **times > 1).count()
+         trace {} times, {} of the seeds more than once; on {first} the node that joined made the \
+         right half's placeholder before any record said that it was created",
+        waited().sum::<usize>(),
+        waited().filter(|times| *times > 1).count()
+    );
+    // It was so on 1,000 of 1,000 seeds (D-239).
+    assert!(
+        first * 100 >= outcomes.len() * 99,
+        "node 4 made the right half's placeholder first on {first} of {count} seeds"
     );
 }
 
