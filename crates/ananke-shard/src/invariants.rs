@@ -70,7 +70,7 @@
 //! states on its `RangesRestated` (PROPOSED D-137). The split clause reads P's configuration in force at the
 //! split's index from a history of the configurations each range committed, which a
 //! right half's creation seeds at its floor (D-106). It also judges what new voters, a merge
-//! and any other entry leave of a range's descriptor (D-NNN).
+//! and any other entry leave of a range's descriptor (D-255).
 //!
 //! **Check 19**, [`Tiling`]: the latest value of every range in check 7's map, a range
 //! dropped at its merge; after every record no two of those spans overlap, and after
@@ -122,7 +122,7 @@
 //! check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, check 19,
 //! check 12 and check 22's clause on a merge. The last three come after every other so that a
 //! violation another fold names on the same records stays that fold's (PROPOSED D-140,
-//! D-NNN); and a catch read through it alone would
+//! D-255); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
 //! on the same write (D-106). Check 8's four clauses are a verdict each ([`Fold::Overlap`],
 //! [`Fold::RightHalf`], [`Fold::InstallSpan`], [`Fold::CreatedTwice`]), and the right half's is
@@ -219,7 +219,7 @@ impl Held {
     }
 
     /// Whether `other` is the same descriptor, whatever the states of the two are.
-    // D-NNN
+    // D-255
     fn is_but_for_its_state(&self, other: &Self) -> bool {
         self.start == other.start
             && self.end == other.end
@@ -230,7 +230,7 @@ impl Held {
 
 /// The index in the range's own log at which a state other than live began, which the state
 /// names. A range enters none twice at one index.
-// D-NNN
+// D-255
 fn began(state: &RangeState) -> Option<u64> {
     match state {
         RangeState::Merging { begun, .. } => Some(*begun),
@@ -281,14 +281,14 @@ pub struct Descriptors {
     own: Map<(u64, u64), Own>,
     /// The indices of which no replica has traced its apply: where a change can lie whose record a
     /// crash cut.
-    // D-NNN
+    // D-255
     untraced: Untraced,
     /// The statements that wait for a change of state alone: (range, place in `statements`).
-    // D-NNN
+    // D-255
     cut: Set<(u64, usize)>,
     /// The last index at which a replica has shown a range in a state other than live, by the range
     /// and the index at which that state began.
-    // D-NNN
+    // D-255
     shown: Map<(u64, u64), u64>,
     /// How many statements were folded.
     stated: usize,
@@ -306,13 +306,13 @@ struct Statement {
     what: &'static str,
     /// Whether it says the range's state. The record of a replica's creation by an install does
     /// not, and has live in its place.
-    // D-NNN
+    // D-255
     names_state: bool,
 }
 
 impl Statement {
     /// Whether it says what `value` says, as far as it says anything.
-    // D-NNN
+    // D-255
     fn agrees_with(&self, value: &Held) -> bool {
         self.held == *value || (!self.names_state && self.held.is_but_for_its_state(value))
     }
@@ -320,7 +320,7 @@ impl Statement {
 
 /// What a replica last stated of itself: at which applied index, its descriptor, and whether the
 /// record says the state.
-// D-224, D-NNN
+// D-224, D-255
 #[derive(Clone, Debug)]
 struct Own {
     index: u64,
@@ -329,7 +329,7 @@ struct Own {
 }
 
 /// What a replica stated of itself where check 7's map has not come to it.
-// D-NNN
+// D-255
 #[derive(Clone, Debug)]
 struct Ahead {
     own: Own,
@@ -360,7 +360,7 @@ impl Descriptors {
     }
 
     /// Whether an entry at `index` itself left `range` a value.
-    // D-NNN
+    // D-255
     fn changed_at(&self, range: u64, index: u64) -> bool {
         (self.by_range.get(&range)).is_some_and(|values| values.contains_key(&index))
     }
@@ -416,7 +416,7 @@ impl Descriptors {
     /// A begin, a freeze, an abort and an unfreeze change the state alone. A replica that an
     /// install made does not say its state, so it is ahead of the map as long as a change could
     /// lie between the map's value and its first index.
-    // D-NNN
+    // D-255
     fn ahead_of_the_map(&self, node: Option<u64>, range: u64, index: u64) -> Option<Ahead> {
         let own = self.own.get(&(node?, range))?;
         (own.index <= index && !self.has_come_to(range, index, own)).then(|| Ahead {
@@ -426,7 +426,7 @@ impl Descriptors {
     }
 
     /// Whether the map has at `index` what `own` states, or a later change.
-    // D-NNN
+    // D-255
     fn has_come_to(&self, range: u64, index: u64, own: &Own) -> bool {
         let values = self.by_range.get(&range);
         let value = values.and_then(|values| values.range(..=index).next_back());
@@ -443,8 +443,23 @@ impl Descriptors {
         })
     }
 
+    /// Whether the map has at `index` all that `own` states but its state, and check 7 lets that
+    /// wait ([`Descriptors::lacks_a_change_of_state`]). A replica that an install made did not say
+    /// its state: an entry has to be left in which it can have changed.
+    // D-255
+    fn lacks_the_state(&self, range: u64, index: u64, own: &Own) -> bool {
+        let values = self.by_range.get(&range);
+        let value = values.and_then(|values| values.range(..=index).next_back());
+        value.is_some_and(|(at, value)| {
+            !self.has_come_to(range, index, own)
+                && own.held.is_but_for_its_state(value)
+                && (!own.names_state
+                    || self.lacks_a_change_of_state(range, *at, value, own.index, &own.held))
+        })
+    }
+
     /// Whether the map has come to what `ahead` states, at the index that it was stated at.
-    // D-NNN
+    // D-255
     fn has_landed(&self, range: u64, ahead: &Ahead) -> bool {
         let own = &ahead.own;
         if ahead.later && !own.names_state {
@@ -532,7 +547,7 @@ impl Descriptors {
     /// can be missing ([`Descriptors::lacks_a_change_of_state`]). The record of a creation by an
     /// install says no state, so such a statement (`names_state` false) is held to the rest.
     // D-107: check 7's restatement clause.
-    // D-NNN: a change of the state alone.
+    // D-255: a change of the state alone.
     fn state(
         &mut self,
         range: u64,
@@ -564,42 +579,42 @@ impl Descriptors {
         self.judge(range, [place]);
     }
 
-    /// Whether `statement` can be right though the map has `value`, put at `from`, under it: only
-    /// the record of a change of the state is missing. The rest of the two is the same. An index
+    /// Whether a statement of `held` at `index` can be right though the map has `value`, put at
+    /// `from`, under it: only the record of a change of the state is missing. The rest of the two is the same. An index
     /// that no replica has traced the apply of is left for the change, after the value and not
-    /// after the statement: for a begin or a freeze the one that the state names. And no replica
-    /// has shown the value's state at a later index than the statement's.
+    /// after the statement: for a begin or a freeze the one that the state names. Where a replica
+    /// has shown the value's state, the change lies above the last index that shows it.
     ///
     /// Where the value and the statement are in two attempts, two changes are missing, and each
     /// needs an index: a node can crash twice before any other traces the first.
-    // D-NNN
+    // D-255
     fn lacks_a_change_of_state(
         &self,
         range: u64,
         from: u64,
         value: &Held,
-        statement: &Statement,
+        index: u64,
+        held: &Held,
     ) -> bool {
         let left = |from, to| self.untraced.any_within(range, from, to);
         let was = began(&value.state);
         let later = was.and_then(|began| self.shown.get(&(range, began)));
-        let place = match began(&statement.held.state) {
-            None => left(from + 1, statement.index),
+        let from = later.map_or(from, |last| from.max(*last));
+        let place = match began(&held.state) {
+            None => left(from + 1, index),
             Some(began) => {
                 from < began
-                    && began <= statement.index
+                    && began <= index
                     && left(began, began)
                     && (was.is_none() || left(from + 1, began - 1))
             }
         };
-        statement.held.is_but_for_its_state(value)
-            && place
-            && later.is_none_or(|last| *last <= statement.index)
+        held.is_but_for_its_state(value) && place
     }
 
     /// Judges again the statements of `range` that wait for a change of state: another index has
     /// been traced, or another replica has shown a state.
-    // D-NNN
+    // D-255
     fn judge_the_cut(&mut self, range: u64) {
         let waiting = self.cut.range((range, 0)..=(range, usize::MAX));
         let places: Vec<usize> = waiting.map(|(_, place)| *place).collect();
@@ -609,7 +624,7 @@ impl Descriptors {
     }
 
     /// Notes that a replica has shown `range` in `state` at `index`.
-    // D-NNN
+    // D-255
     fn show(&mut self, range: u64, index: u64, state: &RangeState) {
         if let Some(began) = began(state) {
             let last = self.shown.entry((range, began)).or_insert(index);
@@ -679,8 +694,8 @@ impl Descriptors {
                 }
                 continue;
             }
-            // D-NNN
-            if self.lacks_a_change_of_state(range, *from, agreed, statement) {
+            // D-255
+            if self.lacks_a_change_of_state(range, *from, agreed, index, held) {
                 self.cut.insert((range, place));
                 continue;
             }
@@ -727,7 +742,7 @@ impl Descriptors {
                         self.put(*range, *floor_index, held, node, "created");
                     }
                     // An install: a statement at its floor, whose record has no state.
-                    // D-NNN
+                    // D-255
                     _ => self.state(*range, *floor_index, held, node, "installed", false),
                 }
             }
@@ -772,7 +787,7 @@ impl Descriptors {
                 if let Some(node) = node {
                     self.applied.insert((node, *range), *index);
                 }
-                // D-NNN: no change is missing at an index that a replica has traced.
+                // D-255: no change is missing at an index that a replica has traced.
                 if self.untraced.applied(*range, *index) {
                     self.judge_the_cut(*range);
                 }
@@ -1201,7 +1216,7 @@ pub struct Excused {
 // PROPOSED(D-141): the right half's clause under reading R, and the installed voters.
 // D-218: a node owes the right half it has until it removes it, and each closed restatement
 // is asked of every split.
-// D-NNN: or until a merge ends it, also where a crash cut that from the trace.
+// D-255: or until a merge ends it, also where a crash cut that from the trace.
 #[derive(Clone, Debug, Default)]
 pub struct OneOwnerPerKey {
     /// Per node, the span of every initialised replica it holds. No two of one node overlap
@@ -1263,7 +1278,7 @@ pub struct OneOwnerPerKey {
     left: Map<(u64, u64), u64>,
     /// What each replica stated last, by (node, range), kept through its node's crashes.
     // D-211
-    // D-NNN: its span too.
+    // D-255: its span too.
     last: Map<(u64, u64), LastStated>,
     /// The generation each right half was created at.
     // D-211
@@ -1327,7 +1342,7 @@ fn raft_group_of(key: &[u8]) -> Option<u64> {
 }
 
 /// The descriptor that a replica stated last, as far as what a merge leaves is judged by it.
-// D-NNN
+// D-255
 #[derive(Clone, Debug)]
 struct LastStated {
     start: Bytes,
@@ -1389,7 +1404,7 @@ impl Spans {
     }
 
     /// The range whose span holds `key`, and where that span ends. No two of the spans overlap.
-    // D-NNN
+    // D-255
     fn holding(&self, key: &Bytes) -> Option<(u64, &Bytes)> {
         let before = self.live.range(..=(key.clone(), u64::MAX)).next_back();
         let ((_, range), end) = before?;
@@ -1536,7 +1551,7 @@ impl OneOwnerPerKey {
     }
 
     /// `node` states `range` over `start..end` at `generation`.
-    // D-NNN
+    // D-255
     fn states(&mut self, node: u64, range: u64, (start, end): (&Bytes, &Bytes), generation: u64) {
         let unrisen = self.last.get(&(node, range)).is_some_and(|last| {
             if *start < last.start || last.end < *end {
@@ -1565,7 +1580,7 @@ impl OneOwnerPerKey {
     /// the replica's: the range has ended by then, and what the install brings may end before the
     /// replica did (D-208, point 6). So behind an install whose records the crash cut, the range
     /// that holds the first key is enough.
-    // D-NNN
+    // D-255
     fn taken_in(&self, node: u64, range: u64) -> bool {
         let Some(gone) = self.last.get(&(node, range)) else {
             return false;
@@ -1593,7 +1608,7 @@ impl OneOwnerPerKey {
 
     /// The node's start closes without some of the replicas that it owes. Those that a merge took
     /// (`taken_in`) it owes no more.
-    // D-NNN
+    // D-255
     fn starts_merged(&mut self, node: u64) {
         let absent = self.absent.range((node, 0)..=(node, u64::MAX));
         let taken: Vec<u64> = absent
@@ -2276,7 +2291,7 @@ impl OneOwnerPerKey {
 }
 
 /// How check 12's words begin.
-// D-NNN
+// D-255
 const FREEZE_ENDS: &str = "freeze ends:";
 
 /// How the folds that wait for a change end their words at a run's end.
@@ -2291,8 +2306,9 @@ const UNTRACED: &str = "judged where the run ends, for no apply had traced the c
 /// to agree with the statement, and waits. It is judged against the map once the map has a
 /// value of the statement's generation there, and again at each later value of the range. If none
 /// lands, it is a violation at the run's end where it was one at once
-/// ([`ServingWithinSpan::ended`]). So a statement defers a verdict and never gives one, as in
-/// check 16 (D-192).
+/// ([`ServingWithinSpan::ended`]). So a statement of a generation defers a verdict and never gives
+/// one, as in check 16 (D-192). A run may end while the map lacks a change of the state alone. The
+/// key's use then stands by the statement, which has been asked already (D-255).
 // D-224: what a replica serves by a descriptor that only it has stated.
 #[derive(Clone, Debug, Default)]
 pub struct ServingWithinSpan {
@@ -2359,7 +2375,7 @@ impl Served {
                      there ({held:?}) does not serve (SHARD.md §3, at apply)"
                 ))
             }
-            // D-NNN: a frozen range refuses a key of its span as frozen.
+            // D-255: a frozen range refuses a key of its span as frozen.
             (How::Applied(index, ApplyEffect::OutOfSpan), Some(held))
                 if held.contains(&encoded) =>
             {
@@ -2374,7 +2390,7 @@ impl Served {
                      descriptor in force there ({held:?}) {has}"
                 ))
             }
-            // D-NNN
+            // D-255
             (How::Applied(index, ApplyEffect::Frozen), Some(held)) if !held.state.is_subsumed() => {
                 Some(format!(
                     "serving within span: server {server} refused index {index} of \
@@ -2395,7 +2411,7 @@ impl Served {
 
     /// What is wrong with it by what its replica stated. The record of a creation by an install
     /// does not say whether the range was frozen, so it says nothing against a refusal for that.
-    // D-NNN
+    // D-255
     fn fault_by(&self, own: &Own) -> Option<String> {
         let as_frozen = matches!(self.how, How::Applied(_, ApplyEffect::Frozen));
         if as_frozen && !own.names_state {
@@ -2404,8 +2420,15 @@ impl Served {
         self.fault(Some(&own.held))
     }
 
+    /// Whether the map lacks nothing but a change of the state of what its replica stated. The map
+    /// is read where the key was used: a change traced above the statement is in force there.
+    // D-255
+    fn lacks_the_state(&self, ahead: &Ahead, descriptors: &Descriptors) -> bool {
+        descriptors.lacks_the_state(self.range, self.after(), &ahead.own)
+    }
+
     /// Whether it would be right in another state of `held`, where `held` makes it wrong.
-    // D-NNN
+    // D-255
     fn is_right_in_another_state(&self, held: Option<&Held>) -> bool {
         held.is_some_and(|held| match self.how {
             How::Applied(_, ApplyEffect::Frozen) => true,
@@ -2462,7 +2485,7 @@ impl ServingWithinSpan {
         let node = record.node.map(|node| u64::from(node.get()));
         let held = served.held(descriptors);
         let by_map = served.fault(held);
-        // D-NNN: a replica that an install made does not say its state. It has a deed wait only
+        // D-255: a replica that an install made does not say its state. It has a deed wait only
         // where the state alone is wrong with it.
         let states = |ahead: &Ahead| ahead.later || ahead.own.names_state;
         let ahead =
@@ -2497,20 +2520,33 @@ impl ServingWithinSpan {
 
     /// Check 9's verdict on a whole run: [`ServingWithinSpan::verdict`], and then what still
     /// waits. It is a violation where the map made it one when it began to wait, and where the
-    /// map as it stands does. A statement that nothing confirmed excuses nothing, whatever else
-    /// landed since. Never asked of a prefix (D-192).
+    /// map as it stands does. A statement of a generation that nothing confirmed excuses nothing,
+    /// whatever else landed since. Never asked of a prefix (D-192).
+    ///
+    /// What waits only for a cut change of the state stands by what its replica had stated: it was
+    /// a violation at once where the two disagreed. A correct run can end so, where every replica
+    /// that applied the change was cut ([`Checker::cut_states`]).
     ///
     /// # Errors
     ///
     /// The violation, in words naming it.
-    // D-224
+    // D-224, D-255
     pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
         self.verdict()?;
         (self.waiting.iter())
+            .filter(|(ahead, served, _)| !served.lacks_the_state(ahead, descriptors))
             .find_map(|(_, served, at_once)| {
                 (at_once.clone()).or_else(|| served.fault(served.held(descriptors)))
             })
             .map_or(Ok(()), |fault| Err(format!("{fault}; {UNTRACED}")))
+    }
+
+    /// How many uses of a key wait for nothing but a change of the state that no replica has traced.
+    // D-255
+    fn above_a_cut_state(&self, descriptors: &Descriptors) -> usize {
+        (self.waiting.iter())
+            .filter(|(ahead, served, _)| served.lacks_the_state(ahead, descriptors))
+            .count()
     }
 
     /// The first violation, if one was folded.
@@ -2911,7 +2947,7 @@ impl IdsUnique {
 // D-100
 // D-106: check 18's configuration history keyed on the configuration in force.
 // D-224: a change that waits for the one before it.
-// D-NNN: a merge, a change of the state alone, and the wait for one.
+// D-255: a merge, a change of the state alone, and the wait for one.
 #[derive(Clone, Debug, Default)]
 pub struct SplitLineage {
     /// The configurations of each range, which check 8's clause on a node that is no voter
@@ -2938,13 +2974,13 @@ pub struct SplitLineage {
     /// carries the split entry's term: (parent, index) to the right half.
     pending: Map<(u64, u64), u64>,
     /// The first `RangeMerged` of each (left range, index).
-    // D-NNN
+    // D-255
     merges: Map<(u64, u64), Merged>,
     /// Those of them whose first `RaftApply` is still to come.
-    // D-NNN
+    // D-255
     merging: Set<(u64, u64)>,
     /// The entries that left their range a value and have been traced as applied: (range, index).
-    // D-NNN
+    // D-255
     changed: Set<(u64, u64)>,
     /// The right halves' creations seen: right to (parent, floor index, floor term).
     creations: Map<u64, (Option<u64>, u64, u64)>,
@@ -2964,10 +3000,10 @@ struct Change {
     range: u64,
     index: u64,
     /// What the replica had stated of itself below `index`, where the map had not come to it.
-    // D-224, D-NNN
+    // D-224, D-255
     stated: Option<Ahead>,
     /// The same of a split whose replica an install made: it had not said the state.
-    // D-NNN
+    // D-255
     installed: Option<Own>,
     what: ChangeOf,
     /// The violation that it was by the trace when it began to wait.
@@ -2982,7 +3018,7 @@ impl Change {
     /// such a replica can have missed no change of the state that these two start from, and they
     /// are judged at once. Whether the split was right to take the range is asked again
     /// ([`SplitLineage::judge_known`]).
-    // D-NNN
+    // D-255
     fn of(
         node: Option<u64>,
         range: u64,
@@ -3012,7 +3048,7 @@ impl Change {
     /// `descriptors` with the value that the change started from: the one that its replica had
     /// stated, `own`. An installed replica did not say the state. So it had one that the change
     /// can start from.
-    // D-NNN
+    // D-255
     fn started_from(&self, own: &Own, descriptors: &Descriptors) -> Descriptors {
         let mut held = own.held.clone();
         let is_live = |value: &Held| value.state == RangeState::Live;
@@ -3035,7 +3071,7 @@ impl Change {
     }
 
     /// Whether it is judged by the values of `range`.
-    // D-NNN
+    // D-255
     fn reads(&self, range: u64) -> bool {
         let right = match &self.what {
             ChangeOf::Merge(merged) => Some(merged.right),
@@ -3056,19 +3092,19 @@ enum ChangeOf {
     Configuration(Candidate),
     /// The state that a split found its range in, where nobody had told of it when the rest of the
     /// split was judged.
-    // D-NNN
+    // D-255
     SplitFrom,
-    // D-NNN
+    // D-255
     Merge(Merged),
     /// Any other entry that leaves the range a new value: a begin, a freeze, an abort or an
     /// unfreeze.
-    // D-NNN
+    // D-255
     State,
 }
 
 /// What a `RangeMerged` says of the entry, the same on every replica: the range that the left one
 /// takes in, the index of the attempt's begin, and the index and the generation of the freeze.
-// D-NNN
+// D-255
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Merged {
     right: u64,
@@ -3079,7 +3115,7 @@ struct Merged {
 
 impl Merged {
     /// The state of the left range that the merge ends.
-    // D-NNN
+    // D-255
     fn attempt(&self) -> RangeState {
         RangeState::Merging {
             right: self.right,
@@ -3141,7 +3177,7 @@ impl SplitLineage {
     /// state that a split found, where an install made its replica: a begin or a freeze that no
     /// replica has traced can lie between the map's value and the install. So a split that passes
     /// waits for these entries, and its state is asked again.
-    // D-NNN
+    // D-255
     fn judge_known(&mut self, mut change: Change, descriptors: &Descriptors) {
         self.judge(&change, descriptors);
         let range = change.range;
@@ -3173,7 +3209,7 @@ impl SplitLineage {
 
     /// Whether the trace says what `change` starts from: the map has caught up with what its
     /// replica had stated, and the rest is known.
-    // D-224, D-NNN
+    // D-224, D-255
     fn known_below(&self, change: &Change, descriptors: &Descriptors) -> bool {
         let landed = |ahead: &Ahead| descriptors.has_landed(change.range, ahead);
         change.stated.as_ref().is_none_or(landed) && self.rest_is_known(change, descriptors)
@@ -3182,7 +3218,7 @@ impl SplitLineage {
     /// Whether the latest configuration below `change` has been applied somewhere. For a merge the
     /// map also has the right range at the generation that the merge found it at. The state that a
     /// split found has nothing to do with either.
-    // D-224, D-NNN
+    // D-224, D-255
     fn rest_is_known(&self, change: &Change, descriptors: &Descriptors) -> bool {
         if let ChangeOf::Merge(of) = &change.what
             && !descriptors.reaches(of.right, of.right_index, of.right_generation)
@@ -3195,7 +3231,7 @@ impl SplitLineage {
 
     /// What the replica of a waiting `change` had stated, where the change waits for that alone and
     /// the map lacks nothing of it but the state.
-    // D-NNN
+    // D-255
     fn lacks_a_state<'a>(&self, change: &'a Change, descriptors: &Descriptors) -> Option<&'a Own> {
         let own = &change.stated.as_ref()?.own;
         let has_the_rest = descriptors.reaches(change.range, own.index, own.held.generation);
@@ -3203,7 +3239,7 @@ impl SplitLineage {
     }
 
     /// How many changes wait for nothing but a change of the state that no replica has traced.
-    // D-NNN
+    // D-255
     fn above_a_cut_state(&self, descriptors: &Descriptors) -> usize {
         let above = |change: &&Change| self.lacks_a_state(change, descriptors).is_some();
         self.waiting.iter().filter(above).count()
@@ -3359,7 +3395,7 @@ impl SplitLineage {
                 self.splits.insert((*range, *index), (*right, key.clone()));
                 self.pending.insert((*range, *index), *right);
             }
-            // D-NNN
+            // D-255
             TraceEvent::RangeMerged {
                 range,
                 right,
@@ -3395,7 +3431,7 @@ impl SplitLineage {
                 ..
             } => {
                 let (range, index) = (*range, *index);
-                // D-NNN: a value that the entry left, at the first apply of it.
+                // D-255: a value that the entry left, at the first apply of it.
                 let is_new =
                     descriptors.changed_at(range, index) && self.changed.insert((range, index));
                 let is_configuration = configuration.is_some();
@@ -3406,7 +3442,7 @@ impl SplitLineage {
                 }
                 self.landed(range, descriptors);
                 let Some(right) = self.pending.remove(&(range, index)) else {
-                    // D-NNN
+                    // D-255
                     let what = if self.merging.remove(&(range, index)) {
                         (self.merges.get(&(range, index)).copied()).map(ChangeOf::Merge)
                     } else {
@@ -3449,7 +3485,7 @@ impl SplitLineage {
     }
 
     /// Whether the split of `range` at `index` found it live. The descriptor before it says so.
-    // D-NNN
+    // D-255
     fn split_a_live_range(&mut self, range: u64, index: u64, descriptors: &Descriptors) -> bool {
         let found = descriptors.before(range, index).map(|before| &before.state);
         let Some(state) = found.filter(|state| **state != RangeState::Live) else {
@@ -3553,7 +3589,7 @@ impl SplitLineage {
     /// What a merge leaves: the left range over both spans, live, one generation above the higher
     /// of the two, with its own voters. The attempt that the merge ends is the one that the left
     /// range was in (SHARD.md §8, check 18).
-    // D-NNN
+    // D-255
     fn check_merge(&mut self, left: u64, index: u64, merged: &Merged, descriptors: &Descriptors) {
         let (right, freeze) = (merged.right, merged.right_index);
         let attempt = merged.attempt();
@@ -3591,7 +3627,7 @@ impl SplitLineage {
 
     /// Any other change of a range's value: only the state moves, from live to merging or frozen
     /// by this entry, or back to live (SHARD.md §8, check 18).
-    // D-NNN
+    // D-255
     fn check_state(&mut self, range: u64, index: u64, descriptors: &Descriptors) {
         let before = descriptors.before(range, index);
         let at = descriptors.at(range, index);
@@ -3669,7 +3705,7 @@ impl SplitLineage {
     /// # Errors
     ///
     /// The violation, in words naming it.
-    // D-224, D-NNN
+    // D-224, D-255
     pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
         self.verdict()?;
         if self.waiting.is_empty() && self.early.is_empty() {
@@ -4711,10 +4747,10 @@ pub enum Fold {
     // D-234
     MoveBound,
     /// Check 12: a freeze ends by its merge, or by an unfreeze after its attempt's abort.
-    // D-244, D-NNN
+    // D-244, D-255
     FreezeEnds,
     /// Check 22's clause that no change of voters is accepted on a merging or frozen range.
-    // D-244, D-NNN
+    // D-244, D-255
     ChangeWhileMerging,
     /// Check 24: an install puts down what its take held. It is asked at a run's end
     /// ([`Checker::ended`]) and not by [`Checker::verdict`], so it stops no run.
@@ -4765,7 +4801,7 @@ impl Fold {
     /// clause at two spans of one node, check 18's split clause at a right half written
     /// short — the verdict names the other, and check 19 is named only where none of them
     /// sees anything (PROPOSED D-140). Check 12 and check 22's clause on a merge are last, so
-    /// that a run which another fold names keeps its words (D-NNN).
+    /// that a run which another fold names keeps its words (D-255).
     // D-107
     // D-116: the created-twice clause.
     // D-228: the clause on a non-voter, last of check 8's.
@@ -4916,7 +4952,7 @@ pub struct Checker {
     factor: Option<factor::ReplicationFactor>,
     // D-234
     moves: moves::MoveBound,
-    // D-244, D-NNN
+    // D-244, D-255
     merges: merge::Merges,
     readd: ReaddWindow,
     // D-223
@@ -4993,7 +5029,7 @@ impl Checker {
 
     /// The freezes and what ended them. A run asks from this how long a range stayed frozen
     /// ([`merge::Merges::bound_verdict`]), for only the caller knows the bound.
-    // D-244, D-NNN
+    // D-244, D-255
     #[must_use]
     pub const fn merges(&self) -> &merge::Merges {
         &self.merges
@@ -5092,7 +5128,7 @@ impl Checker {
     /// The first violation, in [`Fold::VERDICT`]'s order: 7, 9, 10, 16, 17, 18, 20, then
     /// check 8's overlap clause, its install, created-twice and non-voter's clauses, so that
     /// earlier violations keep their order, followed by checks 22, 14, 15, 21 and 23, the bound on a move, check 19, check 12 and check 22's
-    /// clause on a merge, for the same reason (PROPOSED D-140, D-NNN). This is what stops a run, and it names one fold where several may
+    /// clause on a merge, for the same reason (PROPOSED D-140, D-255). This is what stops a run, and it names one fold where several may
     /// be in violation: read [`Checker::verdict_of`] for what each fold found. Check 8's
     /// right half's clause is folded and **not** in it (D-107): it is read apart
     /// ([`Fold::RightHalf`]), and asserted under the owner's reading R by the node sweep
@@ -5133,14 +5169,16 @@ impl Checker {
         ]
     }
 
-    /// How many statements of a replica (check 7) and changes of a range (check 18) wait for a
-    /// change of the range's state that no replica has traced, or for the entries in which one can
-    /// lie. A run may end with some, for a crash can have cut the trace of every replica that
+    /// How many statements of a replica (check 7), uses of a key (check 9) and changes of a range
+    /// (check 18) wait for a change of the range's state that no replica has traced, or for the
+    /// entries in which one can lie. A run may end with some, for a crash can have cut the trace of every replica that
     /// applied the change. So a run that is to end quietly asks that there are none.
-    // D-NNN
+    // D-255
     #[must_use]
     pub fn cut_states(&self) -> usize {
-        self.descriptors.cut.len() + self.lineage.above_a_cut_state(&self.descriptors)
+        self.descriptors.cut.len()
+            + self.serving.above_a_cut_state(&self.descriptors)
+            + self.lineage.above_a_cut_state(&self.descriptors)
     }
 
     /// The verdict of a whole run: [`Checker::verdict`], then what checks 9 and 10 still have

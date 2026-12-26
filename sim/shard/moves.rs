@@ -1470,11 +1470,17 @@ mod tests {
     // D-239
     #[test]
     fn a_new_voter_without_a_catch_up_round_fails_the_run() {
-        let mut report = crate::shard::run(0);
-        let judged = report
-            .check_counting()
-            .expect("the run is correct as it is");
-        assert!(judged.voters > 0 && judged.answers > 0, "{judged}");
+        let judged = |report: &Report| {
+            let judged = report.check_counting();
+            judged.expect("the run is correct as it is")
+        };
+        let mut runs = (0..20).map(crate::shard::run);
+        let mut report = runs
+            .find(|report| {
+                let judged = judged(report);
+                judged.voters > 0 && judged.answers > 0
+            })
+            .expect("one of twenty seeds counts a new voter by its answers");
         let done = |record: &TraceRecord| {
             let event = &record.event;
             matches!(event, TraceEvent::RaftLearnerRound { caught_up, .. } if *caught_up)

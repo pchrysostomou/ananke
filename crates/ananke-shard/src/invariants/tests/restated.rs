@@ -609,7 +609,7 @@ fn each_end_is_asked_of_a_whole_run() {
         applied(3, 2, 4, b"x", ApplyEffect::Applied),
     ]);
     // The parent gives up `[m, z)`, and only node 3's statement holds it. Check 18 names the entry
-    // at once, for it is no split (D-NNN). Check 19 names the gap where the run ends.
+    // at once, for it is no split (D-255). Check 19 names the gap where the run ends.
     let mut gap = started(b"m", 2);
     gap.extend(split_traced().into_iter().filter(|record| {
         !matches!(

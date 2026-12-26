@@ -136,6 +136,12 @@ pub fn node_key(id: ServerId) -> Bytes {
     key(SYSTEM_TENANT, ROOT_TABLE, &name)
 }
 
+/// The node whose record a key of [`node_span`] holds.
+pub(crate) fn node_of(key: &[u8]) -> Option<ServerId> {
+    let id = key.len().checked_sub(8).map(|at| &key[at..])?;
+    Some(ServerId(u64::from_be_bytes(id.try_into().ok()?)))
+}
+
 /// The root keys occupied by node records, ordered by server id.
 pub(crate) fn node_span() -> Range<Bytes> {
     key(SYSTEM_TENANT, ROOT_TABLE, b"node/")..key(SYSTEM_TENANT, ROOT_TABLE, b"node0")

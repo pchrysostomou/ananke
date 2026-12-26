@@ -69,7 +69,7 @@
 //! merging L that still needs it, (d), (e) and (f) pass. And they do not ask whether the installed
 //! range is the one that holds R's first key. R has ended all the same, and check 8 has the spans.
 // D-166
-// D-NNN: (c), past the record that has to stand before it, and (d) to (f).
+// D-255: (c), past the record that has to stand before it, and (d) to (f).
 
 use std::ops::Bound::{Excluded, Included};
 
@@ -90,7 +90,7 @@ const READS_OF_A_RUN: u64 = 1 << 32;
 
 /// The generation of a mark that lets no state of its range in: the range has ended
 /// ([`RemovalKept::excluded_at`]).
-// D-NNN
+// D-255
 pub(super) const NEVER: u64 = u64::MAX;
 
 /// Whom a replica's records name as its range's voters.
@@ -113,7 +113,7 @@ impl Names {
 }
 
 /// What a node's `RangeMerged` says of the replica that it takes.
-// D-NNN
+// D-255
 #[derive(Clone, Copy, Debug)]
 struct Taken {
     right: u64,
@@ -128,7 +128,7 @@ struct Taken {
 }
 
 /// What a node has shown last of a replica that it had data in.
-// D-NNN
+// D-255
 #[derive(Clone, Debug)]
 struct Shown {
     generation: u64,
@@ -155,17 +155,17 @@ pub(super) struct RemovalEvidence {
     /// The merge that is each node's last record, where it is one.
     merged_right: Map<u64, Taken>,
     /// What each node has shown last of each of its replicas.
-    // D-NNN
+    // D-255
     held: Map<Replica, Shown>,
-    // D-NNN
+    // D-255
     ended: Ended,
     /// The answers that a round confirmed and that leave the asker out: the asker and the number
     /// of its read, and the range and the generation that it was answered.
-    // D-NNN
+    // D-255
     told: Set<(u64, u64, u64, u64)>,
     /// The ranges whose Raft keys the last switch of each node's engine names, where it was an
     /// install.
-    // D-NNN
+    // D-255
     installed: Map<u64, Set<u64>>,
     violation: Option<String>,
 }
@@ -252,7 +252,7 @@ impl RemovalEvidence {
                 if let Some(node) = node {
                     let replica = (node, *range);
                     self.names.insert(replica, Names::of(voters));
-                    // D-NNN
+                    // D-255
                     let shown = Shown {
                         generation: *generation,
                         applied: *floor_index,
@@ -298,7 +298,7 @@ impl RemovalEvidence {
                     self.violation = self.violation.take().or(fault);
                 }
             }
-            // D-NNN
+            // D-255
             TraceEvent::RaftRefused { .. } => {
                 if let Some(node) = node {
                     let of_the_node = (node, 0)..=(node, u64::MAX);
@@ -307,7 +307,7 @@ impl RemovalEvidence {
                     }
                 }
             }
-            // D-NNN
+            // D-255
             TraceEvent::SpanInstalled {
                 spans,
                 added,
@@ -331,7 +331,7 @@ impl RemovalEvidence {
                 voters,
                 ..
             } => {
-                // D-NNN
+                // D-255
                 if let Some(at) = generation
                     && !lease
                     && !voters.contains(asker)
@@ -477,7 +477,7 @@ impl RemovalEvidence {
 
     /// Clause (c), of the removal at `generation` by the merge `taken`, on `node`, of a replica
     /// whose range the node had stated in `state` last: how it is not what the freeze left.
-    // D-NNN
+    // D-255
     fn as_the_freeze_left(
         node: u64,
         generation: u64,
@@ -507,7 +507,7 @@ impl RemovalEvidence {
     /// What speaks against letting `node`'s replica `own` go, a range at a generation, because the
     /// range has ended. `held` is what the node had shown of it, and `spared` says of a range that
     /// the replica of it needs nothing any more.
-    // D-NNN
+    // D-255
     fn against(
         &self,
         node: u64,
@@ -536,7 +536,7 @@ impl RemovalEvidence {
     }
 
     /// Clause (d), of the removal of `replica` at `generation` by an install of another range.
-    // D-NNN
+    // D-255
     fn as_replaced(
         &self,
         replica: Replica,
@@ -559,7 +559,7 @@ impl RemovalEvidence {
 
     /// Clause (e), of the removal of `replica` at `generation` on the word of another range, of
     /// which the node says that it keeps `kept`.
-    // D-NNN
+    // D-255
     fn as_ended(
         &self,
         replica: Replica,
@@ -595,7 +595,7 @@ impl RemovalEvidence {
 
     /// Clause (f): `node` closes a start with replicas of `ranges` and the marks `departed`.
     /// What it does not state is gone.
-    // D-NNN
+    // D-255
     fn closes(&mut self, node: u64, ranges: &[u64], departed: &[(u64, u64)]) -> Option<String> {
         let stated: Set<u64> = ranges.iter().copied().collect();
         let mut unstated = Vec::new();

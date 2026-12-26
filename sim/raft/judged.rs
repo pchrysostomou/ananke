@@ -259,7 +259,7 @@ impl Report {
                     }
                 }
                 (TraceEvent::RangeRemoved { range, cause, .. }, Some(server)) => {
-                    // D-NNN: a collector holds the core whichever proof it goes by.
+                    // D-255: a collector holds the core whichever proof it goes by.
                     if !held.remove(&(*range, server))
                         && matches!(
                             cause,

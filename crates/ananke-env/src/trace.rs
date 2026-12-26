@@ -1436,9 +1436,10 @@ pub enum TraceEvent {
         // PROPOSED(D-137): the run stated at the node's start.
         run: u64,
         /// Every range that the node has left, sorted, with the generation at which it was told
-        /// that it is out: the marks that the start read back (SHARD.md §7). No replica of the range is made on the node from a state below that. The
-        /// deletion that a mark was written for may not have happened, and the node may hold
-        /// the range again since. Then it is in `ranges` too. A range that has ended has its
+        /// that it is out: the marks that the start read back (SHARD.md §7). No replica of the
+        /// range is made on the node from a state below that. The deletion that a mark was
+        /// written for may not have happened, and the node may hold the range again since. Then
+        /// it is in `ranges` too. A range that has ended has its
         /// mark at `u64::MAX`, which stands for *never* ([`RemovalKept::excluded_at`]).
         // D-211
         departed: Vec<(u64, u64)>,
@@ -1693,6 +1694,29 @@ pub enum TraceEvent {
         to: u64,
         /// Which of the three this record is.
         phase: RebalancePhase,
+    },
+    /// A node's rebalancer took or lost its office, which is the lead of range 0 (SHARD.md §7,
+    /// Q29). The rebalancer traces it when it learns of it. So a node that has lost range 0 and
+    /// has not heard of the later term yet has traced no end.
+    // D-256
+    RebalancerOffice {
+        /// The term in which the node leads range 0, or led it.
+        term: u64,
+        /// Whether the office began here. `false` is its end.
+        began: bool,
+    },
+    /// The rebalancer decided on a hand-over and asks the range's leader for it (SHARD.md §7,
+    /// Q42). It says nothing of whether the leader hands over.
+    // D-256
+    LeaderTransferDecided {
+        /// The range.
+        range: u64,
+        /// The node that leads it.
+        from: u64,
+        /// The voter that is to lead it.
+        to: u64,
+        /// The term of range 0 in which the one who decided leads.
+        term: u64,
     },
     /// A replica of range 0 applied an operator's `AddNode` (SHARD.md §8).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
@@ -2087,11 +2111,11 @@ pub enum RangeRemovedCause {
     Collected,
     /// The range was merged away, and a snapshot of the range that took it in, or of an heir of
     /// that one, has replaced the replica (SHARD.md §6, the two exceptions to the overlap rule).
-    // D-NNN: no node writes it before a server merges.
+    // D-255: no node writes it before a server merges.
     Replaced,
     /// The range was merged away, and the node has collected its replica on the word of the range
     /// that holds its first key now (SHARD.md §6, the second proof of D-208).
-    // D-NNN: no node writes it before a server merges.
+    // D-255: no node writes it before a server merges.
     Ended,
 }
 
@@ -2119,7 +2143,7 @@ pub struct RemovalKept {
     /// The generation of the descriptor in that answer. The node makes no replica of the range
     /// from a state below it. It is `u64::MAX`, which stands for *never*, where the range has
     /// ended. A generation grows by one at a time and does not come there.
-    // D-NNN: never.
+    // D-255: never.
     pub excluded_at: u64,
     /// The last term that the replica stood in. The next one starts in no lower term.
     pub term: u64,

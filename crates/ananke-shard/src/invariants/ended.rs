@@ -10,7 +10,7 @@
 //! applied the merge, and has traced it or has stated what it left at a start. The node that
 //! applies the merge itself traces it before the removal. Where a crash cuts both, it states the
 //! range that has grown before it closes its start.
-// D-NNN
+// D-255
 
 use ananke_raft::steps::Map;
 use bytes::Bytes;

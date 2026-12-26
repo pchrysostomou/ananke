@@ -173,6 +173,7 @@ pub(super) async fn server_over(
         applied: applier.applied.clone(),
         placeholders: Arc::default(),
         on_a_reseed: false,
+        office: None,
         switching: applier.switching.clone(),
         votes: None,
     };
@@ -2068,6 +2069,7 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
         refill_at: 2,
         node: NodeVariants::correct(),
         range_variants: RangeVariants::correct(),
+        rebalance: None,
     };
     let mut sim_config = SimConfig::new(7);
     sim_config.fs.latency_min = Duration::from_millis(1);
@@ -2183,6 +2185,7 @@ fn the_first_collection_read_of_a_start_carries_the_number_after_its_run() {
                 refill_at: 2,
                 node: NodeVariants::correct(),
                 range_variants: RangeVariants::correct(),
+                rebalance: None,
             };
             run(env, config).await.expect("the node runs");
         });

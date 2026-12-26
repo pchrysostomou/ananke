@@ -618,14 +618,14 @@ fn a_record_of_a_move_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at
 }
 
 /// The same of a run in which every other range begins merges with the next one and gives them up.
-// D-NNN
+// D-255
 #[test]
 fn a_record_of_a_merge_given_up_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
     the_range_checks_cost_the_same(legal::Run::attempts);
 }
 
 /// The same of that run with a merge of each two ranges.
-// D-NNN
+// D-255
 #[test]
 fn a_record_of_a_merge_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
     the_range_checks_cost_the_same(legal::Run::merges);
@@ -633,7 +633,7 @@ fn a_record_of_a_merge_costs_the_range_checks_the_same_at_a_thousand_ranges_as_a
 
 /// The same of the folds of a merge alone, where no other check hides what they cost, and each
 /// freeze of that run has its end.
-// D-NNN
+// D-255
 #[test]
 fn a_record_of_a_merge_costs_its_folds_the_same_at_a_thousand_ranges_as_at_ten() {
     let mut now = Vec::new();
