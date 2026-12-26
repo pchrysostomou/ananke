@@ -342,8 +342,8 @@ impl Pair {
 /// Who proposed the `Unfreeze` that ended a freeze.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Freer {
-    /// A coordinator of the attempt, which asked the leader of the frozen range.
-    Coordinator,
+    /// The coordinator of the attempt on this node, which asked the leader of the frozen range.
+    Coordinator(u64),
     /// The frozen range's leader by itself: it found out that the attempt had been given up.
     OwnLeader,
     /// The driver of the run.
@@ -448,10 +448,13 @@ impl Report {
         }
         let who = |index: u64| {
             let client = proposed[&(index, applied[&index])];
-            let is = |of: fn(ServerId) -> u64| (1..=NODES).any(|node| of(ServerId(node)) == client);
-            if is(merge_client) {
-                Freer::Coordinator
-            } else if is(merge_tick_client) {
+            let on = |of: fn(ServerId) -> u64| {
+                let mut nodes = 1..=NODES;
+                nodes.find(|node| of(ServerId(*node)) == client)
+            };
+            if let Some(node) = on(merge_client) {
+                Freer::Coordinator(node)
+            } else if on(merge_tick_client).is_some() {
                 Freer::OwnLeader
             } else {
                 Freer::Driver
@@ -461,6 +464,21 @@ impl Report {
             .into_iter()
             .map(|(subsumed, index)| (subsumed, who(index)))
             .collect()
+    }
+
+    /// For how long [`RIGHT`] had had its leader at `at`: `None` if that is `lost`, which is cut off.
+    #[must_use]
+    pub fn led_for(&self, at: Instant, lost: u64) -> Option<Duration> {
+        let mut before = self.records.iter().rev().filter(|record| record.at <= at);
+        let (leader, since) = before.find_map(|record| match record.event {
+            TraceEvent::RaftLeader {
+                server,
+                range: RIGHT,
+                ..
+            } => Some((server, record.at)),
+            _ => None,
+        })?;
+        (leader != lost).then(|| at.duration_since(since))
     }
 
     /// The part of the run in which a freeze is timed: all of it. A node that is cut off in it counts

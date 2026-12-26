@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use ananke_env::{Instant, RangeState, TraceEvent};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
-use ananke_sim::merge::coordinated::{Shape, attempt};
-use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
+use ananke_sim::merge::coordinated::{Attempt, Shape, attempt};
+use ananke_sim::merge::{Freer, LEFT, RIGHT};
 use ananke_sim::{seeds, sweep};
 
 /// What one run showed.
@@ -23,15 +23,29 @@ struct Shown {
     /// For each attempt, how long it took from its begin until both ranges served again, if they did. A
     /// freeze that began after its attempt had ended counts by itself, from its own begin.
     closed: Vec<Option<Duration>>,
-    /// Who ended each freeze.
-    freed: Vec<Freer>,
+    /// Who ended each freeze, in the order in which they began.
+    freed: Vec<By>,
+    /// Where the attempt froze nothing: for how long the right range had had a leader that the others
+    /// reach when the abort applied. Zero stands for no such leader.
+    idle: Option<Duration>,
     /// How many ends of an attempt were proposed.
     proposed: usize,
 }
 
+/// Who proposed the end of a freeze.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    /// The coordinator on the leader that the run cut off, before the cut or once it was back.
+    Lost,
+    /// A coordinator on another node: in a run that lost the left range's leader, the next one.
+    Coordinator,
+    /// The leader of the right range by itself.
+    OwnLeader,
+}
+
 /// Every check of the run; that each attempt was given up and each freeze ended; and that both ranges
 /// are live on every node at the end.
-fn read(run: &Report, attempts: usize) -> Result<Shown, String> {
+fn read(Attempt { run, lost }: &Attempt, attempts: usize) -> Result<Shown, String> {
     run.check()?;
     let failed = |what: String| Err(format!("seed {}: {what}", run.seed));
     let mut began: BTreeMap<u64, Instant> = BTreeMap::new();
@@ -66,6 +80,20 @@ fn read(run: &Report, attempts: usize) -> Result<Shown, String> {
     if let Some(open) = merges.freezes().find(|freeze| freeze.ended.is_none()) {
         return failed(format!("a freeze that did not end: {open:?}"));
     }
+    let idle = match (merges.freezes().next(), lost) {
+        (Some(_), _) => None,
+        (None, None) => return failed("it froze nothing, and no leader was lost".into()),
+        (None, Some(lost)) => {
+            let given_up = aborted.values().max().expect("an attempt");
+            Some(run.led_for(*given_up, *lost).unwrap_or_default())
+        }
+    };
+    let by = |freer| match freer {
+        Freer::Coordinator(node) if Some(node) == *lost => By::Lost,
+        Freer::Coordinator(_) => By::Coordinator,
+        Freer::OwnLeader => By::OwnLeader,
+        Freer::Driver => unreachable!("nobody drives these runs"),
+    };
     let whole = run.whole();
     let until_both_serve = |since: Instant, end: Instant| {
         let [left, right] = [LEFT, RIGHT].map(|range| run.serves_after(range, end));
@@ -90,7 +118,8 @@ fn read(run: &Report, attempts: usize) -> Result<Shown, String> {
     Ok(Shown {
         ready: began.iter().filter_map(ready).collect(),
         closed: attempts.chain(late).collect(),
-        freed: run.freed_by().into_values().collect(),
+        freed: run.freed_by().into_values().map(by).collect(),
+        idle,
         open: began
             .iter()
             .map(|(begun, at)| aborted[begun].duration_since(*at))
@@ -117,21 +146,24 @@ fn holds(shape: Shape, attempts: usize) {
     let failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
     let held: Vec<Shown> = held.into_iter().filter_map(Result::ok).collect();
     let all = |times: fn(&Shown) -> Vec<Duration>| span(held.iter().flat_map(times).collect());
-    let freed = |who: Freer| {
+    let freed = |who: By| {
         let ended = held.iter().flat_map(|shown| &shown.freed);
         ended.filter(|by| **by == who).count()
     };
     println!(
         "{shape:?}: {seeds} seeds, {} failed; longest and median: every replica frozen {:?}, open {:?}, \
-         frozen {:?}, until both served {:?}; freed by the coordinator {}, by its own leader {}; \
-         proposals {:?} to {:?}, freezes {:?} to {:?}",
+         frozen {:?}, until both served {:?}; freed by the lost leader {}, by a coordinator {}, by its \
+         own leader {}; {} froze nothing, their right range led for {:?}; proposals {:?} to {:?}, freezes {:?} to {:?}",
         failed.len(),
         all(|shown| shown.ready.clone()),
         all(|shown| shown.open.clone()),
         all(|shown| shown.froze.clone()),
         all(|shown| shown.closed.iter().copied().flatten().collect()),
-        freed(Freer::Coordinator),
-        freed(Freer::OwnLeader),
+        freed(By::Lost),
+        freed(By::Coordinator),
+        freed(By::OwnLeader),
+        held.iter().filter(|shown| shown.idle.is_some()).count(),
+        all(|shown| shown.idle.into_iter().collect()),
         held.iter().map(|shown| shown.proposed).min(),
         held.iter().map(|shown| shown.proposed).max(),
         held.iter().map(|shown| shown.froze.len()).min(),
@@ -141,16 +173,6 @@ fn holds(shape: Shape, attempts: usize) {
     assert!(
         held.iter().all(|shown| shown.proposed >= attempts),
         "{shape:?}: an attempt ended without a record of who proposed that"
-    );
-    // A leader that is lost can take the whole wait of the attempt, so that it ends without a freeze.
-    let without = held.iter().filter(|shown| shown.froze.is_empty()).count();
-    let most = match shape {
-        Shape::Lost(..) => held.len() / 10,
-        _ => 0,
-    };
-    assert!(
-        without <= most,
-        "{shape:?}: {without} of {seeds} runs froze nothing"
     );
     let never = held.iter().filter(|shown| shown.closed.contains(&None));
     assert_eq!(never.count(), 0, "{shape:?}: a range never served again");

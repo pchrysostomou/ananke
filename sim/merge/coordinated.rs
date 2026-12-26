@@ -156,13 +156,15 @@ impl Pair {
     }
 
     /// Cuts the leader of `range` off from the other servers once the attempt `begun` has come to `at`.
-    fn loses(&mut self, from: usize, begun: u64, range: u64, at: At) {
+    /// Returns which one it is.
+    fn loses(&mut self, from: usize, begun: u64, range: u64, at: At) -> u64 {
         self.until(from, "the step at which a leader fails", |record| {
             takes(at, &record.event, begun).then_some(())
         });
         let leader = raft::leader_of_range(&self.cluster.sim, range);
         let node = self.cluster.node(leader).0;
         self.cluster.isolate(node);
+        leader
     }
 }
 
@@ -178,17 +180,26 @@ fn begins(record: &TraceRecord) -> Option<u64> {
     }
 }
 
+/// What a run in a shape left.
+pub struct Attempt {
+    /// The run.
+    pub run: Report,
+    /// The leader that it cut off.
+    pub lost: Option<u64>,
+}
+
 /// One attempt that an operator asks for, in `shape`, while the clients work. Then a second in which
 /// both ranges serve.
 #[must_use]
-pub fn attempt(seed: u64, shape: Shape) -> Report {
+pub fn attempt(seed: u64, shape: Shape) -> Attempt {
     let mut pair = Pair::merging(seed);
     pair.run_for(Duration::from_millis(300));
     let from = pair.cluster.sim.trace_len();
     let (begin, subsume) = (pair.begin_entry(), pair.subsume_entry());
     let begun = pair.asks();
+    let mut lost = None;
     if let Shape::Lost(range, at) = shape {
-        pair.loses(from, begun, range, at);
+        lost = Some(pair.loses(from, begun, range, at));
         pair.freed(from, begun, 1);
         pair.cluster.sim.heal();
     }
@@ -216,7 +227,10 @@ pub fn attempt(seed: u64, shape: Shape) -> Report {
         }
     }
     pair.run_for(Duration::from_secs(1));
-    pair.end()
+    Attempt {
+        run: pair.end(),
+        lost,
+    }
 }
 
 impl Pair {
