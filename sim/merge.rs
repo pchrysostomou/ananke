@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
-use ananke_env::{ApplyEffect, ClientOp, Instant, NodeId, RangeState, TraceEvent};
+use ananke_env::{ApplyEffect, ClientOp, Environment, Instant, NodeId, RangeState, TraceEvent};
 use ananke_raft::apply::Command;
 use ananke_shard::client::Cache;
 use ananke_shard::descriptor::RangeDescriptor;
@@ -188,10 +188,11 @@ impl Pair {
     /// Ends the run.
     #[must_use]
     pub fn end(self) -> Report {
+        let stats = self.stats.lock().unwrap().clone();
         Report {
             seed: self.cluster.sim.seed(),
             records: self.cluster.sim.trace(),
-            stats: self.stats.lock().unwrap().clone(),
+            stats,
         }
     }
 
