@@ -6,6 +6,7 @@ use ananke_raft::client::Response;
 use ananke_raft::core::RaftConfig;
 use ananke_raft::types::Configuration;
 
+use super::super::super::Replica;
 use super::super::super::tests::{asked_of, client_addr, led_host};
 use super::*;
 use crate::merge::{AbortRecord, MergeAbort};
@@ -558,7 +559,173 @@ fn a_leader_without_a_wait_gives_an_attempt_up_once_it_may_propose() {
     assert!(led.proposal().is_none());
     led.core = applied;
     led.tick();
-    let (_, command) = led.proposal().expect("the abort");
+    let (local, command) = led.proposal().expect("the abort");
     assert!(matches!(command, Command::MergeAbort { begun: 9, .. }));
+    let run = lock(&led.host.ids).run();
+    assert!(
+        matches!(local, Local::Request { request, .. } if request.seq == run + 1),
+        "no run of the node uses the number of another"
+    );
     assert!(led.sent(0).is_empty(), "R is not frozen for it");
+}
+
+/// The led range is frozen now, for an attempt of the range [`RIGHT`].
+fn frozen_at(led: &mut Led) {
+    led.becomes(RangeState::Subsumed {
+        into: RIGHT.get(),
+        into_start: ananke_raft::apply::user_key(b"a"),
+        begun: 4,
+        index: 5,
+    });
+}
+
+fn thawed() -> Command {
+    let unfreeze = Unfreeze {
+        from: RIGHT.get(),
+        begun: 4,
+        index: 5,
+    };
+    Entry::Unfreeze(unfreeze).command()
+}
+
+/// The two requests that ask meta for whom to ask, as `(to, number)`: by L's start key and by R's own.
+fn looks(led: &Led, millis: u64) -> [(u64, u64); 2] {
+    let sent = led.sent(millis);
+    let look = |key: &'static [u8]| Command::Lookup {
+        key: Bytes::from_static(key),
+    };
+    let commands: Vec<&Command> = sent.iter().map(|sent| &sent.3).collect();
+    assert_eq!(commands, [&look(b"a"), &look(b"k0")]);
+    assert!(sent.iter().all(|sent| sent.1 == META_RANGE));
+    assert_ne!(sent[0].2, sent[1].2, "each has a number of its own");
+    [(sent[0].0, sent[0].2), (sent[1].0, sent[1].2)]
+}
+
+/// The leader of a frozen range asks what became of the attempt after its wait, and after each wait again. Each
+/// ask begins with meta, since the record moves with L's start key, and whoever holds that key is asked.
+/// It proposes the unfreeze on the record alone, and once.
+#[test]
+fn the_leader_of_a_frozen_range_asks_for_the_abort_until_it_hears_of_one() {
+    let mut led = led(WAIT);
+    frozen_at(&mut led);
+    for _ in 0..WAIT {
+        led.tick();
+        assert!(led.sent(0).is_empty() && led.proposal().is_none());
+    }
+    let status = Command::MergeStatus {
+        left: RIGHT.get(),
+        begun: 4,
+    };
+    let heir = RangeDescriptor {
+        range: RangeId(9),
+        voters: vec![ServerId(7), ServerId(8)],
+        ..led.right(RangeState::Live)
+    };
+    let open = Standing {
+        status: Status {
+            frozen: false,
+            changing: false,
+            right: heir.clone(),
+        },
+        given_up: false,
+    };
+    let given_up = Standing {
+        given_up: true,
+        ..open.clone()
+    };
+    for (round, standing) in [open, given_up].into_iter().enumerate() {
+        let at = 1000 * (round as u64 + 1);
+        led.tick();
+        let [(to, seq), _] = looks(&led, at);
+        led.answers(to, seq, value(heir.encode()));
+        let (to, range, seq) = led.one(at + 1, &status);
+        assert_eq!((to, range), (7, RangeId(9)));
+        led.answers(to, seq, value(standing.encode()));
+        // The other key's request has had no answer, and goes on.
+        assert_eq!(led.sent(at + 100).len(), 1);
+        for errand in &mut lock(&led.host.merges.state)
+            .thaws
+            .get_mut(&led.left.range)
+            .expect("it is frozen")
+            .errands
+        {
+            errand.turn_to(None);
+        }
+        if round == 0 {
+            for _ in 1..WAIT {
+                led.tick();
+                assert!(led.sent(at + 500).is_empty() && led.proposal().is_none());
+            }
+        }
+    }
+    led.tick();
+    let (late, command) = led.proposal().expect("the unfreeze");
+    assert_eq!(command, thawed());
+    led.tick();
+    let (local, _) = led.proposal().expect("the core has not taken it");
+    assert!(!led.steps(late), "a later tick has asked again");
+    assert!(led.steps(local));
+    led.tick();
+    assert!(led.proposal().is_none(), "once in a term");
+    assert!(led.sent(9000).is_empty(), "nobody is asked any more");
+}
+
+/// A node that has applied the abort itself asks nobody. It looks at what it has in its trace, and at no
+/// record of another attempt.
+#[test]
+fn a_node_that_has_applied_the_abort_itself_asks_nobody() {
+    let mut led = led(WAIT);
+    frozen_at(&mut led);
+    let replica = Arc::new(Mutex::new(Replica::new()));
+    let record = |begun| AbortRecord {
+        left: RIGHT.get(),
+        left_start: ananke_raft::apply::user_key(b"a"),
+        begun,
+    };
+    lock(&replica).given_up.push(record(3));
+    lock(&led.host.replicas).insert(RIGHT, replica.clone());
+    for _ in 0..=WAIT {
+        led.tick();
+    }
+    assert!(led.proposal().is_none(), "another attempt's record");
+    looks(&led, 0);
+    lock(&replica).given_up.push(record(4));
+    for _ in 1..WAIT {
+        led.tick();
+        assert!(led.proposal().is_none());
+    }
+    led.tick();
+    assert_eq!(led.proposal().expect("the unfreeze").1, thawed());
+    assert!(led.sent(9000).is_empty(), "nobody is asked any more");
+}
+
+/// The wait of a node that was told none is the longest election timeout. It begins again in each
+/// term, and what a leader has heard ends with its office and with the freeze.
+#[test]
+fn a_frozen_range_is_asked_about_also_by_a_node_without_a_wait_and_in_every_term() {
+    let mut led = led(0);
+    frozen_at(&mut led);
+    let longest = led.host.raft.election_ticks.1;
+    for _ in 0..longest {
+        led.tick();
+        assert!(led.sent(0).is_empty());
+    }
+    led.tick();
+    looks(&led, 0);
+    let thaws = |led: &Led| {
+        let state = lock(&led.host.merges.state);
+        state
+            .thaws
+            .values()
+            .map(|thaw| (thaw.since, thaw.errands.len()))
+            .collect::<Vec<_>>()
+    };
+    for thaw in lock(&led.host.merges.state).thaws.values_mut() {
+        thaw.term -= 1;
+    }
+    led.tick();
+    assert_eq!(thaws(&led), [(longest + 2, 0)], "a new office begins again");
+    led.becomes(RangeState::Live);
+    led.tick();
+    assert_eq!(thaws(&led), []);
 }
