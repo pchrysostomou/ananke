@@ -666,7 +666,7 @@ impl<E: Environment> ServerHost<E> {
                 match own.state {
                     RangeState::Merging { begun, .. } => self.take_up(state, range, begun, core),
                     RangeState::Subsumed { .. } => self.thaw(state, &own, core),
-                    RangeState::Live => {}
+                    _ => {}
                 }
             }
         }
