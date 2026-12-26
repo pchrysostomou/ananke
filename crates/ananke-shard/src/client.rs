@@ -22,10 +22,12 @@
 //! client's — so a stale cache costs a round trip and never a wrong answer (§3).
 // D-097: the generation on every request, and the client's cache.
 // D-166: a collection read names the node that asks.
+// D-NNN: a client waits before it asks a frozen range again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::time::Duration;
 
 use ananke_raft::apply::Command;
 use ananke_raft::client::{Request, Response};
@@ -472,6 +474,46 @@ impl Cache {
         self.stale.remove(&range)
     }
 
+    /// What a client does once a replica of `range` has refused its operation with the
+    /// descriptors in `refusal`: how long it waits before it sends the operation again, where
+    /// the range is frozen for a merge (SHARD.md §6), and `None` where the key has moved, which
+    /// it follows at once (§3).
+    ///
+    /// A frozen range holds the key and serves nothing, so its refusal names the range itself,
+    /// and a client that only routed again would come straight back. It waits for one `election`
+    /// timeout instead. Its next route then asks meta ([`Cache::mark_stale`]), which names the
+    /// range that took this one in once there is one, and this range until then. A further
+    /// refusal is answered in the same way, so the client asks once in every election timeout
+    /// until the range serves again or meta names another.
+    ///
+    /// The leader that the client had heard of is forgotten, so that a read goes to another voter
+    /// next, and so does the client's next operation. Every replica refuses by its own descriptor, whether it leads or not:
+    /// one that is cut off from the others stays frozen when the freeze has ended, and would
+    /// keep the client for as long as it is cut off.
+    ///
+    /// The wait never goes past the operation's own deadline: that is the caller's to see to. An
+    /// operation whose patience ends first sends nothing more. It is given up at its deadline,
+    /// not before, since the client's next operation would otherwise be at the range at once.
+    ///
+    /// The refusal is not final, since a freeze can end ([`crate::once::is_final`]). So a write
+    /// keeps its number and this range, and goes back to the server that refused it, whatever meta
+    /// says. Only that server can give the final refusal that a new number needs.
+    // D-NNN
+    pub fn frozen(
+        &mut self,
+        range: RangeId,
+        refusal: &[RangeDescriptor],
+        election: Duration,
+    ) -> Option<Duration> {
+        refusal
+            .iter()
+            .find(|own| own.range == range)
+            .filter(|own| own.state.is_subsumed())?;
+        self.mark_stale(range);
+        self.clear_hint(range);
+        Some(election)
+    }
+
     /// The leader last heard of for `range`.
     #[must_use]
     pub fn hint(&self, range: RangeId) -> Option<ServerId> {
@@ -801,5 +843,68 @@ mod tests {
         assert!(cache.take_stale(RangeId(3)));
         assert!(!cache.take_stale(RangeId(3)));
         assert_eq!(cache.lookup(b"q").map(|e| e.range), Some(RangeId(3)));
+    }
+
+    /// A frozen range is asked again after one election timeout, through meta and at another
+    /// server; a range that the key has left is not waited for (SHARD.md §3, §6).
+    // D-NNN
+    #[test]
+    fn a_frozen_range_is_waited_for_and_looked_up_and_one_that_the_key_left_is_not() {
+        const ELECTION: Duration = Duration::from_millis(100);
+        let in_state = |range, state| RangeDescriptor {
+            state,
+            ..descriptor(range, "m", "z", 2)
+        };
+        let frozen = |range| {
+            in_state(
+                range,
+                ananke_env::RangeState::Subsumed {
+                    into: 2,
+                    into_start: Bytes::from_static(b"a"),
+                    begun: 7,
+                    index: 9,
+                },
+            )
+        };
+        let merging = ananke_env::RangeState::Merging {
+            right: 4,
+            right_generation: 1,
+            begun: 7,
+        };
+        let holding = || {
+            let mut cache =
+                Cache::seeded(&[descriptor(2, "a", "m", 1), descriptor(3, "m", "z", 1)]);
+            cache.set_hint(RangeId(2), ServerId(1));
+            cache.set_hint(RangeId(3), ServerId(2));
+            cache
+        };
+
+        let mut cache = holding();
+        assert_eq!(
+            cache.frozen(RangeId(3), &[frozen(3)], ELECTION),
+            Some(ELECTION)
+        );
+        assert_eq!(cache.hint(RangeId(3)), None, "the leader is forgotten");
+        assert_eq!(cache.hint(RangeId(2)), Some(ServerId(1)));
+        assert!(cache.take_stale(RangeId(3)), "the next route asks meta");
+        assert!(!cache.take_stale(RangeId(2)));
+        assert_eq!(
+            cache.lookup(b"q").map(|entry| entry.range),
+            Some(RangeId(3))
+        );
+
+        // The range that refused decides, and no other descriptor beside its own: a live one, a
+        // merging one, which serves, and a frozen neighbour in the answer of a live range.
+        let moved: [&[RangeDescriptor]; 4] = [
+            &[],
+            &[in_state(3, ananke_env::RangeState::Live)],
+            &[in_state(3, merging)],
+            &[in_state(3, ananke_env::RangeState::Live), frozen(4)],
+        ];
+        for refusal in moved {
+            let mut cache = holding();
+            assert_eq!(cache.frozen(RangeId(3), refusal, ELECTION), None);
+            assert_eq!(cache, holding(), "nothing changed: {refusal:?}");
+        }
     }
 }

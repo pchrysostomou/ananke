@@ -29,14 +29,21 @@
 //! Its read arrives, and the answer cannot. First the cut falls on the catch-up round, then on
 //! the joint entry: the leader refuses it `InChange` and then `Named`.
 //!
+//! The leader gives the change up when `n` has been silent for as long as `n` waits before it
+//! asks (D-245). So `n` has heard nobody for half of that time when the change is accepted, and
+//! its read comes while the leader still waits. The runs below in which a read has to find a
+//! change open are built to the same end, and each test measures how much longer the leader
+//! would have waited ([`Report::left_to_the_change`]).
+//!
 //! **A replayed removal** ([`Shape::Replayed`], R1). `n` was dropped from X and collected its
 //! replica. It is added back while its leader still holds the checkpoint of before the removal.
 //! A node that asks no mark (`ReturnsBelowRemoval`) is built from it and replays the entries
 //! that removed it. The correct node refuses it, and is built from the checkpoint its leader
-//! takes next (D-211). Either way `n`'s own descriptor leaves it out, as its leader's does. It
-//! is cut off before the leader hears that it caught up, and the cut heals as its next read
-//! leaves for the leader. An answer by the lease races the leader's next append. A leader that
-//! waits for a round sends such an append first (D-211).
+//! takes next (D-211). Either way `n`'s own descriptor leaves it out, as its leader's does. The
+//! leader does not hear that it caught up, gives the change up, and takes it on again as the
+//! operator asks once more (D-245). `n` has heard nobody for half of its time by then. The cut
+//! heals as its next read leaves for the leader. An answer by the lease races the leader's next
+//! append. A leader that waits for a round sends such an append first (D-211).
 //!
 //! **A learner restarted behind its log** ([`Shape::Restarted`], #312's review). Node 4 is fed
 //! a checkpoint that lies below two changes, neither of which names it. It appends and
@@ -57,9 +64,12 @@
 //! joint entry on the old leader and on node 4 alone, or with none appended and the old leader
 //! back in office, nothing in X names node 4 any more, and it collects what it was given on an
 //! answer equal to its own descriptor. With the joint entry on the next leader the change lives
-//! on, and node 4 is refused. In the fourth X's leader keeps its office and never hears that
+//! on, and node 4 is refused. In the other two X's leader keeps its office and never hears that
 //! node 4 caught up: the driver gives the move up, the change outlives it, and node 4 is
-//! refused.
+//! refused. An old answer of node 4 comes late, so the leader waits for longer than node 4 does
+//! before it asks. In the first of the two the leader hears node 4 again and the change ends. In
+//! the second it does not: it gives the change up, answers node 4's next read, and node 4
+//! collects (#316, D-245).
 //!
 //! **A change that finds a read waiting** ([`Shape::Voided`]). `n`, dropped from X, asks while
 //! X's leader has more committed than applied, so the read waits for its state. The change
@@ -112,7 +122,7 @@ use ananke_env::{
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::core::{RaftConfig, Variant};
+use ananke_raft::core::{RaftConfig, SILENT_TIMEOUTS, Variant, Variants};
 use ananke_raft::invariants::{self, IncomingJudged};
 use ananke_raft::message::Message;
 use ananke_shard::client::{Cache, CollectionRead, RangedRequest, RangedResponse, is_ranged};
@@ -143,6 +153,25 @@ pub const X: u64 = FIRST_RANGE;
 #[must_use]
 pub fn silence() -> Duration {
     election_max() * 10
+}
+
+/// The least time from `word`, the step in which `leader` had its last word of a server, to the
+/// step in which it may give up the change that was to add it: [`silence`], counted in the leader's
+/// ticks. The first of them can fall due right after the word, so it is one tick less. A loop that
+/// was busy as the word came takes it late, and a tick that fell due meanwhile can come after it.
+/// That costs one tick more. The loop was idle if the word was stepped at the time of a delivery.
+///
+/// Both steps are read from [`TraceRecord::decided`]. The record of an acceptance is written once
+/// the change's no-op is on disk, some milliseconds after the leader began to count (D-047).
+// D-245
+#[must_use]
+pub fn least_silence(records: &[TraceRecord], leader: Option<NodeId>, word: Instant) -> Duration {
+    let idle = records.iter().any(|record| {
+        record.at == word
+            && record.node == leader
+            && matches!(record.event, TraceEvent::MessageDelivered { .. })
+    });
+    silence() - raft::TICK * if idle { 1 } else { 2 }
 }
 
 /// The key the operator writes in X, and in X's left half once it split.
@@ -232,6 +261,9 @@ pub enum Abandoned {
     /// The leader keeps its office and does not hear node 4, so node 4's round goes on after
     /// the driver gave the move up.
     SameLeader,
+    /// The same, and the leader does not hear node 4 again: it gives the change up as well.
+    // D-245: a change whose new server is silent is given up.
+    SilentNode,
 }
 
 /// How `n` comes to hold a right half its range dropped it from in [`Shape::SplitBorn`].
@@ -278,7 +310,7 @@ pub enum Shape {
 
 impl Shape {
     /// Every shape.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Shape::Dropped(Dropped::Leader),
         Shape::Dropped(Dropped::LeaderRestarted),
         Shape::Dropped(Dropped::LeaderUnapplied),
@@ -291,6 +323,7 @@ impl Shape {
         Shape::Abandoned(Abandoned::JointSurvives),
         Shape::Abandoned(Abandoned::OldLeaderAgain),
         Shape::Abandoned(Abandoned::SameLeader),
+        Shape::Abandoned(Abandoned::SilentNode),
         Shape::Voided,
         Shape::SplitBorn(SplitBorn::LedOut),
         Shape::SplitBorn(SplitBorn::CreatedLate),
@@ -326,6 +359,7 @@ impl Shape {
             Shape::Abandoned(Abandoned::JointSurvives) => "collection-joint-survives",
             Shape::Abandoned(Abandoned::OldLeaderAgain) => "collection-old-leader-again",
             Shape::Abandoned(Abandoned::SameLeader) => "collection-same-leader",
+            Shape::Abandoned(Abandoned::SilentNode) => "collection-silent-node",
             Shape::Voided => "collection-voided",
             Shape::SplitBorn(SplitBorn::LedOut) => "collection-led-out",
             Shape::SplitBorn(SplitBorn::CreatedLate) => "collection-created-late",
@@ -375,8 +409,14 @@ pub enum Mark {
     Asked,
     /// The leader an install took past the change took office.
     Leads,
+    /// X's leader gave the change up that adds the asker, and accepted it again.
+    // D-245: a change whose new server is silent is given up.
+    AddedAgain,
     /// The operator's driver gave its move up.
     GivenUp,
+    /// X's leader gave the change up that adds the asker.
+    // D-245: a change whose new server is silent is given up.
+    ChangeGivenUp,
     /// The operator asked for the move again.
     Retried,
     /// The bytes of the lost success were sent again.
@@ -433,6 +473,9 @@ pub struct Report {
     pub seed: u64,
     /// The range layer's variants the nodes ran.
     pub range_variants: RangeVariants,
+    /// The cores' variants the nodes ran.
+    // D-245
+    pub core_variants: Variants,
     /// The run's trace.
     pub records: Vec<TraceRecord>,
     /// What the moirae export needs besides the records (D-052).
@@ -609,6 +652,58 @@ impl Report {
                 Some(Ruling { at, server, ruled })
             })
             .collect()
+    }
+
+    /// How much longer the leader that made `ruling` would have waited for the asker before it
+    /// gave its change up: [`SILENT_TIMEOUTS`] maximum election timeouts after it accepted the
+    /// change, or after the last answer to an append that it had of the asker since. `None` if no
+    /// change that adds the asker waited there for its joint entry.
+    ///
+    /// A word of a stream counts for the leader too and is not counted here, so the leader waits
+    /// for this long at the least.
+    // D-245: a change whose new server is silent is given up.
+    #[must_use]
+    pub fn left_to_the_change(&self, ruling: &Ruling) -> Option<Duration> {
+        let (range, leader, asker) = (self.range, ruling.server, self.asker);
+        let mut answers: BTreeSet<MessageId> = BTreeSet::new();
+        let mut heard = None;
+        for record in &self.records[..ruling.at] {
+            match &record.event {
+                TraceEvent::RaftChangeAccepted {
+                    range: of, voters, ..
+                } if *of == range && node_of(record) == Some(leader) && voters.contains(&asker) => {
+                    heard = Some(record.at);
+                }
+                TraceEvent::RaftChangeGivenUp { range: of, .. }
+                    if *of == range && node_of(record) == Some(leader) =>
+                {
+                    heard = None;
+                }
+                TraceEvent::RaftConfig {
+                    server, range: of, ..
+                }
+                | TraceEvent::RaftTerm {
+                    server, range: of, ..
+                } if *of == range && *server == leader => heard = None,
+                TraceEvent::MessageSent { id, .. } => {
+                    let answers_x =
+                        sent_of_x(record, asker, leader).is_some_and(|(_, messages)| {
+                            messages.iter().any(|message| {
+                                matches!(message, Message::AppendEntriesResponse { .. })
+                            })
+                        });
+                    if answers_x {
+                        answers.insert(*id);
+                    }
+                }
+                TraceEvent::MessageDelivered { id, .. } if answers.contains(id) => {
+                    heard = heard.map(|_| record.at);
+                }
+                _ => {}
+            }
+        }
+        let wait = election_max() * u32::try_from(SILENT_TIMEOUTS).expect("small");
+        (heard? + wait).checked_duration_since(self.records[ruling.at].at)
     }
 
     /// The asker's collections of its replica from record `from` on, in order.
@@ -1093,6 +1188,7 @@ async fn move_replica<E: Environment>(
     n: u64,
     initial: RangeDescriptor,
     (from, to): (u64, u64),
+    patience: Duration,
     ending: Ending,
 ) {
     let roots = (1..=BOOTSTRAP)
@@ -1110,7 +1206,7 @@ async fn move_replica<E: Environment>(
         return;
     };
     let started = driver
-        .begin(&initial, ServerId(from), ServerId(to), silence())
+        .begin(&initial, ServerId(from), ServerId(to), patience)
         .await;
     let mut attempt = match started {
         Ok(MoveStart::Started(attempt)) => attempt,
@@ -1253,7 +1349,19 @@ struct Bench {
 /// Runs `shape` for `seed` under `range_variants`.
 #[must_use]
 pub fn run(seed: u64, shape: Shape, range_variants: RangeVariants) -> Report {
-    let mut bench = Bench::new(seed, shape, range_variants);
+    run_on(seed, shape, range_variants, Variants::default())
+}
+
+/// [`run`] on cores with `core_variants`.
+// D-245
+#[must_use]
+pub fn run_on(
+    seed: u64,
+    shape: Shape,
+    range_variants: RangeVariants,
+    core_variants: Variants,
+) -> Report {
+    let mut bench = Bench::new(seed, shape, (range_variants, core_variants));
     let driven = match shape {
         Shape::Dropped(how) => bench.dropped(how),
         Shape::Blocked => bench.blocked(),
@@ -1277,7 +1385,14 @@ pub fn run(seed: u64, shape: Shape, range_variants: RangeVariants) -> Report {
 
 /// The fixture: the cluster, the operator and what the driver waits for.
 impl Bench {
-    fn new(seed: u64, shape: Shape, range_variants: RangeVariants) -> Self {
+    fn new(
+        seed: u64,
+        shape: Shape,
+        (range_variants, mut core_variants): (RangeVariants, Variants),
+    ) -> Self {
+        if shape == Shape::Back(Back::SlowLeader) {
+            core_variants = Variant::LeaseTrustsTheClock.into();
+        }
         let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
         let nodes: Vec<NodeId> = (1..=NODES)
             .map(|id| match shape {
@@ -1301,6 +1416,7 @@ impl Bench {
                 shape,
                 seed,
                 range_variants,
+                core_variants,
                 records: Vec::new(),
                 run,
                 range: X,
@@ -1334,9 +1450,7 @@ impl Bench {
         let mut config =
             split::server_config_of(id, self.report.range_variants, split::Shape::Vote);
         config.raft.snapshot_threshold = self.report.shape.threshold();
-        if self.report.shape == Shape::Back(Back::SlowLeader) {
-            config.raft.variants = Variant::LeaseTrustsTheClock.into();
-        }
+        config.raft.variants = self.report.core_variants;
         let env = self.sim.env(self.node(id));
         let inner = env.clone();
         env.spawn("node", async move {
@@ -1924,15 +2038,23 @@ impl Bench {
             .ok_or_else(|| "the meta range holds no descriptor of X".to_owned())
     }
 
-    /// Starts the operator's move of a replica of X from node `from` to node 4.
-    fn moves(&mut self, from: u64) -> Result<Ending, String> {
+    /// Starts the operator's move of a replica of X from node `from` to node 4, which it gives
+    /// up after `patience`.
+    fn moves(&mut self, from: u64, patience: Duration) -> Result<Ending, String> {
         let initial = self.located()?;
         self.sockets += 1;
         let ending = Ending::default();
         let env = self.sim.env(self.operator);
         env.clone().spawn(
             "operator move",
-            move_replica(env, self.sockets, initial, (from, JOINER), ending.clone()),
+            move_replica(
+                env,
+                self.sockets,
+                initial,
+                (from, JOINER),
+                patience,
+                ending.clone(),
+            ),
         );
         Ok(ending)
     }
@@ -1990,6 +2112,9 @@ impl Bench {
         self.place(l, m)?;
         self.change(X, &[l, m])?;
         self.reaches(&[l], X, 2)?;
+        // n has waited half of its time when the change that adds it back is accepted, so it asks
+        // while the leader still waits for it (D-245).
+        self.nearly_silent(n, silence() / 2)?;
         // Nothing X's leader says reaches n: the change that adds it back waits on a learner
         // that hears nothing of it.
         self.block(l, n);
@@ -2043,7 +2168,14 @@ impl Bench {
         // What n says from here on is lost, so its round does not end.
         self.block(n, l);
         self.reaches(&[n], X, 2)?;
+        // It hears its leader for half of the time that the leader waits for it. So when the
+        // leader has given the change up and has taken it on again, n asks after another half
+        // (D-245).
+        self.run_for(silence() / 2);
         self.block(l, n);
+        self.gives_up(added)?;
+        let again = self.change(X, &[l, m, n])?;
+        self.mark(Mark::AddedAgain, again);
         self.run_for(IN_FLIGHT);
         // n's words pass again. It has none for the leader until its collector's.
         self.sim.heal();
@@ -2052,6 +2184,16 @@ impl Bench {
         self.races(from, l, |_| {})?;
         self.serves(&[l, m, n], 3)?;
         Ok(())
+    }
+
+    /// X's leader gives its change up, after record `from`: the record at which it does.
+    // D-245: a change whose new server is silent is given up.
+    fn gives_up(&mut self, from: usize) -> Result<usize, String> {
+        let what = "X's leader gives its change up";
+        self.until(from, silence() * 2, what, |record| {
+            matches!(record.event, TraceEvent::RaftChangeGivenUp { range: X, .. }).then_some(())
+        })
+        .map(|(at, ())| at)
     }
 
     /// The asker's read leaves for `l`, and the cut that kept `l`'s frames from it heals at
@@ -2165,7 +2307,10 @@ impl Bench {
         self.registers(n)?;
         self.puts(4, 0)?;
         let from = self.now();
-        let first = self.moves(o)?;
+        // The driver gives the move up before node 4 asks, where the change is to outlive it.
+        let outlived = matches!(how, Abandoned::SameLeader | Abandoned::SilentNode);
+        let patience = if outlived { silence() / 2 } else { silence() };
+        let first = self.moves(o, patience)?;
         let what = "the leader takes the move on";
         let (added, ()) = self.until(from, STEP, what, |record| match &record.event {
             TraceEvent::RaftChangeAccepted {
@@ -2174,6 +2319,20 @@ impl Bench {
             _ => None,
         })?;
         self.mark(Mark::Added, added);
+        if outlived {
+            // The network keeps node 4's first answer, and the leader goes by the next one.
+            let what = "node 4 answers its leader";
+            self.until(added, STEP, what, |record| {
+                let (_, messages) = sent_of_x(record, n, l)?;
+                let mut messages = messages.iter();
+                messages
+                    .any(|message| matches!(message, Message::AppendEntriesResponse { .. }))
+                    .then_some(())
+            })?;
+            if self.sim.hold_frames(self.node(n), self.node(l)) == 0 {
+                return Err("node 4's first answer is not under way".to_owned());
+            }
+        }
         let created = self.created(added, n, None)?;
         self.mark(Mark::Created, created);
         match how {
@@ -2189,7 +2348,7 @@ impl Bench {
                 return Ok(());
             }
             Abandoned::OldLeaderAgain => self.old_leader_again([l, m, o], created)?,
-            Abandoned::SameLeader => {
+            Abandoned::SameLeader | Abandoned::SilentNode => {
                 // What node 4 says of the checkpoint it installed is lost, and from then on it
                 // hears nothing of the leader, so all it sends is its collector's requests.
                 // Those arrive.
@@ -2197,21 +2356,33 @@ impl Bench {
                 self.run_for(IN_FLIGHT);
                 self.sim.heal();
                 self.block(l, n);
+                // Its first answer arrives only now. It says nothing of the checkpoint, and the
+                // leader waits for half as long again from here (D-245).
+                self.run_for(silence() / 2);
+                self.sim.release_frames(self.node(n), self.node(l));
                 self.moved(&first)?;
                 let given_up = self.now();
                 self.mark(Mark::GivenUp, given_up);
                 self.ruled(given_up)?;
-                self.serves(&[l, m, n], 2)?;
-                return Ok(());
+                if how == Abandoned::SameLeader {
+                    self.serves(&[l, m, n], 2)?;
+                    return Ok(());
+                }
+                // The way to node 4 stays closed until the leader has given the change up too.
+                let dropped = self.gives_up(given_up)?;
+                self.mark(Mark::ChangeGivenUp, dropped);
+                self.sim.heal();
             }
         }
         // Nothing in X names node 4: it collects, the move is given up, and the operator moves
         // the replica again.
         self.collects(added)?;
-        self.moved(&first)?;
+        if !outlived {
+            self.moved(&first)?;
+        }
         let retried = self.now();
         self.mark(Mark::Retried, retried);
-        let second = self.moves(o)?;
+        let second = self.moves(o, silence())?;
         self.moved(&second)?;
         let written = self.serves(&[l, m, n], 2)?;
         let held = self.read(X, n, &Command::Get { key: key_of(X) })?;
@@ -2399,7 +2570,7 @@ impl Bench {
     // D-167
     fn in_the_switch(&mut self, how: SplitBorn) -> Result<(), String> {
         let of = &self.report;
-        let mut whole = Self::new(of.seed, of.shape, of.range_variants);
+        let mut whole = Self::new(of.seed, of.shape, (of.range_variants, of.core_variants));
         let (from, _) = whole.right_half_dropped(how)?;
         let removed = whole.collects(from)?;
         let ends = whole.report.records[removed].at;
@@ -2554,6 +2725,7 @@ impl Bench {
                     count: 1,
                     name: |_| Bytes::from_static(CLIENT_KEY.as_bytes()),
                     fallback: crate::ranges::range_of_key,
+                    write: crate::raft::WRITE_TIMEOUT,
                 },
                 cache,
                 Some(script),
