@@ -214,8 +214,8 @@ impl Resets {
 #[cfg(test)]
 mod tests {
     use ananke_env::{Instant, NodeId, RangeCause};
+    use ananke_raft::ServerId;
     use ananke_raft::message::Frame;
-    use ananke_raft::{Index, ServerId, Term};
     use ananke_shard::RangeId;
     use ananke_shard::frame::Builder;
     use bytes::Bytes;
@@ -292,11 +292,11 @@ mod tests {
         /// The follower answers with `number`. The answer has yet to arrive.
         fn answers(&mut self, number: u64) -> MessageId {
             let message = Message::AppendEntriesResponse {
-                term: Term(5),
+                term: 5,
                 success: false,
-                prev_index: Index(9),
-                match_index: Index(0),
-                hint: Index(1),
+                prev_index: 9,
+                match_index: 0,
+                hint: 1,
                 echo: 0,
                 local: 0,
                 incarnation: number,
