@@ -166,7 +166,6 @@ use removal::RemovalEvidence;
 mod returning;
 use returning::Returning;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeInclusive;
 use std::time::Duration;
@@ -174,6 +173,7 @@ use std::time::Duration;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, ClientOp, Instant, RangeCause, RangeState, TraceEvent};
 use ananke_raft::apply::user_key;
+use ananke_raft::steps::{Map, Set};
 use ananke_raft::store::RAFT_TENANT;
 use bytes::Bytes;
 
@@ -212,14 +212,14 @@ impl Held {
 /// Check 7's map: per range, the descriptor in force from each index it changed at.
 #[derive(Clone, Debug, Default)]
 pub struct Descriptors {
-    by_range: BTreeMap<u64, BTreeMap<u64, Held>>,
+    by_range: Map<u64, Map<u64, Held>>,
     /// The first value traced for each (range, generation): what a lookup by
     /// generation takes (SHARD.md §8, check 7).
     // D-098
-    by_generation: BTreeMap<(u64, u64), Held>,
+    by_generation: Map<(u64, u64), Held>,
     /// Voters actually stated by a descriptor record, including one first seen on
     /// recovery. A creation alone is not evidence that a later removal committed.
-    stated_voters: BTreeMap<(u64, u64), Vec<u64>>,
+    stated_voters: Map<(u64, u64), Vec<u64>>,
     /// Each replica's applied index as its node last traced it, by (node, range):
     /// a `RaftApply`'s index, a `RaftRecovered`'s `applied`, a creation's floor. A
     /// `RangeDescriptor` at or below it states a value the replica holds at an index
@@ -227,20 +227,20 @@ pub struct Descriptors {
     /// it is the apply's own change, traced before the apply's `RaftApply` (§8's fixed
     /// order).
     // D-107
-    applied: BTreeMap<(u64, u64), u64>,
+    applied: Map<(u64, u64), u64>,
     /// The nodes that closed their restatement (`RangesRestated`) since their last
     /// crash: a statement on any other node is a restatement, which only names it.
     // D-107
-    restated: BTreeSet<u64>,
+    restated: Set<u64>,
     /// Every statement a value is held to, per range: a restatement and an install,
     /// each at its index. Judged when it is traced and again at every later value of
     /// its range, so a value traced after it at or below its index is held to it too.
     // D-107
-    statements: BTreeMap<u64, Vec<Statement>>,
+    statements: Map<u64, Vec<Statement>>,
     /// What each replica last stated of itself, by (node, range): its applied index and its
     /// descriptor. It ends with the replica, and where a creation gives the replica a value.
     // D-224
-    own: BTreeMap<(u64, u64), (u64, Held)>,
+    own: Map<(u64, u64), (u64, Held)>,
     /// How many statements were folded.
     stated: usize,
     violation: Option<String>,
@@ -346,7 +346,7 @@ impl Descriptors {
             let latest = self
                 .by_range
                 .get(range)
-                .and_then(BTreeMap::last_key_value)
+                .and_then(Map::last_key_value)
                 .map(|(_, value)| value.generation);
             statements
                 .iter()
@@ -631,7 +631,7 @@ enum Passed {
 #[derive(Clone, Debug, Default)]
 struct Account {
     /// The splits it traced an apply of.
-    applied: BTreeSet<u64>,
+    applied: Set<u64>,
     /// The indexes it was seen to stand at, rising: where an install put it, with the instant
     /// of the switch, and where its node's starts stated it, with none, once one of them
     /// closed. A split that made no right half beside a part of it stands with the installs
@@ -677,16 +677,16 @@ struct Restatement {
     server: u64,
     /// What the node stated of each replica since it last closed a start, in order. The
     /// statements of the starts that a crash cut come first.
-    stated: BTreeMap<u64, Vec<Stated>>,
+    stated: Map<u64, Vec<Stated>>,
     /// The ranges the node held at its close.
-    held: BTreeSet<u64>,
+    held: Set<u64>,
     /// The ranges it owed and did not hold.
-    lost: BTreeSet<u64>,
+    lost: Set<u64>,
     /// The ranges it had removed and not held since.
-    removed: BTreeSet<u64>,
+    removed: Set<u64>,
     /// The ranges it was known to have left by then, each at the highest generation.
     // D-211
-    left: BTreeMap<u64, u64>,
+    left: Map<u64, u64>,
 }
 
 /// Whether a node that left a right half at generation `left` did so later than at `birth`, the
@@ -707,19 +707,20 @@ impl Restatement {
     /// had is excused ([`Excused`]), and one it had removed is neither. An apply that a crash
     /// cut made no right half either where the node holds one of `parts`, the ranges that
     /// `right` has split into, or where it had left `right` at a later generation than `birth`,
-    /// its first: nothing is asked for there.
+    /// its first: nothing is asked for there. Both are read off `owners`, and only where the
+    /// answer hangs on them: every start is asked of every split.
     // D-218
     // PROPOSED(D-141): what an install excuses.
     // D-214: a part of the right half.
     // D-211: a right half that the node had left.
+    // D-NNN: the parts, read last.
     fn ask(
         &self,
+        owners: &OneOwnerPerKey,
         parent: u64,
         index: u64,
         right: u64,
         voters: &[u64],
-        parts: &BTreeSet<u64>,
-        birth: Option<u64>,
     ) -> Result<Option<Excused>, String> {
         if !voters.contains(&self.server) {
             return Ok(None);
@@ -732,9 +733,13 @@ impl Restatement {
             .find(|statement| statement.at >= index)
             .map(|statement| statement.before.passed(index));
         let held = self.held.contains(&right);
-        let in_part = !self.held.is_disjoint(parts);
-        let makes = !in_part && !left_later(self.left.get(&right).copied(), birth);
-        if !held && ((past == Some(None) && makes) || self.lost.contains(&right)) {
+        let makes = || {
+            let mut parts = owners.parts_of(right).into_iter();
+            let birth = owners.births.get(&right).copied();
+            !parts.any(|part| self.held.contains(&part))
+                && !left_later(self.left.get(&right).copied(), birth)
+        };
+        if !held && ((past == Some(None) && makes()) || self.lost.contains(&right)) {
             let passed = past.map(|passed| passed.unwrap_or(Passed::Applied));
             let at = "at its restatement";
             return Err(OneOwnerPerKey::missing(
@@ -948,54 +953,63 @@ pub struct Excused {
 // is asked of every split.
 #[derive(Clone, Debug, Default)]
 pub struct OneOwnerPerKey {
-    /// Per node, the span of every initialised replica it holds.
-    spans: BTreeMap<u64, BTreeMap<u64, (Bytes, Bytes)>>,
+    /// Per node, the span of every initialised replica it holds. No two of one node overlap
+    /// while the overlap clause has found nothing.
+    spans: Map<u64, Spans>,
     /// Per (node, range) in [`OneOwnerPerKey::spans`], what first put it there since the
     /// node's last crash, which the created-twice clause's words name.
     // D-116
-    held_since: BTreeMap<(u64, u64), Since>,
+    held_since: Map<(u64, u64), Since>,
     /// The nodes that closed their restatement since their last crash.
-    restated: BTreeSet<u64>,
+    restated: Set<u64>,
     /// The server each node is, from the `RaftRecovered` its restatement traces.
-    servers: BTreeMap<u64, u64>,
+    servers: Map<u64, u64>,
     /// Every split that took effect, by (parent, index): the right half and the
     /// voters of the parent's configuration there, from the first replica to trace
     /// it — its descriptor of the parent at the split, or R's first creation.
-    splits: BTreeMap<(u64, u64), (u64, Vec<u64>)>,
+    splits: Map<(u64, u64), (u64, Vec<u64>)>,
     /// Per node, the split its last `RangeSplit` named — (parent, index, right) —
     /// until the node's descriptor of the parent at that index, which follows it in
     /// §8's fixed order, says who its voters were.
-    splitting: BTreeMap<u64, (u64, u64, u64)>,
+    splitting: Map<u64, (u64, u64, u64)>,
     /// The replicas each node has, which its next restatement owes: (node, range). A node has
     /// one from its creation, from a statement of it, or from a traced apply of the split
     /// that makes it, through its crashes, until it removes it or its store is refused. The
     /// right half's clause asks only for right halves, and only of their splits' voters: an
     /// apply on any other node makes none.
     // D-218
-    owed: BTreeSet<(u64, u64)>,
+    owed: Set<(u64, u64)>,
+    /// The replicas that a node owes and holds none of: (node, range), what is in `owed` and not
+    /// among `spans`.
+    // D-NNN
+    absent: Set<(u64, u64)>,
+    /// Which splits make a range: (right half, parent, index) for each of `splits`.
+    // D-NNN
+    makers: Set<(u64, u64, u64)>,
     /// The replicas a node removed and has not held since: (node, range).
     // D-218
-    released: BTreeSet<(u64, u64)>,
-    /// What the trace says of how far each replica has come, per (node, range).
+    released: Set<(u64, u64)>,
+    /// What the trace says of how far each replica has come, per (range, node): a split asks
+    /// for every replica of its parent.
     // D-218
-    accounts: BTreeMap<(u64, u64), Account>,
+    accounts: Map<(u64, u64), Account>,
     /// Per node, what it stated of each range since it last closed a start, in order: in its
     /// open start, and before that in those a crash cut.
     // D-218
-    stating: BTreeMap<u64, BTreeMap<u64, Vec<Stated>>>,
+    stating: Map<u64, Map<u64, Vec<Stated>>>,
     /// Every restatement closed so far, in order.
     // D-218
     closed: Vec<Restatement>,
     /// The highest generation at which each node is known to have left each range, by (node,
     /// range): what its collections say that it keeps, and what its starts find.
     // D-211
-    left: BTreeMap<(u64, u64), u64>,
+    left: Map<(u64, u64), u64>,
     /// The generation each replica stated last, by (node, range).
     // D-211
-    generations: BTreeMap<(u64, u64), u64>,
+    generations: Map<(u64, u64), u64>,
     /// The generation each right half was created at.
     // D-211
-    births: BTreeMap<u64, u64>,
+    births: Map<u64, u64>,
     /// Installs read off a restatement, a crash having cut their switch before its
     /// read-back, counted over the fold (PROPOSED D-141).
     // PROPOSED(D-141)
@@ -1008,15 +1022,15 @@ pub struct OneOwnerPerKey {
     /// whose read-back (`RaftSnapshot { taken: false }`) it has not traced yet: the
     /// switch's instant.
     // PROPOSED(D-141)
-    switching: BTreeMap<(u64, u64), Instant>,
+    switching: Map<(u64, u64), Instant>,
     /// Per (node, range), the range's last install on the node since the node's last start, for
     /// the install clause.
     // D-220
-    last_install: BTreeMap<(u64, u64), LastInstall>,
+    last_install: Map<(u64, u64), LastInstall>,
     /// Per (node, range), a switch a crash cut before its read-back: its index is the
     /// applied index the node's next restatement states the range at.
     // PROPOSED(D-141)
-    switched_unread: BTreeMap<(u64, u64), Instant>,
+    switched_unread: Map<(u64, u64), Instant>,
     /// Installs read off a restatement — (node, range, the switch's instant) — whose
     /// installed voters are opened when the restatement closes, the node's spans then
     /// complete.
@@ -1025,6 +1039,9 @@ pub struct OneOwnerPerKey {
     /// Every installed voter, in the order its wait opened.
     // PROPOSED(D-141)
     installed_voters: Vec<InstalledVoter>,
+    /// The waits that are open: (node, right half, place in `installed_voters`).
+    // D-NNN
+    open_waits: Set<(u64, u64, usize)>,
     /// Every restatement of a voter's P past a split which the restated form did not read as
     /// an apply that made the right half: an install had put P at or past the split, or P had
     /// applied it beside a part of the right half ([`Excused`]).
@@ -1051,6 +1068,72 @@ fn raft_group_of(key: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(*group))
 }
 
+/// The span of each range of a set, and beside it the spans in the order of their starts: what
+/// overlaps a span is then found next to it, without a walk over all of them.
+// D-NNN
+#[derive(Clone, Debug, Default)]
+struct Spans {
+    /// Each range's span: its first key, and the key it ends before.
+    of: Map<u64, (Bytes, Bytes)>,
+    /// The spans that hold a key, by (start, range): where each ends.
+    live: Map<(Bytes, u64), Bytes>,
+    /// The ranges whose span holds no key.
+    empty: Set<u64>,
+}
+
+impl Spans {
+    /// `range` has the span `now` from here, or none. Gives back the one that it had.
+    fn set(&mut self, range: u64, now: Option<(Bytes, Bytes)>) -> Option<(Bytes, Bytes)> {
+        let was = match &now {
+            Some(span) => self.of.insert(range, span.clone()),
+            None => self.of.remove(&range),
+        };
+        if let Some((start, _)) = &was {
+            self.empty.remove(&range);
+            self.live.remove(&(start.clone(), range));
+        }
+        match now {
+            Some((start, end)) if start < end => {
+                self.live.insert((start, range), end);
+            }
+            Some(_) => {
+                self.empty.insert(range);
+            }
+            None => {}
+        }
+        was
+    }
+
+    /// The ranges whose span may overlap `start..end`, in order: every one that does is among
+    /// them. While the others are `apart`, no two of them overlapping, the ones that it meets
+    /// stand side by side, and the walk from its end back stops at the first that ends before
+    /// it. Otherwise it is every range.
+    fn may_overlap(&self, start: &Bytes, end: &Bytes, apart: bool) -> Set<u64> {
+        if !apart {
+            return self.of.keys().copied().collect();
+        }
+        let met = (self.live.range(..(end.clone(), 0)).rev())
+            .take_while(|(_, until)| *until > start)
+            .map(|((_, range), _)| *range);
+        met.chain(self.empty.iter().copied()).collect()
+    }
+
+    /// The first range, in order, of those that `asked` names whose span overlaps `start..end`,
+    /// and that span. `apart` is as for `may_overlap`.
+    fn overlapped(
+        &self,
+        (start, end): (&Bytes, &Bytes),
+        apart: bool,
+        asked: impl Fn(u64) -> bool,
+    ) -> Option<(u64, &Bytes, &Bytes)> {
+        let ranges = self.may_overlap(start, end, apart).into_iter();
+        ranges.filter(|range| asked(*range)).find_map(|range| {
+            let (from, to) = self.of.get(&range)?;
+            (from < end && start < to).then_some((range, from, to))
+        })
+    }
+}
+
 /// A range's last install on a node, as far as the trace has it.
 // D-220
 #[derive(Clone, Debug, Default)]
@@ -1070,18 +1153,30 @@ impl OneOwnerPerKey {
         self.servers.get(&node).copied().unwrap_or(node)
     }
 
+    /// Whether `node` holds a replica of `range`, as its trace has said since its last start.
+    fn holds(&self, node: u64, range: u64) -> bool {
+        let held = self.spans.get(&node);
+        held.is_some_and(|held| held.of.contains_key(&range))
+    }
+
     /// `node` has a replica of `range` from here, and owes it at every restatement until it
     /// removes it or its store is refused.
     // D-218
     fn owe(&mut self, node: u64, range: u64) {
         self.owed.insert((node, range));
         self.released.remove(&(node, range));
+        // D-NNN
+        if self.holds(node, range) {
+            self.absent.remove(&(node, range));
+        } else {
+            self.absent.insert((node, range));
+        }
     }
 
     /// The ranges that `range` has split into, however often, by the splits known.
     // D-214
-    fn parts_of(&self, range: u64) -> BTreeSet<u64> {
-        let mut parts = BTreeSet::new();
+    fn parts_of(&self, range: u64) -> Set<u64> {
+        let mut parts = Set::new();
         let mut split = vec![range];
         while let Some(range) = split.pop() {
             for (_, (right, _)) in self.splits.range((range, 0)..=(range, u64::MAX)) {
@@ -1097,10 +1192,10 @@ impl OneOwnerPerKey {
     /// has split into.
     // D-214
     fn holds_of(&self, node: u64, right: u64) -> (bool, bool) {
-        let (held, parts) = (self.spans.get(&node), self.parts_of(right));
+        let mut parts = self.parts_of(right).into_iter();
         (
-            held.is_some_and(|held| held.contains_key(&right)),
-            held.is_some_and(|held| held.keys().any(|range| parts.contains(range))),
+            self.holds(node, right),
+            parts.any(|part| self.holds(node, part)),
         )
     }
 
@@ -1111,7 +1206,7 @@ impl OneOwnerPerKey {
     /// none either, and owes none (D-211).
     fn applied_split(&mut self, node: u64, parent: u64, index: u64, right: u64, at: Instant) {
         let holds = self.holds_of(node, right);
-        let account = self.accounts.entry((node, parent)).or_default();
+        let account = self.accounts.entry((parent, node)).or_default();
         // D-214
         if holds == (false, true) {
             account.reach(index, Some(at));
@@ -1138,6 +1233,8 @@ impl OneOwnerPerKey {
     /// generation that the replica had stated: a crash cut its `RangeRemoved` from the trace.
     // D-211
     fn starts_without(&mut self, node: u64, ranges: &[u64], departed: &[(u64, u64)]) {
+        // D-NNN
+        let ranges: Set<u64> = ranges.iter().copied().collect();
         for &(range, at) in departed {
             self.leave(node, range, at);
             let stated = self.generations.get(&(node, range)).copied();
@@ -1151,8 +1248,9 @@ impl OneOwnerPerKey {
     // D-218
     fn let_go(&mut self, node: u64, range: u64) {
         self.owed.remove(&(node, range));
+        self.absent.remove(&(node, range));
         self.released.insert((node, range));
-        self.accounts.remove(&(node, range));
+        self.accounts.remove(&(range, node));
         self.switching.remove(&(node, range));
         // D-220
         self.last_install.remove(&(node, range));
@@ -1169,12 +1267,11 @@ impl OneOwnerPerKey {
         }
         self.splits
             .insert((parent, index), (right, voters.to_vec()));
-        let parts = self.parts_of(right);
-        let birth = self.births.get(&right).copied();
+        self.makers.insert((right, parent, index));
         let answers = self
             .closed
             .iter()
-            .map(|closed| closed.ask(parent, index, right, voters, &parts, birth))
+            .map(|closed| closed.ask(self, parent, index, right, voters))
             .collect();
         self.answered(answers);
         // PROPOSED(D-141): a node whose P an install put at or past the split is an
@@ -1183,9 +1280,8 @@ impl OneOwnerPerKey {
         // no span, so asked again it would seem to lack the right halves it has.
         let nodes: Vec<u64> = self
             .accounts
-            .keys()
-            .filter(|(_, range)| *range == parent)
-            .map(|(node, _)| *node)
+            .range((parent, 0)..=(parent, u64::MAX))
+            .map(|((_, node), _)| *node)
             .collect();
         for node in nodes {
             self.open_installed_voters(node, parent, index..=index);
@@ -1210,16 +1306,16 @@ impl OneOwnerPerKey {
     /// state is gone, and what the trace said of that replica with it.
     // D-218
     fn close(&mut self, node: u64) {
-        let of = |replicas: &BTreeSet<(u64, u64)>| -> BTreeSet<u64> {
+        let of = |replicas: &Set<(u64, u64)>| -> Set<u64> {
             replicas
                 .range((node, 0)..=(node, u64::MAX))
                 .map(|(_, range)| *range)
                 .collect()
         };
-        let held: BTreeSet<u64> = self
+        let held: Set<u64> = self
             .spans
             .get(&node)
-            .map(|held| held.keys().copied().collect())
+            .map(|held| held.of.keys().copied().collect())
             .unwrap_or_default();
         let closed = Restatement {
             node,
@@ -1235,9 +1331,9 @@ impl OneOwnerPerKey {
             held,
         };
         self.accounts
-            .retain(|(of, range), _| *of != node || closed.held.contains(range));
+            .retain(|(range, of), _| *of != node || closed.held.contains(range));
         for range in &closed.held {
-            let account = self.accounts.entry((node, *range)).or_default();
+            let account = self.accounts.entry((*range, node)).or_default();
             for statement in closed.stated.get(range).into_iter().flatten() {
                 account.reach(statement.at, None);
             }
@@ -1246,8 +1342,7 @@ impl OneOwnerPerKey {
             .splits
             .iter()
             .map(|((parent, index), (right, voters))| {
-                let (parts, birth) = (self.parts_of(*right), self.births.get(right).copied());
-                closed.ask(*parent, *index, *right, voters, &parts, birth)
+                closed.ask(self, *parent, *index, *right, voters)
             })
             .collect();
         self.answered(answers);
@@ -1263,8 +1358,7 @@ impl OneOwnerPerKey {
     // D-214: the apply beside a part.
     fn open_installed_voters(&mut self, node: u64, range: u64, splits: RangeInclusive<u64>) {
         let server = self.server_of(node);
-        let held = self.spans.get(&node);
-        let Some(account) = self.accounts.get(&(node, range)) else {
+        let Some(account) = self.accounts.get(&(range, node)) else {
             return;
         };
         let splits = (range, *splits.start())..=(range, *splits.end());
@@ -1272,12 +1366,9 @@ impl OneOwnerPerKey {
         for ((_, index), (right, voters)) in self.splits.range(splits) {
             if let Some(Passed::Installed(at, since)) = account.passed(*index)
                 && voters.contains(&server)
-                && !held.is_some_and(|held| held.contains_key(right))
+                && !self.holds(node, *right)
                 && !self.released.contains(&(node, *right))
-                && !self
-                    .installed_voters
-                    .iter()
-                    .any(|wait| wait.node == node && wait.right == *right && wait.ended.is_none())
+                && self.waits_of(node, *right..=*right).next().is_none()
             {
                 opened.push(InstalledVoter {
                     node,
@@ -1290,20 +1381,34 @@ impl OneOwnerPerKey {
                 });
             }
         }
-        self.installed_voters.extend(opened);
+        for wait in opened {
+            let place = self.installed_voters.len();
+            self.open_waits.insert((wait.node, wait.right, place));
+            self.installed_voters.push(wait);
+        }
+    }
+
+    /// The waits of `node` that are open, for a right half among `rights`.
+    // D-NNN
+    fn waits_of(
+        &self,
+        node: u64,
+        rights: RangeInclusive<u64>,
+    ) -> impl Iterator<Item = &(u64, u64, usize)> {
+        let (first, last) = (*rights.start(), *rights.end());
+        self.open_waits
+            .range((node, first, 0)..=(node, last, usize::MAX))
     }
 
     /// Ends `node`'s open waits for `right`, or for every right half where `right` is
     /// `None`, at `at` (PROPOSED D-141).
     // PROPOSED(D-141)
     fn end_installed_voters(&mut self, node: u64, right: Option<u64>, at: Instant, how: WaitEnded) {
-        for wait in &mut self.installed_voters {
-            if wait.node == node
-                && wait.ended.is_none()
-                && right.is_none_or(|right| wait.right == right)
-            {
-                wait.ended = Some((at, how));
-            }
+        let rights = right.map_or(0..=u64::MAX, |right| right..=right);
+        let open: Vec<_> = self.waits_of(node, rights).copied().collect();
+        for wait in open {
+            self.open_waits.remove(&wait);
+            self.installed_voters[wait.2].ended = Some((at, how));
         }
     }
 
@@ -1338,15 +1443,15 @@ impl OneOwnerPerKey {
     /// already.
     fn hold(&mut self, node: u64, range: u64, start: &Bytes, end: &Bytes, since: Since) {
         self.held_since.entry((node, range)).or_insert(since);
-        self.owe(node, range);
         let held = self.spans.entry(node).or_default();
-        held.insert(range, (start.clone(), end.clone()));
+        held.set(range, Some((start.clone(), end.clone())));
+        self.owe(node, range);
         if self.overlap.is_some() {
             return;
         }
-        if let Some((other, (from, to))) = held
-            .iter()
-            .find(|(other, (from, to))| **other != range && from < end && start < to)
+        // D-NNN: no two of the node's other spans overlap, or the clause would have said so.
+        let held = &self.spans[&node];
+        if let Some((other, from, to)) = held.overlapped((start, end), true, |other| other != range)
         {
             self.overlap = Some(format!(
                 "one owner per key: node {node}'s replica of range {range} over [{start:?}, \
@@ -1367,19 +1472,18 @@ impl OneOwnerPerKey {
         let Some(held) = self.spans.get(&node) else {
             return;
         };
-        let installed: BTreeSet<u64> = spans
+        let installed: Set<u64> = spans
             .iter()
             .filter_map(|(start, _)| raft_group_of(start))
             .collect();
+        // D-NNN
+        let apart = self.overlap.is_none();
         self.install = spans
             .iter()
             .filter(|(start, _)| raft_group_of(start).is_none())
             .find_map(|(start, end)| {
-                held.iter()
-                    .find(|(other, (from, to))| {
-                        !installed.contains(other) && from < end && start < to
-                    })
-                    .map(|(other, (from, to))| {
+                held.overlapped((start, end), apart, |other| !installed.contains(&other))
+                    .map(|(other, from, to)| {
                         let of = installed.first().map_or_else(
                             || "no range".to_owned(),
                             |range| format!("range {range}"),
@@ -1427,18 +1531,18 @@ impl OneOwnerPerKey {
     /// traced apply should have made, so the reason is an apply.
     fn owed_and_missing(&self, node: u64, at: &str) -> Option<String> {
         let server = self.server_of(node);
-        let held = self.spans.get(&node);
-        self.splits
-            .iter()
-            .find_map(|((parent, index), (right, voters))| {
-                (voters.contains(&server)
-                    && self.owed.contains(&(node, *right))
-                    && !held.is_some_and(|held| held.contains_key(right)))
-                .then(|| {
-                    let passed = Some(Passed::Applied);
-                    Self::missing(node, *parent, *index, *right, passed, at)
-                })
+        // D-NNN: of each range that the node owes and has none of, the splits that make it.
+        let absent = self.absent.range((node, 0)..=(node, u64::MAX));
+        let (parent, index, right) = absent
+            .flat_map(|&(_, right)| {
+                self.makers
+                    .range((right, 0, 0)..=(right, u64::MAX, u64::MAX))
             })
+            .map(|&(right, parent, index)| (parent, index, right))
+            .filter(|(parent, index, _)| self.splits[&(*parent, *index)].1.contains(&server))
+            .min()?;
+        let passed = Some(Passed::Applied);
+        Some(Self::missing(node, parent, index, right, passed, at))
     }
 
     /// Folds one record.
@@ -1528,12 +1632,12 @@ impl OneOwnerPerKey {
                     // PROPOSED(D-141): a switch a crash cut before its read-back put P
                     // where this restatement states it.
                     if let Some(since) = self.switched_unread.remove(&(node, *range)) {
-                        let account = self.accounts.entry((node, *range)).or_default();
+                        let account = self.accounts.entry((*range, node)).or_default();
                         account.reach(*applied, Some(since));
                         self.restated_installs.push((node, *range, since));
                         self.crash_cut_installs += 1;
                     }
-                    let before = self.accounts.get(&(node, *range)).cloned();
+                    let before = self.accounts.get(&(*range, node)).cloned();
                     let stated = self.stating.entry(node).or_default();
                     stated.entry(*range).or_default().push(Stated {
                         at: *applied,
@@ -1565,7 +1669,7 @@ impl OneOwnerPerKey {
                 ..
             } if self.restated.contains(&node) => {
                 let since = self.switching.remove(&(node, *range)).unwrap_or(record.at);
-                let account = self.accounts.entry((node, *range)).or_default();
+                let account = self.accounts.entry((*range, node)).or_default();
                 account.reach(*last_index, Some(since));
                 self.open_installed_voters(node, *range, 0..=u64::MAX);
                 // D-220
@@ -1616,7 +1720,7 @@ impl OneOwnerPerKey {
             }
             TraceEvent::RangeRemoved { range, kept, .. } => {
                 if let Some(held) = self.spans.get_mut(&node) {
-                    held.remove(range);
+                    held.set(*range, None);
                 }
                 self.held_since.remove(&(node, *range));
                 // D-218: the node owes the range no more, and what the trace said of the
@@ -1630,6 +1734,9 @@ impl OneOwnerPerKey {
             }
             TraceEvent::NodeCrashed { .. } => {
                 self.spans.remove(&node);
+                // D-NNN: it holds nothing of what it owes until it states it again.
+                let owed = self.owed.range((node, 0)..=(node, u64::MAX));
+                self.absent.extend(owed);
                 self.held_since.retain(|(of, _), _| *of != node);
                 self.restated.remove(&node);
                 self.splitting.remove(&node);
@@ -1660,7 +1767,8 @@ impl OneOwnerPerKey {
                 self.spans.remove(&node);
                 self.held_since.retain(|(of, _), _| *of != node);
                 self.owed.retain(|(of, _)| *of != node);
-                self.accounts.retain(|(of, _), _| *of != node);
+                self.absent.retain(|(of, _)| *of != node);
+                self.accounts.retain(|(_, of), _| *of != node);
                 self.generations.retain(|(of, _), _| *of != node);
                 self.splitting.remove(&node);
                 self.stating.remove(&node);
@@ -1697,15 +1805,9 @@ impl OneOwnerPerKey {
                 // between its switch and its `RangeCreated`, or a split that became known
                 // while the node was down after R's creation.
                 let given: Vec<u64> = self
-                    .installed_voters
-                    .iter()
-                    .filter(|wait| wait.node == node && wait.ended.is_none())
-                    .map(|wait| wait.right)
-                    .filter(|right| {
-                        self.spans
-                            .get(&node)
-                            .is_some_and(|held| held.contains_key(right))
-                    })
+                    .waits_of(node, 0..=u64::MAX)
+                    .map(|(_, right, _)| *right)
+                    .filter(|right| self.holds(node, *right))
                     .collect();
                 for right in given {
                     self.end_installed_voters(node, Some(right), record.at, WaitEnded::Restated);
@@ -2026,9 +2128,9 @@ impl ServingWithinSpan {
 #[derive(Clone, Debug, Default)]
 pub struct GenerationsRise {
     /// Each (range, index) whose first applied write has been folded.
-    seen: BTreeMap<(u64, u64), ()>,
+    seen: Map<(u64, u64), ()>,
     /// Per key, the write that came last.
-    last: BTreeMap<Bytes, Written>,
+    last: Map<Bytes, Written>,
     /// The writes that wait or have waited, for the map did not show them to be right, in trace
     /// order.
     // D-224
@@ -2238,14 +2340,14 @@ impl GenerationsRise {
 #[derive(Clone, Debug, Default)]
 pub struct IdsUnique {
     /// The grant at each index of range 0 by its first apply: node, run, first, last.
-    granted: BTreeMap<u64, (u64, u64, u64, u64)>,
+    granted: Map<u64, (u64, u64, u64, u64)>,
     /// Every non-empty block granted by the first apply of its index: its first id to
     /// its last, the node it went to and the run its refill carried, for each block that
     /// starts there. The blocks are disjoint while the clause holds, one to a first id; a
     /// block granted over another's ids is kept beside it, since it was granted all the
     /// same.
     // PROPOSED(D-137): each block kept with its run.
-    blocks: BTreeMap<u64, Vec<(u64, u64, u64)>>,
+    blocks: Map<u64, Vec<(u64, u64, u64)>>,
     violation: Option<String>,
 }
 
@@ -2316,7 +2418,7 @@ impl IdsUnique {
     // D-106: the grants folded after the clause's violation.
     // PROPOSED(D-137): each block kept with its run.
     #[must_use]
-    pub fn blocks(&self) -> &BTreeMap<u64, Vec<(u64, u64, u64)>> {
+    pub fn blocks(&self) -> &Map<u64, Vec<(u64, u64, u64)>> {
         &self.blocks
     }
 
@@ -2325,10 +2427,17 @@ impl IdsUnique {
     /// while the blocks are disjoint, none if no block holds it.
     // D-106: the grants folded after the clause's violation.
     // PROPOSED(D-137): a holder is a node's run, not the node.
+    // D-NNN: while the blocks are disjoint, one that holds `id` is the last that starts there or
+    // before.
     #[must_use]
     pub fn holders_of(&self, id: u64) -> Vec<(u64, u64)> {
+        let last = self.blocks.range(..=id).next_back();
+        let from = match (&self.violation, last) {
+            (None, Some((first, _))) => *first,
+            _ => 0,
+        };
         self.blocks
-            .range(..=id)
+            .range(from..=id)
             .flat_map(|(_, held)| held.iter())
             .filter(|(last, _, _)| *last >= id)
             .map(|(_, node, run)| (*node, *run))
@@ -2388,23 +2497,23 @@ pub struct SplitLineage {
     /// its node's last `RangesRestated` stated it; `None` where no start of that node had
     /// stated one.
     // PROPOSED(D-137): the run that led the term.
-    leaders: BTreeMap<(u64, u64), (u64, Option<u64>)>,
+    leaders: Map<(u64, u64), (u64, Option<u64>)>,
     /// Each node's run, as its last `RangesRestated` stated it, until its `NodeCrashed`.
     // PROPOSED(D-137): the run stated at the node's start.
-    runs: BTreeMap<u64, u64>,
+    runs: Map<u64, u64>,
     /// The ids that are taken: of each right half that a split named, of each range made at the
     /// bootstrap, and of each that was installed or split where check 7's map had a value of it.
-    named: BTreeSet<u64>,
+    named: Set<u64>,
     /// What nodes had of ranges that check 7's map had no value of at that index.
     // D-224
-    early: BTreeMap<u64, Vec<Early>>,
+    early: Map<u64, Vec<Early>>,
     /// The first `RangeSplit` of each (parent, index): the right half and the key.
-    splits: BTreeMap<(u64, u64), (u64, Bytes)>,
+    splits: Map<(u64, u64), (u64, Bytes)>,
     /// Splits whose values await the first `RaftApply` of (parent, index), which
     /// carries the split entry's term: (parent, index) to the right half.
-    pending: BTreeMap<(u64, u64), u64>,
+    pending: Map<(u64, u64), u64>,
     /// The right halves' creations seen: right to (parent, floor index, floor term).
-    creations: BTreeMap<u64, (Option<u64>, u64, u64)>,
+    creations: Map<u64, (Option<u64>, u64, u64)>,
     /// The changes that wait for one before them, in trace order.
     // D-224
     waiting: Vec<Change>,
@@ -2902,14 +3011,14 @@ pub struct MetaNeverGoesBack {
     /// whose state starts again at the bootstrap's index 0 (D-098) — is compared with
     /// the later index as an earlier one, and does not replace what it named
     /// (D-109).
-    named: BTreeMap<Bytes, (Bytes, u64, u64)>,
+    named: Map<Bytes, (Bytes, u64, u64)>,
     /// The descriptors meta named before check 7 traced any value of their (range,
     /// generation), each equal to a statement a replica had traced before the meta apply:
     /// waiting for that first value, and judged against it on the record that puts it
     /// (D-192). A crash between a durable apply and its trace leaves the restatement as
     /// the only record of a descriptor its holder may send (SHARD.md §1, §5).
     // D-192
-    waiting: BTreeMap<(u64, u64), Vec<Waiting>>,
+    waiting: Map<(u64, u64), Vec<Waiting>>,
     /// How many named descriptors have waited, and how many of those the first value of
     /// their generation found equal.
     // D-192
@@ -3192,12 +3301,12 @@ impl MetaNeverGoesBack {
 #[derive(Clone, Debug, Default)]
 pub struct ClientRefreshes {
     /// Each operation's key, by (client, invoked).
-    keys: BTreeMap<(u64, u64), Bytes>,
+    keys: Map<(u64, u64), Bytes>,
     /// Each send's operation, by (client, seq).
-    sends: BTreeMap<(u64, u64), u64>,
+    sends: Map<(u64, u64), u64>,
     /// The highest generation a mismatch named for an operation's key, by (client,
     /// invoked).
-    demanded: BTreeMap<(u64, u64), u64>,
+    demanded: Map<(u64, u64), u64>,
     violation: Option<String>,
 }
 
@@ -3315,10 +3424,10 @@ pub struct PlaceholderGrantsNothing {
     /// The replicas each node holds: (node, range), from its `RangeCreated` of the range
     /// or a `RangesRestated` naming it, to its `RangeRemoved` of it or its node's
     /// `RaftRefused`.
-    held: BTreeSet<(u64, u64)>,
+    held: Set<(u64, u64)>,
     /// The placeholders each node has made: (node, range), from its
     /// `RangeReplicaCreated` to the range's creation there.
-    placeholders: BTreeSet<(u64, u64)>,
+    placeholders: Set<(u64, u64)>,
     violation: Option<String>,
 }
 
@@ -3437,21 +3546,32 @@ impl PlaceholderGrantsNothing {
 #[derive(Clone, Debug, Default)]
 pub struct Tiling {
     /// The keyspace, as disjoint and non-adjacent intervals keyed by start.
-    keyspace: BTreeMap<Bytes, Bytes>,
+    keyspace: Map<Bytes, Bytes>,
     /// The ranges whose bootstrap creation has added its span to the keyspace.
-    bootstrapped: BTreeSet<u64>,
+    bootstrapped: Set<u64>,
     /// Each range's latest value as last folded: its index in check 7's map and its span.
-    latest: BTreeMap<u64, Tile>,
+    latest: Map<u64, Tile>,
     /// The ranges a `RangeMerged` has named as `right`, each dropped at the first.
-    merged: BTreeSet<u64>,
+    merged: Set<u64>,
     /// The ranges dropped, each with the index a value of it must lie above to bring it
     /// back: the `Subsume` index the `RangeMerged` names, or the highest index check 7's
     /// map held for it at the drop where that is higher. A value at or below it is one
     /// traced late for an index below the merge, which is not the range's descriptor now
     /// and moves no latest span, as in a split's parent.
-    dropped: BTreeMap<u64, u64>,
-    /// The first part of the keyspace no latest span holds, as the spans stand.
-    gap: Option<(Bytes, Bytes)>,
+    dropped: Map<u64, u64>,
+    /// The latest spans that count: those of the ranges that are not in `dropped`.
+    // D-NNN
+    placed: Spans,
+    /// Where a span of `placed` that holds a key ends, and how many do.
+    // D-NNN
+    ends: Map<Bytes, usize>,
+    /// The places of the keyspace where a gap begins: each start of the keyspace, and each end
+    /// of a span within it, that no span holds. The first uncovered key after such a place or
+    /// at it is the place itself, so the spans tile the keyspace while there is none. Where two
+    /// spans overlap, a place can be here that one of them holds. A look at all the spans that
+    /// finds no gap takes it out.
+    // D-NNN
+    bare: Set<Bytes>,
     /// The gaps that wait, in trace order.
     // D-224
     waiting: Vec<Gap>,
@@ -3532,10 +3652,11 @@ impl Tiling {
                     let highest = descriptors
                         .by_range
                         .get(right)
-                        .and_then(BTreeMap::last_key_value)
+                        .and_then(Map::last_key_value)
                         .map_or(0, |(index, _)| *index);
                     self.dropped.insert(*right, highest.max(*right_index));
-                    self.gap = self.first_gap();
+                    let was = self.place(*right);
+                    self.look_again(was);
                     self.settle(descriptors);
                 }
             }
@@ -3545,12 +3666,17 @@ impl Tiling {
                 effect: effect @ (ApplyEffect::Took | ApplyEffect::Aborted | ApplyEffect::Refused),
                 ..
             } => {
-                if self.gap.is_none() {
+                if self.bare.is_empty() {
+                    return;
+                }
+                let gaps = self.gaps();
+                if gaps.is_empty() {
+                    self.bare.clear();
                     return;
                 }
                 let stated: Vec<_> = descriptors.stated_past_the_latest().collect();
                 let spans = in_order(stated.iter().map(|(_, statement)| &statement.held));
-                for (start, end) in self.gaps() {
+                for (start, end) in gaps {
                     let words = format!(
                         "ranges tile the keyspace: after node {node:?}'s apply of range \
                          {range}'s index {index}, a range command that applied as {}, no \
@@ -3584,6 +3710,7 @@ impl Tiling {
         if start >= end {
             return;
         }
+        let new = (start.clone(), end.clone());
         let (mut low, mut high) = (start, end);
         let met: Vec<Bytes> = self
             .keyspace
@@ -3593,11 +3720,13 @@ impl Tiling {
             .collect();
         for from in met {
             if let Some(until) = self.keyspace.remove(&from) {
+                self.bare.remove(&from);
                 low = low.min(from);
                 high = high.max(until);
             }
         }
-        self.keyspace.insert(low, high);
+        self.keyspace.insert(low.clone(), high);
+        self.look_again([new, (low.clone(), low)]);
     }
 
     /// Takes `range`'s latest value from check 7's map, and where it changed — or the
@@ -3612,9 +3741,6 @@ impl Tiling {
         widened: bool,
     ) {
         let Some(values) = descriptors.by_range.get(&range) else {
-            if widened {
-                self.gap = self.first_gap();
-            }
             return;
         };
         let Some((index, held)) = values.last_key_value() else {
@@ -3636,9 +3762,15 @@ impl Tiling {
         if !(changed || back || widened) {
             return;
         }
+        let moved = self.place(range);
         if (changed || back) && !self.dropped.contains_key(&range) {
             let mut waits = Vec::new();
-            for (other, held) in &self.latest {
+            // D-NNN: while no overlap waits, no two of the spans that count overlap.
+            let apart = self.overlaps.is_empty();
+            for other in &self.placed.may_overlap(&tile.start, &tile.end, apart) {
+                let Some(held) = self.latest.get(other) else {
+                    continue;
+                };
                 if *other == range
                     || self.dropped.contains_key(other)
                     || held.start >= tile.end
@@ -3674,7 +3806,63 @@ impl Tiling {
             self.waited += waits.len();
             self.overlaps.extend(waits);
         }
-        self.gap = self.first_gap();
+        self.look_again(moved);
+    }
+
+    /// Brings `placed` and `ends` up to `range`'s latest span, and gives back the span that stood
+    /// there before and the one that does now.
+    // D-NNN
+    fn place(&mut self, range: u64) -> Vec<(Bytes, Bytes)> {
+        let tile = self.latest.get(&range);
+        let now = tile
+            .filter(|_| !self.dropped.contains_key(&range))
+            .map(|tile| (tile.start.clone(), tile.end.clone()));
+        let was = self.placed.set(range, now.clone());
+        if let Some((start, end)) = &was
+            && start < end
+            && let Some(many) = self.ends.get_mut(end)
+        {
+            *many -= 1;
+            if *many == 0 {
+                self.ends.remove(end);
+            }
+        }
+        if let Some((start, end)) = &now
+            && start < end
+        {
+            *self.ends.entry(end.clone()).or_default() += 1;
+        }
+        was.into_iter().chain(now).collect()
+    }
+
+    /// Asks again, of each place within `spans` or at an end of one, whether a gap begins there.
+    // D-NNN
+    fn look_again(&mut self, spans: impl IntoIterator<Item = (Bytes, Bytes)>) {
+        for (start, end) in spans {
+            let within = || start.clone()..=start.clone().max(end.clone());
+            let mut places: Vec<Bytes> = vec![start.clone(), end.clone()];
+            places.extend(self.ends.range(within()).map(|(at, _)| at.clone()));
+            places.extend(self.keyspace.range(within()).map(|(at, _)| at.clone()));
+            for at in places {
+                let begins = (self.ends.contains_key(&at) || self.keyspace.contains_key(&at))
+                    && (self.keyspace.range(..=at.clone()).next_back())
+                        .is_some_and(|(_, until)| *until > at)
+                    && !self.is_held(&at);
+                if begins {
+                    self.bare.insert(at);
+                } else {
+                    self.bare.remove(&at);
+                }
+            }
+        }
+    }
+
+    /// Whether the last of the latest spans that starts at the key `at` or before holds it. While
+    /// no two of them overlap, no other can.
+    // D-NNN
+    fn is_held(&self, at: &Bytes) -> bool {
+        let before = self.placed.live.range(..=(at.clone(), u64::MAX));
+        (before.rev().next()).is_some_and(|(_, end)| end > at)
     }
 
     /// Lets go of what waits no longer. A gap is closed where the latest spans hold it, and so do
@@ -3704,11 +3892,6 @@ impl Tiling {
             meet || !overlap.clear.iter().any(landed)
         });
         (self.waiting, self.overlaps) = (waiting, overlaps);
-    }
-
-    /// The first part of the keyspace that no latest span of a range not dropped holds.
-    fn first_gap(&self) -> Option<(Bytes, Bytes)> {
-        self.gaps().into_iter().next()
     }
 
     /// Every part of the keyspace that no latest span of a range not dropped holds.
@@ -3794,7 +3977,7 @@ struct ElectedLeader {
 /// applied index. The apply record supplies independent evidence from the apply task.
 #[derive(Clone, Debug, Default)]
 struct ChangeAfterFirstApply {
-    leaders: BTreeMap<(u64, u64), ElectedLeader>,
+    leaders: Map<(u64, u64), ElectedLeader>,
     violation: Option<String>,
 }
 

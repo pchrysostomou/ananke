@@ -142,9 +142,9 @@ pub enum NodeVariant {
     /// A freed receive slot reserved for the waiter at the head of the queue, instead
     /// of granted to a waiter when its next chunk arrives. The reservation is held for
     /// a (range, sender) that may never send again — its leader changed while it
-    /// waited, which is the case §11 raft 14 exists for — and nothing here has a clock
-    /// to reclaim it, so the node's slots fill with reservations for departed senders
-    /// and it re-seeds nothing more (SHARD.md §12; Q14).
+    /// waited, which is the case §11 raft 14 exists for. No stream has such a slot, so
+    /// none stands still in it (D-238), and the node's slots fill with reservations for
+    /// departed senders and it re-seeds nothing more (SHARD.md §12; Q14).
     SlotReservedForWaiter,
     /// Every core of the node seeded from the node's own stream, `env.rng()`, rather
     /// than from `n{id}/r{range}/protocol` (D-057, `Environment::range_rng`). The
@@ -615,6 +615,12 @@ pub enum NodeVariant {
     /// run is the run of the node before D-226.
     // D-226: a stream is known by its take as well.
     StreamOfNoTake,
+    /// A receive slot stays with its stream however long that has got no further: the node
+    /// before D-238. A leader that is gone keeps its slot, if its range's next leader asks for
+    /// none, and so does a stream whose range has left the node. A node whose slots are all
+    /// taken so gets no snapshot of any other range until it starts anew.
+    // D-238: a slot whose stream stands still goes to one that asks.
+    StuckSlotIsKept,
 }
 
 impl NodeVariant {
@@ -682,6 +688,7 @@ impl NodeVariant {
         NodeVariant::UnfinishedReseedOpened,
         NodeVariant::JobsRunInsideTheSwitch,
         NodeVariant::StreamOfNoTake,
+        NodeVariant::StuckSlotIsKept,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -922,15 +929,17 @@ impl NodeVariant {
             NodeVariant::UnheldLocalDropped => 1 << 56,
             // D-180: a placeholder's rejection dropped where it has no route.
             NodeVariant::PlaceholderRefusalDropped => 1 << 57,
-            // Bit 58 was `UnanswerableStreamTakesASlot`, whose rule went with D-230: every
-            // stream can be answered now.
+            // D-238: a slot stays with a stream that stands still. The bit was
+            // `UnanswerableStreamTakesASlot`'s, whose rule went with D-230: every stream can be
+            // answered now.
+            NodeVariant::StuckSlotIsKept => 1 << 58,
             // D-212: a re-seed that ends with no marker and is opened without one.
             NodeVariant::UnfinishedReseedOpened => 1 << 59,
             // D-217: a clean-up of old versions that reads the record before the listing.
             NodeVariant::SweepReadsTheRecordFirst => 1 << 60,
             // D-220: the jobs of a range run inside its install's switch.
             NodeVariant::JobsRunInsideTheSwitch => 1 << 61,
-            // D-226: a stream is known by its take as well. Bits 49 and 58 are left.
+            // D-226: a stream is known by its take as well. Bit 49 is left.
             NodeVariant::StreamOfNoTake => 1 << 62,
         }
     }
@@ -1001,6 +1010,7 @@ impl NodeVariant {
             NodeVariant::UnfinishedReseedOpened => "UnfinishedReseedOpened",
             NodeVariant::JobsRunInsideTheSwitch => "JobsRunInsideTheSwitch",
             NodeVariant::StreamOfNoTake => "StreamOfNoTake",
+            NodeVariant::StuckSlotIsKept => "StuckSlotIsKept",
         }
     }
 }
@@ -1127,7 +1137,7 @@ mod tests {
         // D-220
         // D-226
         // D-230: D-180's second one went with its rule.
-        assert_eq!(NodeVariant::BUGS.len(), 62);
+        assert_eq!(NodeVariant::BUGS.len(), 63);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
