@@ -62,7 +62,11 @@ pub const SILENT: Duration = Duration::from_secs(5);
 pub const AGAIN: Duration = Duration::from_millis(1_400);
 /// And how many other ranges come in between at least: the task leaves the range alone for five
 /// rounds, and each of them has another range handed over. This is the rule's own number and has no
-/// margin. On 1,000 seeds it was 5 on 138, 6 on 861 and 7 on one.
+/// margin. No order of events gives fewer: a round counts only if the range's leader has answered,
+/// and it always finds another range to hand over, since the full node keeps range 0 and leads far
+/// more than the third node, which answers within a few of the 100 ms because no message is lost.
+/// On 1,000 seeds it was 5 on 138, 6 on 861 and 7 on one: a round that ends before the hand-over's
+/// limit is one more.
 pub const BETWEEN: usize = 5;
 /// How often the driver looks while it waits for a hand-over: less than a message takes.
 const LOOK: Duration = Duration::from_micros(100);
