@@ -86,8 +86,19 @@ use crate::variant::{NodeVariant, NodeVariants};
 
 /// What the node's `snapshot` task takes from its queue.
 pub enum SnapJob {
-    /// Sweep checkpoint versions left behind by a crash after a durable retirement.
+    /// Sweep what a crash after a durable removal left of a range in the engine's directory: the
+    /// versions of its checkpoint and what its streams staged. A start pushes it for every marked
+    /// range that it does not host, before it spawns the node's tasks, and the `snapshot` task
+    /// takes its jobs in their order. So it is over before the first chunk of a later stream can
+    /// come to the same staging directory.
+    // D-NNN: and the staging directories, which a range that was merged away has for good.
     SweepRetired(RangeId),
+    /// A merge has taken this range in, and its replica has left the node: its batch is durable and
+    /// [`leave_the_tables`] has run, both in the `apply` task, which does not wait for this. What
+    /// the `snapshot` task alone keeps of the range goes now. Then the word goes to the `raft`
+    /// task, which has held the range's core until here.
+    // D-NNN: one way to take a replica off a node.
+    TakenIn(RangeId),
     /// Delete this incarnation after its Raft core is held and earlier applies finish.
     Collect(Collection),
     /// A core asked for a stream of `range`'s snapshot to a follower behind its
@@ -1197,6 +1208,42 @@ impl Stagings {
     fn may_hold(&self, dir: &Path) -> bool {
         self.known.get(dir).copied().unwrap_or(self.others)
     }
+
+    /// The directories known to be of `range` in which something may lie.
+    // D-NNN: one way to take a replica off a node.
+    fn of(&self, range: RangeId) -> Vec<PathBuf> {
+        let its = |dir: &Path| {
+            let name = dir.file_name().map(|name| name.to_string_lossy());
+            name.is_some_and(|name| snapshot::stages(&name, range))
+        };
+        let known = self.known.iter();
+        let holding = known.filter(|(dir, holds)| **holds && its(dir));
+        holding.map(|(dir, _)| dir.clone()).collect()
+    }
+}
+
+/// Takes `range`, whose replica has left this node, out of the tables that all the node's tasks
+/// read. Whoever took the replica off the disk calls it, a collection or a merge that took the
+/// range in, always in this order:
+///
+/// 1. it holds the range ([`SwitchOrSplit`]), and keeps the hold until this has returned;
+/// 2. the range's mark is durable. The caller decides what it says, and what the batch holds and
+///    which cause its record names;
+/// 3. the batch is durable, and `RangeRemoved` traced with it;
+/// 4. this, and then the `snapshot` task lets go of what it alone keeps of the range
+///    (`Task::forget`) and says the word that ends the hold of the core.
+// D-NNN: one way to take a replica off a node.
+pub(crate) fn leave_the_tables<E: Environment>(
+    range: RangeId,
+    stores: &std::sync::Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>,
+    descriptors: &std::sync::Mutex<BTreeMap<RangeId, RangeDescriptor>>,
+    applied: &std::sync::Mutex<BTreeMap<RangeId, crate::server::Applied>>,
+    placeholders: &std::sync::Mutex<BTreeSet<RangeId>>,
+) {
+    lock(stores).remove(&range);
+    lock(descriptors).remove(&range);
+    lock(applied).remove(&range);
+    lock(placeholders).remove(&range);
 }
 
 /// The node's `snapshot` task.
@@ -1416,8 +1463,14 @@ impl<E: Environment> Task<E> {
         match job {
             SnapJob::SweepRetired(range) => {
                 if !lock(&self.stores).contains_key(&range) {
-                    self.sweep_versions(range, &BTreeSet::new()).await;
+                    self.sweep_gone(range).await;
                 }
+            }
+            SnapJob::TakenIn(range) => {
+                self.forget(range).await;
+                let result = Ok(true);
+                self.local
+                    .push(crate::server::Local::MergeFinished { range, result });
             }
             SnapJob::Collect(order) => {
                 let range = order.descriptor().range;
@@ -1560,26 +1613,47 @@ impl<E: Environment> Task<E> {
             }
             return Ok(false);
         }
-        lock(&self.stores).remove(&range);
-        lock(&self.descriptors).remove(&range);
-        lock(&self.applied).remove(&range);
-        lock(&self.placeholders).remove(&range);
+        leave_the_tables(
+            range,
+            &self.stores,
+            &self.descriptors,
+            &self.applied,
+            &self.placeholders,
+        );
+        self.forget(range).await;
+        Ok(true)
+    }
+
+    /// What this task alone keeps of a range goes, once the range's replica has left the node and
+    /// [`leave_the_tables`] has run: its streams, in and out, and then its files.
+    ///
+    /// Between the two no stream of the range begins here. The tables have no replica of it, and it
+    /// is no placeholder: the `raft` task makes one only of a range with no core, and it holds the
+    /// core until this has ended.
+    ///
+    /// A crash before this, or inside it, needs no repair. The streams are in memory only, and the
+    /// files are what the next start sweeps for a range that has a mark and no replica
+    /// ([`SnapJob::SweepRetired`], which `server::run` pushes for each of `marks.departed()`).
+    // D-NNN: one way to take a replica off a node.
+    async fn forget(&mut self, range: RangeId) {
         self.as_placeholder.remove(&range);
-        let staged: Vec<_> = self
-            .receiving
-            .keys()
-            .filter(|(r, _)| *r == range)
-            .map(|&(_, peer)| self.plan.staging(range, peer))
-            .collect();
         self.plan.forget(range);
         self.sending.retain(|&(r, _), _| r != range);
         self.receiving.retain(|&(r, _), _| r != range);
         self.overlapped.retain(|&(r, _), _| r != range);
-        for dir in staged {
+        self.sweep_gone(range).await;
+    }
+
+    /// Empties what a replica that has left the node leaves in the engine's directory: the staging
+    /// directories of its streams, where something may lie in them, and every version of its
+    /// checkpoint. Where the open found no such directory and this task staged nothing, the disk is
+    /// not asked for the first.
+    // D-NNN: one way to take a replica off a node.
+    async fn sweep_gone(&mut self, range: RangeId) {
+        for dir in self.stagings.of(range) {
             let _ = self.empty(&dir).await;
         }
         self.sweep_versions(range, &BTreeSet::new()).await;
-        Ok(true)
     }
 
     /// The deletion of [`RangeVariant::RemovalNotDurable`]: a tombstone for each key that
@@ -5737,6 +5811,88 @@ pub(crate) mod tests {
                 "{meanwhile:?}: the install is given up, and its sender streams again"
             );
         }
+    }
+
+    /// Between the two halves of what follows a merge's batch. The `apply` task has the batch
+    /// durable and R out of the tables, and the `snapshot` task has not come to its own part. A
+    /// chunk of R that comes now begins nothing and is answered by nobody, as on any node that has
+    /// no replica of the range. Then the task lets go of the stream that it was receiving and
+    /// empties what that had staged. Only then the `raft` task hears the word that ends the hold of
+    /// R's core, on which it could take the range for one that it does not know.
+    // D-NNN: one way to take a replica off a node.
+    #[test]
+    fn a_range_that_a_merge_took_in_is_let_go_whole_before_the_word_for_its_core() {
+        let staged = |env: ananke_env::sim::SimEnv| async move {
+            let names = env.fs().read_dir(Path::new("/n1/staging-r2-s3")).await;
+            names.map_or(0, |names| names.len())
+        };
+        let chunk = |take| Message::InstallSnapshot {
+            term: 2,
+            last_index: 30,
+            last_term: 2,
+            take,
+            file: Bytes::from_static(b"CURRENT"),
+            offset: 0,
+            total: 8,
+            done: false,
+            data: Bytes::from_static(b"MANI"),
+        };
+        on_a_node_with_a_disk(move |env| async move {
+            let own = described(R2, "k2", "k4", 1);
+            let (mut task, store, local, follower) = task_on(&env, R2, &[own]).await;
+            task.chunk(R2, asker(FOLLOWER), chunk(TAKE)).await;
+            assert!(answered(&env, &follower).await.is_some());
+            assert_eq!(staged(env.clone()).await, 1, "a stream of R under way");
+
+            // What the merge's apply does, in its order.
+            let hold = task.switching.try_enter(R2).expect("nobody has R");
+            let mark = Mark {
+                excluded_at: u64::MAX,
+                term: 2,
+                vote: None,
+            };
+            let (dir, variants) = (task.base_dir.clone(), RangeVariants::correct());
+            let raised = task.marks.raise(&env, &dir, R2, mark, variants).await;
+            raised.expect("the mark is durable");
+            let span = Bytes::from_static(b"k2")..Bytes::from_static(b"k4");
+            let batch = store
+                .engine()
+                .delete_ranges(vec![store.prefix().span(), span]);
+            batch.await.expect("the batch is durable");
+            leave_the_tables(
+                R2,
+                &task.stores,
+                &task.descriptors,
+                &task.applied,
+                &task.placeholders,
+            );
+            drop(hold);
+
+            task.chunk(R2, asker(FOLLOWER), chunk(TAKE + 1)).await;
+            assert_eq!(answered(&env, &follower).await, None, "a chunk in between");
+            assert_eq!(staged(env.clone()).await, 1, "it staged nothing");
+            assert!(local.remove_first(|_| true).is_none(), "and no word yet");
+
+            let heard = Queue::new();
+            env.spawn("raft", {
+                let (env, local, heard) = (env.clone(), local.clone(), heard.clone());
+                async move {
+                    let word = local.pop().await;
+                    heard.push((word, staged(env).await));
+                }
+            });
+            task.job(SnapJob::TakenIn(R2)).await;
+            let (word, left) = heard.pop().await.expect("the raft task hears");
+            assert!(matches!(
+                word,
+                Some(crate::server::Local::MergeFinished {
+                    range: R2,
+                    result: Ok(true)
+                })
+            ));
+            assert_eq!(left, 0, "what the stream staged was gone before the word");
+            assert!(task.receiving.is_empty() && task.stagings.of(R2).is_empty());
+        });
     }
 
     /// #120's second silence: the task answers nothing while it makes an install, so it

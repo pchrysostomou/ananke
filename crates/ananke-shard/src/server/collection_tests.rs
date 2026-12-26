@@ -2052,14 +2052,16 @@ fn asked_through_a_collection(
     (answers, told)
 }
 
-/// The files in server 1's checkpoints of X, by their paths under its directory.
-async fn checkpoints_of_x(env: SimEnv) -> Vec<PathBuf> {
+/// The files in server 1's checkpoints of X and in what streams of X staged there, by their paths
+/// under its directory.
+async fn files_of_x(env: SimEnv) -> Vec<PathBuf> {
     let (fs, base) = (env.fs(), Path::new("/n1"));
     let mut files = Vec::new();
     for name in fs.read_dir(base).await.expect("the node's directory") {
         let version = name.to_str().and_then(crate::snapshot::parse_version);
-        if version.is_some_and(|(range, _, _)| range == X) {
-            let held = fs.read_dir(&base.join(&name)).await.expect("a checkpoint");
+        let stages = crate::snapshot::stages(&name.to_string_lossy(), X);
+        if stages || version.is_some_and(|(range, _, _)| range == X) {
+            let held = fs.read_dir(&base.join(&name)).await.expect("a directory");
             files.extend(held.iter().map(|file| name.join(file)));
         }
     }
@@ -2067,13 +2069,19 @@ async fn checkpoints_of_x(env: SimEnv) -> Vec<PathBuf> {
 }
 
 /// A crash right behind the switch that deletes a collected replica leaves the checkpoint of the
-/// replica's last take, a copy of all that the range held, on a node that has left the range. The
-/// next start empties it. Nothing else would: a range empties its old checkpoints behind a take of
-/// its own, and it takes none on a node that has no replica of it.
+/// replica's last take, a copy of all that the range held, on a node that has left the range. And
+/// it leaves what a stream of the range had staged. The next start empties both. Nothing else
+/// would: a range empties its old checkpoints behind a take of its own, and it takes none on a node
+/// that has no replica of it. A staging directory is emptied before the next stream from the same
+/// server, and a range that was merged away has no next stream.
+///
+/// The disk is the same where a merge took the replica off the node and the crash came before the
+/// `snapshot` task's part, which is why that part needs no repair of its own.
 ///
 /// The first run is the whole node's, which makes the replicas. In the second the replica takes a
 /// checkpoint and is collected, by the node's own tasks. The third is the whole node's again.
 // D-166
+// D-NNN: the staging directories too.
 #[test]
 fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
     let config = || ServerConfig {
@@ -2113,7 +2121,7 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
         let (env, found) = (sim.env(node), Arc::new(Mutex::new(None)));
         env.clone().spawn("lists", {
             let found = found.clone();
-            async move { *lock(&found) = Some(checkpoints_of_x(env).await) }
+            async move { *lock(&found) = Some(files_of_x(env).await) }
         });
         sim.run_for(Duration::from_secs(1));
         let files = lock(&found).take();
@@ -2146,6 +2154,20 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
         for work in [ApplyWork::Entries(vec![entry]), ApplyWork::Take] {
             applier.run(ApplyJob { range: X, work }).await;
         }
+        // A stream of an earlier run, which this one knows nothing of.
+        let (fs, staging) = (env.fs(), crate::snapshot::staging_name(X, ServerId(2)));
+        let staging = Path::new("/n1").join(staging);
+        fs.create_dir_all(&staging).await.expect("a directory");
+        let options = ananke_env::OpenOptions::new().write(true).create(true);
+        let file = fs.open(&staging.join("CURRENT"), options).await;
+        let file = file.expect("a file");
+        file.write_at(0, Bytes::from_static(b"1"))
+            .await
+            .expect("a write");
+        file.sync().await.expect("a sync");
+        for dir in [&staging, Path::new("/n1")] {
+            fs.sync_dir(dir).await.expect("a sync");
+        }
         let proof = silent(&env, &mut host);
         host.snaps.push(SnapJob::Collect(Collection::Proven(proof)));
         snapshot_task(&env, &host, &local).run().await;
@@ -2162,7 +2184,10 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
     sim.restart(node);
 
     let left = held(&mut sim);
-    assert!(!left.is_empty(), "the crash leaves the checkpoint's files");
+    let staged = left.iter().filter(|file| file.starts_with("staging-r2-s2"));
+    let staged = staged.count();
+    assert_eq!(staged, 1, "the crash leaves what a stream staged: {left:?}");
+    assert!(left.len() > 1, "the crash leaves the checkpoint's files");
     let started = sim.trace().len();
     runs(&mut sim);
     let departed = |record: &TraceRecord| {

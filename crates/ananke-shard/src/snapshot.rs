@@ -80,6 +80,14 @@ pub fn staging_name(range: RangeId, from: ServerId) -> String {
     format!("staging-{range}-s{}", from.0)
 }
 
+/// Whether `name` is of a directory that a stream of `range` stages into, whoever sends it. The
+/// name that a range has for all its senders under `StagingKeyedByRange` counts as well.
+// D-NNN: one way to take a replica off a node.
+pub(crate) fn stages(name: &str, range: RangeId) -> bool {
+    let sent = name.strip_prefix(&format!("staging-{range}"));
+    sent.is_some_and(|sent| sent.is_empty() || sent.starts_with("-s"))
+}
+
 /// The name of a version directory: `snap-r<range>-<index>-<take>`.
 ///
 /// Today's is `snap-<index>-<take>` (snapshot.rs:119-121), which on a node collides
@@ -1399,6 +1407,8 @@ mod tests {
         assert_eq!(version_name(R1, 9, 2), "snap-r1-9-2");
         assert_eq!(parse_version("snap-r1-9-2"), Some((R1, 9, 2)));
         assert_eq!(staging_name(R2, S3), "staging-r2-s3");
+        assert!(stages(&staging_name(R2, S3), R2) && stages("staging-r2", R2));
+        assert!(!stages("staging-r21-s3", R2) && !stages("staging-r1-s2", R2));
         // The one-group layout belongs to no range, so no range's sweep proposes it.
         assert_eq!(parse_version("snap-9-2"), None);
         assert_eq!(parse_version("snap-9"), None);
