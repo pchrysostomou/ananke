@@ -619,7 +619,9 @@ fn each_end_is_asked_of_a_whole_run() {
     }));
     let checker = folded(&gap);
     let named = checker.verdict();
-    let said = named.clone().expect_err("an entry that is no split took the span");
+    let said = named
+        .clone()
+        .expect_err("an entry that is no split took the span");
     assert!(
         said.starts_with("descriptor lineage: range 2's value at index 5"),
         "{said}"
