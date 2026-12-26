@@ -138,6 +138,7 @@ use crate::ranges::{FIRST_RANGE, HOSTED, META_RANGE, ROOT_RANGE};
 use crate::split;
 
 mod back;
+mod in_the_way;
 pub use back::Back;
 
 /// The nodes: three bootstrap nodes and one that joins.
@@ -306,11 +307,36 @@ pub enum Shape {
     /// A range that comes back to a node that left it (#346).
     // D-211
     Back(Back),
+    /// An old replica that stands in the way of a new one.
+    // D-254
+    InTheWay {
+        /// The new range's leader commits nothing without its replica there: its other follower
+        /// is down.
+        needed: bool,
+        /// The first answer to the node's question is lost.
+        lost: bool,
+    },
 }
 
 impl Shape {
     /// Every shape.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 34] = [
+        Shape::InTheWay {
+            needed: false,
+            lost: false,
+        },
+        Shape::InTheWay {
+            needed: false,
+            lost: true,
+        },
+        Shape::InTheWay {
+            needed: true,
+            lost: false,
+        },
+        Shape::InTheWay {
+            needed: true,
+            lost: true,
+        },
         Shape::Dropped(Dropped::Leader),
         Shape::Dropped(Dropped::LeaderRestarted),
         Shape::Dropped(Dropped::LeaderUnapplied),
@@ -368,6 +394,12 @@ impl Shape {
             Shape::Unheld => "collection-unheld",
             Shape::HeldSuccess => "collection-held-success",
             Shape::Back(how) => how.name(),
+            Shape::InTheWay { needed, lost } => match (needed, lost) {
+                (false, false) => "collection-in-the-way",
+                (false, true) => "collection-in-the-way-lost",
+                (true, false) => "collection-in-the-way-needed",
+                (true, true) => "collection-in-the-way-needed-lost",
+            },
         }
     }
 
@@ -1375,6 +1407,7 @@ pub fn run_on(
         Shape::Unheld => bench.unheld(),
         Shape::HeldSuccess => bench.held_success(),
         Shape::Back(how) => bench.back(how),
+        Shape::InTheWay { needed, lost } => bench.in_the_way(needed, lost),
     };
     bench.pump();
     bench.report.unbuilt = driven.err();
