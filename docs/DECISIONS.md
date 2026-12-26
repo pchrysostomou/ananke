@@ -46837,7 +46837,8 @@ that #220 counted in ten thousand seeds.
 1. **Who votes.** A placeholder answers a request for a vote as a Raft server with an empty log does, if its node's engine, which
    is all that the node has on its disk, has never held the range. It is silent, as before, in three cases: where the engine was built
    anew after its store was lost (a re-seed, D-035), where the node has a mark that says it held a replica of the range and deleted it
-   (D-211), and while a replica of the range is on the node or being made there.
+   (D-211), and while a replica of the range is on the node or being made there. A start can also find something of a range that is
+   neither a replica nor a promise. No node that is right writes that, and the placeholder of such a range is silent too.
 2. **The promise.** The term and the vote are on the disk, under the range's own prefix, before the answer leaves. A node votes
    once in a term, over a restart too.
 3. **The promise goes on.** Whatever makes a replica on that node, the apply of the split or an install, reads the promise. The
@@ -46914,14 +46915,15 @@ and then a second candidate of that term is refused its pre-vote.
 
 An append from a term before the promise's is refused with the promise's term, as at any server, so its leader steps down. An append
 raises no promise. A pre-vote is granted for a later term, unless the node has heard a leader within a minimum election timeout or has
-not run for that long (D-215).
+not run for that long (D-215). `a_placeholder_votes_for_nobody_while_it_hears_a_leader` holds these, to the millisecond.
 
 ### What the trace says, and what check 20 asks
 
 Check 20 was "a placeholder grants nothing", and every grant was a violation. A correct node's trace now says what its placeholder
 has promised (`RangePromised`): when the placeholder is made, which after a restart is what the disk had, and after each vote's
 write, before the vote. Check 20 is "a placeholder votes once" (SHARD.md §8). It names a grant where the node has lost a store or
-has held the range, a grant with no such promise behind it, a promise that goes back, and a replica that does not go on from it.
+has held the range, a grant with no such promise behind it, a promise that goes back, a promise said beside a replica of the range,
+and a replica that does not go on from the promise.
 
 `UninitialisedReplicaVotes` keeps nothing, so it says nothing, and the check names its first grant as before, a pre-vote or a vote.
 Each of its grants is still named alone. A vote that a restart has lost is named when the node makes the placeholder again, so no
@@ -47010,10 +47012,10 @@ too, and on 32 of seeds 0 to 199 it came first, so node 4 crashed before its app
 The bound on how soon meta names every range (D-113 §6) excused a right half that nobody can lead, because of #220 and until it is
 mended. Now it excuses such a range only where the votes of its placeholders do not make a majority either
 (`RightHalf::still_excused`): two voters lost their stores, or one did and the other had left the range, or no voter has it. #220's own
-shape is asked like any range. Over 1,000 seeds of the sharded sweep the exception takes no
-range, and none ends with nobody who can lead it. Without the rule 21 ranges on 17 of the same seeds do
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51957242894)). The bound itself holds on all of them either way, so what shows
-the narrower exception is a unit test.
+shape is asked like any range. A voter whose split made no R beside a part of it (D-214) is not among those that vote: its
+replica of P is quarantined, so its node has lost a store. Over 1,000 seeds of the sharded sweep the exception takes no range,
+and none ends with nobody who can lead it. Without the rule 21 ranges on 17 of the same seeds do ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957242894)). The bound itself holds
+on all of them either way, so what shows the narrower exception is a unit test.
 
 ### What the pre-vote check reads of a promise
 
@@ -47026,6 +47028,10 @@ check read a raise from 1 to 2 ([run](https://github.com/pchrysostomou/ananke/ac
 Now the isolation may end in the promised term too, if that is the later one, and in no other. The promise has to be the same node's and
 the same range's, and made before the isolation by the step that took the request for the vote. Its record has that step's time now, as
 the vote's has. It counts until the replica has said a term of its own, or the store that it was written in is lost.
+
+An install can make the replica inside the isolation, by a stream from a term before the promise's, and its core can say its first term
+after the isolation. Then nothing in the isolation says a term. The check read that as term 0 and would have named a correct node, "from
+1 to 0". Now it asks nothing of a window that ends without a term. No run had come to it: a reviewer found the order by reading.
 
 ### What the new tests weigh
 
@@ -47070,6 +47076,10 @@ snapshot from after the split takes R's keys away on a node that never applied t
 happened to two nodes and the third one loses its store, R is gone, with writes that P had acknowledged. No vote can mend that,
 and nothing did before. What changes is how long it can last: R now has its leader at once, and the leader brings the others
 their copies. The model has the order in three steps (`Found::gone`).
+
+**A disk that was emptied** (#43). A node that starts on one under an id that was in use has no re-seed, no mark and no replica to
+show, and it votes for ranges that its lost disk had held. RAFT.md §1 forbids such a start, and nothing in a cluster sees one. Before
+this entry such a node voted for no right half until an install had made its replica.
 
 **Two impaired voters** (#44). With two stores lost, or with one node on a rebuilt engine from before R and one store lost, one
 voter is left that may vote, as before.

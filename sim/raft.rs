@@ -6240,6 +6240,12 @@ impl Report {
             },
         };
         let after = Self::term_by(records, streams, range, server, time, until);
+        // D-NNN: 0 is no term. An install made the replica in the window, by a stream of an earlier
+        // term than the node's promise, and its core says the promise's after the window. Every
+        // other term that a window can begin with is one that it can end with too.
+        if after == 0 {
+            return Ok(());
+        }
         // D-NNN: what its disk had is no raise, and anything above it is one.
         let promised = Self::promised_term_by(records, range, server, time, from);
         if after != before && after != before.max(promised) {
@@ -16602,9 +16608,9 @@ mod tests {
             (95, split_off(1), [160, 600].as_slice()),
             (150, split_off(1), &[160, 600]),
             (95, range_created(OTHER, 1), &[160, 600]),
-            // An install inside the isolation whose core speaks after it has a `RaftSnapshot`
-            // there, by which the check skips the replica.
-            (150, range_created(OTHER, 1), &[160]),
+            // An install inside the isolation whose core speaks after it: its `RaftSnapshot` can
+            // come after the isolation too, and then nothing in it says a term.
+            (150, range_created(OTHER, 1), &[160, 600]),
         ] {
             for &at in speaks {
                 let run = vec![(90, promised(OTHER, 2)), (made, creation.clone()), says(at)];

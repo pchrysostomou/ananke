@@ -667,19 +667,18 @@ pub enum MetaJob {
 /// §5): one bounded seek per group present in tenant 0 (D-055), each read back from
 /// its descriptor. A group without a descriptor is not a range and is not opened.
 ///
-/// A group that has nothing but a term and a vote is what this node promised of a range that it
-/// holds nothing of (§5, Q22). It is handed back beside the ranges, from the same seek.
+/// What the node promised of ranges that it holds nothing of comes from the same seeks, and so do
+/// the groups that are neither ([`Discovered`]).
 // D-100
 // D-NNN: a placeholder votes where its engine has never held the range.
 async fn discover_ranges<E: Environment>(
     engine: &ananke_storage::Engine<E>,
     named: &[Range],
-) -> io::Result<(Vec<Range>, Vec<(RangeId, Promise)>)> {
-    let mut promises = Vec::new();
+) -> io::Result<Discovered> {
+    let mut found = Discovered::default();
     let version = engine.snapshot();
     let end = key(RAFT_TENANT + 1, 0, &[]);
     let mut from = key(RAFT_TENANT, 0, &[]);
-    let mut found = Vec::new();
     while from < end {
         let hit = engine.seek(&from[..]..&end[..], 1, &version).await?;
         let Some((first, value)) = hit.into_iter().next() else {
@@ -694,25 +693,46 @@ async fn discover_ranges<E: Environment>(
         }
         let Some(bytes) = engine.get_at(&prefix.descriptor_key(), &version).await? else {
             if let Some((term, vote)) = promise_at(&prefix, &first, value)? {
-                promises.push((id, Promise { term, vote }));
+                found.promises.push((id, Promise { term, vote }));
+            } else {
+                found.unread.insert(id);
             }
             continue;
         };
-        if let Ok(descriptor) = RangeDescriptor::decode(bytes) {
-            let (start, end) = if id.is_system() {
-                (descriptor.start, descriptor.end)
-            } else {
-                match (user_key_of(&descriptor.start), user_key_of(&descriptor.end)) {
-                    (Some(start), Some(end)) => {
-                        (Bytes::copy_from_slice(start), Bytes::copy_from_slice(end))
-                    }
-                    _ => continue,
-                }
-            };
-            found.push(Range { id, start, end });
+        let span = RangeDescriptor::decode(bytes).ok().and_then(|descriptor| {
+            if id.is_system() {
+                return Some((descriptor.start, descriptor.end));
+            }
+            let (start, end) = (
+                user_key_of(&descriptor.start)?,
+                user_key_of(&descriptor.end)?,
+            );
+            Some((Bytes::copy_from_slice(start), Bytes::copy_from_slice(end)))
+        });
+        match span {
+            Some((start, end)) => found.ranges.push(Range { id, start, end }),
+            None => {
+                found.unread.insert(id);
+            }
         }
     }
-    Ok((found, promises))
+    Ok(found)
+}
+
+/// What a node's engine holds beyond the ranges that its configuration names
+/// ([`discover_ranges`]).
+// D-NNN
+#[derive(Debug, Default)]
+struct Discovered {
+    /// The ranges, each with its descriptor's span.
+    ranges: Vec<Range>,
+    /// What the node has promised of ranges that it holds nothing of: a term and a vote, and
+    /// nothing beside them (§5, Q22).
+    promises: Vec<(RangeId, Promise)>,
+    /// The groups that have more than that and no descriptor that can be read. No node that is
+    /// right writes one for a range. Something of the range has been on this engine, so its
+    /// placeholder here votes for nobody.
+    unread: BTreeSet<RangeId>,
 }
 
 /// The client id the node's `meta` task sends under: above every process id a
@@ -5082,9 +5102,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let mut reseeded_meta: Option<Vec<MetaDescriptor>> = None;
     let mut reseeded_now = false;
     // What the node promised of ranges that it holds nothing of. An engine that a re-seed built
-    // now has none.
+    // now has none. And the groups that it can read as neither that nor a range.
     // D-NNN
-    let mut promises = Vec::new();
+    let (mut promises, mut unread) = (Vec::new(), BTreeSet::new());
     let (anchor, opened): (Arc<RaftStore<E>>, Opened<E>) = match started {
         Start::Failed(error) => {
             env.trace(TraceEvent::RaftServerFailed {
@@ -5159,9 +5179,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             let discovered = if drops {
                 Vec::new()
             } else {
-                let (discovered, promised) = discover_ranges(anchor.engine(), &hosted).await?;
-                promises = promised;
-                discovered
+                let found = discover_ranges(anchor.engine(), &hosted).await?;
+                (promises, unread) = (found.promises, found.unread);
+                found.ranges
             };
             for range in hosted.iter().skip(1).cloned().chain(discovered) {
                 let (store, recovered) = anchor
@@ -5392,7 +5412,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         switching.promised(range, promise);
     }
     let votes = (!range_variants.contains(RangeVariant::PlaceholderNeverVotes))
-        .then(|| votes::Votes::new(&env, anchor.clone(), marks.clone(), &raft));
+        .then(|| votes::Votes::new(&env, anchor.clone(), marks.clone(), unread, &raft));
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
     let (peer_lookup, root_answers) = PeerLookup::new(meta_jobs.clone(), resend);
     // D-223: a configuration carries its voters' addresses, so a node that starts can reach
@@ -7825,6 +7845,240 @@ mod tests {
         assert_eq!(*lock(&seen), [true, false, false]);
     }
 
+    /// What the placeholder of [`R9`] answers `message` of server 2, once what it writes for it is
+    /// on the disk: the answer's term, and whether it says yes.
+    // D-NNN
+    async fn answers_r9(
+        env: &ananke_env::sim::SimEnv,
+        host: &ServerHost<ananke_env::sim::SimEnv>,
+        message: Message,
+    ) -> Option<(Term, bool)> {
+        let answer = host.unheld(for_r9(env, ServerId(2), message));
+        if let Some(write) = answer.persist {
+            write.await.expect("written");
+        }
+        let mut sent = Vec::new();
+        for output in answer.early.iter().chain(&answer.later) {
+            let Output::Send { message, .. } = output else {
+                continue;
+            };
+            sent.push(match message {
+                Message::PreVoteResponse { term, granted }
+                | Message::RequestVoteResponse { term, granted } => (*term, *granted),
+                Message::AppendEntriesResponse { term, success, .. } => (*term, *success),
+                other => panic!("no answer of a placeholder: {other:?}"),
+            });
+        }
+        assert!(sent.len() <= 1, "one message has one answer: {sent:?}");
+        sent.pop()
+    }
+
+    /// The three messages of server 2 that a placeholder answers.
+    fn pre_vote_in(term: Term) -> Message {
+        Message::PreVote {
+            term,
+            last_index: 11,
+            last_term: 1,
+        }
+    }
+
+    fn vote_in(term: Term, transfer: bool) -> Message {
+        Message::RequestVote {
+            term,
+            last_index: 11,
+            last_term: 1,
+            transfer,
+        }
+    }
+
+    fn append_in(term: Term) -> Message {
+        Message::AppendEntries {
+            term,
+            prev_index: 11,
+            prev_term: 1,
+            entries: Vec::new(),
+            commit: 11,
+            sent: 0,
+            settled: false,
+        }
+    }
+
+    /// Beside a leader a placeholder answers as any server does, and so it does for one minimum
+    /// election timeout after its node's start: it grants no pre-vote, and gives a candidate no
+    /// answer but where a leader hands over to it. An append of an earlier term than its promise is
+    /// refused with the promise's term, and is no leader heard (SHARD.md §5, Q22).
+    // D-NNN
+    #[test]
+    fn a_placeholder_votes_for_nobody_while_it_hears_a_leader() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let ended = Arc::new(Mutex::new(false));
+        env.clone().spawn("test", {
+            let ended = ended.clone();
+            async move {
+                let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                let anchor = lock(&host.stores)[&RangeId(2)].clone();
+                let (marks, unread) = (Marks::default(), BTreeSet::new());
+                host.votes = Some(votes::Votes::new(&env, anchor, marks, unread, &host.raft));
+                let ask = |message| answers_r9(&env, &host, message);
+                // A leader that is there may not have been heard yet.
+                assert_eq!(ask(pre_vote_in(2)).await, Some((0, false)));
+                assert_eq!(ask(vote_in(2, false)).await, None);
+                env.clock().sleep(Duration::from_millis(99)).await;
+                assert_eq!(ask(pre_vote_in(2)).await, Some((0, false)), "99 ms");
+                env.clock().sleep(Duration::from_millis(1)).await;
+                assert_eq!(ask(pre_vote_in(2)).await, Some((2, true)), "100 ms");
+                // A leader of term 2 is heard, and has gone.
+                assert_eq!(ask(append_in(2)).await, Some((2, false)));
+                assert_eq!(ask(pre_vote_in(3)).await, Some((0, false)));
+                assert_eq!(ask(vote_in(3, false)).await, None);
+                env.clock().sleep(Duration::from_millis(100)).await;
+                assert_eq!(ask(pre_vote_in(3)).await, Some((3, true)));
+                assert_eq!(ask(vote_in(4, false)).await, Some((4, true)));
+                // An append from before the promise. Its sender leads no more.
+                assert_eq!(ask(append_in(3)).await, Some((4, false)));
+                assert_eq!(ask(pre_vote_in(5)).await, Some((5, true)));
+                // The promised term's own leader, which then hands over.
+                assert_eq!(ask(append_in(4)).await, Some((4, false)));
+                assert_eq!(ask(vote_in(5, false)).await, None);
+                assert_eq!(ask(vote_in(5, true)).await, Some((5, true)));
+                *lock(&ended) = true;
+            }
+        });
+        sim.run_for(Duration::from_secs(2));
+        assert!(*lock(&ended));
+    }
+
+    /// A placeholder gives no candidate an answer, and says nothing of a promise, where its node's
+    /// engine may have held the range: where the node has left it (D-211), where a re-seed built the
+    /// engine, and where a start found something of the range that is neither a replica nor a promise
+    /// (SHARD.md §5, Q22).
+    // D-NNN
+    #[test]
+    fn a_placeholder_is_silent_where_its_engine_may_have_held_the_range() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let ended = Arc::new(Mutex::new(false));
+        env.clone().spawn("test", {
+            let ended = ended.clone();
+            async move {
+                let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                let anchor = lock(&host.stores)[&RangeId(2)].clone();
+                let mark = Mark {
+                    excluded_at: 4,
+                    term: 1,
+                    vote: None,
+                };
+                let left = || Marks::as_left(&[(R9, mark)]);
+                // The last one has nothing against it. Nothing was promised before it either.
+                for (what, marks, rebuilt, unread) in [
+                    ("it left the range", left(), false, BTreeSet::new()),
+                    ("a rebuilt engine", Marks::default(), true, BTreeSet::new()),
+                    ("not read", Marks::default(), false, BTreeSet::from([R9])),
+                    ("nothing", Marks::default(), false, BTreeSet::new()),
+                ] {
+                    let votes = votes::Votes::new(&env, anchor.clone(), marks, unread, &host.raft);
+                    host.votes = Some(votes);
+                    host.on_a_reseed = rebuilt;
+                    env.clock().sleep(Duration::from_millis(100)).await;
+                    let may = what == "nothing";
+                    let yes = |term| may.then_some((term, true));
+                    let nothing_kept = TraceEvent::RangePromised {
+                        range: R9.get(),
+                        term: 0,
+                        vote: None,
+                    };
+                    match host.placeholder_made(R9) {
+                        Some(Output::Trace(said)) if may => assert_eq!(said, nothing_kept),
+                        None if !may => {}
+                        other => panic!("{what}: {other:?}"),
+                    }
+                    let pre = answers_r9(&env, &host, pre_vote_in(2)).await;
+                    let vote = answers_r9(&env, &host, vote_in(2, true)).await;
+                    assert_eq!((pre, vote), (yes(2), yes(2)), "{what}");
+                }
+                *lock(&ended) = true;
+            }
+        });
+        sim.run_for(Duration::from_secs(2));
+        assert!(*lock(&ended));
+    }
+
+    /// A start tells the ranges on the disk from what the node has promised, and both from a group
+    /// that is neither: one with a replica's state and no descriptor, one whose descriptor cannot be
+    /// read, and one whose descriptor has a span that is no user range's. No node that is right
+    /// writes any of these.
+    // D-NNN
+    #[test]
+    fn a_start_counts_what_it_cannot_read_neither_as_a_range_nor_as_a_promise() {
+        use ananke_env::sim::{Sim, SimConfig};
+        use ananke_raft::store::promise_into;
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let found: Arc<Mutex<Option<Discovered>>> = Arc::default();
+        env.clone().spawn("test", {
+            let found = found.clone();
+            async move {
+                let config = EngineConfig::new(PathBuf::from("/n1"));
+                let (store, _) = RaftStore::open_dir(env, config, KeyPrefix::group(2))
+                    .await
+                    .expect("the store opens");
+                let voters = vec![ServerId(1), ServerId(2), ServerId(3)];
+                let plain = Configuration::of(&voters);
+                let described = |range, start, end| RangeDescriptor {
+                    range,
+                    start,
+                    end,
+                    generation: FIRST_GENERATION,
+                    voters: voters.clone(),
+                    state: RangeState::Live,
+                };
+                let (m, z) = (user_key(b"m"), user_key(b"z"));
+                let mut batch = WriteBatch::new();
+                promise_into(&KeyPrefix::group(9), 3, Some(ServerId(2)), &mut batch);
+                for (group, descriptor) in [
+                    (10, None),
+                    (11, Some(Bytes::from_static(b"no descriptor"))),
+                    (12, Some(described(RangeId(12), m, z).encode())),
+                    (
+                        13,
+                        Some(described(RangeId(13), Bytes::new(), Bytes::new()).encode()),
+                    ),
+                ] {
+                    let prefix = KeyPrefix::group(group);
+                    split_state_into(&prefix, &plain, 40, (1, None), 5, false, &mut batch);
+                    if let Some(descriptor) = descriptor {
+                        batch.put(prefix.descriptor_key(), descriptor);
+                    }
+                }
+                store.engine().write(batch, true).await.expect("a write");
+                let (start, end) = (Bytes::new(), Bytes::new());
+                let id = RangeId(2);
+                let named = [Range { id, start, end }];
+                let on_disk = discover_ranges(store.engine(), &named).await;
+                *lock(&found) = Some(on_disk.expect("a scan"));
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        let found = lock(&found).take().expect("it was read");
+        let spans: Vec<_> = (found.ranges.iter())
+            .map(|range| (range.id, &range.start[..], &range.end[..]))
+            .collect();
+        assert_eq!(spans, [(RangeId(12), &b"m"[..], &b"z"[..])]);
+        let vote = Some(ServerId(2));
+        assert_eq!(found.promises, [(R9, Promise { term: 3, vote })]);
+        let unread = [RangeId(10), RangeId(11), RangeId(13)];
+        assert_eq!(found.unread, BTreeSet::from(unread));
+    }
+
     /// A placeholder's vote is on the disk before its answer leaves, whoever makes the replica
     /// meanwhile waits for it and reads it, and the next start finds it (SHARD.md §5, Q22).
     // D-NNN
@@ -7848,12 +8102,8 @@ mod tests {
             async move {
                 let mut host = install_host(&env, 0, NodeVariants::correct()).await;
                 let anchor = lock(&host.stores)[&RangeId(2)].clone();
-                host.votes = Some(votes::Votes::new(
-                    &env,
-                    anchor,
-                    crate::collection::Marks::default(),
-                    &host.raft,
-                ));
+                let (marks, unread) = (Marks::default(), BTreeSet::new());
+                host.votes = Some(votes::Votes::new(&env, anchor, marks, unread, &host.raft));
                 // Until then the node may not have heard a leader that is there.
                 env.clock().sleep(Duration::from_secs(1)).await;
                 let answer = host.unheld(for_r9(&env, ServerId(2), asks(2, false)));
@@ -7925,8 +8175,8 @@ mod tests {
                 let (store, _) = RaftStore::open_dir(env, config, KeyPrefix::group(2))
                     .await
                     .expect("the store opens");
-                let (_, promises) = discover_ranges(store.engine(), &[]).await.expect("a scan");
-                *lock(&found) = promises;
+                let on_disk = discover_ranges(store.engine(), &[]).await.expect("a scan");
+                *lock(&found) = on_disk.promises;
             }
         });
         sim.run_for(Duration::from_secs(1));
@@ -7992,8 +8242,9 @@ mod tests {
                     let mut host = install_host(&env, 0, NodeVariants::correct()).await;
                     let r2 = RangeId(2);
                     let anchor = lock(&host.stores)[&r2].clone();
-                    let marks = crate::collection::Marks::default();
-                    host.votes = Some(votes::Votes::new(&env, anchor.clone(), marks, &host.raft));
+                    let (marks, unread) = (Marks::default(), BTreeSet::new());
+                    let votes = votes::Votes::new(&env, anchor.clone(), marks, unread, &host.raft);
+                    host.votes = Some(votes);
                     host.range_variants = variants;
                     host.addrs.insert(ServerId(2), address);
                     host.addrs.insert(ServerId(3), address);

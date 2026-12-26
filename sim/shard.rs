@@ -3164,7 +3164,9 @@ pub struct RightHalf {
     /// The voters holding nothing of it that no apply can ever end, by why.
     pub stuck: BTreeMap<u64, Stuck>,
     /// The voters of `stuck` whose placeholder votes: their node's store was never refused, and
-    /// the node never left the range, so its engine never held it.
+    /// the node never left the range, so its engine never held it. One of `beside_a_part` is never
+    /// here. Its replica of the parent is quarantined, so its node has lost a store, and its
+    /// placeholder votes for nobody.
     // D-NNN
     pub voting: BTreeSet<u64>,
     /// Every other voter of it: impaired while holding a replica, or holding nothing where an
@@ -6027,6 +6029,7 @@ mod tests {
             let half = read(&of_node_3(records));
             assert_eq!(half.able, BTreeSet::from([2]), "{what}");
             assert_eq!(half.stuck, BTreeMap::from([(1, past(60))]), "{what}");
+            assert_eq!(half.voting, BTreeSet::from([1]), "{what}: 3 lost its store");
             assert_eq!((&half.others, &half.beside_a_part), (&one, &one), "{what}");
             assert!(!half.excused_after_leaving(), "{what}: not by D-211's");
             assert_eq!(half.quarantined, none, "{what}: it holds no replica");

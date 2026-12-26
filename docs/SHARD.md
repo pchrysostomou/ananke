@@ -834,16 +834,18 @@ install.
 
 It votes by the usual rules of a server with an empty log (RAFT.md:163-168), where no
 re-seed built the node's engine, the node has no mark of R, and no replica of R is on the
-node or being made there. Everywhere else it is silent. The term and the vote are on the
-disk, under R's own prefix, before the answer leaves, and the replica that takes the
-placeholder's place starts from them. So the node votes once in a term, over a restart and
-over the making of its replica too. A pre-vote is granted for a later term, unless the node
-has heard a leader of R within a minimum election timeout or has not run for that long
-(D-215). The node traces what it has promised as `RangePromised`. A request for a vote that
-comes while the node makes its replica of R waits for that replica's core, which takes it
-before its first tick: a candidate asks once in a term, and a lost request would cost the
-election a whole timeout. It is dropped where no replica comes of it. Until D-NNN a placeholder
-voted for nobody, and one lost store could leave R without a leader for good (#220).
+node or being made there. Everywhere else it is silent. If a start finds something of R
+that is neither a replica nor a promise, which no correct node writes, that counts as a
+replica here. The term and the vote are on the disk, under R's own prefix, before the
+answer leaves, and the replica that takes the placeholder's place starts from them. So the
+node votes once in a term, over a restart and over the making of its replica too. A
+pre-vote is granted for a later term, unless the node has heard a leader of R within a
+minimum election timeout or has not run for that long (D-215). The node traces what it has
+promised as `RangePromised`. A request for a vote that comes while the node makes its
+replica of R waits for that replica's core, which takes it before its first tick: a
+candidate asks once in a term, and a lost request would cost the election a whole timeout.
+It is dropped where no replica comes of it. Until D-NNN a placeholder voted for nobody, and
+one lost store could leave R without a leader for good (#220).
 
 A placeholder must still ask for its snapshot, and silence does not ask. A leader adds a
 learner at `next = last + 1` (core.rs:1930-1937), where the no-op of its change then stands
@@ -916,10 +918,11 @@ range.
 The third is a replica of P that applies `s` on a node which holds a range that R has split
 into, and no R (D-214). That apply makes no R, so there too only R's leader can bring one. Since
 D-225 no node comes to that: its P has a descriptor from the start, which keeps such a range out,
-and only a merge could bring the case back. Where
-that replica of P is quarantined, the exception counts the voter as it counts one that holds an
-R quarantined under D-130. The fourth is a replica of P that applies `s` on a node which has left
-R since (D-211, below). It makes no R either, and the exception counts its voter in the same way.
+and only a merge could bring the case back. Where that replica of P is quarantined, the exception
+counts the voter as it counts one that holds an R quarantined under D-130. Its node has lost a
+store, so its placeholder votes for nobody. The fourth is a replica of P that applies `s` on a
+node which has left R since (D-211, below). It makes no R either, and the exception counts its
+voter in the same way.
 
 **The overlap rule (Q27).** A snapshot is installed on a node only if its span overlaps
 no other initialised replica there; otherwise it is refused and asked for again later.
@@ -1763,6 +1766,8 @@ only when its consequence lands.
       `RangePromised` of R since its last start;
     - a `RangePromised` of an earlier term than the one before it on `n`, or of the same term
       with another vote. A start that has lost a promise shows here;
+    - a `RangePromised` of R while `n` holds a replica of R. A placeholder's vote that is written
+      late takes the replica's own term and vote away;
     - where the last promise is of a term above 0 and `n` then makes a replica of R: a
       `RaftTerm`, `RaftRecovered` or vote of that replica below the promise's term, a vote in
       that term for another node, its own among them, and a first term that a message told it

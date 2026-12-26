@@ -10,6 +10,10 @@
 //! in the host's table. So a maker that begins after a vote waits for it, and reads it. The `raft`
 //! task never waits for the hold.
 //!
+//! **Beside a leader it answers as any server does.** For one minimum election timeout after an
+//! append of a leader of the range, and after the node's start, it grants no pre-vote and gives a
+//! candidate no answer, unless a leader handed its office to that candidate.
+//!
 //! **A request for a vote that comes meanwhile waits.** A candidate asks once in a term, and a
 //! request that is lost costs an election that two voters could decide at once a whole timeout. So
 //! the node keeps the one that comes while the range is held, or while its new core is on its way
@@ -19,7 +23,7 @@
 //! pre-vote comes again, and is not kept.
 // D-NNN: a placeholder votes where its engine has never held the range.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,6 +48,9 @@ pub(super) struct Votes<E: Environment> {
     anchor: Arc<RaftStore<E>>,
     /// What the node keeps of the ranges that it has left.
     marks: Marks,
+    /// The ranges of which the engine held something at the node's start that is neither a replica
+    /// nor a promise.
+    unread: BTreeSet<RangeId>,
     /// A minimum election timeout.
     timeout: Duration,
     /// No pre-vote is granted before this: one timeout after the node's start, as at any server
@@ -54,11 +61,18 @@ pub(super) struct Votes<E: Environment> {
 }
 
 impl<E: Environment> Votes<E> {
-    pub(super) fn new(env: &E, anchor: Arc<RaftStore<E>>, marks: Marks, raft: &RaftConfig) -> Self {
+    pub(super) fn new(
+        env: &E,
+        anchor: Arc<RaftStore<E>>,
+        marks: Marks,
+        unread: BTreeSet<RangeId>,
+        raft: &RaftConfig,
+    ) -> Self {
         let timeout = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
         Self {
             anchor,
             marks,
+            unread,
             timeout,
             quiet: env.clock().now() + timeout,
             heard: Mutex::default(),
@@ -83,16 +97,21 @@ fn promised(range: RangeId, promise: Promise) -> TraceEvent {
 }
 
 impl<E: Environment> ServerHost<E> {
+    /// What decides whether the placeholder of `range` may vote. `held` says that a replica of it
+    /// is on the node or being made there.
+    fn past(&self, votes: &Votes<E>, range: RangeId, held: bool) -> Past {
+        Past {
+            rebuilt: self.on_a_reseed,
+            left: votes.marks.of(range).is_some(),
+            held: held || votes.unread.contains(&range),
+        }
+    }
+
     /// What the node says as it makes the placeholder of `range`: what it has promised so far,
     /// which a start has read back from the disk. A placeholder that may not vote, or that keeps
     /// nothing of its votes, says nothing (check 20).
     pub(super) fn placeholder_made(&self, range: RangeId) -> Option<Output> {
-        let votes = self.votes.as_ref()?;
-        let past = Past {
-            rebuilt: self.on_a_reseed,
-            left: votes.marks.of(range).is_some(),
-            held: false,
-        };
+        let past = self.past(self.votes.as_ref()?, range, false);
         let keeps = !self
             .range_variants
             .contains(RangeVariant::UninitialisedReplicaVotes);
@@ -141,17 +160,13 @@ impl<E: Environment> ServerHost<E> {
         };
         // The hold first and the table under it: a maker can have ended since the host looked.
         let hold = self.switching.try_enter(range);
-        let past = Past {
-            rebuilt: self.on_a_reseed,
-            left: votes.marks.of(range).is_some(),
-            held: hold.is_none()
-                || lock(&self.descriptors).contains_key(&range)
-                || lock(&self.stores).contains_key(&range),
-        };
-        if past.held {
+        let held = hold.is_none()
+            || lock(&self.descriptors).contains_key(&range)
+            || lock(&self.stores).contains_key(&range);
+        if held {
             self.waits_for_the_replica(asked);
         }
-        if !past.may_vote() {
+        if !self.past(votes, range, held).may_vote() {
             return Answer::default();
         }
         let server = self.id.0;

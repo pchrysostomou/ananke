@@ -52,6 +52,9 @@ impl std::fmt::Display for Promise {
 ///    placeholder's place says its term before it votes, and not because a message told it a later
 ///    one. That term is the promise's or a later one. In the promise's term it votes for whom the
 ///    placeholder voted, and so it does not stand in it.
+/// 5. **A promise beside a replica.** A node that holds a replica of the range says nothing of a
+///    promise. The replica's own term and vote are at that place on the disk, and a placeholder's
+///    vote that is written there late takes them away.
 ///
 /// A replica outlives its node's crash, so a crash ends nothing here, and neither does a promise.
 /// `RangeReplicaCreated` is folded for the words: a grant that follows one is named a
@@ -200,9 +203,16 @@ impl PlaceholderVotesOnce {
         }
     }
 
-    /// The node says what its placeholder has promised: clause 3.
+    /// The node says what its placeholder has promised: clauses 3 and 5.
     fn promises(&mut self, place: Place, now: Promise) {
         let (node, range) = place;
+        if self.held.contains(&place) {
+            self.fault(format!(
+                "node {node} says that its placeholder has promised {now} for range {range}, and it \
+                 holds a replica of the range"
+            ));
+            return;
+        }
         let before = self.promised.insert(place, now).unwrap_or_default();
         self.said.insert(place);
         if !before.allows(now) {

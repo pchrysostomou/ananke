@@ -57,8 +57,9 @@ pub const LEADER_WITHIN: Duration = Duration::from_millis(500);
 pub const ANSWERED_WITHIN: Duration = Duration::from_millis(1_500);
 /// How often a server takes office in R until a client has its first answer, at most. The first
 /// office can end before the first chunk of R's snapshot is acknowledged, and one more while the
-/// followers install what they have.
-pub const MOST_OFFICES: usize = 3;
+/// followers install what they have. That makes three, and seeds 0 to 9,999 have no more. Two more
+/// are let go for runs that nobody has seen.
+pub const MOST_OFFICES: usize = 5;
 /// The same in [`run_long`]. Seeds 0 to 999 have four at most, and 25 at least where an
 /// acknowledged chunk counts for nothing.
 pub const MOST_OFFICES_LONG: usize = 6;

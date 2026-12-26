@@ -135,6 +135,30 @@ fn a_promise_that_a_restart_has_lost_is_named_before_a_second_candidate_asks() {
     }
 }
 
+/// A vote that lands on the disk after the replica was made takes the replica's own vote away. The
+/// node says so as it says any promise, once the write is done.
+#[test]
+fn a_promise_beside_a_replica_is_named() {
+    let goes_on = || {
+        [
+            made(),
+            term(2, "follower", false),
+            term(4, "follower", true),
+        ]
+    };
+    after_a_vote(goes_on()).unwrap();
+    let words = "says that its placeholder has promised its vote in term 5 to node 2 for range 30, \
+                 and it holds a replica of the range";
+    let late = goes_on().into_iter().chain([promised(5, Some(2))]);
+    names(after_a_vote(late), words);
+    // Also where no vote was given before it, and where a start has named the replica.
+    names(check_20(&[made(), promised(5, Some(2))]), words);
+    names(
+        check_20(&[restated(3, &[2, 30]), promised(5, Some(2))]),
+        words,
+    );
+}
+
 #[test]
 fn a_node_that_has_held_the_range_or_lost_a_store_votes_for_nobody() {
     let again = [placeholder(3, 30), promised(0, None), vote(9, 1, true)];

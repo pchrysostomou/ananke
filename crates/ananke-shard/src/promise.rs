@@ -29,7 +29,8 @@ pub struct Past {
     /// (D-211).
     pub left: bool,
     /// A replica of the range is on the node, or is being made there now. A vote is the replica's
-    /// from the moment that whoever makes it has read the promise.
+    /// from the moment that whoever makes it has read the promise. The node counts a range so too
+    /// where its engine had something of it at the start that is neither a replica nor a promise.
     pub held: bool,
 }
 
