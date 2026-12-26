@@ -2309,7 +2309,8 @@ async fn late_copy_client<E: Environment>(env: E, shared: SharedClient, step: St
 }
 
 /// One operation of the late-copy client, or of the client that `shared` names, to `first` if
-/// given and otherwise where its cache says, until it returns.
+/// given and otherwise where its cache says, until it returns. It takes a refusal, and a write's
+/// new number, by the rules of [`once`], under every variant set.
 async fn operate<E: Environment>(
     env: &E,
     sock: &<E::Net as Network>::Socket,
@@ -2344,8 +2345,10 @@ async fn operate<E: Environment>(
         op: op.clone(),
     });
     let deadline = env.clock().now() + OPERATION_BUDGET;
+    let mut sends = once::Sends::default();
     loop {
         let seq = lock(shared).seq;
+        sends.sent(seq, target);
         env.trace(TraceEvent::ClientSend {
             client,
             seq,
@@ -2378,16 +2381,30 @@ async fn operate<E: Environment>(
         } else {
             deadline.min(env.clock().now() + crate::raft::TRY_TIMEOUT)
         };
+        // Whether the write was refused while another server can have it: from then on no refusal
+        // counts, and the write sends nothing more.
+        let mut open = false;
         let reply = loop {
             let recv = pin!(sock.recv());
             let timer = pin!(env.clock().sleep_until(try_deadline));
             match race(env, recv, timer).await {
-                Either::Left(Ok((_, bytes))) => {
+                Either::Left(Ok((from, bytes))) => {
                     if let Ok(answer) = RangedResponse::decode(bytes)
                         && answer.response.client == client
                         && answer.response.seq == seq
+                        && once::counts(
+                            &answer.response.reply,
+                            !open && from == server_addr(target),
+                            answer.range.get() == range,
+                        )
                     {
-                        break Some(answer.response.reply);
+                        let reply = answer.response.reply;
+                        open = op.is_write()
+                            && matches!(reply, Reply::RangeMismatch { .. })
+                            && !sends.all_went_to(target);
+                        if !open {
+                            break Some(reply);
+                        }
                     }
                 }
                 Either::Left(Err(error)) => return Err(format!("recv failed: {error}")),
