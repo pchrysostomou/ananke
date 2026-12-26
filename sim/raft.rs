@@ -94,6 +94,7 @@ use ananke_raft::{NodeConfig, ServerId, invariants, run as run_server};
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::invariants::ClientRefreshes;
+use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::server::ServerConfig;
@@ -2429,6 +2430,10 @@ pub struct ClientStats {
     /// correct client's that ended.
     // D-195
     pub returned_waiting: u64,
+    /// Writes that a replica refused for its span while a send of the same number to another
+    /// server was open: they sent nothing more and waited, as the ones above did (#327).
+    // D-249
+    pub refused_with_a_send_open: u64,
 }
 
 impl ClientStats {
@@ -2445,6 +2450,7 @@ impl ClientStats {
         self.unattributed += other.unattributed;
         self.waited_out += other.waited_out;
         self.returned_waiting += other.returned_waiting;
+        self.refused_with_a_send_open += other.refused_with_a_send_open;
     }
 }
 
@@ -10722,6 +10728,9 @@ struct Refusers {
     /// The number the operation's last send carried, how many of its sends carried it,
     /// and how many of those a node with no replica of the send's range refused.
     number: (u64, u64, u64),
+    /// The servers that the sends of that number went to ([`once::Sends`]).
+    // D-249
+    sends: once::Sends,
 }
 
 impl Refusers {
@@ -10736,8 +10745,9 @@ impl Refusers {
         self.refused.contains(&(server, range))
     }
 
-    /// Records a send under `seq`: the count starts again at each new number.
-    fn sending(&mut self, seq: u64) {
+    /// Records a send to `server` under `seq`: the count starts again at each new number.
+    fn sending(&mut self, seq: u64, server: u64) {
+        self.sends.sent(seq, server);
         if self.number.0 != seq {
             self.number = (seq, 0, 0);
         }
@@ -10826,16 +10836,20 @@ fn unheld_refusal(reply: &Reply, range: u64) -> bool {
 /// until the operation has `met` a refusal from a node with no replica, and is not such a
 /// refusal itself; from then on, and for such a refusal, only if it is `attributed`, from
 /// the send's target and for its range. The client as built counts every reply.
-fn counts(reply: &Reply, attributed: bool, met: bool, range: u64, as_built: bool) -> bool {
-    let strict =
-        !as_built && !matches!(reply, Reply::Outcome(_)) && (met || unheld_refusal(reply, range));
-    attributed || !strict
+///
+/// That is the client under [`RangeVariant::ClientTakesAnyRefusal`]. The correct one asks
+/// [`once::counts`] from its first send on, so its refusals are always attributed.
+// D-249: attributed from the first send on (#327).
+fn counts_as_found(reply: &Reply, attributed: bool, met: bool, range: u64, as_built: bool) -> bool {
+    let strict = !as_built && (met || unheld_refusal(reply, range));
+    !strict || once::counts(reply, attributed, attributed)
 }
 
 /// K3's wait (SHARD.md §3; D-195): a write that a node with no replica refused while a
 /// send of its number had been answered otherwise, or not at all, sends nothing more and
 /// waits out its `deadline` for its outcome; so does one that a replica refused after such a
-/// node had. Returns the first `Outcome` for `(process, seq)`, from whichever server sent it
+/// node had, and one that a replica refused while a send to another server is open
+/// ([`once::Sends`]; #327). Returns the first `Outcome` for `(process, seq)`, from whichever server sent it
 /// (K1), or `None` at the deadline and not before; every other reply, a refusal or a
 /// `NotLeader` from any server among them, is dropped. `Err` when the socket fails.
 /// `(target, range)` is the last send's, which K1 reads.
@@ -10858,9 +10872,8 @@ async fn wait_out<E: Environment>(
                 if response.client != process || response.seq != seq {
                     continue;
                 }
-                let attributed =
-                    from == server_addr(target) && named.is_none_or(|named| named == range);
-                if !counts(&response.reply, attributed, true, range, false) {
+                let names_range = named.is_none_or(|named| named == range);
+                if !once::counts(&response.reply, from == server_addr(target), names_range) {
                     continue;
                 }
                 if let Reply::Outcome(result) = response.reply {
@@ -10958,6 +10971,8 @@ pub(crate) async fn client_with<E: Environment>(
     // D-195: K3 as first ruled, which keeps a write's number past a send that may be
     // pending.
     let keeps_past_pending = range_variants.contains(RangeVariant::ClientKeepsSeqPastPending);
+    // D-249: the client before #327 was closed. The client as built is older still.
+    let as_found = as_built || range_variants.contains(RangeVariant::ClientTakesAnyRefusal);
     loop {
         let scripted = match script.as_mut() {
             Some(script) => match script.pop() {
@@ -11038,6 +11053,8 @@ pub(crate) async fn client_with<E: Environment>(
         let mut outcome = None;
         // D-195: the refusals this operation met from nodes with no replica.
         let mut refusers = Refusers::default();
+        // D-249: a write that a replica refused while a send to another server is open.
+        let mut open = false;
         loop {
             // D-195: K4, no send past the deadline once a node with no replica refused.
             if refusers.met() && env.clock().now() >= deadline {
@@ -11062,7 +11079,7 @@ pub(crate) async fn client_with<E: Environment>(
                 invoked,
             });
             // D-195: K3, the sends of the operation's current number.
-            refusers.sending(seq);
+            refusers.sending(seq, target);
             if sock
                 .send(
                     server_addr(target),
@@ -11093,10 +11110,22 @@ pub(crate) async fn client_with<E: Environment>(
                             // alone, as before D-195; such a refusal, and every
                             // refusal and `NotLeader` after one, counts only from the
                             // send's target and for its range; an `Outcome` from any.
-                            let attributed = from == server_addr(target)
-                                && named.is_none_or(|named| named == range);
-                            if counts(&response.reply, attributed, refusers.met(), range, as_built)
-                            {
+                            // D-249: and so from the first send on, but for the client as
+                            // it was found.
+                            let from_target = from == server_addr(target);
+                            let names_range = named.is_none_or(|named| named == range);
+                            let counted = if as_found {
+                                counts_as_found(
+                                    &response.reply,
+                                    from_target && names_range,
+                                    refusers.met(),
+                                    range,
+                                    as_built,
+                                )
+                            } else {
+                                once::counts(&response.reply, from_target, names_range)
+                            };
+                            if counted {
                                 got = Some(response.reply);
                                 break;
                             }
@@ -11233,6 +11262,18 @@ pub(crate) async fn client_with<E: Environment>(
                             cache.learn(descriptor);
                         }
                         break;
+                    } else if op.is_write() && !as_found && !refusers.sends.all_went_to(target) {
+                        // D-249: a replica refused the write because the key has moved, and
+                        // another server that a send of this number went to may have done it
+                        // before the split, or be about to. Under a new number the write could
+                        // take effect twice (#327), so it sends nothing more. It waits out its
+                        // deadline below, and is abandoned as pending if nothing comes.
+                        for descriptor in &decoded {
+                            cache.learn(descriptor);
+                        }
+                        stats.lock().unwrap().refused_with_a_send_open += 1;
+                        open = true;
+                        break;
                     } else {
                         seq += 1;
                         if decoded.is_empty() {
@@ -11317,12 +11358,12 @@ pub(crate) async fn client_with<E: Environment>(
         // D-195: K3. A write that met a refusal from a node with no replica, with a send
         // of its number that was answered otherwise or not at all, sends nothing more: it
         // waits out its deadline for its outcome from any server, and is abandoned as
-        // pending if none comes. Never reached by an operation that met no such refusal.
+        // pending if none comes. Never reached by an operation that met no such refusal, but
+        // by a write that a replica refused while a send to another server is open.
+        // D-249: the second case.
         if outcome.is_none()
             && op.is_write()
-            && refusers.met()
-            && !keeps_past_pending
-            && !refusers.every_send_refused()
+            && (open || (refusers.met() && !keeps_past_pending && !refusers.every_send_refused()))
             && env.clock().now() < deadline
         {
             match wait_out(
@@ -11525,6 +11566,24 @@ pub(crate) async fn spread_on<E: Environment>(
 #[must_use]
 pub fn run(seed: u64, variants: impl Into<Variants>) -> Report {
     run_with(seed, Schedule::draw(seed), variants)
+}
+
+/// [`run`] as `seed` was found: the cores carry `variants` with
+/// [`RAFT_AS_FOUND`](crate::RAFT_AS_FOUND) on as well, and the client carries
+/// [`RANGES_AS_FOUND`](crate::RANGES_AS_FOUND). The servers of one group have no range layer, but
+/// their client is the one that drives the node's ranges, so a decision that changes that client
+/// moves the runs of one group too.
+// D-249
+#[must_use]
+pub fn run_as_found(seed: u64, variants: impl Into<Variants>) -> Report {
+    run_on(
+        Cluster::OneGroup,
+        seed,
+        Schedule::draw(seed),
+        crate::raft_as_found(variants),
+        NodeVariants::correct(),
+        crate::ranges_as_found(RangeVariants::correct()),
+    )
 }
 
 /// Runs the scenario for `seed` with an explicit schedule.
@@ -20693,13 +20752,13 @@ mod refusers {
     #[test]
     fn a_number_is_clean_only_while_every_send_of_it_was_refused_with_no_replica() {
         let mut refusers = Refusers::default();
-        refusers.sending(0);
+        refusers.sending(0, 1);
         refusers.refused_unheld();
         assert!(
             refusers.every_send_refused(),
             "one send, refused with no replica"
         );
-        refusers.sending(0);
+        refusers.sending(0, 1);
         assert!(
             !refusers.every_send_refused(),
             "a second send, not yet refused"
@@ -20709,22 +20768,22 @@ mod refusers {
             refusers.every_send_refused(),
             "both refused with no replica"
         );
-        refusers.sending(0);
-        refusers.sending(0);
+        refusers.sending(0, 1);
+        refusers.sending(0, 1);
         refusers.refused_unheld();
         assert!(
             !refusers.every_send_refused(),
             "one of the two later sends was answered otherwise"
         );
-        refusers.sending(1);
+        refusers.sending(1, 1);
         refusers.refused_unheld();
         assert!(
             refusers.every_send_refused(),
             "a fresh number counts afresh"
         );
         let mut held = Refusers::default();
-        held.sending(5);
-        held.sending(5);
+        held.sending(5, 1);
+        held.sending(5, 1);
         held.refused_unheld();
         assert!(
             !held.every_send_refused(),
@@ -20747,19 +20806,22 @@ mod refusers {
             descriptors: vec![descriptor(4, &[1, 2, 3]).encode()],
         };
         for met in [false, true] {
-            assert!(counts(&done, false, met, 4, false), "an outcome, met {met}");
-            assert!(counts(&redirect, true, met, 4, false));
-            assert!(counts(&unheld, true, met, 4, false));
-            assert!(counts(&replica, true, met, 4, false));
+            assert!(
+                counts_as_found(&done, false, met, 4, false),
+                "an outcome, met {met}"
+            );
+            assert!(counts_as_found(&redirect, true, met, 4, false));
+            assert!(counts_as_found(&unheld, true, met, 4, false));
+            assert!(counts_as_found(&replica, true, met, 4, false));
         }
-        assert!(counts(&redirect, false, false, 4, false));
-        assert!(counts(&replica, false, false, 4, false));
-        assert!(!counts(&unheld, false, false, 4, false));
-        assert!(!counts(&redirect, false, true, 4, false));
-        assert!(!counts(&replica, false, true, 4, false));
-        assert!(!counts(&unheld, false, true, 4, false));
-        assert!(counts(&unheld, false, true, 4, true), "as built");
-        assert!(counts(&redirect, false, true, 4, true), "as built");
+        assert!(counts_as_found(&redirect, false, false, 4, false));
+        assert!(counts_as_found(&replica, false, false, 4, false));
+        assert!(!counts_as_found(&unheld, false, false, 4, false));
+        assert!(!counts_as_found(&redirect, false, true, 4, false));
+        assert!(!counts_as_found(&replica, false, true, 4, false));
+        assert!(!counts_as_found(&unheld, false, true, 4, false));
+        assert!(counts_as_found(&unheld, false, true, 4, true), "as built");
+        assert!(counts_as_found(&redirect, false, true, 4, true), "as built");
     }
 
     /// A record of `event`; the trace checks read the records' order alone.
