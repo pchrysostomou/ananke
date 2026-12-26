@@ -1,5 +1,5 @@
-//! What a node does for a merge (SHARD.md §6): the apply of the four entries that change a range's
-//! state and nothing else.
+//! What a node does for a merge (SHARD.md §6): the proposal and the apply of the four entries that
+//! change a range's state and nothing else.
 //!
 //! A merge takes a range L and the range R to its right into one. `MergeBegin` in L's log begins an
 //! attempt, and `Subsume` in R's log freezes R. `MergeAbort` in L's log gives the attempt up and
@@ -14,7 +14,7 @@ use std::io;
 
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::store::{KeyPrefix, PURPOSE_ABORTS, RaftStore};
-use ananke_raft::types::{Configuration, Index};
+use ananke_raft::types::{Configuration, Index, Term};
 use ananke_raft::{Command, Outcome, Raft};
 use ananke_storage::WriteBatch;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -146,6 +146,34 @@ impl<E: Environment> ServerHost<E> {
             || lock(&self.descriptors)
                 .get(&range)
                 .is_some_and(|own| own.state.is_subsumed())
+    }
+}
+
+impl<E: Environment> ServerHost<E> {
+    /// Whether this node, the leader of `range`, takes a split of it or a change of its voters
+    /// (SHARD.md §6). `begin` is where the last `MergeBegin` stands that it proposed.
+    ///
+    /// From that proposal on the answer is no. The entry names the voters that L has at its index,
+    /// and takes effect only at its apply. A change that is taken in between would come after it in
+    /// the log, and move L's voters while it merges. Nothing else would stop it: the core knows of
+    /// no merge, and the table still says that L is live.
+    ///
+    /// The place of the proposal is not forgotten at the apply, but read against what the core has
+    /// applied. The table has the new state before the core hears of the apply, so one of the two
+    /// says no at any time. A leader that has just been elected may have another leader's
+    /// `MergeBegin` in its log. Its core takes no change before it has applied all of that.
+    pub(super) fn may_change(
+        &self,
+        range: RangeId,
+        begin: Option<(Index, Term)>,
+        core: &Raft,
+    ) -> bool {
+        let pending =
+            begin.is_some_and(|(index, term)| core.term() == term && core.applied() < index);
+        match lock(&self.descriptors).get(&range) {
+            Some(own) => merge::may_change(own, pending),
+            None => !pending,
+        }
     }
 }
 

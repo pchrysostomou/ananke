@@ -433,6 +433,8 @@ enum InFlight {
         from: SocketAddr,
         client: u64,
         seq: u64,
+        /// Whether it is a `MergeBegin`: [`Replica::begin`].
+        begins: bool,
     },
     /// A membership change: answered at the step, Done or NotLeader (D-029).
     Change {
@@ -484,6 +486,11 @@ struct Replica {
     /// [`ServerHost::left_records`] when the node gives the range up. A restart loses it.
     // D-249
     proposed: Proposed,
+    /// The index and the term of the last `MergeBegin` that this replica proposed. Until it has
+    /// applied, a leader takes neither a split nor a change of the voters
+    /// ([`ServerHost::may_change`]).
+    // D-NNN
+    begin: Option<(Index, Term)>,
     /// Reads waiting on the core, by the id handed to it.
     reads: BTreeMap<u64, WaitingRead>,
     next_read: u64,
@@ -500,6 +507,7 @@ impl Replica {
         Self {
             pending: BTreeMap::new(),
             proposed: Proposed::new(),
+            begin: None,
             reads: BTreeMap::new(),
             next_read: 0,
             reads_high_water: 0,
@@ -568,9 +576,10 @@ impl Replica {
     // PROPOSED(D-076): a refused read's registration is taken back at the step.
     fn refuse(&mut self, leave_the_read: bool) -> Option<(SocketAddr, u64, u64)> {
         match self.in_flight.take()? {
-            InFlight::Propose { from, client, seq } | InFlight::Change { from, client, seq } => {
-                Some((from, client, seq))
+            InFlight::Propose {
+                from, client, seq, ..
             }
+            | InFlight::Change { from, client, seq } => Some((from, client, seq)),
             InFlight::Read { id } => {
                 if !leave_the_read
                     && let Some(WaitingRead { from, request, .. }) = self.reads.remove(&id)
@@ -790,9 +799,16 @@ pub(crate) fn collection_client(id: ServerId) -> u64 {
 /// (`meta::merge`), so a second apply of an update stores nothing (§1). No other command may:
 /// a client's write that applies twice is two writes (D-026), and a copy of an `AddNode`
 /// that applies after a `RemoveNode` undoes the removal.
+///
+/// The four entries of a merge that change a range's state are asked for in the same way, by the
+/// merge's coordinator or by the leader of a frozen range. A copy of one can take effect too, where
+/// the attempt has ended meanwhile. It begins another attempt, or freezes the range once more, and
+/// both can be ended as the first was (SHARD.md §6, "Resending range commands").
 // D-210
+// D-NNN
 fn asked_until_answered(command: &Command) -> bool {
     matches!(command, Command::Refill { .. } | Command::MetaUpdate { .. })
+        || merge::state_entry(command).is_some()
 }
 
 /// What the node's tasks hand the `raft` task besides its peers' messages.
@@ -2134,6 +2150,23 @@ impl<E: Environment> Host for ServerHost<E> {
                 );
                 Some(Input::Transfer(to))
             }
+            // The voters stay as they are while the range merges or is frozen, and from the
+            // proposal of `MergeBegin` on (SHARD.md §6). A server that does not lead goes on to
+            // the answer that it gives any change.
+            // D-NNN
+            Command::Change { .. } | Command::MoveReplica { .. }
+                if core.role() == Role::Leader && !self.may_change(range, state.begin, core) =>
+            {
+                drop(state);
+                let own = lock(&self.descriptors)
+                    .get(&range)
+                    .map(RangeDescriptor::encode);
+                let reply = Reply::RangeMismatch {
+                    descriptors: own.into_iter().collect(),
+                };
+                self.answer_later(range, from, request.client, request.seq, reply);
+                None
+            }
             // An operator's membership change (RAFT.md §1): answered at the step.
             Command::Change { voters } => {
                 let voters = voters.iter().copied().map(ServerId).collect();
@@ -2206,11 +2239,29 @@ impl<E: Environment> Host for ServerHost<E> {
                 );
                 None
             }
-            // A merge's command (SHARD.md §6): nothing here applies one yet, so none is
-            // proposed, and its read is not registered, since nothing would ever answer it.
-            // The asker is refused at receipt, with the range as this replica has it.
+            // A merge begins only where no change of the voters is under way, the time included in
+            // which the leader waits for new servers to catch up (D-208, point 6). Such a change
+            // was taken before the entry, and would end after it. The entry's apply cannot see it:
+            // the configuration at its index is still the old one.
+            // D-NNN
+            Command::MergeBegin { .. } if core.role() == Role::Leader && core.changing() => {
+                drop(state);
+                self.answer_later(
+                    range,
+                    from,
+                    request.client,
+                    request.seq,
+                    Reply::Outcome(Outcome::Refused(SplitRefusal::ConfigurationChanging)),
+                );
+                None
+            }
+            // The rest of a merge's commands (SHARD.md §6), but for the four entries that change a
+            // range's state, which are proposed as any command. Nothing applies `Merge` or acts on
+            // an operator's request yet, and the read is not registered, since nothing would ever
+            // answer it. The asker is refused at receipt, with the range as this replica has it.
             // D-240
-            command if command.is_merge() => {
+            // D-NNN
+            command if command.is_merge() && merge::state_entry(command).is_none() => {
                 drop(state);
                 let own: Vec<RangeDescriptor> = lock(&self.descriptors)
                     .get(&range)
@@ -2282,6 +2333,7 @@ impl<E: Environment> Host for ServerHost<E> {
                         from,
                         client: request.client,
                         seq: request.seq,
+                        begins: false,
                     });
                     return Some(Input::Propose(request.command.encode()));
                 }
@@ -2298,7 +2350,9 @@ impl<E: Environment> Host for ServerHost<E> {
                     Some(SplitRefusal::ConfigurationChanging)
                 } else {
                     match &held {
-                        Some(own) if own.state != RangeState::Live => Some(SplitRefusal::NotLive),
+                        Some(_) if !self.may_change(range, state.begin, core) => {
+                            Some(SplitRefusal::NotLive)
+                        }
                         Some(own) if !(own.start < cut && cut < own.end) => {
                             Some(SplitRefusal::KeyOutsideSpan)
                         }
@@ -2340,6 +2394,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     from,
                     client: request.client,
                     seq: request.seq,
+                    begins: false,
                 });
                 Some(Input::Propose(
                     Command::Split {
@@ -2355,9 +2410,9 @@ impl<E: Environment> Host for ServerHost<E> {
                     && core.term_at(index) == Some(term)
                 {
                     // A copy of a request whose entry is in the log: it is answered
-                    // when that entry applies, once. After that a copy of a refill or of a
-                    // meta update is proposed again, since the network can have lost the
-                    // one answer and the node that asked waits for it.
+                    // when that entry applies, once. After that a copy of a refill, of a
+                    // meta update or of a merge's entry is proposed again, since the network can
+                    // have lost the one answer and the node that asked waits for it.
                     // D-210
                     let again = core.applied() >= index
                         && asked_until_answered(&request.command)
@@ -2372,6 +2427,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     from,
                     client: request.client,
                     seq: request.seq,
+                    begins: matches!(request.command, Command::MergeBegin { .. }),
                 });
                 Some(Input::Propose(request.command.encode()))
             }
@@ -2573,8 +2629,16 @@ impl<E: Environment> Host for ServerHost<E> {
                 drop(state);
                 self.answer_later(range, from, client, seq, Reply::Outcome(Outcome::Done));
             }
-            InFlight::Propose { from, client, seq } => {
+            InFlight::Propose {
+                from,
+                client,
+                seq,
+                begins,
+            } => {
                 let (index, term) = (core.last_index(), core.term());
+                if begins {
+                    state.begin = Some((index, term));
+                }
                 self.env.trace_decided(
                     decided,
                     TraceEvent::RaftProposed {
@@ -8423,6 +8487,7 @@ mod tests {
             from: client_addr(),
             client: 1,
             seq: 9,
+            begins: false,
         });
         assert_eq!(replica.refuse(false), Some((client_addr(), 1, 9)));
         assert!(replica.in_flight.is_none());
@@ -10348,6 +10413,9 @@ mod tests {
         let mut proposed = |variants: &[RangeVariant], range: RangeId, command: &Command| {
             host.range_variants = RangeVariants::of(variants);
             seq += 1;
+            // A replica of its own, as the core: the place of a `MergeBegin` that it proposed says
+            // nothing in another core's log of the same term.
+            lock(&host.replicas).insert(range, Arc::new(Mutex::new(Replica::new())));
             let mut core = Raft::new(
                 ServerId(1),
                 Configuration::of(&[ServerId(1)]),
@@ -10429,6 +10497,34 @@ mod tests {
                     descriptors: vec![span.encode()],
                 },
             ),
+            (
+                R2,
+                Command::MergeBegin {
+                    right: 3,
+                    right_generation: FIRST_GENERATION,
+                    boundary: span.end.clone(),
+                    voters: vec![1],
+                },
+            ),
+            (
+                R2,
+                Command::Subsume {
+                    into: 1,
+                    into_start: user_key(b"a"),
+                    begun: 4,
+                    right_generation: FIRST_GENERATION,
+                    voters: vec![1],
+                },
+            ),
+            (R2, Command::MergeAbort { right: 3, begun: 4 }),
+            (
+                R2,
+                Command::Unfreeze {
+                    from: 1,
+                    begun: 4,
+                    index: 5,
+                },
+            ),
         ];
         let once = [
             (
@@ -10499,7 +10595,7 @@ mod tests {
 
     /// A host that holds one replica, of a live range `[k0, kz)`, and the core that leads it.
     // D-240
-    fn led_host() -> (
+    pub(super) fn led_host() -> (
         ananke_env::sim::Sim,
         ServerHost<ananke_env::sim::SimEnv>,
         Raft,
@@ -10548,7 +10644,7 @@ mod tests {
     /// Asks the host for `command` on its range, and gives back whether the core got anything,
     /// and the reply that was made at receipt, if one was.
     // D-240
-    fn asked_of(
+    pub(super) fn asked_of(
         host: &ServerHost<ananke_env::sim::SimEnv>,
         core: &Raft,
         range: RangeId,
@@ -10671,38 +10767,19 @@ mod tests {
         }
     }
 
-    /// Nothing applies a merge's command yet, so a leader proposes none and keeps no read that
-    /// asks after one. The asker is told at receipt that the command did not take effect, with
-    /// the range as the replica has it. Without the refusal the leader would append the entry,
-    /// apply it as nothing and answer that it was done.
+    /// Nothing applies `Merge` yet or acts on an operator's request, so a leader proposes neither
+    /// and keeps no read that asks after an attempt. The asker is told at receipt that the command
+    /// did not take effect, with the range as the replica has it. Without the refusal the leader
+    /// would append the entry, apply it as nothing and answer that it was done.
     // D-240
     #[test]
-    fn a_leader_refuses_every_command_of_a_merge_at_receipt() {
+    fn a_leader_refuses_at_receipt_what_nothing_does_for_a_merge_yet() {
         let (_sim, host, core, own) = led_host();
         let commands = [
-            Command::MergeBegin {
-                right: 3,
-                right_generation: FIRST_GENERATION,
-                boundary: own.end.clone(),
-                voters: vec![1],
-            },
-            Command::Subsume {
-                into: 1,
-                into_start: user_key(b"a"),
-                begun: 4,
-                right_generation: FIRST_GENERATION,
-                voters: vec![1],
-            },
             Command::Merge {
                 right: own.encode(),
                 begun: 4,
                 right_index: 5,
-            },
-            Command::MergeAbort { right: 3, begun: 4 },
-            Command::Unfreeze {
-                from: 1,
-                begun: 4,
-                index: 5,
             },
             Command::RequestMerge { right: 3 },
             Command::MergeStatus { left: 1, begun: 4 },

@@ -1,9 +1,10 @@
 //! The four entries at their apply: the real `apply` task over one replica's store, on a
-//! simulated disk.
+//! simulated disk. Before that their proposal, by a real host and the core that leads its range.
 
 use ananke_env::sim::{Sim, SimConfig, SimEnv};
 use ananke_raft::store::PURPOSE_ABORTS;
 
+use super::super::tests::{asked_of, led_host};
 use super::super::*;
 use super::{abort_key, state_entry};
 use crate::merge::{AbortRecord, Entry as Merging, MergeAbort, MergeBegin, Subsume, Unfreeze};
@@ -610,4 +611,123 @@ fn only_four_commands_change_a_state() {
     for command in none {
         assert_eq!(state_entry(&command), None, "{command:?}");
     }
+}
+
+/// Hands the host `command` for `range` and the core what the host makes of it, as the node does.
+fn propose(host: &ServerHost<SimEnv>, core: &mut Raft, range: RangeId, command: Command) {
+    let request = Request {
+        client: 2,
+        seq: core.last_index(),
+        command,
+    };
+    let from = "10.0.0.9:7000".parse().expect("an address");
+    let asked = Local::Request {
+        range,
+        from,
+        request,
+    };
+    let last = core.last_index();
+    core.step(host.local_input(asked, core).expect("the core is asked"));
+    host.local_stepped(range, core, host.env.decision());
+    assert_eq!(core.last_index(), last + 1, "the leader takes the command");
+}
+
+/// `MergeBegin` for the host of [`led_host`].
+fn begin_of(live: &RangeDescriptor) -> Command {
+    Command::MergeBegin {
+        right: OTHER,
+        right_generation: GENERATION,
+        boundary: live.end.clone(),
+        voters: vec![1],
+    }
+}
+
+/// A leader takes no split and no change of its voters from the moment that it has proposed a
+/// `MergeBegin`, though the range is live until the entry applies. It takes them again where the
+/// entry has applied as nothing, and refuses them where the range merges now.
+#[test]
+fn from_the_proposal_of_a_merge_on_no_change_and_no_split_is_taken() {
+    let (_sim, host, mut core, live) = led_host();
+    let range = live.range;
+    let ids = LeaseRecord {
+        run: 1,
+        first: 10,
+        last: 19,
+    };
+    assert!(lock(&host.ids).adopt(&ids, false));
+    let mut seq = 0;
+    let mut ask = |core: &Raft| {
+        [
+            Command::Change { voters: vec![1, 2] },
+            Command::MoveReplica {
+                generation: live.generation,
+                from: 1,
+                to: 2,
+            },
+            Command::Split {
+                key: Bytes::from_static(b"k5"),
+                right: 0,
+            },
+        ]
+        .map(|command| {
+            seq += 1;
+            asked_of(&host, core, range, seq, command)
+        })
+    };
+    let refused = |own: &RangeDescriptor| {
+        let mismatch = Reply::RangeMismatch {
+            descriptors: vec![own.encode()],
+        };
+        let not_live = Reply::Outcome(Outcome::Refused(SplitRefusal::NotLive));
+        [mismatch.clone(), mismatch, not_live].map(|reply| (false, Some(reply)))
+    };
+    let taken = [(true, None), (true, None), (true, None)];
+
+    assert_eq!(ask(&core), taken, "before the merge");
+    propose(&host, &mut core, range, begin_of(&live));
+    assert_eq!(ask(&core), refused(&live), "the entry has not applied");
+    core.step(Input::Applied(core.commit()));
+    assert_eq!(ask(&core), taken, "the entry applied as nothing");
+    let own = RangeDescriptor {
+        state: merging(core.last_index()),
+        ..live.clone()
+    };
+    lock(&host.descriptors).insert(range, own.clone());
+    assert_eq!(ask(&core), refused(&own), "the range merges");
+}
+
+/// What a leader has proposed in an earlier term says nothing of this one: another leader's entries
+/// may stand there, or none.
+#[test]
+fn a_merge_begin_of_an_earlier_term_holds_nothing_back() {
+    let (_sim, host, core, live) = led_host();
+    let ahead = core.last_index() + 1;
+    let may = |term| host.may_change(live.range, Some((ahead, term)), &core);
+    assert!(!may(core.term()));
+    assert!(may(core.term() - 1));
+    assert!(host.may_change(live.range, None, &core));
+}
+
+/// A leader that waits for a new server to catch up has a change of its voters under way, and no
+/// entry in its log says so. It proposes no `MergeBegin` then. The other entries of a merge change
+/// no voters and ask for none.
+#[test]
+fn a_merge_does_not_begin_while_a_change_is_under_way() {
+    let (_sim, host, mut core, live) = led_host();
+    core.step(Input::Change(vec![ServerId(1), ServerId(2)]));
+    assert!(core.changing());
+    assert!(
+        core.membership().new_voters.is_none(),
+        "server 2 catches up"
+    );
+    let reason = SplitRefusal::ConfigurationChanging;
+    assert_eq!(
+        asked_of(&host, &core, live.range, 1, begin_of(&live)),
+        (false, Some(Reply::Outcome(Outcome::Refused(reason))))
+    );
+    let abort = Command::MergeAbort {
+        right: OTHER,
+        begun: 4,
+    };
+    assert_eq!(asked_of(&host, &core, live.range, 2, abort), (true, None));
 }
