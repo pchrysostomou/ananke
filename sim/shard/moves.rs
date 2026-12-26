@@ -45,14 +45,23 @@ const BEGINNING: Duration = Duration::from_millis(600);
 /// How often an operator begins the same move: once, and once more if that came to nothing.
 const BEGINNINGS: usize = 2;
 
-/// What a drawn move does. The next draws of Stage D come here, each from a stream of its own: a
-/// crash of the leader while it feeds the node that comes, a move back to a node that had the
-/// range, a move right after a split, and a split under a move's joint configuration.
+/// Of so many seeds that move something, [`BACK`] draw a [`Kind::Back`] and the rest a plain move.
+const PARTS: u64 = 16;
+/// See [`PARTS`].
+const BACK: u64 = 3;
+
+/// What a drawn move does.
 // D-239
+// PROPOSED(D-243): the harder ones beside the plain move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// One voter of the range that has the drawn key gives its place to a node that is none.
     Replace,
+    /// [`Kind::Replace`], and once that is done the range goes back to the node that it left, which
+    /// has deleted its replica by then (SHARD.md §7, step 5). The draw picks the voter that gives
+    /// it the place. The first move comes in the first third of the faults' span, since a node
+    /// deletes a replica only after a long silence (Q27).
+    Back(u64),
 }
 
 /// One drawn move, as numbers that the operator reads when it fires.
@@ -71,17 +80,36 @@ pub struct Move {
     pub to: u64,
 }
 
-/// Puts the ordinary move of `seed` on `schedule`.
-pub(super) fn draw(seed: u64, schedule: &mut Schedule) {
+/// The ordinary move of `seed` on `schedule`, and its stream behind the draws of that move.
+fn plain(seed: u64, schedule: &Schedule) -> (Move, moirae_sched::Pcg32) {
     let mut moves = moirae_sched::stream(seed, "shard-moves");
     let span = u64::try_from(schedule.faults_span().as_millis()).expect("small");
-    schedule.moves.push(Move {
+    let drawn = Move {
         at: Duration::from_millis(moves.below(span.max(1))),
         kind: Kind::Replace,
         key: moves.below(KEYS),
         from: moves.below(1 << 16),
         to: moves.below(1 << 16),
-    });
+    };
+    (drawn, moves)
+}
+
+/// Puts the ordinary move of `seed` on `schedule`.
+pub(super) fn draw_plain(seed: u64, schedule: &mut Schedule) {
+    let (drawn, _) = plain(seed, schedule);
+    schedule.moves.push(drawn);
+}
+
+/// Puts the move of `seed` on `schedule`: the ordinary one, or a harder one with its numbers.
+// PROPOSED(D-243)
+pub(super) fn draw(seed: u64, schedule: &mut Schedule) {
+    let (mut drawn, mut moves) = plain(seed, schedule);
+    let part = moves.below(PARTS);
+    if part < BACK {
+        drawn.at /= 3;
+        drawn.kind = Kind::Back(moves.below(1 << 16));
+    }
+    schedule.moves.push(drawn);
 }
 
 /// `config` as a node of a run with a move has it: it names the bootstrap nodes and nobody else.
@@ -143,6 +171,8 @@ pub struct Attempt {
 pub struct Fate {
     /// The move that was drawn.
     pub drawn: Move,
+    /// Whether this is the second move of a [`Kind::Back`], which has a record of its own.
+    pub back: bool,
     /// The range that moved, the voter that went and the node that came, once they were read.
     pub what: Option<(u64, u64, u64)>,
     /// Each time that it was begun.
@@ -151,6 +181,29 @@ pub struct Fate {
     pub refused: BTreeMap<&'static str, u64>,
     /// How it ended.
     pub last: Last,
+}
+
+impl Fate {
+    fn of(drawn: Move, back: bool) -> Self {
+        Self {
+            drawn,
+            back,
+            what: None,
+            attempts: Vec::new(),
+            refused: BTreeMap::new(),
+            last: Last::Open,
+        }
+    }
+
+    /// The draw of the voter that goes and the node that comes, where the range has a second move
+    /// to make after this one.
+    fn goes_back(&self) -> Option<(u64, u64)> {
+        let over = matches!(self.last, Last::Done | Last::DoneLate) && !self.back;
+        match (self.drawn.kind, self.what) {
+            (Kind::Back(pick), Some((_, gone, _))) if over => Some((pick, gone)),
+            _ => None,
+        }
+    }
 }
 
 /// The operator of drawn move `i`. It stops at `until`, the end of the driver's time on its clock.
@@ -162,61 +215,88 @@ pub(super) async fn operate<E: Environment>(
     until: Instant,
     stats: Driver,
 ) {
-    let mut fate = Fate {
-        drawn,
-        what: None,
-        attempts: Vec::new(),
-        refused: BTreeMap::new(),
-        last: Last::Open,
+    let mut fate = Fate::of(drawn, false);
+    let mut looked = drawn.key;
+    let mut driver = match bound(&env, i, variants).await {
+        Ok(driver) => driver,
+        Err(why) => {
+            fate.last = Last::Failed(why.to_string());
+            let mut stats = lock(&stats);
+            stats.moves.push(fate);
+            stats.operating -= 1;
+            return;
+        }
     };
-    fate.last = carry_out(&env, i, variants, until, &mut fate)
-        .await
-        .unwrap_or_else(|why| Last::Failed(why.to_string()));
-    let mut stats = lock(&stats);
-    stats.moves.push(fate);
-    stats.operating -= 1;
+    let mut back = None;
+    loop {
+        fate.last = carry_out(&env, &mut driver, until, &mut looked, &mut fate, back)
+            .await
+            .unwrap_or_else(|why| Last::Failed(why.to_string()));
+        back = fate.goes_back();
+        lock(&stats).moves.push(fate);
+        if back.is_none() {
+            break;
+        }
+        fate = Fate::of(drawn, true);
+    }
+    lock(&stats).operating -= 1;
 }
 
-async fn carry_out<E: Environment>(
+/// The connection of drawn move `i`'s operator.
+async fn bound<E: Environment>(
     env: &E,
     i: u64,
     variants: RangeVariants,
-    until: Instant,
-    fate: &mut Fate,
-) -> io::Result<Last> {
+) -> io::Result<MoveDriver<E>> {
     let roots = (1..=BOOTSTRAP)
         .map(|id| (ServerId(id), server_addr(id)))
         .collect();
-    let mut driver = MoveDriver::bind(
+    let driver = MoveDriver::bind(
         env.clone(),
         admin_addr(MOVE_ADMIN + i),
         OPERATOR | (i + 1),
         roots,
         ANSWER,
     )
-    .await?
-    .with_variants(variants);
-    let mut looked = fate.drawn.key;
+    .await?;
+    Ok(driver.with_variants(variants))
+}
+
+/// Makes the move of `fate`: the drawn one, or the second of a [`Kind::Back`], which `back` names
+/// by the draw of the voter that goes and the node that comes. `looked` is a key of the range.
+async fn carry_out<E: Environment>(
+    env: &E,
+    driver: &mut MoveDriver<E>,
+    until: Instant,
+    looked: &mut u64,
+    fate: &mut Fate,
+    back: Option<(u64, u64)>,
+) -> io::Result<Last> {
     let mut registered = false;
     loop {
         if env.clock().now() + BEGINNING + MOVE_BOUND > until {
             return Ok(Last::OutOfTime);
         }
-        let Some(descriptor) = driver.range_for_key(key(looked)).await? else {
+        let Some(descriptor) = driver.range_for_key(key(*looked)).await? else {
             env.clock().sleep(LOOKS).await;
             continue;
         };
         let (from, to) = match fate.what {
             Some((_, from, to)) => (ServerId(from), ServerId(to)),
             None => {
-                let Some((from, to)) = resolved(&fate.drawn, &descriptor) else {
+                // The leader said that the first move is done, and meta may not have it yet.
+                if back.is_some_and(|(_, gone)| descriptor.voters.contains(&ServerId(gone))) {
+                    env.clock().sleep(LOOKS).await;
+                    continue;
+                }
+                let Some((from, to)) = resolved(&fate.drawn, back, &descriptor) else {
                     return Ok(Last::Ineligible);
                 };
                 // The first of the clients' keys in the span is the left half's whatever splits
                 // the range, so this reads the same range again.
-                looked = (0..KEYS)
+                *looked = (0..KEYS)
                     .find(|&i| descriptor.contains(&user_key(&key(i))))
-                    .unwrap_or(looked);
+                    .unwrap_or(*looked);
                 fate.what = Some((descriptor.range.get(), from.0, to.0));
                 (from, to)
             }
@@ -399,14 +479,21 @@ pub(super) fn unended(report: &Report) -> Result<Vec<Unended>, String> {
     // An operator that is still at work has said nothing, and its move is open or never began.
     let said = |fate: &&Fate| !matches!(fate.last, Last::Open | Last::OutOfTime);
     let ended = report.driver.moves.iter().filter(said).count();
-    let idle = (report.schedule.moves.len()).saturating_sub(ended + open.len());
+    // A range that goes back has a second move to make once the first is done.
+    let seconds = (report.driver.moves.iter()).filter(|fate| fate.goes_back().is_some());
+    let asked = report.schedule.moves.len() + seconds.count();
+    let idle = asked.saturating_sub(ended + open.len());
     reasons.extend(std::iter::repeat_n(Unended::OutOfTime, idle));
     Ok(reasons)
 }
 
-/// The voter that goes and the node that comes, of the range that `descriptor` says.
-fn resolved(drawn: &Move, descriptor: &RangeDescriptor) -> Option<(ServerId, ServerId)> {
-    let Kind::Replace = drawn.kind;
+/// The voter that goes and the node that comes, of the range that `descriptor` says. A second move
+/// has them from `back`.
+fn resolved(
+    drawn: &Move,
+    back: Option<(u64, u64)>,
+    descriptor: &RangeDescriptor,
+) -> Option<(ServerId, ServerId)> {
     let coming: Vec<ServerId> = (1..=NODES)
         .map(ServerId)
         .filter(|id| !descriptor.voters.contains(id))
@@ -415,7 +502,10 @@ fn resolved(drawn: &Move, descriptor: &RangeDescriptor) -> Option<(ServerId, Ser
         let at = usize::try_from(pick).ok()?.checked_rem(ids.len())?;
         Some(ids[at])
     };
-    Some((of(&descriptor.voters, drawn.from)?, of(&coming, drawn.to)?))
+    match back {
+        Some((pick, gone)) => Some((of(&descriptor.voters, pick)?, ServerId(gone))),
+        None => Some((of(&descriptor.voters, drawn.from)?, of(&coming, drawn.to)?)),
+    }
 }
 
 /// A range's first descriptor, as far as the trace has it: what any replica stated of it at the
@@ -817,11 +907,8 @@ mod tests {
             to: 0,
         };
         let fate = |last| Fate {
-            drawn,
-            what: None,
-            attempts: Vec::new(),
-            refused: BTreeMap::new(),
             last,
+            ..Fate::of(drawn, false)
         };
         let healed = Instant::from_nanos(1_000_000_000);
         let back = |ms, node| {
@@ -895,6 +982,18 @@ mod tests {
         // One that is still at work when the run is over has said nothing at all.
         report.driver.moves.clear();
         assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::OutOfTime]));
+        // A range that goes back has a second move to make, and only once the first is done.
+        let mut first = fate(Last::Abandoned);
+        first.drawn.kind = Kind::Back(0);
+        first.what = Some((2, 3, 4));
+        report.driver.moves = vec![first.clone()];
+        assert_eq!(report.moves_without_an_end(), Ok(Vec::new()));
+        first.last = Last::DoneLate;
+        report.driver.moves = vec![first.clone()];
+        assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::OutOfTime]));
+        first.back = true;
+        report.driver.moves.push(first);
+        assert_eq!(report.moves_without_an_end(), Ok(Vec::new()));
     }
 
     /// Of three voters two hold no replica, and nobody is elected (#220). The move has no end for

@@ -407,7 +407,11 @@ impl Schedule {
     /// faults' span. The one seed in [`PLAIN_ONE_IN`] that draws no shape moves nothing either.
     #[must_use]
     pub fn draw(seed: u64) -> Self {
-        Self::moving_plainly(seed)
+        let mut schedule = Self::without_moves(seed);
+        if !Self::draws_no_shape(seed) {
+            moves::draw(seed, &mut schedule);
+        }
+        schedule
     }
 
     /// The schedule of a sweep whose only move is the plain one: [`Schedule::without_moves`] and, on
@@ -418,7 +422,7 @@ impl Schedule {
     pub fn moving_plainly(seed: u64) -> Self {
         let mut schedule = Self::without_moves(seed);
         if !Self::draws_no_shape(seed) {
-            moves::draw(seed, &mut schedule);
+            moves::draw_plain(seed, &mut schedule);
         }
         schedule
     }
@@ -6602,6 +6606,32 @@ mod tests {
     /// D-135).
     // PROPOSED(D-131)
     #[test]
+    fn a_harder_move_is_drawn_behind_the_plain_one() {
+        let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+        for seed in 0..4096 {
+            let plain = Schedule::moving_plainly(seed);
+            let mut drawn = Schedule::draw(seed);
+            let Some(moved) = drawn.moves.pop() else {
+                assert_eq!(drawn, plain);
+                continue;
+            };
+            let was = plain.moves[0];
+            let numbers = |of: moves::Move| (of.key, of.from, of.to);
+            assert_eq!(numbers(moved), numbers(was));
+            let (kind, at) = match moved.kind {
+                moves::Kind::Replace => ("plain", was.at),
+                moves::Kind::Back(_) => ("back", was.at / 3),
+            };
+            assert_eq!(moved.at, at);
+            assert_eq!(drawn, Schedule::without_moves(seed));
+            *kinds.entry(kind).or_default() += 1;
+        }
+        let all: usize = kinds.values().sum();
+        assert_eq!(kinds.len(), 2, "{kinds:?}");
+        assert!(2 * kinds["plain"] > all, "{kinds:?}");
+    }
+
+    #[test]
     fn the_shapes_are_drawn_over_the_plain_schedule_from_streams_of_their_own() {
         let mut none = 0;
         let (mut clients, mut writes, mut reads, mut stale, mut arms) = (0, 0, 0, 0, 0);
@@ -6618,9 +6648,10 @@ mod tests {
                     .iter()
                     .any(|f| matches!(f, Fault::SplitFromRestarted { .. }))
             );
-            let mut drawn = Schedule::draw(seed);
+            let mut drawn = Schedule::moving_plainly(seed);
             if drawn == plain {
                 none += 1;
+                assert_eq!(Schedule::draw(seed), plain);
                 continue;
             }
             // D-239: one move over the schedule that has none, every other draw where it fell.

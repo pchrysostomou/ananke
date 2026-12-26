@@ -32,6 +32,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::collection::Returns;
 use ananke_sim::raft;
+use ananke_sim::shard::moves::Kind;
 use ananke_sim::shard::reached::{Phase, Reached};
 use ananke_sim::shard::{self, DriverStats, DroppedTable, Load, Loss, NoRangeId};
 use ananke_sim::switch::SwitchWaits;
@@ -51,6 +52,8 @@ struct Seen {
     /// What the run reached of the harder situations of SHARD.md §12, and how the change stood for
     /// each split that was refused for one.
     reached: (Reached, Vec<Phase>),
+    /// What the seed's drawn move is, if it drew one.
+    kind: Option<shard::moves::Kind>,
     /// The first answer of a collected replica to a leader that had the node back (§8, Q26).
     delayed: Option<ananke_shard::invariants::DelayedAnswer>,
     /// Why the moves without an end have none.
@@ -509,6 +512,7 @@ fn seen_of(seed: u64) -> Seen {
         moves: shard::moves::Figures::of(&checked.records),
         fates: report.driver.moves.clone(),
         reached: report.reached(),
+        kind: report.schedule.moves.first().map(|drawn| drawn.kind),
         delayed: folded.readd_window().first_delayed(),
         unended: report.moves_without_an_end().unwrap_or_default(),
         let_go: verdict.is_ok() && report.moves_let_go() == Ok(true),
@@ -697,6 +701,21 @@ fn print_reached(seen: &[Seen]) {
     count("of those, the move begun again", &|s| {
         s.reached.0.leaders_lost.iter().filter(|l| l.again).count()
     });
+    // What each harder move is drawn for, and on how many of its seeds the run came to that.
+    type Of<T> = fn(&Seen) -> T;
+    let drawn: [(&str, Of<bool>, Of<usize>); 1] = [(
+        "a move back to the node that the range left",
+        |s| matches!(s.kind, Some(Kind::Back(_))),
+        |s| s.reached.0.readds.len(),
+    )];
+    for (what, drew, came) in drawn {
+        let drew: Vec<&Seen> = seen.iter().filter(|s| drew(s)).collect();
+        println!(
+            "shard reached: {what}: drawn on {} seeds, reached on {} of them",
+            drew.len(),
+            drew.iter().filter(|s| came(s) > 0).count()
+        );
+    }
     for phase in [Phase::CatchingUp, Phase::Joint, Phase::Left, Phase::Unknown] {
         count(&format!("a split refused, {phase:?}"), &|s| {
             s.reached.1.iter().filter(|p| **p == phase).count()
