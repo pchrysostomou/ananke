@@ -2492,6 +2492,9 @@ stale `matched` nothing to add. The pair costs the sweep nothing it was not
 already paying and is the only run that can ever be the nightly's server; it
 stays, and its rate is reported beside this entry's own.
 
+**Amended by D-NNN.** A leader no longer compacts past a snapshot that it is streaming, while its
+log holds at most four thresholds of entries behind it. The one more install is for a longer log.
+
 ---
 
 ## D-044 — A refusal is durable, and a refused engine does no work
@@ -8363,6 +8366,8 @@ situation's absence with the reason. No pin is left asserting green alone.
 **Amended by D-236.** A learner's catch-up round is asked of every seed whose step from three
 servers to five finished. On one seed in thousands it may not finish, where the leader's log outruns
 a new server (#382).
+
+**Amended by D-NNN.** The round is asked of every seed again. A leader does not outrun the snapshot that it streams.
 
 ## PROPOSED D-070 — The premerge says what machine it ran on
 
@@ -40349,6 +40354,8 @@ and `cargo test -p ananke-sim --all-features --test left_out`.
   office. The thesis has the old leader take no new request meanwhile (§3.10). That is a change of its
   own ([#299](https://github.com/pchrysostomou/ananke/issues/299)).
 
+**Amended by D-NNN.** A leader takes no new write while it hands over.
+
 ---
 
 ## D-212 — A re-seeded follower counts behind a fence, and a re-seed that is not whole is not opened (RAFT.md §1, §2, §3; SHARD.md §5, §7, §8, §11, §12, §13; #348, #99; amends D-035, D-049, D-066, D-077, D-129 and D-196; decided under the owner's delegation)
@@ -42621,6 +42628,8 @@ Replay with `cargo test --profile sweep -p ananke-sim --all-features --lib membe
 the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one`.
 
 **Amended by D-223.** Seed 4088 runs with `EntryLeavesOutAddresses`, the server on which it was found.
+
+**Amended by D-NNN.** That is decided: it does not, while its log holds at most four thresholds of entries behind the snapshot.
 
 ---
 
@@ -45790,6 +45799,10 @@ claims ask less than before in exactly these cases:
   second claim that seed 9678 does not meet, the one on the compaction. And the first reading of the
   slot took a late copy of a chunk, of a stream that was installed already, for a stream that asks.
 
+**Amended by D-NNN.** A leader does not outrun the snapshot that it streams. So the membership sweep asks
+again that every seed finishes the step to five servers, without an exception, and the test of the
+exception's reading is gone with it.
+
 ---
 
 ## D-237 — Three checks that would fail a correct run, or pass a broken one, once the sweeps move replicas (`sim/shard.rs`, `sim/raft.rs`; RAFT.md §2; #365, #376, #386; amends D-092, D-134, D-137 and D-143; decided under the owner's delegation)
@@ -46804,6 +46817,133 @@ judged once to the run's end, "over live nodes, quarantined replicas counted apa
 rules above now. §7 and Q30 said "over live nodes, quarantined replicas counted apart" and "after a bound from the last add
 or remove", and point to them. §12 asked the balance check "on every seed of every tier", and now on the uniform ones. Its
 equivalence test lists the check against `RebalancerIgnoresLeaders`, which was missing.
+
+---
+
+## D-NNN — A leader does not outrun the snapshot that it streams, and takes no new write while it hands over
+
+Decided under the owner's delegation of 2026-12-10 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+The two rules come together because each of them moves the runs of every sweep, so the pinned tests are looked at once. A third one
+of the same kind, a tick that is due goes before the next read (#380), has an entry of its own.
+
+### 1. A leader does not outrun the snapshot that it streams (#382)
+
+**What was wrong.** A leader takes a snapshot when its log has grown by `snapshot_threshold` entries since the last one, and then
+drops the entries that the snapshot covers. A server that is being fed a snapshot did not count for that. So when it had installed
+the snapshot, the next entry that it needed could be gone, and it was fed the next snapshot. That could repeat without end. On seeds
+9678, 31111 and 36588 the two servers that join were still learners when the scenario's driver stopped.
+
+**Decided.** While a leader streams its last snapshot to a server, it takes no new one of its own accord, until its log holds four
+times `snapshot_threshold` entries behind that snapshot (`STREAM_ROOM`). Then it does as before. With several streams it waits for the
+last of them, under the same bound. No commit waits for any of this.
+
+- A take can be under way when a stream begins. When it is done, the leader does not drop its log past the streamed snapshot either,
+  under the same bound. Without this the rule had a hole: the drop comes with that take's end, not with a new take.
+- The answer that ends an install counts as an answer. A server is silent while it installs, and is far behind the log right after.
+  The leader took such a server for one that is gone, and would have fed it the same snapshot again.
+- A stream that was given up holds nothing back, nor does the next one to the same server until something has come from it. A server
+  that is gone would otherwise hold the log at its bound for ever, since the leader begins a new stream at once.
+
+**Not chosen.** Way 1 of the issue, to keep taking snapshots and only keep the entries: it writes checkpoints that nobody uses.
+Way 3, to count a learner's rounds and give up: it names the problem and does not repair it.
+
+**What the rule does not promise.** It is about a leader and its own streams. A stream goes on when its leader has lost the office, and
+the next leader knows nothing of it. So an install can still end behind the log of the server that leads by then. That is no row: the
+next leader takes the server on anew and feeds it under the same rule.
+
+**Figures.** On 20,000 seeds of the membership scenario (0 to 9,999 and 20,000 to 29,999) leaders began 139,045 streams and heard of
+97,424 installs. 484 times a leader cut its log past a snapshot that it was still streaming, each time one whose stream it had given
+up, and never at the bound. 7 of the installs ended behind the log of the leader that had streamed them, all of such streams.
+50,000 seeds, as found ([1](https://github.com/pchrysostomou/ananke/actions/runs/51940286814), [2](https://github.com/pchrysostomou/ananke/actions/runs/51952621284)) and [now](https://github.com/pchrysostomou/ananke/actions/runs/51953997725):
+
+| | as found | now |
+|---|---|---|
+| installs that ended behind the log of the leader of that moment | 143,581 | 7,100 |
+| runs in which one server had two or more of them in a row | 14,731 | 3 |
+| the longest such row | 18 | 2 |
+| runs whose step stayed unfinished | 3 | 0 |
+| the slowest step | 9.1 s | 4.2 s |
+| entries behind a snapshot when it was installed, median and most (the bound is 48) | 12 and 33 | 11 and 36 |
+| a leader's longest log | 32 | 42 |
+
+D-236 let the scenario leave the step unfinished on a few seeds. That exception is gone.
+
+### 2. A leader takes no new write while it hands over (#299)
+
+**What was wrong.** An operator can ask a leader to hand over to another server. The leader waits until that server has its whole log and
+asks it to stand (`TimeoutNow`). It went on taking writes meanwhile. A write that came just before the vote request made the leader's
+own log the better one, so it refused its vote: in 1,776 of the 13,973 hand-overs of five sweeps that ended its office. After 918 of the
+13,973 it led again next.
+
+**Decided** (thesis §3.10). From the operator's request on, the leader refuses a write and a change of voters. It answers as a server that
+does not lead, and names the server that it hands over to. After one minimum election timeout by its own ticks it stops handing over,
+whether the other one was still behind or was not elected, and takes writes again.
+
+- The lease does not come back in that term (D-215): the vote request can still be on its way.
+- The leader's own entries go on: the new configuration after the joint one, what a change needs that was accepted before, and the
+  fence behind a follower that lost its store (D-212). See what is not covered.
+- If such a change leaves the other server out, the hand-over ends when the change comes into force, since nobody would take over
+  then. So a leader that becomes the only voter refuses nothing.
+- A second request for the same server does not lengthen the time. One for another server begins a hand-over of its own.
+- A split that is refused for this takes no range id.
+- The trace has two new events, `RaftHandOver` when it begins and `RaftHandOverEnded` when the leader was not replaced.
+
+**Figures.** 1,000 seeds of each of five sweeps ([run](https://github.com/pchrysostomou/ananke/actions/runs/51938457784)):
+
+| | as found | now |
+|---|---|---|
+| hand-overs that ended the old leader's office | 13,973 | 13,000 |
+| of these, the old leader refused its vote to the server that it had asked | 1,776 | 99 |
+| the old leader led again next | 918 | 171 |
+| time without a leader, on average | 18.0 ms | 13.9 ms |
+
+Clients get as many answers a second as before: 34.4 and now 35.1 on one group, 32.7 and 33.1 on the node, 64.2 and 65.0 in the sharded
+sweep, 37.0 and 37.0 in the membership scenario, and 47.2 and 46.6 in the one of one group.
+
+*Fewer hand-overs end an office*, since a leader gives one up now ([run](https://github.com/pchrysostomou/ananke/actions/runs/51952877195)). As found it waited without end for a
+server that was behind, and asked it whenever it had caught up. On the node 680 offices ended that way, later than the time that a
+hand-over has now, and 338 in the sharded sweep. Now none does: 780 and 457 hand-overs are given up, and the operator has to ask again. A
+hand-over whose server catches up within the time goes as before (842 offices and now 783 on the node, 516 and 500 sharded).
+
+*The 99 that still refuse.* 66 of the requests came after the hand-over's time, when the leader took writes again. The reason of each of
+the other 33 was read from the core ([run](https://github.com/pchrysostomou/ananke/actions/runs/51952877195), [two traces](https://github.com/pchrysostomou/ananke/actions/runs/51954082962)). In 32 another rule did its work, and in most of
+them seconds and terms after the hand-over: 17 had started again and kept the promise of a start (D-215), 2 followed a later leader, 11 had
+voted in that term already, one had the asked server's first entry as a leader before its request, and one answered a later election. The last
+one is below.
+
+The sharded sweep's client that tries three nodes for one write (`ask_once`) is answered as often as before: 497 of 635 writes, and now 517 of
+653 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51953363348)).
+
+### The runs as they were
+Each old behaviour is a variant of the cores: `TakesWhileItStreams` (bit 38) and `WritesDuringAHandOver` (bit 40). They are in
+`RAFT_AS_FOUND`. With both on, every run is the one from before, record for record: 87 kinds of run at 1,000 seeds each
+(this tree's in runs [1](https://github.com/pchrysostomou/ananke/actions/runs/51932044828) and [2](https://github.com/pchrysostomou/ananke/actions/runs/51938910087), the base's in [3](https://github.com/pchrysostomou/ananke/actions/runs/51933439007), [4](https://github.com/pchrysostomou/ananke/actions/runs/51934372890) and [5](https://github.com/pchrysostomou/ananke/actions/runs/51935480814)).
+The first rule alone moves 9,044 of the 73,000 runs of 73 of these kinds, the second 46,932, and both together 52,206. In the sweeps of one group, of the
+node and of ranges each of them alone moves between 74 % and all of the runs. A run with a hand-over always moves by the
+second one, since its trace has a new event.
+
+### What holds each rule
+`a_leader_takes_no_snapshot_while_it_streams_the_last_one`, `a_fed_server_finds_what_it_needs_next_in_the_leaders_log`,
+`a_take_that_was_under_way_does_not_cut_the_log_past_a_stream`, `a_stream_to_a_server_that_is_gone_holds_no_snapshot_back`
+(crates/ananke-raft/tests/snapshot.rs), and the five tests of crates/ananke-raft/tests/hand_over.rs. Eleven breaks, one for each part of the two rules, turn
+them red (runs 51930315935, 51931145545, 51931594893). A break of check 13 turns its directed run red (51937410675).
+
+Three tests of D-215 (crates/ananke-raft/tests/lease.rs) changed the voters right after a hand-over, which is refused now. They let its
+time pass first, and assert what they asserted. Three walks of the sim
+library that are named by their number go on the cores as they were (`Rules::as_found`, sim/returning.rs). The run of check 13
+(sim/ranges/deposed.rs) had the old leader take a change right after it handed over, which no leader does now. Its next leader is elected without a
+hand-over instead: the run cuts the old one off right after it has counted its answers, so it leads for nearly two shortest election timeouts more.
+It judges the first 20 seeds on which one of the other two is elected in that time.
+
+### Not covered
+- **The leader's own entry can still put it ahead of the server that it asked.** On seed 876 of the sharded sweep the leader of range 43 asked
+  server 1, which had its whole log. 4.3 ms later the answer of server 2 said that it had lost its store, and the leader appended the fence's no-op
+  (D-212). So it and server 2 refused server 1's request, and the range had an ordinary election. That is one of 13,000 hand-overs. The fence cannot
+  just be left out: it is what lets the follower count again.
+- An operator that names another server again and again can hold writes back for as long as it does so.
+- **One shape of the node's sweep is rarer.** A server that starts again and then does a second split is what `IdBlockResumed` needs. That is reached on 5 of 100
+  seeds, and was on 26. The variant is caught on 56 of 100, and was on 80. The second rule does it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957274317)). The other 96 rates of the
+  variants stay within three standard errors ([before](https://github.com/pchrysostomou/ananke/actions/runs/51952606796), [now](https://github.com/pchrysostomou/ananke/actions/runs/51937069473)).
 
 ---
 
