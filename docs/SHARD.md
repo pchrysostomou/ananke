@@ -383,7 +383,8 @@ the cache.
 
 **A frozen range holds the key and serves nothing** (§6), so its refusal names the range
 itself, and a client that only routed again would come straight back. The client waits for
-one election timeout, asks meta where the key is, and goes on to another voter of the range
+20 ms, as after the refusal of a replica that lags: a merge that goes well ends in a few
+round trips. Then it asks meta where the key is, and goes on to another voter of the range
 that it knows then. It does the same after each such refusal, until the range serves again
 or meta names another. It goes to another voter because a replica refuses by its own
 descriptor whether it leads or not: one that is cut off from the others stays frozen when

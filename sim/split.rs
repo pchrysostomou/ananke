@@ -3474,7 +3474,6 @@ pub fn run_unheld_client(
                     count: 1,
                     name: |_| Bytes::from_static(LEFT_KEY.as_bytes()),
                     fallback: crate::ranges::range_of_key,
-                    write: crate::raft::WRITE_TIMEOUT,
                 },
                 cache.clone(),
                 Some(script.into_iter().map(crate::raft::Scripted::op).collect()),
@@ -3510,7 +3509,6 @@ fn spawn_unheld_writer(
                 count: 1,
                 name: |_| Bytes::from_static(LEFT_KEY.as_bytes()),
                 fallback: crate::ranges::range_of_key,
-                write: crate::raft::WRITE_TIMEOUT,
             },
             Cache::seeded(&crate::raft::node_descriptors()),
             Some(vec![crate::raft::Scripted {

@@ -39,6 +39,12 @@ use crate::descriptor::RangeDescriptor;
 use crate::frame::int;
 use crate::range::RangeId;
 
+/// How long a client waits before it sends an operation again that was refused for the moment: by a
+/// range that is frozen for a merge, or by a replica that lags behind (SHARD.md §3). A merge that
+/// goes well ends in a few round trips, so the wait is short enough for a write to go again.
+// D-NNN
+pub const REFUSED_WAIT: Duration = Duration::from_millis(20);
+
 /// The first byte of a ranged request: above [`ananke_raft::client::RESPONSE_TAG`]
 /// and above every message tag, so a node tells the three apart by the first byte as
 /// a server does today.
@@ -474,22 +480,21 @@ impl Cache {
         self.stale.remove(&range)
     }
 
-    /// What a client does once a replica of `range` has refused its operation with the
-    /// descriptors in `refusal`: how long it waits before it sends the operation again, where
-    /// the range is frozen for a merge (SHARD.md §6), and `None` where the key has moved, which
-    /// it follows at once (§3).
+    /// Whether a replica of `range` refused the client's operation, with the descriptors in
+    /// `refusal`, because the range is frozen for a merge (SHARD.md §6). The client then waits
+    /// for [`REFUSED_WAIT`] before it sends the operation again. False where the key has moved,
+    /// which it follows at once (§3).
     ///
     /// A frozen range holds the key and serves nothing, so its refusal names the range itself,
-    /// and a client that only routed again would come straight back. It waits for one `election`
-    /// timeout instead. Its next route then asks meta ([`Cache::mark_stale`]), which names the
-    /// range that took this one in once there is one, and this range until then. A further
-    /// refusal is answered in the same way, so the client asks once in every election timeout
-    /// until the range serves again or meta names another.
+    /// and a client that only routed again would come straight back. So it waits, and its next
+    /// route asks meta ([`Cache::mark_stale`]), which names the range that took this one in once
+    /// there is one, and this range until then. A further refusal is answered in the same way,
+    /// so the client asks once in every wait until the range serves again or meta names another.
     ///
     /// The leader that the client had heard of is forgotten, so that a read goes to another voter
-    /// next, and so does the client's next operation. Every replica refuses by its own descriptor, whether it leads or not:
-    /// one that is cut off from the others stays frozen when the freeze has ended, and would
-    /// keep the client for as long as it is cut off.
+    /// next, and so does the client's next operation. Every replica refuses by its own
+    /// descriptor, whether it leads or not: one that is cut off from the others stays frozen
+    /// when the freeze has ended, and would keep the client for as long as it is cut off.
     ///
     /// The wait never goes past the operation's own deadline: that is the caller's to see to. An
     /// operation whose patience ends first sends nothing more. It is given up at its deadline,
@@ -499,19 +504,14 @@ impl Cache {
     /// keeps its number and this range, and goes back to the server that refused it, whatever meta
     /// says. Only that server can give the final refusal that a new number needs.
     // D-NNN
-    pub fn frozen(
-        &mut self,
-        range: RangeId,
-        refusal: &[RangeDescriptor],
-        election: Duration,
-    ) -> Option<Duration> {
-        refusal
-            .iter()
-            .find(|own| own.range == range)
-            .filter(|own| own.state.is_subsumed())?;
-        self.mark_stale(range);
-        self.clear_hint(range);
-        Some(election)
+    pub fn frozen(&mut self, range: RangeId, refusal: &[RangeDescriptor]) -> bool {
+        let own = refusal.iter().find(|own| own.range == range);
+        let frozen = own.is_some_and(|own| own.state.is_subsumed());
+        if frozen {
+            self.mark_stale(range);
+            self.clear_hint(range);
+        }
+        frozen
     }
 
     /// The leader last heard of for `range`.
@@ -845,12 +845,11 @@ mod tests {
         assert_eq!(cache.lookup(b"q").map(|e| e.range), Some(RangeId(3)));
     }
 
-    /// A frozen range is asked again after one election timeout, through meta and at another
-    /// server; a range that the key has left is not waited for (SHARD.md §3, §6).
+    /// A frozen range is waited for, and then asked again through meta and at another server; a
+    /// range that the key has left is not waited for (SHARD.md §3, §6).
     // D-NNN
     #[test]
     fn a_frozen_range_is_waited_for_and_looked_up_and_one_that_the_key_left_is_not() {
-        const ELECTION: Duration = Duration::from_millis(100);
         let in_state = |range, state| RangeDescriptor {
             state,
             ..descriptor(range, "m", "z", 2)
@@ -880,10 +879,7 @@ mod tests {
         };
 
         let mut cache = holding();
-        assert_eq!(
-            cache.frozen(RangeId(3), &[frozen(3)], ELECTION),
-            Some(ELECTION)
-        );
+        assert!(cache.frozen(RangeId(3), &[frozen(3)]));
         assert_eq!(cache.hint(RangeId(3)), None, "the leader is forgotten");
         assert_eq!(cache.hint(RangeId(2)), Some(ServerId(1)));
         assert!(cache.take_stale(RangeId(3)), "the next route asks meta");
@@ -903,7 +899,7 @@ mod tests {
         ];
         for refusal in moved {
             let mut cache = holding();
-            assert_eq!(cache.frozen(RangeId(3), refusal, ELECTION), None);
+            assert!(!cache.frozen(RangeId(3), refusal));
             assert_eq!(cache, holding(), "nothing changed: {refusal:?}");
         }
     }
