@@ -198,6 +198,11 @@ fn vote_shape(variants: RangeVariants, also: impl Fn(&split::Report) -> Result<(
     let outcomes = sweep(seeds, |seed| {
         let report = split::run(seed, variants);
         let had = invariants::judged(&report.records);
+        // D-NNN: a leader counts no answer that says more than its own log holds.
+        assert_eq!(
+            had.beyond, 0,
+            "seed {seed}: an answer said more than its leader's log holds"
+        );
         *tally(&judged) += had;
         let shaped = report.check().and_then(|()| report.shape());
         let outcome = shaped.and_then(|()| also(&report));

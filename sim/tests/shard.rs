@@ -663,6 +663,11 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         judged += s.judged;
     }
     println!("shard: {judged}");
+    // D-NNN: a leader counts no answer that says more than its own log holds.
+    assert_eq!(
+        judged.beyond, 0,
+        "an answer said more than its leader's log holds"
+    );
     // D-195: printed at every tier, not asserted.
     let mut unheld = raft::UnheldAnswers::default();
     let mut clients = raft::ClientStats::default();
