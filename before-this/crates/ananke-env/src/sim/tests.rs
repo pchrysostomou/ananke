@@ -1,0 +1,2372 @@
+//! Simulator unit tests. Scenario-level determinism is covered in `tests/sim_env.rs`.
+
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+
+use moirae_sched::Policy;
+
+use super::*;
+use crate::{
+    Clock, DirEntryOp, DropReason, File, FileSystem, MessageId, Network, OpenOptions, Rng, Socket,
+};
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// Yields to the scheduler once.
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+type Log<T> = Arc<Mutex<Vec<T>>>;
+
+fn log<T>() -> Log<T> {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+fn addr(port: u16) -> std::net::SocketAddr {
+    std::net::SocketAddr::from(([10, 0, 0, 1], port))
+}
+
+fn events(sim: &Sim) -> Vec<TraceEvent> {
+    sim.trace().into_iter().map(|r| r.event).collect()
+}
+
+#[test]
+fn timers_advance_virtual_time_in_order() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let n = sim.add_node();
+    let env = sim.env(n);
+    let fired: Log<(u64, Instant)> = log();
+    for (i, delay) in [30u64, 10, 20].into_iter().enumerate() {
+        let (env, fired) = (env.clone(), fired.clone());
+        env.clone().spawn("timer", async move {
+            env.clock().sleep(ms(delay)).await;
+            fired.lock().unwrap().push((i as u64, env.clock().now()));
+        });
+    }
+    sim.run_until(Instant::from_nanos(1_000_000_000));
+    let fired = fired.lock().unwrap().clone();
+    assert_eq!(
+        fired,
+        vec![
+            (1, Instant::from_nanos(10_000_000)),
+            (2, Instant::from_nanos(20_000_000)),
+            (0, Instant::from_nanos(30_000_000))
+        ]
+    );
+    assert_eq!(
+        sim.now(),
+        Instant::from_nanos(1_000_000_000),
+        "run_until lands exactly on the deadline"
+    );
+    assert!(events(&sim).contains(&TraceEvent::TimeAdvanced {
+        to: Instant::from_nanos(10_000_000)
+    }));
+}
+
+#[test]
+fn sleep_honours_the_clock_contract_under_skew_and_drift() {
+    for (skew, drift) in [
+        (0, 0),
+        (-5_000_000, 0),
+        (7_000_000, 0),
+        (0, 500),
+        (0, -500),
+        (-3_000_000, 250_000),
+        (3_000_000, -250_000),
+    ] {
+        let mut sim = Sim::new(SimConfig::new(7));
+        let n = sim.add_node_with_clock(skew, drift);
+        let env = sim.env(n);
+        let checked: Log<bool> = log();
+        let c = checked.clone();
+        env.clone().spawn("sleeper", async move {
+            for delay in [1u64, 7, 33, 1000] {
+                let before = env.clock().now();
+                env.clock().sleep(Duration::from_micros(delay)).await;
+                let after = env.clock().now();
+                assert!(
+                    after >= before + Duration::from_micros(delay),
+                    "skew {skew} drift {drift}: {after:?} < {before:?} + {delay}us"
+                );
+                // Sleeping until the past resolves at once.
+                env.clock().sleep_until(before).await;
+                assert_eq!(env.clock().now(), after);
+            }
+            c.lock().unwrap().push(true);
+        });
+        sim.run_until(Instant::from_nanos(1_000_000_000));
+        assert_eq!(
+            checked.lock().unwrap().len(),
+            1,
+            "skew {skew} drift {drift}: task did not finish"
+        );
+    }
+}
+
+#[test]
+fn skewed_clocks_disagree_with_global_time() {
+    let mut sim = Sim::new(SimConfig::new(3));
+    let ahead = sim.add_node_with_clock(5_000_000, 0);
+    let fast = sim.add_node_with_clock(0, 100_000);
+    sim.run_until(Instant::from_nanos(100_000_000));
+    assert_eq!(
+        sim.env(ahead).clock().now(),
+        Instant::from_nanos(105_000_000)
+    );
+    assert_eq!(
+        sim.env(fast).clock().now(),
+        Instant::from_nanos(110_000_000)
+    );
+    assert_eq!(
+        sim.env(ahead).clock().wall() - sim.env(fast).clock().wall(),
+        Duration::ZERO
+    );
+    assert_eq!(
+        sim.env(fast).clock().wall() - sim.env(ahead).clock().wall(),
+        ms(5)
+    );
+}
+
+#[test]
+fn scheduler_records_every_poll_and_interleaves_deterministically() {
+    let order_for = |seed: u64| {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let n = sim.add_node();
+        let env = sim.env(n);
+        let order: Log<&'static str> = log();
+        for name in ["a", "b"] {
+            let order = order.clone();
+            env.spawn(name, async move {
+                for _ in 0..5 {
+                    order.lock().unwrap().push(name);
+                    YieldOnce(false).await;
+                }
+            });
+        }
+        sim.run_until(Instant::ZERO);
+        let polls = events(&sim)
+            .iter()
+            .filter(|e| matches!(e, TraceEvent::TaskPolled { .. }))
+            .count();
+        assert_eq!(
+            polls, 12,
+            "each task is polled six times: five yields plus completion"
+        );
+        assert_eq!(
+            events(&sim)
+                .iter()
+                .filter(|e| matches!(e, TraceEvent::TaskCompleted { .. }))
+                .count(),
+            2
+        );
+        let order = order.lock().unwrap().clone();
+        assert_eq!(order.len(), 10);
+        order
+    };
+    assert_eq!(order_for(11), order_for(11));
+    let distinct = (0..20)
+        .map(order_for)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        distinct.len() > 1,
+        "random scheduling should produce more than one interleaving over 20 seeds"
+    );
+}
+
+#[test]
+fn abort_drops_a_task_without_a_completion_event() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let n = sim.add_node();
+    let env = sim.env(n);
+    let ran: Log<()> = log();
+    let r = ran.clone();
+    let e = env.clone();
+    let handle = env.spawn("victim", async move {
+        e.clock().sleep(ms(10)).await;
+        r.lock().unwrap().push(());
+    });
+    sim.run_until(Instant::from_nanos(1_000_000));
+    handle.abort();
+    sim.run_until(Instant::from_nanos(100_000_000));
+    assert!(ran.lock().unwrap().is_empty());
+    assert!(
+        !events(&sim)
+            .iter()
+            .any(|e| matches!(e, TraceEvent::TaskCompleted { .. }))
+    );
+}
+
+/// A message arrives its drawn delay after its last byte is written: two bytes at the
+/// default gigabit take 16 nanoseconds (D-056).
+#[test]
+fn messages_are_delivered_after_the_configured_delay() {
+    let mut config = SimConfig::new(5);
+    config.net.delay_min = ms(5);
+    config.net.delay_max = ms(5);
+    let mut sim = Sim::new(config);
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let got: Log<(std::net::SocketAddr, Bytes, Instant)> = log();
+    let g = got.clone();
+    let env_b = sim.env(b);
+    env_b.clone().spawn("receiver", async move {
+        let sock = env_b.net().bind(addr(2)).await.unwrap();
+        let (from, msg) = sock.recv().await.unwrap();
+        g.lock().unwrap().push((from, msg, env_b.clock().now()));
+    });
+    let env_a = sim.env(a);
+    env_a.clone().spawn("sender", async move {
+        let sock = env_a.net().bind(addr(1)).await.unwrap();
+        sock.send(addr(2), Bytes::from_static(b"hi")).await.unwrap();
+    });
+    sim.run_until(Instant::from_nanos(1_000_000_000));
+    let got = got.lock().unwrap().clone();
+    assert_eq!(
+        got,
+        vec![(
+            addr(1),
+            Bytes::from_static(b"hi"),
+            Instant::from_nanos(5_000_016)
+        )]
+    );
+    let ev = events(&sim);
+    let sent = ev.iter().find_map(|e| match e {
+        TraceEvent::MessageSent {
+            id,
+            from,
+            to,
+            payload,
+        } if *from == addr(1) && *to == addr(2) && payload[..] == b"hi"[..] => Some(*id),
+        _ => None,
+    });
+    let sent = sent.expect("a MessageSent for the ping");
+    assert!(ev.iter().any(|e| matches!(e, TraceEvent::MessageDelivered { id, from, to, len: 2, .. } if *id == sent && *from == addr(1) && *to == addr(2))));
+}
+
+/// A link that writes 1 000 bytes a second, a one-millisecond delay, duplication at
+/// `p_duplicate`, and a receiver on port 2 that logs each message's first byte, its
+/// sender's port and when it arrived.
+// PROPOSED(D-056): SimEnv's bounded, drop-oldest queue per (sending socket,
+// destination), drained at a modelled per-link rate.
+fn slow_link(seed: u64, queue: usize, p_duplicate: f64) -> (Sim, NodeId, Log<(u8, u16, Instant)>) {
+    let mut config = SimConfig::new(seed);
+    config.net.delay_min = ms(1);
+    config.net.delay_max = ms(1);
+    config.net.p_duplicate = p_duplicate;
+    config.net.link_bytes_per_sec = 1_000;
+    config.net.send_queue_len = queue;
+    let mut sim = Sim::new(config);
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let got: Log<(u8, u16, Instant)> = log();
+    let g = got.clone();
+    let env_b = sim.env(b);
+    env_b.clone().spawn("receiver", async move {
+        let sock = env_b.net().bind(addr(2)).await.unwrap();
+        loop {
+            let (from, msg) = sock.recv().await.unwrap();
+            g.lock()
+                .unwrap()
+                .push((msg[0], from.port(), env_b.clock().now()));
+        }
+    });
+    (sim, a, got)
+}
+
+/// From `node` on port `port`, one 100-byte frame to port 2 per tag of each burst,
+/// tags `first..end`, the bursts `gap` apart, each burst's frames sent at one instant;
+/// the socket, and so its queue, stays bound.
+fn bursts(sim: &Sim, node: NodeId, port: u16, gap: Duration, bursts: &[(u8, u8)]) {
+    let env = sim.env(node);
+    let bursts = bursts.to_vec();
+    env.clone().spawn("bursts", async move {
+        let sock = env.net().bind(addr(port)).await.unwrap();
+        for (first, end) in bursts {
+            for tag in first..end {
+                sock.send(addr(2), Bytes::from(vec![tag; 100]))
+                    .await
+                    .unwrap();
+            }
+            env.clock().sleep(gap).await;
+        }
+        env.clock().sleep(ms(10_000)).await;
+    });
+}
+
+/// A receiver on `port` of `node` that logs each message's first byte, its sender's
+/// port and when it arrived into `got`, as [`slow_link`]'s does.
+// PROPOSED(D-056): SimEnv's bounded, drop-oldest queue per (sending socket,
+// destination), drained at a modelled per-link rate.
+fn receiver(sim: &Sim, node: NodeId, port: u16, got: &Log<(u8, u16, Instant)>) {
+    let env = sim.env(node);
+    let g = got.clone();
+    env.clone().spawn("receiver", async move {
+        let sock = env.net().bind(addr(port)).await.unwrap();
+        loop {
+            let (from, msg) = sock.recv().await.unwrap();
+            g.lock()
+                .unwrap()
+                .push((msg[0], from.port(), env.clock().now()));
+        }
+    });
+}
+
+/// From `node` on port `port`, one `len`-byte frame per `(destination port, tag)` of
+/// `frames`, all sent at one instant; the socket, and so its queues, stay bound.
+// PROPOSED(D-056): SimEnv's bounded, drop-oldest queue per (sending socket,
+// destination), drained at a modelled per-link rate.
+fn send_frames(sim: &Sim, node: NodeId, port: u16, len: usize, frames: &[(u16, u8)]) {
+    let env = sim.env(node);
+    let frames = frames.to_vec();
+    env.clone().spawn("frames", async move {
+        let sock = env.net().bind(addr(port)).await.unwrap();
+        for (to, tag) in frames {
+            sock.send(addr(to), Bytes::from(vec![tag; len]))
+                .await
+                .unwrap();
+        }
+        env.clock().sleep(ms(10_000)).await;
+    });
+}
+
+fn at_ms(millis: u64) -> Instant {
+    Instant::from_nanos(millis * 1_000_000)
+}
+
+/// `at_ms(millis)` plus `nanos`.
+fn at_ms_ns(millis: u64, nanos: u64) -> Instant {
+    Instant::from_nanos(millis * 1_000_000 + nanos)
+}
+
+/// The received log, in arrival order with ties by tag.
+fn arrivals(got: &Log<(u8, u16, Instant)>) -> Vec<(u8, u16, Instant)> {
+    let mut got = got.lock().unwrap().clone();
+    got.sort_by_key(|&(tag, _, at)| (at, tag));
+    got
+}
+
+/// Every id a `QueueFull` drop was traced for, in trace order.
+// PROPOSED(D-056): SimEnv's bounded, drop-oldest queue per (sending socket,
+// destination), drained at a modelled per-link rate.
+fn queue_full_drops(sim: &Sim) -> Vec<MessageId> {
+    events(sim)
+        .iter()
+        .filter_map(|e| match e {
+            TraceEvent::MessageDropped {
+                id,
+                reason: DropReason::QueueFull,
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every id the trace delivered, in trace order.
+// PROPOSED(D-056): SimEnv's bounded, drop-oldest queue per (sending socket,
+// destination), drained at a modelled per-link rate.
+fn delivered(sim: &Sim) -> Vec<MessageId> {
+    events(sim)
+        .iter()
+        .filter_map(|e| match e {
+            TraceEvent::MessageDelivered { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// D-015's queue in the simulator (D-056): a sending socket writes one frame at a time
+/// to a destination at the link's rate, so a frame sent behind others waits for them,
+/// and its delay starts when its own last byte is written. The queue belongs to the
+/// socket and the destination: another socket of the same node is not held behind
+/// it. And a queue that has drained holds nothing back: a frame sent after it is
+/// written from the instant it is sent.
+#[test]
+fn a_frame_waits_only_for_the_frames_ahead_of_it_on_its_sockets_link() {
+    let (mut sim, a, got) = slow_link(21, 1024, 0.0);
+    bursts(&sim, a, 1, ms(500), &[(0, 3), (9, 10)]);
+    bursts(&sim, a, 3, ms(500), &[(7, 8)]);
+    sim.run_until(Instant::from_nanos(2_000_000_000));
+    assert_eq!(
+        arrivals(&got),
+        vec![
+            (0, 1, at_ms(101)),
+            (7, 3, at_ms(101)),
+            (1, 1, at_ms(201)),
+            (2, 1, at_ms(301)),
+            (9, 1, at_ms(601)),
+        ]
+    );
+    assert!(!events(&sim).iter().any(|e| matches!(
+        e,
+        TraceEvent::MessageDropped {
+            reason: DropReason::QueueFull,
+            ..
+        }
+    )));
+}
+
+/// The bound (D-015, D-056): with two frames allowed to wait behind the one being
+/// written, each frame sent into a full queue drops the oldest waiting frame, traced
+/// `MessageDropped` with `QueueFull` on the sender's node under the dropped frame's
+/// id, and the frames behind it move up, so the survivors leave as a queue that never
+/// held the dropped ones would send them. The frame being written is never dropped,
+/// nor the newest: a queue that dropped the newest frame instead would deliver tags 1
+/// and 2 here, and one that counted the frame being written against the bound would
+/// drop tag 4 as well. A duplicate of a dropped frame is cancelled with it.
+///
+/// The drop's place in the trace is the clause's too, and is asserted as the ordered
+/// `(kind, id)` sequence: each `QueueFull` record sits *after* the `MessageSent` of the
+/// frame whose admission displaced it, as `RealEnv` emits them (D-056). Tracing it
+/// before that send pairs the drop with the previous send instead, and no verdict,
+/// arrival or filtered list of dropped ids would say so.
+#[test]
+fn a_full_queue_drops_its_oldest_waiting_frame_and_the_frames_behind_it_move_up() {
+    for (p_duplicate, copies) in [(0.0, 1), (1.0, 2)] {
+        let (mut sim, a, got) = slow_link(22, 2, p_duplicate);
+        bursts(&sim, a, 1, ms(500), &[(0, 6)]);
+        sim.run_until(Instant::from_nanos(1_000_000_000));
+        let expected: Vec<(u8, u16, Instant)> = [(0, at_ms(101)), (4, at_ms(201)), (5, at_ms(301))]
+            .into_iter()
+            .flat_map(|(tag, when)| std::iter::repeat_n((tag, 1, when), copies))
+            .collect();
+        assert_eq!(arrivals(&got), expected, "p_duplicate {p_duplicate}");
+        let dropped: Vec<(MessageId, Option<NodeId>)> = sim
+            .trace()
+            .iter()
+            .filter_map(|r| match r.event {
+                TraceEvent::MessageDropped {
+                    id,
+                    from,
+                    to,
+                    reason: DropReason::QueueFull,
+                } if from == addr(1) && to == addr(2) => Some((id, r.node)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dropped,
+            [1, 2, 3].map(|id| (MessageId::new(id), Some(a))),
+            "p_duplicate {p_duplicate}"
+        );
+        let order: Vec<(&str, u64)> = sim
+            .trace()
+            .iter()
+            .filter_map(|r| match r.event {
+                TraceEvent::MessageSent { id, from, to, .. }
+                    if from == addr(1) && to == addr(2) =>
+                {
+                    Some(("sent", id.get()))
+                }
+                TraceEvent::MessageDropped {
+                    id,
+                    from,
+                    to,
+                    reason: DropReason::QueueFull,
+                } if from == addr(1) && to == addr(2) => Some(("dropped", id.get())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("sent", 0),
+                ("sent", 1),
+                ("sent", 2),
+                ("sent", 3),
+                ("dropped", 1),
+                ("sent", 4),
+                ("dropped", 2),
+                ("sent", 5),
+                ("dropped", 3),
+            ],
+            "p_duplicate {p_duplicate}"
+        );
+    }
+}
+
+/// The bound counts the frames a queue still holds, not the frames it has ever held
+/// (D-056): a frame whose last byte is written has left the queue, so a burst sent
+/// after the link has drained finds an empty queue and drops nothing. A queue that
+/// kept its written frames would count the first burst against the second's bound,
+/// evict frames it had already delivered — tracing `QueueFull` for ids the trace also
+/// delivers — and drop a frame of the new burst instead: tag 3 would be lost and tags
+/// 4 and 5 would arrive 200 ms early. Nothing else in the tree reaches the drop path
+/// through the default bound, so this is where the eviction is held.
+// PROPOSED(D-056): SimEnv's bounded, drop-oldest queue per (sending socket,
+// destination), drained at a modelled per-link rate.
+#[test]
+fn a_written_frame_leaves_the_queue_so_the_bound_counts_what_is_outstanding() {
+    let (mut sim, a, got) = slow_link(28, 2, 0.0);
+    bursts(&sim, a, 1, ms(500), &[(0, 3), (3, 6)]);
+    sim.run_until(Instant::from_nanos(2_000_000_000));
+    assert_eq!(
+        arrivals(&got),
+        vec![
+            (0, 1, at_ms(101)),
+            (1, 1, at_ms(201)),
+            (2, 1, at_ms(301)),
+            (3, 1, at_ms(601)),
+            (4, 1, at_ms(701)),
+            (5, 1, at_ms(801)),
+        ]
+    );
+    assert!(
+        queue_full_drops(&sim).is_empty(),
+        "a queue the link drained between the bursts dropped a frame"
+    );
+    let delivered = delivered(&sim);
+    assert!(
+        !queue_full_drops(&sim)
+            .iter()
+            .any(|id| delivered.contains(id)),
+        "a frame was dropped for a full queue and delivered too"
+    );
+}
+
+/// The eviction's boundary (D-056): a frame whose last byte is written *at this
+/// instant* has left the queue and holds no slot against the bound, so a frame sent
+/// at exactly that instant is admitted behind an empty queue. Testing `written < now`
+/// instead would keep it, and with one slot the frame behind would be dropped: tag 1
+/// would be lost and tag 2 would arrive at 201 ms. A discrete-event simulator makes
+/// exact-instant coincidences common — 13 % of the raft sweep's sends on seed 42 share
+/// an instant with the previous send on their link — so the boundary is asserted.
+// PROPOSED(D-056): SimEnv's bounded, drop-oldest queue per (sending socket,
+// destination), drained at a modelled per-link rate.
+#[test]
+fn a_frame_written_at_this_instant_has_already_left_the_queue() {
+    let (mut sim, a, got) = slow_link(29, 1, 0.0);
+    bursts(&sim, a, 1, ms(100), &[(0, 1), (1, 3)]);
+    sim.run_until(Instant::from_nanos(1_000_000_000));
+    assert_eq!(
+        arrivals(&got),
+        vec![(0, 1, at_ms(101)), (1, 1, at_ms(201)), (2, 1, at_ms(301)),]
+    );
+    assert!(
+        queue_full_drops(&sim).is_empty(),
+        "the frame written at the instant of the next send held a slot against the bound"
+    );
+}
+
+/// The queue belongs to a (sending socket, destination) pair, not to the socket
+/// (D-056): a burst to one destination does not hold back a frame to another. One
+/// socket sends three 100-byte frames to port 2 and one to port 4 at one instant; a
+/// queue shared by the socket's destinations would write the fourth behind the three
+/// and deliver it at 401 ms instead of 101 ms. Only eight pinned raft seeds notice that
+/// today, and they notice it as a moved schedule — a failure whose documented answer is
+/// to re-audit and re-pin — so the model's own rule is asserted here.
+// PROPOSED(D-056): SimEnv's bounded, drop-oldest queue per (sending socket,
+// destination), drained at a modelled per-link rate.
+#[test]
+fn a_frame_waits_only_behind_the_frames_to_its_own_destination() {
+    let mut config = SimConfig::new(23);
+    config.net.delay_min = ms(1);
+    config.net.delay_max = ms(1);
+    config.net.link_bytes_per_sec = 1_000;
+    let mut sim = Sim::new(config);
+    let (a, b, c) = (sim.add_node(), sim.add_node(), sim.add_node());
+    let got: Log<(u8, u16, Instant)> = log();
+    receiver(&sim, b, 2, &got);
+    receiver(&sim, c, 4, &got);
+    send_frames(&sim, a, 1, 100, &[(2, 0), (2, 1), (2, 2), (4, 3)]);
+    sim.run_until(Instant::from_nanos(1_000_000_000));
+    assert_eq!(
+        arrivals(&got),
+        vec![
+            (0, 1, at_ms(101)),
+            (3, 1, at_ms(101)),
+            (1, 1, at_ms(201)),
+            (2, 1, at_ms(301)),
+        ]
+    );
+}
+
+/// Every byte takes time (D-056): a write time is rounded *up* to the nanosecond, so a
+/// frame the link would write in less than a nanosecond still takes one and still holds
+/// the queue. Rounding down would cost nothing on the two rates the suite configures —
+/// a gigabit and `slow_link`'s thousand bytes a second both divide exactly, so no seed
+/// at any tier could see it — and would silently undo the whole model on any link
+/// faster than a byte a nanosecond: every frame written at the instant it is sent, the
+/// queue drained on every admit, and the bound unreachable. Here six one-byte frames go
+/// into a queue of two: three are dropped, and under a write time of zero all six would
+/// arrive together at 1 ms.
+// PROPOSED(D-056): SimEnv's bounded, drop-oldest queue per (sending socket,
+// destination), drained at a modelled per-link rate.
+#[test]
+fn a_frame_takes_time_on_a_link_faster_than_a_byte_a_nanosecond() {
+    let mut config = SimConfig::new(24);
+    config.net.delay_min = ms(1);
+    config.net.delay_max = ms(1);
+    config.net.link_bytes_per_sec = 2_000_000_000;
+    config.net.send_queue_len = 2;
+    let mut sim = Sim::new(config);
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let got: Log<(u8, u16, Instant)> = log();
+    receiver(&sim, b, 2, &got);
+    send_frames(
+        &sim,
+        a,
+        1,
+        1,
+        &[(2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (2, 5)],
+    );
+    sim.run_until(Instant::from_nanos(1_000_000_000));
+    assert_eq!(
+        arrivals(&got),
+        vec![
+            (0, 1, at_ms_ns(1, 1)),
+            (4, 1, at_ms_ns(1, 2)),
+            (5, 1, at_ms_ns(1, 3)),
+        ]
+    );
+    assert_eq!(
+        queue_full_drops(&sim),
+        [1, 2, 3].map(MessageId::new),
+        "a link faster than a byte a nanosecond stopped filling its queue"
+    );
+}
+
+fn ping_and_count(config: SimConfig, setup: impl FnOnce(&mut Sim, NodeId, NodeId)) -> (Sim, usize) {
+    let mut sim = Sim::new(config);
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let received: Log<()> = log();
+    let r = received.clone();
+    let env_b = sim.env(b);
+    env_b.clone().spawn("receiver", async move {
+        let sock = env_b.net().bind(addr(2)).await.unwrap();
+        loop {
+            sock.recv().await.unwrap();
+            r.lock().unwrap().push(());
+        }
+    });
+    let env_a = sim.env(a);
+    env_a.clone().spawn("sender", async move {
+        let sock = env_a.net().bind(addr(1)).await.unwrap();
+        for _ in 0..20 {
+            sock.send(addr(2), Bytes::from_static(b"ping"))
+                .await
+                .unwrap();
+            env_a.clock().sleep(ms(1)).await;
+        }
+    });
+    sim.run_until(Instant::from_nanos(1_000_000));
+    setup(&mut sim, a, b);
+    sim.run_until(Instant::from_nanos(1_000_000_000));
+    let count = received.lock().unwrap().len();
+    (sim, count)
+}
+
+#[test]
+fn partitions_drop_with_reason_and_heal() {
+    let (sim, count) = ping_and_count(SimConfig::new(2), |sim, a, b| sim.partition(&[a], &[b]));
+    assert!(
+        count <= 1,
+        "only the first ping, sent before the partition, may get through: {count}"
+    );
+    assert!(events(&sim).iter().any(|e| matches!(
+        e,
+        TraceEvent::MessageDropped {
+            reason: DropReason::Partitioned,
+            ..
+        }
+    )));
+
+    let (_, count) = ping_and_count(SimConfig::new(2), |sim, a, b| {
+        sim.partition(&[a], &[b]);
+        sim.heal();
+    });
+    assert_eq!(count, 20);
+
+    // Asymmetric: a -> b blocked, b -> a not.
+    let (sim, count) = ping_and_count(SimConfig::new(2), |sim, a, b| sim.block(a, b));
+    assert!(count <= 1);
+    assert!(
+        !sim.shared
+            .lock()
+            .fabric
+            .is_blocked(NodeId::new(1), NodeId::new(1))
+    );
+}
+
+/// A frame-length limit on one direction is a path-MTU black hole (D-049): frames
+/// over the bound are lost at the send and in flight, shorter ones pass, the other
+/// direction is untouched, and the heal lifts it. Every loss and the limit itself
+/// are traced.
+#[test]
+fn a_frame_length_limit_loses_long_frames_only_until_the_heal() {
+    let mut sim = Sim::new(SimConfig::new(4));
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let received: Log<(std::net::SocketAddr, usize)> = log();
+    for (node, port) in [(a, 1), (b, 2)] {
+        let r = received.clone();
+        let env = sim.env(node);
+        env.clone().spawn("receiver", async move {
+            let sock = env.net().bind(addr(port)).await.unwrap();
+            loop {
+                let (from, bytes) = sock.recv().await.unwrap();
+                r.lock().unwrap().push((from, bytes.len()));
+            }
+        });
+    }
+    let send = |sim: &Sim, node: NodeId, from: u16, to: u16, len: usize| {
+        let env = sim.env(node);
+        env.clone().spawn("sender", async move {
+            let sock = env.net().bind(addr(from)).await.unwrap();
+            sock.send(addr(to), Bytes::from(vec![0u8; len]))
+                .await
+                .unwrap();
+        });
+    };
+    // In flight when the limit lands: lost at its delivery.
+    send(&sim, a, 11, 2, 64);
+    sim.run_until(Instant::from_nanos(1));
+    sim.limit_frames(a, b, 32);
+    sim.run_until(Instant::from_nanos(100_000_000));
+    send(&sim, a, 12, 2, 16);
+    send(&sim, a, 13, 2, 64);
+    send(&sim, b, 14, 1, 64);
+    sim.run_until(Instant::from_nanos(200_000_000));
+    let mut got = received.lock().unwrap().clone();
+    got.sort_unstable();
+    assert_eq!(got, vec![(addr(12), 16), (addr(14), 64)]);
+    sim.heal();
+    send(&sim, a, 15, 2, 64);
+    sim.run_until(Instant::from_nanos(300_000_000));
+    assert!(received.lock().unwrap().contains(&(addr(15), 64)));
+    let ev = events(&sim);
+    let oversized = ev
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                TraceEvent::MessageDropped {
+                    reason: DropReason::Oversized,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(oversized, 2, "the frame in flight and the one sent after");
+    assert!(ev.contains(&TraceEvent::LinkLimited {
+        from: a,
+        to: b,
+        max_len: 32
+    }));
+    assert!(ev.contains(&TraceEvent::LinkUnlimited { from: a, to: b }));
+}
+
+#[test]
+fn injected_drops_lose_everything_at_probability_one() {
+    let mut config = SimConfig::new(9);
+    config.net.p_drop = 1.0;
+    let (sim, count) = ping_and_count(config, |_, _, _| {});
+    assert_eq!(count, 0);
+    assert_eq!(
+        events(&sim)
+            .iter()
+            .filter(|e| matches!(
+                e,
+                TraceEvent::MessageDropped {
+                    reason: DropReason::Injected,
+                    ..
+                }
+            ))
+            .count(),
+        20
+    );
+}
+
+/// The pair for duplication: at probability one every message arrives twice, the
+/// copy traced as such, and at zero never, with the same draws for everything else.
+#[test]
+fn duplicates_arrive_twice_at_probability_one_and_never_at_zero() {
+    let mut config = SimConfig::new(9);
+    config.net.p_duplicate = 1.0;
+    let (sim, count) = ping_and_count(config, |_, _, _| {});
+    assert_eq!(count, 40);
+    let dups = events(&sim)
+        .iter()
+        .filter(|e| matches!(e, TraceEvent::MessageDelivered { dup: true, .. }))
+        .count();
+    assert_eq!(dups, 20);
+    let (sim, count) = ping_and_count(SimConfig::new(9), |_, _, _| {});
+    assert_eq!(count, 20);
+    assert!(
+        !events(&sim)
+            .iter()
+            .any(|e| matches!(e, TraceEvent::MessageDelivered { dup: true, .. }))
+    );
+}
+
+/// A duplicate takes its own delay, so it can overtake the original.
+#[test]
+fn a_duplicate_can_arrive_before_the_original() {
+    let mut config = SimConfig::new(11);
+    config.net.p_duplicate = 1.0;
+    config.net.delay_min = ms(1);
+    config.net.delay_max = ms(20);
+    let (sim, count) = ping_and_count(config, |_, _, _| {});
+    assert_eq!(count, 40);
+    // For some message the copy's delivery precedes the original's.
+    let mut first_seen = std::collections::BTreeMap::new();
+    let mut overtook = false;
+    for e in events(&sim) {
+        if let TraceEvent::MessageDelivered { id, dup, .. } = e {
+            let earlier = *first_seen.entry(id).or_insert(dup);
+            if dup && earlier {
+                overtook = true;
+            }
+        }
+    }
+    assert!(
+        overtook,
+        "over twenty messages with a wide delay range one copy overtakes"
+    );
+}
+
+#[test]
+fn unbound_destinations_are_unreachable() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let a = sim.add_node();
+    let env = sim.env(a);
+    env.clone().spawn("sender", async move {
+        let sock = env.net().bind(addr(1)).await.unwrap();
+        sock.send(addr(9), Bytes::from_static(b"void"))
+            .await
+            .unwrap();
+    });
+    sim.run_until(Instant::from_nanos(1_000_000_000));
+    assert!(events(&sim).iter().any(|e| matches!(e, TraceEvent::MessageDropped { from, to, reason: DropReason::Unreachable, .. } if *from == addr(1) && *to == addr(9))));
+}
+
+#[test]
+fn random_delays_reorder_messages() {
+    let mut config = SimConfig::new(4);
+    config.net.delay_min = ms(0);
+    config.net.delay_max = ms(10);
+    let mut sim = Sim::new(config);
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let got: Log<u32> = log();
+    let g = got.clone();
+    let env_b = sim.env(b);
+    env_b.clone().spawn("receiver", async move {
+        let sock = env_b.net().bind(addr(2)).await.unwrap();
+        loop {
+            let (_, msg) = sock.recv().await.unwrap();
+            g.lock()
+                .unwrap()
+                .push(u32::from_be_bytes(msg[..].try_into().unwrap()));
+        }
+    });
+    let env_a = sim.env(a);
+    env_a.clone().spawn("sender", async move {
+        let sock = env_a.net().bind(addr(1)).await.unwrap();
+        for n in 0..30u32 {
+            sock.send(addr(2), Bytes::copy_from_slice(&n.to_be_bytes()))
+                .await
+                .unwrap();
+        }
+    });
+    sim.run_until(Instant::from_nanos(1_000_000_000));
+    let mut got = got.lock().unwrap().clone();
+    assert_eq!(got.len(), 30);
+    assert!(
+        !got.is_sorted(),
+        "thirty messages with 0..10ms delays did not reorder: {got:?}"
+    );
+    got.sort_unstable();
+    assert_eq!(got, (0..30).collect::<Vec<_>>());
+}
+
+#[test]
+fn bind_rejects_duplicate_addresses_and_assigns_ports() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let a = sim.add_node();
+    let env = sim.env(a);
+    let outcome: Log<String> = log();
+    let o = outcome.clone();
+    env.clone().spawn("binder", async move {
+        let first = env.net().bind(addr(1)).await.unwrap();
+        let err = env.net().bind(addr(1)).await.unwrap_err();
+        o.lock().unwrap().push(format!("{:?}", err.kind()));
+        drop(first);
+        env.net().bind(addr(1)).await.unwrap();
+        let any = env.net().bind(addr(0)).await.unwrap();
+        o.lock().unwrap().push(any.local_addr().port().to_string());
+    });
+    sim.run_until(Instant::ZERO);
+    assert_eq!(*outcome.lock().unwrap(), ["AddrInUse", "10000"]);
+}
+
+fn open_rw() -> OpenOptions {
+    OpenOptions::new().read(true).write(true).create(true)
+}
+
+#[test]
+fn filesystem_semantics() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let n = sim.add_node();
+    let env = sim.env(n);
+    let done: Log<()> = log();
+    let d = done.clone();
+    env.clone().spawn("fs", async move {
+        let fs = env.fs();
+        let dir = Path::new("/data/wal");
+        fs.create_dir_all(dir).await.unwrap();
+        let path = dir.join("000001.wal");
+        assert_eq!(
+            fs.open(&path, OpenOptions::new().read(true))
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            fs.open(&path, OpenOptions::new().read(true).create(true))
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let f = fs.open(&path, open_rw()).await.unwrap();
+        f.write_at(0, Bytes::from_static(b"hello ")).await.unwrap();
+        f.write_at(6, Bytes::from_static(b"world")).await.unwrap();
+        assert_eq!(f.size().await.unwrap(), 11);
+        assert_eq!(
+            f.read_at(0, 100).await.unwrap(),
+            Bytes::from_static(b"hello world")
+        );
+        assert_eq!(f.read_at(6, 3).await.unwrap(), Bytes::from_static(b"wor"));
+        assert!(f.read_at(50, 3).await.unwrap().is_empty());
+        f.set_size(3).await.unwrap();
+        f.set_size(5).await.unwrap();
+        assert_eq!(
+            f.read_at(0, 100).await.unwrap(),
+            Bytes::from_static(b"hel\0\0")
+        );
+        assert_eq!(
+            fs.open(&path, OpenOptions::new().write(true).create_new(true))
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let ro = fs.open(&path, OpenOptions::new().read(true)).await.unwrap();
+        assert_eq!(
+            ro.write_at(0, Bytes::from_static(b"x"))
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs.open(dir, open_rw()).await.unwrap_err().kind(),
+            std::io::ErrorKind::IsADirectory
+        );
+
+        fs.open(&dir.join("b"), open_rw()).await.unwrap();
+        fs.create_dir_all(&dir.join("a")).await.unwrap();
+        assert_eq!(
+            fs.read_dir(dir).await.unwrap(),
+            ["000001.wal", "a", "b"].map(std::path::PathBuf::from)
+        );
+        assert_eq!(
+            fs.read_dir(Path::new("/data")).await.unwrap(),
+            [std::path::PathBuf::from("wal")]
+        );
+        assert_eq!(
+            fs.read_dir(Path::new("/nope")).await.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let renamed = dir.join("000001.wal.old");
+        fs.rename(&path, &renamed).await.unwrap();
+        fs.sync_dir(dir).await.unwrap();
+        assert_eq!(
+            fs.open(&path, OpenOptions::new().read(true))
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            f.read_at(0, 3).await.unwrap(),
+            Bytes::from_static(b"hel"),
+            "open handles survive a rename"
+        );
+        fs.remove_file(&renamed).await.unwrap();
+        assert_eq!(
+            fs.remove_file(&renamed).await.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            fs.read_dir(dir).await.unwrap(),
+            ["a", "b"].map(std::path::PathBuf::from)
+        );
+        d.lock().unwrap().push(());
+    });
+    sim.run_until(Instant::ZERO);
+    assert_eq!(done.lock().unwrap().len(), 1);
+}
+
+fn write_three_then(config: SimConfig, sync: bool) -> Sim {
+    let mut sim = Sim::new(config);
+    let n = sim.add_node();
+    let env = sim.env(n);
+    env.clone().spawn("writer", async move {
+        let f = env.fs().open(Path::new("/f"), open_rw()).await.unwrap();
+        env.fs().sync_dir(Path::new("/")).await.unwrap(); // the entry is durable; only the writes are at risk
+        f.write_at(0, Bytes::from_static(b"aaaa")).await.unwrap();
+        f.write_at(4, Bytes::from_static(b"bbbb")).await.unwrap();
+        f.write_at(8, Bytes::from_static(b"cccc")).await.unwrap();
+        if sync {
+            f.sync().await.unwrap();
+        }
+    });
+    sim.run_until(Instant::ZERO);
+    sim
+}
+
+#[test]
+fn synced_data_survives_a_crash_in_strict_mode() {
+    let mut sim = write_three_then(SimConfig::new(1), true);
+    assert_eq!(
+        sim.durable_contents(NodeId::new(1), Path::new("/f"))
+            .unwrap(),
+        b"aaaabbbbcccc"
+    );
+    sim.crash(NodeId::new(1));
+    assert_eq!(
+        sim.durable_contents(NodeId::new(1), Path::new("/f"))
+            .unwrap(),
+        b"aaaabbbbcccc"
+    );
+    assert!(events(&sim).contains(&TraceEvent::NodeCrashed {
+        node: NodeId::new(1)
+    }));
+}
+
+#[test]
+fn unsynced_writes_survive_a_crash_only_as_a_prefix() {
+    let mut torn_seen = false;
+    let mut lengths = std::collections::BTreeSet::new();
+    for seed in 0..64 {
+        let mut sim = write_three_then(SimConfig::new(seed), false);
+        assert!(
+            sim.durable_contents(NodeId::new(1), Path::new("/f"))
+                .unwrap()
+                .is_empty(),
+            "nothing is durable before the crash"
+        );
+        sim.crash(NodeId::new(1));
+        let on_disk = sim
+            .durable_contents(NodeId::new(1), Path::new("/f"))
+            .unwrap();
+        assert!(
+            b"aaaabbbbcccc".starts_with(&on_disk),
+            "seed {seed}: {on_disk:?} is not a prefix"
+        );
+        lengths.insert(on_disk.len());
+        torn_seen |= events(&sim)
+            .iter()
+            .any(|e| matches!(e, TraceEvent::WriteTorn { .. }));
+        // What the restarted node reads is exactly what is on disk.
+        let env = sim.env(NodeId::new(1));
+        let seen: Log<Bytes> = log();
+        let s = seen.clone();
+        env.clone().spawn("reader", async move {
+            let f = env
+                .fs()
+                .open(Path::new("/f"), OpenOptions::new().read(true))
+                .await
+                .unwrap();
+            let contents = f.read_at(0, 100).await.unwrap();
+            s.lock().unwrap().push(contents);
+        });
+        sim.run_until(Instant::ZERO);
+        assert_eq!(seen.lock().unwrap()[0], on_disk);
+    }
+    assert!(torn_seen, "64 seeds never tore a write");
+    assert!(lengths.len() > 3, "64 seeds produced only {lengths:?}");
+}
+
+#[test]
+fn lost_fsync_returns_ok_but_persists_nothing() {
+    let mut config = SimConfig::new(1);
+    config.fs.p_durable = 0.0;
+    let mut sim = write_three_then(config, true);
+    assert!(
+        events(&sim)
+            .iter()
+            .any(|e| matches!(e, TraceEvent::FsyncLost { .. }))
+    );
+    assert!(
+        sim.durable_contents(NodeId::new(1), Path::new("/f"))
+            .unwrap()
+            .is_empty()
+    );
+    sim.crash(NodeId::new(1));
+    assert!(
+        b"aaaabbbbcccc".starts_with(
+            &sim.durable_contents(NodeId::new(1), Path::new("/f"))
+                .unwrap()
+        )
+    );
+}
+
+#[test]
+fn crash_kills_tasks_and_unbinds_sockets() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let ticks: Log<()> = log();
+    let t = ticks.clone();
+    let env_a = sim.env(a);
+    env_a.clone().spawn("ticker", async move {
+        let _sock = env_a.net().bind(addr(1)).await.unwrap();
+        loop {
+            env_a.clock().sleep(ms(1)).await;
+            t.lock().unwrap().push(());
+        }
+    });
+    sim.run_until(Instant::from_nanos(5_500_000));
+    assert_eq!(ticks.lock().unwrap().len(), 5);
+    sim.crash(a);
+    sim.run_until(Instant::from_nanos(50_000_000));
+    assert_eq!(ticks.lock().unwrap().len(), 5, "no ticks after the crash");
+    let env_b = sim.env(b);
+    env_b.clone().spawn("prober", async move {
+        let sock = env_b.net().bind(addr(2)).await.unwrap();
+        sock.send(addr(1), Bytes::from_static(b"anyone?"))
+            .await
+            .unwrap();
+    });
+    sim.run_until(Instant::from_nanos(100_000_000));
+    assert!(events(&sim).iter().any(|e| matches!(e, TraceEvent::MessageDropped { from, to, reason: DropReason::Unreachable, .. } if *from == addr(2) && *to == addr(1))));
+    // Restart: the address is free again.
+    let env_a = sim.env(a);
+    let bound: Log<bool> = log();
+    let bd = bound.clone();
+    env_a.clone().spawn("restarted", async move {
+        let ok = env_a.net().bind(addr(1)).await.is_ok();
+        bd.lock().unwrap().push(ok);
+    });
+    sim.run_until(Instant::from_nanos(100_000_001));
+    assert_eq!(*bound.lock().unwrap(), [true]);
+}
+
+/// A node with a tick every 10 ms and a receiver, and a peer that sends it a frame every
+/// 4 ms. `got` holds what the node saw: of each tick when it was due, of each frame when it was
+/// sent, both in milliseconds, and of both when the node saw them.
+// D-215
+fn ticks_and_frames(got: &Log<(&'static str, u64, Instant)>) -> (Sim, NodeId) {
+    let mut sim = Sim::new(SimConfig::new(11));
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let (env, log) = (sim.env(a), got.clone());
+    env.clone().spawn("ticker", async move {
+        for due in (10..).step_by(10) {
+            env.clock().sleep_until(at_ms(due)).await;
+            log.lock().unwrap().push(("tick", due, env.clock().now()));
+        }
+    });
+    let (env, log) = (sim.env(a), got.clone());
+    env.clone().spawn("receiver", async move {
+        let sock = env.net().bind(addr(1)).await.unwrap();
+        loop {
+            let (_, frame) = sock.recv().await.unwrap();
+            log.lock()
+                .unwrap()
+                .push(("frame", u64::from(frame[0]), env.clock().now()));
+        }
+    });
+    let env = sim.env(b);
+    env.clone().spawn("sender", async move {
+        let sock = env.net().bind(addr(2)).await.unwrap();
+        for sent in (4u8..200).step_by(4) {
+            env.clock().sleep_until(at_ms(u64::from(sent))).await;
+            sock.send(addr(1), Bytes::from(vec![sent])).await.unwrap();
+        }
+    });
+    (sim, a)
+}
+
+/// A process that stands still runs nothing, and it loses nothing. Its clock goes on, so when
+/// it runs again it finds every tick that fell due and every frame that came, each kind in its
+/// order, and all of them at once.
+// D-215
+#[test]
+fn a_paused_node_runs_nothing_and_finds_what_waited_when_it_resumes() {
+    let got = log();
+    let (mut sim, node) = ticks_and_frames(&got);
+    sim.run_until(at_ms(26));
+    let before = got.lock().unwrap().clone();
+    assert_eq!(
+        before.iter().filter(|(kind, ..)| *kind == "tick").count(),
+        2
+    );
+    let from = sim.trace_len();
+    sim.pause(node);
+    sim.pause(node);
+    sim.run_until(at_ms(62));
+    assert_eq!(*got.lock().unwrap(), before, "nothing ran");
+    let paused = sim.trace_from(from);
+    assert_eq!(paused[0].event, TraceEvent::NodePaused { node });
+    assert_eq!(
+        paused
+            .iter()
+            .filter(
+                |r| r.node == Some(node) && !matches!(r.event, TraceEvent::MessageDelivered { .. })
+            )
+            .count(),
+        1,
+        "one pause is recorded, and besides it the node only has frames delivered to it"
+    );
+    sim.resume(node);
+    sim.resume(node);
+    sim.run_until(at_ms(62));
+    let after = got.lock().unwrap()[before.len()..].to_vec();
+    assert!(
+        after.iter().all(|&(_, _, seen)| seen == at_ms(62)),
+        "{after:?}"
+    );
+    let of = |kind: &str| -> Vec<u64> {
+        let kinds = after.iter().filter(|(k, ..)| *k == kind);
+        kinds.map(|&(_, due, _)| due).collect()
+    };
+    assert_eq!(of("tick"), [30, 40, 50, 60]);
+    assert_eq!(of("frame"), [28, 32, 36, 40, 44, 48, 52, 56, 60]);
+    let resumed = events(&sim)
+        .iter()
+        .filter(|e| matches!(e, TraceEvent::NodeResumed { .. }))
+        .count();
+    assert_eq!(resumed, 1);
+    sim.run_until(at_ms(75));
+    assert_eq!(
+        got.lock().unwrap().last(),
+        Some(&("frame", 72, at_ms_ns(73, 8))),
+        "and it goes on as before: a frame takes the delay and the time to write its byte"
+    );
+}
+
+/// A pause can come between two steps, while a task of the node is ready to run. The task waits,
+/// and runs when the node goes on.
+// D-215
+#[test]
+fn a_pause_keeps_what_was_ready_to_run() {
+    let ran = log();
+    let mut sim = Sim::new(SimConfig::new(11));
+    let (still, other) = (sim.add_node(), sim.add_node());
+    for (name, node) in [("still", still), ("other", other)] {
+        let (env, log) = (sim.env(node), ran.clone());
+        env.clone().spawn(name, async move {
+            log.lock().unwrap().push((name, env.clock().now()));
+        });
+    }
+    sim.pause(still);
+    sim.run_until(at_ms(5));
+    assert_eq!(*ran.lock().unwrap(), [("other", at_ms(0))]);
+    sim.resume(still);
+    sim.run_until(at_ms(9));
+    assert_eq!(
+        *ran.lock().unwrap(),
+        [("other", at_ms(0)), ("still", at_ms(5))]
+    );
+}
+
+/// A pause of a node that has nothing to run leaves the run as it is, record for record, so
+/// neither a pause nor its end draws from a stream or moves another node's schedule.
+// D-215
+#[test]
+fn a_pause_draws_nothing() {
+    let run = |pauses: bool| {
+        let got = log();
+        let (mut sim, _) = ticks_and_frames(&got);
+        let idle = sim.add_node();
+        sim.run_until(at_ms(20));
+        if pauses {
+            sim.pause(idle);
+        }
+        sim.run_until(at_ms(40));
+        if pauses {
+            sim.resume(idle);
+        }
+        sim.run_until(at_ms(80));
+        let mut trace = sim.trace();
+        trace.retain(|r| {
+            !matches!(
+                r.event,
+                TraceEvent::NodePaused { .. } | TraceEvent::NodeResumed { .. }
+            )
+        });
+        trace
+    };
+    assert_eq!(run(true), run(false));
+}
+
+/// A crash ends the process, and its pause with it: what is started on the node afterwards
+/// runs, and nothing of the process that stood still does.
+// D-215
+#[test]
+fn a_crash_ends_a_pause() {
+    let got = log();
+    let (mut sim, node) = ticks_and_frames(&got);
+    sim.run_until(at_ms(25));
+    sim.pause(node);
+    sim.run_until(at_ms(45));
+    let before = got.lock().unwrap().len();
+    sim.crash(node);
+    sim.restart(node);
+    let (env, log) = (sim.env(node), got.clone());
+    env.clone().spawn("restarted", async move {
+        log.lock().unwrap().push(("started", 0, env.clock().now()));
+    });
+    sim.run_until(at_ms(100));
+    assert_eq!(got.lock().unwrap()[before..], [("started", 0, at_ms(45))]);
+    assert!(
+        !events(&sim)
+            .iter()
+            .any(|e| matches!(e, TraceEvent::NodeResumed { .. })),
+        "the crash is what ended it"
+    );
+}
+
+/// A sender with a frame every millisecond for `long`, and a receiver. `got` holds what came,
+/// and when. A frame takes 1 ms and the 8 ns in which its byte is written.
+// D-215
+fn a_frame_every_millisecond(
+    config: SimConfig,
+    long: u8,
+    got: &Log<(u8, Instant)>,
+) -> (Sim, NodeId, NodeId) {
+    let mut sim = Sim::new(config);
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let env = sim.env(a);
+    env.clone().spawn("sender", async move {
+        let sock = env.net().bind(addr(1)).await.unwrap();
+        for sent in 0..long {
+            env.clock().sleep_until(at_ms(u64::from(sent))).await;
+            sock.send(addr(2), Bytes::from(vec![sent])).await.unwrap();
+        }
+    });
+    let (env, got) = (sim.env(b), got.clone());
+    env.clone().spawn("receiver", async move {
+        let sock = env.net().bind(addr(2)).await.unwrap();
+        loop {
+            let (_, frame) = sock.recv().await.unwrap();
+            got.lock().unwrap().push((frame[0], env.clock().now()));
+        }
+    });
+    (sim, a, b)
+}
+
+/// A frame that is held stays under way until it is released, and what is sent after it passes
+/// it.
+// D-215
+#[test]
+fn a_held_frame_waits_and_what_is_sent_later_passes_it() {
+    let got = log();
+    let (mut sim, a, b) = a_frame_every_millisecond(SimConfig::new(3), 6, &got);
+    sim.run_until(at_ms(2) + Duration::from_micros(500));
+    assert_eq!(sim.hold_frames(b, a), 0, "nothing goes that way");
+    assert_eq!(sim.hold_frames(a, b), 1, "the frame of 2 ms");
+    sim.run_until(at_ms(10));
+    assert_eq!(sim.hold_frames(a, b), 0, "nothing else is under way");
+    assert_eq!(sim.release_frames(b, a), 0);
+    assert_eq!(sim.release_frames(a, b), 1);
+    assert_eq!(sim.release_frames(a, b), 0, "it is released once");
+    sim.run_until(at_ms(20));
+    let usual = |sent: u8| (sent, at_ms_ns(u64::from(sent) + 1, 8));
+    assert_eq!(
+        *got.lock().unwrap(),
+        [
+            usual(0),
+            usual(1),
+            usual(3),
+            usual(4),
+            usual(5),
+            (2, at_ms(10))
+        ]
+    );
+    let (from, to, frames) = (a, b, 1);
+    let mut told = events(&sim);
+    told.retain(|e| {
+        matches!(
+            e,
+            TraceEvent::FramesHeld { .. } | TraceEvent::FramesReleased { .. }
+        )
+    });
+    assert_eq!(
+        told,
+        [
+            TraceEvent::FramesHeld { from, to, frames },
+            TraceEvent::FramesReleased { from, to, frames }
+        ]
+    );
+}
+
+/// Frames that were held together come in the order in which they were due.
+// D-215
+#[test]
+fn held_frames_arrive_in_their_order() {
+    let got = log();
+    let mut config = SimConfig::new(3);
+    (config.net.delay_min, config.net.delay_max) = (ms(4), ms(4));
+    let (mut sim, a, b) = a_frame_every_millisecond(config, 6, &got);
+    sim.run_until(at_ms(3) + Duration::from_micros(500));
+    assert_eq!(sim.hold_frames(a, b), 4, "the frames of 0 to 3 ms");
+    sim.run_until(at_ms(20));
+    assert_eq!(sim.release_frames(a, b), 4);
+    sim.run_until(at_ms(30));
+    let came: Vec<u8> = got.lock().unwrap().iter().map(|&(sent, _)| sent).collect();
+    assert_eq!(came, [4, 5, 0, 1, 2, 3]);
+}
+
+/// What is held is a frame like any other. It outlives the process that sent it, and a blocked
+/// link or a receiver that is gone loses it when it is released.
+// D-215
+#[test]
+fn a_held_frame_fares_as_any_frame_when_it_is_released() {
+    let run = |fault: fn(&mut Sim, NodeId, NodeId)| {
+        let got = log();
+        let (mut sim, a, b) = a_frame_every_millisecond(SimConfig::new(3), 1, &got);
+        sim.run_until(Instant::from_nanos(500_000));
+        assert_eq!(sim.hold_frames(a, b), 1);
+        fault(&mut sim, a, b);
+        assert_eq!(sim.release_frames(a, b), 1);
+        sim.run_until(at_ms(5));
+        let lost = events(&sim).into_iter().find_map(|event| match event {
+            TraceEvent::MessageDropped { reason, .. } => Some(reason),
+            _ => None,
+        });
+        (got.lock().unwrap().len(), lost)
+    };
+    assert_eq!(run(|sim, a, _| sim.crash(a)), (1, None));
+    let partitioned = (0, Some(DropReason::Partitioned));
+    assert_eq!(run(|sim, a, b| sim.block(a, b)), partitioned);
+    let unreachable = (0, Some(DropReason::Unreachable));
+    assert_eq!(run(|sim, _, b| sim.crash(b)), unreachable);
+}
+
+/// Holding a frame draws from no stream: every other frame is lost or takes the time it would
+/// have taken.
+// D-215
+#[test]
+fn a_hold_draws_nothing() {
+    let run = |holds: bool| {
+        let mut config = SimConfig::new(12);
+        config.net.p_drop = 0.3;
+        config.net.delay_max = ms(10);
+        let got = log();
+        let (mut sim, a, b) = a_frame_every_millisecond(config, 40, &got);
+        sim.run_until(at_ms(20));
+        let held = if holds { sim.hold_frames(a, b) } else { 0 };
+        sim.run_until(at_ms(100));
+        (got.lock().unwrap().clone(), held)
+    };
+    let ((all, _), (rest, held)) = (run(false), run(true));
+    assert!(held > 1, "several frames are under way");
+    assert_eq!(rest.len() + held, all.len());
+    assert!(rest.iter().all(|frame| all.contains(frame)));
+}
+
+/// A clock that starts again reads from zero, and what is spawned after that sets its timers by
+/// it. The wall clock and the other nodes' clocks run on, and the run's header says what the
+/// clock read before and after.
+// D-215
+#[test]
+fn a_clock_that_starts_again_reads_from_zero_and_the_wall_clock_runs_on() {
+    let mut sim = Sim::new(SimConfig::new(9));
+    let node = sim.add_node_with_clock(7_000_000, 100_000);
+    let other = sim.add_node();
+    let (env, peer) = (sim.env(node), sim.env(other));
+    sim.run_until(at_ms(100));
+    assert_eq!(env.clock().now(), at_ms(117), "7 ms ahead and a tenth fast");
+    let wall = env.clock().wall();
+    sim.crash(node);
+    sim.start_clock(node);
+    assert_eq!(env.clock().now(), Instant::ZERO);
+    assert_eq!(env.clock().wall(), wall);
+    assert_eq!(peer.clock().now(), at_ms(100));
+    let woke = log();
+    let (clock, seen) = (env.clone(), woke.clone());
+    env.clone().spawn("sleeper", async move {
+        clock.clock().sleep(ms(11)).await;
+        seen.lock().unwrap().push(clock.clock().now());
+    });
+    sim.run_until(at_ms(110));
+    assert_eq!(*woke.lock().unwrap(), [at_ms(11)], "a tenth fast still");
+    sim.run_until(at_ms(150));
+    let read = |global| sim.run_header().node_time(node, at_ms(global));
+    assert_eq!(read(50), Some(at_ms(62)), "before");
+    assert_eq!(read(100), Some(Instant::ZERO));
+    assert_eq!(read(150), Some(at_ms(55)), "after");
+    let started = events(&sim)
+        .iter()
+        .filter(|e| **e == TraceEvent::ClockStarted { node })
+        .count();
+    assert_eq!(started, 1);
+}
+
+// D-215
+#[test]
+#[should_panic(expected = "its timers are set by its clock")]
+fn a_clock_does_not_start_again_under_a_process() {
+    let mut sim = Sim::new(SimConfig::new(9));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    env.clone().spawn("sleeper", async move {
+        env.clock().sleep(ms(11)).await;
+    });
+    sim.start_clock(node);
+}
+
+#[test]
+fn node_rng_is_seeded_and_independent_of_scheduling() {
+    let draw = |seed| {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let n = sim.add_node();
+        let rng = sim.env(n);
+        (rng.rng().next_u64(), rng.rng().next_u64())
+    };
+    assert_eq!(draw(1), draw(1));
+    assert_ne!(draw(1), draw(2));
+    let mut sim = Sim::new(SimConfig::new(1));
+    let (a, b) = (sim.add_node(), sim.add_node());
+    assert_ne!(sim.env(a).rng().next_u64(), sim.env(b).rng().next_u64());
+}
+
+#[test]
+fn equal_timestamps_fire_in_registration_order() {
+    struct Recorder(Log<u8>, u8);
+    impl std::task::Wake for Recorder {
+        fn wake(self: Arc<Self>) {
+            self.0.lock().unwrap().push(self.1);
+        }
+    }
+    let mut sim = Sim::new(SimConfig::new(1));
+    sim.add_node();
+    let woken: Log<u8> = log();
+    let at = Instant::from_nanos(50);
+    {
+        let mut st = sim.shared.lock();
+        for id in [1u8, 2, 3] {
+            st.register_timer(
+                at,
+                std::task::Waker::from(Arc::new(Recorder(woken.clone(), id))),
+            );
+        }
+    }
+    let mut wakers = Vec::new();
+    sim.shared.lock().advance_to(at, &mut wakers);
+    for waker in wakers {
+        waker.wake();
+    }
+    assert_eq!(*woken.lock().unwrap(), [1, 2, 3]);
+}
+
+#[test]
+fn equal_delivery_times_keep_send_order() {
+    let mut config = SimConfig::new(6);
+    config.net.delay_min = ms(5);
+    config.net.delay_max = ms(5);
+    let mut sim = Sim::new(config);
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let got: Log<u32> = log();
+    let g = got.clone();
+    let env_b = sim.env(b);
+    env_b.clone().spawn("receiver", async move {
+        let sock = env_b.net().bind(addr(2)).await.unwrap();
+        loop {
+            let (_, msg) = sock.recv().await.unwrap();
+            g.lock()
+                .unwrap()
+                .push(u32::from_be_bytes(msg[..].try_into().unwrap()));
+        }
+    });
+    let env_a = sim.env(a);
+    env_a.clone().spawn("sender", async move {
+        let sock = env_a.net().bind(addr(1)).await.unwrap();
+        for n in 0..10u32 {
+            sock.send(addr(2), Bytes::copy_from_slice(&n.to_be_bytes()))
+                .await
+                .unwrap();
+        }
+    });
+    sim.run_until(Instant::from_nanos(1_000_000_000));
+    assert_eq!(*got.lock().unwrap(), (0..10).collect::<Vec<_>>());
+}
+
+/// `race` draws its poll order from the node's seeded stream, so a task with an
+/// always-ready message source still fires its timer soon after it is due.
+#[test]
+fn race_lets_a_timer_fire_under_a_flood_of_ready_messages() {
+    use std::pin::pin;
+
+    use crate::{Either, race};
+
+    const DEADLINE: Duration = Duration::from_millis(10);
+    const PROCESSING: Duration = Duration::from_millis(1);
+    // Ten polls reach the deadline; after that each poll fires the timer with
+    // probability one half, so 64 more is a 2^-64 chance of failing per seed.
+    const BOUND: u32 = 10 + 64;
+
+    for seed in 0..100 {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let n = sim.add_node();
+        let env = sim.env(n);
+        let polls: Log<u32> = log();
+        let p = polls.clone();
+        env.clone().spawn("flooded", async move {
+            let deadline = env.clock().now() + DEADLINE;
+            let mut count = 0u32;
+            loop {
+                count += 1;
+                let message = pin!(std::future::ready(()));
+                let timer = pin!(env.clock().sleep_until(deadline));
+                match race(&env, message, timer).await {
+                    // "Handle" the message; this is what lets virtual time move.
+                    Either::Left(()) => env.clock().sleep(PROCESSING).await,
+                    Either::Right(()) => break,
+                }
+            }
+            p.lock().unwrap().push(count);
+        });
+        sim.run_until(Instant::from_nanos(10_000_000_000));
+        let count = polls
+            .lock()
+            .unwrap()
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("seed {seed}: the timer never fired"));
+        assert!(count <= BOUND, "seed {seed}: timer took {count} polls");
+        assert!(
+            count >= 10,
+            "seed {seed}: timer fired before it was due after {count} polls"
+        );
+    }
+}
+
+#[test]
+fn message_ids_correlate_send_delivery_and_drop() {
+    let mut config = SimConfig::new(6);
+    config.net.delay_min = ms(1);
+    config.net.delay_max = ms(1);
+    let mut sim = Sim::new(config);
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let env_b = sim.env(b);
+    env_b.clone().spawn("receiver", async move {
+        let sock = env_b.net().bind(addr(2)).await.unwrap();
+        loop {
+            sock.recv().await.unwrap();
+        }
+    });
+    let env_a = sim.env(a);
+    env_a.clone().spawn("sender", async move {
+        let sock = env_a.net().bind(addr(1)).await.unwrap();
+        sock.send(addr(2), Bytes::from_static(b"one"))
+            .await
+            .unwrap();
+        sock.send(addr(9), Bytes::from_static(b"nobody"))
+            .await
+            .unwrap();
+    });
+    sim.run_until(Instant::from_nanos(1_000_000_000));
+    let ev = events(&sim);
+    let ids: Vec<MessageId> = ev
+        .iter()
+        .filter_map(|e| match e {
+            TraceEvent::MessageSent { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [MessageId::new(0), MessageId::new(1)],
+        "ids are sequential per simulation"
+    );
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, TraceEvent::MessageDelivered { id, .. } if *id == ids[0]))
+    );
+    assert!(ev.iter().any(|e| matches!(e, TraceEvent::MessageDropped { id, reason: DropReason::Unreachable, .. } if *id == ids[1])));
+}
+
+#[test]
+fn partition_heal_block_and_restart_are_traced() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let (a, b, c) = (sim.add_node(), sim.add_node(), sim.add_node());
+    sim.partition(&[a], &[c, b]);
+    sim.heal();
+    sim.partition(&[a], &[b]); // does not cover c: links, not a partition
+    sim.block(b, c);
+    sim.block(b, c); // already blocked: no second event
+    sim.heal();
+    sim.crash(b);
+    sim.restart(b);
+    let ev = events(&sim);
+    let expected = vec![
+        TraceEvent::PartitionStarted {
+            groups: vec![vec![a], vec![b, c]],
+        },
+        TraceEvent::PartitionHealed {
+            groups: vec![vec![a], vec![b, c]],
+        },
+        TraceEvent::LinkBlocked { from: a, to: b },
+        TraceEvent::LinkBlocked { from: b, to: a },
+        TraceEvent::LinkBlocked { from: b, to: c },
+        TraceEvent::LinkUnblocked { from: a, to: b },
+        TraceEvent::LinkUnblocked { from: b, to: a },
+        TraceEvent::LinkUnblocked { from: b, to: c },
+        TraceEvent::NodeCrashed { node: b },
+        TraceEvent::NodeRestarted { node: b },
+    ];
+    assert_eq!(ev, expected);
+    let started = sim
+        .trace()
+        .into_iter()
+        .find(|r| matches!(r.event, TraceEvent::PartitionStarted { .. }))
+        .unwrap();
+    assert_eq!(
+        started.node, None,
+        "a symmetric partition belongs to the simulator, not a node"
+    );
+}
+
+#[test]
+fn every_env_handle_shares_the_node_stream() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let n = sim.add_node();
+    let first = sim.env(n).rng().next_u64();
+    let second = sim.env(n).rng().next_u64();
+    let mut fresh = Sim::new(SimConfig::new(1));
+    let m = fresh.add_node();
+    let env = fresh.env(m);
+    assert_eq!(
+        (env.rng().next_u64(), env.rng().next_u64()),
+        (first, second),
+        "two handles continue one stream"
+    );
+}
+
+/// Q13's stream per node and range (D-057): `n{id}/r{range}/protocol`, derived from
+/// the seed and the name as every stream is (D-017). The same seed, node and range give
+/// the same draws; another range, another node or another seed gives other draws; and
+/// the draws are the ones moirae's derivation gives for that name, so the name is the
+/// stream's identity and not an accident of the order streams were made in.
+// PROPOSED(D-057): a named stream per node and range through the environment.
+#[test]
+fn a_range_stream_is_derived_from_the_seed_and_its_name() {
+    let draws = |seed: u64, node: usize, range: u64| {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let nodes = [sim.add_node(), sim.add_node()];
+        let rng = sim.env(nodes[node]).range_rng(range);
+        [rng.next_u64(), rng.next_u64(), rng.next_u64()]
+    };
+    assert_eq!(draws(7, 0, 3), draws(7, 0, 3));
+    assert_ne!(draws(7, 0, 3), draws(7, 0, 4));
+    assert_ne!(draws(7, 0, 3), draws(7, 1, 3));
+    assert_ne!(draws(7, 0, 3), draws(8, 0, 3));
+    for (node, range, name) in [
+        (0, 3, "n1/r3/protocol"),
+        (1, 0, "n2/r0/protocol"),
+        (1, u64::MAX, "n2/r18446744073709551615/protocol"),
+    ] {
+        let mut named = moirae_sched::stream(7, name);
+        assert_eq!(
+            draws(7, node, range),
+            [named.next_u64(), named.next_u64(), named.next_u64()],
+            "{name}"
+        );
+    }
+}
+
+/// Taking a range's stream and drawing from it perturbs no other stream (D-017,
+/// D-057), node-wide or run-wide. The node's protocol and scheduling streams, another
+/// node's, and another range's draw exactly what they draw when no such stream is
+/// taken, however the takes and draws interleave with theirs; a node added after the
+/// takes draws the same clock skew and drift from the run's `clock` stream; and a
+/// scenario with drops, duplicates and random delays, whose task takes and draws range
+/// streams in one run and not the other, records the same trace, so the `net` and
+/// `sched` streams and the scheduler's choices did not move either.
+// PROPOSED(D-057): a named stream per node and range through the environment.
+#[test]
+fn taking_a_range_stream_perturbs_no_other_stream() {
+    let run = |take: bool| {
+        let mut config = SimConfig::new(11);
+        config.clock.max_skew = ms(50);
+        config.clock.max_drift_ppm = 500;
+        let mut sim = Sim::new(config);
+        let (a, b) = (sim.add_node(), sim.add_node());
+        let (env_a, env_b) = (sim.env(a), sim.env(b));
+        let other = env_a.range_rng(2);
+        let mut seen = Vec::new();
+        for round in 0..4 {
+            if take {
+                let rng = env_a.range_rng(9);
+                for _ in 0..=round {
+                    rng.next_u64();
+                }
+                env_b.range_rng(9).next_u64();
+                env_a.range_rng(100 + round).next_u64();
+            }
+            seen.push(env_a.rng().next_u64());
+            seen.push(env_a.sched_rng().next_u64());
+            seen.push(env_b.rng().next_u64());
+            seen.push(env_b.sched_rng().next_u64());
+            seen.push(other.next_u64());
+        }
+        let c = sim.add_node();
+        let clock = {
+            let st = sim.shared.lock();
+            let node = &st.nodes[&c];
+            (node.clock.skew_nanos, node.clock.drift_ppm)
+        };
+        (seen, clock)
+    };
+    let (quiet, taken) = (run(false), run(true));
+    assert_ne!(quiet.1, (0, 0), "the clock faults drew nothing to compare");
+    assert_eq!(quiet, taken);
+
+    let trace = |take: bool| {
+        let mut config = SimConfig::new(12);
+        config.net.p_drop = 0.3;
+        config.net.p_duplicate = 0.2;
+        config.net.delay_min = ms(0);
+        config.net.delay_max = ms(10);
+        let mut sim = Sim::new(config);
+        let (a, b) = (sim.add_node(), sim.add_node());
+        let env_b = sim.env(b);
+        env_b.clone().spawn("receiver", async move {
+            let sock = env_b.net().bind(addr(2)).await.unwrap();
+            loop {
+                let (from, msg) = sock.recv().await.unwrap();
+                sock.send(from, msg).await.unwrap();
+            }
+        });
+        let env_a = sim.env(a);
+        env_a.clone().spawn("sender", async move {
+            let sock = env_a.net().bind(addr(1)).await.unwrap();
+            for n in 0..30u32 {
+                sock.send(addr(2), Bytes::copy_from_slice(&n.to_be_bytes()))
+                    .await
+                    .unwrap();
+                env_a.clock().sleep(ms(1)).await;
+            }
+        });
+        let env_r = sim.env(a);
+        env_r.clone().spawn("ranges", async move {
+            for range in 0..10 {
+                if take {
+                    env_r.range_rng(range).next_u64();
+                    env_r.range_rng(7).next_u64();
+                }
+                env_r.clock().sleep(ms(2)).await;
+            }
+        });
+        sim.run_until(Instant::from_nanos(200_000_000));
+        sim.trace()
+    };
+    let (quiet, taken) = (trace(false), trace(true));
+    assert!(
+        quiet.iter().any(|r| matches!(
+            r.event,
+            TraceEvent::MessageDropped {
+                reason: DropReason::Injected,
+                ..
+            }
+        )),
+        "the scenario dropped nothing, so the net stream was not exercised"
+    );
+    assert_eq!(quiet, taken);
+}
+
+/// A node's stream for a range is one stream however it is reached: every handle to
+/// the node, and every call, continues the same sequence, as `rng` does (D-017).
+// PROPOSED(D-057): a named stream per node and range through the environment.
+#[test]
+fn every_env_handle_continues_a_nodes_range_stream() {
+    let mut sim = Sim::new(SimConfig::new(5));
+    let n = sim.add_node();
+    let first = sim.env(n).range_rng(4).next_u64();
+    let second = sim.env(n).clone().range_rng(4).next_u64();
+    let third = sim.env(n).range_rng(4).next_u64();
+    let mut named = moirae_sched::stream(5, "n1/r4/protocol");
+    assert_eq!(
+        [first, second, third],
+        [named.next_u64(), named.next_u64(), named.next_u64()]
+    );
+}
+
+#[test]
+fn fault_draws_do_not_move_when_the_policy_changes() {
+    // D-017: the same seed under both policies produces the same drops and delays.
+    let run = |policy: Policy| {
+        let mut config = SimConfig::new(3);
+        config.net.p_drop = 0.3;
+        config.net.delay_min = ms(0);
+        config.net.delay_max = ms(10);
+        config.policy = Some(policy);
+        let (sim, _) = ping_and_count(config, |_, _, _| {});
+        sim.trace()
+            .into_iter()
+            .filter_map(|r| match r.event {
+                TraceEvent::MessageDropped { id, reason, .. } => Some((id, reason)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let uniform = run(Policy::Uniform);
+    let pct = run(Policy::Pct { depth: 3 });
+    assert!(!uniform.is_empty());
+    assert_eq!(uniform, pct);
+}
+
+#[test]
+fn the_policy_comes_from_the_seed_unless_fixed() {
+    assert_eq!(Sim::new(SimConfig::new(0)).policy(), Policy::Uniform);
+    assert_eq!(
+        Sim::new(SimConfig::new(2)).policy(),
+        Policy::Pct { depth: 2 }
+    );
+    let mut config = SimConfig::new(2);
+    config.policy = Some(Policy::Uniform);
+    assert_eq!(Sim::new(config).policy(), Policy::Uniform);
+    assert_eq!(
+        SimConfig::run_length_hint_for(3, Duration::from_millis(1_400)),
+        4_200
+    );
+}
+
+#[test]
+fn a_race_never_moves_a_protocol_draw() {
+    // D-017: the protocol stream is untouched by however many times race polls.
+    let draw_after = |races: u32| {
+        let mut sim = Sim::new(SimConfig::new(5));
+        let n = sim.add_node();
+        let env = sim.env(n);
+        let seen: Log<u64> = log();
+        let s = seen.clone();
+        env.clone().spawn("racer", async move {
+            for _ in 0..races {
+                let ready = std::pin::pin!(std::future::ready(()));
+                let never = std::pin::pin!(std::future::pending::<()>());
+                let _ = crate::race(&env, ready, never).await;
+            }
+            s.lock().unwrap().push(env.rng().next_u64());
+        });
+        sim.run_until(Instant::ZERO);
+        seen.lock().unwrap()[0]
+    };
+    assert_eq!(draw_after(0), draw_after(50));
+    let mut sim = Sim::new(SimConfig::new(5));
+    let n = sim.add_node();
+    let env = sim.env(n);
+    assert_ne!(
+        env.rng().next_u64(),
+        env.sched_rng().next_u64(),
+        "protocol and scheduling streams differ"
+    );
+}
+
+/// A task that keeps itself runnable without letting virtual time move must fail the
+/// run, not hang it.
+#[test]
+#[should_panic(expected = "busy loop")]
+fn a_busy_loop_fails_the_run_instead_of_hanging() {
+    let mut config = SimConfig::new(1);
+    config.poll_budget = 500;
+    let mut sim = Sim::new(config);
+    let n = sim.add_node();
+    sim.env(n).spawn("spinner", async {
+        loop {
+            YieldOnce(false).await;
+        }
+    });
+    sim.run_until(Instant::from_nanos(1));
+}
+
+#[test]
+#[should_panic(expected = "simulated task panic after await")]
+fn a_detached_tasks_panic_reaches_the_simulator_caller() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let node = sim.add_node();
+    let env = sim.env(node);
+    let timer = env.clone();
+    env.spawn("panic-after-await", async move {
+        timer.clock().sleep(ms(1)).await;
+        panic!("simulated task panic after await");
+    });
+    sim.run_until(Instant::from_nanos(2_000_000));
+}
+
+/// With a latency range every operation takes time, and one in flight at a crash
+/// never reaches the disk: the write below is issued and the node crashes while the
+/// operation is still waiting, so nothing of it survives.
+#[test]
+fn filesystem_operations_take_time_and_one_in_flight_at_a_crash_is_lost() {
+    let mut config = SimConfig::new(7);
+    config.fs.latency_min = ms(2);
+    config.fs.latency_max = ms(3);
+    let mut sim = Sim::new(config);
+    let n = sim.add_node();
+    let env = sim.env(n);
+    let done: Log<Instant> = log();
+    let d = done.clone();
+    env.clone().spawn("writer", async move {
+        let fs = env.fs();
+        let file = fs
+            .open(Path::new("/f"), OpenOptions::new().write(true).create(true))
+            .await
+            .unwrap();
+        fs.sync_dir(Path::new("/")).await.unwrap();
+        file.write_at(0, Bytes::from_static(b"first"))
+            .await
+            .unwrap();
+        file.sync().await.unwrap();
+        d.lock().unwrap().push(env.clock().now());
+        file.write_at(5, Bytes::from_static(b"second"))
+            .await
+            .unwrap();
+        file.sync().await.unwrap();
+        d.lock().unwrap().push(env.clock().now());
+    });
+    // Four operations of at least two milliseconds each precede the first mark.
+    sim.run_for(ms(7));
+    assert!(done.lock().unwrap().is_empty());
+    while done.lock().unwrap().is_empty() {
+        sim.run_for(ms(1));
+    }
+    assert!(done.lock().unwrap()[0] >= Instant::ZERO + ms(8));
+    // Less than a millisecond has passed since the second write was issued, so it is
+    // still in flight: crash now, and it never happened.
+    sim.crash(n);
+    assert_eq!(
+        sim.durable_contents(n, Path::new("/f")).as_deref(),
+        Some(&b"first"[..])
+    );
+    assert_eq!(done.lock().unwrap().len(), 1);
+}
+
+/// A scenario can make one node's disk slow for a while. The other node's disk keeps the
+/// configuration's delay, an operation that is under way keeps the time it was given, and the
+/// next call gives the node another delay.
+// D-215
+#[test]
+fn a_disk_delay_is_one_nodes_and_holds_until_it_is_set_again() {
+    let mut sim = Sim::new(SimConfig::new(7));
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let synced: Log<(NodeId, u64, Instant)> = log();
+    for node in [a, b] {
+        let (env, synced) = (sim.env(node), synced.clone());
+        env.clone().spawn("writer", async move {
+            let fs = env.fs();
+            let file = fs
+                .open(Path::new("/f"), OpenOptions::new().write(true).create(true))
+                .await
+                .unwrap();
+            for at in [10u64, 30, 60] {
+                env.clock().sleep_until(at_ms(at)).await;
+                file.sync().await.unwrap();
+                synced.lock().unwrap().push((node, at, env.clock().now()));
+            }
+        });
+    }
+    sim.run_until(at_ms(20));
+    sim.set_disk_delay(a, ms(7), ms(7));
+    // The sync of 30 ms is under way when the delay goes back to nothing.
+    sim.run_until(at_ms(35));
+    sim.set_disk_delay(a, Duration::ZERO, Duration::ZERO);
+    sim.run_until(at_ms(100));
+    let mut synced = synced.lock().unwrap().clone();
+    synced.sort_unstable();
+    assert_eq!(
+        synced,
+        [
+            (a, 10, at_ms(10)),
+            (a, 30, at_ms(37)),
+            (a, 60, at_ms(60)),
+            (b, 10, at_ms(10)),
+            (b, 30, at_ms(30)),
+            (b, 60, at_ms(60)),
+        ]
+    );
+    let set: Vec<TraceEvent> = events(&sim)
+        .into_iter()
+        .filter(|e| matches!(e, TraceEvent::DiskDelaySet { .. }))
+        .collect();
+    assert_eq!(
+        set,
+        [
+            TraceEvent::DiskDelaySet {
+                node: a,
+                min: ms(7),
+                max: ms(7),
+            },
+            TraceEvent::DiskDelaySet {
+                node: a,
+                min: Duration::ZERO,
+                max: Duration::ZERO,
+            },
+        ]
+    );
+}
+
+/// A step is one poll, or one advance of time when nothing is runnable; a crash after
+/// `run_steps` can therefore land between two tasks' polls at one instant.
+#[test]
+fn run_steps_takes_one_poll_at_a_time_and_advances_time_only_when_idle() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let n = sim.add_node();
+    let env = sim.env(n);
+    let done: Log<&'static str> = log();
+    for name in ["a", "b", "c"] {
+        let (env, d) = (env.clone(), done.clone());
+        env.clone().spawn(name, async move {
+            env.clock().sleep(ms(1)).await;
+            d.lock().unwrap().push(name);
+        });
+    }
+    // Three spawns are three runnable tasks: three polls register three timers.
+    assert_eq!(sim.run_steps(3), 3);
+    assert!(done.lock().unwrap().is_empty());
+    assert_eq!(sim.now(), Instant::ZERO);
+    // Nothing is runnable: the next step advances time to the timers, then one poll
+    // completes one task, leaving the other two between polls at the same instant.
+    assert_eq!(sim.run_steps(2), 2);
+    assert_eq!(sim.now(), Instant::ZERO + ms(1));
+    assert_eq!(done.lock().unwrap().len(), 1);
+    assert_eq!(sim.run_steps(100), 2, "two polls remained, then nothing");
+    assert_eq!(done.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn the_poll_budget_restarts_when_time_moves() {
+    // 400 yields per millisecond for 10 ms is 4000 polls in total, but never more than
+    // ~401 at one instant, so a budget of 500 is not exceeded.
+    let mut config = SimConfig::new(1);
+    config.poll_budget = 500;
+    let mut sim = Sim::new(config);
+    let n = sim.add_node();
+    let env = sim.env(n);
+    let done: Log<u32> = log();
+    let d = done.clone();
+    env.clone().spawn("bursty", async move {
+        for _ in 0..10 {
+            for _ in 0..400 {
+                YieldOnce(false).await;
+            }
+            env.clock().sleep(ms(1)).await;
+        }
+        d.lock().unwrap().push(1);
+    });
+    sim.run_until(Instant::from_nanos(100_000_000));
+    assert_eq!(*done.lock().unwrap(), [1]);
+}
+
+#[test]
+fn bit_rot_flips_one_bit_per_block_at_crash_and_is_traced() {
+    let mut config = SimConfig::new(3);
+    config.fs.p_bitrot = 1.0;
+    config.fs.block_size = 4;
+    let mut sim = Sim::new(config);
+    let n = sim.add_node();
+    let env = sim.env(n);
+    env.clone().spawn("writer", async move {
+        let f = env.fs().open(Path::new("/f"), open_rw()).await.unwrap();
+        f.write_at(0, Bytes::from_static(b"aaaabbbbcc"))
+            .await
+            .unwrap();
+        f.sync().await.unwrap();
+        env.fs().sync_dir(Path::new("/")).await.unwrap();
+    });
+    sim.run_until(Instant::ZERO);
+    assert_eq!(
+        sim.durable_contents(n, Path::new("/f")).unwrap(),
+        b"aaaabbbbcc"
+    );
+    sim.crash(n);
+    let rotted = sim.durable_contents(n, Path::new("/f")).unwrap();
+    let original = b"aaaabbbbcc";
+    let flipped: Vec<usize> = (0..original.len())
+        .filter(|&i| rotted[i] != original[i])
+        .collect();
+    assert_eq!(
+        flipped.len(),
+        3,
+        "one flipped byte per block, three blocks: {flipped:?}"
+    );
+    for i in flipped {
+        assert_eq!(
+            (rotted[i] ^ original[i]).count_ones(),
+            1,
+            "exactly one bit differs"
+        );
+    }
+    let events: Vec<_> = events(&sim)
+        .into_iter()
+        .filter(|e| matches!(e, TraceEvent::BlockRotted { .. }))
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert!(
+        matches!(&events[0], TraceEvent::BlockRotted { path, block: 0, offset, .. } if path == Path::new("/f") && *offset < 4)
+    );
+    // What the restarted node reads is the rotted content.
+    let env = sim.env(n);
+    let seen: Log<Bytes> = log();
+    let s = seen.clone();
+    env.clone().spawn("reader", async move {
+        let f = env
+            .fs()
+            .open(Path::new("/f"), OpenOptions::new().read(true))
+            .await
+            .unwrap();
+        let contents = f.read_at(0, 100).await.unwrap();
+        s.lock().unwrap().push(contents);
+    });
+    sim.run_until(Instant::ZERO);
+    assert_eq!(seen.lock().unwrap()[0][..], rotted[..]);
+}
+
+#[test]
+fn no_bit_rot_by_default_and_none_on_empty_files() {
+    let mut config = SimConfig::new(3);
+    config.fs.p_bitrot = 1.0;
+    let mut sim = Sim::new(config);
+    let n = sim.add_node();
+    let env = sim.env(n);
+    env.clone().spawn("creator", async move {
+        env.fs().open(Path::new("/empty"), open_rw()).await.unwrap();
+        env.fs().sync_dir(Path::new("/")).await.unwrap();
+    });
+    sim.run_until(Instant::ZERO);
+    sim.crash(n);
+    assert!(
+        sim.durable_contents(n, Path::new("/empty"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !events(&sim)
+            .iter()
+            .any(|e| matches!(e, TraceEvent::BlockRotted { .. }))
+    );
+    let default = SimConfig::new(1);
+    assert_eq!(default.fs.p_bitrot, 0.0);
+    assert_eq!(default.fs.block_size, 4096);
+}
+
+#[test]
+fn a_rename_without_sync_dir_may_be_lost_at_crash_but_never_both_or_neither() {
+    let mut old_seen = 0;
+    let mut new_seen = 0;
+    for seed in 0..64 {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let n = sim.add_node();
+        let env = sim.env(n);
+        env.clone().spawn("renamer", async move {
+            let fs = env.fs();
+            let f = fs.open(Path::new("/a"), open_rw()).await.unwrap();
+            f.write_at(0, Bytes::from_static(b"data")).await.unwrap();
+            f.sync().await.unwrap();
+            fs.sync_dir(Path::new("/")).await.unwrap();
+            fs.rename(Path::new("/a"), Path::new("/b")).await.unwrap();
+            // no sync_dir: the rename may be lost
+        });
+        sim.run_until(Instant::ZERO);
+        sim.crash(n);
+        let a = sim.durable_contents(n, Path::new("/a"));
+        let b = sim.durable_contents(n, Path::new("/b"));
+        let old_name_kept = a.is_some();
+        match (a, b) {
+            (Some(bytes), None) => {
+                old_seen += 1;
+                assert_eq!(bytes, b"data");
+                assert!(events(&sim).iter().any(|e| matches!(e, TraceEvent::DirectoryEntryLost { entry, op: DirEntryOp::Rename, .. } if entry == Path::new("/b"))));
+            }
+            (None, Some(bytes)) => {
+                new_seen += 1;
+                assert_eq!(bytes, b"data");
+                assert!(
+                    !events(&sim)
+                        .iter()
+                        .any(|e| matches!(e, TraceEvent::DirectoryEntryLost { .. }))
+                );
+            }
+            other => {
+                panic!("seed {seed}: the file must exist under exactly one name, got {other:?}")
+            }
+        }
+        // The restarted node sees the same namespace.
+        let env = sim.env(n);
+        let listed: Log<Vec<std::path::PathBuf>> = log();
+        let l = listed.clone();
+        env.clone().spawn("lister", async move {
+            let names = env.fs().read_dir(Path::new("/")).await.unwrap();
+            l.lock().unwrap().push(names);
+        });
+        sim.run_until(Instant::ZERO);
+        let names = listed.lock().unwrap()[0].clone();
+        assert_eq!(names.len(), 1);
+        assert_eq!(
+            names[0].to_str().unwrap(),
+            if old_name_kept { "a" } else { "b" }
+        );
+    }
+    assert!(
+        old_seen > 0 && new_seen > 0,
+        "64 seeds: old {old_seen}, new {new_seen}"
+    );
+}
+
+#[test]
+fn sync_dir_makes_entries_durable_and_an_unsynced_create_may_vanish() {
+    let mut vanished = 0;
+    for seed in 0..32 {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let n = sim.add_node();
+        let env = sim.env(n);
+        env.clone().spawn("creator", async move {
+            let fs = env.fs();
+            fs.open(Path::new("/synced"), open_rw()).await.unwrap();
+            fs.sync_dir(Path::new("/")).await.unwrap();
+            fs.open(Path::new("/unsynced"), open_rw()).await.unwrap();
+        });
+        sim.run_until(Instant::ZERO);
+        sim.crash(n);
+        assert!(
+            sim.durable_contents(n, Path::new("/synced")).is_some(),
+            "seed {seed}: a synced entry survives"
+        );
+        if sim.durable_contents(n, Path::new("/unsynced")).is_none() {
+            vanished += 1;
+            assert!(events(&sim).iter().any(|e| matches!(
+                e,
+                TraceEvent::DirectoryEntryLost {
+                    op: DirEntryOp::Link,
+                    ..
+                }
+            )));
+        }
+    }
+    assert!(
+        vanished > 0,
+        "an unsynced create never vanished in 32 seeds"
+    );
+}

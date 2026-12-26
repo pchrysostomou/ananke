@@ -1,0 +1,2802 @@
+//! The engine under the simulator without faults: visibility, tombstones across
+//! memtables, the flush pipeline, and replay on reopen. The crash sweep with every
+//! fault on is `sim/engine.rs`.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ananke_env::sim::{Sim, SimConfig, SimEnv, TraceRecord};
+use std::path::Path;
+
+use ananke_env::{
+    Clock, Environment, File, FileSystem, OpenOptions, RangeRemovedCause, TraceEvent,
+};
+use ananke_storage::engine::{self, Variant};
+use ananke_storage::manifest::{current_path, sst_path};
+use ananke_storage::sst::{BLOCK_BYTES, SstWriter};
+use ananke_storage::{Engine, EngineConfig, EngineRecovery, Rejected, Value, wal};
+use bytes::Bytes;
+
+fn config(memtable_bytes: u64) -> EngineConfig {
+    EngineConfig {
+        dir: "/db".into(),
+        memtable_bytes,
+        segment_bytes: 4096,
+        variant: Variant::Correct,
+        wal_variant: wal::Variant::Correct,
+        refuse_log_damage: false,
+        allow_head_gap: false,
+        allow_manifest_fallback: false,
+        l0_trigger: 4,
+        level_base_bytes: 8192,
+        sst_bytes: 2048,
+        background_compaction: false,
+        quiesce_on_loss: false,
+    }
+}
+
+fn b(s: &str) -> Bytes {
+    Bytes::copy_from_slice(s.as_bytes())
+}
+
+type Out<T> = Arc<Mutex<Option<T>>>;
+
+fn take<T>(out: &Out<T>) -> T {
+    out.lock().unwrap().take().expect("the task finished")
+}
+
+/// Runs `f` on a fresh node of `sim` until it finishes and returns what it produced.
+fn on_node<T: Send + 'static>(
+    sim: &mut Sim,
+    node: ananke_env::NodeId,
+    f: impl FnOnce(SimEnv) -> std::pin::Pin<Box<dyn Future<Output = T> + Send>>,
+) -> T {
+    on_node_for(sim, node, Duration::from_millis(10), f)
+}
+
+/// [`on_node`] with the run's length spelled out, for a task that sleeps longer
+/// than the ten milliseconds most tests need.
+fn on_node_for<T: Send + 'static>(
+    sim: &mut Sim,
+    node: ananke_env::NodeId,
+    budget: Duration,
+    f: impl FnOnce(SimEnv) -> std::pin::Pin<Box<dyn Future<Output = T> + Send>>,
+) -> T {
+    let out: Out<T> = Arc::default();
+    let o = out.clone();
+    let env = sim.env(node);
+    let fut = f(env.clone());
+    env.spawn("test", async move {
+        *o.lock().unwrap() = Some(fut.await);
+    });
+    sim.run_for(budget);
+    take(&out)
+}
+
+use std::future::Future;
+
+#[test]
+fn puts_are_visible_once_acknowledged_and_deletes_shadow_older_memtables() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let node = sim.add_node();
+    let events = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            // A tiny memtable: two or three writes fill it, so the same key spans
+            // several memtables and the flushed stand-in.
+            let (db, recovery) = Engine::open(env, config(100)).await.unwrap();
+            assert_eq!(recovery.replayed, 0);
+            assert_eq!(db.get(b"a").await.unwrap(), None);
+            let seq = db.put(b("a"), b("1")).await.unwrap();
+            assert_eq!(seq, 1);
+            assert_eq!(db.get(b"a").await.unwrap(), Some(b("1")));
+            for i in 0..20 {
+                db.put(
+                    Bytes::from(format!("filler-{i}")),
+                    Bytes::from(vec![b'x'; 40]),
+                )
+                .await
+                .unwrap();
+            }
+            // "a" now lives in an old memtable; a newer write shadows it, and a
+            // tombstone shadows that.
+            assert_eq!(db.get(b"a").await.unwrap(), Some(b("1")));
+            db.put(b("a"), b("2")).await.unwrap();
+            assert_eq!(db.get(b"a").await.unwrap(), Some(b("2")));
+            db.delete(b("a")).await.unwrap();
+            assert_eq!(db.get(b"a").await.unwrap(), None);
+            for i in 20..30 {
+                db.put(
+                    Bytes::from(format!("filler-{i}")),
+                    Bytes::from(vec![b'x'; 40]),
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                db.get(b"a").await.unwrap(),
+                None,
+                "the tombstone outlives its memtable"
+            );
+            assert_eq!(
+                db.get(b"filler-3").await.unwrap(),
+                Some(Bytes::from(vec![b'x'; 40]))
+            );
+            (db.immutable_memtables(), db.ssts())
+        })
+    });
+    let (immutable, flushed) = events;
+    assert!(
+        flushed > 3,
+        "several memtables were flushed to the stand-in: {flushed}"
+    );
+    assert_eq!(immutable, 0, "the flusher caught up");
+    let trace = sim.trace();
+    let rotated = trace
+        .iter()
+        .filter(|r| matches!(r.event, TraceEvent::MemtableRotated { .. }))
+        .count();
+    let flushed_events = trace
+        .iter()
+        .filter(|r| matches!(r.event, TraceEvent::MemtableFlushed { .. }))
+        .count();
+    assert_eq!((rotated, flushed_events), (flushed, flushed));
+}
+
+#[test]
+fn reopening_replays_the_log_into_the_same_state() {
+    let mut sim = Sim::new(SimConfig::new(2));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(200)).await.unwrap();
+            for i in 0..50u32 {
+                db.put(
+                    Bytes::from(format!("k{}", i % 10)),
+                    Bytes::from(format!("v{i}")),
+                )
+                .await
+                .unwrap();
+            }
+            db.delete(b("k3")).await.unwrap();
+            db.put(b("k4"), b("final")).await.unwrap();
+        })
+    });
+    let recovery: EngineRecovery = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, recovery) = Engine::open(env, config(200)).await.unwrap();
+            assert_eq!(db.get(b"k0").await.unwrap(), Some(b("v40")));
+            assert_eq!(db.get(b"k9").await.unwrap(), Some(b("v49")));
+            assert_eq!(db.get(b"k3").await.unwrap(), None);
+            assert_eq!(db.get(b"k4").await.unwrap(), Some(b("final")));
+            assert_eq!(db.get(b"k10").await.unwrap(), None);
+            recovery
+        })
+    });
+    // Most of the log was flushed to tables and deleted; only the tail replays.
+    assert!(recovery.replayed < 52, "{recovery:?}");
+    assert_eq!(recovery.wal.next_seq, 53);
+}
+
+#[test]
+fn records_round_trip_through_the_op_encoding() {
+    for (key, value) in [
+        (b(""), Value::Live(b(""))),
+        (b("k"), Value::Live(b("v"))),
+        (b("key"), Value::Tombstone),
+        (
+            Bytes::from(vec![0u8; 300]),
+            Value::Live(Bytes::from(vec![1u8; 5000])),
+        ),
+    ] {
+        let record = engine::encode_op(&key, &value);
+        assert_eq!(engine::decode_op(record).unwrap(), (key, value));
+    }
+    assert!(engine::decode_op(Bytes::from_static(b"\x02\x00\x00\x00\x00")).is_err());
+    assert!(engine::decode_op(Bytes::from_static(b"\x00\x05\x00\x00\x00ab")).is_err());
+    assert!(engine::decode_op(Bytes::from_static(b"\x01\x01\x00\x00\x00kx")).is_err());
+}
+
+/// The bug the sweep must catch, seen up close: in the buggy variant the write is
+/// visible before the log has synced it; in the correct one, only after. The moment
+/// of visibility is marked by spawning a task, which the trace records in order.
+#[test]
+fn the_buggy_variant_acknowledges_before_the_log_syncs() {
+    for variant in [Variant::Correct, Variant::NoWalBeforeMemtable] {
+        let mut sim = Sim::new(SimConfig::new(3));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("test", async move {
+            let mut config = config(1 << 20);
+            config.variant = variant;
+            let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+            db.put(b("a"), b("1")).await.unwrap();
+            assert_eq!(db.get(b"a").await.unwrap(), Some(b("1")));
+            env.spawn("visible", async {});
+            // Keep the engine alive.
+            std::future::pending::<()>().await;
+        });
+        sim.run_for(Duration::from_millis(1));
+        let trace = sim.trace();
+        let visible = trace
+            .iter()
+            .position(|r| {
+                matches!(
+                    r.event,
+                    TraceEvent::TaskSpawned {
+                        name: "visible",
+                        ..
+                    }
+                )
+            })
+            .expect("the write became visible");
+        let synced = trace
+            .iter()
+            .position(|r| matches!(r.event, TraceEvent::WalSynced { .. }))
+            .expect("the log synced");
+        match variant {
+            Variant::Correct => assert!(synced < visible, "correct: visible only after the sync"),
+            _ => {
+                assert!(visible < synced, "buggy: visible before the sync");
+            }
+        }
+    }
+}
+
+/// A flush writes a table, a manifest and CURRENT, then deletes the log segments the
+/// table made redundant; a reopen serves the flushed keys from the table and the
+/// rest from the log's tail, and never replays what the table holds.
+#[test]
+fn a_flush_lands_in_a_table_under_a_manifest_and_frees_the_log() {
+    let mut sim = Sim::new(SimConfig::new(9));
+    let node = sim.add_node();
+    let (manifest, segments, names) = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let mut config = config(600);
+            config.segment_bytes = 512;
+            let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+            for i in 0..80u32 {
+                db.put(
+                    Bytes::from(format!("k{:03}", i % 30)),
+                    Bytes::from(format!("v{i}")),
+                )
+                .await
+                .unwrap();
+            }
+            db.delete(b("k005")).await.unwrap();
+            // Let the flusher catch up.
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let mut names = env.fs().read_dir(Path::new("/db")).await.unwrap();
+            names.sort();
+            (db.manifest(), db.wal_segments(), names)
+        })
+    });
+    assert!(manifest.number >= 4, "several flushes: {manifest:?}");
+    // Manifest 1 is the empty state written at the first open; each flush wrote one.
+    assert_eq!(manifest.ssts.len() as u64, manifest.number - 1);
+    assert!(manifest.flushed_seq > 40);
+    assert!(
+        segments.len() < 4,
+        "flushed segments were deleted, only the tail remains: {segments:?}"
+    );
+    let listed: Vec<String> = names.iter().map(|n| n.display().to_string()).collect();
+    assert!(listed.iter().any(|n| n == "CURRENT"), "{listed:?}");
+    assert!(!listed.iter().any(|n| n == "CURRENT.tmp"), "{listed:?}");
+    assert!(
+        listed.iter().any(|n| n.starts_with("MANIFEST-")),
+        "{listed:?}"
+    );
+    assert!(listed.iter().filter(|n| n.ends_with(".sst")).count() as u64 == manifest.number - 1);
+
+    let recovery = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, recovery) = Engine::open(env, config(600)).await.unwrap();
+            assert_eq!(db.get(b"k000").await.unwrap(), Some(b("v60")));
+            assert_eq!(db.get(b"k029").await.unwrap(), Some(b("v59")));
+            assert_eq!(db.get(b"k005").await.unwrap(), None, "the tombstone");
+            assert_eq!(db.get(b"k030").await.unwrap(), None);
+            recovery
+        })
+    });
+    assert_eq!(recovery.manifest, manifest.number);
+    assert_eq!(recovery.flushed_seq, manifest.flushed_seq);
+    assert_eq!(
+        (recovery.ssts, recovery.dropped.len(), recovery.orphans),
+        (manifest.ssts.len(), 0, 0)
+    );
+    assert!(recovery.fallback_from.is_none());
+    assert!(recovery.wal.head_gap.is_none());
+    assert_eq!(recovery.replayed as u64, 81 - manifest.flushed_seq);
+}
+
+/// A log whose first record is past the manifest's `flushed_seq + 1` is missing its
+/// head. The open fails and touches nothing unless `allow_head_gap` is set; then the
+/// log is discarded and the tables are the state, a clean prefix (D-022).
+#[test]
+fn a_missing_log_head_is_refused_unless_allowed_and_then_the_tables_are_the_state() {
+    let mut sim = Sim::new(SimConfig::new(11));
+    let node = sim.add_node();
+    // Segments of two records, so the tail of the log past the last flush spans
+    // several whatever the flushes did.
+    let config = || {
+        let mut c = config(600);
+        c.segment_bytes = 64;
+        c
+    };
+    let (flushed_seq, names) = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config()).await.unwrap();
+            for i in 0..80u32 {
+                db.put(
+                    Bytes::from(format!("k{:03}", i % 30)),
+                    Bytes::from(format!("v{i}")),
+                )
+                .await
+                .unwrap();
+            }
+            env.clock().sleep(Duration::from_millis(1)).await;
+            // More writes until the tail past the last flush spans several segments
+            // and the flushes have settled, wherever a flush falls.
+            let mut i = 80u32;
+            loop {
+                db.put(
+                    Bytes::from(format!("k{:03}", i % 30)),
+                    Bytes::from(format!("v{i}")),
+                )
+                .await
+                .unwrap();
+                i += 1;
+                if db.wal_segments().len() >= 5 {
+                    env.clock().sleep(Duration::from_millis(1)).await;
+                    if db.wal_segments().len() >= 5 && db.immutable_memtables() == 0 {
+                        break;
+                    }
+                }
+            }
+            let flushed_seq = db.manifest().flushed_seq;
+            assert!(flushed_seq > 30, "{flushed_seq}");
+            let segments = db.wal_segments();
+            drop(db);
+            // The head is in one of the two oldest segments left (the older may hold
+            // only flushed records); without both, the log starts past the head.
+            let fs = env.fs();
+            for &segment in &segments[..2] {
+                fs.remove_file(&ananke_storage::wal::segment_path(
+                    Path::new("/db"),
+                    segment,
+                ))
+                .await
+                .unwrap();
+            }
+            fs.sync_dir(Path::new("/db")).await.unwrap();
+            let mut names = fs.read_dir(Path::new("/db")).await.unwrap();
+            names.sort();
+            (flushed_seq, names)
+        })
+    });
+    let (gap, names_after) = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let err = match Engine::open(env.clone(), config()).await {
+                Err(e) => e,
+                Ok((db, recovery)) => {
+                    panic!("opened with {recovery:?}, segments {:?}", db.wal_segments())
+                }
+            };
+            let gap = ananke_storage::HeadGap::from_io(&err).unwrap();
+            let mut names = env.fs().read_dir(Path::new("/db")).await.unwrap();
+            names.sort();
+            (gap, names)
+        })
+    });
+    assert_eq!(gap.expected, flushed_seq + 1);
+    assert!(gap.found > gap.expected);
+    assert_eq!(names_after, names, "a refused open touches nothing");
+    let value = |i: u32| Some(Bytes::from(format!("v{i}")));
+    let recovery = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let mut allowed = config();
+            allowed.allow_head_gap = true;
+            let (db, recovery) = Engine::open(env, allowed).await.unwrap();
+            // k000 was written at every thirtieth op; the state is the manifest's
+            // prefix, so the newest write at or below flushed_seq is what shows.
+            let newest = (flushed_seq - 1) / 30 * 30;
+            assert_eq!(db.get(b"k000").await.unwrap(), value(newest as u32));
+            // The log starts fresh at the head.
+            let seq = db.put(b("k000"), b("fresh")).await.unwrap();
+            assert_eq!(seq, flushed_seq + 1);
+            recovery
+        })
+    });
+    assert_eq!(recovery.wal.head_gap, Some((gap.expected, gap.found)));
+    assert_eq!((recovery.replayed, recovery.wal.records.len()), (0, 0));
+    assert!(recovery.wal.discarded >= 1);
+    assert!(sim.trace().iter().any(|r| r.event
+        == TraceEvent::HeadGap {
+            expected: gap.expected,
+            found: gap.found,
+            discarded: true
+        }));
+}
+
+/// A snapshot sees what was written at or before it and nothing after, across the
+/// active memtable, older memtables and tables; a scan at it is the newest write
+/// per key in key order, tombstones hiding older values.
+#[test]
+fn a_snapshot_pins_what_a_read_or_scan_sees() {
+    let mut sim = Sim::new(SimConfig::new(12));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(300)).await.unwrap();
+            for i in 0..40u32 {
+                db.put(
+                    Bytes::from(format!("k{:02}", i % 10)),
+                    Bytes::from(format!("v{i}")),
+                )
+                .await
+                .unwrap();
+            }
+            db.delete(b("k03")).await.unwrap();
+            env.clock().sleep(Duration::from_millis(1)).await;
+            assert!(db.ssts() >= 2, "several memtables were flushed");
+            let before = db.snapshot();
+            assert_eq!(before.version(), 41);
+            // Newer writes, one of them a tombstone, and a flush of some of them.
+            for i in 40..60u32 {
+                db.put(
+                    Bytes::from(format!("k{:02}", i % 10)),
+                    Bytes::from(format!("v{i}")),
+                )
+                .await
+                .unwrap();
+            }
+            db.delete(b("k05")).await.unwrap();
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let after = db.snapshot();
+            assert_eq!(after.version(), 62);
+            // Reads at the older snapshot see the older writes.
+            assert_eq!(db.get_at(b"k00", &before).await.unwrap(), Some(b("v30")));
+            assert_eq!(db.get_at(b"k03", &before).await.unwrap(), None);
+            assert_eq!(db.get_at(b"k05", &before).await.unwrap(), Some(b("v35")));
+            assert_eq!(db.get_at(b"k00", &after).await.unwrap(), Some(b("v50")));
+            assert_eq!(db.get_at(b"k03", &after).await.unwrap(), Some(b("v53")));
+            assert_eq!(db.get_at(b"k05", &after).await.unwrap(), None);
+            assert_eq!(db.get(b"k05").await.unwrap(), None);
+            // A scan can say the number of each write it reads: the first was write 1.
+            for (at, k00, k01) in [
+                (&before, (31, "v30"), (32, "v31")),
+                (&after, (52, "v50"), (53, "v51")),
+            ] {
+                let found = db.scan_numbered(b"k00"..b"k02", at).await.unwrap();
+                let read = [("k00", k00), ("k01", k01)];
+                assert_eq!(
+                    found,
+                    read.map(|(key, (number, value))| (b(key), number, b(value)))
+                );
+            }
+            // Scans likewise, in key order, without the deleted key.
+            let keys = |scan: Vec<(Bytes, Bytes)>| -> Vec<String> {
+                scan.into_iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{}={}",
+                            String::from_utf8_lossy(&k),
+                            String::from_utf8_lossy(&v)
+                        )
+                    })
+                    .collect()
+            };
+            let all = db.scan(&b"k"[..]..&b"l"[..], &before).await.unwrap();
+            assert_eq!(
+                keys(all),
+                [
+                    "k00=v30", "k01=v31", "k02=v32", "k04=v34", "k05=v35", "k06=v36", "k07=v37",
+                    "k08=v38", "k09=v39"
+                ]
+            );
+            let some = db.scan(&b"k02"[..]..&b"k06"[..], &after).await.unwrap();
+            assert_eq!(keys(some), ["k02=v52", "k03=v53", "k04=v54"]);
+            assert!(
+                db.scan(&b"x"[..]..&b"y"[..], &after)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        })
+    });
+}
+
+/// Writes keys with overwrites and deletes until several memtables have flushed.
+async fn fill(db: &Engine<SimEnv>, ops: std::ops::Range<u32>, keys: u32) {
+    for i in ops {
+        let key = Bytes::from(format!("k{:03}", i % keys));
+        if i % 11 == 7 {
+            db.delete(key).await.unwrap();
+        } else {
+            db.put(key, Bytes::from(format!("v{i}"))).await.unwrap();
+        }
+    }
+}
+
+/// The value key `k` should hold after `fill(0..n)`: its newest write, or none if
+/// that was a delete.
+fn expected(k: u32, n: u32, keys: u32) -> Option<Bytes> {
+    let last = (0..n).rev().find(|i| i % keys == k)?;
+    (last % 11 != 7).then(|| Bytes::from(format!("v{last}")))
+}
+
+/// Level 0 fills with flushed memtables; a round of compaction merges them into
+/// level 1, keeping the newest write per key and dropping what a newer write hides,
+/// and the inputs are deleted once the manifest no longer names them. Reads and
+/// scans see the same state before and after, and after a reopen.
+#[test]
+fn compaction_merges_level_0_into_level_1_and_deletes_its_inputs() {
+    let mut sim = Sim::new(SimConfig::new(13));
+    let node = sim.add_node();
+    let (rounds, levels, names) = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..120, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let before = db.levels();
+            assert!(before[0].len() >= 4, "level 0 filled: {before:?}");
+            assert!(before[1..].iter().all(Vec::is_empty));
+            let mut rounds = Vec::new();
+            while let Some(round) = db.compact_once().await.unwrap() {
+                rounds.push(round);
+            }
+            for k in 0..20 {
+                assert_eq!(
+                    db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                    expected(k, 120, 20),
+                    "k{k:03}"
+                );
+            }
+            let snapshot = db.snapshot();
+            let scanned: Vec<(Bytes, Bytes)> =
+                db.scan(&b"k"[..]..&b"l"[..], &snapshot).await.unwrap();
+            let want: Vec<(Bytes, Bytes)> = (0..20)
+                .filter_map(|k| expected(k, 120, 20).map(|v| (Bytes::from(format!("k{k:03}")), v)))
+                .collect();
+            assert_eq!(scanned, want);
+            let levels = db.levels();
+            drop(db);
+            let mut names = env.fs().read_dir(Path::new("/db")).await.unwrap();
+            names.sort();
+            (rounds, levels, names)
+        })
+    });
+    assert!(!rounds.is_empty());
+    assert_eq!(rounds[0].level, 0);
+    assert!(rounds[0].dropped_versions > 0, "{:?}", rounds[0]);
+    assert!(levels[0].is_empty(), "{levels:?}");
+    assert!(!levels[1].is_empty(), "{levels:?}");
+    // Level 1 is a run: tables in key order that do not overlap.
+    for pair in levels[1].windows(2) {
+        assert!(pair[0].last_key < pair[1].first_key, "{levels:?}");
+    }
+    let on_disk: Vec<String> = names.iter().map(|n| n.display().to_string()).collect();
+    for round in &rounds {
+        for input in &round.inputs {
+            assert!(
+                !on_disk.contains(&format!("{input:06}.sst")),
+                "input {input} deleted: {on_disk:?}"
+            );
+        }
+        for output in &round.outputs {
+            assert!(on_disk.contains(&format!("{output:06}.sst")), "{on_disk:?}");
+        }
+    }
+    // After a reopen the manifest's levels are what was installed.
+    let reopened = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, recovery) = Engine::open(env, config(400)).await.unwrap();
+            assert_eq!((recovery.dropped.len(), recovery.orphans), (0, 0));
+            for k in 0..20 {
+                assert_eq!(
+                    db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                    expected(k, 120, 20)
+                );
+            }
+            db.levels()
+        })
+    });
+    assert_eq!(reopened, levels);
+}
+
+/// A live snapshot keeps the versions it can see through compaction; once it is
+/// dropped, the next round drops them.
+#[test]
+fn a_snapshot_keeps_its_versions_through_compaction() {
+    let mut sim = Sim::new(SimConfig::new(14));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..40, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let old = db.snapshot();
+            fill(&db, 40..120, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let mut kept = 0;
+            while let Some(round) = db.compact_once().await.unwrap() {
+                kept += round.dropped_versions;
+            }
+            let _ = kept;
+            for k in 0..20 {
+                assert_eq!(
+                    db.get_at(format!("k{k:03}").as_bytes(), &old)
+                        .await
+                        .unwrap(),
+                    expected(k, 40, 20),
+                    "k{k:03} at the old snapshot"
+                );
+                assert_eq!(
+                    db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                    expected(k, 120, 20),
+                    "k{k:03} now"
+                );
+            }
+            // Once the snapshot is gone, more writes and a round drop what it saw.
+            drop(old);
+            fill(&db, 120..200, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let mut dropped = 0;
+            while let Some(round) = db.compact_once().await.unwrap() {
+                dropped += round.dropped_versions;
+            }
+            assert!(dropped > 0);
+            let entries: u64 = db.levels().iter().flatten().map(|m| m.entries).sum();
+            assert!(
+                entries <= 20 + 20,
+                "one or two versions per key remain: {entries}"
+            );
+        })
+    });
+}
+
+/// A tombstone survives compaction while an older write of its key lies deeper,
+/// and goes once nothing does; the older write goes with it, never resurfacing.
+#[test]
+fn tombstones_survive_until_no_older_write_lies_below() {
+    let mut sim = Sim::new(SimConfig::new(15));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            // A tiny level 1, so every round pushes tables to the level below and
+            // older writes end up deep.
+            let mut c = config(400);
+            c.level_base_bytes = 1;
+            let (db, _) = Engine::open(env.clone(), c).await.unwrap();
+            for i in 0..60u32 {
+                db.put(
+                    Bytes::from(format!("k{:03}", i % 20)),
+                    Bytes::from(format!("v{i}")),
+                )
+                .await
+                .unwrap();
+            }
+            env.clock().sleep(Duration::from_millis(1)).await;
+            while db.compact_once().await.unwrap().is_some() {}
+            let levels = db.levels();
+            let deepest = levels.iter().rposition(|l| !l.is_empty()).unwrap();
+            assert!(deepest >= 2, "writes went deep: {levels:?}");
+            // Delete every key, flush, and compact the tombstones down one level at
+            // a time: they survive as long as the values lie deeper.
+            for k in 0..20u32 {
+                db.delete(Bytes::from(format!("k{k:03}"))).await.unwrap();
+            }
+            for i in 60..80u32 {
+                db.put(Bytes::from(format!("x{i}")), Bytes::from("filler"))
+                    .await
+                    .unwrap();
+            }
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let mut tombstones_dropped = 0;
+            let mut rounds = 0;
+            while let Some(round) = db.compact_once().await.unwrap() {
+                rounds += 1;
+                tombstones_dropped += round.dropped_tombstones;
+                for k in 0..20u32 {
+                    assert_eq!(
+                        db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                        None,
+                        "k{k:03} stays deleted after round {rounds}"
+                    );
+                }
+            }
+            assert_eq!(tombstones_dropped, 20, "every tombstone reached its values");
+            // The tables hold fillers and nothing else; some fillers may still sit
+            // in the active memtable.
+            let entries: u64 = db.levels().iter().flatten().map(|m| m.entries).sum();
+            assert!(entries <= 20, "only fillers remain: {entries}");
+        })
+    });
+}
+
+/// A CURRENT that cannot be read refuses the store; with fallback allowed, the newest
+/// older manifest whose every table is intact is used and CURRENT rewritten. With
+/// every table gone, the only intact manifest is the first, the empty one, and the
+/// log's head is then missing, which is refused in its turn (D-022).
+#[test]
+fn an_unreadable_current_refuses_the_store_or_falls_back_only_to_an_intact_manifest() {
+    let mut sim = Sim::new(SimConfig::new(16));
+    let node = sim.add_node();
+    let current = Path::new("/db/CURRENT");
+    let manifest = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..60, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let manifest = db.manifest();
+            assert!(manifest.number >= 2);
+            drop(db);
+            // Flip a byte of CURRENT.
+            let fs = env.fs();
+            let file = fs
+                .open(current, OpenOptions::new().read(true).write(true))
+                .await
+                .unwrap();
+            let mut bytes = file.read_at(0, 64).await.unwrap().to_vec();
+            bytes[3] ^= 0x10;
+            file.write_at(0, Bytes::from(bytes)).await.unwrap();
+            file.sync().await.unwrap();
+            manifest
+        })
+    });
+    let refused = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let err = Engine::open(env, config(400)).await.err().unwrap();
+            ananke_storage::OpenRefused::from_io(&err)
+        })
+    });
+    assert_eq!(
+        refused,
+        Some(ananke_storage::OpenRefused::CurrentUnreadable)
+    );
+    let recovery = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let mut allowed = config(400);
+            allowed.allow_manifest_fallback = true;
+            let (db, recovery) = Engine::open(env.clone(), allowed).await.unwrap();
+            for k in 0..20 {
+                assert_eq!(
+                    db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                    expected(k, 60, 20)
+                );
+            }
+            drop(db);
+            // CURRENT was rewritten to name the manifest used.
+            let bytes = env
+                .fs()
+                .open(current, OpenOptions::new().read(true))
+                .await
+                .unwrap()
+                .read_at(0, 64)
+                .await
+                .unwrap();
+            assert_eq!(
+                ananke_storage::manifest::parse_current(&bytes),
+                Some(recovery.manifest)
+            );
+            recovery
+        })
+    });
+    assert_eq!(recovery.fallback_from, Some(0));
+    assert_eq!(
+        recovery.manifest, manifest.number,
+        "the newest manifest was intact"
+    );
+    assert!(recovery.dropped.is_empty());
+    // Now every table is gone. Fallback passes over every manifest that lists one
+    // and lands on the first, which lists none and is intact. The log still holds
+    // every write, since its one segment was never deleted, so the store opens on
+    // the true state: everything replayed, nothing missing.
+    let recovered = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let fs = env.fs();
+            for name in fs.read_dir(Path::new("/db")).await.unwrap() {
+                if name.extension().is_some_and(|e| e == "sst") {
+                    fs.remove_file(&Path::new("/db").join(name)).await.unwrap();
+                }
+            }
+            let file = fs
+                .open(current, OpenOptions::new().read(true).write(true))
+                .await
+                .unwrap();
+            let mut bytes = file.read_at(0, 64).await.unwrap().to_vec();
+            bytes[3] ^= 0x10;
+            file.write_at(0, Bytes::from(bytes)).await.unwrap();
+            file.sync().await.unwrap();
+            fs.sync_dir(Path::new("/db")).await.unwrap();
+            let mut allowed = config(400);
+            allowed.allow_manifest_fallback = true;
+            let (db, recovery) = Engine::open(env, allowed).await.unwrap();
+            for k in 0..20 {
+                assert_eq!(
+                    db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                    expected(k, 60, 20),
+                    "k{k:03}"
+                );
+            }
+            recovery
+        })
+    });
+    assert_eq!((recovered.manifest, recovered.fallback_from), (1, Some(0)));
+    assert_eq!(
+        (recovered.ssts, recovered.flushed_seq, recovered.replayed),
+        (0, 0, 60)
+    );
+    assert!(
+        recovered
+            .rejected
+            .iter()
+            .all(|(_, why)| matches!(why, ananke_storage::Rejected::TableMissing(_))),
+        "{:?}",
+        recovered.rejected
+    );
+    assert!(recovered.wal.head_gap.is_none());
+}
+
+/// The first manifest lists no table and is a valid fallback: with the writes still
+/// in the log and CURRENT damaged, the store opens on it and replays every write.
+#[test]
+fn a_fallback_onto_the_first_manifest_replays_the_log() {
+    let mut sim = Sim::new(SimConfig::new(20));
+    let node = sim.add_node();
+    let current = Path::new("/db/CURRENT");
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            // A memtable nothing fills, so no flush and every write stays in the log.
+            let (db, _) = Engine::open(env.clone(), config(1 << 20)).await.unwrap();
+            fill(&db, 0..60, 20).await;
+            assert_eq!(db.manifest().number, 1);
+            drop(db);
+            let fs = env.fs();
+            let file = fs
+                .open(current, OpenOptions::new().read(true).write(true))
+                .await
+                .unwrap();
+            let mut bytes = file.read_at(0, 64).await.unwrap().to_vec();
+            bytes[3] ^= 0x10;
+            file.write_at(0, Bytes::from(bytes)).await.unwrap();
+            file.sync().await.unwrap();
+        })
+    });
+    let recovery = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let err = Engine::open(env.clone(), config(1 << 20))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                ananke_storage::OpenRefused::from_io(&err),
+                Some(ananke_storage::OpenRefused::CurrentUnreadable)
+            );
+            let mut allowed = config(1 << 20);
+            allowed.allow_manifest_fallback = true;
+            let (db, recovery) = Engine::open(env, allowed).await.unwrap();
+            for k in 0..20 {
+                assert_eq!(
+                    db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                    expected(k, 60, 20),
+                    "k{k:03}"
+                );
+            }
+            recovery
+        })
+    });
+    assert_eq!((recovery.manifest, recovery.fallback_from), (1, Some(0)));
+    assert_eq!(
+        (recovery.ssts, recovery.flushed_seq, recovery.replayed),
+        (0, 0, 60)
+    );
+    assert!(recovery.wal.head_gap.is_none());
+}
+
+/// Files a crash left behind are removed at open: a table no manifest lists, a
+/// manifest never switched to, a CURRENT.tmp.
+#[test]
+fn orphans_are_removed_at_open() {
+    let mut sim = Sim::new(SimConfig::new(10));
+    let node = sim.add_node();
+    let recovery = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            // A store exists: its first open wrote the empty manifest and CURRENT.
+            let (db, _) = Engine::open(env.clone(), config(1 << 20)).await.unwrap();
+            drop(db);
+            let fs = env.fs();
+            for name in ["000007.sst", "MANIFEST-000009", "CURRENT.tmp"] {
+                let file = fs
+                    .open(
+                        &Path::new("/db").join(name),
+                        OpenOptions::new().write(true).create_new(true),
+                    )
+                    .await
+                    .unwrap();
+                file.write_at(0, b("junk")).await.unwrap();
+                file.sync().await.unwrap();
+            }
+            fs.sync_dir(Path::new("/db")).await.unwrap();
+            let (db, recovery) = Engine::open(env.clone(), config(1 << 20)).await.unwrap();
+            db.put(b("a"), b("1")).await.unwrap();
+            let mut names = fs.read_dir(Path::new("/db")).await.unwrap();
+            names.sort();
+            (recovery, names)
+        })
+    });
+    let (recovery, names) = recovery;
+    assert_eq!(
+        (recovery.manifest, recovery.orphans, recovery.ssts),
+        (1, 3, 0)
+    );
+    let listed: Vec<String> = names.iter().map(|n| n.display().to_string()).collect();
+    assert_eq!(
+        listed,
+        vec!["000001.wal", "000002.wal", "CURRENT", "MANIFEST-000001"]
+    );
+}
+
+/// A batch is one log record: its writes become visible together under one number,
+/// a later write to a key in it replaces an earlier one, and a reopen replays it
+/// whole. Files without a CURRENT are a store past recognition, refused.
+#[test]
+fn a_batch_is_applied_and_replayed_as_one() {
+    let mut sim = Sim::new(SimConfig::new(17));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(1 << 20)).await.unwrap();
+            db.put(b("a"), b("old")).await.unwrap();
+            let before = db.snapshot();
+            let mut batch = ananke_storage::WriteBatch::new();
+            batch
+                .put(b("a"), b("first"))
+                .put(b("b"), b("2"))
+                .delete(b("c"))
+                .put(b("a"), b("last"));
+            assert_eq!(batch.len(), 4);
+            let seq = db.write(batch, true).await.unwrap();
+            assert_eq!(seq, 2);
+            assert_eq!(db.snapshot().version(), 2);
+            assert_eq!(db.get(b"a").await.unwrap(), Some(b("last")));
+            assert_eq!(db.get(b"b").await.unwrap(), Some(b("2")));
+            assert_eq!(db.get_at(b"a", &before).await.unwrap(), Some(b("old")));
+            assert_eq!(db.get_at(b"b", &before).await.unwrap(), None);
+            // An empty batch takes a number and changes nothing.
+            assert_eq!(
+                db.write(ananke_storage::WriteBatch::new(), true)
+                    .await
+                    .unwrap(),
+                3
+            );
+        })
+    });
+    let recovery = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, recovery) = Engine::open(env, config(1 << 20)).await.unwrap();
+            assert_eq!(db.get(b"a").await.unwrap(), Some(b("last")));
+            assert_eq!(db.get(b"b").await.unwrap(), Some(b("2")));
+            assert_eq!(db.get(b"c").await.unwrap(), None);
+            recovery
+        })
+    });
+    assert_eq!(recovery.replayed, 3);
+    // Round trips of the record encoding, batches of one included.
+    let ops = vec![
+        (b("k"), Value::Live(b("v"))),
+        (b(""), Value::Tombstone),
+        (b("k"), Value::Live(Bytes::from(vec![7u8; 5000]))),
+    ];
+    assert_eq!(
+        engine::decode_record(engine::encode_batch(&ops)).unwrap(),
+        ops
+    );
+    assert_eq!(
+        engine::decode_record(engine::encode_batch(&ops[..1])).unwrap(),
+        ops[..1]
+    );
+    assert_eq!(
+        engine::decode_record(engine::encode_batch(&[])).unwrap(),
+        vec![]
+    );
+    let mut torn = engine::encode_batch(&ops).to_vec();
+    torn.truncate(torn.len() - 1);
+    assert!(engine::decode_record(Bytes::from(torn)).is_err());
+}
+
+/// A write without sync is acknowledged once written and visible at once; the next
+/// synced write makes it durable, and so does closing the engine.
+#[test]
+fn an_unsynced_write_is_durable_once_a_later_sync_or_the_close_covers_it() {
+    let mut sim = Sim::new(SimConfig::new(18));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(1 << 20)).await.unwrap();
+            let mut batch = ananke_storage::WriteBatch::new();
+            batch.put(b("a"), b("1"));
+            let seq = db.write(batch, false).await.unwrap();
+            assert_eq!(seq, 1);
+            assert_eq!(db.get(b"a").await.unwrap(), Some(b("1")), "visible at once");
+            db.put(b("b"), b("2")).await.unwrap();
+            let mut batch = ananke_storage::WriteBatch::new();
+            batch.put(b("c"), b("3"));
+            db.write(batch, false).await.unwrap();
+            drop(db);
+            env.clock().sleep(Duration::from_millis(1)).await;
+        })
+    });
+    // No sync was forced for record 1; the put's sync covered it, and the close's
+    // covered record 3.
+    let synced: Vec<u64> = sim
+        .trace()
+        .iter()
+        .filter_map(|r| match r.event {
+            TraceEvent::WalSynced { up_to, .. } => Some(up_to),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(synced, vec![2, 3], "one sync for the put, one at the close");
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, recovery) = Engine::open(env, config(1 << 20)).await.unwrap();
+            assert_eq!(recovery.replayed, 3);
+            assert_eq!(db.get(b"c").await.unwrap(), Some(b("3")));
+        })
+    });
+}
+
+/// A checkpoint is a store of its own at the version it was taken: a fresh open on
+/// its directory sees exactly what a snapshot at that version sees, whatever was
+/// written since, and one without its CURRENT is refused.
+#[test]
+fn a_checkpoint_opens_fresh_at_its_version() {
+    let mut sim = Sim::new(SimConfig::new(19));
+    let node = sim.add_node();
+    let (version, expected) = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let mut c = config(400);
+            c.background_compaction = true;
+            let (db, _) = Engine::open(env.clone(), c).await.unwrap();
+            fill(&db, 0..90, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let info = db.checkpoint(Path::new("/ckpt/one")).await.unwrap();
+            assert_eq!(info.version, 90);
+            assert!(info.tables >= 2, "{info:?}");
+            let expected: Vec<Option<Bytes>> = (0..20).map(|k| expected(k, 90, 20)).collect();
+            // Writes after the checkpoint do not reach it.
+            fill(&db, 90..130, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            // The directory must be empty.
+            assert_eq!(
+                db.checkpoint(Path::new("/ckpt/one"))
+                    .await
+                    .err()
+                    .map(|e| e.kind()),
+                Some(std::io::ErrorKind::AlreadyExists)
+            );
+            (info.version, expected)
+        })
+    });
+    let recovery = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let mut c = config(400);
+            c.dir = "/ckpt/one".into();
+            let (db, recovery) = Engine::open(env.clone(), c).await.unwrap();
+            for (k, want) in expected.iter().enumerate() {
+                assert_eq!(
+                    db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                    *want,
+                    "k{k:03} in the checkpoint"
+                );
+            }
+            assert_eq!(db.snapshot().version(), version);
+            // A write to the checkpoint continues its numbering.
+            assert_eq!(db.put(b("k000"), b("x")).await.unwrap(), version + 1);
+            drop(db);
+            // Without its CURRENT the checkpoint is refused, never opened empty.
+            let fs = env.fs();
+            fs.remove_file(Path::new("/ckpt/one/CURRENT"))
+                .await
+                .unwrap();
+            fs.sync_dir(Path::new("/ckpt/one")).await.unwrap();
+            let mut c = config(400);
+            c.dir = "/ckpt/one".into();
+            let err = Engine::open(env, c).await.err().unwrap();
+            assert_eq!(
+                ananke_storage::OpenRefused::from_io(&err),
+                Some(ananke_storage::OpenRefused::CurrentMissing)
+            );
+            recovery
+        })
+    });
+    assert_eq!((recovery.manifest, recovery.flushed_seq), (1, version));
+    assert_eq!(
+        (recovery.dropped.len(), recovery.orphans, recovery.replayed),
+        (0, 0, 0)
+    );
+}
+
+/// A quiesced engine does no work (D-044). An open whose recovery lost
+/// writes in the middle of the state — here a table the manifest lists that
+/// cannot be read, with records past it in the log — starts quiesced when the
+/// caller asked for it: the flusher is never spawned, so the memtable the
+/// recovery replayed is never written into a table, no manifest is written and
+/// no log segment is deleted, and the next open sees the same loss. With the
+/// flag off, the engine as built, the flush happens within milliseconds: the
+/// manifest is rewritten without the dropped table and the segments that held
+/// its records are deleted, after which the store is self-consistent and the
+/// next open reports no loss at all. That laundering is what let a refused
+/// server come back clean at its next start (the thousand-seed premerge, seed
+/// 687).
+#[test]
+fn an_engine_whose_recovery_lost_writes_starts_quiesced_and_launders_nothing() {
+    let mut sim = Sim::new(SimConfig::new(44));
+    let node = sim.add_node();
+    // A store with tables and a tail of records in the log past them, then one
+    // table damaged so recovery must drop it.
+    on_node_for(&mut sim, node, Duration::from_millis(50), |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..60, 20).await;
+            env.clock().sleep(Duration::from_millis(5)).await;
+            assert!(!db.manifest().ssts.is_empty(), "a table was flushed");
+            drop(db);
+            env.clock().sleep(Duration::from_millis(5)).await;
+            let fs = env.fs();
+            let table = fs
+                .read_dir(Path::new("/db"))
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|n| n.extension().is_some_and(|e| e == "sst"))
+                .expect("a table on disk");
+            let path = Path::new("/db").join(table);
+            let file = fs
+                .open(&path, OpenOptions::new().read(true).write(true))
+                .await
+                .unwrap();
+            let mut bytes = file.read_at(0, 64).await.unwrap().to_vec();
+            bytes[20] ^= 0x40;
+            file.write_at(0, Bytes::from(bytes)).await.unwrap();
+            file.sync().await.unwrap();
+        })
+    });
+    // Quiesced: the loss is reported, nothing is written over it, and the open
+    // after it sees the very same loss.
+    let from = sim.trace().len();
+    let (lost, quiesced) = on_node_for(&mut sim, node, Duration::from_millis(100), |env| {
+        Box::pin(async move {
+            let mut quiet = config(100);
+            quiet.quiesce_on_loss = true;
+            let (db, recovery) = Engine::open(env.clone(), quiet).await.unwrap();
+            assert!(!recovery.dropped.is_empty(), "a table was dropped");
+            assert!(recovery.replayed > 0, "records past the tables in the log");
+            env.clock().sleep(Duration::from_millis(50)).await;
+            (recovery.lost_writes(), db.quiesced())
+        })
+    });
+    assert!(lost, "the recovery lost writes");
+    assert!(quiesced, "the engine started quiesced");
+    let wrote = |from: usize, sim: &Sim| {
+        sim.trace()[from..]
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.event,
+                    TraceEvent::SstWritten { .. }
+                        | TraceEvent::ManifestWritten { .. }
+                        | TraceEvent::CurrentSwitched { .. }
+                        | TraceEvent::WalSegmentDeleted { .. }
+                )
+            })
+            .count()
+    };
+    assert_eq!(
+        wrote(from, &sim),
+        0,
+        "a quiesced engine wrote no table, no manifest and deleted no segment"
+    );
+    assert!(
+        sim.trace()[from..]
+            .iter()
+            .any(|r| matches!(r.event, TraceEvent::EngineQuiesced { .. })),
+        "the quiesce is in the trace"
+    );
+    let still_lost = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let mut quiet = config(100);
+            quiet.quiesce_on_loss = true;
+            let (_db, recovery) = Engine::open(env, quiet).await.unwrap();
+            recovery.lost_writes()
+        })
+    });
+    assert!(still_lost, "the loss is still there for the next open");
+    // As built: the flush of the replayed memtable rewrites the manifest without
+    // the dropped table and deletes the segments that held its records, and the
+    // next open reports a whole store.
+    let from = sim.trace().len();
+    on_node_for(&mut sim, node, Duration::from_millis(100), |env| {
+        Box::pin(async move {
+            let (db, recovery) = Engine::open(env.clone(), config(100)).await.unwrap();
+            assert!(recovery.lost_writes(), "the same loss, unquiesced");
+            assert!(!db.quiesced());
+            env.clock().sleep(Duration::from_millis(50)).await;
+        })
+    });
+    assert!(
+        wrote(from, &sim) > 0,
+        "the engine as built wrote over the loss"
+    );
+    let laundered = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (_db, recovery) = Engine::open(env, config(100)).await.unwrap();
+            recovery.lost_writes()
+        })
+    });
+    assert!(
+        !laundered,
+        "the store as built opens clean, the loss laundered away"
+    );
+}
+
+/// The live install (D-054, SHARD.md §11 storage 5): a checkpoint of a span holds
+/// the newest live write of each of its keys at its version and nothing outside
+/// it; installed over the span while the engine runs, it replaces the span's keys
+/// and leaves every other key as it was, with one manifest switch, and a write to
+/// the span after the install is read over it. A reopen sees the same.
+// PROPOSED(D-054): the live install of a span, in one manifest switch.
+#[test]
+fn a_span_checkpoint_installs_over_its_span_in_one_switch() {
+    let mut sim = Sim::new(SimConfig::new(23));
+    let node = sim.add_node();
+    let expected = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let mut c = config(400);
+            c.background_compaction = true;
+            let (db, _) = Engine::open(env.clone(), c).await.unwrap();
+            fill(&db, 0..90, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let span = b("k005")..b("k012");
+            let info = db
+                .checkpoint_span(&span.start[..]..&span.end[..], Path::new("/stage/one"))
+                .await
+                .unwrap();
+            assert_eq!(info.version, 90);
+            // What the span held at the checkpoint, and the state after writes
+            // that follow it.
+            let at_checkpoint: Vec<Option<Bytes>> = (0..20).map(|k| expected(k, 90, 20)).collect();
+            fill(&db, 90..150, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let source = db.open_span_source(Path::new("/stage/one")).await.unwrap();
+            let live_in_span = (5..12).filter(|&k| at_checkpoint[k].is_some()).count();
+            let (first, last) = source.key_range().expect("the span held keys");
+            assert!(
+                first >= span.start && last < span.end,
+                "{first:?}..{last:?}"
+            );
+            let install = db.install_span(span.clone(), source);
+            assert_eq!(install.seq(), Some(151), "numbered above every write taken");
+            let done = install.await.unwrap();
+            assert_eq!(done.seq, 151);
+            assert_eq!(done.keys, live_in_span as u64);
+            let mut want: Vec<Option<Bytes>> = (0..20).map(|k| expected(k, 150, 20)).collect();
+            want[5..12].clone_from_slice(&at_checkpoint[5..12]);
+            for (k, w) in want.iter().enumerate() {
+                assert_eq!(
+                    db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                    *w,
+                    "k{k:03} after the install"
+                );
+            }
+            // A write to the span after the install is read over it.
+            let seq = db.put(b("k007"), b("after")).await.unwrap();
+            assert!(seq > done.seq);
+            want[7] = Some(b("after"));
+            assert_eq!(db.get(b"k007").await.unwrap(), Some(b("after")));
+            want
+        })
+    });
+    let trace = sim.trace();
+    let installed = trace
+        .iter()
+        .position(|r| matches!(r.event, TraceEvent::SpanInstalled { .. }))
+        .expect("the install is traced");
+    let manifest = match &trace[installed].event {
+        TraceEvent::SpanInstalled { manifest, seq, .. } => {
+            assert_eq!(*seq, 151);
+            *manifest
+        }
+        _ => unreachable!(),
+    };
+    // One switch after the replacement is written, and it is to the manifest the
+    // install named.
+    let switches: Vec<u64> = trace[installed..]
+        .iter()
+        .take_while(|r| {
+            !matches!(
+                r.event,
+                TraceEvent::WalSegmentOpened { .. } | TraceEvent::MemtableRotated { .. }
+            )
+        })
+        .filter_map(|r| match r.event {
+            TraceEvent::CurrentSwitched { manifest } => Some(manifest),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(switches.first(), Some(&manifest), "{switches:?}");
+    let reopened = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(400)).await.unwrap();
+            let mut got = Vec::new();
+            for k in 0..20 {
+                got.push(db.get(format!("k{k:03}").as_bytes()).await.unwrap());
+            }
+            got
+        })
+    });
+    assert_eq!(reopened, expected, "a reopen sees the install");
+}
+
+/// A table an install writes again without the span's keys gets a new, higher
+/// file number while keeping its writes' sequence numbers. Level 0 is read newest
+/// sequence number first, so an older write of a key outside the span, in the
+/// rewritten table, never hides a newer one in a table flushed after it but
+/// numbered below the rewrite (D-054). Read newest file number first, `j` would
+/// come back as its old value.
+// PROPOSED(D-054): level 0 is read newest sequence number first.
+#[test]
+fn a_rewritten_level_0_table_does_not_hide_a_newer_write() {
+    let mut sim = Sim::new(SimConfig::new(29));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(100)).await.unwrap();
+            let pad = |s: &str| Bytes::from(format!("{s:<40}"));
+            // Table one: j and k. Table two, flushed after it: a newer j.
+            db.put(b("j"), pad("old")).await.unwrap();
+            db.put(b("k"), pad("k")).await.unwrap();
+            env.clock().sleep(Duration::from_millis(1)).await;
+            db.put(b("j"), pad("new")).await.unwrap();
+            db.put(b("x"), pad("x")).await.unwrap();
+            env.clock().sleep(Duration::from_millis(1)).await;
+            assert_eq!(db.levels()[0].len(), 2, "{:?}", db.levels());
+            // Take k out: table one is written again, holding only the old j.
+            let done = db
+                .install_span(b("k")..b("l"), ananke_storage::SpanSource::empty())
+                .await
+                .unwrap();
+            assert_eq!((done.removed, done.rewritten, done.added), (1, 1, 0));
+            let level_0 = db.levels()[0].clone();
+            assert_eq!(level_0.len(), 2);
+            assert!(
+                level_0[1].max_seq < level_0[0].max_seq,
+                "the rewrite is numbered after the newer table: {level_0:?}"
+            );
+            assert_eq!(db.get(b"k").await.unwrap(), None);
+            assert_eq!(db.get(b"j").await.unwrap(), Some(pad("new")));
+        })
+    });
+}
+
+/// An install is refused, and the store left as it was, for a span with no key,
+/// a source holding a key outside the span, a source that is not a whole store,
+/// and while another install has not switched (D-054).
+// PROPOSED(D-054): the live install of a span, in one manifest switch.
+#[test]
+fn an_install_is_refused_when_it_cannot_be_made() {
+    use ananke_storage::{InstallRefused, SpanSource};
+    let mut sim = Sim::new(SimConfig::new(31));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..40, 20).await;
+            let refusal = |e: std::io::Error| InstallRefused::from_io(&e);
+            let empty = db.install_span(b("k")..b("k"), SpanSource::empty());
+            assert_eq!(empty.seq(), None);
+            assert_eq!(
+                empty.await.err().and_then(refusal),
+                Some(InstallRefused::EmptySpan)
+            );
+            db.checkpoint_span(b"k000"..b"k010", Path::new("/stage/wide"))
+                .await
+                .unwrap();
+            let source = db.open_span_source(Path::new("/stage/wide")).await.unwrap();
+            let outside = db.install_span(b("k002")..b("k005"), source);
+            assert_eq!(outside.seq(), None);
+            assert!(matches!(
+                outside.await.err().and_then(refusal),
+                Some(InstallRefused::OutsideSpan { .. })
+            ));
+            let missing = db.open_span_source(Path::new("/stage/none")).await;
+            assert!(matches!(
+                missing.err().and_then(refusal),
+                Some(InstallRefused::SourceDamaged(_))
+            ));
+            let first = db.install_span(b("k000")..b("k001"), SpanSource::empty());
+            assert!(first.seq().is_some());
+            let second = db.install_span(b("k002")..b("k003"), SpanSource::empty());
+            assert_eq!(second.seq(), None);
+            assert_eq!(
+                second.await.err().and_then(refusal),
+                Some(InstallRefused::InProgress)
+            );
+            first.await.unwrap();
+            assert_eq!(db.get(b"k000").await.unwrap(), None);
+            assert_eq!(db.get(b"k002").await.unwrap(), expected(2, 40, 20));
+            db.quiesce();
+            let quiesced = db.install_span(b("k002")..b("k003"), SpanSource::empty());
+            assert_eq!(
+                quiesced.await.err().and_then(refusal),
+                Some(InstallRefused::Quiesced)
+            );
+        })
+    });
+}
+
+/// The bounded, ordered seek (D-055, SHARD.md §11 storage 2): the first `limit`
+/// present keys at or after a start and below an end, at a snapshot, in key order.
+/// A deleted key is passed over and does not count; a write after the snapshot is
+/// not seen; a limit of one is the first key at or after the start.
+// PROPOSED(D-055): the bounded, ordered seek.
+#[test]
+fn a_bounded_seek_returns_the_first_live_keys_from_its_start() {
+    let mut sim = Sim::new(SimConfig::new(37));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..120, 20).await;
+            // Some keys deleted outright, in the memtable over older tables.
+            for k in [4, 5, 6, 9] {
+                db.delete(Bytes::from(format!("k{k:03}"))).await.unwrap();
+            }
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let snapshot = db.snapshot();
+            let live = |from: u32| -> Vec<Bytes> {
+                (from..20)
+                    .filter(|k| ![4, 5, 6, 9].contains(k) && expected(*k, 120, 20).is_some())
+                    .map(|k| Bytes::from(format!("k{k:03}")))
+                    .collect()
+            };
+            let got = db
+                .seek(b"k003"..b"k020", 3, &snapshot)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>();
+            assert_eq!(got, live(3).into_iter().take(3).collect::<Vec<_>>());
+            assert!(!got.contains(&b("k004")), "a deleted key does not count");
+            let first = db.seek(b"k0045"..b"k020", 1, &snapshot).await.unwrap();
+            assert_eq!(
+                first.first().map(|(k, _)| k.clone()),
+                live(5).first().cloned()
+            );
+            assert!(
+                db.seek(b"k000"..b"k020", 0, &snapshot)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            // Past the range's end nothing, and a write after the snapshot unseen.
+            db.put(b("k0035"), b("later")).await.unwrap();
+            let bounded = db.seek(b"k003"..b"k004", 5, &snapshot).await.unwrap();
+            assert!(bounded.iter().all(|(k, _)| k == "k003"), "{bounded:?}");
+            let fresh = db.snapshot();
+            let seen = db.seek(b"k0031"..b"k020", 1, &fresh).await.unwrap();
+            assert_eq!(seen.first().map(|(k, _)| k.clone()), Some(b("k0035")));
+        })
+    });
+}
+
+/// The range delete (D-055, SHARD.md §11 storage 3): an install of nothing over the
+/// span, so its keys go with one manifest switch and no tombstone is written, every
+/// key outside it stays, a write to the span after the delete survives it, and a
+/// reopen sees the same.
+// PROPOSED(D-055): the range delete, an install of nothing.
+#[test]
+fn a_range_delete_takes_a_span_out_in_one_switch() {
+    let mut sim = Sim::new(SimConfig::new(41));
+    let node = sim.add_node();
+    let want = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..150, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let entries_before: u64 = db.levels().iter().flatten().map(|t| t.entries).sum();
+            let removal = db.delete_range(b("k005")..b("k015"));
+            let seq = removal.seq().expect("numbered");
+            let done = removal.await.unwrap();
+            assert_eq!((done.seq, done.added, done.keys), (seq, 0, 0));
+            let entries_after: u64 = db.levels().iter().flatten().map(|t| t.entries).sum();
+            assert!(
+                entries_after < entries_before,
+                "the span's writes left the tables and nothing took their place: {entries_before} then {entries_after}"
+            );
+            db.put(b("k007"), b("after")).await.unwrap();
+            let mut want = Vec::new();
+            for k in 0..20u32 {
+                let got = db.get(format!("k{k:03}").as_bytes()).await.unwrap();
+                let expect = if (5..15).contains(&k) {
+                    (k == 7).then(|| b("after"))
+                } else {
+                    expected(k, 150, 20)
+                };
+                assert_eq!(got, expect, "k{k:03}");
+                want.push(expect);
+            }
+            want
+        })
+    });
+    let reopened = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(400)).await.unwrap();
+            let mut got = Vec::new();
+            for k in 0..20 {
+                got.push(db.get(format!("k{k:03}").as_bytes()).await.unwrap());
+            }
+            got
+        })
+    });
+    assert_eq!(reopened, want);
+    let switches_after_delete = sim
+        .trace()
+        .iter()
+        .skip_while(|r| !matches!(r.event, TraceEvent::SpanInstalled { .. }))
+        .take_while(|r| {
+            !matches!(
+                r.event,
+                TraceEvent::MemtableRotated { .. } | TraceEvent::NodeCrashed { .. }
+            )
+        })
+        .filter(|r| matches!(r.event, TraceEvent::CurrentSwitched { .. }))
+        .count();
+    assert!(switches_after_delete >= 1);
+}
+
+/// A source from a store further along than the live engine, as a range's snapshot
+/// from a leader is (D-054): its writes are numbered above every number the live
+/// engine has given. Installed, every table the install adds carries the install's
+/// own number and no other, and a local write after the install reads over the
+/// installed value. The engine that keeps the source's numbers
+/// (`Variant::InstallKeepsSourceNumbers`) hides that later write behind the
+/// installed one, which is the mechanism its crash test catches.
+// PROPOSED(D-054): the installed sequence numbers are the install's.
+#[test]
+fn an_install_from_a_store_further_along_carries_the_install_s_number() {
+    for variant in [Variant::Correct, Variant::InstallKeepsSourceNumbers] {
+        let mut sim = Sim::new(SimConfig::new(43));
+        let node = sim.add_node();
+        on_node(&mut sim, node, move |env| {
+            Box::pin(async move {
+                let mut live_config = config(400);
+                live_config.dir = "/live".into();
+                live_config.variant = variant;
+                let (live, _) = Engine::open(env.clone(), live_config).await.unwrap();
+                fill(&live, 0..40, 20).await;
+                let mut donor_config = config(400);
+                donor_config.dir = "/donor".into();
+                let (donor, _) = Engine::open(env.clone(), donor_config).await.unwrap();
+                for _ in 0..300 {
+                    drop(donor.write(ananke_storage::WriteBatch::new(), false));
+                }
+                let mut batch = ananke_storage::WriteBatch::new();
+                for k in 5..9 {
+                    batch.put(
+                        Bytes::from(format!("k{k:03}")),
+                        Bytes::from(format!("donor-{k}")),
+                    );
+                }
+                let donor_seq = donor.write(batch, true).await.unwrap();
+                assert!(donor_seq > 300);
+                donor
+                    .checkpoint_span(b"k005"..b"k009", Path::new("/stage/donor"))
+                    .await
+                    .unwrap();
+                let source = live
+                    .open_span_source(Path::new("/stage/donor"))
+                    .await
+                    .unwrap();
+                let done = live
+                    .install_span(b("k005")..b("k009"), source)
+                    .await
+                    .unwrap();
+                assert!(done.seq < donor_seq, "the live engine is behind the donor");
+                let installed: Vec<(u64, u64)> = live.levels()[0]
+                    .iter()
+                    .filter(|t| t.first_key >= b("k005") && t.last_key < b("k009"))
+                    .map(|t| (t.first_seq, t.max_seq))
+                    .collect();
+                assert_eq!(installed.len(), done.added, "{installed:?}");
+                // A local write to the span, flushed into a table of its own, and
+                // then the live engine taken past the donor's numbers.
+                let local = live.put(b("k006"), b("local")).await.unwrap();
+                assert!(local > done.seq && local < donor_seq);
+                for i in 0..20 {
+                    live.put(Bytes::from(format!("z{i:02}")), Bytes::from(vec![b'x'; 40]))
+                        .await
+                        .unwrap();
+                }
+                env.clock().sleep(Duration::from_millis(1)).await;
+                for _ in 0..donor_seq {
+                    drop(live.write(ananke_storage::WriteBatch::new(), false));
+                }
+                live.put(b("zz"), b("past")).await.unwrap();
+                assert!(live.snapshot().version() > donor_seq);
+                let read = live.get(b"k006").await.unwrap();
+                if variant == Variant::Correct {
+                    assert!(
+                        installed.iter().all(|&s| s == (done.seq, done.seq)),
+                        "every installed table carries the install's number {}: {installed:?}",
+                        done.seq
+                    );
+                    assert_eq!(
+                        read,
+                        Some(b("local")),
+                        "the local write reads over the install"
+                    );
+                } else {
+                    assert!(
+                        installed.iter().all(|&s| s == (donor_seq, donor_seq)),
+                        "the variant keeps the donor's number {donor_seq}: {installed:?}"
+                    );
+                    assert_eq!(
+                        read,
+                        Some(b("donor-6")),
+                        "the variant hides the later local write behind the installed value"
+                    );
+                }
+            })
+        });
+    }
+}
+
+/// An install and a range delete whose futures are dropped the moment they are
+/// numbered still run to their switches, in the task the engine spawned for each
+/// (D-054): the install is in force, a later install is not refused as in
+/// progress, and a later write is flushed as usual, with the flusher never failing.
+// PROPOSED(D-054): the install runs in a task of its own.
+#[test]
+fn a_dropped_install_or_range_delete_still_runs_to_its_switch() {
+    use ananke_storage::SpanSource;
+    let mut sim = Sim::new(SimConfig::new(47));
+    let node = sim.add_node();
+    let (install_seq, delete_seq) = on_node_for(&mut sim, node, Duration::from_millis(50), |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..90, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            db.checkpoint_span(b"k005"..b"k012", Path::new("/stage/one"))
+                .await
+                .unwrap();
+            fill(&db, 90..150, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let source = db.open_span_source(Path::new("/stage/one")).await.unwrap();
+            let install = db.install_span(b("k005")..b("k012"), source);
+            let install_seq = install.seq().expect("numbered");
+            drop(install);
+            env.clock().sleep(Duration::from_millis(5)).await;
+            for k in 0..20u32 {
+                let want = if (5..12).contains(&k) {
+                    expected(k, 90, 20)
+                } else {
+                    expected(k, 150, 20)
+                };
+                assert_eq!(
+                    db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                    want,
+                    "k{k:03} after the dropped install"
+                );
+            }
+            let installed: Vec<(u64, u64)> = db.levels()[0]
+                .iter()
+                .filter(|t| t.first_key >= b("k005") && t.last_key < b("k012"))
+                .map(|t| (t.first_seq, t.max_seq))
+                .collect();
+            assert!(
+                !installed.is_empty() && installed.iter().all(|&s| s == (install_seq, install_seq)),
+                "the installed tables are in service at the install's number: {installed:?}"
+            );
+
+            let removal = db.delete_range(b("k013")..b("k016"));
+            let delete_seq = removal
+                .seq()
+                .expect("not refused as in progress: the dropped install finished");
+            drop(removal);
+            env.clock().sleep(Duration::from_millis(5)).await;
+            for k in 13..16 {
+                assert_eq!(db.get(format!("k{k:03}").as_bytes()).await.unwrap(), None);
+            }
+            // A third, awaited, is not refused either.
+            db.install_span(b("k017")..b("k018"), SpanSource::empty())
+                .await
+                .unwrap();
+
+            // A later write, and enough after it to fill the memtable: flushed.
+            let later = db.put(b("k007"), b("after")).await.unwrap();
+            for i in 0..20 {
+                db.put(Bytes::from(format!("z{i:02}")), Bytes::from(vec![b'x'; 40]))
+                    .await
+                    .unwrap();
+            }
+            env.clock().sleep(Duration::from_millis(5)).await;
+            assert!(
+                db.manifest().flushed_seq >= later,
+                "the write after the installs was flushed: {} < {later}",
+                db.manifest().flushed_seq
+            );
+            assert_eq!(db.get(b"k007").await.unwrap(), Some(b("after")));
+            (install_seq, delete_seq)
+        })
+    });
+    let trace = sim.trace();
+    let installed: Vec<u64> = trace
+        .iter()
+        .filter_map(|r| match r.event {
+            TraceEvent::SpanInstalled { seq, .. } => Some(seq),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        installed.contains(&install_seq) && installed.contains(&delete_seq),
+        "{installed:?}"
+    );
+    assert!(
+        !trace
+            .iter()
+            .any(|r| matches!(r.event, TraceEvent::FlusherFailed { .. })),
+        "the flusher never failed"
+    );
+}
+
+/// An install whose switch of `CURRENT` fails after its manifest is written leaves
+/// a manifest file under the next number and does not know whether `CURRENT` names
+/// it (D-054). The engine quiesces, traced, so no flush writes under that number;
+/// writes are still taken, and nothing fails later. The install is a range delete with an
+/// event of its caller's (D-167). It is not traced, since nobody knows whether the span is
+/// gone, and neither is that of the delete that is refused after it.
+// PROPOSED(D-054): an error writing or switching to the install's manifest
+// quiesces the engine.
+#[test]
+fn an_install_whose_switch_fails_quiesces_the_engine() {
+    use ananke_storage::{InstallRefused, SpanSource};
+    let mut sim = Sim::new(SimConfig::new(53));
+    let node = sim.add_node();
+    on_node_for(&mut sim, node, Duration::from_millis(50), |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..90, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            // An install first, so every memtable is flushed and the next install
+            // writes no manifest before its own.
+            db.install_span(b("k000")..b("k001"), SpanSource::empty())
+                .await
+                .unwrap();
+            let before = db.manifest().number;
+            // CURRENT.tmp as a directory: the switch's open of it fails.
+            env.fs()
+                .create_dir_all(Path::new("/db/CURRENT.tmp"))
+                .await
+                .unwrap();
+            let failed = db
+                .delete_ranges_traced(vec![b("k005")..b("k009")], gone(5))
+                .await;
+            assert!(failed.is_err(), "{failed:?}");
+            assert!(db.quiesced(), "the engine quiesced");
+            assert_eq!(db.manifest().number, before, "nothing switched in memory");
+            let manifests: Vec<u64> = env
+                .fs()
+                .read_dir(Path::new("/db"))
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|n| ananke_storage::manifest::manifest_of(n))
+                .collect();
+            assert!(
+                manifests.contains(&(before + 1)),
+                "the install's manifest file holds the next number: {manifests:?}"
+            );
+            // Writes are taken; no flush runs, so none collides with that file.
+            let later = db.put(b("k007"), b("after")).await.unwrap();
+            for i in 0..20 {
+                db.put(Bytes::from(format!("z{i:02}")), Bytes::from(vec![b'x'; 40]))
+                    .await
+                    .unwrap();
+            }
+            env.clock().sleep(Duration::from_millis(5)).await;
+            assert!(db.manifest().flushed_seq < later);
+            assert_eq!(db.get(b"k007").await.unwrap(), Some(b("after")));
+            let refusal = db
+                .delete_ranges_traced(vec![b("k010")..b("k011")], gone(10))
+                .await
+                .err()
+                .and_then(|e| InstallRefused::from_io(&e));
+            assert_eq!(refusal, Some(InstallRefused::Quiesced));
+        })
+    });
+    let trace = sim.trace();
+    // D-167
+    assert!(said_gone(&trace).is_empty(), "neither delete is in force");
+    assert!(trace.iter().any(|r| matches!(
+        r.event,
+        TraceEvent::EngineQuiesced { reason, .. } if reason.contains("install")
+    )));
+    assert!(
+        !trace
+            .iter()
+            .any(|r| matches!(r.event, TraceEvent::FlusherFailed { .. }))
+    );
+}
+
+/// An install whose deletion of the tables it took out fails after its switch is
+/// in force, and resolves as made (D-054): the error is traced, the span reads as
+/// installed, and a reopen removes the leftovers and reads the same. The install is a range
+/// delete with an event of its caller's (D-167), which is traced once, right after the switch
+/// and so before the error.
+// PROPOSED(D-054): an error after the switch does not undo the install.
+#[test]
+fn an_install_whose_cleanup_fails_after_the_switch_resolves_as_made() {
+    let mut sim = Sim::new(SimConfig::new(59));
+    let node = sim.add_node();
+    let want = on_node_for(&mut sim, node, Duration::from_millis(50), |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            // A table holding only keys of the span, then the rest.
+            for k in 5..9 {
+                db.put(
+                    Bytes::from(format!("k{k:03}")),
+                    Bytes::from(vec![b'v'; 100]),
+                )
+                .await
+                .unwrap();
+            }
+            fill(&db, 0..90, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let inside = db.levels()[0]
+                .iter()
+                .find(|t| t.first_key >= b("k005") && t.last_key < b("k009"))
+                .map(|t| t.number)
+                .expect("a table holds only the span's keys");
+            // Gone before the install deletes it: its deletion fails.
+            env.fs()
+                .remove_file(&ananke_storage::manifest::sst_path(
+                    Path::new("/db"),
+                    inside,
+                ))
+                .await
+                .unwrap();
+            let done = db
+                .delete_ranges_traced(vec![b("k005")..b("k009")], gone(5))
+                .await
+                .unwrap();
+            assert!(done.removed >= 1);
+            assert!(
+                db.levels().iter().flatten().all(|t| t.number != inside),
+                "the table is out of service"
+            );
+            let mut want = Vec::new();
+            for k in 0..20u32 {
+                let expect = if (5..9).contains(&k) {
+                    None
+                } else {
+                    expected(k, 90, 20)
+                };
+                assert_eq!(
+                    db.get(format!("k{k:03}").as_bytes()).await.unwrap(),
+                    expect,
+                    "k{k:03}"
+                );
+                want.push(expect);
+            }
+            want
+        })
+    });
+    let trace = sim.trace();
+    let failed = trace
+        .iter()
+        .position(|r| matches!(&r.event, TraceEvent::InstallCleanupFailed { .. }))
+        .expect("the error is traced");
+    // D-167
+    let said = said_gone(&trace);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(at_its_switch(&trace, said[0]) && said[0] < failed);
+    let reopened = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(400)).await.unwrap();
+            let mut got = Vec::new();
+            for k in 0..20 {
+                got.push(db.get(format!("k{k:03}").as_bytes()).await.unwrap());
+            }
+            got
+        })
+    });
+    assert_eq!(reopened, want);
+}
+
+/// The event that these tests have a range delete trace: a caller's word that the span whose
+/// first key has this number is gone.
+// D-167
+fn gone(span: u64) -> TraceEvent {
+    TraceEvent::RangeRemoved {
+        range: span,
+        generation: 1,
+        incarnation: 1,
+        cause: RangeRemovedCause::Collected,
+        kept: None,
+    }
+}
+
+/// Where the trace says [`gone`], of any span.
+// D-167
+fn said_gone(trace: &[TraceRecord]) -> Vec<usize> {
+    (0..trace.len())
+        .filter(|&at| matches!(trace[at].event, TraceEvent::RangeRemoved { .. }))
+        .collect()
+}
+
+/// Whether the record at `said` stands right after the `CurrentSwitched` of a range delete, at
+/// its instant.
+// D-167
+fn at_its_switch(trace: &[TraceRecord], said: usize) -> bool {
+    let switch = &trace[said - 1];
+    let TraceEvent::CurrentSwitched { manifest } = switch.event else {
+        return false;
+    };
+    let deletes = |r: &TraceRecord| {
+        matches!(&r.event, TraceEvent::SpanInstalled { manifest: of, added, repair: None, .. }
+            if *of == manifest && added.is_empty())
+    };
+    switch.at == trace[said].at && trace[..said].iter().any(deletes)
+}
+
+/// A range delete says that its span is gone when that is so, and not when it resolves
+/// (D-167). Each operation of this disk takes a tenth of a millisecond, so the deletion of the
+/// tables and of the log segments that the switch let go takes a while. The node crashes in
+/// it, before the caller has its answer. The caller's event is in the trace by then, once, at
+/// the switch, and the span is gone at the next open.
+// D-167
+#[test]
+fn a_range_delete_traces_its_callers_event_at_its_switch() {
+    let mut sim_config = SimConfig::new(67);
+    sim_config.fs.latency_min = Duration::from_micros(100);
+    sim_config.fs.latency_max = Duration::from_micros(100);
+    let mut sim = Sim::new(sim_config);
+    let node = sim.add_node();
+    let resolved: Out<()> = Arc::default();
+    let env = sim.env(node);
+    env.clone().spawn("test", {
+        let resolved = resolved.clone();
+        async move {
+            let (db, _) = Engine::open(env, config(400)).await.unwrap();
+            fill(&db, 0..90, 20).await;
+            db.delete_ranges_traced(vec![b("k005")..b("k009")], gone(5))
+                .await
+                .unwrap();
+            *resolved.lock().unwrap() = Some(());
+        }
+    });
+    let mut read = 0;
+    loop {
+        sim.run_for(Duration::from_micros(10));
+        assert!(resolved.lock().unwrap().is_none(), "it resolved first");
+        let fresh = sim.trace_from(read);
+        if !said_gone(&fresh).is_empty() {
+            break;
+        }
+        read += fresh.len();
+    }
+    sim.crash(node);
+    sim.restart(node);
+    let trace = sim.trace();
+    let said = said_gone(&trace);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(at_its_switch(&trace, said[0]));
+    let read = on_node_for(&mut sim, node, Duration::from_millis(100), |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(400)).await.unwrap();
+            read_all(&db).await
+        })
+    });
+    let want: Vec<Option<Bytes>> = (0..20)
+        .map(|k| match k {
+            5..9 => None,
+            _ => expected(k, 90, 20),
+        })
+        .collect();
+    assert_eq!(read, want);
+}
+
+/// An install whose task is dropped before it has an outcome, here with its node at
+/// a crash, resolves its caller's future with an error instead of leaving it
+/// pending for good (D-054).
+// PROPOSED(D-054): the caller always learns how the install ended.
+#[test]
+fn an_install_whose_task_ends_without_an_outcome_resolves_with_an_error() {
+    use ananke_storage::SpanInstall;
+    use std::task::{Context, Poll, Waker};
+    // Every file operation takes a tenth of a millisecond, so the install is still
+    // at work when the node crashes.
+    let mut sim_config = SimConfig::new(61);
+    sim_config.fs.latency_min = Duration::from_micros(100);
+    sim_config.fs.latency_max = Duration::from_micros(100);
+    let mut sim = Sim::new(sim_config);
+    let node = sim.add_node();
+    let stash: Arc<Mutex<Option<SpanInstall>>> = Arc::default();
+    let out = stash.clone();
+    let env = sim.env(node);
+    env.clone().spawn("test", async move {
+        let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+        fill(&db, 0..40, 20).await;
+        *out.lock().unwrap() = Some(db.delete_range(b("k005")..b("k009")));
+        env.clock().sleep(Duration::from_secs(60)).await;
+        drop(db);
+    });
+    while stash.lock().unwrap().is_none() {
+        sim.run_for(Duration::from_micros(10));
+    }
+    let mut install = stash.lock().unwrap().take().expect("numbered");
+    assert!(install.seq().is_some());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        std::pin::Pin::new(&mut install).poll(&mut cx).is_pending(),
+        "the install had not finished when its node crashed"
+    );
+    sim.crash(node);
+    match std::pin::Pin::new(&mut install).poll(&mut cx) {
+        Poll::Ready(Err(error)) => assert!(
+            error.to_string().contains("ended without an outcome"),
+            "{error}"
+        ),
+        other => panic!("the install resolved {other:?}"),
+    }
+}
+
+/// The keys `k000` to `k019` as the engine reads them.
+async fn read_all(db: &Engine<SimEnv>) -> Vec<Option<Bytes>> {
+    let mut got = Vec::new();
+    for k in 0..20 {
+        got.push(db.get(format!("k{k:03}").as_bytes()).await.unwrap());
+    }
+    got
+}
+
+/// A range lives in two spans (D-066), and its install is one step over both
+/// (D-068): a checkpoint of two spans holds each at the one version it names; the
+/// install over both takes every key of each out and puts the checkpoint's in, and
+/// carries the receiver's repair — a put over an installed key, a delete of one, a
+/// put of a key the source lacks — as a table of its own at the record after the
+/// install's, all in one manifest switch. Every key outside the spans stays as it
+/// was, a write after the install is read over the repair, and a reopen sees the
+/// same.
+// PROPOSED(D-068): several spans and the receiver's repair, in one manifest switch.
+#[test]
+fn an_install_of_two_spans_carries_its_repair_in_one_switch() {
+    let mut sim = Sim::new(SimConfig::new(53));
+    let node = sim.add_node();
+    let expected_after = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..90, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let spans = [b("k002")..b("k005"), b("k010")..b("k014")];
+            let info = db
+                .checkpoint_spans(
+                    &[
+                        &spans[0].start[..]..&spans[0].end[..],
+                        &spans[1].start[..]..&spans[1].end[..],
+                    ],
+                    Path::new("/stage/two"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(info.version, 90, "both spans at the one version");
+            let at_checkpoint: Vec<Option<Bytes>> = (0..20).map(|k| expected(k, 90, 20)).collect();
+            fill(&db, 90..150, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let source = db.open_span_source(Path::new("/stage/two")).await.unwrap();
+            let in_spans = |k: usize| (2..5).contains(&k) || (10..14).contains(&k);
+            let live_in_spans = (0..20)
+                .filter(|&k| in_spans(k) && at_checkpoint[k].is_some())
+                .count();
+            // The repair: a put over a key the source holds, a delete of another,
+            // and a put of a key it may not hold.
+            let mut repair = ananke_storage::WriteBatch::new();
+            repair.put(b("k003"), b("term"));
+            repair.delete(b("k011"));
+            repair.put(b("k013"), b("stale"));
+            repair.put(b("k013"), b("tail"));
+            let install = db.install_spans(spans.to_vec(), source, repair);
+            assert_eq!(install.seq(), Some(151), "numbered above every write taken");
+            assert_eq!(install.repair_seq(), Some(152), "the repair's is the next");
+            let done = install.await.unwrap();
+            assert_eq!((done.seq, done.repair_seq), (151, Some(152)));
+            assert_eq!(done.keys, live_in_spans as u64);
+            let mut want: Vec<Option<Bytes>> = (0..20)
+                .map(|k| {
+                    if in_spans(k as usize) {
+                        at_checkpoint[k as usize].clone()
+                    } else {
+                        expected(k, 150, 20)
+                    }
+                })
+                .collect();
+            want[3] = Some(b("term"));
+            want[11] = None;
+            want[13] = Some(b("tail"));
+            assert_eq!(read_all(&db).await, want, "after the install");
+            // The repair is a table of its own at level 0, carrying its number and
+            // no other; the installed tables carry the install's.
+            let level_0 = db.levels()[0].clone();
+            let repair_tables: Vec<_> = level_0.iter().filter(|t| t.max_seq == 152).collect();
+            assert_eq!(repair_tables.len(), 1, "{level_0:?}");
+            let table = repair_tables[0];
+            assert_eq!(
+                (
+                    table.first_seq,
+                    table.entries,
+                    &table.first_key,
+                    &table.last_key
+                ),
+                (152, 3, &b("k003"), &b("k013"))
+            );
+            assert!(
+                level_0
+                    .iter()
+                    .filter(|t| t.max_seq == 151)
+                    .all(|t| t.first_seq == 151),
+                "{level_0:?}"
+            );
+            // A write to a span after the install is read over the repair.
+            let seq = db.put(b("k011"), b("after")).await.unwrap();
+            assert!(seq > 152);
+            want[11] = Some(b("after"));
+            assert_eq!(db.get(b"k011").await.unwrap(), Some(b("after")));
+            want
+        })
+    });
+    let trace = sim.trace();
+    let installed = trace
+        .iter()
+        .position(|r| matches!(r.event, TraceEvent::SpanInstalled { .. }))
+        .expect("the install is traced");
+    let manifest = match &trace[installed].event {
+        TraceEvent::SpanInstalled {
+            manifest,
+            spans,
+            seq,
+            repair,
+            ..
+        } => {
+            assert_eq!(*seq, 151);
+            assert_eq!(spans, &vec![(b("k002"), b("k005")), (b("k010"), b("k014"))]);
+            let (repair_seq, _, first, last) = repair.as_ref().expect("the repair is traced");
+            assert_eq!((*repair_seq, first, last), (152, &b("k003"), &b("k013")));
+            *manifest
+        }
+        _ => unreachable!(),
+    };
+    // One switch after the replacement is written, to the manifest the install
+    // named, and no other before the next flush.
+    let switches: Vec<u64> = trace[installed..]
+        .iter()
+        .take_while(|r| {
+            !matches!(
+                r.event,
+                TraceEvent::WalSegmentOpened { .. } | TraceEvent::MemtableRotated { .. }
+            )
+        })
+        .filter_map(|r| match r.event {
+            TraceEvent::CurrentSwitched { manifest } => Some(manifest),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(switches, [manifest], "one switch");
+    let reopened = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(400)).await.unwrap();
+            read_all(&db).await
+        })
+    });
+    assert_eq!(
+        reopened, expected_after,
+        "a reopen sees the install and its repair"
+    );
+}
+
+/// Two adjacent spans, the first ending where the second begins, are one install
+/// (D-068), and the key at the boundary is the second's. The repair deletes the
+/// first span's first key, puts at the shared boundary and at each span's last key,
+/// and puts a key then deletes it. Every key and a scan across both spans read
+/// right after the install, after a compaction takes the repair's table and the
+/// installed ones into level 1, and after a reopen.
+// PROPOSED(D-068): a set of spans is sorted and disjoint; adjacent spans are allowed.
+#[test]
+fn an_install_of_two_adjacent_spans_reads_right_at_their_boundary() {
+    use ananke_storage::WriteBatch;
+    // Every key of k000 to k019 and a scan of them, which covers both spans and
+    // the keys on either side.
+    async fn reads(db: &Engine<SimEnv>) -> (Vec<Option<Bytes>>, Vec<(Bytes, Bytes)>) {
+        let snapshot = db.snapshot();
+        let scanned = db
+            .scan(&b"k000"[..]..&b"k020"[..], &snapshot)
+            .await
+            .unwrap();
+        (read_all(db).await, scanned)
+    }
+    let mut sim = Sim::new(SimConfig::new(67));
+    let node = sim.add_node();
+    let (want, after_install, after_compaction) = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..90, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let spans = [b("k004")..b("k008"), b("k008")..b("k012")];
+            let info = db
+                .checkpoint_spans(
+                    &[b"k004"..b"k008", b"k008"..b"k012"],
+                    Path::new("/stage/adjacent"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(info.version, 90);
+            fill(&db, 90..150, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let source = db
+                .open_span_source(Path::new("/stage/adjacent"))
+                .await
+                .unwrap();
+            let mut repair = WriteBatch::new();
+            repair.delete(b("k004"));
+            repair.put(b("k008"), b("boundary"));
+            repair.put(b("k007"), b("first-last"));
+            repair.put(b("k011"), b("second-last"));
+            repair.put(b("k006"), b("brief"));
+            repair.delete(b("k006"));
+            let done = db
+                .install_spans(spans.to_vec(), source, repair)
+                .await
+                .unwrap();
+            assert_eq!(done.repair_seq, Some(done.seq + 1));
+            let mut want: Vec<Option<Bytes>> = (0..20)
+                .map(|k| {
+                    if (4..12).contains(&k) {
+                        expected(k, 90, 20)
+                    } else {
+                        expected(k, 150, 20)
+                    }
+                })
+                .collect();
+            want[4] = None;
+            want[6] = None;
+            want[7] = Some(b("first-last"));
+            want[8] = Some(b("boundary"));
+            want[11] = Some(b("second-last"));
+            let after_install = reads(&db).await;
+            // The repair's table goes into level 1 with the installed tables.
+            let repair_table = db.levels()[0]
+                .iter()
+                .find(|t| t.max_seq == done.seq + 1)
+                .map(|t| t.number)
+                .expect("the repair's table is at level 0");
+            let mut rounds = Vec::new();
+            while let Some(round) = db.compact_once().await.unwrap() {
+                rounds.push(round);
+            }
+            assert!(
+                rounds
+                    .iter()
+                    .any(|r| r.level == 0 && r.inputs.contains(&repair_table)),
+                "no round took the repair's table {repair_table} into level 1: {rounds:?}"
+            );
+            assert!(db.levels()[0].is_empty(), "{:?}", db.levels());
+            (want, after_install, reads(&db).await)
+        })
+    });
+    let scanned: Vec<(Bytes, Bytes)> = want
+        .iter()
+        .enumerate()
+        .filter_map(|(k, v)| v.clone().map(|v| (Bytes::from(format!("k{k:03}")), v)))
+        .collect();
+    let want = (want, scanned);
+    assert_eq!(after_install, want, "after the install");
+    assert_eq!(after_compaction, want, "after a compaction to level 1");
+    let reopened = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(400)).await.unwrap();
+            reads(&db).await
+        })
+    });
+    assert_eq!(reopened, want, "after a reopen");
+}
+
+/// An install over a set of spans is refused, and the store left as it was, when
+/// the set is empty or a span in it holds no key, when two spans overlap or are out
+/// of order, when the repair writes outside every span, a span's own end among the
+/// keys outside it, and when the source holds a key outside every span: by a
+/// table's end before it is numbered, or key by key when a table's two ends lie in
+/// two spans and a key lies between. A checkpoint of spans out of order is refused
+/// too (D-068).
+// PROPOSED(D-068): the refusals of an install over several spans.
+#[test]
+fn an_install_of_several_spans_is_refused_when_it_cannot_be_made() {
+    use ananke_storage::{InstallRefused, SpanSource, WriteBatch};
+    let mut sim = Sim::new(SimConfig::new(59));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..40, 20).await;
+            let before = read_all(&db).await;
+            let refusal = |e: std::io::Error| InstallRefused::from_io(&e);
+            let refused_at_once = |install: ananke_storage::SpanInstall| {
+                assert_eq!(install.seq(), None);
+                assert_eq!(install.repair_seq(), None);
+                install
+            };
+            let none = refused_at_once(db.install_spans(
+                Vec::new(),
+                SpanSource::empty(),
+                WriteBatch::new(),
+            ));
+            assert_eq!(
+                none.await.err().and_then(refusal),
+                Some(InstallRefused::EmptySpan)
+            );
+            let hollow = refused_at_once(db.install_spans(
+                vec![b("k001")..b("k002"), b("k005")..b("k005")],
+                SpanSource::empty(),
+                WriteBatch::new(),
+            ));
+            assert_eq!(
+                hollow.await.err().and_then(refusal),
+                Some(InstallRefused::EmptySpan)
+            );
+            let overlapping =
+                refused_at_once(db.delete_ranges(vec![b("k001")..b("k006"), b("k004")..b("k008")]));
+            assert_eq!(
+                overlapping.await.err().and_then(refusal),
+                Some(InstallRefused::SpansOverlap {
+                    end: b("k006"),
+                    start: b("k004")
+                })
+            );
+            let unsorted = refused_at_once(db.install_spans(
+                vec![b("k010")..b("k012"), b("k001")..b("k003")],
+                SpanSource::empty(),
+                WriteBatch::new(),
+            ));
+            assert_eq!(
+                unsorted.await.err().and_then(refusal),
+                Some(InstallRefused::SpansOverlap {
+                    end: b("k012"),
+                    start: b("k001")
+                })
+            );
+            let mut repair = WriteBatch::new();
+            repair.put(b("k002"), b("inside"));
+            repair.delete(b("k007"));
+            let stray = refused_at_once(db.install_spans(
+                vec![b("k001")..b("k003"), b("k010")..b("k012")],
+                SpanSource::empty(),
+                repair,
+            ));
+            assert_eq!(
+                stray.await.err().and_then(refusal),
+                Some(InstallRefused::RepairOutsideSpan { key: b("k007") })
+            );
+            // A span's end is not in it: a repair write exactly at the end of either
+            // span is outside, though every other write of the repair is at a span's
+            // first or last key.
+            for end in ["k003", "k012"] {
+                let mut repair = WriteBatch::new();
+                repair.put(b("k001"), b("first"));
+                repair.put(b("k002"), b("last"));
+                repair.put(b("k011"), b("last"));
+                repair.put(b(end), b("end"));
+                let at_the_end = refused_at_once(db.install_spans(
+                    vec![b("k001")..b("k003"), b("k010")..b("k012")],
+                    SpanSource::empty(),
+                    repair,
+                ));
+                assert_eq!(
+                    at_the_end.await.err().and_then(refusal),
+                    Some(InstallRefused::RepairOutsideSpan { key: b(end) }),
+                    "a repair write at {end}, a span's end"
+                );
+            }
+            let checkpoint_out_of_order = db
+                .checkpoint_spans(
+                    &[b"k005"..b"k010", b"k000"..b"k003"],
+                    Path::new("/stage/bad"),
+                )
+                .await;
+            assert!(matches!(
+                checkpoint_out_of_order.err().and_then(refusal),
+                Some(InstallRefused::SpansOverlap { .. })
+            ));
+            // One table, k000 to k008 (k009's last write is a delete).
+            db.checkpoint_spans(
+                &[b"k000"..b"k003", b"k005"..b"k010"],
+                Path::new("/stage/two"),
+            )
+            .await
+            .unwrap();
+            let source = db.open_span_source(Path::new("/stage/two")).await.unwrap();
+            assert_eq!(source.tables(), 1);
+            assert_eq!(source.key_range(), Some((b("k000"), b("k008"))));
+            let past_the_end = refused_at_once(db.install_spans(
+                vec![b("k000")..b("k003"), b("k005")..b("k008")],
+                source,
+                WriteBatch::new(),
+            ));
+            assert!(matches!(
+                past_the_end.await.err().and_then(refusal),
+                Some(InstallRefused::OutsideSpan { .. })
+            ));
+            // Both ends inside, k002 between the spans: numbered, then refused as
+            // the installed tables are written.
+            let source = db.open_span_source(Path::new("/stage/two")).await.unwrap();
+            let between = db.install_spans(
+                vec![b("k000")..b("k002"), b("k005")..b("k010")],
+                source,
+                WriteBatch::new(),
+            );
+            assert!(between.seq().is_some());
+            assert_eq!(
+                between.await.err().and_then(refusal),
+                Some(InstallRefused::OutsideSpan {
+                    first: b("k002"),
+                    last: b("k002")
+                })
+            );
+            assert_eq!(
+                read_all(&db).await,
+                before,
+                "every refusal left the store as it was"
+            );
+            // And the next install is not refused as in progress.
+            db.delete_ranges(vec![b("k000")..b("k001"), b("k019")..b("k020")])
+                .await
+                .unwrap();
+            assert_eq!(db.get(b"k000").await.unwrap(), None);
+        })
+    });
+}
+
+/// The range delete over several spans (D-068): an install of nothing over the set,
+/// so every span's keys go with one manifest switch and no tombstone and no repair
+/// is written, every key outside them stays, a write to a span after the delete
+/// survives it, and a reopen sees the same.
+// PROPOSED(D-068): the range delete over several spans, in one manifest switch.
+#[test]
+fn a_range_delete_of_two_spans_takes_them_out_in_one_switch() {
+    let mut sim = Sim::new(SimConfig::new(61));
+    let node = sim.add_node();
+    let want = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(400)).await.unwrap();
+            fill(&db, 0..150, 20).await;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            let removal = db.delete_ranges(vec![b("k002")..b("k005"), b("k010")..b("k014")]);
+            let seq = removal.seq().expect("numbered");
+            assert_eq!(removal.repair_seq(), None, "a delete carries no repair");
+            let done = removal.await.unwrap();
+            assert_eq!(
+                (done.seq, done.repair_seq, done.added, done.keys),
+                (seq, None, 0, 0)
+            );
+            db.put(b("k011"), b("after")).await.unwrap();
+            let want: Vec<Option<Bytes>> = (0..20u32)
+                .map(|k| {
+                    if (2..5).contains(&k) || (10..14).contains(&k) {
+                        (k == 11).then(|| b("after"))
+                    } else {
+                        expected(k, 150, 20)
+                    }
+                })
+                .collect();
+            assert_eq!(read_all(&db).await, want);
+            want
+        })
+    });
+    let trace = sim.trace();
+    let installed = trace
+        .iter()
+        .position(|r| matches!(r.event, TraceEvent::SpanInstalled { .. }))
+        .expect("the delete is traced");
+    let manifest = match &trace[installed].event {
+        TraceEvent::SpanInstalled {
+            manifest,
+            spans,
+            added,
+            repair,
+            ..
+        } => {
+            assert_eq!(spans.len(), 2);
+            assert!(added.is_empty() && repair.is_none());
+            *manifest
+        }
+        _ => unreachable!(),
+    };
+    let switches: Vec<u64> = trace[installed..]
+        .iter()
+        .take_while(|r| {
+            !matches!(
+                r.event,
+                TraceEvent::WalSegmentOpened { .. } | TraceEvent::MemtableRotated { .. }
+            )
+        })
+        .filter_map(|r| match r.event {
+            TraceEvent::CurrentSwitched { manifest } => Some(manifest),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(switches, [manifest], "one switch");
+    let reopened = on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env, config(400)).await.unwrap();
+            read_all(&db).await
+        })
+    });
+    assert_eq!(reopened, want);
+}
+
+// D-233: a table is compared with its entry in the manifest. The sweeps' faults were not seen
+// to put an intact table in the place of another, so these tests do it by hand.
+
+const FIRST_KEY: &str = "first key differs from the manifest";
+
+/// Puts `bytes` in the place of whatever the file at `path` holds.
+async fn replace_file(env: &SimEnv, path: &Path, bytes: Bytes) {
+    let options = OpenOptions::new().write(true).create(true).truncate(true);
+    let file = env.fs().open(path, options).await.unwrap();
+    file.write_at(0, bytes).await.unwrap();
+    file.sync().await.unwrap();
+}
+
+async fn whole_file(env: &SimEnv, path: &Path) -> Bytes {
+    let file = env.fs().open(path, OpenOptions::new().read(true)).await;
+    file.unwrap().read_at(0, 1 << 20).await.unwrap()
+}
+
+/// Opens the store in `/db` with `variant` and leaves the disk as it is. Returns the tables
+/// that the open dropped, each with the reason that the trace gives, whether the recovery
+/// says that writes were lost, and what the engine then answers for `key`.
+fn opened(
+    sim: &mut Sim,
+    node: ananke_env::NodeId,
+    variant: Variant,
+    key: &'static str,
+) -> (Vec<(u64, &'static str)>, bool, Option<Bytes>) {
+    let from = sim.trace().len();
+    let (dropped, lost, answer) = on_node(sim, node, move |env| {
+        Box::pin(async move {
+            let config = EngineConfig {
+                variant,
+                quiesce_on_loss: true,
+                ..config(200)
+            };
+            let (db, recovery) = Engine::open(env, config).await.unwrap();
+            let dropped: Vec<u64> = recovery.dropped.iter().map(|t| t.number).collect();
+            let answer = db.get(key.as_bytes()).await.unwrap();
+            (dropped, recovery.lost_writes(), answer)
+        })
+    });
+    let said: Vec<(u64, &'static str)> = sim.trace()[from..]
+        .iter()
+        .filter_map(|r| match &r.event {
+            TraceEvent::SstDropped { number, reason, .. } => Some((*number, *reason)),
+            _ => None,
+        })
+        .collect();
+    let numbers: Vec<u64> = said.iter().map(|(number, _)| *number).collect();
+    assert_eq!(numbers, dropped, "the trace and the recovery name the same");
+    (said, lost, answer)
+}
+
+/// A store of two tables at level 0 whose files have each other's names. Table 1 has `a`
+/// and an old value of `k`, table 2 has `b` and the value that replaced it.
+fn two_tables_with_their_names_exchanged() -> (Sim, ananke_env::NodeId) {
+    let mut sim = Sim::new(SimConfig::new(383));
+    let node = sim.add_node();
+    on_node_for(&mut sim, node, Duration::from_millis(50), |env| {
+        Box::pin(async move {
+            let (db, _) = Engine::open(env.clone(), config(200)).await.unwrap();
+            for (key, fill) in [("a", b'1'), ("k", b'1'), ("b", b'2'), ("k", b'2')] {
+                let value = Bytes::from(vec![fill; 60]);
+                db.put(b(key), value).await.unwrap();
+            }
+            env.clock().sleep(Duration::from_millis(5)).await;
+            let listed: Vec<(u64, u64, u64)> = db
+                .manifest()
+                .ssts
+                .iter()
+                .map(|t| (t.number, t.first_seq, t.max_seq))
+                .collect();
+            assert_eq!(listed, vec![(1, 1, 2), (2, 3, 4)], "a table for two writes");
+            drop(db);
+            env.clock().sleep(Duration::from_millis(5)).await;
+            let (dir, aside) = (Path::new("/db"), Path::new("/db/aside"));
+            let (one, two) = (sst_path(dir, 1), sst_path(dir, 2));
+            let fs = env.fs();
+            fs.rename(&one, aside).await.unwrap();
+            fs.rename(&two, &one).await.unwrap();
+            fs.rename(aside, &two).await.unwrap();
+            fs.sync_dir(dir).await.unwrap();
+        })
+    });
+    (sim, node)
+}
+
+/// Two intact tables under each other's names (#383). Each passes every check of its own,
+/// and neither is the one that the manifest lists. The open names both and calls it a loss.
+/// Without the comparison the store opens as whole and answers with the value that a later
+/// acknowledged write had replaced.
+#[test]
+fn two_tables_under_each_others_names_are_dropped() {
+    let (mut sim, node) = two_tables_with_their_names_exchanged();
+    assert_eq!(
+        opened(&mut sim, node, Variant::Correct, "k"),
+        (vec![(1, FIRST_KEY), (2, FIRST_KEY)], true, None)
+    );
+    let old = Bytes::from(vec![b'1'; 60]);
+    assert_eq!(
+        opened(&mut sim, node, Variant::OpenIgnoresEntry, "k"),
+        (vec![], false, Some(old)),
+        "the variant takes both for the tables listed"
+    );
+}
+
+/// One intact table for each field of the entry, which differs from the entry in that field
+/// alone: the open drops it and names the field. The table that the engine wrote is taken
+/// when it is written again byte for byte, so nothing but the difference is refused.
+#[test]
+fn a_table_that_differs_from_its_entry_in_one_field_is_dropped_for_that_field() {
+    type Writes = Vec<(&'static str, u64, usize)>;
+    let listed = [("b", 1, 40), ("d", 2, 40), ("f", 3, 40)];
+    let table = |writes: &[(&str, u64, usize)]| {
+        let mut writer = SstWriter::new();
+        for &(key, seq, len) in writes {
+            let value = Value::Live(Bytes::from(vec![b'v'; len]));
+            writer.add(key.as_bytes(), seq, &value);
+        }
+        writer.finish()
+    };
+    // An entry of a block is its header of 8 bytes, the internal key of 11 and the value, so
+    // the first value takes up the room of a write that is left out.
+    let one_write = 8 + 11 + 40;
+    let cases: [(Writes, Option<&'static str>); 8] = [
+        (listed.to_vec(), None),
+        (
+            vec![("b", 1, 40), ("d", 2, 40 + BLOCK_BYTES), ("f", 3, 40)],
+            Some("size differs from the manifest"),
+        ),
+        (
+            vec![("b", 1, 40 + one_write), ("f", 3, 40)],
+            Some("number of writes differs from the manifest"),
+        ),
+        (
+            vec![("a", 1, 40), ("d", 2, 40), ("f", 3, 40)],
+            Some(FIRST_KEY),
+        ),
+        (
+            vec![("b", 1, 40), ("d", 2, 40), ("g", 3, 40)],
+            Some("last key differs from the manifest"),
+        ),
+        (
+            vec![("b", 2, 40), ("d", 2, 40), ("f", 3, 40)],
+            Some("lowest sequence number differs from the manifest"),
+        ),
+        (
+            vec![("b", 1, 40), ("d", 2, 40), ("f", 4, 40)],
+            Some("highest sequence number differs from the manifest"),
+        ),
+        (
+            vec![("b", 11, 40), ("d", 12, 40), ("f", 13, 40)],
+            Some("lowest sequence number differs from the manifest"),
+        ),
+    ];
+    for (writes, reason) in cases {
+        let mut sim = Sim::new(SimConfig::new(383));
+        let node = sim.add_node();
+        let (engines, other) = (table(&listed), table(&writes));
+        on_node_for(&mut sim, node, Duration::from_millis(50), |env| {
+            Box::pin(async move {
+                let (db, _) = Engine::open(env.clone(), config(200)).await.unwrap();
+                for key in ["b", "d", "f"] {
+                    let value = Bytes::from(vec![b'v'; 40]);
+                    db.put(b(key), value).await.unwrap();
+                }
+                env.clock().sleep(Duration::from_millis(5)).await;
+                drop(db);
+                env.clock().sleep(Duration::from_millis(5)).await;
+                let path = sst_path(Path::new("/db"), 1);
+                assert_eq!(whole_file(&env, &path).await, engines);
+                replace_file(&env, &path, other).await;
+            })
+        });
+        let dropped: Vec<(u64, &str)> = reason.iter().map(|&reason| (1, reason)).collect();
+        let value = Bytes::from(vec![b'v'; 40]);
+        assert_eq!(
+            opened(&mut sim, node, Variant::Correct, "f"),
+            (dropped, reason.is_some(), reason.is_none().then_some(value)),
+            "{writes:?}"
+        );
+        let (dropped, lost, _) = opened(&mut sim, node, Variant::OpenIgnoresEntry, "f");
+        assert_eq!((dropped, lost), (vec![], false), "the variant: {writes:?}");
+    }
+}
+
+/// A span's checkpoint that has the table of an earlier checkpoint in the place of its own,
+/// which is how files of two snapshots end in one directory (#381). The engine refuses it
+/// as a source and names the table. Without the comparison it installs, and the value that
+/// a later acknowledged write had put there is gone.
+#[test]
+fn a_source_with_an_earlier_checkpoints_table_is_refused() {
+    let installed = |variant: Variant| {
+        let mut sim = Sim::new(SimConfig::new(383));
+        let node = sim.add_node();
+        on_node_for(&mut sim, node, Duration::from_millis(50), move |env| {
+            Box::pin(async move {
+                let config = EngineConfig {
+                    variant,
+                    ..config(1 << 20)
+                };
+                let (db, _) = Engine::open(env.clone(), config).await.unwrap();
+                let span = b("a")..b("z");
+                let (one, two) = (Path::new("/stage/one"), Path::new("/stage/two"));
+                db.put(b("a"), b("1")).await.unwrap();
+                db.put(b("k"), b("old")).await.unwrap();
+                db.checkpoint_span(b"a"..b"z", one).await.unwrap();
+                db.put(b("k"), b("new")).await.unwrap();
+                db.checkpoint_span(b"a"..b"z", two).await.unwrap();
+                let earlier = whole_file(&env, &sst_path(one, 1)).await;
+                replace_file(&env, &sst_path(two, 1), earlier).await;
+                match db.open_span_source(two).await {
+                    Ok(source) => {
+                        db.install_span(span, source).await.unwrap();
+                        Ok(db.get(b"k").await.unwrap())
+                    }
+                    Err(error) => Err(engine::InstallRefused::from_io(&error).unwrap()),
+                }
+            })
+        })
+    };
+    let refused = "/stage/two's table 1 is missing, damaged or not the one its manifest describes";
+    assert_eq!(
+        installed(Variant::Correct),
+        Err(engine::InstallRefused::SourceDamaged(refused.into()))
+    );
+    assert_eq!(installed(Variant::OpenIgnoresEntry), Ok(Some(b("old"))));
+}
+
+/// A fallback takes the newest older manifest whose every table is there (D-022). One whose
+/// table is intact and is not the one it lists is passed over like one with a damaged table.
+#[test]
+fn a_fallback_passes_over_a_manifest_whose_table_is_not_the_one_listed() {
+    let fell_back = |variant: Variant| {
+        let (mut sim, node) = two_tables_with_their_names_exchanged();
+        on_node_for(&mut sim, node, Duration::from_millis(50), move |env| {
+            Box::pin(async move {
+                replace_file(&env, &current_path(Path::new("/db")), b("not a name")).await;
+                let config = EngineConfig {
+                    variant,
+                    allow_manifest_fallback: true,
+                    allow_head_gap: true,
+                    ..config(200)
+                };
+                let (_db, recovery) = Engine::open(env, config).await.unwrap();
+                (recovery.manifest, recovery.rejected)
+            })
+        })
+    };
+    let damaged = Rejected::TableDamaged(1);
+    assert_eq!(
+        fell_back(Variant::Correct),
+        (1, vec![(3, damaged.clone()), (2, damaged)]),
+        "the first manifest lists no table"
+    );
+    assert_eq!(fell_back(Variant::OpenIgnoresEntry), (3, vec![]));
+}

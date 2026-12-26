@@ -1,0 +1,51 @@
+name: nightly
+on:
+  workflow_dispatch:
+    inputs:
+      tier: {type: string, default: both}
+permissions:
+  contents: read
+env:
+  ANANKE_SEEDS: 1000
+jobs:
+  times:
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [clock, sweeps]
+    name: ${{ matrix.what }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      WHAT: ${{ matrix.what }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - name: build both
+        run: |
+          mkdir ../before && cp -r . ../before/ && rm -rf ../before/crates ../before/sim && cp -r before-this/crates before-this/sim ../before/
+          case $WHAT in clock) tests="--test clock" ;; sweeps) tests="--test shard --test node --test raft" ;; esac
+          for tree in "$PWD/../before" "$PWD"; do (cd "$tree" && rm -rf before-this && cargo test --profile sweep -p ananke-sim $tests --no-run 2>&1 | tail -30); done
+      - name: times
+        run: |
+          nproc; lscpu | grep "Model name"
+          if [ "$WHAT" = clock ]; then
+            for tree in before now now before; do
+              case $tree in before) place=$PWD/../before ;; now) place=$PWD ;; esac
+              echo "tree: $tree"
+              (cd "$place" && cargo test --profile sweep -p ananke-sim --test clock -- --nocapture --test-threads 1 2>&1) | grep -E "clock:|test |panicked|error" | sed "s/^/$tree /" | tee -a ../clock.txt
+            done
+            [ "$(grep -c 'test result: ok' ../clock.txt)" -eq 4 ]
+            exit
+          fi
+          one() { # name of the tree, its place, test binary, test
+            local from to; from=$(date +%s.%N)
+            (cd "$2" && cargo test --profile sweep -p ananke-sim --test "$3" -- --exact "$4" > ../out.txt 2>&1) || { echo "FAILED $1 $4"; tail -30 "$2/../out.txt"; exit 1; }
+            to=$(date +%s.%N); echo "times: $1 $4 $(echo "$to - $from" | bc) s; $(grep 'test result' "$2/../out.txt")"
+          }
+          for t in shard:every_seed_passes_on_the_correct_sharded_sweep node:every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms node:every_seed_passes_the_membership_scenario_on_the_correct_node raft:the_correct_server_passes_every_seed; do
+            for tree in before now now before; do
+              case $tree in before) place=$PWD/../before ;; now) place=$PWD ;; esac
+              one "$tree" "$place" "${t%%:*}" "${t##*:}"
+            done
+          done

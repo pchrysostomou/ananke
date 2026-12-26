@@ -1,0 +1,224 @@
+//! `ananke-server` assembles one ananke node from the workspace crates.
+//!
+//! Phase 0: the `echo` subcommand runs the toy echo protocol on `RealEnv`, so the
+//! code exercised under simulation in `sim/echo.rs` also runs as real processes
+//! (SPEC.md §1.6).
+
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use ananke_env::{Clock, Environment, FileSystem, OpenOptions, RealEnv};
+use ananke_server::echo::{self, Echo, Journal, SharedStats, Stats};
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "ananke-server", version, about = "One ananke node")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the Phase 0 echo protocol against a set of peers.
+    Echo(EchoArgs),
+}
+
+#[derive(Args)]
+struct EchoArgs {
+    /// Address to bind; peers see it as the sender.
+    #[arg(long)]
+    listen: SocketAddr,
+    /// Peer addresses, comma separated.
+    #[arg(long, value_delimiter = ',', required = true)]
+    peers: Vec<SocketAddr>,
+    /// Seconds to run before reporting and exiting; 0 runs until killed.
+    #[arg(long, default_value_t = 3)]
+    duration_secs: u64,
+    /// Ping interval in milliseconds.
+    #[arg(long, default_value_t = 20)]
+    interval_ms: u64,
+    /// Directory to journal the pings sent in; created if missing.
+    #[arg(long)]
+    journal: Option<PathBuf>,
+    /// Wait for all test peers before timing the run. Use a fresh shared directory for each run:
+    /// leftover markers count as ready peers.
+    #[arg(long)]
+    startup_dir: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    match Cli::parse().command {
+        Command::Echo(args) => run_echo(args),
+    }
+}
+
+fn ready_to_publish(stats: &Stats, journal_required: bool) -> bool {
+    stats.pongs_received > 0
+        && (!journal_required
+            || stats
+                .journal
+                .as_ref()
+                .is_some_and(|journal| journal.written > 0))
+}
+
+/// In the real-process fixture each node keeps serving while late peers open their
+/// journals. A marker certifies a matched pong and, if configured, a journal write.
+async fn wait_for_cluster(
+    env: &RealEnv,
+    directory: &Path,
+    config: &Echo,
+    stats: &SharedStats,
+) -> io::Result<()> {
+    let own = PathBuf::from(format!("ready-{}", config.listen));
+    let mut expected: Vec<_> = config
+        .peers
+        .iter()
+        .map(|peer| PathBuf::from(format!("ready-{peer}")))
+        .collect();
+    expected.push(own.clone());
+    let deadline = env.clock().now() + Duration::from_secs(30);
+    let marker = directory.join(&own);
+    let mut published = false;
+    loop {
+        if !published && ready_to_publish(&echo::lock(stats), config.journal.is_some()) {
+            env.fs()
+                .open(&marker, OpenOptions::new().write(true).create_new(true))
+                .await
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("create {}: {error}", marker.display()),
+                    )
+                })?;
+            published = true;
+        }
+        let names = env.fs().read_dir(directory).await.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("read {}: {error}", directory.display()),
+            )
+        })?;
+        let missing: Vec<_> = expected
+            .iter()
+            .filter(|name| !names.contains(name))
+            .collect();
+        if published && missing.is_empty() {
+            let pongs = echo::lock(stats).pongs_received;
+            println!("startup pongs={pongs}");
+            return Ok(());
+        }
+        if env.clock().now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "startup timed out in {}: published own marker={published}, missing {missing:?}",
+                    directory.display()
+                ),
+            ));
+        }
+        env.clock().sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Runs the echo node for the requested time, prints its stats, and exits non-zero if
+/// the protocol invariants were violated.
+fn run_echo(args: EchoArgs) -> ExitCode {
+    RealEnv::run(|env| async move {
+        let stats = SharedStats::default();
+        let config = Echo {
+            listen: args.listen,
+            peers: args.peers,
+            interval: Duration::from_millis(args.interval_ms),
+            incarnation: 0,
+            journal: args.journal.map(|dir| Journal {
+                dir,
+                sync_every: 8,
+                rotate_every: 64,
+                sync_dir_on_rotate: true,
+            }),
+        };
+        let barrier = args.startup_dir.map(|dir| (dir, config.clone()));
+        let task = env.spawn("echo", echo::node(env.clone(), config, stats.clone()));
+        let startup = match barrier {
+            Some((dir, members)) => wait_for_cluster(&env, &dir, &members, &stats).await,
+            None => Ok(()),
+        };
+        if startup.is_ok() {
+            if args.duration_secs == 0 {
+                std::future::pending::<()>().await;
+            }
+            env.clock()
+                .sleep(Duration::from_secs(args.duration_secs))
+                .await;
+        }
+        task.abort();
+
+        let stats = echo::lock(&stats).clone();
+        println!(
+            "echo listen={} pings={} pongs={} outstanding={} unknown={} garbage={}",
+            args.listen,
+            stats.pings_sent,
+            stats.pongs_received,
+            stats.outstanding(),
+            stats.unknown_pongs,
+            stats.garbage
+        );
+        if let Some(journal) = &stats.journal {
+            println!(
+                "journal found={} found_previous={} valid={} corrupt={} torn={} written={} rotations={}",
+                journal.found,
+                journal.found_previous,
+                journal.valid,
+                journal.corrupt,
+                journal.torn,
+                journal.written,
+                journal.rotations
+            );
+        }
+        match startup
+            .map_err(|error| error.to_string())
+            .and_then(|()| stats.check())
+        {
+            Ok(()) => {
+                println!("ok");
+                ExitCode::SUCCESS
+            }
+            Err(violation) => {
+                println!("violation: {violation}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ananke_server::echo::JournalStats;
+
+    #[test]
+    fn a_startup_marker_requires_a_matched_pong_and_any_configured_journal_write() {
+        let mut stats = Stats::default();
+        stats.pings_sent = 1;
+        stats.unknown_pongs = 1;
+        assert!(!ready_to_publish(&stats, false));
+
+        stats.journal = Some(JournalStats {
+            written: 1,
+            ..JournalStats::default()
+        });
+        assert!(!ready_to_publish(&stats, true));
+
+        stats.pongs_received = 1;
+        assert!(ready_to_publish(&stats, true));
+        stats.journal = Some(JournalStats::default());
+        assert!(!ready_to_publish(&stats, true));
+        stats.journal = None;
+        assert!(!ready_to_publish(&stats, true));
+        assert!(ready_to_publish(&stats, false));
+    }
+}
