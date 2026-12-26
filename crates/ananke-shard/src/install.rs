@@ -3069,7 +3069,7 @@ impl<E: Environment> Task<E> {
     /// range dropped and that nobody feeds any more, and until it is gone `range` has no replica
     /// here. So the node asks at once whether it is still a voter there
     /// ([`QuietRanges::in_the_way`](crate::collection::QuietRanges::in_the_way)). The stream comes
-    /// again after every wait of its leader's, so where a question or its answer is lost, the next
+    /// again after every wait of its leader's, so where a question or its answer is lost, a later
     /// refusal asks again.
     ///
     /// **An install onto a replica that the node holds asks nobody.** What it is refused for is as
@@ -9404,9 +9404,10 @@ pub(crate) mod tests {
 
     /// A refused placeholder's install has its node ask about the old replica over that span, at
     /// the next tick, and about no other. It asks none that heard a leader less than one longest
-    /// election timeout ago (200 ms here), nor again while its last question is younger than that,
-    /// and it asks at whichever ask of the overlap rule the refusal comes. Nothing is asked where
-    /// the range itself is there, for a system range, nor under `ReplicaInTheWayWaits`.
+    /// election timeout ago (200 ms here), nor again while its last question is younger than two
+    /// of them, and it asks at whichever ask of the overlap rule the refusal comes. Nothing is
+    /// asked where the range itself is there, for a system range, nor under
+    /// `ReplicaInTheWayWaits`.
     // D-254
     #[test]
     fn a_refused_new_replica_has_its_node_ask_about_the_old_one_in_its_way_at_the_next_tick() {
@@ -9458,7 +9459,7 @@ pub(crate) mod tests {
                 assert!(lock(&quiet).due(&cores, began).is_empty());
                 let streamed = described(R9, "k1", "k2", 2);
                 let mut asked = Vec::new();
-                for attempt in 1..=4 {
+                for attempt in 1..=6 {
                     env.clock().sleep(millis(100)).await;
                     let source = PathBuf::from(format!("/n1/staging-r9-s3-{attempt}"));
                     checkpoint_of(&env, R9, 40, Some(&streamed), &source).await;
@@ -9504,17 +9505,16 @@ pub(crate) mod tests {
                     )
                 })
                 .count();
-            assert_eq!(refused, 4, "every install was refused for overlap");
+            assert_eq!(refused, 6, "every install was refused for overlap");
             let (asked, old) = asked;
-            let none = Vec::new();
+            let when: Vec<usize> = (1..=6).filter(|&n| !asked[n - 1].is_empty()).collect();
             match case {
-                // After 100 ms, 200 ms, 300 ms and 400 ms.
+                // After 200 ms and after 600 ms.
                 Case::FirstAsk | Case::SecondAsk => {
-                    assert_eq!(asked, [none.clone(), old.clone(), none, old]);
+                    assert_eq!(when, [2, 6]);
+                    assert_eq!([&asked[1], &asked[5]], [&old, &old]);
                 }
-                Case::HereAlready | Case::System | Case::Waits => {
-                    assert_eq!(asked, [none.clone(), none.clone(), none.clone(), none]);
-                }
+                Case::HereAlready | Case::System | Case::Waits => assert!(when.is_empty()),
             }
         }
     }

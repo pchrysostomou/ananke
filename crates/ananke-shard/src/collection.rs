@@ -54,10 +54,10 @@ pub(crate) const ASKS_AFTER: u32 = 10;
 /// One clock per local user range, shared by the existing net and Raft tasks: when a leader was
 /// last heard, and when the next question about the replica is due. A word and a question both put
 /// that [`ASKS_AFTER`] timeouts on. A replica that stands in the way of a new one is asked about
-/// sooner ([`QuietRanges::in_the_way`]).
+/// sooner, and the number says after how many timeouts ([`QuietRanges::in_the_way`]).
 pub(crate) struct QuietRanges {
     interval: Duration,
-    ranges: BTreeMap<RangeId, (Instant, Instant)>,
+    ranges: BTreeMap<RangeId, (Instant, Instant, u32)>,
 }
 
 impl QuietRanges {
@@ -74,6 +74,7 @@ impl QuietRanges {
                 now,
                 now.checked_add(self.interval)
                     .unwrap_or(Instant::from_nanos(u64::MAX)),
+                1,
             );
         }
     }
@@ -84,13 +85,14 @@ impl QuietRanges {
             .checked_add(self.interval)
             .unwrap_or(Instant::from_nanos(u64::MAX));
         for range in cores.ranges().filter(|range| !range.is_system()) {
-            let (last, next) = self.ranges.entry(range).or_insert((now, next_probe));
+            let (last, next, wait) = self.ranges.entry(range).or_insert((now, next_probe, 1));
             if cores
                 .core(range)
                 .is_some_and(|core| core.role() == Role::Leader)
             {
                 *last = now;
                 *next = next_probe;
+                *wait = 1;
             } else if now >= *next {
                 due.push((range, *last));
                 *next = next_probe;
@@ -106,25 +108,33 @@ impl QuietRanges {
     /// one comparison. A range without a clock is left alone: a system range never has one, and a
     /// replica gets its own at the first tick that sees it.
     ///
+    /// **Each question waits longer after the one before**, two timeouts, then four, then eight, and
+    /// never more than [`ASKS_AFTER`], until a leader is heard. A new question makes the answer to
+    /// the one before worthless ([`Queries`]). With one timeout between them, a node whose answers
+    /// take longer than that would ask for ever and never take one.
+    ///
     /// **The length of the silence before a question proves nothing**, and so it may be short. What
     /// the leader's answer is worth rests on the silence from the question to the deletion
     /// ([`refusal`], [`QuietRanges::still_quiet`]), and this moves no last word.
     // D-254
     pub(crate) fn in_the_way(&mut self, range: RangeId, now: Instant) {
         let one = self.interval / ASKS_AFTER;
-        if let Some((_, next)) = self.ranges.get_mut(&range)
+        // A question that is due already is not asked twice, and does not count twice.
+        if let Some((_, next, wait)) = self.ranges.get_mut(&range)
+            && *next > now
             && now
-                .checked_add(self.interval.saturating_sub(one))
+                .checked_add(self.interval.saturating_sub(one * *wait))
                 .is_some_and(|by| *next <= by)
         {
-            *next = now.min(*next);
+            *next = now;
+            *wait = (*wait * 2).min(ASKS_AFTER);
         }
     }
 
     pub(crate) fn still_quiet(&self, candidate: &Candidate) -> bool {
         self.ranges
             .get(&candidate.descriptor.range)
-            .is_some_and(|&(last, _)| last == candidate.last_contact)
+            .is_some_and(|&(last, ..)| last == candidate.last_contact)
     }
 
     pub(crate) fn forget(&mut self, range: RangeId) {
@@ -135,7 +145,7 @@ impl QuietRanges {
     #[cfg(test)]
     pub(crate) fn silent_since(range: RangeId, last_contact: Instant) -> Self {
         let mut quiet = Self::new(Duration::from_secs(2));
-        quiet.ranges.insert(range, (last_contact, last_contact));
+        quiet.ranges.insert(range, (last_contact, last_contact, 1));
         quiet
     }
 }
@@ -799,7 +809,7 @@ mod tests {
         let mut quiet = QuietRanges::new(Duration::from_secs(2));
         quiet.ranges.insert(
             range,
-            (local.last_contact, Instant::from_nanos(2_000_000_000)),
+            (local.last_contact, Instant::from_nanos(2_000_000_000), 1),
         );
         assert!(quiet.still_quiet(&local));
         quiet.heard(RangeId(7), Instant::from_nanos(3_000_000_000));
@@ -831,7 +841,7 @@ mod tests {
     /// one longest election timeout, 200 ms here, there was neither a word of a leader nor a
     /// question. One nanosecond less is too soon, for a word and for a question alike. The
     /// question names the last word as it was, so that the proof can be held against the silence
-    /// since. A replica in nobody's way still waits ten.
+    /// since. A replica in nobody's way waits ten, before and after.
     // D-254
     #[test]
     fn a_replica_in_the_way_is_asked_about_after_one_timeout_without_a_word_or_a_question() {
@@ -853,12 +863,6 @@ mod tests {
         }
         assert_eq!(quiet.due(&cores, at(310)), [(old, at(100))]);
 
-        // The last question is young, and then it is not. The last word stays what it was.
-        quiet.in_the_way(old, early(510));
-        assert!(quiet.due(&cores, early(510)).is_empty());
-        quiet.in_the_way(old, at(510));
-        assert_eq!(quiet.due(&cores, at(510)), [(old, at(100))]);
-
         // A leader's word is young, and then it is not.
         quiet.heard(old, at(520));
         quiet.in_the_way(old, early(720));
@@ -876,6 +880,107 @@ mod tests {
         // Whoever stands in nobody's way is asked about ten timeouts after its last word.
         assert!(quiet.due(&cores, early(2100)).is_empty());
         assert_eq!(quiet.due(&cores, at(2100)), [(other, at(100))]);
+
+        // Then it stands in the way. That question is young, and then it is not. The last word
+        // stays what it was.
+        quiet.in_the_way(other, early(2300));
+        assert!(quiet.due(&cores, early(2300)).is_empty());
+        quiet.in_the_way(other, at(2300));
+        assert_eq!(quiet.due(&cores, at(2300)), [(other, at(100))]);
+    }
+
+    /// While the replica stays in the way and no leader is heard, the wait between two questions
+    /// doubles: one longest election timeout after the last word, then two, four and eight after
+    /// the last question, and never more than the ten of a replica in nobody's way. One nanosecond
+    /// less is too soon each time, however often the new replica is refused. A leader's word
+    /// starts the waits over.
+    // D-254
+    #[test]
+    fn each_question_about_a_replica_that_stays_in_the_way_waits_twice_as_long() {
+        let old = RangeId(2);
+        let cores = followers(&[old]);
+        let mut quiet = QuietRanges::new(Duration::from_secs(2));
+        let mut then = at(100);
+        assert!(quiet.due(&cores, then).is_empty());
+        for _ in 0..3 {
+            let heard = then;
+            for timeouts in [1, 2, 4, 8, 10, 10] {
+                let wait = Duration::from_millis(200) * timeouts;
+                let (early, next) = (then + (wait - Duration::from_nanos(1)), then + wait);
+                for refused in [then, early, early] {
+                    quiet.in_the_way(old, refused);
+                    assert!(quiet.due(&cores, refused).is_empty(), "{timeouts}");
+                }
+                // Refused twice before the tick, it is asked once and has waited once.
+                for _ in 0..2 {
+                    quiet.in_the_way(old, next);
+                }
+                assert_eq!(quiet.due(&cores, next), [(old, heard)], "{timeouts}");
+                then = next;
+            }
+            then += Duration::from_millis(50);
+            quiet.heard(old, then);
+        }
+    }
+
+    /// An answer that takes longer than one longest election timeout still counts, where the new
+    /// replica is refused at every tick. Whoever asked again after each timeout would make every
+    /// such answer worthless before it came, and the old replica would stand there for good. The
+    /// question whose answer counts is the first that has the time: 400 ms, 800 ms, 1.6 s and 2 s.
+    // D-254
+    #[test]
+    fn a_slow_answer_about_a_replica_in_the_way_still_counts() {
+        let meta: SocketAddr = "127.0.0.1:91".parse().unwrap();
+        let voter: SocketAddr = "127.0.0.1:92".parse().unwrap();
+        let old = candidate().descriptor.range;
+        let cores = followers(&[old]);
+        let mut excluded = candidate().descriptor;
+        excluded.generation += 1;
+        excluded.voters = vec![ServerId(1), ServerId(2), ServerId(4)];
+        // Both reads together, the question that counts, and when its proof is there, all from
+        // the last word on.
+        for (takes, counts, proven) in [
+            (300, 1, 500),
+            (600, 2, 1_200),
+            (1_200, 3, 2_600),
+            (1_900, 4, 4_900),
+        ] {
+            let mut quiet = QuietRanges::new(Duration::from_secs(2));
+            let mut queries = Queries::new(13, 17);
+            let (mut asked, mut answers, mut proof) = (0, Vec::new(), None);
+            for now in (0..=10_000).step_by(10) {
+                quiet.in_the_way(old, at(now));
+                for (range, last_contact) in quiet.due(&cores, at(now)) {
+                    assert_eq!(range, old);
+                    let silent = Candidate {
+                        last_contact,
+                        ..candidate()
+                    };
+                    let read = queries.begin(silent, BTreeSet::from([meta])).unwrap();
+                    asked += 1;
+                    answers.push((now + takes / 2, meta, reply(&read, &excluded)));
+                }
+                let (here, later): (Vec<_>, Vec<_>) =
+                    answers.into_iter().partition(|(by, ..)| *by <= now);
+                answers = later;
+                for (_, from, answer) in here {
+                    match queries.observe(from, answer, |_| Some(voter)) {
+                        Some(Observed::Read(read)) => {
+                            answers.push((now + takes / 2, voter, reply(&read, &excluded)));
+                        }
+                        Some(Observed::Proof(found)) => {
+                            assert!(quiet.still_quiet(&found.candidate));
+                            proof = proof.or(Some((asked, now)));
+                        }
+                        None => {}
+                    }
+                }
+                if proof.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(proof, Some((counts, proven)), "answers after {takes} ms");
+        }
     }
 
     /// Whoever leads its range hears its leader at every tick, and is asked about by nobody,
