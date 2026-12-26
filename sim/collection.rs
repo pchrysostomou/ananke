@@ -655,9 +655,9 @@ impl Report {
     }
 
     /// How much longer the leader that made `ruling` would have waited for the asker before it
-    /// gave its change up: [`SILENT_TIMEOUTS`] maximum election timeouts after it accepted the
-    /// change, or after the last answer to an append that it had of the asker since. `None` if no
-    /// change that adds the asker waited there for its joint entry.
+    /// gave its change up: [`SILENT_TIMEOUTS`] maximum election timeouts after it first accepted
+    /// the change, or after the last answer to an append that it had of the asker since. `None` if
+    /// no change that adds the asker waited there for its joint entry.
     ///
     /// A word of a stream counts for the leader too and is not counted here, so the leader waits
     /// for this long at the least.
@@ -672,7 +672,7 @@ impl Report {
                 TraceEvent::RaftChangeAccepted {
                     range: of, voters, ..
                 } if *of == range && node_of(record) == Some(leader) && voters.contains(&asker) => {
-                    heard = Some(record.at);
+                    heard = heard.or(Some(record.decided));
                 }
                 TraceEvent::RaftChangeGivenUp { range: of, .. }
                     if *of == range && node_of(record) == Some(leader) =>
