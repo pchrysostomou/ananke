@@ -796,7 +796,8 @@ pub async fn apply_command<E: Environment>(
         | Some(Command::DescribeRange)
         | Some(Command::ProbeReplica)
         | Some(Command::MoveReplica { .. })
-        // No server proposes a merge's command yet, so none is in a log (D-240).
+        // The range layer applies a merge's entries itself, and no server proposes `Merge` yet
+        // (D-240, D-NNN). This is the one-group server's, which refuses them all.
         | Some(Command::MergeBegin { .. })
         | Some(Command::Subsume { .. })
         | Some(Command::Merge { .. })

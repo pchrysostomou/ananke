@@ -139,10 +139,10 @@ impl Fabric {
         self.blocked.clear();
     }
 
-    /// Takes every delivery from `from` to `to` that is under way out of the fabric's, and keeps
-    /// it. How many that is. A frame whose last byte is not written yet has not left.
+    /// The deliveries from `from` to `to` that are under way. A frame whose last byte is not
+    /// written yet has not left.
     // D-215
-    pub(super) fn hold(&mut self, from: NodeId, to: NodeId, now: Instant) -> usize {
+    fn under_way(&self, from: NodeId, to: NodeId, now: Instant) -> Vec<(Instant, u64)> {
         let queued: BTreeSet<(Instant, u64)> = self
             .queues
             .values()
@@ -153,8 +153,7 @@ impl Fabric {
                 deliveries.map(|&(delay, seq)| (frame.written + delay, seq))
             })
             .collect();
-        let under_way: Vec<(Instant, u64)> = self
-            .deliveries
+        self.deliveries
             .iter()
             .filter(|(key, delivery)| {
                 delivery.from_node == from
@@ -162,13 +161,41 @@ impl Fabric {
                     && !queued.contains(key)
             })
             .map(|(key, _)| *key)
-            .collect();
+            .collect()
+    }
+
+    /// Takes every delivery from `from` to `to` that is under way out of the fabric's, and keeps
+    /// it. How many that is.
+    // D-215
+    pub(super) fn hold(&mut self, from: NodeId, to: NodeId, now: Instant) -> usize {
+        let under_way = self.under_way(from, to, now);
         let frames = under_way.len();
         if frames > 0 {
             let taken = under_way
                 .into_iter()
                 .filter_map(|key| self.deliveries.remove(&key));
             self.held.entry((from, to)).or_default().extend(taken);
+        }
+        frames
+    }
+
+    /// Keeps a second delivery of every frame from `from` to `to` that is under way. How many
+    /// that is.
+    // D-249
+    pub(super) fn copy(&mut self, from: NodeId, to: NodeId, now: Instant) -> usize {
+        let copies: Vec<Delivery> = self
+            .under_way(from, to, now)
+            .iter()
+            .filter_map(|key| self.deliveries.get(key))
+            .map(|delivery| Delivery {
+                msg: delivery.msg.clone(),
+                dup: true,
+                ..*delivery
+            })
+            .collect();
+        let frames = copies.len();
+        if frames > 0 {
+            self.held.entry((from, to)).or_default().extend(copies);
         }
         frames
     }
