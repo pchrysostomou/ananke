@@ -1649,22 +1649,22 @@ only when its consequence lands.
     2044-2047), so a `RaftConfig`'s `learners` is always empty; a replica of L on a node
     that lacks R, a learner or not, is caught by the last clause if it merges at all.
     Cheap, exact.
-12. **A freeze ends only by its merge or an abort that took effect.** Fold
-    `RangeSubsumed`, `RangeMerged`, `RangeMergeAborted`, `RangeUnfrozen` and
-    `RangeDescriptor`, in record order, by first apply across replicas. An attempt is
-    known by L and `h`, a freeze by R and `f`. A `RangeUnfrozen { range: R, from: L,
-    begun: h, subsumed: f }` is a violation unless one of two records stands before it: a
-    `RangeMergeAborted { range: L, right: R, begun: h }`, or a start's statement of L that
-    only an abort of `h` leaves. That one is at an applied index above `h`, is `Live`, and
-    is otherwise the descriptor that L last had while it was `Merging` with `h`; a merge
-    raises the generation and moves the end. A crash between the abort's batch and its
-    record leaves no other trace of it. A merge and an unfreeze of one freeze or of one
-    attempt are a violation whichever comes first; so are a merge and an abort of one
-    attempt. Where a crash cut the record of a freeze, a merge or an unfreeze, the next
-    descriptor that shows it counts (D-244). The first clause sees an unfreeze
-    whose apply lands before any abort of its attempt took effect; the proposal itself is
-    not traced, so an unfreeze proposed early whose apply happens to follow the abort is
-    seen only if the merge wins. Cheap.
+12. **A freeze ends only by its merge or an abort that took effect.** Fold `RangeSubsumed`,
+    `RangeMerged`, `RangeMergeAborted`, `RangeUnfrozen` and `RangeDescriptor`, in record
+    order, by first apply across replicas, and `NodeCrashed` and `RangesRestated`, between
+    which a node states what it has. An attempt is known by L and `h`, a freeze by R and
+    `f`. A `RangeUnfrozen { range: R, from: L, begun: h, subsumed: f }` is a violation
+    unless one of two records stands before it: a `RangeMergeAborted { range: L, right: R,
+    begun: h }`, or a start's statement of L that only an abort of `h` leaves. That one is
+    at an applied index above `h`, is `Live`, and is otherwise the last descriptor shown of
+    L below that index, which was `Merging` with `h`; a merge raises the generation and
+    moves the end. A crash between the abort's batch and its record leaves no other trace
+    of it. A merge and an unfreeze of one freeze or of one attempt are a violation
+    whichever comes first; so are a merge and an abort of one attempt. Where a crash cut
+    the record of a freeze, a merge or an unfreeze, the next descriptor that shows it
+    counts (D-244). The first clause sees an unfreeze whose apply lands before any abort of
+    its attempt took effect; the proposal itself is not traced, so an unfreeze proposed
+    early whose apply happens to follow the abort is seen only if the merge wins. Cheap.
 13. **Incoming voters are caught up** (a rule fold, D-029). Fold `RaftChangeAccepted`,
     `RaftLearnerRound`, the leader's `RaftProgressReset` and `RaftConfig`, and what each
     learner takes into its log, by its terms. At a leader's `RaftConfig` that is joint and adds
@@ -1809,12 +1809,15 @@ only when its consequence lands.
     here, nor by check 14 or the re-add window below. Checks 8 and 23 read it from the next
     start (D-167). Cheap, exact.
 22. **Changes are accepted only on a live range, by a leader that has applied its term's
-    first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with every descriptor that
-    the trace has shown, those that a start states included, `RaftLeader`, and each
-    leader's `RaftApply`s. Two things are violations: a `RaftChangeAccepted` where the
-    range is `Merging` or `Subsumed` at the later of its `applied` and the last index at
-    which the accepting node has shown its own replica (D-244), and one whose leader has
-    traced no `RaftApply` of an entry of its own term. Cheap, exact.
+    first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with every
+    `RangeDescriptor`, those that a start states included, `RaftLeader`, `RaftTerm` and
+    `RaftRecovered`, which end a leadership, and each leader's `RaftApply`s. Two things are
+    violations, each with a verdict of its own: a `RaftChangeAccepted` where the range is
+    `Merging` or `Subsumed` at the later of its `applied` and the last index at which the
+    accepting node has shown its own replica (D-244), and one whose leader has traced no
+    `RaftApply` of an entry of its own term at or below that `applied`. A `RangeCreated`
+    names no state, so the first says nothing of a state that only an install brought.
+    Cheap, exact.
 23. **A range comes back to a node no older than it left** (a rule fold, D-211). Fold
     `RangeCollectionAnswered`, `RangeRemoved`, `RangesRestated`, `RangeCreated`,
     `RangeDescriptor`, `RaftRefused`, and each replica's `RaftTerm`, `RaftVote` and

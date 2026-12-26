@@ -119,9 +119,10 @@
 //! **Each fold has a verdict of its own** ([`Fold`], [`Checker::verdict_of`]), so that a
 //! run in which two folds are in violation shows both: [`Checker::verdict`], which
 //! stops a run, reports the first of them in the order 7, 9, 10, 16, 17, 18, 20, then
-//! check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, and check 19, which comes
-//! after every other so that a violation another fold names on the same records stays
-//! that fold's (PROPOSED D-140); and a catch read through it alone would
+//! check 8's overlap, install, created-twice and non-voter's clauses, checks 22, 14, 15, 21 and 23, the bound on a move, check 19,
+//! check 12 and check 22's clause on a merge. The last three come after every other so that a
+//! violation another fold names on the same records stays that fold's (PROPOSED D-140,
+//! D-NNN); and a catch read through it alone would
 //! credit every write applied outside its span to check 9 and never show check 10 trip
 //! on the same write (D-106). Check 8's four clauses are a verdict each ([`Fold::Overlap`],
 //! [`Fold::RightHalf`], [`Fold::InstallSpan`], [`Fold::CreatedTwice`]), and the right half's is
@@ -4753,8 +4754,9 @@ impl ChangeAfterFirstApply {
     }
 }
 
-/// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 14 to 17 and
-/// 19 to 24, check 18's two clauses and check 8's five, each with a verdict of its own
+/// One of the range layer's folds' verdicts: SHARD.md §8's checks 7, 9, 10, 12, 14 to 17,
+/// 19 to 21, 23 and 24, two clauses each of checks 18 and 22 and check 8's five, each with a
+/// verdict of its own
 /// in [`Checker`]. Check 25 has its own fold ([`Routes`]).
 // D-106: a verdict per fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -4874,11 +4876,12 @@ impl Fold {
     /// fold before them reports moves to them — check 18's reused id, which the
     /// created-twice clause also sees at the second split's creation, stays check 18's
     /// (D-116) — and check 8's right half's clause and check 24 not at all
-    /// (D-107, D-128, D-216). Check 22's first-entry clause and the removal checks follow check 8. Check 19 comes last: it is the cluster-wide property the
+    /// (D-107, D-128, D-216). Check 22's first-entry clause and the removal checks follow check 8. Check 19 comes after them: it is the cluster-wide property the
     /// others leave implicit, so where it trips beside one of them — check 8's overlap
     /// clause at two spans of one node, check 18's split clause at a right half written
-    /// short — the verdict names the other, and check 19 is named only where no other
-    /// fold sees anything (PROPOSED D-140).
+    /// short — the verdict names the other, and check 19 is named only where none of them
+    /// sees anything (PROPOSED D-140). Check 12 and check 22's clause on a merge are last, so
+    /// that a run which another fold names keeps its words (D-NNN).
     // D-107
     // D-116: the created-twice clause.
     // D-228: the clause on a non-voter, last of check 8's.
@@ -4907,7 +4910,7 @@ impl Fold {
         Self::ChangeWhileMerging,
     ];
 
-    /// The check of SHARD.md §8 the fold is; check 8 is five folds and check 18 two. The bound on
+    /// The check of SHARD.md §8 the fold is; check 8 is five folds, checks 18 and 22 two each. The bound on
     /// a move has no number there, and is 0 here.
     #[must_use]
     pub const fn check(self) -> u32 {
@@ -5204,8 +5207,8 @@ impl Checker {
 
     /// The first violation, in [`Fold::VERDICT`]'s order: 7, 9, 10, 16, 17, 18, 20, then
     /// check 8's overlap clause, its install, created-twice and non-voter's clauses, so that
-    /// earlier violations keep their order, followed by checks 22, 14, 15, 21 and 23, the bound on a move, and check 19 last, for the
-    /// same reason (PROPOSED D-140). This is what stops a run, and it names one fold where several may
+    /// earlier violations keep their order, followed by checks 22, 14, 15, 21 and 23, the bound on a move, check 19, check 12 and check 22's
+    /// clause on a merge, for the same reason (PROPOSED D-140, D-NNN). This is what stops a run, and it names one fold where several may
     /// be in violation: read [`Checker::verdict_of`] for what each fold found. Check 8's
     /// right half's clause is folded and **not** in it (D-107): it is read apart
     /// ([`Fold::RightHalf`]), and asserted under the owner's reading R by the node sweep
