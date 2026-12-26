@@ -376,21 +376,22 @@ pub enum TraceEvent {
         /// The one used instead; 0 is the empty state.
         to: u64,
     },
-    /// Recovery could not read an SSTable the manifest lists and dropped it; the
-    /// writes in its sequence range are lost.
+    /// Recovery could not read an SSTable the manifest lists, or found another table in
+    /// its place, and dropped it; the writes in its sequence range are lost.
     SstDropped {
         /// The table's number.
         number: u64,
-        /// The lowest sequence number it held.
+        /// The lowest sequence number the manifest says it held.
         first_seq: u64,
-        /// The highest sequence number it held.
+        /// The highest.
         max_seq: u64,
         /// The smallest key the manifest says it held: what attributes the loss to the
         /// ranges whose keys it covers (#45; D-113).
         first_key: Bytes,
         /// The largest.
         last_key: Bytes,
-        /// What was wrong with it.
+        /// What was wrong with it: `missing`, `unreadable`, `corrupt`, or the first field
+        /// in which an intact table differs from the manifest's entry (D-233).
         reason: &'static str,
     },
     /// Recovery removed a file no manifest refers to: an SSTable or manifest whose
@@ -1034,6 +1035,22 @@ pub enum TraceEvent {
         /// Those whose write is numbered after that.
         newer: Vec<Bytes>,
     },
+    /// A node holds the core of its own replica for a live install of the range (D-066): the
+    /// stream is whole, and the core takes no tick, no message and no request until the hold ends.
+    /// It ends at the switch, with the restored replica's `RaftRecovered`, or with no switch, at a
+    /// [`TraceEvent::RaftSnapshotReleased`]. A crash ends it with neither record, and so does the
+    /// run's end.
+    ///
+    /// Traced by the node's `raft` task in the step that takes the hold. The records at the two
+    /// ends are dated back to that step, so they say as much of a hold that ends in one of them.
+    /// Of one that a crash cuts, or that the node never ends, this is the only record.
+    // D-237
+    RaftSnapshotHeld {
+        /// The server.
+        server: u64,
+        /// The range whose replica it holds.
+        range: u64,
+    },
     /// A range's live install let the range's hold go with no replica restored
     /// (D-066): the install was abandoned (the staged bytes unusable, the snapshot
     /// overlapping, the store caught up, the stream gone) or its switch rebuilt no
@@ -1047,7 +1064,8 @@ pub enum TraceEvent {
     /// in a switch says the same with two records, the switch's completion
     /// (`RaftSnapshot`, decided at the hold) and the restored replica's
     /// `RaftRecovered`. Without this record a hold that ended with no switch could not
-    /// be told from a core that was running.
+    /// be told from a core that was running. Where the hold begins has a record of its own
+    /// since D-237, [`TraceEvent::RaftSnapshotHeld`].
     // PROPOSED(D-134): a hold let go with no switch is traced.
     RaftSnapshotReleased {
         /// The server.
@@ -1214,6 +1232,22 @@ pub enum TraceEvent {
         /// Whether the next stream is from a fresh take.
         retake: bool,
     },
+    /// A node gave the receive slot of one snapshot stream to another: every slot was taken,
+    /// `by`'s stream asked for one, and `from`'s had got no further for longer than a leader
+    /// goes on with a chunk that nobody answers, and as long again (RAFT.md §1).
+    // D-238: a slot whose stream stands still goes to one that asks.
+    RaftSnapshotSlotPassed {
+        /// The receiving node.
+        server: u64,
+        /// The range whose stream lost the slot.
+        range: u64,
+        /// The sender of that stream.
+        from: u64,
+        /// The range whose stream has the slot now.
+        by_range: u64,
+        /// The sender of that one.
+        by: u64,
+    },
     /// A leader's `matched` for a follower rose for the first time under the store
     /// incarnation the follower's answer carried: the first rise after the leader
     /// recorded that incarnation, whether as its first record or by a change
@@ -1372,6 +1406,24 @@ pub enum TraceEvent {
         term: u64,
         /// The append's previous index, which the rejection repeats.
         prev_index: u64,
+    },
+    /// An answer to a peer's Raft request went back to the transport sender of the frame that
+    /// carried the request, because the node has no route to the server that asked (SHARD.md §5;
+    /// D-230). Traced once per answer, as it is put in the frame that leaves, and never where a
+    /// route exists. A placeholder's rejection of an append is [`PlaceholderRefusalReturned`]
+    /// instead.
+    ///
+    /// [`PlaceholderRefusalReturned`]: TraceEvent::PlaceholderRefusalReturned
+    // D-230
+    AnswerReturned {
+        /// The node that answered.
+        server: u64,
+        /// The range the answer is about.
+        range: u64,
+        /// The server that asked, as the Raft frame named it. `MessageSent` carries the address.
+        to: u64,
+        /// What the answer is, as `RaftInboxDropped` names a message.
+        kind: &'static str,
     },
     /// A node dropped a Raft message because it has no route to the server it is for: no
     /// address in configuration, none in the configuration of a range on the node, and none
@@ -2016,30 +2068,59 @@ impl CollectionRefusal {
     }
 }
 
-/// A range's state (SHARD.md §6): the `state` of
+/// A range's state (SHARD.md §1, §6): the `state` of
 /// [`TraceEvent::RangeDescriptor`], which moves along `Live` → `Merging` → `Live`
 /// or `Live` → `Subsumed` → `Live`.
+///
+/// Both states of a merge name its attempt: the range on the left, L, and the index of the
+/// `MergeBegin` entry in L's log. Two attempts of one pair of ranges are two states.
 // PROPOSED(D-069): defined here; emitted by the stage that builds what it reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+// D-240: the fields of the two states, one of which is a key, so the type is not `Copy`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum RangeState {
     /// Serving.
     Live,
-    /// A merge of the range to its right is under way.
-    Merging,
-    /// The range is frozen into its left neighbour's merge.
-    Subsumed,
+    /// A merge of the range to its right is under way. The range serves, and takes no split
+    /// and no change of voters.
+    Merging {
+        /// The range to the right, which the merge would end.
+        right: u64,
+        /// The right range's generation when the attempt began.
+        right_generation: u64,
+        /// The index of the `MergeBegin` entry in this range's log.
+        begun: u64,
+    },
+    /// The range is frozen for its left neighbour's merge. It serves nothing.
+    Subsumed {
+        /// The range to the left, which would take this one in.
+        into: u64,
+        /// That range's start key, encoded. Meta answers by key and not by range id, and the
+        /// start of a range never changes while it lives, so this key finds it, or the range
+        /// that took it in.
+        into_start: Bytes,
+        /// The index of the `MergeBegin` entry in that range's log.
+        begun: u64,
+        /// The index of the `Subsume` entry in this range's log.
+        index: u64,
+    },
 }
 
 impl RangeState {
     /// The name the moirae bridge writes.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             RangeState::Live => "live",
-            RangeState::Merging => "merging",
-            RangeState::Subsumed => "subsumed",
+            RangeState::Merging { .. } => "merging",
+            RangeState::Subsumed { .. } => "subsumed",
         }
+    }
+
+    /// Whether the range is frozen for a merge, whichever attempt froze it.
+    #[must_use]
+    pub fn is_subsumed(&self) -> bool {
+        matches!(self, RangeState::Subsumed { .. })
     }
 }
 
