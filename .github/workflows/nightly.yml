@@ -68,6 +68,7 @@ jobs:
       # A failing shard does not cancel the others: the night's result is every
       # sweep's verdict, not the first one.
       fail-fast: false
+      max-parallel: 5
       matrix:
         # Every shard of the table, and `rest`. On one line, because
         # scripts/check-nightly-shards.sh reads it and holds it to the table (D-206).
