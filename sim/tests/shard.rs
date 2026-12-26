@@ -2149,6 +2149,22 @@ fn a_server_without_pre_vote_is_caught_by_the_isolations_on_the_sharded_sweep() 
     assert!(said(&found, "pre-vote:") > 0, "no isolation raised a term");
 }
 
+/// A server that a change of voters has left out, and that still counts as one, never stands for
+/// election under this variant (D-213). It takes a run that has both moves and crashes. The timer
+/// check names it on 142 of 1,000 seeds, and the majority rule on none of them. The gate and CI
+/// run 20 seeds of this, and one of those shows it, so the catch is asserted where the tier runs
+/// 100 (D-061).
+#[test]
+fn a_left_out_server_that_never_stands_is_caught_by_the_timers_on_the_sharded_sweep() {
+    let found = core_variant("LeftOutNeverStands", Variant::LeftOutNeverStands);
+    if found.len() >= 100 {
+        assert!(
+            said(&found, "timers:") > 0,
+            "no server that a change left out was missed by the timer check"
+        );
+    }
+}
+
 /// Phase 2's timer variant: 30 of 100 seeds by the timer check, and 5 more by the write bound.
 /// It prints the seeds where PROPOSED D-134's arm changes the number of gaps the check finds.
 // PROPOSED(D-134): the arm's effect on the variant, printed.

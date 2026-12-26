@@ -40142,7 +40142,8 @@ Replay with `cargo test -p ananke-raft --test membership`,
 - **No bound is proved.** The worlds measure the wait, 63 ticks at the most, and 98 in the review's.
 - **The sweeps.** None that draws moves with crashes exists yet. When one does, the majority rule
   catches `LeftOutNeverStands` there. **Amended by D-239:** one does now, and there the timer check
-  catches it and not the majority rule, on 142 of 1,000 seeds (run 51929164927).
+  catches it and not the majority rule, on 142 of 1,000 seeds (run 51929164927). The test is
+  `a_left_out_server_that_never_stands_is_caught_by_the_timers_on_the_sharded_sweep`.
 - **One bit.** The set of variants was a `u32` here, and one bit of it was left free. With D-215's
   rules 5 and 6 it is a `u64`.
 
