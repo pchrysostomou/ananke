@@ -4396,7 +4396,7 @@ impl Report {
     pub fn reached(&self) -> (reached::Reached, Vec<reached::Phase>) {
         let reached = reached::Reached::of(self.records());
         let clock = |at: Instant| {
-            (self.checked.header.node_time(self.admin, at)).expect("the admins' node is the run's")
+            (self.checked.run.node_time(self.admin, at)).expect("the admins' node is the run's")
         };
         let refused = (self.driver.while_changing.iter())
             .map(|(range, node, at)| reached.phase_at(*range, *node, *at, clock))
