@@ -2372,7 +2372,10 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   back streams or the wire has kept; after a restart or a lost store, and after a second
   removal; out of a split that the log brings again; and in a term that the group has not
   reached. Two of its shapes crash a node inside the switch that deletes its right half,
-  where the disk can keep the deletion and the trace has no record of it (D-167).
+  where the disk can keep the deletion and the trace has no record of it (D-167). In
+  `collection-in-the-way` a node's old replica lies over the span of a new range's: the
+  node asks at its first refusal, deletes the old one on the answer and has the new one
+  within 1 s, or within 2 s where the first answer is lost (D-254).
 - `sim/balance.rs`: a thousand ranges made by driver splits (Q18) on ten nodes, an
   eleventh added and a non-bootstrap node removed, under Phase 2's network faults with
   every crash restarted, at most four moves across the cluster and one per range at
@@ -2411,6 +2414,10 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `MoveNeverRetried` | §7: a rebalancer that finds the old voters after a bound traces the move abandoned and may begin it again; the variant keeps waiting on a change a leadership change abandoned (D-032), counted in flight, and traces nothing | the bound of §8 on a move being traced done or abandoned | `sim/move.rs`, a move begun again, whose leader crashes while it feeds the learner; the sharded sweep's leader crash during a learner's catch-up |
 | `RebalancerIgnoresLeaders` | SPEC §4: the rebalancer balances range count and leader count; the variant balances replicas only | the balance check of §8: leaders gathered where splits put them (Q21) stay there | `sim/balance.rs` |
 | `MetaOverwritesByArrival` | §1: the meta range keeps, per key, the descriptor of the highest generation; the variant stores each update as it arrives | check 16 at the first key whose named generation falls; the meta convergence bound of §8 when the regressed record names a range that no longer exists | `Fault::MetaReorder` |
+
+`ReplicaInTheWayWaits` (D-254) is an instrument outside this count. A node that refuses a
+new replica for an old one in its way asks nothing for it, and the old one waits its ten
+timeouts, as before D-254.
 
 The checks about time in §8 are bounds, not properties: chosen so the correct system
 never trips them over ten thousand seeds, as RAFT.md §5 chooses its own. A bound the
