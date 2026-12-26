@@ -258,6 +258,7 @@ impl Small {
                 None => 0,
                 Some(Pending::Move { from, to }) => 1 + 2 * (byte(from) + 8 * byte(to)),
                 Some(Pending::Transfer { to }) => 128 + byte(to),
+                Some(Pending::HandOver) => 254,
                 Some(Pending::Change) => 255,
             });
         }
