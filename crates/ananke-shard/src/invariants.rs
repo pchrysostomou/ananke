@@ -145,6 +145,7 @@
 // D-228: check 8's clause on a node that is no voter at a split.
 // D-234: the bound on a move.
 
+pub mod balance;
 mod configurations;
 use configurations::{Candidate, Configurations};
 mod durable;
