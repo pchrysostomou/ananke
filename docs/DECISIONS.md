@@ -47332,6 +47332,17 @@ the sweep, and belongs to the harder moves that are to come there.
   server whose change was given up out of that queue. No run of the variant gives a change up, so none shows
   that line.
 
+**Put right after the merge.** Three points of the review of this entry's last commit. (1) Seed 507 waited
+1.991148 s, so the longest of those waits is 1.9911 s and not 1.9912 s. (2) The test of the deaf leader is
+older than this entry, and nights before it had run its seeds 100 to 999. New was what the test asks of a
+change that is given up. (3) No test held a leader to counting from the first of several equal requests. One
+that starts the silence over at each of them stayed green in 159 tests, and an operator that asks again and
+again would have kept the change of a silent server open for good.
+`every_answer_that_the_leader_takes_starts_the_silence_over` asks for the same change a second time now, one
+tick before the bound, and names that leader
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51977359902)). `left_to_the_change` in the
+simulation of a collection counts from the first request too.
+
 ---
 
 ## D-246 — A node says which replicas it holds, from its memory and without a write to any log (SHARD.md §7, Q31; Stage E, R3; decided under the owner's delegation)
