@@ -252,3 +252,71 @@ fn a_closed_split_that_a_stream_still_names_is_not_open_again_after_a_restart() 
     assert_eq!(story.record, [vec![], vec![]], "{story:?}");
     assert_eq!(story.restarted, [], "{story:?}");
 }
+
+/// A start takes a range's record for what is open, but for a split that the node knows to be
+/// closed: its replica of the right half is past the split's entry, or it has left the right
+/// half. A replica that stands at the split's entry, and none at all, say nothing.
+#[test]
+fn a_start_opens_what_is_on_record_but_for_what_the_node_knows_to_be_closed() {
+    let mark = Mark {
+        excluded_at: 3,
+        term: 4,
+        vote: None,
+    };
+    for (applied, left, open) in [
+        (None, false, true),
+        (Some(SPLIT.index), false, true),
+        (Some(SPLIT.index + 1), false, false),
+        (None, true, false),
+    ] {
+        let (found, _) = on_a_node(move |env| async move {
+            let stores: std::sync::Mutex<BTreeMap<_, Arc<RaftStore<_>>>> =
+                std::sync::Mutex::default();
+            if let Some(applied) = applied {
+                let right = right_at(&env, "/right", applied).await;
+                lock(&stores).insert(SPLIT.right, right);
+            }
+            let all = [(SPLIT.right, mark)];
+            let marks = Marks::as_left(&all[..usize::from(left)]);
+            let table = OpenSplits::default();
+            open_splits::start(&table, vec![(R2, vec![SPLIT])], &stores, &marks);
+            table.of(R2)
+        });
+        let expected = if open { vec![SPLIT] } else { vec![] };
+        assert_eq!(found, expected, "applied {applied:?}, left {left}");
+    }
+}
+
+/// The first entry of the right half's own closes the split, in the table and on record, and the
+/// split's entry does not. Where another holds the parent nothing is written and the split stays
+/// open: an install that is under way writes the record too.
+#[test]
+fn a_split_is_closed_on_record_and_never_under_anothers_hold() {
+    let (seen, _) = on_a_node(|env| async move {
+        let (task, store, ..) = task_on(&env, R2, &[]).await;
+        let later = OpenSplit {
+            right: RangeId(8),
+            index: 29,
+            term: 2,
+        };
+        let mut batch = ananke_storage::WriteBatch::new();
+        open_splits::record_into(store.prefix(), &[SPLIT, later], &mut batch);
+        store.engine().write(batch, true).await.expect("the record");
+        task.switching.open.set(R2, vec![SPLIT, later]);
+        let mut held = Some(task.switching.try_enter(R2).expect("nobody holds P"));
+        let mut seen = Vec::new();
+        for committed in [29, 28, 29] {
+            open_splits::close(&task.switching, &task.stores, SPLIT.right, committed)
+                .await
+                .expect("the write");
+            let on_record = open_splits::recorded(&store).await.expect("the record");
+            assert_eq!(on_record, task.switching.open.of(R2), "at {committed}");
+            seen.push(on_record);
+            // The hold is let go behind the first try.
+            drop(held.take());
+        }
+        (seen, later)
+    });
+    let (seen, later) = seen;
+    assert_eq!(seen, [vec![SPLIT, later], vec![SPLIT, later], vec![later]]);
+}
