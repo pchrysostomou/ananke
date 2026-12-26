@@ -1190,7 +1190,12 @@ mod tests {
                 (
                     "one generation, another state",
                     RangeDescriptor {
-                        state: RangeState::Subsumed,
+                        state: RangeState::Subsumed {
+                            into: 1,
+                            into_start: user_key(b""),
+                            begun: 9,
+                            index: 12,
+                        },
                         ..at(4, [1, 2, 4])
                     },
                 ),
