@@ -46825,8 +46825,9 @@ and node 3's core took 76 for how far node 2 had its own log. No placeholder had
 A leader only appends, and what a follower holds of its log came from it. So an answer that says more than the leader's log holds is
 about another log. The leader leaves out all of it, whether it is a follower's answer or the end of a snapshot's stream, and traces
 `RaftAnswerBeyondLog`. Counted, it could commit an entry that the follower never had. The correct node's sweeps assert that there is
-none. Measured before the guard: 2 of 1,000 seeds of the node's sweep under `IdBlockResumed`, each on an id that two splits had named,
-and none on the correct node on 1,000 seeds of that sweep, 1,000 of the sharded one and 200 of each directed run.
+none. Measured before the guard, over 6,000 seeds of the node's sweep under `IdBlockResumed`: 5 with this rule and 1 where no
+placeholder votes, each on an id that two splits had named. So it was there before the rule. Whether the rule makes it more frequent
+these counts do not say. The correct node had none on 1,000 seeds of that sweep, 1,000 of the sharded one and 200 of each directed run.
 
 ### Where it is not what was asked
 
