@@ -491,7 +491,13 @@ impl State {
             let Some((leader, log, safe)) = self.led[place(of)] else {
                 continue;
             };
-            if usize::from(leader) == at {
+            // A leader sends to node 3 where its configuration has it, or while it brings node 3 in,
+            // which it begins once its own first entry is committed.
+            let first = (1..=log.len).find(|index| log.entry(*index).0 == of);
+            let (old, new) = log.voters(out);
+            let brings_in = first.is_some_and(|first| safe >= first);
+            let sends = at != NEW || (old | new) & bit(NEW) != 0 || brings_in;
+            if usize::from(leader) == at || !sends {
                 continue;
             }
             if node.replica && of >= node.term || without == Without::TheRefusal {
