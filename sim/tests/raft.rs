@@ -1429,8 +1429,15 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
 /// quiesces the engine at 16.669 s. It goes down before that refusal is traced, and the start that
 /// refuses the store, at 16.818 s, does so on a marker of which nothing can be read
 /// ([`refused_on_its_marker_after_a_loss`]). The run as found stays.
+///
+/// D-249 and D-250 moved the run again. Its three refusals as built and its two under the
+/// correct server are for damaged files, and no recovery loses state. So both halves of D-231
+/// stand on the run before the two, and the absence is asserted on the run as it stands. A
+/// server that is started again after such a loss is as common as before, 198 of seeds 0..1000
+/// as built and 197.
 // D-221: the seed as it was found.
 // D-231: both halves on the server as it stands.
+// D-249, D-250: no loss on the run as it stands.
 #[test]
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
 fn seed_687_which_the_premerge_found_stays_green() {
@@ -1449,20 +1456,38 @@ fn seed_687_which_the_premerge_found_stays_green() {
             .collect()
     };
 
-    // D-231: on the server as it stands the seed reaches both halves, on server 3. As built,
+    // D-249, D-250: as things stand no store of the seed is refused for lost state, as built or not,
+    // so there is no loss that could be forgotten.
+    for variant in [Variant::RefusalNotDurable, Variant::Correct] {
+        let now = raft::run(687, variant);
+        now.check().unwrap();
+        assert!(
+            !refusals(&now).is_empty(),
+            "seed 687 under {variant:?} refuses no store at all, so the absence below says nothing: \
+             re-audit the pin"
+        );
+        let lost = lost_state(&now);
+        assert!(
+            lost.is_empty() && now.restarts_after_lost_state_refusal().is_empty(),
+            "seed 687 under {variant:?} refuses a store for lost state again on the server as it \
+             stands ({lost:?}): run the pin there"
+        );
+    }
+
+    // D-231: on the run before D-249 and D-250 the seed reaches both halves, on server 3. As built,
     // up to the laundering: no open of that store succeeds, and an install replaces it.
-    let now = raft::run(687, Variant::RefusalNotDurable);
+    let now = run_before_d_249(687, Variant::RefusalNotDurable);
     let at = ananke_env::Instant::from_nanos(17_288_212_432);
     assert_eq!(
         (now.check().err(), lost_state(&now)),
         (None, vec![(3, at)]),
         "seed 687 as built is caught, or no longer refuses server 3 alone for lost state, on the \
-         server as it stands: re-audit the pin"
+         run before D-249: re-audit the pin"
     );
     assert!(
         crashes_while_refused(&now) > 0 && !now.restarts_after_lost_state_refusal().is_empty(),
-        "seed 687 as built no longer crashes the refused server and starts it again on the server \
-         as it stands: re-audit the pin"
+        "seed 687 as built no longer crashes the refused server and starts it again on the run \
+         before D-249: re-audit the pin"
     );
     let opened = now.records.iter().find(|r| {
         r.at > at
@@ -1475,9 +1500,9 @@ fn seed_687_which_the_premerge_found_stays_green() {
     assert!(
         !opened.is_some_and(|r| matches!(r.event, TraceEvent::RaftRecovered { .. })),
         "seed 687 as built opens the store that lost state again before an install replaces it, on \
-         the server as it stands, so the loss may be laundered: {opened:?}; re-audit the pin"
+         the run before D-249, so the loss may be laundered: {opened:?}; re-audit the pin"
     );
-    let now = raft::run(687, Variant::Correct);
+    let now = run_before_d_249(687, Variant::Correct);
     now.check().unwrap();
     refused_on_its_marker_after_a_loss(&now, 3, "the marker itself cannot be read");
 
@@ -1684,25 +1709,43 @@ fn refused_on_its_marker_after_a_loss(report: &raft::Report, server: u64, mark: 
 /// seeds 0..1000 that reaches it is seed 10, on the same server. 60 of them do, where 50 did. The
 /// words that this test looked for until then fit a marker that cannot be read as well
 /// ([`marker_says`]). It asks for the mark of the loss itself now.
+///
+/// D-249 and D-250 moved both seeds. Seed 5 refuses the stores of servers 1 and 2 now and seed
+/// 10 those of servers 1 and 3, and none of them on the mark of a loss. The pin stands on seed
+/// 4: server 2 is refused for a lost table at 11.716 s, starts again at 11.740 s and is refused
+/// on its mark at 11.750 s. 78 of seeds 0..1000 have such a refusal, and 62 before.
 // D-221: the durable mark, pinned on a seed that reaches it.
 // D-231: that seed is 10.
+// D-249, D-250: that seed is 4.
 #[test]
 fn seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark() {
-    let now = raft::run(5, Variant::Correct);
-    now.check().unwrap();
-    assert!(
-        refusals(&now).is_empty(),
-        "seed 5 refuses a store again on the server as it stands: see whether the pin fits there"
-    );
+    for seed in [5, 10] {
+        let now = raft::run(seed, Variant::Correct);
+        now.check().unwrap();
+        let refused = refusals(&now);
+        assert!(
+            !refused.is_empty(),
+            "seed {seed} refuses no store at all, so the absence below says nothing: re-audit the \
+             pin"
+        );
+        assert!(
+            !refused
+                .iter()
+                .any(|e| matches!(e, TraceEvent::RaftRefused { reason, .. }
+                if marker_says(reason).is_some_and(|mark| mark.starts_with(LOST_STATE)))),
+            "seed {seed} refuses a store on its durable mark again on the server as it stands: see \
+             whether the pin fits there: {refused:?}"
+        );
+    }
 
-    let report = raft::run(10, Variant::Correct);
+    let report = raft::run(4, Variant::Correct);
     report.check().unwrap();
     let records = &report.records;
     let on = |r: &TraceRecord| r.node.map(|at| u64::from(at.get())) == Some(2);
     let refused = |r: &TraceRecord, why: &str| matches!(&r.event, TraceEvent::RaftRefused { server: 2, reason } if reason.contains(why));
     let next = |from: usize, what: &str, is: &dyn Fn(&TraceRecord) -> bool| {
         from + records[from..].iter().position(is).unwrap_or_else(|| {
-            panic!("seed 10 no longer has {what}: pin another seed that reaches the mark")
+            panic!("seed 4 no longer has {what}: pin another seed that reaches the mark")
         })
     };
     let lost = next(0, "a refusal of server 2 for lost state", &|r| {
@@ -1712,7 +1755,7 @@ fn seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark() {
         records[..lost]
             .iter()
             .any(|r| on(r) && matches!(r.event, TraceEvent::EngineQuiesced { .. })),
-        "seed 10 refuses server 2 for lost state without a quiesced engine"
+        "seed 4 refuses server 2 for lost state without a quiesced engine"
     );
     let restarted = next(
         lost,
@@ -1737,7 +1780,7 @@ fn seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark() {
     });
     assert_eq!(
         worked, None,
-        "seed 10's quiesced engine does work between the two refusals (D-044), or an install \
+        "seed 4's quiesced engine does work between the two refusals (D-044), or an install \
          replaced the store"
     );
 }
@@ -1845,6 +1888,13 @@ fn seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_a
 /// since D-212, D-221. Since D-231 seeds 2509, 3087 and 5203 have it. Seed 5203's leader keeps
 /// D-042's rule. What it leaves uncounted is server 3, which has refused its store since 8.225 s
 /// for a manifest that cannot be read: the answers of a refused server do not count, D-049.)
+///
+/// D-249 and D-250 moved the runs once more. Still no term change straddles an isolation's
+/// start on any of them, and every run passes. Seed 6691's named isolation comes again and seed
+/// 5203's no longer does. The three runs that step a leader down with a follower uncounted are
+/// seeds 3863, 4713 and 6691 now, all under `SharedSnapshotDir`, whose leader keeps D-042's
+/// rule: the follower has refused its store.
+// D-249, D-250: the runs as they are now.
 #[test]
 fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches() {
     type Pair = (u64, Variant, (u64, u64, u64, &'static str), &'static str);
@@ -2000,6 +2050,11 @@ fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catche
 /// `ResetTimerOnAnyRpc` was the one catch, by the timer check; before the queue, 26 of
 /// the 28 were removed here in the nightlies' words and passed, `IgnoreIncarnation` on
 /// seeds 2509 and 5990 having moved under D-049.)
+///
+/// D-249 and D-250 moved the runs once more. Five of the nightlies' isolations still come, on
+/// seeds 6691, 5051, 5879, 5918 and 6717, and the server keeps its term through each. Five runs
+/// are caught now, each over its own variant's bug, and none over a record's time.
+// D-249, D-250: the runs as they are now.
 #[test]
 // PROPOSED(D-051): a removed catch is asserted against the isolation or the flag it
 // names.
@@ -2576,9 +2631,15 @@ fn a_term_change_stepped_inside_an_isolation_from_a_message_received_before_it_i
 /// D-231 moved the run. The mechanism is as before: five isolations straddle, and the first is
 /// server 2's from term 1 to 2, at server 1's RequestVote now, decided 2.594 µs before its
 /// isolation at **2.01675 s** and traced 1.204 ms into it.
+///
+/// D-249 and D-250 moved the run. Seven of its rises straddle an isolation's start now, where
+/// five did. The first is server 2's from term 1 to term 2, decided 556 ns before the isolation
+/// at 1.234 s and traced 2.655 ms after it. Such a rise is as common as before: every one of
+/// seeds 0..1000 has one.
 // D-221: the first isolation's times after D-215.
 // D-231: five, and the first one's times.
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
+// D-249, D-250: seven rises, and the first of them.
 #[test]
 fn seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time() {
     let report = raft::run_with(
@@ -2594,9 +2655,9 @@ fn seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_ti
     );
     let straddle = assert_rise_straddles_the_isolation(
         &report,
-        5,
+        7,
         (2, 1, 2, "follower"),
-        "pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(2.01675s) to Instant(2.31675s)",
+        "pre-vote: server 2 raised its term from 1 to 2 while isolated from Instant(1.23389s) to Instant(1.53389s)",
     );
     assert_eq!(
         straddle.causes,
@@ -2648,9 +2709,14 @@ fn seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_ti
 /// to 2, caused by server 1's RequestVote of term 2, received at 1.266702598 s, with the isolation
 /// 7.402 µs later and the step 2.171 ms into it. The shape is as frequent as before: 288 of the
 /// first thousand seeds reach it.
+///
+/// D-249 and D-250 moved seeds 4 and 6 off the shape, so both stand on the runs before them,
+/// and the shape is asserted on seed 35 as things stand. It is
+/// rarer than it was: 23 of seeds 0..1000 have it, and 288 had it before.
 // D-221: the change that D-215 leaves on the seed.
 // D-231: the seed as it was, and seed 6 as things stand.
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
+// D-249, D-250: seeds 4 and 6 as they were, and seed 35 as things stand.
 #[test]
 fn seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation() {
     let directed = |seed: u64, variants: Variants| {
@@ -2660,33 +2726,48 @@ fn seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolati
             variants,
         )
     };
-    let now = directed(4, Variants::default());
-    now.check().unwrap();
-    assert_eq!(
-        now.isolation_received_straddles(),
-        Vec::new(),
-        "seed 4 steps a message received before its isolation inside it again on the server as it \
-         stands: run the pin there"
-    );
-    for (seed, variants, change, times, flagged) in [
+    let before = |seed: u64, variants: Variants| {
+        run_scheduled_before_d_249(
+            seed,
+            raft::Schedule::term_raise_behind_a_step(TERM_RAISE_TRIES),
+            variants,
+        )
+    };
+    for seed in [4, 6] {
+        let now = directed(seed, Variants::default());
+        now.check().unwrap();
+        assert_eq!(
+            now.isolation_received_straddles(),
+            Vec::new(),
+            "seed {seed} steps a message received before its isolation inside it again on the \
+             server as it stands: run the pin there"
+        );
+    }
+    for (report, change, times, flagged) in [
         (
-            4,
-            before_d_231(Variant::Correct),
+            before(4, before_d_231(Variant::Correct)),
             (2, 9, 10),
             [5_562_628_546, 5_562_630_000, 5_563_089_194, 5_862_630_000],
             "pre-vote: server 2 raised its term from 9 to 10 while isolated from \
              Instant(5.56263s) to Instant(5.86263s)",
         ),
+        // D-249, D-250: a seed that has it on the server as it stands.
         (
-            6,
-            Variants::default(),
+            directed(35, Variants::default()),
+            (2, 8, 9),
+            [6_203_209_988, 6_203_210_000, 6_205_891_605, 6_503_210_000],
+            "pre-vote: server 2 raised its term from 8 to 9 while isolated from \
+             Instant(6.20321s) to Instant(6.50321s)",
+        ),
+        (
+            before(6, Variants::default()),
             (2, 1, 2),
             [1_266_702_598, 1_266_710_000, 1_268_880_507, 1_566_710_000],
             "pre-vote: server 2 raised its term from 1 to 2 while isolated from \
              Instant(1.26671s) to Instant(1.56671s)",
         ),
     ] {
-        let report = directed(seed, variants);
+        let seed = report.seed;
         let received = report.isolation_received_straddles();
         let [s] = received.as_slice() else {
             panic!(
@@ -3170,7 +3251,9 @@ fn a_server_that_applies_before_commit_compacts_past_its_commit_index() {
 // PROPOSED(D-078): Stage B's exit measures the largest in-memory log of any
 // follower replica.
 // D-221: seed 324 on the server as it stands. D-231: seed 1596.
-const FOLLOWER_LOG_SEED: u64 = 1596;
+const FOLLOWER_LOG_SEED: u64 = 320;
+/// The seed that stood there until D-249 and D-250, on the runs before them.
+const FOLLOWER_LOG_SEED_BEFORE_D_249: u64 = 1596;
 
 /// The seed that held the pin before D-212 and D-219 moved its run: 878 entries as it was
 /// found ([`raft::run_as_found`]), and 172 on the server as it stands, inside the bound.
@@ -3203,21 +3286,28 @@ type Run = fn(u64, Variant) -> raft::Report;
 ///
 /// The correct half of the pair is the same seed run correct: it passes, and its
 /// largest follower log is inside the bound with room.
+///
+/// D-249 and D-250 moved seed 1596: its longest log is 240 entries now. The bound is asserted
+/// on seed 320 as things stand, whose server 2 holds 876 entries against the 768, the widest
+/// margin of the five of seeds 0..1000 that pass it. Before them one of the thousand did.
 // PROPOSED(D-078): Stage B's exit measures the largest in-memory log of any
 // follower replica.
+// D-249, D-250: seed 320 as things stand, and seed 1596 as it was.
 #[test]
 fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
     let bound = raft::FOLLOWER_LOG_BOUND;
 
-    let now = raft::run(FOLLOWER_LOG_SEED_AS_FOUND, Variant::FollowerNeverCompacts);
-    assert_eq!(
-        now.check().err(),
-        None,
-        "seed {FOLLOWER_LOG_SEED_AS_FOUND} outgrows the bound again on the server as it stands: \
-         run the pin there"
-    );
-    let runs: [(u64, Run); 2] = [
+    for seed in [FOLLOWER_LOG_SEED_AS_FOUND, FOLLOWER_LOG_SEED_BEFORE_D_249] {
+        let now = raft::run(seed, Variant::FollowerNeverCompacts);
+        assert_eq!(
+            now.check().err(),
+            None,
+            "seed {seed} outgrows the bound again on the server as it stands: run the pin there"
+        );
+    }
+    let runs: [(u64, Run); 3] = [
         (FOLLOWER_LOG_SEED, raft::run),
+        (FOLLOWER_LOG_SEED_BEFORE_D_249, run_before_d_249),
         (FOLLOWER_LOG_SEED_AS_FOUND, raft::run_as_found),
     ];
     for (seed, run) in runs {
@@ -3444,8 +3534,12 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
 /// reason. The shape stands on seed 0, with server 2 as well. (Seed 59 held it from D-221 to
 /// D-231.) The variant is caught on 78 of seeds 0..1000, on 76 of them by this fold and because
 /// the refusal is read. It was 62, on 59 of them by this fold.
+///
+/// D-249 and D-250 moved seed 0, and the shape is there with server 1, whose match was 365. The
+/// variant is caught by this fold on 74 of seeds 0..1000, and on 76 before.
 // D-221: seed 21 as it was found.
 // D-231: seed 0 on the server as it stands.
+// D-249, D-250: seed 0 with server 1.
 #[test]
 fn seed_21_a_refused_followers_zero_opens_no_window() {
     let now = raft::run(21, Variant::RefusalNotDurable);
@@ -3460,7 +3554,7 @@ fn seed_21_a_refused_followers_zero_opens_no_window() {
         2,
         293,
     );
-    a_refused_followers_zero_opens_no_window(&raft::run(0, Variant::RefusalNotDurable), 2, 402);
+    a_refused_followers_zero_opens_no_window(&raft::run(0, Variant::RefusalNotDurable), 1, 365);
 }
 
 /// The shape of seed 21's pin on `report`: leader 1 of term 11 traces a second first rise of
