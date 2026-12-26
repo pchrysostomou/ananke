@@ -34506,6 +34506,9 @@ want of a route is traced.
 request, and not a placeholder's rejection alone. A stream without a route takes a receive slot like
 any other.
 
+**Amended by D-239.** Its five points are pinned, at seed 7745 of the sweep that moves replicas.
+Check 25 names the dropped answer there before the bound on reads does.
+
 ---
 
 ## D-168 — A move keeps three voters, and a range takes a write in the middle of one: check 15, the hold check, `RemoveBeforeCaughtUp` and shape (a) of `sim/move.rs` (SHARD.md §7, §8, §10; Stage D)
@@ -45555,6 +45558,9 @@ The new row of the shard table costs 2,190 cpu s by its own weighing (run 518489
 - §12, Stage D. The builds, what is asserted per seed and the variant name it. "Q27's ten maximum election
   timeouts, which are unmeasured and open to change" is now "Q27's ten maximum election timeouts. All three
   are measured, and the ten timeouts stay as they are".
+
+**Amended by D-239.** For the bound on a move, a voter that holds no replica of its range cannot
+vote. A move that has no end when its run is over needs a reason.
 
 ---
 
