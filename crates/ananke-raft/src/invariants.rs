@@ -64,6 +64,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::{ApplyEffect, TraceEvent};
 
+use crate::message::Message;
 use crate::types::{Index, Term};
 
 /// The group a check's state is keyed by (SHARD.md §8): the `range` every
@@ -479,6 +480,12 @@ struct Took {
     gone: Vec<(Option<u64>, Reach)>,
     /// The terms whose leader has heard last from this node that it has no store.
     no_store: BTreeSet<Term>,
+    /// The same two by the answers that were delivered to the leader, whatever it says that it
+    /// heard ([`Self::answered`]): per term, how many of `gone` stand before a store that has
+    /// answered, and the terms in which the last answer said that there is no store.
+    // D-237
+    before_an_answer: BTreeMap<Term, usize>,
+    last_answer_from_none: BTreeSet<Term>,
 }
 
 impl Took {
@@ -546,6 +553,7 @@ impl Took {
             crashed.remove(&term);
         }
         self.no_store.remove(&term);
+        self.last_answer_from_none.remove(&term);
     }
 
     /// The leader of `term` hears the store at `incarnation`. So it knows that the server's
@@ -561,21 +569,55 @@ impl Took {
             return;
         }
         self.no_store.remove(&term);
-        let ended = self
-            .gone
-            .iter()
-            .position(|(store, _)| *store == Some(incarnation));
-        let earlier = ended.unwrap_or(self.gone.len());
+        let earlier = self.before(incarnation);
         for (_, reach) in &mut self.gone[..earlier] {
             reach.remove(&term);
         }
     }
 
-    /// How far a store of this node took the log of the leader of `term`.
+    /// How many of the stores that have ended stand before the one at `incarnation`: all of them
+    /// where that one is still there.
+    fn before(&self, incarnation: u64) -> usize {
+        let ended = |(store, _): &(Option<u64>, Reach)| *store == Some(incarnation);
+        let ended = self.gone.iter().position(ended);
+        ended.unwrap_or(self.gone.len())
+    }
+
+    /// An answer of the store at `incarnation` was delivered to the leader of `term`, long enough
+    /// ago that the leader has taken it in. It says what [`Self::heard`] says. It is kept apart
+    /// from the leader's own word, so that the check can say which of the two names a voter.
+    // D-237
+    fn answered(&mut self, term: Term, incarnation: u64) {
+        if incarnation == 0 {
+            self.last_answer_from_none.insert(term);
+            return;
+        }
+        self.last_answer_from_none.remove(&term);
+        let earlier = self.before(incarnation);
+        let before = self.before_an_answer.entry(term).or_default();
+        *before = earlier.max(*before);
+    }
+
+    /// How far a store of this node took the log of the leader of `term`, by what that leader
+    /// says that it heard.
     fn reach(&self, term: Term) -> Index {
+        self.reach_of(term, 0, self.no_store.contains(&term))
+    }
+
+    /// The same by the answers that were delivered to the leader too.
+    // D-237
+    fn reach_by_answers(&self, term: Term) -> Index {
+        let before = self.before_an_answer.get(&term).copied().unwrap_or(0);
+        let none = [&self.no_store, &self.last_answer_from_none];
+        self.reach_of(term, before, none.iter().any(|terms| terms.contains(&term)))
+    }
+
+    /// How far a store of this node took the log of the leader of `term`. Of the stores that have
+    /// ended the first `skip` count for nothing, and none does where `none` says so.
+    fn reach_of(&self, term: Term, skip: usize, none: bool) -> Index {
         let there = [Some(&self.here), self.crashed.as_ref()];
-        let gone = self.gone.iter().map(|(_, reach)| reach);
-        let gone = gone.filter(|_| !self.no_store.contains(&term));
+        let gone = self.gone.iter().skip(skip).map(|(_, reach)| reach);
+        let gone = gone.filter(|_| !none);
         there
             .into_iter()
             .flatten()
@@ -594,12 +636,54 @@ pub struct IncomingJudged {
     /// Those that were at a later term than the leader's by then, so the log compared was
     /// the one they had when they left the leader's.
     pub gone_on: usize,
+    /// The answers, delivered to a leader, that the check was given
+    /// ([`Checker::delivered`]). Without one it had the leader's word alone.
+    // D-237
+    pub answers: usize,
+}
+
+/// One answer to an append, as check 13 reads it at the leader's node
+/// ([`Checker::delivered`]): which server gave it, in which term, and on which store.
+// D-237
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The group it is about.
+    pub group: Group,
+    /// The server that answered.
+    pub from: u64,
+    /// The term it answered in.
+    pub term: Term,
+    /// The incarnation of the store that answered (RAFT.md §3), and 0 for a server that has
+    /// none.
+    pub incarnation: u64,
+}
+
+impl Answer {
+    /// `message`, which `from` sent about `group`, if a leader of its term learns from it which
+    /// store `from` has. An answer to an append says that, unless the append was of an earlier
+    /// term: from such an answer the leader takes nothing
+    /// ([`Message::answers_an_earlier_term`]).
+    #[must_use]
+    pub fn of(group: Group, from: u64, message: &Message) -> Option<Self> {
+        match message {
+            Message::AppendEntriesResponse {
+                term, incarnation, ..
+            } if !message.answers_an_earlier_term() => Some(Self {
+                group,
+                from,
+                term: *term,
+                incarnation: *incarnation,
+            }),
+            _ => None,
+        }
+    }
 }
 
 impl std::ops::AddAssign for IncomingJudged {
     fn add_assign(&mut self, other: Self) {
         self.voters += other.voters;
         self.gone_on += other.gone_on;
+        self.answers += other.answers;
     }
 }
 
@@ -608,8 +692,9 @@ impl std::fmt::Display for IncomingJudged {
         write!(
             f,
             "check 13 compared the logs of {} incoming voters with their round's target, {} of \
-             them as they were before a later term",
-            self.voters, self.gone_on
+             them as they were before a later term, and had {} answers that were delivered to \
+             their leaders",
+            self.voters, self.gone_on, self.answers
         )
     }
 }
@@ -647,21 +732,29 @@ struct Accepted {
 /// nothing. If the voter answers that it has no store, no store that has ended counts until the
 /// leader hears one again.
 ///
-/// **The strict question.** For all of that the check believes the leader about what it has
-/// heard. A leader that ignores the answer of another store never says that it heard one, and
-/// the lost store goes on counting. So the check asks a second question, and there it believes
-/// nobody: as the joint entry is traced, the new voter's own log holds the round's target. The
-/// two share the round. A correct learner can have lost its log by then, so a scenario in which
-/// one can leaves the second question out ([`Checker::learners_can_lose_their_logs`]).
+/// For all of that the check believes the leader about what it has heard. A leader that ignores
+/// the answer of another store never says that it heard one, and the lost store would go on
+/// counting. So the check has a second question, in one of two forms:
+///
+/// - **By the answers that were delivered**, where the caller has them
+///   ([`Checker::with_deliveries`]). An answer that was delivered to the leader counts as heard,
+///   whatever the leader says. So a store that has ended counts until an answer of a later one
+///   has reached the leader. This form passes every correct leader, and it names one that had the
+///   answer and did not go by it.
+/// - **By the voter's own log**, the strict question, everywhere else. There the check believes
+///   nobody: as the joint entry is traced, the new voter's own log holds the round's target. A
+///   correct learner can have lost its log by then, unheard. So this form can fail a correct
+///   run, and it is for traces that have no deliveries.
 // D-164
 // D-216: the log is the learner's under that leader, since the change began. The question of
 // D-164, which is the strict one, is asked beside it.
 #[derive(Default)]
 struct IncomingVoters {
     minimum_ticks: u64,
-    /// Whether the strict question is asked.
-    // D-216
-    asks_own_log: bool,
+    /// Whether the caller gives the answers that were delivered to leaders. The strict question
+    /// is asked where it does not.
+    // D-237
+    has_deliveries: bool,
     /// Per leader.
     // D-216
     changes: BTreeMap<(Group, u64), Accepted>,
@@ -781,6 +874,13 @@ impl IncomingVoters {
         took.is_some_and(|took| took.reach(term) >= target)
     }
 
+    /// The same with the answers that were delivered to that leader, whatever it says of them.
+    // D-237
+    fn reached_by_answers(&self, group: Group, learner: u64, term: Term, target: Index) -> bool {
+        let took = self.took.get(&(group, learner));
+        took.is_some_and(|took| took.reach_by_answers(term) >= target)
+    }
+
     /// `logs` is every replica's log as it is now.
     fn push(
         &mut self,
@@ -854,8 +954,17 @@ impl IncomingVoters {
                             "incoming voters: leader {server} added {learner} to group {range} in term {term} before the learner's log reached its round target {target}"
                         ));
                     }
+                    // D-237
+                    if self.has_deliveries {
+                        if !self.reached_by_answers(*range, *learner, term, target) {
+                            return Err(format!(
+                                "incoming voters: leader {server} added {learner} to group {range} in term {term} though it had the learner's answer that the store which reached its round target {target} was gone"
+                            ));
+                        }
+                        continue;
+                    }
                     // D-164
-                    if self.asks_own_log && logs.at(*range, *learner, target) == Cell::Absent {
+                    if logs.at(*range, *learner, target) == Cell::Absent {
                         return Err(format!(
                             "incoming voters: leader {server} added {learner} to group {range} in term {term} when the learner's own log no longer held its round target {target}"
                         ));
@@ -978,37 +1087,55 @@ impl Checker {
     ///
     /// The rule asks two questions of a new voter: how far one of its stores had taken the
     /// leader's log, and whether its own log holds the round's target as the joint entry is
-    /// traced. A scenario leaves out the second one by name
-    /// ([`Self::learners_can_lose_their_logs`]).
+    /// traced. The second one is the strict question. It can fail a correct run, and a caller
+    /// that knows which answers were delivered asks a better one ([`Self::with_deliveries`]).
     #[must_use]
     pub fn for_membership(servers: usize, minimum_ticks: u64) -> Self {
         Self {
             incoming: Some(IncomingVoters {
                 minimum_ticks,
-                asks_own_log: true,
                 ..IncomingVoters::default()
             }),
             ..Self::new(servers)
         }
     }
 
-    /// The same checker for a scenario in which a correct learner can lose the log that it had
-    /// answered with, before its leader's joint entry is traced: its node refuses the store or
-    /// removes the replica, or a later leader cuts the log. Rule 13 then does not ask what the
-    /// learner's own log holds at that moment.
+    /// The same checker for a caller that gives it, beside the trace, every answer that was
+    /// delivered to a leader ([`Self::delivered`]). Rule 13 then goes by these answers, and does
+    /// not ask what the new voter's own log holds as the joint entry is traced. That is the
+    /// strict question, which a correct learner fails that has lost its log unheard: its node
+    /// refuses the store or removes the replica, or a later leader cuts the log.
     ///
-    /// What is left believes the leader about the stores that it has heard, so it passes a
-    /// leader that ignores the answer of a new one
-    /// ([`crate::core::Variant::IgnoreIncarnation`]). A scenario calls this only where a correct
-    /// run of it fails without it, and says there how such a learner loses its log.
+    /// A caller that asks for this and gives no answer leaves the check with the leader's word
+    /// alone, and that passes a leader that ignores the answer of a new store
+    /// ([`crate::core::Variant::IgnoreIncarnation`]). [`IncomingJudged::answers`] says how many
+    /// it was given.
     // D-216
+    // D-237: by the answers that were delivered.
     #[must_use]
-    pub fn learners_can_lose_their_logs(self) -> Self {
+    pub fn with_deliveries(self) -> Self {
         let incoming = self.incoming.map(|incoming| IncomingVoters {
-            asks_own_log: false,
+            has_deliveries: true,
             ..incoming
         });
         Self { incoming, ..self }
+    }
+
+    /// `answer` was delivered to the node `to`, and `to` has had the time to take it in. If `to`
+    /// leads the answer's term, rule 13 takes the answer as heard from here on, whatever `to`
+    /// traces about it.
+    ///
+    /// The caller knows how long an answer can wait between its delivery and the leader's step.
+    /// It gives the answer once that time has passed, and before the joint entry that it has to
+    /// count for. Where the leader steps with the delivery, that is at once.
+    // D-237
+    pub fn delivered(&mut self, to: u64, answer: Answer) {
+        let leads = self.is_leader.get(&(answer.group, to)) == Some(&answer.term);
+        if let Some(incoming) = self.incoming.as_mut().filter(|_| leads) {
+            incoming.judged.answers += 1;
+            let from = incoming.replica(answer.group, answer.from);
+            from.answered(answer.term, answer.incarnation);
+        }
     }
 
     /// The same checker with the commit check as it was before D-212: a server holds an entry
@@ -1150,10 +1277,12 @@ impl Checker {
     ///
     /// The first voter that a leader's joint entry took on without a completed catch-up
     /// round, or before one of its stores had taken that leader's log through the round's target
-    /// since the change began, or when its own log did not hold that target. A checker made for
-    /// [`Self::learners_can_lose_their_logs`] leaves out the last.
+    /// since the change began, or when its own log did not hold that target. A checker made
+    /// [`Self::with_deliveries`] asks in place of the last whether the store that had taken the
+    /// log was gone, and the leader had the answer that says so.
     // D-169
     // D-216: under that leader, since the change began. And the voter's own log beside it.
+    // D-237: the answers that were delivered.
     pub fn incoming_voters(&self) -> Result<(), String> {
         verdict(&self.verdicts.incoming_voters)
     }
