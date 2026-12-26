@@ -24,6 +24,9 @@ use ananke_raft::apply::Command;
 use ananke_raft::client::Reply;
 use ananke_raft::types::{Index, Term};
 
+use crate::descriptor::RangeDescriptor;
+use crate::range::RangeId;
+
 #[cfg(test)]
 mod model;
 
@@ -135,6 +138,33 @@ pub fn counts(reply: &Reply, from_target: bool, names_range: bool) -> bool {
     matches!(reply, Reply::Outcome(_)) || (from_target && names_range)
 }
 
+/// Whether a refusal is final: whether the server that sent it refuses every later copy of the
+/// request too. `refusal` is the descriptors it carries, and the request named `range` at
+/// `generation` for `key`. Only then may the client write again under a new number, and only if
+/// every send of the old one went to that server ([`Sends::all_went_to`]).
+///
+/// It is final where the range has left the key behind, which the refusal shows in one of two ways:
+/// its own descriptor is as new as the one that the request named and does not hold the key, or
+/// another range holds the key at a newer generation, as after a split or a completed merge.
+///
+/// **The refusal of a range that is frozen for a merge is not final.** The range still holds the
+/// key, and a freeze can end. The server keeps no record of the write that it refused, so it would
+/// propose a copy that the network brings after the freeze, beside the write under the new number.
+/// Where the same answer names the range that took this one in, the freeze ends no more, and it is
+/// final. Neither is the refusal of a replica that lags behind the descriptor that the client went
+/// by: it holds the key once it has caught up.
+// D-NNN
+#[must_use]
+pub fn is_final(refusal: &[RangeDescriptor], range: RangeId, generation: u64, key: &[u8]) -> bool {
+    refusal.iter().any(|held| {
+        if held.range == range {
+            held.generation >= generation && !held.contains(key)
+        } else {
+            held.generation > generation && held.contains(key)
+        }
+    })
+}
+
 /// The servers that a request has been sent to under its current number.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Sends {
@@ -172,6 +202,76 @@ mod tests {
     use super::*;
     use ananke_raft::apply::Outcome;
     use bytes::Bytes;
+
+    /// A refusal ends a number only where the range that was asked can never do the write again.
+    // D-NNN
+    #[test]
+    fn a_refusal_is_final_only_where_the_range_has_left_the_key_behind() {
+        use ananke_env::RangeState::{Live, Subsumed};
+        const ASKED: RangeId = RangeId(3);
+        let held =
+            |range, (start, end): (&'static str, &'static str), generation| RangeDescriptor {
+                range,
+                start: Bytes::from_static(start.as_bytes()),
+                end: Bytes::from_static(end.as_bytes()),
+                generation,
+                voters: Vec::new(),
+                state: Live,
+            };
+        let frozen = RangeDescriptor {
+            state: Subsumed {
+                into: 2,
+                into_start: Bytes::from_static(b"a"),
+                begun: 7,
+                index: 9,
+            },
+            ..held(ASKED, ("k", "z"), 5)
+        };
+        let other = RangeId(2);
+        // The request named range 3 at generation 5 for the key `m`.
+        let cases: [(&str, bool, Vec<RangeDescriptor>); 9] = [
+            ("frozen", false, vec![frozen.clone()]),
+            (
+                "split at the key's left",
+                true,
+                vec![held(ASKED, ("a", "k"), 6)],
+            ),
+            (
+                "the span at the generation named",
+                true,
+                vec![held(ASKED, ("a", "k"), 5)],
+            ),
+            (
+                "a replica that lags",
+                false,
+                vec![held(ASKED, ("a", "k"), 4)],
+            ),
+            ("nothing", false, vec![]),
+            (
+                "taken in, and no replica left",
+                true,
+                vec![held(other, ("a", "z"), 6)],
+            ),
+            (
+                "taken in, and still frozen",
+                true,
+                vec![frozen.clone(), held(other, ("a", "z"), 6)],
+            ),
+            (
+                "an owner from before",
+                false,
+                vec![held(other, ("a", "z"), 5)],
+            ),
+            (
+                "a neighbour",
+                false,
+                vec![frozen, held(other, ("a", "k"), 6)],
+            ),
+        ];
+        for (what, last, refusal) in cases {
+            assert_eq!(is_final(&refusal, ASKED, 5, b"m"), last, "{what}");
+        }
+    }
 
     #[test]
     fn a_record_stands_unless_the_log_shows_that_its_entry_was_replaced() {

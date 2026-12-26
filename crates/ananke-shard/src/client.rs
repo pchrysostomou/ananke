@@ -486,8 +486,8 @@ impl Cache {
     /// refusal is answered in the same way, so the client asks once in every election timeout
     /// until the range serves again or meta names another.
     ///
-    /// The leader that the client had heard of is forgotten, so that the operation goes to
-    /// another voter next. Every replica refuses by its own descriptor, whether it leads or not:
+    /// The leader that the client had heard of is forgotten, so that a read goes to another voter
+    /// next, and so does the client's next operation. Every replica refuses by its own descriptor, whether it leads or not:
     /// one that is cut off from the others stays frozen when the freeze has ended, and would
     /// keep the client for as long as it is cut off.
     ///
@@ -495,8 +495,9 @@ impl Cache {
     /// operation whose patience ends first sends nothing more. It is given up at its deadline,
     /// not before, since the client's next operation would otherwise be at the range at once.
     ///
-    /// Whether a write may go again at all, and under which number, is not said here. That is
-    /// [`crate::once`]'s rule, for the refusal of a frozen range as for any other.
+    /// The refusal is not final, since a freeze can end ([`crate::once::is_final`]). So a write
+    /// keeps its number and this range, and goes back to the server that refused it, whatever meta
+    /// says. Only that server can give the final refusal that a new number needs.
     // D-NNN
     pub fn frozen(
         &mut self,

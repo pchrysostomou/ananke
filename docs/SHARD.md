@@ -386,10 +386,19 @@ one election timeout, asks meta where the key is, and goes on to another voter o
 that it knows then. It does the same after each such refusal, until the range serves again
 or meta names another. It goes to another voter because a replica refuses by its own
 descriptor whether it leads or not: one that is cut off from the others stays frozen when
-the freeze has ended. The rule for a write's number is the one above, and a freeze changes
-nothing in it. An operation ends at its deadline and is sent nowhere after it. A write that
-is still waiting then is abandoned as pending, though the refusal was definite, and the
-client's next operation on the range asks meta first.
+the freeze has ended.
+
+So a read goes. A write does not, because a frozen range's refusal is not final: a freeze
+can end, and the server keeps no record of the write that it refused. The network can bring
+a copy of the request after the freeze, and the server would propose it, beside the write
+under a new number. So a new number needs a final refusal: the range's own descriptor in it
+is at least as new as the one that the request named and does not hold the key, or another
+range in it holds the key at a newer generation. And as before, every send of the number
+went to the server that refuses. Until then the write keeps its number and the range, waits
+as above, and goes back to the server that refused it. After a completed merge that server
+gives the final refusal, or none if a copy was proposed there between two freezes. An
+operation ends at its deadline and is sent nowhere after it. A write that is still waiting
+then is abandoned as pending, and the client's next operation on the range asks meta first.
 
 ## 4. Multi-raft: one ticker, batched frames, and what breaks at 1 000 and 10 000 ranges
 
