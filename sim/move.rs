@@ -31,16 +31,21 @@
 //!
 //! **The move that comes to nothing**, whose leader crashes while it feeds node 4, and which the
 //! operator begins again, is in [`retried`].
+//!
+//! **The move whose new server falls silent**, whose change the leader itself gives up, is in
+//! [`silent`].
 // D-168
 // D-216: the receiver's restart.
 // D-167: shape (c).
 // D-228: the replayed split.
 // D-229: shape (b).
 // D-234: the move that is begun again, and how long a dropped replica stays.
+// D-NNN: the move whose new server falls silent.
 
 pub mod collecting;
 pub mod replaying;
 pub mod retried;
+pub mod silent;
 pub mod superseded;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,7 +61,7 @@ use ananke_env::{
 };
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::core::RaftConfig;
+use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::invariants::{Checker, IncomingJudged, no_vote_after_a_loss, settled_once};
 use ananke_raft::message::Message;
 use ananke_shard::client::{RangedRequest, RangedResponse};
@@ -532,9 +537,7 @@ pub fn departures<'a>(run: &str, departed: impl Iterator<Item = &'a Departed>) -
 
 /// [`raft_checker`]'s checks, folded over `records`.
 fn raft_checks(records: &[TraceRecord]) -> Checker {
-    let mut raft = raft_checker();
-    raft.extend(traced(records));
-    raft
+    crate::answers::judged(raft_checker(), records)
 }
 
 /// The Raft checks of a group whose voters change, check 13 among them, with nothing folded
@@ -554,13 +557,27 @@ fn ready_cluster(seed: u64, variants: RangeVariants) -> Cluster {
 /// [`ready_cluster`], with a snapshot sent in chunks of at most `chunk` bytes.
 // D-234
 fn ready_cluster_in_chunks(seed: u64, variants: RangeVariants, chunk: usize) -> Cluster {
+    ready_cluster_to(INCOMING, seed, variants, Variants::correct(), chunk)
+}
+
+/// The same with nodes 1 to `last`, those that are no bootstrap nodes registered, and with `core`
+/// in every core.
+// D-NNN
+fn ready_cluster_to(
+    last: u64,
+    seed: u64,
+    variants: RangeVariants,
+    core: Variants,
+    chunk: usize,
+) -> Cluster {
     let mut simulation = SimConfig::new(seed);
     simulation.fs.latency_min = Duration::from_micros(100);
     simulation.fs.latency_max = Duration::from_millis(2);
     let mut cluster = Cluster::with_sim(
         simulation,
-        (1..=INCOMING).map(|id| {
+        (1..=last).map(|id| {
             let mut config = config(id);
+            config.raft.variants = core;
             config.raft.snapshot_threshold = 4;
             config.raft.snapshot_chunk = chunk;
             config.range_variants = variants;
@@ -568,12 +585,14 @@ fn ready_cluster_in_chunks(seed: u64, variants: RangeVariants, chunk: usize) -> 
         }),
         start,
     );
-    let address = server_addr(INCOMING);
-    assert_eq!(
-        cluster.call(ROOT_RANGE, add(INCOMING, address)),
-        Reply::Outcome(Outcome::Value(Some(Bytes::from(address.to_string())))),
-        "seed {seed}: node 4 was not registered"
-    );
+    for node in INCOMING..=last {
+        let address = server_addr(node);
+        assert_eq!(
+            cluster.call(ROOT_RANGE, add(node, address)),
+            Reply::Outcome(Outcome::Value(Some(Bytes::from(address.to_string())))),
+            "seed {seed}: node {node} was not registered"
+        );
+    }
     for range in [ROOT_RANGE, META_RANGE, FIRST_RANGE] {
         if leader_of_range(&cluster.sim, range) == OUTGOING {
             assert_eq!(
@@ -616,6 +635,13 @@ fn compact_first_range(cluster: &mut Cluster) -> RangeDescriptor {
         )),
         "seed {seed}: X's leader {leader} did not compact its log"
     );
+    described(cluster)
+}
+
+/// What meta says X is.
+fn described(cluster: &mut Cluster) -> RangeDescriptor {
+    let seed = cluster.sim.seed();
+    let key = Bytes::from_static(b"k0");
     match cluster.call(META_RANGE, Command::Lookup { key }) {
         Reply::Outcome(Outcome::Value(Some(bytes))) => RangeDescriptor::decode(bytes)
             .unwrap_or_else(|why| panic!("seed {seed}: meta's record of X: {why}")),
