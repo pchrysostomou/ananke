@@ -100,6 +100,15 @@ pub enum SnapJob {
         /// That entry's term.
         term: Term,
     },
+    /// The core has given up the change that brought `to` in ([`SnapshotAction::Stop`]): the
+    /// stream to it ends, and so does a wait to stream to it again.
+    // D-245: a change whose new server is silent is given up.
+    Stop {
+        /// The range.
+        range: RangeId,
+        /// The follower that is fed no more.
+        to: ServerId,
+    },
     /// An `InstallSnapshot` chunk, diverted by the `net` task before the inbox.
     Chunk {
         /// The range the frame tagged it with.
@@ -1298,6 +1307,11 @@ impl<E: Environment> Task<E> {
                 index,
                 term,
             } => self.open(range, to, index, term).await,
+            SnapJob::Stop { range, to } => {
+                self.sending.remove(&(range, to));
+                self.overlapped.remove(&(range, to));
+                self.plan.sent(range, to);
+            }
             SnapJob::Chunk {
                 range,
                 from,
@@ -3657,6 +3671,7 @@ pub fn job_of(range: RangeId, action: SnapshotAction) -> Option<SnapJob> {
             index,
             term,
         }),
+        SnapshotAction::Stop { to } => Some(SnapJob::Stop { range, to }),
         SnapshotAction::Take | SnapshotAction::Record => None,
     }
 }
@@ -5884,6 +5899,50 @@ pub(crate) mod tests {
             .filter(|record| matches!(record.event, TraceEvent::RaftSnapshotResumed { .. }))
             .count();
         assert_eq!(resent, 1, "and only that one is resent");
+    }
+
+    /// The core's order to stop a stream ends it, and ends the wait to stream to that follower
+    /// again. Once the chunk under way is overdue it is not sent again, and once the wait is over
+    /// the core is not told that it may stream. Without the order both happen.
+    // D-245: a change whose new server is silent is given up.
+    #[test]
+    fn a_stream_that_the_core_stops_sends_nothing_more() {
+        let after = |stop: bool| {
+            let ((streams, told), trace) = on_a_node(move |env| async move {
+                let held = described(R2, "k0", "k2", 1);
+                let (mut task, _store, local, _follower) =
+                    task_on(&env, R2, std::slice::from_ref(&held)).await;
+                let version = PathBuf::from("/n1/snap-r2-30-1");
+                checkpoint_of(&env, R2, 30, Some(&held), &version).await;
+                ananke_raft::format::write_checkpoint_record(&env, &version)
+                    .await
+                    .expect("the version's format record");
+                task.open(R2, FOLLOWER, 30, 2).await;
+                let now = env.clock().now();
+                task.sending
+                    .get_mut(&(R2, FOLLOWER))
+                    .expect("the stream opens")
+                    .deadline = now;
+                task.overlapped
+                    .insert((R2, FOLLOWER), Overlapped { due: now, version });
+                if stop {
+                    task.job(SnapJob::Stop {
+                        range: R2,
+                        to: FOLLOWER,
+                    })
+                    .await;
+                }
+                task.due().await;
+                (task.sending.len(), local.len())
+            });
+            let resent = trace
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::RaftSnapshotResumed { .. }))
+                .count();
+            (streams, told, resent)
+        };
+        assert_eq!(after(false), (1, 1, 1), "without the order");
+        assert_eq!(after(true), (0, 0, 0), "the streams, the words, the chunks");
     }
 
     /// A core's ask for a stream to a follower whose overlap refusal's wait is still
