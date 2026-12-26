@@ -95,6 +95,7 @@ fn steps_down(server: u64) -> TraceRecord {
             range,
             term,
             role,
+            received: None,
         },
     )
 }
