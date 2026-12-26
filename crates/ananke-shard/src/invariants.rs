@@ -166,6 +166,8 @@ mod removal;
 use removal::RemovalEvidence;
 mod returning;
 use returning::Returning;
+mod untraced;
+use untraced::Untraced;
 
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeInclusive;
@@ -210,6 +212,26 @@ impl Held {
     pub fn serves(&self, key: &[u8]) -> bool {
         self.contains(key) && !self.state.is_subsumed()
     }
+
+    /// Whether `other` is the same descriptor, whatever the states of the two are.
+    // D-NNN
+    fn is_but_for_its_state(&self, other: &Self) -> bool {
+        self.start == other.start
+            && self.end == other.end
+            && self.generation == other.generation
+            && self.voters == other.voters
+    }
+}
+
+/// The index in the range's own log at which a state other than live began, which the state
+/// names. A range enters none twice at one index.
+// D-NNN
+fn began(state: &RangeState) -> Option<u64> {
+    match state {
+        RangeState::Merging { begun, .. } => Some(*begun),
+        RangeState::Subsumed { index, .. } => Some(*index),
+        _ => None,
+    }
 }
 
 /// Check 7's map: per range, the descriptor in force from each index it changed at.
@@ -251,7 +273,18 @@ pub struct Descriptors {
     /// What each replica last stated of itself, by (node, range): its applied index and its
     /// descriptor. It ends with the replica, and where a creation gives the replica a value.
     // D-224
-    own: Map<(u64, u64), (u64, Held)>,
+    own: Map<(u64, u64), Own>,
+    /// The indices of which no replica has traced its apply: where a change can lie whose record a
+    /// crash cut.
+    // D-NNN
+    untraced: Untraced,
+    /// The statements that wait for a change of state alone: (range, place in `statements`).
+    // D-NNN
+    cut: Set<(u64, usize)>,
+    /// The last index at which a replica has shown a range in a state other than live, by the range
+    /// and the index at which that state began.
+    // D-NNN
+    shown: Map<(u64, u64), u64>,
     /// How many statements were folded.
     stated: usize,
     violation: Option<String>,
@@ -266,6 +299,37 @@ struct Statement {
     held: Held,
     node: Option<u64>,
     what: &'static str,
+    /// Whether it says the range's state. The record of a replica's creation by an install does
+    /// not, and has live in its place.
+    // D-NNN
+    names_state: bool,
+}
+
+impl Statement {
+    /// Whether it says what `value` says, as far as it says anything.
+    // D-NNN
+    fn agrees_with(&self, value: &Held) -> bool {
+        self.held == *value || (!self.names_state && self.held.is_but_for_its_state(value))
+    }
+}
+
+/// What a replica last stated of itself: at which applied index, its descriptor, and whether the
+/// record says the state.
+// D-224, D-NNN
+#[derive(Clone, Debug)]
+struct Own {
+    index: u64,
+    held: Held,
+    names_state: bool,
+}
+
+/// What a replica stated of itself where check 7's map has not come to it.
+// D-NNN
+#[derive(Clone, Debug)]
+struct Ahead {
+    own: Own,
+    /// Whether the map lacks its generation. If not, it lacks a change of the state.
+    later: bool,
 }
 
 impl Descriptors {
@@ -331,8 +395,51 @@ impl Descriptors {
     /// index that the statement was made at: a value above that index is not what was stated.
     // D-224
     fn stated_ahead(&self, node: Option<u64>, range: u64, index: u64) -> Option<(u64, &Held)> {
-        let (at, held) = self.own.get(&(node?, range))?;
+        let Own {
+            index: at, held, ..
+        } = self.own.get(&(node?, range))?;
         (*at <= index && !self.reaches(range, index, held.generation)).then_some((*at, held))
+    }
+
+    /// [`Descriptors::stated_ahead`], and also where the map has the generation and not the state.
+    /// A begin, a freeze, an abort and an unfreeze change the state alone. A replica that an
+    /// install made does not say its state, so it is ahead of the map as long as a change could
+    /// lie between the map's value and its first index.
+    // D-NNN
+    fn ahead_of_the_map(&self, node: Option<u64>, range: u64, index: u64) -> Option<Ahead> {
+        let own = self.own.get(&(node?, range))?;
+        (own.index <= index && !self.has_come_to(range, index, own)).then(|| Ahead {
+            own: own.clone(),
+            later: !self.reaches(range, index, own.held.generation),
+        })
+    }
+
+    /// Whether the map has at `index` what `own` states, or a later change.
+    // D-NNN
+    fn has_come_to(&self, range: u64, index: u64, own: &Own) -> bool {
+        let values = self.by_range.get(&range);
+        let value = values.and_then(|values| values.range(..=index).next_back());
+        value.is_some_and(|(at, value)| {
+            if value.generation != own.held.generation {
+                value.generation > own.held.generation
+            } else if *at > own.index {
+                true
+            } else if own.names_state {
+                value.state == own.held.state
+            } else {
+                !self.untraced.any_within(range, at + 1, own.index)
+            }
+        })
+    }
+
+    /// Whether the map has come to what `ahead` states, at the index that it was stated at.
+    // D-NNN
+    fn has_landed(&self, range: u64, ahead: &Ahead) -> bool {
+        let own = &ahead.own;
+        if ahead.later && !own.names_state {
+            return self.reaches(range, own.index, own.held.generation);
+        }
+        self.has_come_to(range, own.index, own)
     }
 
     /// Whether the map's value for `range` at `index` is of `generation` or a later one.
@@ -409,11 +516,29 @@ impl Descriptors {
     /// descriptor meta names at a (range, generation) of which no value has been traced
     /// yet, in either case above, waits if a statement there equals it exactly, and is
     /// held to that generation's first value when it lands (D-192).
+    ///
+    /// A statement of the value's own generation waits as well where a change of the state alone
+    /// can be missing ([`Descriptors::lacks_a_change_of_state`]). The record of a creation by an
+    /// install says no state, so such a statement (`names_state` false) is held to the rest.
     // D-107: check 7's restatement clause.
-    fn state(&mut self, range: u64, index: u64, held: Held, node: Option<u64>, what: &'static str) {
+    // D-NNN: a change of the state alone.
+    fn state(
+        &mut self,
+        range: u64,
+        index: u64,
+        held: Held,
+        node: Option<u64>,
+        what: &'static str,
+        names_state: bool,
+    ) {
         self.stated += 1;
         if let Some(node) = node {
-            self.own.insert((node, range), (index, held.clone()));
+            let own = Own {
+                index,
+                held: held.clone(),
+                names_state,
+            };
+            self.own.insert((node, range), own);
         }
         let statements = self.statements.entry(range).or_default();
         let place = statements.len();
@@ -422,9 +547,64 @@ impl Descriptors {
             held,
             node,
             what,
+            names_state,
         });
         self.stated_at.insert((range, index, place));
         self.judge(range, [place]);
+    }
+
+    /// Whether `statement` can be right though the map has `value`, put at `from`, under it: only
+    /// the record of a change of the state is missing. The rest of the two is the same. An index
+    /// that no replica has traced the apply of is left for the change, after the value and not
+    /// after the statement: for a begin or a freeze the one that the state names. And no replica
+    /// has shown the value's state at a later index than the statement's.
+    ///
+    /// Where the value and the statement are in two attempts, two changes are missing, and each
+    /// needs an index: a node can crash twice before any other traces the first.
+    // D-NNN
+    fn lacks_a_change_of_state(
+        &self,
+        range: u64,
+        from: u64,
+        value: &Held,
+        statement: &Statement,
+    ) -> bool {
+        let left = |from, to| self.untraced.any_within(range, from, to);
+        let was = began(&value.state);
+        let later = was.and_then(|began| self.shown.get(&(range, began)));
+        let place = match began(&statement.held.state) {
+            None => left(from + 1, statement.index),
+            Some(began) => {
+                from < began
+                    && began <= statement.index
+                    && left(began, began)
+                    && (was.is_none() || left(from + 1, began - 1))
+            }
+        };
+        statement.held.is_but_for_its_state(value)
+            && place
+            && later.is_none_or(|last| *last <= statement.index)
+    }
+
+    /// Judges again the statements of `range` that wait for a change of state: another index has
+    /// been traced, or another replica has shown a state.
+    // D-NNN
+    fn judge_the_cut(&mut self, range: u64) {
+        let waiting = self.cut.range((range, 0)..=(range, usize::MAX));
+        let places: Vec<usize> = waiting.map(|(_, place)| *place).collect();
+        if !places.is_empty() {
+            self.judge(range, places);
+        }
+    }
+
+    /// Notes that a replica has shown `range` in `state` at `index`.
+    // D-NNN
+    fn show(&mut self, range: u64, index: u64, state: &RangeState) {
+        if let Some(began) = began(state) {
+            let last = self.shown.entry((range, began)).or_insert(index);
+            *last = index.max(*last);
+            self.judge_the_cut(range);
+        }
     }
 
     /// The statements of `range` of which the value just put at `index`, of `generation`, can say
@@ -460,10 +640,11 @@ impl Descriptors {
         let mut violation = None;
         for place in places {
             let statement = &statements[place];
-            let Some((_, agreed)) = values.range(..=statement.index).next_back() else {
+            let Some((from, agreed)) = values.range(..=statement.index).next_back() else {
                 continue;
             };
-            if *agreed == statement.held {
+            if statement.agrees_with(agreed) {
+                self.cut.remove(&(range, place));
                 continue;
             }
             let (index, held, node, what) = (
@@ -485,6 +666,11 @@ impl Descriptors {
                     ));
                     break;
                 }
+                continue;
+            }
+            // D-NNN
+            if self.lacks_a_change_of_state(range, *from, agreed, statement) {
+                self.cut.insert((range, place));
                 continue;
             }
             violation = Some(format!(
@@ -529,8 +715,9 @@ impl Descriptors {
                         }
                         self.put(*range, *floor_index, held, node, "created");
                     }
-                    // An install: a statement at its floor.
-                    _ => self.state(*range, *floor_index, held, node, "installed"),
+                    // An install: a statement at its floor, whose record has no state.
+                    // D-NNN
+                    _ => self.state(*range, *floor_index, held, node, "installed", false),
                 }
             }
             TraceEvent::RangeDescriptor {
@@ -563,14 +750,20 @@ impl Descriptors {
                 if stated {
                     let restating = node.is_some_and(|node| !self.restated.contains(&node));
                     let what = if restating { "restated" } else { "installed" };
-                    self.state(*range, *applied, held, node, what);
+                    self.show(*range, *applied, state);
+                    self.state(*range, *applied, held, node, what, true);
                 } else {
+                    self.show(*range, *index, state);
                     self.put(*range, *index, held, node, "changed");
                 }
             }
             TraceEvent::RaftApply { range, index, .. } => {
                 if let Some(node) = node {
                     self.applied.insert((node, *range), *index);
+                }
+                // D-NNN: no change is missing at an index that a replica has traced.
+                if self.untraced.applied(*range, *index) {
+                    self.judge_the_cut(*range);
                 }
             }
             TraceEvent::RaftRecovered { range, applied, .. } => {
@@ -1986,11 +2179,10 @@ const UNTRACED: &str = "judged where the run ends, for no apply had traced the c
 // D-224: what a replica serves by a descriptor that only it has stated.
 #[derive(Clone, Debug, Default)]
 pub struct ServingWithinSpan {
-    /// What waits or has waited, in trace order, each with the index and the generation that its
-    /// replica had stated. While it waits, it has the violation that it was by the map when it
+    /// What waits or has waited, in trace order, each with what its replica had stated. While it waits, it has the violation that it was by the map when it
     /// began to.
     // D-224
-    waiting: Vec<((u64, u64), Served, Option<String>)>,
+    waiting: Vec<(Ahead, Served, Option<String>)>,
     /// How many have waited.
     // D-224
     waited: usize,
@@ -2050,11 +2242,27 @@ impl Served {
                      there ({held:?}) does not serve (SHARD.md §3, at apply)"
                 ))
             }
-            (How::Applied(index, ApplyEffect::OutOfSpan), Some(held)) if held.serves(&encoded) => {
+            // D-NNN: a frozen range refuses a key of its span as frozen.
+            (How::Applied(index, ApplyEffect::OutOfSpan), Some(held))
+                if held.contains(&encoded) =>
+            {
+                let has = if held.serves(&encoded) {
+                    "serves"
+                } else {
+                    "has in its span"
+                };
                 Some(format!(
                     "serving within span: server {server} refused index {index} of \
                      range {range} for key {key:?} as out of span, which its \
-                     descriptor in force there ({held:?}) serves"
+                     descriptor in force there ({held:?}) {has}"
+                ))
+            }
+            // D-NNN
+            (How::Applied(index, ApplyEffect::Frozen), Some(held)) if !held.state.is_subsumed() => {
+                Some(format!(
+                    "serving within span: server {server} refused index {index} of \
+                     range {range} for key {key:?} as frozen, where its descriptor in \
+                     force there ({held:?}) is not (SHARD.md §6)"
                 ))
             }
             (How::Read(applied), held) if !held.is_some_and(|held| held.serves(&encoded)) => {
@@ -2066,6 +2274,27 @@ impl Served {
             }
             _ => None,
         }
+    }
+
+    /// What is wrong with it by what its replica stated. The record of a creation by an install
+    /// does not say whether the range was frozen, so it says nothing against a refusal for that.
+    // D-NNN
+    fn fault_by(&self, own: &Own) -> Option<String> {
+        let as_frozen = matches!(self.how, How::Applied(_, ApplyEffect::Frozen));
+        if as_frozen && !own.names_state {
+            return None;
+        }
+        self.fault(Some(&own.held))
+    }
+
+    /// Whether it would be right in another state of `held`, where `held` makes it wrong.
+    // D-NNN
+    fn is_right_in_another_state(&self, held: Option<&Held>) -> bool {
+        held.is_some_and(|held| match self.how {
+            How::Applied(_, ApplyEffect::Frozen) => true,
+            How::Applied(_, ApplyEffect::OutOfSpan) => false,
+            _ => held.contains(&user_key(&self.key)),
+        })
     }
 }
 
@@ -2114,14 +2343,23 @@ impl ServingWithinSpan {
             _ => return,
         };
         let node = record.node.map(|node| u64::from(node.get()));
+        let held = served.held(descriptors);
+        let by_map = served.fault(held);
+        // D-NNN: a replica that an install made does not say its state. It has a deed wait only
+        // where the state alone is wrong with it.
+        let states = |ahead: &Ahead| ahead.later || ahead.own.names_state;
+        let ahead =
+            (descriptors.ahead_of_the_map(node, served.range, served.after())).filter(|ahead| {
+                states(ahead) || by_map.is_some() && served.is_right_in_another_state(held)
+            });
         // D-224: by its own statement first, and then by the map once that has caught up.
-        if let Some((at, stated)) = descriptors.stated_ahead(node, served.range, served.after()) {
-            self.violation = served.fault(Some(stated));
-            let at_once = served.fault(served.held(descriptors));
-            (self.waiting).push(((at, stated.generation), served, at_once));
+        if let Some(ahead) = ahead {
+            self.violation = served.fault_by(&ahead.own);
+            let at_once = by_map.filter(|_| states(&ahead));
+            self.waiting.push((ahead, served, at_once));
             self.waited += 1;
         } else {
-            self.violation = served.fault(served.held(descriptors));
+            self.violation = by_map;
         }
     }
 
@@ -2130,8 +2368,8 @@ impl ServingWithinSpan {
     /// traced after the statement has landed.
     // D-224
     fn landed(&mut self, range: u64, descriptors: &Descriptors) {
-        for ((at, generation), served, at_once) in &mut self.waiting {
-            if served.range != range || !descriptors.reaches(range, *at, *generation) {
+        for (ahead, served, at_once) in &mut self.waiting {
+            if served.range != range || !descriptors.has_landed(range, ahead) {
                 continue;
             }
             *at_once = None;
@@ -4703,6 +4941,7 @@ mod tests {
     mod restated;
     mod returning;
     mod stated;
+    mod states;
 
     fn record(node: u64, event: TraceEvent) -> TraceRecord {
         TraceRecord {
