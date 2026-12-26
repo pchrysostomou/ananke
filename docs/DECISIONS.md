@@ -40141,7 +40141,9 @@ Replay with `cargo test -p ananke-raft --test membership`,
   good, although nobody is down. The cause is the quarantine and not this rule, and it was so before.
 - **No bound is proved.** The worlds measure the wait, 63 ticks at the most, and 98 in the review's.
 - **The sweeps.** None that draws moves with crashes exists yet. When one does, the majority rule
-  catches `LeftOutNeverStands` there.
+  catches `LeftOutNeverStands` there. **Amended by D-239:** one does now, and there the timer check
+  catches it and not the majority rule, on 142 of 1,000 seeds (run 51929164927). The test is
+  `a_left_out_server_that_never_stands_is_caught_by_the_timers_on_the_sharded_sweep`.
 - **One bit.** The set of variants was a `u32` here, and one bit of it was left free. With D-215's
   rules 5 and 6 it is a `u64`.
 
@@ -44892,6 +44894,9 @@ answer went back in any of these 10,000 runs: with D-223 a node there always has
 asks it. So the sweeps do not move, and they do not reach this rule either. The directed scenarios above are
 what tests it.
 
+**Amended by D-239.** The sharded sweep moves replicas now, and there answers go back on 70 of 1,000 seeds. It
+asks from a hundred seeds on that one did.
+
 ### Checks that changed
 
 Three checks failed on the new node and were changed. Each is a claim about the tests, not a weaker check:
@@ -45799,53 +45804,69 @@ right here, before it does. No server follows another rule than before.
 
 ### 1. A split is asked again while the range's voters change (#365)
 
-**What was wrong.** A range splits only where its leader has a number for the new range. A node takes such
-numbers from range 0 in blocks, and with an empty block its leader refuses the split with `NoRangeId`
-(D-092). The one who asked then asks again, in the sweep a small client of its own, the *asker*. A check
-holds the system to that: the asker's next tries have to split the range within 2 s of the last fault's
-end, or of the first refusal if that is later. The time in which it goes on asking is its *window*
-(D-143).
+**What was wrong.** A range splits only where its leader has a number for the new range. A node takes
+such numbers from range 0 in blocks, and with an empty block its leader refuses the split with
+`NoRangeId` (D-092). The one who asked then asks again, in the sweep a small client of its own, the
+*asker*. A check holds the system to that: the asker's next tries have to split the range within 2 s of
+the last fault's end, or of the first refusal if that is later. The time in which it goes on asking is
+its *window* (D-143).
 
-After any other refusal the asker stopped, and the check said that the retry took no effect. But a leader
-also refuses a split while a change of the range's voters is under way (`configuration-changing`, Q23),
-and that ends by itself, as an empty block does. So a correct run would fail wherever a move is under way
-at the retry. Seed 896 of a trial sweep with moves did: the asker met a move 143 ms after the last fault's
-end and stopped there ([run](https://github.com/pchrysostomou/ananke/actions/runs/51390688643)).
+After any other refusal the asker stopped, and the check said that the retry took no effect. But a
+leader also refuses a split while a change of the range's voters is under way (`configuration-changing`,
+Q23), and that ends by itself, as an empty block does. So a correct run would fail wherever a move is
+under way at the retry. Seed 896 of a trial sweep with moves did: the asker met a move 143 ms after the
+last fault's end and stopped there ([run](https://github.com/pchrysostomou/ananke/actions/runs/51390688643)).
 
 **Decided.** Inside its window the asker asks again after `configuration-changing` too: the same leader,
 under the same number, 150 ms later. A second copy of such an answer, found in its queue, is dropped, as
 one of `NoRangeId` is (D-143). These refusals are counted apart, and the sweep prints them.
 
-- **The window does not grow.** Only `NoRangeId` opens it, and a change does not move its end. So a change
-  that never ends leaves the asker with no answer, and the check fails and names the refusals.
-- **Before the window nothing is new.** The check asks nothing of an asker that `NoRangeId` never refused.
-  There `configuration-changing` ends it, as before.
+- **The time of a change is not counted.** A leader has to refuse every split while its range's voters
+  change (Q23), and a correct move can take longer than the 2 s: up to 2.30 s in the first form of the
+  sweep that moves replicas ([run](https://github.com/pchrysostomou/ananke/actions/runs/51857357615)). So the check takes off the time in which the *trace* shows a change
+  of that range's voters under way at a leader of the range. That is from the record that it has
+  accepted the change to the commit of the change's last entry, as D-186 and D-166 read it. It takes off
+  4 s at most, the time in which a move has to end (D-234).
+- **The asker goes on past its window** as long as it is refused so: for one more 2 s after the last
+  such refusal, and for 4 s past the window at most. The run waits for it.
+- **What the server answers excuses nothing.** One that says for ever that its voters are changing
+  writes no such record, so all of its time counts. And an asker that gets no answer at all fails,
+  whatever the trace shows.
+- **Before the window nothing is new.** The check asks nothing of an asker that `NoRangeId` never
+  refused. There `configuration-changing` ends it, as before.
 
-*Not chosen:* to excuse a retry that met a change. Then a server could say for ever that its voters are
-changing, and pass.
+*Not chosen:* to excuse a retry by the answer that it got. Then a server could say for ever that its
+voters are changing, and pass. Nor to leave the window as it is. It would fail a correct run in which a
+move takes longer than the 2 s.
 
-**What holds it.** Four tests run the real asker against servers whose answers are written by hand, and
-ask D-092's check about what it did. A change that ends inside the window passes; one that never ends
-fails the check; a queued copy is no answer; before the window the asker stops. Nine changes to the code,
-one at a time, each fail the tests they should ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837152440)).
+**What holds it.** Six tests run the real asker against servers whose answers are written by hand, and
+ask D-092's check about what it did. A change that ends inside the window passes. One that ends later
+passes where the trace shows it, and fails where the trace shows none or one that was over. One that
+never ends fails, and so does silence after a change. A queued copy is no answer. Before the window the
+asker stops. Two more tests hold how much is taken off, and from which record to which a change counts.
+Nine changes to the code, one at a time, each fail the tests they should ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837152440)), and so do nine more
+for the time that is taken off ([run](https://github.com/pchrysostomou/ananke/actions/runs/51928757865); one of them passed there, and [fails](https://github.com/pchrysostomou/ananke/actions/runs/51929987540) since its test asks for
+more).
 
 **No weaker.** A broken server that refuses every split with `configuration-changing` once its block has
-been filled again was run on 1,000 seeds of the sharded sweep, with the asker before and after this change
-([run](https://github.com/pchrysostomou/ananke/actions/runs/51837166267)). The check fails 3 of them with the old asker, where the refused retry took no effect, and 14 with
-the new one, the same 3 among them, where the asker had no answer by the end of its window. It catches
-more because an asker that met the refusal before the last fault's end goes on asking now, so the check
-has something to ask of it.
+been filled again was run on 1,000 seeds of the sharded sweep, with the asker before and after this
+change ([run](https://github.com/pchrysostomou/ananke/actions/runs/51837166267)). The check fails 3 of them with the old asker, where the refused retry took no effect,
+and 14 with the new one, the same 3 among them, where the asker had no answer by the end of its window.
+It catches more because an asker that met the refusal before the last fault's end goes on asking now, so
+the check has something to ask of it. On the sweep that moves replicas (D-239) the same server is named
+on 12 seeds of 1,000 with a window that does not grow, and on the same 12 with the rule above ([run](https://github.com/pchrysostomou/ananke/actions/runs/51928723624),
+[run](https://github.com/pchrysostomou/ananke/actions/runs/51928740554)). In the same two runs the correct system's 1,000 traces are the same.
 
-**What it lets go.** A retry that met a change of the voters, where the change then ended. In 1,000 seeds
-of the correct sweep, and in 10,000, that is no run. What a server can still not get away with is the
-window's end: the broken one above is named on each seed on which it was named before.
+**What it lets go.** The time of a change that the trace shows, 4 s at most. No run has needed it so
+far. In 10,000 seeds of the sweep that moves replicas (D-239) one asker that the check asks of met a
+change of its range's voters, on seed 6313. It had its answer 0.19 s after the heal, and no part of that
+time fell into the change. The slowest of the 37 askers that the check asks of took 0.83 s ([run](https://github.com/pchrysostomou/ananke/actions/runs/51928955493)).
 
-**What is not covered.** No sweep changes the voters of a range that it splits yet, so no run has a real
-change under way at a retry. The correct system's sweep has met no such refusal in 10,000 seeds, and its
-1,000 traces are the same to the byte with the old asker and the new one. Seed 896 has to be looked at
-again in the change that draws moves. So has the bound: a correct move that lasts longer than the window
-fails the check. The sweep that is to move replicas has shown moves of up to 2.30 s ([run](https://github.com/pchrysostomou/ananke/actions/runs/51857357615)), which is
-longer. The change that draws moves has to settle that first.
+**What is not covered.** Such retries are rare: in the same 10,000 seeds seven askers met 20 refusals
+for a change of the voters. So the rule rests on the tests above and not on a sweep. A server that
+answers nothing while its voters change is not told from one that is slow after it: an asker without an
+answer fails, however long the change went on. In a correct run every retry in that time is refused, so
+the asker hears of it.
 
 ### 2. A core that an install holds is asked for how long (#376)
 
@@ -46390,15 +46411,43 @@ no end for want of voters, and 89 operators had no time to begin, or to begin ag
 
 Sixteen broken variants of the sweep ran on the same 1,000 seeds with the moves and without (run
 51857357615). Fourteen are caught on as many seeds as before, within a tenth. `RefusedAfterRefill` is
-caught on 3 seeds and not on 6, too few to compare. A node that never sends its refill again
-(`RefillNotResent`) is caught on 291 seeds and not on 431. Asking a voter for a replica changed no figure
-of the sixteen, nor of the correct sweep (run 51923140613). The check asks whether somebody who was
-refused a split got an answer in the end. With a change of the range's voters under way the answer is
-another refusal, and the asker gives up (#365). With the asker that #365 is to have, it is caught on 43
-of the first 100 seeds with the moves (run 51859457820), as on 46 of them on `main`.
+caught on 3 seeds and not on 6, too few to compare. Asking a voter for a replica changed no figure of the
+sixteen, nor of the correct sweep (run 51923140613). A node that never sends its refill again
+(`RefillNotResent`) was caught on 291 seeds and not on 431. The check asks whether somebody who was refused
+a split got an answer in the end, and with a change of the range's voters under way the answer was another
+refusal, at which the asker gave up (#365). With the asker of D-237, which asks on, it is caught on 441, and
+the other fifteen are caught as often as here (run 51929164927).
 
 The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-shards.txt` goes from
 3,975.6 to 5,448.5 CPU seconds (run 51857822409).
+
+### What older entries left to this change
+
+- **A node that leaves the parent of a right half** (#220's exception to the meta bound, D-113 section 6).
+  The exception excuses a right half that can never elect anybody. It counts for that a voter that holds
+  nothing of the right half and that no apply of the split can give it any more. It read what a node made
+  and which stores were refused, and no removal. So a voter whose node had left the parent before it
+  applied the split counted as one that the parent could still give the right half, and the bound asked
+  the range for what it can never do. A removal ends the parent's replica there now, and so does a start
+  that says that the node has left the parent.
+- **A part of the right half that a node has left** is read the same way. The apply of a split makes no right
+  half beside a part of it (D-214), and a part that has gone is none. Here the bound asks more than before.
+- **The right half's own replica** is read as before. A voter whose node removed it keeps the range asked,
+  since no node that is right removes the replica of a voter.
+- **Seeds 4126 and 14975 of #319** (D-224) are not pinned here. D-232's scenario builds their shape on every
+  seed, and `invariants/tests/restated.rs` holds it by a trace written by hand.
+- **Check 21 and a crash before `RangeCreated`** (D-174, rule 4) agree. Check 21 has read the incarnation since
+  D-216, so a start that states such a replica passes, and the majority rule takes that start for the end
+  of the removal (D-187).
+- **#220's exception, counted.** Of seeds 0 to 999 it excuses eight ranges, four of them only by D-142's
+  reading, and none by D-214's or by D-211's. The sweep prints each of the three (run 51929164927).
+- **Answers without a route** (D-230, D-180). 383 answers went back to where their request came from, on 70 of
+  1,000 seeds, ten of them among the first hundred, and 1,346 rejections of placeholders on 67. The sweep
+  asks from a hundred seeds on that an answer went back (run 51929164927).
+- **The third rule of D-231** never acted: no learner changed its store while its round was open, and without
+  the rule the 1,000 runs are the same, record for record. What the rule says of the word "no store" acts all
+  the time. Learners in an open round gave it 11,191 times, on 795 seeds, and 782 times, on 759 seeds, a first
+  store came after it, which takes nothing back (run 51929164927).
 
 ### What is not covered
 
@@ -46411,7 +46460,8 @@ The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-sha
   on #220. The write bound passes it, since a write that no leader proposed leaves the history (D-113,
   section 5). Of seeds 0 to 999 eight have such a range on a uniform run, with 12 to 30 writes called on
   its keys after the heal, and all eight pass (run 51925808295). It was so before the sweep moved
-  anything.
+  anything. The sweep prints them now, so that a repair of #220 has a figure to be measured against: 21
+  such ranges on 17 of 1,000 seeds, and those eight among them (run 51929164927).
 - An operator that never says an end is not named on a range whose leader is still in office while two
   of its voters are in quarantine.
 - A seed moves one replica, and none of ranges 0 and 1.
@@ -46431,10 +46481,16 @@ The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-sha
 | the node that is to come needs none | `a_destination_that_holds_nothing_yet_keeps_no_leader_from_the_operator` | it is asked for one |
 | the majority rule does not read it | `a_move_is_let_go_while_two_of_three_voters_hold_no_replica`, and 41 tests that were there | it does |
 | few moves pass for that reason alone | `every_seed_passes_on_the_correct_sharded_sweep` | nobody is found to hold a replica, and the operator never says an end: 14 of 100 seeds |
+| for #220's exception a node that left the parent applies its split no more | `a_voter_whose_node_left_the_parent_before_the_split_can_apply_it_no_more` | it has the parent still |
+| and a node that removed its replica of the right half keeps the range asked | the same | the removal is read there too |
+| a part that its node left is no part beside which a split makes nothing | `a_voter_whose_split_made_nothing_beside_a_part_counts_as_one_that_cannot_vote` | it is there still |
+| what D-211's reading alone excuses is told apart | `a_voter_whose_split_made_nothing_after_a_removal_counts_as_one_that_cannot_vote` | the list is D-214's |
+| a range that nobody can lead is named, with the writes called on its keys | `a_range_that_nobody_can_lead_is_named_with_the_writes_called_on_its_keys` | a placeholder can lead |
+| an answer without a route went back, at a hundred seeds | `every_seed_passes_on_the_correct_sharded_sweep` | none is counted |
 | the sweep's moves are done, begun again, split and collected | the same | no move is begun again; one seed in two moves; the halves or the removals are not seen |
 
 Each plant ran alone, and the test named beside it was red (runs 51858635863, 51857578187, 51856010809,
-51855163824, 51923154833, 51923577487, 51923991340 and 51924126874).
+51855163824, 51923154833, 51923577487, 51923991340, 51924126874, 51929181243 and 51931081137).
 
 ### What changed in SHARD.md
 

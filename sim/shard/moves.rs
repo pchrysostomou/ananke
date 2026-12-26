@@ -592,8 +592,10 @@ pub struct Figures {
     pub joiners_split: usize,
     /// The replicas that a node removed because it was told that it is out.
     pub collected: usize,
-    /// Answers that went back to where their request came from, for want of a route.
+    /// Answers that went back to where their request came from, for want of a route (D-230).
     pub returned: usize,
+    /// Placeholders' rejections that did so (D-180).
+    pub refusals_returned: usize,
 }
 
 impl Figures {
@@ -639,8 +641,8 @@ impl Figures {
                     _ => {}
                 },
                 TraceEvent::RangeRemoved { .. } => figures.collected += 1,
-                TraceEvent::AnswerReturned { .. }
-                | TraceEvent::PlaceholderRefusalReturned { .. } => figures.returned += 1,
+                TraceEvent::AnswerReturned { .. } => figures.returned += 1,
+                TraceEvent::PlaceholderRefusalReturned { .. } => figures.refusals_returned += 1,
                 _ => {}
             }
         }
@@ -943,6 +945,44 @@ mod tests {
             assert_eq!(report.moves_without_an_end(), why, "node {holder}");
             report.checked.ended = back + Duration::from_nanos(1);
             assert!(report.moves_without_an_end().is_err(), "node {holder}");
+        }
+    }
+
+    /// With one holder of three voters a range is live by the majority rule, and nobody can lead it.
+    /// It is named, with the writes called on its keys since the heal: no read, no write from
+    /// before, and none on a key outside it. With two holders it is not named.
+    // D-239
+    #[test]
+    fn a_range_that_nobody_can_lead_is_named_with_the_writes_called_on_its_keys() {
+        let mut report = run(0);
+        report.checked.last_heal = Instant::from_nanos(1_000_000_000);
+        let called = |ms, op| {
+            let event = TraceEvent::ClientInvoke {
+                client: 90,
+                seq: 0,
+                op,
+            };
+            record(ms, 5, event)
+        };
+        let put = |k| ClientOp::Put {
+            key: key(k),
+            value: Bytes::new(),
+        };
+        let calls = [
+            called(999, put(3)),
+            called(1_000, put(3)),
+            called(1_500, put(15)),
+            called(1_600, ClientOp::Get { key: key(3) }),
+            called(1_700, put(16)),
+        ];
+        for holder in 1..=3 {
+            report.checked.records = [moved_with(&[holder]), calls.to_vec()].concat();
+            let named = report.ranges_nobody_can_lead();
+            assert_eq!(named, BTreeMap::from([(2, 2)]), "node {holder}");
+        }
+        for holders in [[1, 2], [1, 3], [2, 3]] {
+            report.checked.records = [moved_with(&holders), calls.to_vec()].concat();
+            assert!(report.ranges_nobody_can_lead().is_empty(), "{holders:?}");
         }
     }
 
