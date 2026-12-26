@@ -40141,7 +40141,8 @@ Replay with `cargo test -p ananke-raft --test membership`,
   good, although nobody is down. The cause is the quarantine and not this rule, and it was so before.
 - **No bound is proved.** The worlds measure the wait, 63 ticks at the most, and 98 in the review's.
 - **The sweeps.** None that draws moves with crashes exists yet. When one does, the majority rule
-  catches `LeftOutNeverStands` there.
+  catches `LeftOutNeverStands` there. **Amended by D-239:** one does now, and there the timer check
+  catches it and not the majority rule, on 142 of 1,000 seeds (run 51929164927).
 - **One bit.** The set of variants was a `u32` here, and one bit of it was left free. With D-215's
   rules 5 and 6 it is a `u64`.
 
@@ -46393,12 +46394,12 @@ no end for want of voters, and 89 operators had no time to begin, or to begin ag
 
 Sixteen broken variants of the sweep ran on the same 1,000 seeds with the moves and without (run
 51857357615). Fourteen are caught on as many seeds as before, within a tenth. `RefusedAfterRefill` is
-caught on 3 seeds and not on 6, too few to compare. A node that never sends its refill again
-(`RefillNotResent`) is caught on 291 seeds and not on 431. Asking a voter for a replica changed no figure
-of the sixteen, nor of the correct sweep (run 51923140613). The check asks whether somebody who was
-refused a split got an answer in the end. With a change of the range's voters under way the answer is
-another refusal, and the asker gives up (#365). With the asker that #365 is to have, it is caught on 43
-of the first 100 seeds with the moves (run 51859457820), as on 46 of them on `main`.
+caught on 3 seeds and not on 6, too few to compare. Asking a voter for a replica changed no figure of the
+sixteen, nor of the correct sweep (run 51923140613). A node that never sends its refill again
+(`RefillNotResent`) was caught on 291 seeds and not on 431. The check asks whether somebody who was refused
+a split got an answer in the end, and with a change of the range's voters under way the answer was another
+refusal, at which the asker gave up (#365). With the asker of D-237, which asks on, it is caught on 441, and
+the other fifteen are caught as often as here (run 51929164927).
 
 The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-shards.txt` goes from
 3,975.6 to 5,448.5 CPU seconds (run 51857822409).
@@ -46468,10 +46469,11 @@ The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-sha
 | a part that its node left is no part beside which a split makes nothing | `a_voter_whose_split_made_nothing_beside_a_part_counts_as_one_that_cannot_vote` | it is there still |
 | what D-211's reading alone excuses is told apart | `a_voter_whose_split_made_nothing_after_a_removal_counts_as_one_that_cannot_vote` | the list is D-214's |
 | a range that nobody can lead is named, with the writes called on its keys | `a_range_that_nobody_can_lead_is_named_with_the_writes_called_on_its_keys` | a placeholder can lead |
+| an answer without a route went back, at a hundred seeds | `every_seed_passes_on_the_correct_sharded_sweep` | none is counted |
 | the sweep's moves are done, begun again, split and collected | the same | no move is begun again; one seed in two moves; the halves or the removals are not seen |
 
 Each plant ran alone, and the test named beside it was red (runs 51858635863, 51857578187, 51856010809,
-51855163824, 51923154833, 51923577487, 51923991340, 51924126874 and 51929181243).
+51855163824, 51923154833, 51923577487, 51923991340, 51924126874, 51929181243 and 51931081137).
 
 ### What changed in SHARD.md
 
