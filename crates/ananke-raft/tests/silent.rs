@@ -306,8 +306,10 @@ fn every_answer_that_the_leader_takes_starts_the_silence_over() {
     led.step(installed);
     led.ends_at_the_bound("an install");
 
-    // No word of server 4: its stream was given up, a chunk that another server took, and an
-    // answer to an append of an earlier term, of which the leader takes nothing.
+    // No word of server 4: its stream was given up, a chunk that another server took, an answer
+    // to an append of an earlier term, of which the leader takes nothing, and the same change
+    // asked for again. The leader accepts that one too, since it asks for what is under way. An
+    // operator that asks again and again must not hold the change open.
     let mut led = accepted();
     led.step(Input::SnapshotFailed {
         to: ServerId(4),
@@ -323,6 +325,7 @@ fn every_answer_that_the_leader_takes_starts_the_silence_over() {
         message: earlier,
         now: 0,
     });
+    assert!(led.change(&[1, 2, 4]), "the same change is accepted");
     led.ticks(1);
     assert_eq!(led.given_up(), [(vec![1, 2, 4], 4)]);
 }
