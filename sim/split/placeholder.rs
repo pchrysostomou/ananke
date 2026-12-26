@@ -46,21 +46,21 @@ pub const VOTE_FRAME: usize = 512;
 /// How long [`run_lost_and_behind`] runs from the loss on: more than twenty of the longest
 /// election timeouts.
 pub const AFTER_THE_LOSS: Duration = Duration::from_secs(8);
-/// How long after the loss R has a leader, at most: twice the longest of seeds 0 to 999, 206 ms on
-/// seed 849, and some more.
+/// How long after the loss R has a leader, at most: more than twice the longest of seeds 0 to 9,999,
+/// 208 ms.
 pub const LEADER_WITHIN: Duration = Duration::from_millis(500);
-/// How long after the loss a client has its first answer to a write, at most: twice the longest of
-/// seeds 0 to 999, 766 ms on seed 858. The write waits for a second replica of R. A placeholder
+/// How long after the loss a client has its first answer to a write, at most: nearly twice the
+/// longest of seeds 0 to 9,999, 806 ms. The write waits for a second replica of R. A placeholder
 /// acknowledges nothing, so the leader streams its snapshot to `x` and to the store that was lost
-/// first. On 602 of those seeds it loses its office meanwhile, because it hears no voter with a
-/// replica for an election timeout, and is elected once more.
+/// first. On 602 of the first 1,000 seeds it loses its office meanwhile, because it hears no voter
+/// with a replica for an election timeout, and is elected once more.
 pub const ANSWERED_WITHIN: Duration = Duration::from_millis(1_500);
 /// How often a server takes office in R until a client has its first answer, at most. The first
 /// office can end before the first chunk of R's snapshot is acknowledged, and one more while the
 /// followers install what they have. That makes three, and seeds 0 to 9,999 have no more. Two more
 /// are let go for runs that nobody has seen.
 pub const MOST_OFFICES: usize = 5;
-/// The same in [`run_long`]. Seeds 0 to 999 have four at most, and 25 at least where an
+/// The same in [`run_long`]. Seeds 0 to 9,999 have five at most, and 25 at least where an
 /// acknowledged chunk counts for nothing.
 pub const MOST_OFFICES_LONG: usize = 6;
 /// How long R's snapshot streams in [`run_long`], at least: ten windows of check quorum.
