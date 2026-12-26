@@ -722,10 +722,36 @@ fn print_reached(seen: &[Seen]) {
     ];
     for (what, drew, came) in drawn {
         let drew: Vec<&Seen> = seen.iter().filter(|s| drew(s)).collect();
+        let reached = drew.iter().filter(|s| came(s) > 0).count();
         println!(
-            "shard reached: {what}: drawn on {} seeds, reached on {} of them",
+            "shard reached: {what}: drawn on {} seeds, reached on {reached} of them",
             drew.len(),
-            drew.iter().filter(|s| came(s) > 0).count()
+        );
+        // The plain move comes to each of the three on 37 to 62 of 1,000 seeds, so the sum over all
+        // seeds says nothing of the draw. This does.
+        assert!(
+            seen.len() < 100 || reached > 0,
+            "{what} came to nothing on each of the {} seeds that drew it",
+            drew.len()
+        );
+    }
+    let refused = |phase: Phase| -> usize {
+        let of = |s: &Seen| s.reached.1.iter().filter(|p| **p == phase).count();
+        seen.iter().map(of).sum()
+    };
+    // Q23: on 104 of 1,000 seeds with a plain move alone, so a hundred seeds miss it once in 58,000.
+    assert!(
+        seen.len() < 100 || refused(Phase::CatchingUp) > 0,
+        "no split was refused while a new server caught up"
+    );
+    // The leader refuses a split while its range's voters change and appends no other, so no
+    // replica finds a joint configuration in force where it applies one (D-146 section 3).
+    for s in seen {
+        assert!(
+            s.reached.0.refused_under_joint.is_empty(),
+            "seed {}: a split applied as nothing under a joint configuration: {:?}",
+            s.seed,
+            s.reached.0.refused_under_joint
         );
     }
     for phase in [Phase::CatchingUp, Phase::Joint, Phase::Left, Phase::Unknown] {
