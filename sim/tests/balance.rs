@@ -9,8 +9,11 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::balance::{Report, Shape, five, run};
 use ananke_sim::{seeds, sweep, verdict};
 
-/// How long after the rebalancers began, or after the last fault, the leaders are even.
-const BOUND: Duration = Duration::from_secs(9);
+/// How long after the rebalancers began, or after the last fault, the leaders are even. Measured on
+/// 1,000 seeds of each shape, from there to the last new leader of a range: 4.0 s at most with
+/// nothing in the way, which is 39 hand-overs at one in 100 ms, and 3.3 s at most in the other
+/// shapes. The bound is half as long again as the longest.
+const BOUND: Duration = Duration::from_secs(6);
 /// How long a run goes on after that.
 const REST: Duration = Duration::from_secs(1);
 

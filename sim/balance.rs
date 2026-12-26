@@ -57,10 +57,12 @@ pub const MIDDLE: usize = 10;
 pub const AWAY: Duration = Duration::from_secs(2);
 /// How long the silent node is silent: the other two are even before it ends.
 pub const SILENT: Duration = Duration::from_secs(5);
-/// In [`Shape::Heir`]: within which time the range is decided on again, and how many other ranges
-/// come before it at least.
-pub const AGAIN: Duration = AWAY;
-/// See [`AGAIN`].
+/// In [`Shape::Heir`]: within which time the range is decided on again. Measured on 1,000 seeds:
+/// 0.72 to 0.94 s. The bound is half as long again, and the node is still away then.
+pub const AGAIN: Duration = Duration::from_millis(1_400);
+/// And how many other ranges come in between at least: the task leaves the range alone for five
+/// rounds, and each of them has another range handed over. This is the rule's own number and has no
+/// margin. On 1,000 seeds it was 5 on 138, 6 on 861 and 7 on one.
 pub const BETWEEN: usize = 5;
 /// How often the driver looks while it waits for a hand-over: less than a message takes.
 const LOOK: Duration = Duration::from_micros(100);
