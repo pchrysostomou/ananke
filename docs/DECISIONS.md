@@ -46104,6 +46104,15 @@ in the sweep by a leader that gives a new voter no round at all (D-239).
 Replay with `cargo test -p ananke-sim --all-features --lib shard::`, `--lib raft::`, `--lib answers::` and
 `--lib returning::`, and with `cargo test -p ananke-raft --test invariants --test membership`.
 
+**Made exact on 26 December 2026**, after the review of the last commit of #408. The 180,000 random
+schedules, and both on which the correct leader was blamed, are in
+[this run](https://github.com/pchrysostomou/ananke/actions/runs/51940885706). The run that is linked above
+has 100 seeds and shows one of the two. Before the repair the check named the leader that ignores a new
+store on ten of the 60,000: the nine, and 51940, one of the two. A third false blame is gone too, schedule
+56465 of five voters under the leader before D-212. One more harness did not say which store a server runs
+on, `Group::with_config` in the tests of the Raft crate. No store is lost in the one test that this could
+have misled. It says it now.
+
 ---
 
 ## D-238 — A receive slot whose stream gets no further goes to the next stream that asks, and a last chunk that could not be written completes nothing (RAFT.md §1; SHARD.md §4, §11; #393, #394, #395; amends D-075 and D-226, follows D-225 and D-230; decided under the owner's delegation)
