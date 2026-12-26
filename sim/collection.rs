@@ -467,6 +467,12 @@ pub enum Moved {
     Ended(RebalancePhase),
     /// The driver found the source, the destination or the descriptor ineligible.
     Ineligible,
+    /// The destination still held a replica.
+    // D-234
+    Occupied,
+    /// The range's leader had another descriptor.
+    // D-234
+    Changed,
     /// The driver could not reach what it had to read.
     Unavailable,
 }
@@ -796,11 +802,11 @@ impl Report {
     // D-211
     // D-216: the count.
     pub fn raft_checks_before(&self, end: usize) -> Result<IncomingJudged, String> {
-        let mut checker = invariants::Checker::for_membership(
+        let checker = invariants::Checker::for_membership(
             BOOTSTRAP as usize,
             RaftConfig::default().election_ticks.0,
         );
-        checker.extend(crate::traced(&self.records[..end]));
+        let checker = crate::answers::judged(checker, &self.records[..end]);
         checker.verdict().map(|()| checker.incoming_judged())
     }
 
@@ -1110,6 +1116,14 @@ async fn move_replica<E: Environment>(
         Ok(MoveStart::Started(attempt)) => attempt,
         Ok(MoveStart::Ineligible) => {
             *lock(&ending) = Some(Moved::Ineligible);
+            return;
+        }
+        Ok(MoveStart::Occupied) => {
+            *lock(&ending) = Some(Moved::Occupied);
+            return;
+        }
+        Ok(MoveStart::Changed) => {
+            *lock(&ending) = Some(Moved::Changed);
             return;
         }
         Ok(MoveStart::Unavailable) | Err(_) => {
