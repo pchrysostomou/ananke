@@ -259,7 +259,13 @@ impl Report {
                     }
                 }
                 (TraceEvent::RangeRemoved { range, cause, .. }, Some(server)) => {
-                    if !held.remove(&(*range, server)) && *cause == RangeRemovedCause::Collected {
+                    // D-255: a collector holds the core whichever proof it goes by.
+                    if !held.remove(&(*range, server))
+                        && matches!(
+                            cause,
+                            RangeRemovedCause::Collected | RangeRemovedCause::Ended
+                        )
+                    {
                         return Err(format!(
                             "collection: server {server} deleted its replica of range {range} at \
                              {:?} and never said that it held the core",

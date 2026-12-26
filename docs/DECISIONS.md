@@ -48556,4 +48556,157 @@ counts as applied, or the records that the check reads. `ChangeWhileFrozen` brea
 
 ---
 
-_Next entry: D-254. Add one before implementing anything not covered above._
+## D-255 — The checks stay right where a merge ends a range and where a crash cut a change of its state (SHARD.md §8, checks 7, 8, 9, 12, 14, 18, 22, 23 and the timer check; Stage E; after D-208, D-211, D-224 and D-244; decided under the owner's delegation)
+
+**Words.** A merge takes a range L and the range R to its right into one. It *begins* in L's log, *freezes* R in R's
+log, and then either *merges* in L's log or is *given up*: an abort in L's log and an unfreeze in R's. A *descriptor*
+says which keys a range has, on which servers, at which generation and in which *state*: live, merging or frozen. The
+*trace* is the list of records that a run writes. A node writes an entry's effect in one durable batch and traces it
+after that, so a crash between the two *cuts* the record. At its next start the node *states* the descriptor of each
+replica that it has. Of a range that it has left it keeps a *mark*: the generation, the term and the vote.
+
+**Question.** A begin, a freeze, an abort and an unfreeze change the state and keep the generation. A merge ends R:
+its replicas go, and no R comes back. The checks of §8 were written for splits and moves. D-224 lets a statement wait
+for a cut record only where its generation is later than what the trace has, so checks 7, 9 and 18 failed correct
+runs in which one of the four was cut. Checks 8, 14 and 23 had no way for a range to end, and the timer check asked
+an election of a replica that has to stand still. What has to change so that no correct run fails, and what can a
+broken node still hide?
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). No server writes an entry
+of a merge yet. So lists of records written by hand, breaks and drawn runs show what is here, and the runs of the
+system show that nothing changed for what it does today.
+
+### What each check asks now
+
+| Check | |
+|---|---|
+| 7, one descriptor for each index | A statement that differs from the last traced value in the state alone waits while an entry is left that can have changed the state: one after the value, at or below the statement, that no replica has traced. For a begin or a freeze it is the entry that the state names. |
+| 8, one owner for each key | A start that lacks a range which its node owes, and names no mark of it, passes only where the spans that it states show the merge: they hold every key of the old replica, at generations above its own, and none has grown without a rise of its generation. Behind an install that the crash cut too, the first key is enough. |
+| 9, serving within the span | A refusal as *frozen* is right on a frozen range alone. One as *out of span* for a key of the span is wrong in every state. What a replica does under a state that it stated and that nobody has traced waits as in D-224. |
+| 12, how a freeze ends | As D-244 has it. The checker asks it in every run now, and names it after every other check, so that a run which another one names keeps its words. |
+| 14, a proof before a removal | A removal as *merged* is at the generation of the freeze, by a replica that had applied it, for the attempt that its node said last. A removal as *replaced* or *ended*, and a start that finds a mark at *never* without the range, need a proof that the range ended: somebody has shown another range over its first key at a higher generation. And no merge to come may need the replica. |
+| 18, how a descriptor follows from another | A merge finds L in the attempt that it names. It leaves L's start, R's end, L's voters, and one above the higher generation, live. A split finds a live range. Any other entry moves the state alone. Each of these waits for a cut change of the state. |
+| 22, changes of voters | None is accepted on a merging or frozen range (D-244). The checker asks it in every run now. |
+| 23, no way back | After a removal as merged, replaced or ended, the node has left the range at *never*. Nothing brings it back there, each later start names the mark so, and none states the range. |
+| The timer check | A replica that waits at a merge for its node's R (`RangeMergeStalled`) owes no election until an install brings it to the merge, its removal, or a crash. The frozen R is asked as ever, for an election there is what lets the merge or the abort be found. |
+
+### What was a choice
+
+1. **A run may end while check 7 waits.** Nobody has to trace an entry if every replica that applied it was cut. Two
+   changes may be missing in a row if each has an entry left: a node can crash twice before another replica traces
+   the first. Check 9 ends the same way. What a replica did by a state that it stated stands at the end if check 7
+   still lets the statement wait. What rests on a generation that nobody ever traced stays a violation there (D-224).
+2. **In check 18 the end of a run is stricter than that.** A change that still waits there for a cut state alone is
+   judged by what its replica had stated. An installed replica stated no state, so it is given one that the change
+   can start from. Had it passed whole, a wrong generation, span or voter set would have passed with it, which D-224
+   names today. `Checker::cut_states` counts what waits in checks 7, 9 and 18 at the end.
+3. **A split of a merging or frozen range is a violation.** Only the merge's own entries take effect there (§6), and
+   the node refuses it. Check 18 let it pass where it kept the state. Behind an install above a live value the split
+   is judged at once, as before, and its state is asked again when the entries between have been traced.
+4. **Any other entry moves the state alone, and one that is traced with a new descriptor has changed something.**
+   SHARD.md said the first and no code asked it. So check 18 names a range that gives up keys without a split at that
+   entry, where check 19 named the gap at the end of the run.
+5. **Before a merge, L is in exactly the attempt that the merge names.** A merge written for an earlier attempt may
+   not take effect in a later one.
+6. **Never is `u64::MAX` in the mark's generation,** and no field of its own. A generation grows by one and does not
+   come there. So each rule that compares with a mark holds for a range that has ended without a case for it.
+7. **A cut merge passes with a mark below never where the start holds nobody over R's first key.** A node that left R
+   by a move before the merge leaves the same trace. No check can tell the two apart.
+8. **A replica beside its mark at never is right until its deletion,** since the mark goes first (D-211). Once the
+   node has lost its engine it is a violation: a re-seed makes no range that has a mark.
+
+### Why no correct run fails them for a cut state
+
+- An entry that some replica has traced was told of with its change. So a right statement that differs in the state
+  rests on an entry that nobody has traced, and while it does, one is left. Once all are traced, the value is there
+  and equal.
+- Generations never fall, and a merge puts L above R. Whoever deletes R rests on a statement that stands in the trace
+  already. A range holds its first key as long as it lives, so another range over that key at a higher generation
+  proves the end.
+- The mark goes to never before the batch that deletes, so a start finds both of them, or the mark alone.
+- After a crash a replica that waits at a merge applies up to the entry before it again and says so again. The skip
+  in the timer check needs no memory across a crash.
+
+### What a broken node can still hide
+
+- A state that it loses in the very crash that cut the entry at that index, if no replica ever traces that entry or
+  shows the old state there or later. The same for a state that it invents, but there it does not help that another
+  replica shows the range live later. What it then does by that state passes check 9. If L merges, check 12 names it.
+  Else nothing does.
+- A split of a merging range right behind an install above a live value, if the begin was cut on every replica that
+  applied it. The run ends well, and `cut_states` counts it.
+- What only an install has told of a range. Its record says no state. So the three new proofs of check 14 pass there,
+  and check 22 does. Check 14 does not ask either whether the installed range is the one over the first key. Check 8
+  has the spans.
+- A mark at never of a range that has not ended, if the node has no replica of it, or collects it later by the first
+  proof. The range cannot come back there.
+- A stall that is wrong, or that no snapshot ends. The replica owes no election until its node crashes. M4 needs a
+  bound on it.
+- A wrong descriptor that only a start or an install states, and that overlaps nothing on its own node. Check 7 waits
+  while its index is untraced. If the run ends first, it passes, and it has served as a proof in check 14.
+- A merge as in choice 7, and a mark at never beside a replica that is never removed. As before, nobody asks when a
+  replica last heard its leader, or holds an answer's voters against check 7's map (D-166).
+
+### What is not covered
+
+- **A configuration at a start.** A start traces its log and then the one configuration in force. The history that
+  checks 8 and 18 read now pairs that with the entry at its index. It paired it with the last entry, so a right final
+  configuration below another entry failed check 18's new clause if a crash had cut each other append of it. The core
+  traces a configuration right after its append, so nothing else is paired otherwise than before.
+- **No run of the system has merged.** The first are M4's and M5's. M4's server has to trace a refusal as *frozen*
+  for a key of a frozen range. Today it knows only *out of span*.
+- **Check 11 is not built,** and will need the same wait. Check 10 reads generations alone. Across a merge it should
+  have the gap that D-224 names across two ranges. That was read in the code and not tried.
+- **The bound on a freeze.** The checker keeps the freezes (`Checker::merges`), and no run asks the bound yet. M5
+  measures it (Q39).
+- **The state that a split found waits for no configuration.** No list holds that. The configurations below the split
+  were known when this wait began, so it can matter only where the trace shows one of them for the first time later.
+  That was read in the code.
+
+### What it costs
+
+Checks 7 and 9 take three steps more for an apply and one or two for a descriptor. The folds of D-244 walked over all
+merges, unfreezes and freezes. They look one up now. The cost tests in sim/tests/steps.rs count the steps: a record
+costs the same at a thousand ranges as at ten, also in a run with merges that goes to the whole checker. Three of those
+tests are new and have their rows in the shard list. Each ran alone at 1,000 seeds beside the reference test, on two
+machines ([run](https://github.com/pchrysostomou/ananke/actions/runs/51973385242)): 1.4 to 2.7 CPU seconds of a night.
+
+### The runs
+
+| What | Run |
+|---|---|
+| The library tests of ananke-shard on the last code, 737 green, and six breaks: points of the reviews taken back, and laxer ends of check 9 | [51972449373](https://github.com/pchrysostomou/ananke/actions/runs/51972449373), [51973364872](https://github.com/pchrysostomou/ananke/actions/runs/51973364872) |
+| The same before the two reviews, 680 green, and three breaks of choice 3 | [51966430078](https://github.com/pchrysostomou/ananke/actions/runs/51966430078) |
+| The library tests of ananke-shard, ananke-env and ananke-sim after the two halves of this work were joined | [51964027466](https://github.com/pchrysostomou/ananke/actions/runs/51964027466) |
+| Breaks of checks 7 and 9 (14) | [51951350000](https://github.com/pchrysostomou/ananke/actions/runs/51951350000), [51952087520](https://github.com/pchrysostomou/ananke/actions/runs/51952087520) |
+| Breaks of check 18 (15), and of the end of a run in it (6) | [51952852648](https://github.com/pchrysostomou/ananke/actions/runs/51952852648), [51953344559](https://github.com/pchrysostomou/ananke/actions/runs/51953344559); [51954306004](https://github.com/pchrysostomou/ananke/actions/runs/51954306004), [51955391588](https://github.com/pchrysostomou/ananke/actions/runs/51955391588) |
+| Breaks of the folds of checks 12 and 22 (4) | [51955391588](https://github.com/pchrysostomou/ananke/actions/runs/51955391588), [51956072140](https://github.com/pchrysostomou/ananke/actions/runs/51956072140) |
+| Breaks of check 8 (6), check 14 (15), check 23 (7) and the timer check (6) | [51955525589](https://github.com/pchrysostomou/ananke/actions/runs/51955525589); [51955745966](https://github.com/pchrysostomou/ananke/actions/runs/51955745966), [51957503236](https://github.com/pchrysostomou/ananke/actions/runs/51957503236); [51961726303](https://github.com/pchrysostomou/ananke/actions/runs/51961726303); [51961968035](https://github.com/pchrysostomou/ananke/actions/runs/51961968035) |
+| The 12 cost tests, two breaks of the run with merges, and the three old walks put back, each of which turns them red | [51964658224](https://github.com/pchrysostomou/ananke/actions/runs/51964658224); [51955145623](https://github.com/pchrysostomou/ananke/actions/runs/51955145623) |
+| Every scenario with ranges and its variants at 20 seeds, on this tree without this entry and with it: 13,781 runs judged by every check, 5,328 of them with a red one, and no word differs. Both pages are red by the same 23 tests, which pin seeds for other decisions and are settled by D-252 | [51976196735](https://github.com/pchrysostomou/ananke/actions/runs/51976196735), [51976221408](https://github.com/pchrysostomou/ananke/actions/runs/51976221408) |
+| The same at 200 seeds for checks 8, 14 and 23 and the timer check: 83,222 runs, 27,797 with a red one, and no word differs | [51962240870](https://github.com/pchrysostomou/ananke/actions/runs/51962240870), [51964807618](https://github.com/pchrysostomou/ananke/actions/runs/51964807618), [51963140598](https://github.com/pchrysostomou/ananke/actions/runs/51963140598) |
+| The correct system at 1,000 seeds: the sharded system, the node, and the node's membership and ranges, before the two reviews and on the last code | [51967178930](https://github.com/pchrysostomou/ananke/actions/runs/51967178930), [51973405593](https://github.com/pchrysostomou/ananke/actions/runs/51973405593) |
+
+Every break is caught by the test that has to name it. Five of these pages are red all the same. In 51972449373 one
+break did not build, and 51973364872 has it. A test of another decision ran along there, whose pinned seed was still to
+be found again on this tree. In 51954306004 and 51955391588 one list of the library was wrong itself. The breaks that
+only this list caught ran again, in 51955391588 and 51956072140. In 51964658224 a list asked for the words that a
+violation had before choice 3, and 51966430078 has it green. In 51961726303 one case named a second list that cannot see
+its break. The first list caught it, and 51961968035 has the case with the right name.
+
+### SHARD.md
+
+- **§8, checks 7, 9 and 18.** They let a statement and a deed wait where the generation was later. They say now when
+  the state alone makes them wait, and how the wait ends. Check 18 has the clause on a split and the end of a run.
+- **§8, checks 8, 14 and 23 and the timer check.** They have a range that ended. Check 23 was "Five things are
+  violations".
+- **§8, checks 12 and 22, and the events.** The two name the records that they read. `departed` has `u64::MAX` for a
+  range that has ended, and `RangeRemoved` the causes `replaced` and `ended`.
+
+D-244 said that no checker asks its folds and that checks 7 and 9 fail a correct run. Both are over with this entry.
+No other older entry changes.
+
+---
+
+_Next entry: D-256. Add one before implementing anything not covered above._
