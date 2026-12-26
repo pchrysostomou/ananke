@@ -430,6 +430,8 @@ mod tests {
         leader.step(Input::Campaign);
         let commit = leader.commit();
         assert_eq!((commit, leader.changing()), (leader.last_index(), false));
+        // It takes no change on before it has applied an entry of its term.
+        leader.step(Input::Applied(commit));
         leader.step(Input::Change(vec![ME, OTHER]));
         assert!(leader.change_in_flight().is_some());
         assert!(said(leader, Some(true)).expect("held").changing);
