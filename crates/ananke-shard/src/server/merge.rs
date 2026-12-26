@@ -14,14 +14,15 @@ use std::io;
 
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::store::{KeyPrefix, PURPOSE_ABORTS, RaftStore};
-use ananke_raft::types::{Configuration, Index};
-use ananke_raft::{Command, Outcome};
+use ananke_raft::types::{Configuration, Index, Term};
+use ananke_raft::{Command, Outcome, Raft};
 use ananke_storage::WriteBatch;
 use bytes::{BufMut, Bytes, BytesMut};
 
-use super::{ServerApplier, lock, state_descriptor};
+use super::{ServerApplier, ServerHost, lock, state_descriptor};
 use crate::descriptor::RangeDescriptor;
 use crate::merge::{self, AbortRecord, Entry, Rules};
+use crate::once;
 use crate::range::RangeId;
 
 #[cfg(test)]
@@ -34,6 +35,16 @@ pub(super) fn state_entry(command: &Command) -> Option<Entry> {
     match Entry::of(command) {
         Ok(Some(Entry::Merge(_)) | None) | Err(_) => None,
         Ok(entry) => entry,
+    }
+}
+
+/// The trace's word for a client's command that a replica refuses at its apply, where `own` is the
+/// range's descriptor before the entry. A frozen range refuses every key, also one of its own.
+pub(super) fn refused_as(own: &RangeDescriptor) -> ApplyEffect {
+    if own.state.is_subsumed() {
+        ApplyEffect::Frozen
+    } else {
+        ApplyEffect::OutOfSpan
     }
 }
 
@@ -114,6 +125,22 @@ fn effect_of(
             }),
         }),
         Entry::Merge(_) => None,
+    }
+}
+
+impl<E: Environment> ServerHost<E> {
+    /// Whether a write that this replica of `range` proposed, at an index in a term, may have taken
+    /// effect or may do so yet. A copy of such a write gets no answer (D-249).
+    ///
+    /// The log answers that where the range is live ([`once::may_stand`]): an entry that another has
+    /// replaced is gone, or it stood after a split, which is never taken back. A freeze can end.
+    /// So in a frozen range every write that was proposed may still take effect: a third server can
+    /// hold the entry that this log has lost, and lead once the range is free.
+    pub(super) fn record_stands(&self, range: RangeId, core: &Raft, place: (Index, Term)) -> bool {
+        once::may_stand(place, core.term_at(place.0), core.first_index())
+            || lock(&self.descriptors)
+                .get(&range)
+                .is_some_and(|own| own.state.is_subsumed())
     }
 }
 

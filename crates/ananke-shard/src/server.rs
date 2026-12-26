@@ -2055,7 +2055,7 @@ impl<E: Environment> Host for ServerHost<E> {
         if once::is_write(&request.command)
             && !self.range_variants.contains(RangeVariant::SpanBeforeRecord)
             && let Some(&place) = lock(&replica).proposed.get(&(request.client, request.seq))
-            && once::may_stand(place, core.term_at(place.0), core.first_index())
+            && self.record_stands(range, core, place)
         {
             return None;
         }
@@ -4103,10 +4103,11 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 // PROPOSED(D-069): `key` and `effect` (SHARD.md §8).
                 // D-097: `out_of_span` for a keyed command the apply check
                 // refused.
-                let (key, effect) = match command.as_ref().and_then(Command::key) {
-                    Some(key) if refused.is_some() => (Some(key.clone()), ApplyEffect::OutOfSpan),
-                    Some(key) => (Some(key.clone()), ApplyEffect::Applied),
-                    None => (None, meta_effect.unwrap_or(ApplyEffect::None)),
+                // D-NNN: `frozen` where the range is.
+                let (key, effect) = match (command.as_ref().and_then(Command::key), &refused) {
+                    (Some(key), Some(own)) => (Some(key.clone()), merge::refused_as(own)),
+                    (Some(key), None) => (Some(key.clone()), ApplyEffect::Applied),
+                    (None, _) => (None, meta_effect.unwrap_or(ApplyEffect::None)),
                 };
                 self.env.trace_decided(
                     took,
@@ -10572,6 +10573,54 @@ mod tests {
             );
             let offered = descriptors_for(&lock(&host.descriptors), None, &user_key(&key));
             assert_eq!(offered, if serves { vec![own] } else { Vec::new() });
+        }
+    }
+
+    /// A copy of a write that this replica proposed gets no answer while the range is frozen, also
+    /// where the log holds another entry at the place of the write: the freeze can end, and a server
+    /// that still holds the write can lead then. In a live range such a write is gone, so a copy
+    /// is taken as a new one. Another client's write is refused in the frozen range.
+    // D-NNN
+    #[test]
+    fn a_frozen_range_never_refuses_a_copy_of_a_write_that_it_proposed() {
+        let (_sim, host, core, live) = led_host();
+        let last = core.last_index();
+        let replaced = core.term_at(last).expect("the log's last entry") + 1;
+        let replica = lock(&host.replicas).get(&live.range).cloned();
+        let replica = replica.expect("the host's replica");
+        let frozen = RangeState::Subsumed {
+            into: 1,
+            into_start: user_key(b"a"),
+            begun: 4,
+            index: 5,
+        };
+        let put = Command::Put {
+            key: Bytes::from_static(b"k3"),
+            value: Bytes::from_static(b"v"),
+        };
+        for (seq, (state, handed)) in (0..)
+            .step_by(2)
+            .zip([(RangeState::Live, true), (frozen, false)])
+        {
+            let own = RangeDescriptor {
+                state,
+                ..live.clone()
+            };
+            lock(&host.descriptors).insert(own.range, own.clone());
+            lock(&replica).proposed.insert((1, seq), (last, replaced));
+            assert_eq!(
+                asked_of(&host, &core, own.range, seq, put.clone()),
+                (handed, None),
+                "a copy, {own:?}"
+            );
+            let refused = Reply::RangeMismatch {
+                descriptors: vec![own.encode()],
+            };
+            assert_eq!(
+                asked_of(&host, &core, own.range, seq + 1, put.clone()),
+                (handed, (!handed).then_some(refused)),
+                "another write, {own:?}"
+            );
         }
     }
 

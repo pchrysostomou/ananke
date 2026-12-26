@@ -130,10 +130,14 @@ struct Left {
 
 /// Gives `entries` to the `apply` task of a node with one replica, from index [`FIRST`] on.
 fn applied(start: Start, entries: &[Merging]) -> Left {
+    applied_commands(start, entries.iter().map(Merging::command).collect())
+}
+
+/// [`applied`], for any commands.
+fn applied_commands(start: Start, commands: Vec<Command>) -> Left {
     let mut sim = Sim::new(SimConfig::new(11));
     let node = sim.add_node();
     let env: SimEnv = sim.env(node);
-    let commands: Vec<Command> = entries.iter().map(Merging::command).collect();
     let out: Arc<Mutex<Option<Left>>> = Arc::default();
     env.clone().spawn("test", {
         let (env, out) = (env.clone(), out.clone());
@@ -541,6 +545,45 @@ fn a_system_range_is_neither_merged_nor_frozen() {
             assert_eq!(left.said, said(range, FIRST, &entry, None));
         }
     }
+}
+
+/// A frozen range applies a client's command as nothing, and the trace says that it was frozen. A
+/// key outside the span of a range that serves is refused as that. Once the freeze has ended the
+/// same command applies.
+#[test]
+fn a_command_in_a_frozen_range_applies_as_nothing_until_the_freeze_ends() {
+    let put = |key: &'static [u8]| Command::Put {
+        key: Bytes::from_static(key),
+        value: Bytes::from_static(b"v"),
+    };
+    let commands = vec![
+        put(b"k3"),
+        put(b"k7"),
+        subsume().command(),
+        put(b"k3"),
+        unfreeze(FIRST + 2).command(),
+        put(b"k3"),
+    ];
+    let left = applied_commands(Start::at(RangeState::Live), commands);
+    let effects: Vec<ApplyEffect> = left
+        .said
+        .iter()
+        .filter_map(|event| match event {
+            TraceEvent::RaftApply { effect, .. } => Some(*effect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        effects,
+        [
+            ApplyEffect::Applied,
+            ApplyEffect::OutOfSpan,
+            ApplyEffect::Took,
+            ApplyEffect::Frozen,
+            ApplyEffect::Took,
+            ApplyEffect::Applied,
+        ]
+    );
 }
 
 /// The merge's own entry, the operator's request and the read are none of the four.
