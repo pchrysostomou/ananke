@@ -17,6 +17,7 @@ use std::time::Duration;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, RangeState, TraceEvent};
 use ananke_raft::steps::{Map, Set};
+use bytes::Bytes;
 
 use super::Held;
 
@@ -40,6 +41,12 @@ pub enum FreezeClause {
     MergeOrUnfreeze,
     /// One attempt does not end by a merge and by an abort.
     MergeOrAbort,
+    /// The record of a freeze names the voters that the range has at the `Subsume`.
+    // D-NNN
+    NamesItsVoters,
+    /// A frozen range names the start that the left range had when the attempt began.
+    // D-NNN
+    NamesItsStart,
 }
 
 /// One freeze of a range, from the first record that shows it to the first that shows its end.
@@ -122,6 +129,13 @@ pub struct Merges {
     /// The freezes of each attempt.
     // D-255
     freezes_of: Set<(Attempt, Freeze)>,
+    /// The voters that the last record of each freeze named, in the order of their numbers.
+    // D-NNN
+    voters: Map<Freeze, Vec<u64>>,
+    /// The start of the left range that the last frozen descriptor of each attempt named, with the
+    /// frozen range.
+    // D-NNN
+    starts: Map<Attempt, (u64, Bytes)>,
     first: Option<String>,
     broken: Map<FreezeClause, String>,
     change: Option<String>,
@@ -145,8 +159,14 @@ impl Merges {
                 into,
                 begun,
                 index,
+                voters,
                 ..
-            } => self.freeze((*range, *index), (*into, *begun), record.at),
+            } => {
+                let freeze = (*range, *index);
+                self.freeze(freeze, (*into, *begun), record.at);
+                self.voters.insert(freeze, in_order(voters));
+                self.compare_voters(freeze);
+            }
             TraceEvent::RangeMergeAborted {
                 range,
                 right,
@@ -207,10 +227,15 @@ impl Merges {
             into,
             begun,
             index: f,
+            ref into_start,
             ..
         } = held.state
         {
             self.freeze((range, f), (into, begun), at);
+            // D-NNN
+            self.starts
+                .insert((into, begun), (range, into_start.clone()));
+            self.compare_starts((into, begun));
         }
         let below = self
             .shown
@@ -250,6 +275,48 @@ impl Merges {
             .or_default()
             .entry(index)
             .or_insert(held);
+        // D-NNN
+        self.compare_voters((range, index));
+        self.compare_starts((range, index));
+    }
+
+    /// The voters that the record of a freeze named, against those of the descriptor that the same
+    /// `Subsume` wrote. A replica that lags names them again and is asked again. A frozen range can
+    /// change its voters later, by a change that it had accepted before, so no later descriptor is
+    /// asked.
+    // D-NNN
+    fn compare_voters(&mut self, freeze: Freeze) {
+        let wrote = (self.shown.get(&freeze.0)).and_then(|shown| shown.get(&freeze.1));
+        let (Some(named), Some(wrote)) = (self.voters.get(&freeze), wrote) else {
+            return;
+        };
+        let has = in_order(&wrote.voters);
+        if *named != has {
+            let what = format!(
+                "a freeze names its range's voters: range {} was frozen at {} with {named:?}, and \
+                 has {has:?}",
+                freeze.0, freeze.1
+            );
+            self.fail(FreezeClause::NamesItsVoters, what);
+        }
+    }
+
+    /// The start of the left range that a frozen descriptor named, against the one that its
+    /// `MergeBegin` found. The left range does not split while it merges, so its start stands.
+    // D-NNN
+    fn compare_starts(&mut self, attempt: Attempt) {
+        let left = (self.shown.get(&attempt.0)).and_then(|shown| shown.get(&attempt.1));
+        let (Some((right, named)), Some(left)) = (self.starts.get(&attempt), left) else {
+            return;
+        };
+        if *named != left.start {
+            let what = format!(
+                "a frozen range names where the left one starts: range {right} was frozen for range \
+                 {}, whose attempt at {} began with the start {:?}, and names {named:?}",
+                attempt.0, attempt.1, left.start
+            );
+            self.fail(FreezeClause::NamesItsStart, what);
+        }
     }
 
     fn fail(&mut self, clause: FreezeClause, what: String) {
@@ -445,6 +512,13 @@ pub fn merges(records: &[TraceRecord]) -> Merges {
     merges
 }
 
+/// Voters in the order of their numbers, in which two lists of the same ones are equal.
+fn in_order(voters: &[u64]) -> Vec<u64> {
+    let mut voters = voters.to_vec();
+    voters.sort_unstable();
+    voters
+}
+
 fn both_ends(attempt: Attempt, right: u64) -> String {
     format!(
         "one end of an attempt: the attempt at {} of range {} on range {right} was merged and \
@@ -475,7 +549,9 @@ mod tests {
 
     use std::collections::{BTreeMap, BTreeSet};
 
-    use FreezeClause::{AbortBeforeUnfreeze, MergeOrAbort, MergeOrUnfreeze};
+    use FreezeClause::{
+        AbortBeforeUnfreeze, MergeOrAbort, MergeOrUnfreeze, NamesItsStart, NamesItsVoters,
+    };
     use ananke_env::NodeId;
     use bytes::Bytes;
 
@@ -797,6 +873,45 @@ mod tests {
             said.contains("the one at 30 of range 4 had frozen it"),
             "{said}"
         );
+    }
+
+    /// **What a freeze names of its two ranges is asked.** Its record names the voters of the right
+    /// range, in any order, and its descriptor the start of the left one. A second replica is asked too,
+    /// and so is a record that comes before the other range has shown what it names.
+    // D-NNN
+    #[test]
+    fn a_freeze_names_its_two_ranges_as_they_are() {
+        let freeze = |node: u64, names: &[u64], start: &'static [u8]| {
+            let mut step = freezes(node, 10, 20);
+            for record in &mut step {
+                match &mut record.event {
+                    TraceEvent::RangeSubsumed { voters, .. } => *voters = names.to_vec(),
+                    TraceEvent::RangeDescriptor {
+                        state: RangeState::Subsumed { into_start, .. },
+                        ..
+                    } => *into_start = Bytes::from_static(start),
+                    _ => unreachable!("a freeze is these two"),
+                }
+            }
+            step
+        };
+        let all = &[1, 2, 3][..];
+        for (names, start, expected) in [
+            (&[3, 1, 2][..], &b"a"[..], None),
+            (&[1, 2], b"a", Some(NamesItsVoters)),
+            (&[1, 2, 4], b"a", Some(NamesItsVoters)),
+            (all, b"b", Some(NamesItsStart)),
+        ] {
+            let wrong = || freeze(2, names, start);
+            for steps in [
+                vec![begins(1, 10), wrong()],
+                vec![begins(1, 10), freezes(1, 10, 20), wrong()],
+                vec![wrong(), begins(1, 10)],
+            ] {
+                let found = broken(&fold(steps));
+                assert_eq!(found, Vec::from_iter(expected), "{names:?} {start:?}");
+            }
+        }
     }
 
     #[test]
