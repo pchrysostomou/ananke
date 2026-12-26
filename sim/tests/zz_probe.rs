@@ -204,3 +204,11 @@ fn further_seeds_without_the_rule() {
         )
     });
 }
+
+/// The same further seeds with the rule.
+#[test]
+fn more_seeds_with_the_rule() {
+    count("node, further, IdBlockResumed", 5000, |seed| {
+        on_the_node(1000 + seed, RangeVariants::of(&[RangeVariant::IdBlockResumed]))
+    });
+}
