@@ -46800,11 +46800,12 @@ together, W takes effect twice in 11 events.
   the split are committed. So it can refuse the copy: W's entry is gone, or it stands after the split, where it does
   nothing.
 - *The server puts W in the log again*, since another entry has its place. It remembers both places, as long as the
-  first can still be committed. That takes five voters, or three and two moves.
+  first can still be committed. That takes five voters, or three and one move.
 - *The server gives its range up.* It keeps the records of the 64 such ranges that it gave up last, and answers no copy
   of their writes. If it gets the range again, the range gets its record back.
 - *A split.* The record stays with the left half. A copy names that range, so it never comes to the right half.
-- *A restart.* The record is lost. As before, a record holds 4,096 writes at most, and drops the oldest.
+- *A restart.* The record is lost. As before, a record that has more than 4,096 writes drops those that stand more
+  than 2,048 entries back.
 
 **Why the client gives up and does not go on under the old number.** Rule 3 can leave a client with no number that it may
 use. It then waits for an answer to W until its time is up, and gives W up as unknown. It could send W to the right half
@@ -46886,9 +46887,9 @@ with and without them, record for record ([without](https://github.com/pchrysost
 **What stays open.**
 - *A server that restarts* at any time between its proposal and the copy, also before the split, has lost its record,
   and those of the ranges that it gave up. It refuses the copy, and W takes effect twice (10 events, which a test of
-  the model holds). So does a server whose record was full (4,096 writes) and has dropped W. A record of the clients'
-  writes that is part of the range's own state, and goes with it, would close this (#21). It would also close every
-  second effect under one number, which needs no split.
+  the model holds). So does a server whose record was full (4,096 writes) and has dropped W, or that has given up 64
+  other ranges since. A record of the clients' writes that is part of the range's own state, and goes with it, would
+  close this (#21). It would also close every second effect under one number, which needs no split.
 - *Two clients of the simulator* still send a write that was refused under its old number: `right_writer` in
   `sim/reseed.rs`, and the client of `sim/ranges.rs`. Neither can hide a fault. The first writes keys that nobody else
   writes, one value each, and no history holds them. The second runs on ranges that never split.
