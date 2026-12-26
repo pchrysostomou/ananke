@@ -9,8 +9,8 @@
 //! entries again that have taken effect, and asks for changes of voters that a merge forbids.
 //!
 //! The nodes have coordinators of their own, which freeze the range of an attempt that they find, and
-//! free it once the attempt was given up. Here their wait is longer than any run ([`BY_HAND`]), so
-//! only the driver gives an attempt up. Where they carry it out alone, see [`coordinated`].
+//! free it once the attempt was given up. Here their wait is longer than any run, so only the driver
+//! gives an attempt up. Where they carry it out alone, see [`coordinated`].
 // D-NNN
 
 use std::collections::BTreeMap;

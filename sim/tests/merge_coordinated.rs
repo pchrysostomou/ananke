@@ -73,6 +73,7 @@ fn read(run: &Report, attempts: usize) -> Result<Shown, String> {
     };
     let (late, in_time): (Vec<_>, Vec<_>) = merges
         .freezes()
+        .copied()
         .partition(|freeze| freeze.since > aborted[&freeze.begun]);
     let attempts = began.iter().map(|(begun, at)| {
         let own = in_time.iter().filter(|freeze| freeze.begun == *begun);
