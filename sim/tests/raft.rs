@@ -3049,6 +3049,9 @@ const FOLLOWER_LOG_SEED: u64 = 1596;
 // D-221
 const FOLLOWER_LOG_SEED_AS_FOUND: u64 = 512;
 
+/// A way to run a seed under one variant: [`raft::run`] or [`raft::run_as_found`].
+type Run = fn(u64, Variant) -> raft::Report;
+
 /// Stage B's exit bound on a follower's log, with the known-buggy variant beside
 /// it that the same check catches (CLAUDE.md's pair rule).
 ///
@@ -3085,7 +3088,7 @@ fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
         "seed {FOLLOWER_LOG_SEED_AS_FOUND} outgrows the bound again on the server as it stands: \
          run the pin there"
     );
-    let runs: [(u64, fn(u64, Variant) -> raft::Report); 2] = [
+    let runs: [(u64, Run); 2] = [
         (FOLLOWER_LOG_SEED, raft::run),
         (FOLLOWER_LOG_SEED_AS_FOUND, raft::run_as_found),
     ];
