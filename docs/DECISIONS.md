@@ -46853,6 +46853,20 @@ none. Measured before the guard, over 6,000 seeds of the node's sweep under `IdB
 placeholder votes, each on an id that two splits had named. So it was there before the rule. The rule may make it more frequent on
 that broken node, and these counts do not show it. The correct node had none on 1,000 seeds of that sweep, 1,000 of the sharded one and 200 of each directed run.
 
+### What the directed runs show
+
+`sim/split/placeholder.rs`, on shape (ii)'s nodes. Over 20 seeds, all of them:
+
+- **#220 itself.** R's leader loses its store, another voter is behind the split, and the one that is left has R. It leads R 156 ms after
+the loss at the median and 196 ms at most, with a placeholder's vote, and a client's write to R is answered. Under `PlaceholderNeverVotes` R has
+no leader in the eight seconds that the run goes on.
+- **A vote that is lost.** Two candidates ask one placeholder in one term, with a restart of its node between them, or the split's apply.
+The correct node votes for the first alone. Under `PlaceholderVoteNotDurable` and `ReplicaForgetsPromise` two servers lead R in one term.
+
+**Shape (iii) looked for the wrong sync.** It crashes node 4 at its first sync after its commit of the split. A placeholder's vote is a sync
+too, and on 32 of seeds 0 to 199 it came first, so node 4 crashed before its apply. The run passes over a sync at whose instant node 4 says
+`RangePromised`. Nothing that it asserts has changed.
+
 ### Where it is not what was asked
 
 The ruling's text also has a placeholder silent where *a part of the range* is on the node: a range that R has split into, which

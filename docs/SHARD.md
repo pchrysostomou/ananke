@@ -2166,9 +2166,11 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   and the driver's writes to P stop a heartbeat interval before it proposes the split,
   so `s − 1` is applied on node 4 well before `s` arrives. Node 4's append of `s` is
   synced before `s` commits, and a commit persists nothing (core.rs:1278-1298), so after
-  node 4's `RaftCommit` reaching `s` its engine syncs nothing but the apply of `s`. The
-  arm learns `s` from the `RaftProposed` of the driver's split request and crashes node 4
-  at its first `WalSynced` after that `RaftCommit`, stepping in 250 µs slices as the
+  node 4's `RaftCommit` reaching `s` its engine syncs nothing but the apply of `s` and a
+  vote of its placeholder of R, which another node may ask for before node 4 has R. The vote
+  says `RangePromised` at the instant of its sync, and the arm passes that sync over (D-NNN).
+  The arm learns `s` from the `RaftProposed` of the driver's split request and crashes node 4
+  at its first other `WalSynced` after that `RaftCommit`, stepping in 250 µs slices as the
   adoption watch does (sim/raft.rs:3850-3862), then restarts it. A
   `RaftApply` is traced only after the whole apply has returned (node.rs:1200-1223), so
   in `SplitNotAtomicWithDescriptor` it follows both batches and cannot aim the crash; the
@@ -2181,6 +2183,17 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   asserts on every seed that the arm fired at that sync. Whether the variant's second
   batch is on the disk is the disk's draw (100 µs to 2 ms): it was missing on 990 of
   1,000 seeds (D-181).
+
+  *A placeholder's vote* (`sim/split/placeholder.rs`, D-NNN), on (ii)'s nodes and with its
+  cut-off follower `x`, which holds a placeholder of R. Three runs, every seed of each.
+  *One store lost, another node behind* (#220): R's leader loses its store as `x` comes back,
+  and all three nodes run from then on. The one that has R leads it with `x`'s vote, and a
+  client's write is answered; under `PlaceholderNeverVotes` R has no leader for the eight
+  seconds that the run goes on. *Two candidates in one term*: `x` votes for one, which takes
+  office and is cut off, and the other comes back to `x` alone and stands in the same term. In
+  between `x` starts again, or it applies the split and has a replica of R. `x` gives no second
+  vote in that term. Under `PlaceholderVoteNotDurable` at the restart, and under
+  `ReplicaForgetsPromise` at the split, two servers lead R in one term, and check 1 says so.
 - `sim/merge.rs`, directed, every seed, four nodes, two adjacent ranges L and R, both on
   nodes 1 to 3 as every range has three replicas (Q32), and a merge, in six shapes:
   (a) a move takes R's replica from node 3 to node 4 and the merge is proposed, which the

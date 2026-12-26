@@ -51,6 +51,8 @@
 // D-181: shape (iii) under `SplitNotAtomicWithDescriptor`.
 // D-232: a leader that comes back with a split no node has traced.
 
+use std::time::Duration;
+
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::ServerId;
@@ -61,6 +63,9 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::shard::moves::placements;
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
+use ananke_sim::split::placeholder::{
+    AFTER_THE_LOSS, Between, Stood, run_lost_and_behind, run_two_candidates,
+};
 use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
     lin, r#move, raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace,
@@ -2931,4 +2936,147 @@ fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
         caught as u64 >= at_least,
         "{caught} of {count} crashes fell between the two batches, and {at_least} should (D-181)"
     );
+}
+
+/// ananke#220 on the correct node, at every tier: R's leader loses its store, another voter is
+/// behind the split, and the voter that is left leads R with the vote of the one that is behind.
+/// On every seed that vote is a placeholder's, R's first leader since the loss is the node that
+/// has R, and a client's write to R is answered.
+// D-NNN
+#[test]
+fn a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again() {
+    let count = seeds();
+    let outcomes = sweep(count, |seed| -> Result<_, String> {
+        let run = run_lost_and_behind(seed, RangeVariants::correct());
+        run.check()?;
+        run.is_behind()?;
+        let (leaders, votes) = (run.leaders(), run.votes_of_x());
+        let led = leaders.first().filter(|led| led.0 == run.stays);
+        let voted = led.is_some_and(|led| votes.first() == Some(&(led.0, led.1, false)));
+        let (Some(led), true, Some(served)) = (led, voted, run.served()) else {
+            return Err(format!(
+                "seed {seed}: node {} lost its store, node {} was behind, and range {} had the \
+                 leaders {leaders:?} by the votes {votes:?}; its first write was answered after {:?}",
+                run.crashed,
+                run.x,
+                run.right,
+                run.served()
+            ));
+        };
+        Ok((led.2, served))
+    });
+    let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let took = took.unwrap_or_else(|why| panic!("{why}"));
+    let spread = |of: fn(&(Duration, Duration)) -> Duration| {
+        let mut all: Vec<_> = took.iter().map(of).collect();
+        all.sort_unstable();
+        (all[all.len() / 2], all[all.len() - 1])
+    };
+    println!(
+        "one store lost and another node behind: {count} seeds; from the loss to a leader (median, \
+         most) {:?}, to the first answered write {:?}",
+        spread(|took| took.0),
+        spread(|took| took.1)
+    );
+}
+
+/// The same under `PlaceholderNeverVotes`, as the node was before D-NNN: on every seed R has no
+/// leader again, for as long as the run lasts, and no check says so.
+// D-NNN
+#[test]
+fn a_range_with_one_store_lost_and_another_node_behind_was_lost_without_a_placeholders_vote() {
+    let never = RangeVariants::of(&[RangeVariant::PlaceholderNeverVotes]);
+    let outcomes = sweep(seeds(), |seed| -> Result<(), String> {
+        let run = run_lost_and_behind(seed, never);
+        run.check()?;
+        run.is_behind()?;
+        let (leaders, served) = (run.leaders(), run.served());
+        if !leaders.is_empty() || served.is_some() {
+            return Err(format!(
+                "seed {seed}: in {AFTER_THE_LOSS:?} range {} had the leaders {leaders:?} and \
+                 answered a write after {served:?}",
+                run.right
+            ));
+        }
+        Ok(())
+    });
+    verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
+}
+
+/// Two candidates of R ask `x` for its vote in one term. `x`'s placeholder votes for the first, and
+/// then `x` starts again, or applies the split and has a replica of R. On every seed the second gets
+/// no vote of `x` in that term, and leads in a later one, or `x` does.
+// D-NNN
+#[test]
+fn a_placeholder_votes_once_in_a_term_over_a_restart_and_over_the_split() {
+    for between in [Between::Restart, Between::TheSplit] {
+        let outcomes = sweep(seeds(), |seed| -> Result<(), String> {
+            let run = run_two_candidates(seed, RangeVariants::correct(), between);
+            run.check()?;
+            voted_first_for_the_one_that_was_left(&run)?;
+            let (leaders, votes) = (run.leaders(), run.votes_of_x());
+            let of = votes[0].1;
+            if votes[1..].iter().any(|vote| vote.1 <= of) || !leaders.iter().any(|led| led.1 > of) {
+                return Err(format!(
+                    "seed {seed}, {between:?}: node {} voted {votes:?}, and range {} had the \
+                     leaders {leaders:?}",
+                    run.x, run.right
+                ));
+            }
+            Ok(())
+        });
+        verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
+    }
+}
+
+/// That `x` voted first as a placeholder and for the node that was left, which led in that term.
+fn voted_first_for_the_one_that_was_left(run: &Stood) -> Result<(), String> {
+    let (leaders, votes) = (run.leaders(), run.votes_of_x());
+    let first = votes.first().filter(|vote| vote.0 == run.stays && !vote.2);
+    if first.is_some_and(|vote| leaders.iter().any(|led| (led.0, led.1) == (vote.0, vote.1))) {
+        return Ok(());
+    }
+    Err(format!(
+        "seed {}: node {} voted {votes:?}, and range {} had the leaders {leaders:?}",
+        run.seed, run.x, run.right
+    ))
+}
+
+/// The same where the vote is lost: under `PlaceholderVoteNotDurable` at the restart, and under
+/// `ReplicaForgetsPromise` where the split makes the replica. On every seed two servers lead R in
+/// one term, and check 1 says so.
+// D-NNN
+#[test]
+fn a_placeholders_vote_that_is_lost_elects_two_leaders_in_one_term() {
+    for (between, broken) in [
+        (Between::Restart, RangeVariant::PlaceholderVoteNotDurable),
+        (Between::TheSplit, RangeVariant::ReplicaForgetsPromise),
+    ] {
+        let outcomes = sweep(seeds(), |seed| -> Result<(), String> {
+            let run = run_two_candidates(seed, RangeVariants::of(&[broken]), between);
+            voted_first_for_the_one_that_was_left(&run)?;
+            let leaders = run.leaders();
+            let twice = leaders.iter().any(|led| {
+                leaders
+                    .iter()
+                    .any(|other| other.1 == led.1 && other.0 != led.0)
+            });
+            let said = run.check().err().unwrap_or_default();
+            if !twice || !said.contains("election safety") {
+                return Err(format!(
+                    "seed {seed}, {broken:?}: range {} had the leaders {leaders:?} by the votes \
+                     {:?}, and the checks say {said:?}",
+                    run.right,
+                    run.votes_of_x()
+                ));
+            }
+            Ok(())
+        });
+        let told = outcomes.iter().filter(|told| told.is_ok()).count();
+        println!(
+            "two leaders in one term under {broken:?}: {told} of {} seeds",
+            outcomes.len()
+        );
+        verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
+    }
 }
