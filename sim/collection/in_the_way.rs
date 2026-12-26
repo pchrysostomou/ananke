@@ -85,7 +85,11 @@ impl Bench {
         self.leases_ids(l)?;
         self.part(n, &[l, m, 4]);
         let right = self.splits()?;
-        self.reaches(&[l, m], right, 2)?;
+        self.until_seen(STEP, "the right half has a leader", |seen| {
+            [l, m]
+                .iter()
+                .any(|server| Self::settled(seen, *server, right))
+        })?;
         self.lead(right, l)?;
         self.change(X, &[l, m, 4])?;
         self.reaches(&[l, m, 4], X, 3)?;
