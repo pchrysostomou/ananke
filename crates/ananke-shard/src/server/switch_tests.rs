@@ -278,7 +278,6 @@ async fn meeting(
         term: TERM,
         last_index: SNAPSHOT,
         last_term: TERM,
-        take: 0,
     };
     let staged = completed(&mut snapshot, id, identity);
     let leads = lock(&leader.stores)[&id].clone();
@@ -948,7 +947,6 @@ fn gives_up(behind: &'static [(RangeId, Names)], variants: NodeVariants) -> Give
             term: TERM,
             last_index: SNAPSHOT,
             last_term: TERM,
-            take: 0,
         };
         // The task copies the span that the range has in the table.
         let had = lock(&host.descriptors)[&X].clone();
