@@ -1,0 +1,4 @@
+1	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+1	1	N	shard	an_operator_that_never_says_an_end_is_caught_on_the_sharded_sweep	1000	100
+2	0	R	ranges	every_seed_passes_on_the_correct_node	1000	100
+2	1	N	shard	an_operator_that_never_says_an_end_is_caught_on_the_sharded_sweep	1000	100
