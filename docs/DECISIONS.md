@@ -47342,7 +47342,7 @@ events.
 **The model.** `once/model.rs` runs the three functions against every order of events of one split on three servers. Its
 network loses, doubles and delays. No write is done under two numbers, and none is reported done and is nowhere. Each rule
 that is left out leads to its harm, and the model prints the shortest order that does. A change runs the smaller searches,
-1.8 million states in 20 s on one thread. A tier of a thousand seeds or more runs all, 12.1 million, and among them two
+1.9 million states in 20 s on one thread. A tier of a thousand seeds or more runs all, 12.2 million, and among them two
 elections, and one election with a log that drops entries and a range that is given up. Four larger searches, of 2.5 to
 28.9 million states each, were run once and found the same.
 
@@ -47405,6 +47405,11 @@ after:
 the base with its later commits print 149 rates under the same names ([here](https://github.com/pchrysostomou/ananke/actions/runs/51950072431),
 [there](https://github.com/pchrysostomou/ananke/actions/runs/51944503378)). The largest fall is from 46 to 31 of 1,000, which is 1.7 standard errors, and among 149 rates
 chance gives that. No broken server that was caught there is missed here.
+
+**The rules on a record's end came last,** after these figures were taken: the second place, the entry that is not
+committed yet, and the age of a range that was given up. They move no run. 18,800 runs of the 78 sweeps are the same
+with and without them, record for record ([without](https://github.com/pchrysostomou/ananke/actions/runs/51956122314),
+[with](https://github.com/pchrysostomou/ananke/actions/runs/51956134887)). So the figures stand.
 
 **What stays open.**
 - *A server that restarts* at any time between its proposal and the copy, also before the split, has lost its record,
