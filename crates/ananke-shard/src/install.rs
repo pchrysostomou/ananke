@@ -5001,6 +5001,7 @@ pub(crate) mod tests {
                     let proof = RemovalProof {
                         excluded_at,
                         seq: 18,
+                        open: Vec::new(),
                         candidate: Candidate {
                             descriptor: held.clone(),
                             node: ServerId(1),
@@ -5065,6 +5066,7 @@ pub(crate) mod tests {
         let proof = RemovalProof {
             excluded_at: 4,
             seq: 18,
+            open: Vec::new(),
             candidate: Candidate {
                 descriptor: held.clone(),
                 node: ServerId(1),
@@ -8415,6 +8417,7 @@ pub(crate) mod tests {
                 let proof = RemovalProof {
                     excluded_at: 5,
                     seq: 18,
+                    open: Vec::new(),
                     candidate: Candidate {
                         descriptor: part,
                         node: ServerId(1),
@@ -8756,6 +8759,7 @@ pub(crate) mod tests {
                 let proof = RemovalProof {
                     excluded_at: 5,
                     seq: 18,
+                    open: Vec::new(),
                     candidate: Candidate {
                         descriptor: held,
                         node: ServerId(1),

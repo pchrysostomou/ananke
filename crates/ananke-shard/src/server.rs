@@ -2098,9 +2098,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 return Some(Input::Applied(index));
             }
             Local::RangeAdded { .. } => return None,
-            Local::RemovalVerified(_)
-            | Local::RemovalAppended { .. }
-            | Local::CollectionFinished { .. } => return None,
+            Local::RemovalVerified(proof) => {
+                let range = proof.candidate.descriptor.range;
+                let split = self.split_to_apply(range, core, &proof.open);
+                return split.map(|(index, term)| Input::Committed { index, term });
+            }
+            Local::RemovalAppended { .. } | Local::CollectionFinished { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
             // taken by `local_core` before this was reached.
@@ -2520,6 +2523,13 @@ impl<E: Environment> Host for ServerHost<E> {
         if let Local::RemovalVerified(proof) = local {
             let candidate = &proof.candidate;
             let range = candidate.descriptor.range;
+            // A split that the answer names, and that this replica holds and has not applied, goes
+            // before the deletion: the core hears that the entry is committed, and the collector
+            // asks again.
+            // D-NNN
+            if self.split_to_apply(range, core, &proof.open).is_some() {
+                return CoreWork::Step;
+            }
             // After recovery the durable applied index can be ahead of the
             // volatile commit index, which restarts at the snapshot floor.
             //
@@ -2844,6 +2854,19 @@ impl<E: Environment> Host for ServerHost<E> {
                     .engine()
                     .get_at(&store.prefix().descriptor_key(), &version)
                     .await?;
+                // To a node that may delete its replica on this answer the range's open splits go
+                // along, of the version that the descriptor is of.
+                // D-NNN
+                let names = collector.is_some()
+                    && !self
+                        .range_variants
+                        .contains(RangeVariant::OpenSplitsUnnamed);
+                let open = if names {
+                    let key = open_splits::record_key(store.prefix());
+                    store.engine().get_at(&key, &version).await?
+                } else {
+                    None
+                };
                 let applied = store.applied_at(&version).await?;
                 drop(version);
                 let descriptor = bytes.clone().map(RangeDescriptor::decode).transpose()?;
@@ -2874,6 +2897,7 @@ impl<E: Environment> Host for ServerHost<E> {
                         voters,
                     },
                 });
+                let bytes = bytes.map(|bytes| open_splits::answer(bytes, open));
                 self.answer_read(range, id, Reply::Outcome(Outcome::Value(bytes)))
                     .await;
                 return Ok(());
@@ -7340,6 +7364,7 @@ mod tests {
             let proof = Local::RemovalVerified(RemovalProof {
                 excluded_at: descriptor.generation + 1,
                 seq: 1,
+                open: Vec::new(),
                 candidate: RemovalCandidate {
                     node: host.id,
                     incarnation: lock(&host.stores)[&range].incarnation(),

@@ -81,6 +81,46 @@ pub(crate) fn decode(mut bytes: Bytes) -> io::Result<Vec<OpenSplit>> {
     Ok(splits)
 }
 
+/// What stands before an answer that names open splits, where a descriptor has its range: no range
+/// has this id.
+const NAMING: u64 = u64::MAX;
+
+/// The answer to a node that may delete its replica of a range: the range's `descriptor`, and with
+/// it the `record` of its open splits. A range that has none gets the descriptor alone.
+pub(crate) fn answer(descriptor: Bytes, record: Option<Bytes>) -> Bytes {
+    let Some(record) = record.filter(|record| !record.is_empty()) else {
+        return descriptor;
+    };
+    let mut out = BytesMut::with_capacity(16 + descriptor.len() + record.len());
+    out.put_u64(NAMING);
+    out.put_u64(record.len() as u64);
+    out.put_slice(&record);
+    out.put_slice(&descriptor);
+    out.freeze()
+}
+
+/// Reads what [`answer`] wrote: the descriptor's bytes, and the index and the term of each split.
+///
+/// # Errors
+///
+/// `InvalidData` where the names are torn or no list.
+pub(crate) fn answered(mut bytes: Bytes) -> io::Result<(Bytes, Vec<(Index, Term)>)> {
+    if bytes.len() < 16 || bytes[..8] != NAMING.to_be_bytes() {
+        return Ok((bytes, Vec::new()));
+    }
+    bytes.advance(8);
+    let len = usize::try_from(bytes.get_u64()).ok();
+    let Some(len) = len.filter(|len| *len <= bytes.len()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "an answer's open splits are torn",
+        ));
+    };
+    let splits = decode(bytes.split_to(len))?;
+    let entries = splits.iter().map(|split| (split.index, split.term));
+    Ok((bytes, entries.collect()))
+}
+
 /// The key of a range's record, among the keys of the range's own state.
 pub(crate) fn record_key(prefix: &KeyPrefix) -> Bytes {
     prefix.key(PURPOSE_OPEN_SPLITS, b"open")
@@ -284,5 +324,29 @@ mod tests {
         open.set(P, vec![]);
         assert_eq!(open.of(P), []);
         assert!(lock(&open.0).is_empty());
+    }
+
+    /// An answer that names nothing is the descriptor's bytes and nothing else. One that names
+    /// splits gives the descriptor back with their entries, and one that is torn is no answer.
+    #[test]
+    fn an_answer_names_the_splits_beside_the_descriptor() {
+        let descriptor = Bytes::from_static(b"a descriptor of some bytes");
+        for nothing in [None, Some(Bytes::new())] {
+            assert_eq!(answer(descriptor.clone(), nothing), descriptor);
+        }
+        let (alone, none) = answered(descriptor.clone()).expect("a descriptor alone");
+        assert_eq!((alone, none), (descriptor.clone(), Vec::new()));
+        let split = |right, index, term| OpenSplit {
+            right: RangeId(right),
+            index,
+            term,
+        };
+        let record = encode(&[split(7, 12, 3), split(9, 40, 4)]);
+        let named = answer(descriptor.clone(), Some(record));
+        let (beside, entries) = answered(named.clone()).expect("an answer");
+        assert_eq!((beside, entries), (descriptor, vec![(12, 3), (40, 4)]));
+        for end in 16..64 {
+            answered(named.slice(..end)).expect_err("the names are cut short");
+        }
     }
 }
