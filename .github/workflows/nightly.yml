@@ -67,4 +67,5 @@ jobs:
       - name: Record commit and tree
         run: git log -1 --format='%H %T'
       - run: rustup toolchain install
-      - run: cargo test --profile sweep -p ananke-sim --all-features --lib merge:: --no-fail-fast -- --nocapture
+      - run: |
+          cargo test --profile sweep -p ananke-sim --all-features --lib merge:: --no-fail-fast -- --nocapture
