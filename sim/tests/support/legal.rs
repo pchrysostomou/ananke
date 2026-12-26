@@ -7,6 +7,7 @@ use ananke_env::{
     ApplyEffect, ClientOp, MetaDescriptor, NodeId, RangeCause, RangeState, RecoveredAs, TraceEvent,
 };
 use ananke_raft::apply::user_key;
+use ananke_raft::store::KeyPrefix;
 use bytes::Bytes;
 
 /// The first id of the block that a range's leader takes the id of the right half from.
@@ -389,8 +390,8 @@ impl Run {
     /// entries, one range after the other at each index, and serves a read. One replica of each
     /// range takes a snapshot. The leader appends an entry that nobody else has, another node
     /// wins the next term, and the first one cuts its entry. The new leader splits the range.
-    /// Then node 1 crashes and starts again, and node 2 loses its store and is given a snapshot
-    /// of every range.
+    /// Then node 1 crashes and starts again, and node 2 loses its store, starts with nothing and
+    /// is given a snapshot of every range.
     pub fn records(mut self) -> Vec<(Option<u64>, TraceEvent)> {
         let last = self.entries;
         let first: Vec<u64> = (1..=self.ranges).collect();
@@ -449,7 +450,20 @@ impl Run {
         self.restated(1, 2, both.clone());
         let reason = "the store is lost".to_owned();
         self.say(2, TraceEvent::RaftRefused { server: 2, reason });
+        self.restated(2, 2, Vec::new());
         for &range in &both {
+            let (start, end) = Self::span(range, true);
+            let log = KeyPrefix::group(range).span();
+            let switch = TraceEvent::SpanInstalled {
+                manifest: range,
+                spans: vec![(log.start, log.end), (start.clone(), end.clone())],
+                seq: range,
+                removed: Vec::new(),
+                rewritten: Vec::new(),
+                added: vec![(range, start, end)],
+                repair: None,
+            };
+            self.say(2, switch);
             self.created(2, range, 2, (last + 2, last_term(range)));
             let given = TraceEvent::RaftSnapshot {
                 server: 2,

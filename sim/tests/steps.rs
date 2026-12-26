@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, NodeId, TraceEvent};
+use ananke_env::{ApplyEffect, Instant, NodeId, RangeCause, RangeState, RecoveredAs, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::{Checker, Traced};
 use ananke_raft::steps::taken;
@@ -20,6 +20,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft::Cluster;
 use ananke_sim::{membership, raft, seeds, shard, sweep, verdict};
+use bytes::Bytes;
 
 #[path = "support/raft_folds_before.rs"]
 mod before;
@@ -51,7 +52,8 @@ fn traced(record: &TraceRecord) -> Traced<'_> {
 }
 
 /// [`the_same`], for the checks of the range layer: all 21 after every record, and what each of
-/// them says of the end of the run.
+/// them says of the end of the run. The waits that check 8 measures, and how often a check waited,
+/// are the same too.
 fn the_same_of_ranges(records: &[TraceRecord]) -> Result<Vec<String>, String> {
     let mut now = range_checks::Checker::for_moves();
     let mut then = range_before::Checker::for_moves();
@@ -70,11 +72,35 @@ fn the_same_of_ranges(records: &[TraceRecord]) -> Result<Vec<String>, String> {
     let says = now.ends().map(|(_, verdict)| verdict);
     let said = then.ends().map(|(_, verdict)| verdict);
     differ("at the end", &says, &said).map_or(Ok(()), Err)?;
+    let (waits, waited) = (then.owners(), then.waited());
+    let then = format!(
+        "{:?}, {:?}, {}, {}, {waited:?}",
+        waits.installed_voters(),
+        waits.excused(),
+        waits.crash_cut_installs(),
+        waits.splits_beside_their_right_half()
+    );
+    if measured(&now) != then {
+        return Err(format!("measured {} and before {then}", measured(&now)));
+    }
     let violated = now
         .ends()
         .into_iter()
         .filter(|(_, verdict)| verdict.is_err());
     Ok(violated.map(|(fold, _)| format!("{fold:?}")).collect())
+}
+
+/// What the range checks measure and do not judge: the waits of check 8 for a right half, what it
+/// excused, how often it did, and how often each check waited.
+fn measured(checker: &range_checks::Checker) -> String {
+    let (waits, waited) = (checker.owners(), checker.waited());
+    format!(
+        "{:?}, {:?}, {}, {}, {waited:?}",
+        waits.installed_voters(),
+        waits.excused(),
+        waits.crash_cut_installs(),
+        waits.splits_beside_their_right_half()
+    )
 }
 
 /// Feeds the records of one run to the Raft checks as they are and as they were, and compares
@@ -471,6 +497,357 @@ fn the_raft_checks_say_what_they_said_where_a_shortcut_could_go_wrong() {
     }
 }
 
+/// Writes records about ranges for the lists below. All of them have the voters 1, 2 and 3, and
+/// a key is a letter.
+struct List(legal::Run);
+
+impl List {
+    fn new() -> Self {
+        Self(legal::Run::new(0, 0))
+    }
+
+    /// `node` creates `range`: by the split of `from`, a parent and an index, or at the start.
+    fn made(&mut self, node: u64, range: u64, span: [&'static str; 2], from: Option<(u64, u64)>) {
+        let [start, end] = span.map(Bytes::from);
+        let created = TraceEvent::RangeCreated {
+            range,
+            cause: from.map_or(RangeCause::Bootstrap, |_| RangeCause::Split),
+            parent: from.map(|(parent, _)| parent),
+            start,
+            end,
+            generation: 1,
+            voters: vec![1, 2, 3],
+            floor_index: from.map_or(0, |(_, index)| index),
+            floor_term: 1,
+            incarnation: 10 * range + node,
+        };
+        self.0.say(node, created);
+    }
+
+    /// `node` has `range` at `index` on its disk and states its descriptor there, which no apply
+    /// has traced.
+    fn stated(&mut self, node: u64, range: u64, span: [&'static str; 2], index: u64) {
+        let recovered = TraceEvent::RaftRecovered {
+            server: node,
+            range,
+            term: 1,
+            applied: index,
+            last_index: index,
+            incarnation: 10 * range + node,
+            state: RecoveredAs::Neither,
+        };
+        self.0.say(node, recovered);
+        self.described(node, range, span, index);
+    }
+
+    /// `node` changes the descriptor of `range` at `index`.
+    fn described(&mut self, node: u64, range: u64, span: [&'static str; 2], index: u64) {
+        let [start, end] = span.map(Bytes::from);
+        let descriptor = TraceEvent::RangeDescriptor {
+            range,
+            index,
+            applied: index,
+            start,
+            end,
+            generation: index,
+            voters: vec![1, 2, 3],
+            state: RangeState::Live,
+        };
+        self.0.say(node, descriptor);
+    }
+
+    fn started(&mut self, node: u64, ranges: &[u64], departed: &[(u64, u64)]) {
+        let restated = TraceEvent::RangesRestated {
+            ranges: ranges.to_vec(),
+            run: node,
+            departed: departed.to_vec(),
+        };
+        self.0.say(node, restated);
+    }
+
+    fn crashed(&mut self, server: u64) {
+        let node = NodeId::new(u32::try_from(server).expect("small"));
+        self.0.say(server, TraceEvent::NodeCrashed { node });
+    }
+
+    /// `node` applies a command of `range` at `index` that changes the range.
+    fn applied(&mut self, node: u64, range: u64, index: u64) {
+        let apply = TraceEvent::RaftApply {
+            server: node,
+            range,
+            index,
+            entry_term: 1,
+            hash: index,
+            key: None,
+            effect: ApplyEffect::Took,
+        };
+        self.0.say(node, apply);
+    }
+
+    /// `node` applies the split of `range`, whose span is then `span`, at `index`. It makes
+    /// `right` over `half`, where there is one.
+    fn split(
+        &mut self,
+        node: u64,
+        (range, span): (u64, [&'static str; 2]),
+        (right, half): (u64, [&'static str; 2]),
+        index: u64,
+    ) {
+        let key = Bytes::from(half[0]);
+        let split = TraceEvent::RangeSplit {
+            range,
+            right,
+            key,
+            index,
+        };
+        self.0.say(node, split);
+        self.described(node, range, span, index);
+        self.made(node, right, half, Some((range, index)));
+        self.applied(node, range, index);
+    }
+
+    fn merged(&mut self, range: u64, right: u64, index: u64) {
+        let merged = TraceEvent::RangeMerged {
+            range,
+            right,
+            begun: index,
+            index,
+            right_index: 1,
+            right_generation: 1,
+            right_applied: 1,
+        };
+        self.0.say(1, merged);
+    }
+
+    /// `server` is given a snapshot of `range` through `last_index`.
+    fn given(&mut self, server: u64, range: u64, last_index: u64) {
+        let given = TraceEvent::RaftSnapshot {
+            server,
+            range,
+            last_index,
+            last_term: 1,
+            taken: false,
+        };
+        self.0.say(server, given);
+    }
+}
+
+/// A list of records, what it is about, the checks that are asked of it, and a part of what each
+/// says, or none where it says nothing.
+type Asked = (
+    &'static str,
+    Vec<(Option<u64>, TraceEvent)>,
+    Vec<(&'static str, Option<&'static str>)>,
+);
+
+/// Records about ranges that no sweep's run holds, each about a place where a quick check could
+/// look at too little.
+fn lists_of_ranges() -> Vec<Asked> {
+    let mut lists: Vec<Asked> = Vec::new();
+    let both = |part8, part19| vec![("Overlap", Some(part8)), ("Tiling", Some(part19))];
+
+    let mut list = List::new();
+    list.made(1, 1, ["a", "c"], None);
+    list.made(1, 2, ["c", "e"], None);
+    list.made(1, 3, ["b", "d"], None);
+    let says = both("overlaps its replica of range 1 ", "overlaps range 1's");
+    lists.push(("a span over two", list.0.said(), says));
+
+    let mut list = List::new();
+    list.made(1, 1, ["m", "n"], None);
+    list.made(1, 2, ["a", "c"], None);
+    list.started(1, &[1, 2], &[]);
+    list.described(1, 1, ["x", "z"], 5);
+    list.made(1, 3, ["d", "w"], None);
+    list.made(1, 4, ["p", "q"], None);
+    let says = both("overlaps its replica of range 3 ", "overlaps range 3's");
+    lists.push(("behind a span that has moved", list.0.said(), says));
+
+    let mut list = List::new();
+    list.made(1, 1, ["m", "m"], None);
+    list.made(1, 2, ["a", "z"], None);
+    let says = both("overlaps its replica of range 1 ", "overlaps range 1's");
+    lists.push(("around a span that holds no key", list.0.said(), says));
+
+    // The switch removes keys of range 1 only. Range 2, which begins later, ends before them.
+    let mut list = List::new();
+    list.made(1, 1, ["a", "z"], None);
+    list.made(1, 2, ["m", "p"], None);
+    let switch = TraceEvent::SpanInstalled {
+        manifest: 1,
+        spans: vec![(Bytes::from("p"), Bytes::from("q"))],
+        seq: 1,
+        removed: Vec::new(),
+        rewritten: Vec::new(),
+        added: Vec::new(),
+        repair: None,
+    };
+    list.0.say(1, switch);
+    let says = vec![("InstallSpan", Some("overlaps its replica of range 1 "))];
+    lists.push(("a switch where two spans overlap", list.0.said(), says));
+
+    // Node 1 holds two right halves, crashes, and applies the later split before it has stated
+    // anything.
+    let mut list = List::new();
+    list.made(1, 1, ["a", "z"], None);
+    list.started(1, &[1], &[]);
+    list.split(1, (1, ["a", "m"]), (10, ["m", "z"]), 5);
+    list.split(1, (1, ["a", "g"]), (11, ["g", "m"]), 7);
+    list.crashed(1);
+    list.applied(1, 1, 7);
+    let why = "split at index 5, its replica of range 1 has applied it, and at its apply of 7 it \
+               holds no replica of the right half 10 ";
+    let says = vec![("RightHalf", Some(why))];
+    lists.push(("two right halves gone", list.0.said(), says));
+
+    // Node 1 applies a split without its right half, crashes, and says that it has left it.
+    let mut list = List::new();
+    for node in [1, 2] {
+        list.made(node, 1, ["a", "z"], None);
+        list.started(node, &[1], &[]);
+    }
+    list.split(2, (1, ["a", "m"]), (10, ["m", "z"]), 5);
+    let split = TraceEvent::RangeSplit {
+        range: 1,
+        right: 10,
+        key: Bytes::from("m"),
+        index: 5,
+    };
+    list.0.say(1, split);
+    list.crashed(1);
+    list.described(1, 1, ["a", "m"], 5);
+    list.started(1, &[1], &[(10, 9)]);
+    list.split(1, (1, ["a", "g"]), (11, ["g", "m"]), 7);
+    let says = vec![("RightHalf", None)];
+    lists.push(("a right half that was left", list.0.said(), says));
+
+    // Range 2 lies within the old span of range 1, which node 2 has stated to end before it. The
+    // gap behind range 2 begins once range 1's own value comes.
+    let mut list = List::new();
+    list.made(1, 1, ["a", "z"], None);
+    list.started(1, &[1], &[]);
+    list.stated(2, 1, ["a", "m"], 5);
+    list.made(1, 2, ["m", "p"], None);
+    list.described(1, 1, ["a", "m"], 5);
+    list.applied(1, 1, 6);
+    let says = vec![("Tiling", Some("holds b\"p\"..b\"z\""))];
+    lists.push(("a gap at the end of a span within", list.0.said(), says));
+
+    // Range 1 takes the place of range 2 behind a part that the keyspace does not have, and gives
+    // it up again.
+    let mut list = List::new();
+    list.made(1, 1, ["a", "c"], None);
+    list.made(1, 2, ["m", "p"], None);
+    list.started(1, &[1, 2], &[]);
+    list.merged(1, 2, 5);
+    list.described(1, 1, ["a", "p"], 5);
+    list.described(1, 1, ["a", "c"], 6);
+    list.applied(1, 1, 7);
+    let says = vec![("Tiling", Some("holds b\"m\"..b\"p\""))];
+    lists.push(("a gap where the keyspace begins", list.0.said(), says));
+
+    // Range 2 waits for range 1, stated clear of it. Range 3 has nothing to wait for.
+    let mut list = List::new();
+    list.made(1, 1, ["a", "z"], None);
+    list.started(1, &[1], &[]);
+    list.stated(2, 1, ["p", "z"], 5);
+    list.made(1, 2, ["m", "p"], None);
+    list.made(1, 3, ["p", "q"], None);
+    let says = vec![("Tiling", Some("overlaps range 1's"))];
+    lists.push(("a span while an overlap waits", list.0.said(), says));
+
+    // The gap that node 2's statement fills waits, and then grows at its far end.
+    let mut list = List::new();
+    list.made(1, 1, ["a", "p"], None);
+    list.made(1, 3, ["p", "z"], None);
+    list.started(1, &[1, 3], &[]);
+    list.stated(2, 2, ["m", "p"], 3);
+    list.described(1, 1, ["a", "m"], 5);
+    list.applied(1, 1, 5);
+    list.merged(1, 3, 6);
+    list.applied(1, 1, 6);
+    let says = vec![("Tiling", Some("holds b\"m\"..b\"z\""))];
+    lists.push(("a gap that waits and grows", list.0.said(), says));
+
+    // The leader's block holds the right half's id, and a block granted within it does not.
+    let (id, mut records) = (1_000_008, legal::Run::new(1, 1).records());
+    let leased =
+        |(_, event): &(Option<u64>, TraceEvent)| matches!(event, TraceEvent::RangeIdsLeased { .. });
+    let at = records.iter().position(leased).expect("a grant");
+    records.retain(|record| !leased(record));
+    let grant = |node, first, last, index| TraceEvent::RangeIdsLeased {
+        node,
+        run: 10 + node,
+        first,
+        last,
+        index,
+    };
+    records.insert(at, (Some(1), grant(3, id - 4, id + 3, 1)));
+    records.insert(at + 1, (Some(1), grant(2, id - 2, id - 1, 2)));
+    let shares = Some("shares ids with the block");
+    let says = vec![("RangeIds", shares), ("SplitLineage", None)];
+    lists.push(("a block within a block", records, says));
+    lists
+}
+
+/// What the range checks say of the records of [`lists_of_ranges`].
+#[test]
+fn the_range_checks_say_what_they_said_where_a_shortcut_could_go_wrong() {
+    for (about, records, says) in lists_of_ranges() {
+        let mut checker = range_checks::Checker::for_moves();
+        for record in recorded(records) {
+            checker.push(&record);
+        }
+        let ends = checker
+            .ends()
+            .map(|(fold, said)| (format!("{fold:?}"), said));
+        for (check, part) in says {
+            let (_, said) = ends.iter().find(|(fold, _)| fold == check).expect(check);
+            match part {
+                None => assert_eq!(*said, Ok(()), "{about}: {check}"),
+                Some(part) => assert!(
+                    said.as_ref().is_err_and(|why| why.contains(part)),
+                    "{about}: {check} says {said:?} and not {part}"
+                ),
+            }
+        }
+    }
+    // A wait for a right half that a refusal ended is opened again by the next install.
+    let mut list = List::new();
+    list.made(1, 1, ["a", "z"], None);
+    list.started(1, &[1], &[]);
+    list.split(1, (1, ["a", "m"]), (10, ["m", "z"]), 5);
+    list.started(3, &[], &[]);
+    list.given(3, 1, 6);
+    let reason = "the store is lost".to_owned();
+    list.0.say(3, TraceEvent::RaftRefused { server: 3, reason });
+    list.given(3, 1, 8);
+    let mut checker = range_checks::Checker::for_moves();
+    for record in recorded(list.0.said()) {
+        checker.push(&record);
+    }
+    let waits = checker.owners().installed_voters().iter();
+    let waits: Vec<_> = waits
+        .map(|wait| {
+            (
+                wait.right,
+                wait.installed_at,
+                wait.ended.map(|(_, how)| how),
+            )
+        })
+        .collect();
+    let refused = Some(range_checks::WaitEnded::Refused);
+    assert_eq!(waits, [(10, 6, refused), (10, 8, None)]);
+}
+
+/// The same lists, as the range checks were.
+#[test]
+fn the_range_checks_say_on_the_lists_what_they_said_before() {
+    for (about, records, _) in lists_of_ranges() {
+        the_same_of_ranges(&recorded(records)).unwrap_or_else(|why| panic!("{about}: {why}"));
+    }
+}
+
 /// The most and the mean of the steps that a record of each kind takes.
 fn cost<T>(
     records: &[T],
@@ -544,6 +921,10 @@ fn a_record_costs_the_raft_checks_the_same_at_a_thousand_ranges_as_at_ten() {
     }
 }
 
+/// The kinds of record at which a check of the range layer goes over what a node holds: a start
+/// names every range of its node, and a crash and a refusal are about all of them.
+const ABOUT_ITS_RANGES: [&str; 3] = ["NodeCrashed", "RaftRefused", "RangesRestated"];
+
 /// The same of the checks of the range layer.
 #[test]
 fn a_record_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
@@ -576,7 +957,7 @@ fn a_record_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
         }
     }
     for (kind, few) in &now[0] {
-        if ABOUT_A_NODE.contains(&kind.as_str()) {
+        if ABOUT_ITS_RANGES.contains(&kind.as_str()) {
             continue;
         }
         for (ranges, many) in [(100, &now[1]), (1000, &now[2])] {
