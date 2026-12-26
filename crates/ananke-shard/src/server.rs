@@ -62,7 +62,7 @@ use ananke_raft::snapshot::Repair;
 use ananke_raft::store::{
     FIRST_INCARNATION, KeyPrefix, PURPOSE_CONFIG, PURPOSE_LOG, PURPOSE_META, RAFT_TENANT,
     RaftStore, Recovered, SnapshotRecord, initial_state_into, key, mark_store, mark_store_lost,
-    marker, split_state_into,
+    marker, promise_at, split_state_into,
 };
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use ananke_raft::{Input, Message, Output, Persist, Raft};
@@ -81,10 +81,11 @@ use crate::inbox::{Inbox, Received};
 use crate::install::{self, SnapAnswer, SnapJob};
 use crate::meta;
 use crate::node::{
-    Applier, ApplyJob, ApplyWork, Boxed, BoxedPersist, CoreWork, Host, Node,
+    Answer, Applier, ApplyJob, ApplyWork, Boxed, BoxedPersist, CoreWork, Host, Node,
     NodeConfig as TaskConfig, apply,
 };
 use crate::outbox::Outbox;
+use crate::promise::Promise;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
@@ -665,28 +666,39 @@ pub enum MetaJob {
 /// state and descriptor the split's apply wrote and no configuration names (SHARD.md
 /// §5): one bounded seek per group present in tenant 0 (D-055), each read back from
 /// its descriptor. A group without a descriptor is not a range and is not opened.
+///
+/// A group that has nothing but a term and a vote is what this node promised of a range that it
+/// holds nothing of (§5, Q22). It is handed back beside the ranges, from the same seek.
 // D-100
+// D-NNN: a placeholder votes where its engine has never held the range.
 async fn discover_ranges<E: Environment>(
     engine: &ananke_storage::Engine<E>,
     named: &[Range],
-) -> io::Result<Vec<Range>> {
+) -> io::Result<(Vec<Range>, Vec<(RangeId, Promise)>)> {
+    let mut promises = Vec::new();
     let version = engine.snapshot();
     let end = key(RAFT_TENANT + 1, 0, &[]);
     let mut from = key(RAFT_TENANT, 0, &[]);
     let mut found = Vec::new();
     while from < end {
         let hit = engine.seek(&from[..]..&end[..], 1, &version).await?;
-        let Some((first, _)) = hit.into_iter().next() else {
+        let Some((first, value)) = hit.into_iter().next() else {
             break;
         };
         let group = u64::from_be_bytes(first[8..16].try_into().expect("eight bytes"));
         let prefix = KeyPrefix::group(group);
         let id = RangeId(group);
         from = prefix.span().end;
-        if !named.iter().any(|range| range.id == id)
-            && let Some(bytes) = engine.get_at(&prefix.descriptor_key(), &version).await?
-            && let Ok(descriptor) = RangeDescriptor::decode(bytes)
-        {
+        if named.iter().any(|range| range.id == id) {
+            continue;
+        }
+        let Some(bytes) = engine.get_at(&prefix.descriptor_key(), &version).await? else {
+            if let Some((term, vote)) = promise_at(&prefix, &first, value)? {
+                promises.push((id, Promise { term, vote }));
+            }
+            continue;
+        };
+        if let Ok(descriptor) = RangeDescriptor::decode(bytes) {
             let (start, end) = if id.is_system() {
                 (descriptor.start, descriptor.end)
             } else {
@@ -700,7 +712,7 @@ async fn discover_ranges<E: Environment>(
             found.push(Range { id, start, end });
         }
     }
-    Ok(found)
+    Ok((found, promises))
 }
 
 /// The client id the node's `meta` task sends under: above every process id a
@@ -922,6 +934,9 @@ pub struct ServerHost<E: Environment> {
     /// Shared with the `apply` task and the `snapshot` task: a switched range's hold
     /// against its jobs is let go here, at `Switched` (PROPOSED D-133, D-220).
     switching: Arc<install::SwitchOrSplit>,
+    /// What the node's placeholders vote by. `None` under `PlaceholderNeverVotes`.
+    // D-NNN: a placeholder votes where its engine has never held the range.
+    votes: Option<votes::Votes<E>>,
 }
 
 /// What [`lock`] calls first in a test of this crate, with the address of the mutex about
@@ -1753,10 +1768,12 @@ impl<E: Environment> Host for ServerHost<E> {
     /// would ask nothing (§5), so where this node has no route to the leader the node
     /// sends the rejection back to the append's own sender (D-180).
     ///
-    /// It grants nothing: a vote or pre-vote request, a `TimeoutNow` and every response
-    /// go unanswered, as a refused server drops them. It cannot vote twice, because it
-    /// never votes, and that is the departure from D-033's usual rules SHARD.md makes
-    /// for placeholders (Q22). `UninitialisedReplicaVotes` is the hole: it grants every
+    /// It answers a vote or a pre-vote request by the rules of a server with an empty log, if
+    /// the node's engine has never held the range ([`candidate_asks`](Self::candidate_asks)).
+    /// Its vote is on the disk before the answer leaves, and goes on in the replica that takes
+    /// its place. Everywhere else, and to a `TimeoutNow` and every response, it is silent, as a
+    /// refused server is (Q22). `PlaceholderNeverVotes` is silent to every candidate.
+    /// `UninitialisedReplicaVotes` is the hole: it grants every
     /// vote and pre-vote request, keeping nothing, and traces each grant.
     /// `PlaceholderAcknowledges` is the other: it acknowledges every append (D-170).
     ///
@@ -1768,7 +1785,8 @@ impl<E: Environment> Host for ServerHost<E> {
     /// each keep the leader waiting for the other.
     // D-109: the placeholder answers as a refused server does.
     // D-212: a re-seeded follower counts behind a fence.
-    fn unheld(&self, range: RangeId, from: ServerId, message: Message) -> Vec<Output> {
+    // D-NNN: and it votes where its engine has never held the range.
+    fn unheld(&self, range: RangeId, from: ServerId, message: Message) -> Answer {
         let mut outputs = Vec::new();
         let reseeded = self.on_a_reseed && !self.variants.contains(Variant::ReseededCountsAtOnce);
         // A range the node holds a descriptor or a store of is initialised here already
@@ -1782,7 +1800,7 @@ impl<E: Environment> Host for ServerHost<E> {
         // D-109
         let initialised = lock(&self.descriptors).contains_key(&range);
         if initialised || lock(&self.stores).contains_key(&range) {
-            return outputs;
+            return Answer::default();
         }
         if lock(&self.placeholders).insert(range) {
             outputs.push(Output::Trace(TraceEvent::RangeReplicaCreated {
@@ -1815,7 +1833,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     reseeded,
                 },
             });
-            return outputs;
+            return Answer::early(outputs);
         }
         let grants = self
             .range_variants
@@ -1826,7 +1844,7 @@ impl<E: Environment> Host for ServerHost<E> {
             } => outputs.push(Output::Send {
                 to: from,
                 message: Message::AppendEntriesResponse {
-                    term,
+                    term: self.leader_is_heard(range, term),
                     success: false,
                     prev_index,
                     match_index: 0,
@@ -1872,9 +1890,16 @@ impl<E: Environment> Host for ServerHost<E> {
                     },
                 });
             }
-            _ => {}
+            message => {
+                let mut answer = self.candidate_asks(range, from, &message);
+                outputs.append(&mut answer.early);
+                return Answer {
+                    early: outputs,
+                    ..answer
+                };
+            }
         }
-        outputs
+        Answer::early(outputs)
     }
 
     /// The right half is on the node: the `snapshot` task hosts its spans, and where
@@ -2003,7 +2028,7 @@ impl<E: Environment> Host for ServerHost<E> {
             let refused = {
                 let held = lock(&self.descriptors);
                 held.get(&range)
-                    .filter(|own| !(own.contains(key) && own.state != RangeState::Subsumed))
+                    .filter(|own| !own.contains(key) || own.state.is_subsumed())
                     .map(|own| descriptors_for(&held, Some(own), key))
             };
             if let Some(descriptors) = refused {
@@ -2103,6 +2128,27 @@ impl<E: Environment> Host for ServerHost<E> {
                     request.seq,
                     MismatchAt::Receipt,
                     &descriptors,
+                );
+                None
+            }
+            // A merge's command (SHARD.md §6): nothing here applies one yet, so none is
+            // proposed, and its read is not registered, since nothing would ever answer it.
+            // The asker is refused at receipt, with the range as this replica has it.
+            // D-240
+            command if command.is_merge() => {
+                drop(state);
+                let own: Vec<RangeDescriptor> = lock(&self.descriptors)
+                    .get(&range)
+                    .cloned()
+                    .into_iter()
+                    .collect();
+                self.mismatch(
+                    range,
+                    from,
+                    request.client,
+                    request.seq,
+                    MismatchAt::Receipt,
+                    &own,
                 );
                 None
             }
@@ -2340,6 +2386,12 @@ impl<E: Environment> Host for ServerHost<E> {
                     // The install is decided here, where the hold is taken (D-047;
                     // D-098).
                     held: self.env.decision(),
+                });
+                // D-237: and it is traced here. The records at the hold's end are dated back to
+                // this step, and a crash inside the hold leaves neither of them.
+                self.env.trace(TraceEvent::RaftSnapshotHeld {
+                    server: self.id.0,
+                    range: range.get(),
                 });
                 CoreWork::Hold
             }
@@ -2709,7 +2761,7 @@ impl<E: Environment> Host for ServerHost<E> {
             drop(version);
             let encoded = user_key(&key);
             if let Some(own) = descriptor
-                && !(own.contains(&encoded) && own.state != RangeState::Subsumed)
+                && (!own.contains(&encoded) || own.state.is_subsumed())
             {
                 let descriptors = descriptors_for(&lock(&self.descriptors), Some(&own), &encoded);
                 let waiting = self
@@ -3195,10 +3247,18 @@ impl<E: Environment> ServerApplier<E> {
             store.apply(index, batch).await?;
         } else if makes {
             batch.put(right_prefix.descriptor_key(), created.encode());
+            // R's own term is 1. Where this node's placeholder of R has promised more, R goes on
+            // from that: no vote is on its way while the hold of R is this apply's.
+            // D-NNN
+            let hard = (1, None);
+            let hard = self
+                .switching
+                .hard_state(right_id, hard, self.range_variants);
             split_state_into(
                 &right_prefix,
                 &config,
                 index,
+                hard,
                 incarnation,
                 quarantined,
                 &mut batch,
@@ -3246,7 +3306,7 @@ impl<E: Environment> ServerApplier<E> {
             end: left.end.clone(),
             generation: left.generation,
             voters: left.voters.iter().map(|voter| voter.0).collect(),
-            state: left.state,
+            state: left.state.clone(),
         });
         // The `snapshot` task's span of P follows P's descriptor, on every replica
         // that applies the split, voter or not: a take of P from here covers
@@ -3289,6 +3349,10 @@ impl<E: Environment> ServerApplier<E> {
         // awaits, so a simulated schedule is the same.
         // D-114
         put_split_descriptors(&self.descriptors, left, makes.then_some(created));
+        if makes {
+            // D-NNN
+            self.switching.kept(right_id);
+        }
         // The store and the table are the split's: an install into a placeholder in R's span
         // reads them now (D-214). So does a switch of P where the hold of P is this apply's own
         // (PROPOSED D-133).
@@ -3318,6 +3382,17 @@ impl<E: Environment> ServerApplier<E> {
                 last_index: index,
                 incarnation: right_store.incarnation(),
                 state: RecoveredAs::Quarantined,
+            });
+        }
+        // R begins in the term of the promise that it took over, which its creation does not say.
+        // D-NNN
+        if right_store.term() > 1 {
+            self.env.trace(TraceEvent::RaftTerm {
+                server: self.id.0,
+                range: right,
+                term: right_store.term(),
+                role: "follower",
+                received: None,
             });
         }
         lock(&self.stores).insert(right_id, right_store.clone());
@@ -3733,9 +3808,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         };
                         let encoded = user_key(key);
                         held.and_then(|bytes| RangeDescriptor::decode(bytes).ok())
-                            .filter(|own| {
-                                !(own.contains(&encoded) && own.state != RangeState::Subsumed)
-                            })
+                            .filter(|own| !own.contains(&encoded) || own.state.is_subsumed())
                     }
                     _ => None,
                 };
@@ -4088,9 +4161,7 @@ fn descriptors_for(
     out.extend(
         held.values()
             .filter(|descriptor| Some(descriptor.range) != own.map(|own| own.range))
-            .filter(|descriptor| {
-                descriptor.contains(key) && descriptor.state != RangeState::Subsumed
-            })
+            .filter(|descriptor| descriptor.contains(key) && !descriptor.state.is_subsumed())
             .cloned(),
     );
     out
@@ -4999,6 +5070,10 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // the bootstrap's is (D-098).
     let mut reseeded_meta: Option<Vec<MetaDescriptor>> = None;
     let mut reseeded_now = false;
+    // What the node promised of ranges that it holds nothing of. An engine that a re-seed built
+    // now has none.
+    // D-NNN
+    let mut promises = Vec::new();
     let (anchor, opened): (Arc<RaftStore<E>>, Opened<E>) = match started {
         Start::Failed(error) => {
             env.trace(TraceEvent::RaftServerFailed {
@@ -5073,7 +5148,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             let discovered = if drops {
                 Vec::new()
             } else {
-                discover_ranges(anchor.engine(), &hosted).await?
+                let (discovered, promised) = discover_ranges(anchor.engine(), &hosted).await?;
+                promises = promised;
+                discovered
             };
             for range in hosted.iter().skip(1).cloned().chain(discovered) {
                 let (store, recovered) = anchor
@@ -5294,12 +5371,17 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
 
     // The node's placeholders, shared by the host, which makes them, and the
     // `snapshot` task, which assembles their streams (SHARD.md §5, Q22). None survives
-    // a restart: a placeholder holds nothing durable.
+    // a restart, but for the vote that it gave (D-NNN).
     // D-109
     let placeholders: Arc<Mutex<BTreeSet<RangeId>>> = Arc::default();
     // A range's switch and its jobs, held against each other across the `apply` task, the
     // `snapshot` task and the host (PROPOSED D-133, D-220).
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
+    for (range, promise) in promises {
+        switching.promised(range, promise);
+    }
+    let votes = (!range_variants.contains(RangeVariant::PlaceholderNeverVotes))
+        .then(|| votes::Votes::new(&env, anchor.clone(), marks.clone(), &raft));
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
     let (peer_lookup, root_answers) = PeerLookup::new(meta_jobs.clone(), resend);
     // D-223: a configuration carries its voters' addresses, so a node that starts can reach
@@ -5348,6 +5430,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         placeholders: placeholders.clone(),
         on_a_reseed,
         switching: switching.clone(),
+        votes,
     };
     // The node's lease record, read back at the start (SHARD.md §5's second rule): a
     // grant of this run is adopted — none can be at a fresh start, whose nonce is
@@ -6050,7 +6133,7 @@ fn state_descriptor<E: Environment>(env: &E, descriptor: &RangeDescriptor, appli
         end: descriptor.end.clone(),
         generation: descriptor.generation,
         voters: descriptor.voters.iter().map(|voter| voter.0).collect(),
-        state: descriptor.state,
+        state: descriptor.state.clone(),
     });
 }
 
@@ -6238,6 +6321,8 @@ pub(crate) async fn take_made<E: Environment>(
     };
     applier.take(range, &store, true).await;
 }
+
+mod votes;
 
 #[cfg(test)]
 mod collection_tests;
@@ -7103,6 +7188,7 @@ mod tests {
             placeholders: Arc::default(),
             on_a_reseed: false,
             switching: Arc::default(),
+            votes: None,
         }
     }
 
@@ -7688,7 +7774,7 @@ mod tests {
                         sent: 0,
                         settled: false,
                     };
-                    let outputs = host.unheld(RangeId(9), ServerId(2), append);
+                    let outputs = host.unheld(RangeId(9), ServerId(2), append).early;
                     let marks = outputs.iter().filter_map(|output| match output {
                         Output::Send {
                             to: ServerId(2),
@@ -8395,6 +8481,7 @@ mod tests {
             placeholders: Arc::default(),
             on_a_reseed: false,
             switching: Arc::default(),
+            votes: None,
         };
         // The store half of the guard: Q's store in place and no descriptor of Q, a state
         // neither a split's apply nor an install passes through.
@@ -8617,6 +8704,7 @@ mod tests {
             placeholders: Arc::default(),
             on_a_reseed: false,
             switching: Arc::default(),
+            votes: None,
         };
         let ask = |core: &Raft, seq: u64| -> Asked {
             let input = host.local_input(
@@ -9824,7 +9912,15 @@ mod tests {
             .expect("R's creation is traced");
         let mut written = WriteBatch::new();
         written.put(prefix.descriptor_key(), case.right.encode());
-        split_state_into(&prefix, &config, 9, incarnation, false, &mut written);
+        split_state_into(
+            &prefix,
+            &config,
+            9,
+            (1, None),
+            incarnation,
+            false,
+            &mut written,
+        );
         let mut expected: Vec<(Bytes, Bytes)> = written
             .ops()
             .iter()
@@ -10334,6 +10430,183 @@ mod tests {
                 ([true, false, false, false, false], None),
                 "{command:?}: under the variant every copy is dropped"
             );
+        }
+    }
+
+    /// A host that holds one replica, of a live range `[k0, kz)`, and the core that leads it.
+    // D-240
+    fn led_host() -> (
+        ananke_env::sim::Sim,
+        ServerHost<ananke_env::sim::SimEnv>,
+        Raft,
+        RangeDescriptor,
+    ) {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let host = Arc::new(Mutex::new(None));
+        env.clone().spawn("host", {
+            let (env, host) = (env.clone(), host.clone());
+            async move {
+                let built = install_host(&env, 0, NodeVariants::correct()).await;
+                *lock(&host) = Some(built);
+            }
+        });
+        sim.run_for(Duration::from_millis(10));
+        let host = lock(&host).take().expect("the host is built");
+        let own = RangeDescriptor {
+            range: RangeId(2),
+            start: user_key(b"k0"),
+            end: user_key(b"kz"),
+            generation: FIRST_GENERATION,
+            voters: vec![ServerId(1)],
+            state: RangeState::Live,
+        };
+        lock(&host.replicas).insert(own.range, Arc::new(Mutex::new(Replica::new())));
+        lock(&host.descriptors).insert(own.range, own.clone());
+        let mut core = Raft::new(
+            ServerId(1),
+            Configuration::of(&[ServerId(1)]),
+            RaftConfig {
+                range: own.range.get(),
+                ..RaftConfig::default()
+            },
+            7,
+        );
+        core.step(Input::Campaign);
+        assert_eq!(core.role(), Role::Leader, "a voter of one elects itself");
+        core.step(Input::Applied(core.commit()));
+        (sim, host, core, own)
+    }
+
+    /// Asks the host for `command` on its range, and gives back whether the core got anything,
+    /// and the reply that was made at receipt, if one was.
+    // D-240
+    fn asked_of(
+        host: &ServerHost<ananke_env::sim::SimEnv>,
+        core: &Raft,
+        range: RangeId,
+        seq: u64,
+        command: Command,
+    ) -> (bool, Option<Reply>) {
+        let asked = Local::Request {
+            range,
+            from: client_addr(),
+            request: Request {
+                client: 1,
+                seq,
+                command,
+            },
+        };
+        let handed = host.local_input(asked, core).is_some();
+        let reply = host.answers.remove_first(|_| true).map(|(to, bytes)| {
+            assert_eq!(to, client_addr());
+            let answer = RangedResponse::decode(bytes).expect("the answer decodes");
+            assert_eq!(
+                (answer.range, answer.response.client, answer.response.seq),
+                (range, 1, seq)
+            );
+            answer.response.reply
+        });
+        assert!(host.answers.is_empty(), "a request is answered once");
+        (handed, reply)
+    }
+
+    /// A frozen range refuses a key of its own at receipt, and its descriptor is offered to
+    /// nobody whom another range refuses. A merging one goes on serving, and is offered.
+    // D-240
+    #[test]
+    fn a_frozen_range_refuses_its_keys_at_receipt_and_a_merging_one_serves_them() {
+        let (_sim, host, core, live) = led_host();
+        let merging = RangeState::Merging {
+            right: 3,
+            right_generation: FIRST_GENERATION,
+            begun: 4,
+        };
+        let frozen = RangeState::Subsumed {
+            into: 1,
+            into_start: user_key(b"a"),
+            begun: 4,
+            index: 5,
+        };
+        let key = Bytes::from_static(b"k3");
+        for (seq, (state, serves)) in
+            (0..).zip([(RangeState::Live, true), (merging, true), (frozen, false)])
+        {
+            let own = RangeDescriptor {
+                state,
+                ..live.clone()
+            };
+            lock(&host.descriptors).insert(own.range, own.clone());
+            let put = Command::Put {
+                key: key.clone(),
+                value: Bytes::from_static(b"v"),
+            };
+            let refused = Reply::RangeMismatch {
+                descriptors: vec![own.encode()],
+            };
+            assert_eq!(
+                asked_of(&host, &core, own.range, seq, put),
+                (serves, (!serves).then_some(refused)),
+                "{own:?}"
+            );
+            let offered = descriptors_for(&lock(&host.descriptors), None, &user_key(&key));
+            assert_eq!(offered, if serves { vec![own] } else { Vec::new() });
+        }
+    }
+
+    /// Nothing applies a merge's command yet, so a leader proposes none and keeps no read that
+    /// asks after one. The asker is told at receipt that the command did not take effect, with
+    /// the range as the replica has it. Without the refusal the leader would append the entry,
+    /// apply it as nothing and answer that it was done.
+    // D-240
+    #[test]
+    fn a_leader_refuses_every_command_of_a_merge_at_receipt() {
+        let (_sim, host, core, own) = led_host();
+        let commands = [
+            Command::MergeBegin {
+                right: 3,
+                right_generation: FIRST_GENERATION,
+                boundary: own.end.clone(),
+                voters: vec![1],
+            },
+            Command::Subsume {
+                into: 1,
+                into_start: user_key(b"a"),
+                begun: 4,
+                right_generation: FIRST_GENERATION,
+                voters: vec![1],
+            },
+            Command::Merge {
+                right: own.encode(),
+                begun: 4,
+                right_index: 5,
+            },
+            Command::MergeAbort { right: 3, begun: 4 },
+            Command::Unfreeze {
+                from: 1,
+                begun: 4,
+                index: 5,
+            },
+            Command::RequestMerge { right: 3 },
+            Command::MergeStatus { left: 1, begun: 4 },
+        ];
+        for (seq, command) in (0..).zip(commands) {
+            let what = format!("{command:?}");
+            let refused = Reply::RangeMismatch {
+                descriptors: vec![own.encode()],
+            };
+            assert_eq!(
+                asked_of(&host, &core, own.range, seq, command),
+                (false, Some(refused)),
+                "{what}"
+            );
+            let replica = host.replica(own.range).expect("the replica");
+            let state = lock(&replica);
+            assert!(state.in_flight.is_none(), "{what} is in flight");
+            assert!(state.reads.is_empty(), "{what} is a read that waits");
         }
     }
 
