@@ -65,6 +65,8 @@ dependencies = [
  "bytes",
  "moirae-sched",
  "moirae-trace",
+ "old-raft",
+ "old-shard",
  "rayon",
  "tempfile",
 ]
@@ -310,6 +312,28 @@ name = "moirae-trace"
 version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ab8e147cda03a673b8ca28aa17fb1ca8775b38e77aacc3e3b0c0a3217d1a143"
+
+[[package]]
+name = "old-raft"
+version = "0.3.0"
+dependencies = [
+ "ananke-env",
+ "ananke-storage",
+ "bytes",
+ "moirae-trace",
+ "tempfile",
+]
+
+[[package]]
+name = "old-shard"
+version = "0.3.0"
+dependencies = [
+ "ananke-env",
+ "ananke-storage",
+ "bytes",
+ "moirae-trace",
+ "old-raft",
+]
 
 [[package]]
 name = "once_cell"
