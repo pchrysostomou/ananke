@@ -3917,8 +3917,8 @@ impl Tiling {
     /// no two of them overlap, no other can.
     // D-NNN
     fn is_held(&self, at: &Bytes) -> bool {
-        let before = self.placed.live.range(..=(at.clone(), u64::MAX));
-        (before.rev().next()).is_some_and(|(_, end)| end > at)
+        let mut before = self.placed.live.range(..=(at.clone(), u64::MAX));
+        before.next_back().is_some_and(|(_, end)| end > at)
     }
 
     /// Lets go of what waits no longer. A gap is closed where the latest spans hold it, and so do
