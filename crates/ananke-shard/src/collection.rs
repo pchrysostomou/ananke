@@ -124,6 +124,51 @@ pub struct RemovalProof {
     pub(crate) seq: u64,
 }
 
+/// On what the `snapshot` task deletes a replica, whose core is held.
+// D-229
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Collection {
+    /// The answer of the range's leader, which proves that the range dropped the replica.
+    Proven(RemovalProof),
+    /// A configuration in the replica's own log that leaves its node out. The entry need not have
+    /// committed, so this proves nothing, and only
+    /// [`RangeVariant::GcBeforeRemovalCommitted`] deletes on it.
+    Appended {
+        /// The replica's descriptor, as its core was held.
+        descriptor: RangeDescriptor,
+        /// The replica's incarnation.
+        incarnation: u64,
+    },
+}
+
+impl Collection {
+    /// The descriptor of the replica that is to go.
+    pub(crate) fn descriptor(&self) -> &RangeDescriptor {
+        match self {
+            Self::Proven(proof) => &proof.candidate.descriptor,
+            Self::Appended { descriptor, .. } => descriptor,
+        }
+    }
+
+    /// The incarnation of the replica that is to go.
+    pub(crate) fn incarnation(&self) -> u64 {
+        match self {
+            Self::Proven(proof) => proof.candidate.incarnation,
+            Self::Appended { incarnation, .. } => *incarnation,
+        }
+    }
+
+    /// The number of the answer by which the node is out, and the generation at which it is. No
+    /// leader has answered a node that goes by its own log. It has no number, which is 0 here,
+    /// and it keeps the generation that its replica had: no later one has come into force.
+    pub(crate) fn out_at(&self) -> (u64, u64) {
+        match self {
+            Self::Proven(proof) => (proof.seq, proof.excluded_at),
+            Self::Appended { descriptor, .. } => (0, descriptor.generation),
+        }
+    }
+}
+
 /// Why this node refuses `read`, or `None` where the range's core may take it (SHARD.md §7,
 /// Q27). A lookup is never refused: it says where the range is and proves nothing.
 ///
@@ -1145,7 +1190,12 @@ mod tests {
                 (
                     "one generation, another state",
                     RangeDescriptor {
-                        state: RangeState::Subsumed,
+                        state: RangeState::Subsumed {
+                            into: 1,
+                            into_start: user_key(b""),
+                            begun: 9,
+                            index: 12,
+                        },
                         ..at(4, [1, 2, 4])
                     },
                 ),
