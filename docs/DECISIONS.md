@@ -45995,7 +45995,16 @@ that the caller has the answers. There are two callers:
   of them, and so does the sharded sweep (D-239).
 - *The harnesses on bare cores* (`sim/returning.rs`, `sim/cores.rs` and the tests of the Raft crate). They
   have no simulator.
-  A core steps there as the message is delivered, so they give each answer at that moment.
+  A core steps there as the message is delivered, so they give each answer at that moment. Their traces
+  say which store a server runs on, as a server's start does (`RaftRecovered`), for the check knows a store
+  by its number alone. `sim/cores.rs` did not say it at first. There the answer of a lost store that
+  arrived after the loss counted as one of the next store, and the check blamed the correct leader on 2 of
+  180,000 random schedules. Runs at 100 and 1,000 seeds showed it
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51940887084)), and the gate's 20 seeds hold
+  neither of the two. Now it blames the correct leader on none of them. Of 60,000 schedules of three voters
+  it names the leader that ignores a new store on nine, on which that leader had an answer of one. They are
+  the nine of before ([run](https://github.com/pchrysostomou/ananke/actions/runs/51943494939)). The directed
+  schedule is `a_late_answer_of_a_lost_store_is_not_taken_for_the_next_ones`.
 
 Two things would blame a correct leader, so the reader does neither.
 
