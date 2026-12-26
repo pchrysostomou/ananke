@@ -14,16 +14,14 @@ use std::time::Duration;
 
 use ananke_env::Instant;
 use ananke_env::sim::{SimConfig, TraceRecord};
-use ananke_raft::apply::{Command, Outcome};
-use ananke_raft::client::Reply;
+use ananke_raft::apply::Command;
 use ananke_shard::server::RebalanceConfig;
-use bytes::Bytes;
 
 use super::{Decision, Driver, EVERY, lead};
 use crate::r#move::checked;
 use crate::raft::server_addr;
-use crate::ranges::fixture::{Cluster, add, config, start};
-use crate::ranges::{FIRST_RANGE, NODES, RANGES, ROOT_RANGE};
+use crate::ranges::fixture::{Cluster, config, start};
+use crate::ranges::{FIRST_RANGE, NODES, RANGES};
 
 /// The nodes of the run.
 pub const ALL: u64 = 5;
@@ -55,14 +53,7 @@ pub fn run(seed: u64, afterwards: Duration) -> Five {
         config
     });
     let mut driver = Driver::new(Cluster::with_sim(simulation, configs, start));
-    for node in NODES + 1..=ALL {
-        let address = server_addr(node);
-        assert_eq!(
-            driver.cluster.call(ROOT_RANGE, add(node, address)),
-            Reply::Outcome(Outcome::Value(Some(Bytes::from(address.to_string())))),
-            "seed {seed}: node {node} was not registered"
-        );
-    }
+    driver.register_the_others();
     driver.look();
     let ranges = FIRST_RANGE..FIRST_RANGE + RANGES;
     for range in ranges.clone() {

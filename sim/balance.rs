@@ -22,13 +22,15 @@
 // D-256
 
 pub mod five;
+pub mod grown;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
 use ananke_env::{Instant, NodeId, TraceEvent};
-use ananke_raft::apply::Command;
+use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::client::Reply;
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_shard::invariants::balance::{After, Balance};
 use ananke_shard::range::RangeId;
@@ -39,7 +41,7 @@ use bytes::Bytes;
 
 use crate::r#move::checked;
 use crate::raft::{TICK, server_addr};
-use crate::ranges::fixture::{Cluster, start};
+use crate::ranges::fixture::{Cluster, add, start};
 use crate::ranges::{FIRST_RANGE, NODES, ROOT_RANGE, SNAPSHOT_THRESHOLD, server_config_of};
 
 /// How many user ranges there are. With the two system ranges they are twenty for each node.
@@ -250,6 +252,19 @@ impl Driver {
                 }
             }
             self.cluster.sim.run_for(Duration::from_millis(50));
+        }
+    }
+
+    /// Registers the nodes that are no bootstrap nodes. They hold nothing.
+    fn register_the_others(&mut self) {
+        for node in NODES + 1..=five::ALL {
+            let address = server_addr(node);
+            assert_eq!(
+                self.cluster.call(ROOT_RANGE, add(node, address)),
+                Reply::Outcome(Outcome::Value(Some(Bytes::from(address.to_string())))),
+                "seed {}: node {node} was not registered",
+                self.cluster.sim.seed()
+            );
         }
     }
 
