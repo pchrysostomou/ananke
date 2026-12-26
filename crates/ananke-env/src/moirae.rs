@@ -56,6 +56,7 @@
 //! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
 //! | `RaftSnapshotSlotPassed`                 | `log` `ananke.raft.snapshot-slot-passed`      |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
+//! | `RaftChangeGivenUp`                      | `log` `ananke.raft.change-given-up`           |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
@@ -67,6 +68,7 @@
 //! | `AnswerReturned`                         | `log` `ananke.range.answer-returned`          |
 //! | `FrameUnrouted`                          | `log` `ananke.range.frame-unrouted`           |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
+//! | `RebalancerOffice` / `LeaderTransferDecided` | `log` `ananke.rebalance.office` / `.transfer` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
 //! | `ClientInvoke` / `ClientReturn`          | `log` `ananke.client.invoke` / `.return`      |
 //! | `ClientSend` / `ClientMismatch`          | `log` `ananke.client.send` / `.mismatch`      |
@@ -1549,6 +1551,20 @@ fn convert(
                 ("term", int(*term)),
             ])),
         ),
+        TraceEvent::RaftChangeGivenUp {
+            range,
+            voters,
+            silent,
+            term,
+        } => log(
+            "ananke.raft.change-given-up",
+            Some(Json::obj(vec![
+                ("range", int(*range)),
+                ("voters", ids(voters)),
+                ("silent", int(*silent)),
+                ("term", int(*term)),
+            ])),
+        ),
         TraceEvent::RangeCreated {
             range,
             cause,
@@ -1924,6 +1940,27 @@ fn convert(
                 ("from", int(*from)),
                 ("to", int(*to)),
                 ("phase", Json::str(phase.as_str())),
+            ])),
+        ),
+        TraceEvent::RebalancerOffice { term, began } => log(
+            "ananke.rebalance.office",
+            Some(Json::obj(vec![
+                ("term", int(*term)),
+                ("began", Json::Bool(*began)),
+            ])),
+        ),
+        TraceEvent::LeaderTransferDecided {
+            range,
+            from,
+            to,
+            term,
+        } => log(
+            "ananke.rebalance.transfer",
+            Some(Json::obj(vec![
+                ("range", int(*range)),
+                ("from", int(*from)),
+                ("to", int(*to)),
+                ("term", int(*term)),
             ])),
         ),
         TraceEvent::NodeAdded { node } => log(
