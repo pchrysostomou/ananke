@@ -2747,7 +2747,7 @@ fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, Str
 /// # Errors
 ///
 /// What that rule says of the run.
-// D-239
+// D-NNN
 fn a_joiners_placeholder_comes_first(run: &Restated, order: &Order) -> Result<bool, String> {
     let right = order.right;
     let asked = |records: &[TraceRecord]| {
@@ -2775,7 +2775,7 @@ fn a_joiners_placeholder_comes_first(run: &Restated, order: &Order) -> Result<bo
 /// Node 4 holds nothing but what a move brought. Where it makes the right half's placeholder first,
 /// the sharded sweep's rule on that takes it for one in its place.
 // D-232
-// D-239: the rule on what a node that joins may hold.
+// D-NNN: the rule on what a node that joins may hold.
 #[test]
 fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range() {
     let count = seeds();
@@ -2798,7 +2798,7 @@ fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_
         waited().sum::<usize>(),
         waited().filter(|times| *times > 1).count()
     );
-    // It was so on 1,000 of 1,000 seeds (D-239).
+    // It was so on 1,000 of 1,000 seeds (D-NNN).
     assert!(
         first * 100 >= outcomes.len() * 99,
         "node 4 made the right half's placeholder first on {first} of {count} seeds"

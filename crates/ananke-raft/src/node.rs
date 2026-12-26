@@ -1242,17 +1242,11 @@ async fn incarnation<E: Environment>(
                     // is a change already in flight (D-029).
                     let voters = voters.iter().copied().map(ServerId).collect();
                     (Input::Change(voters), None, None, Some((from, request)))
-                } else if request.command.is_merge()
-                    || matches!(
-                        request.command,
-                        Command::DescribeRange
-                            | Command::ProbeReplica
-                            | Command::NodeSummary
-                            | Command::MoveReplica { .. }
-                    )
-                {
-                    // The single-group server hosts no range descriptor, and so no range that
-                    // could merge (D-240).
+                } else if matches!(
+                    request.command,
+                    Command::DescribeRange | Command::ProbeReplica | Command::MoveReplica { .. }
+                ) {
+                    // The single-group server hosts no range descriptor.
                     let response = Response {
                         client: request.client,
                         seq: request.seq,
@@ -2013,14 +2007,6 @@ async fn snapshot_task<E: Environment>(
                     continue;
                 }
                 streamer.open(&mut streams, to, index, term).await;
-            }
-            // D-245: a change whose new server is silent is given up.
-            Snap::Action(SnapshotAction::Stop { to }) => {
-                streams.backlog.retain(|(server, _, _)| *server != to);
-                if streams.outbound.contains_key(&to) {
-                    streams.end(to);
-                    streamer.ended(&mut streams).await;
-                }
             }
             Snap::Chunk {
                 from,

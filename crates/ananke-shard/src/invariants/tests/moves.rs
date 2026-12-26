@@ -428,7 +428,7 @@ fn the_time_stands_still_while_too_few_can_vote() {
 /// So the time stands still, and it begins at the record with which a second voter holds a replica.
 /// Two holders of three are asked from the start. Each case is also read as if a placeholder voted:
 /// that this names the move says that nothing else lets it go.
-// D-239
+// D-NNN
 #[test]
 fn the_time_stands_still_while_too_few_voters_hold_a_replica() {
     let counted = move_bound_counting_placeholders;
@@ -484,7 +484,7 @@ fn the_time_stands_still_while_too_few_voters_hold_a_replica() {
 
 /// The node that a move brings the range to is no voter before it has caught up. That it holds
 /// nothing yet keeps no leader from the operator, even where one of the voters that stay is silent.
-// D-239
+// D-NNN
 #[test]
 fn a_destination_that_holds_nothing_yet_keeps_no_leader_from_the_operator() {
     let silent = TraceEvent::RaftReseeded {

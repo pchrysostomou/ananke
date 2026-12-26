@@ -12,11 +12,11 @@
 //! D-186), and where two of three voters are like that, the range has no leader and no operator is
 //! ever told how its move ended (#220).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, NodeId, RebalancePhase, TraceEvent};
-use ananke_raft::steps::{Map, Set};
 
 use crate::movement::PATIENCE;
 
@@ -38,7 +38,7 @@ struct Open {
     to: u64,
     began: Instant,
     /// The range's voters as it began.
-    voters: Set<u64>,
+    voters: BTreeSet<u64>,
     /// From when its time runs. `None` while the operator may be unable to reach a leader.
     since: Option<Instant>,
     /// Whether the operator's node has crashed since. What runs there now may not know of the move.
@@ -49,26 +49,26 @@ struct Open {
 #[derive(Clone, Debug, Default)]
 pub(super) struct MoveBound {
     /// Each range's voters, from its descriptor of the highest generation, which is with them.
-    voters: Map<u64, (u64, Set<u64>)>,
-    crashed: Set<u64>,
-    paused: Set<u64>,
-    blocked: Set<(u64, u64)>,
-    limited: Set<(u64, u64)>,
-    held: Set<(u64, u64)>,
+    voters: BTreeMap<u64, (u64, BTreeSet<u64>)>,
+    crashed: BTreeSet<u64>,
+    paused: BTreeSet<u64>,
+    blocked: BTreeSet<(u64, u64)>,
+    limited: BTreeSet<(u64, u64)>,
+    held: BTreeSet<(u64, u64)>,
     /// The groups of a partition of the whole network, while one lasts.
-    groups: Vec<Set<u64>>,
+    groups: Vec<BTreeSet<u64>>,
     /// The nodes whose store was refused. A re-seed builds such a node's engine anew.
-    refused: Set<u64>,
+    refused: BTreeSet<u64>,
     /// The replicas in quarantine, by range and node.
-    quarantined: Set<(u64, u64)>,
+    quarantined: BTreeSet<(u64, u64)>,
     /// The replicas that their nodes hold: from the record that one was made, or was recovered where
     /// a crash cut the first (D-187), until its node removes it or its store is refused.
-    // D-239
-    replicas: Set<(u64, u64)>,
+    // D-NNN
+    replicas: BTreeSet<(u64, u64)>,
     /// The replicas that their nodes removed and do not hold again.
-    removed: Set<(u64, u64)>,
+    removed: BTreeSet<(u64, u64)>,
     /// Whether a voter counts that holds no replica, for [`move_bound_counting_placeholders`].
-    // D-239
+    // D-NNN
     counts_placeholders: bool,
     open: Vec<Open>,
     /// The longest that a move took of its bound, and how many ended.
@@ -88,7 +88,7 @@ fn id(node: NodeId) -> u64 {
 /// # Errors
 ///
 /// The first move that would be late then.
-// D-239
+// D-NNN
 pub fn move_bound_counting_placeholders(records: &[TraceRecord]) -> Result<(), String> {
     let mut bound = MoveBound {
         counts_placeholders: true,
@@ -161,10 +161,8 @@ impl MoveBound {
                 self.quarantined.insert((*range, *server));
             }
             TraceEvent::RangeCreated { range, .. } => {
-                if let Some(replica) = here(range) {
-                    self.replicas.insert(replica);
-                    self.removed.remove(&replica);
-                }
+                self.replicas.extend(here(range));
+                self.removed.retain(|replica| here(range) != Some(*replica));
             }
             // The node holds it, whatever became of its `RangeCreated`: a crash can cut that record.
             TraceEvent::RaftRecovered { server, range, .. } => {
@@ -172,11 +170,11 @@ impl MoveBound {
                 self.removed.remove(&(*range, *server));
             }
             TraceEvent::RangeRemoved { range, .. } => {
-                if let Some(replica) = here(range) {
-                    self.replicas.remove(&replica);
-                    self.quarantined.remove(&replica);
-                    self.removed.insert(replica);
-                }
+                self.replicas
+                    .retain(|replica| here(range) != Some(*replica));
+                self.quarantined
+                    .retain(|replica| here(range) != Some(*replica));
+                self.removed.extend(here(range));
             }
             _ => return,
         }
@@ -314,7 +312,7 @@ impl MoveBound {
     /// replica: a node with a placeholder of the range, or with nothing of it, votes for nobody until
     /// a split's apply or a snapshot gives it one (check 20, Q22). `Report::electorates_in` in
     /// `sim/raft.rs` reads the same at a run's end, for the rule on a move without an end.
-    // D-239
+    // D-NNN
     fn votes(&self, range: u64, node: u64) -> bool {
         self.could_vote(range, node)
             && (self.counts_placeholders || self.replicas.contains(&(range, node)))
@@ -343,20 +341,20 @@ impl MoveBound {
     fn reaches(&self, open: &Open) -> bool {
         let able = |node: &u64| self.votes(open.range, *node);
         let comes = self.could_vote(open.range, open.to);
-        let voters: Set<u64> = open.voters.iter().copied().filter(able).collect();
+        let voters: BTreeSet<u64> = open.voters.iter().copied().filter(able).collect();
         let stay = voters.iter().filter(|node| **node != open.from).count();
-        let whole = |core: &Set<u64>| {
+        let whole = |core: &BTreeSet<u64>| {
             let mut faults = (self.blocked.iter()).chain(&self.limited).chain(&self.held);
             !faults.any(|(from, to)| core.contains(from) && core.contains(to))
                 && (self.groups.iter())
                     .all(|group| core.is_subset(group) || core.is_disjoint(group))
         };
-        let with_the_new = |core: &Set<u64>| {
+        let with_the_new = |core: &BTreeSet<u64>| {
             let mut more = core.clone();
             more.insert(open.to);
             usize::from(comes && whole(&more))
         };
-        let pair = |a: u64, b: u64| whole(&Set::from([a, b]));
+        let pair = |a: u64, b: u64| whole(&BTreeSet::from([a, b]));
         let follows = |node: &u64| *node != open.from && pair(*node, open.to);
         let may_lead = comes && voters.iter().any(follows);
         let mut core = voters.clone();

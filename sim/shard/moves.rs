@@ -19,7 +19,7 @@
 //! node 4 or 5. A range's configuration brings the address of each of its
 //! voters (D-223), and range 0 has the record that the operator wrote. So the sweep reaches a
 //! joiner as a service would.
-// D-239
+// D-NNN
 
 use std::io;
 
@@ -48,7 +48,7 @@ const BEGINNINGS: usize = 2;
 /// What a drawn move does. The next draws of Stage D come here, each from a stream of its own: a
 /// crash of the leader while it feeds the node that comes, a move back to a node that had the
 /// range, a move right after a split, and a split under a move's joint configuration.
-// D-239
+// D-NNN
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// One voter of the range that has the drawn key gives its place to a node that is none.
@@ -56,7 +56,7 @@ pub enum Kind {
 }
 
 /// One drawn move, as numbers that the operator reads when it fires.
-// D-239
+// D-NNN
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Move {
     /// When it fires, after the faults begin.
@@ -91,7 +91,7 @@ pub(super) fn without_joiners(mut config: ServerConfig) -> ServerConfig {
 }
 
 /// How a drawn move ended, as its operator has it.
-// D-239
+// D-NNN
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Last {
     /// The range's leader said that the move is done.
@@ -111,7 +111,7 @@ pub enum Last {
 }
 
 /// Why a drawn move has no end when its run is over.
-// D-239
+// D-NNN
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Unended {
     /// Too few of its range's voters can elect a leader, so nobody can say how it stands.
@@ -128,7 +128,7 @@ pub enum Unended {
 }
 
 /// One beginning of a move, on the operator's clock.
-// D-239
+// D-NNN
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attempt {
     /// When the change had been sent.
@@ -138,7 +138,7 @@ pub struct Attempt {
 }
 
 /// What became of one drawn move, as its operator saw it.
-// D-239
+// D-NNN
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fate {
     /// The move that was drawn.
@@ -313,7 +313,7 @@ fn faulted(event: &TraceEvent) -> Option<BTreeSet<u64>> {
 /// # Errors
 ///
 /// A move that was begun, that has no end, and for which neither is a reason.
-// D-239
+// D-NNN
 pub(super) fn unended(report: &Report) -> Result<Vec<Unended>, String> {
     let over = report.checked.ended;
     let mut voters: BTreeMap<u64, (u64, &[u64])> = BTreeMap::new();
@@ -447,7 +447,7 @@ struct First {
 /// A move of a system range, or to a node that range 0 never took in; a bootstrap on a joiner; a
 /// descriptor that names one, or a replica or a placeholder there, with no such move; a replica or
 /// a placeholder there that is older than the move.
-// D-239
+// D-NNN
 pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
     let mut first: BTreeMap<u64, First> = BTreeMap::new();
     let mut registered: BTreeSet<u64> = BTreeSet::new();
@@ -573,7 +573,7 @@ pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
 }
 
 /// What the moves of one run came to, read off its trace.
-// D-239
+// D-NNN
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Figures {
     /// How often an operator began a move.
@@ -592,10 +592,8 @@ pub struct Figures {
     pub joiners_split: usize,
     /// The replicas that a node removed because it was told that it is out.
     pub collected: usize,
-    /// Answers that went back to where their request came from, for want of a route (D-230).
+    /// Answers that went back to where their request came from, for want of a route.
     pub returned: usize,
-    /// Placeholders' rejections that did so (D-180).
-    pub refusals_returned: usize,
 }
 
 impl Figures {
@@ -641,8 +639,8 @@ impl Figures {
                     _ => {}
                 },
                 TraceEvent::RangeRemoved { .. } => figures.collected += 1,
-                TraceEvent::AnswerReturned { .. } => figures.returned += 1,
-                TraceEvent::PlaceholderRefusalReturned { .. } => figures.refusals_returned += 1,
+                TraceEvent::AnswerReturned { .. }
+                | TraceEvent::PlaceholderRefusalReturned { .. } => figures.returned += 1,
                 _ => {}
             }
         }
@@ -652,9 +650,7 @@ impl Figures {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::{MessageId, RangeState};
-    use ananke_raft::message::{Frame, Message};
-    use ananke_raft::node::SINGLE_GROUP;
+    use ananke_env::RangeState;
 
     use super::*;
 
@@ -903,7 +899,7 @@ mod tests {
     /// that reason alone, and the majority rule goes on calling the range live for the other checks
     /// about time. Once a second voter is given the range the move has the bound's time from there. A
     /// range of which two voters hold a replica is asked for its move's end from the start.
-    // D-239
+    // D-NNN
     #[test]
     fn a_move_is_let_go_while_two_of_three_voters_hold_no_replica() {
         let mut report = run(0);
@@ -926,21 +922,7 @@ mod tests {
             assert_eq!(report.moves_let_go(), Ok(true));
             assert!(report.checked.ranges_excused().is_empty());
             let second = 1 + u64::from(holder == 1);
-            // Its creation says so, or where a crash cut that record its node's next start (D-187).
-            let recovered = TraceEvent::RaftRecovered {
-                server: second,
-                range: 2,
-                term: 1,
-                applied: 0,
-                last_index: 0,
-                incarnation: 1,
-                state: ananke_env::RecoveredAs::Neither,
-            };
-            let given = if holder == 2 {
-                record(3_000, second, recovered)
-            } else {
-                created(3_000, second, &[1, 2, 3])
-            };
+            let given = created(3_000, second, &[1, 2, 3]);
             let back = given.at + MOVE_BOUND;
             report.checked.records.push(given);
             report.checked.ended = back;
@@ -950,47 +932,9 @@ mod tests {
         }
     }
 
-    /// With one holder of three voters a range is live by the majority rule, and nobody can lead it.
-    /// It is named, with the writes called on its keys since the heal: no read, no write from
-    /// before, and none on a key outside it. With two holders it is not named.
-    // D-239
-    #[test]
-    fn a_range_that_nobody_can_lead_is_named_with_the_writes_called_on_its_keys() {
-        let mut report = run(0);
-        report.checked.last_heal = Instant::from_nanos(1_000_000_000);
-        let called = |ms, op| {
-            let event = TraceEvent::ClientInvoke {
-                client: 90,
-                seq: 0,
-                op,
-            };
-            record(ms, 5, event)
-        };
-        let put = |k| ClientOp::Put {
-            key: key(k),
-            value: Bytes::new(),
-        };
-        let calls = [
-            called(999, put(3)),
-            called(1_000, put(3)),
-            called(1_500, put(15)),
-            called(1_600, ClientOp::Get { key: key(3) }),
-            called(1_700, put(16)),
-        ];
-        for holder in 1..=3 {
-            report.checked.records = [moved_with(&[holder]), calls.to_vec()].concat();
-            let named = report.ranges_nobody_can_lead();
-            assert_eq!(named, BTreeMap::from([(2, 2)]), "node {holder}");
-        }
-        for holders in [[1, 2], [1, 3], [2, 3]] {
-            report.checked.records = [moved_with(&holders), calls.to_vec()].concat();
-            assert!(report.ranges_nobody_can_lead().is_empty(), "{holders:?}");
-        }
-    }
-
     /// A node's store is refused while another voter is down, and that voter comes back. The
     /// refusal names no range, and it is still what the majority that comes back is dated from.
-    // D-239
+    // D-NNN
     #[test]
     fn a_refused_store_ends_the_majority_that_a_voter_later_gives_back() {
         let mut report = run(0);
@@ -1056,171 +1000,5 @@ mod tests {
                 .collect();
             assert_eq!(named, vec![1, 2, 3], "node {id}");
         }
-    }
-
-    /// What a move does to range 2, at the least: node 4 gets a replica, takes the leader's one
-    /// entry, and is counted among the voters. The leader decides that at 1,000 ms, after a
-    /// catch-up round if `round` says so. With `answer`, a store of node 4 that came after the one
-    /// that took the entry answers the leader, and that reaches it at `answer` ms.
-    fn counted(round: bool, answer: Option<u64>) -> Vec<TraceRecord> {
-        let (server, range, term) = (1, SINGLE_GROUP, 1);
-        let made = |ms, node, range, cause, incarnation| {
-            let event = TraceEvent::RangeCreated {
-                range,
-                start: user_key(&key(0)),
-                end: user_key(&key(16)),
-                generation: 1,
-                voters: vec![1, 2, 3],
-                cause,
-                parent: None,
-                floor_index: 0,
-                floor_term: 0,
-                incarnation,
-            };
-            record(ms, node, event)
-        };
-        let took = |ms, node| {
-            let event = TraceEvent::RaftAppend {
-                server: node,
-                range,
-                index: 1,
-                entry_term: term,
-                hash: 7,
-            };
-            record(ms, node, event)
-        };
-        let mut records: Vec<TraceRecord> = (1..=3)
-            .map(|node| made(0, node, range, RangeCause::Bootstrap, 1))
-            .collect();
-        let leads = TraceEvent::RaftLeader {
-            server,
-            range,
-            term,
-            last_index: 0,
-        };
-        let began = TraceEvent::RebalanceMove {
-            range,
-            from: 3,
-            to: 4,
-            phase: RebalancePhase::Began,
-        };
-        let accepted = TraceEvent::RaftChangeAccepted {
-            range,
-            voters: vec![1, 2, 4],
-            applied: 0,
-            term,
-        };
-        records.extend([
-            record(1, 1, leads),
-            took(2, 1),
-            record(10, 1, TraceEvent::NodeAdded { node: 4 }),
-            record(20, 1, began),
-            record(21, 1, accepted),
-            made(40, 4, range, RangeCause::Snapshot, 7),
-            took(50, 4),
-        ]);
-        if let Some(ms) = answer {
-            records.push(made(ms - 2, 4, range, RangeCause::Snapshot, 8));
-            let message = Message::AppendEntriesResponse {
-                term,
-                success: false,
-                prev_index: 1,
-                match_index: 0,
-                hint: 1,
-                echo: 1,
-                local: 1,
-                incarnation: 8,
-                refused: false,
-                reseeded: false,
-            };
-            let from = ananke_raft::ServerId(4);
-            let payload = Frame { from, message }.encode();
-            let (id, len) = (MessageId::new(1), payload.len());
-            let (from, to) = (server_addr(4), server_addr(1));
-            let sent = TraceEvent::MessageSent {
-                id,
-                from,
-                to,
-                payload,
-            };
-            let dup = false;
-            let there = TraceEvent::MessageDelivered {
-                id,
-                from,
-                to,
-                len,
-                dup,
-            };
-            records.extend([record(ms - 1, 4, sent), record(ms, 1, there)]);
-        }
-        let caught_up = TraceEvent::RaftLearnerRound {
-            range,
-            learner: 4,
-            from_index: 0,
-            to_index: 1,
-            ticks: 1,
-            caught_up: true,
-        };
-        if round {
-            records.push(record(1000, 1, caught_up));
-        }
-        let joint = TraceEvent::RaftConfig {
-            server,
-            range,
-            index: 2,
-            old: vec![1, 2, 3],
-            new: vec![1, 2, 4],
-            joint: true,
-            learners: Vec::new(),
-        };
-        records.push(record(1000, 1, joint));
-        records
-    }
-
-    /// The verdict of the sweep asks check 13. A run passes as it is, and fails once no record says
-    /// that the node which came had caught up. No other check of the sweep reads those records.
-    // D-239
-    #[test]
-    fn a_new_voter_without_a_catch_up_round_fails_the_run() {
-        let mut report = crate::shard::run(0);
-        let judged = report
-            .check_counting()
-            .expect("the run is correct as it is");
-        assert!(judged.voters > 0 && judged.answers > 0, "{judged}");
-        let done = |record: &TraceRecord| {
-            let event = &record.event;
-            matches!(event, TraceEvent::RaftLearnerRound { caught_up, .. } if *caught_up)
-        };
-        report.checked.records.retain(|record| !done(record));
-        let hasty = report.check().expect_err("nobody has caught up");
-        let words = "without a completed catch-up round";
-        assert!(hasty.contains(words), "{hasty}");
-    }
-
-    /// The sweep's check 13 names a leader that counts a new voter without a round, or whose
-    /// caught-up store it knows to be gone. An answer that comes less than the margin before says
-    /// nothing (D-237), so the answers are read, and at the time at which they were delivered.
-    // D-239
-    #[test]
-    fn a_leader_that_counts_a_voter_whose_store_is_gone_is_named() {
-        let mut report = crate::shard::run(0);
-        let mut says = |round, answer| {
-            report.checked.records = counted(round, answer);
-            report.new_voters()
-        };
-        let judged = |answers| IncomingJudged {
-            voters: 1,
-            gone_on: 0,
-            answers,
-        };
-        assert_eq!(says(true, None), Ok(judged(0)));
-        assert_eq!(says(true, Some(801)), Ok(judged(0)), "too late to count");
-        let gone = says(true, Some(800)).expect_err("the store that took the log is gone");
-        assert!(gone.contains("round target 1 was gone"), "{gone}");
-        let hasty = says(false, None).expect_err("node 4 was given no round");
-        assert!(
-            hasty.contains("without a completed catch-up round"),
-            "{hasty}"
-        );
     }
 }

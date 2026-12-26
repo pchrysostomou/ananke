@@ -1,8 +1,9 @@
 //! SHARD.md §8's check 15, a move keeps the replication factor (Q32).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
-use ananke_raft::steps::{Map, Set};
 
 use crate::server::BOOTSTRAP_NODES;
 
@@ -18,7 +19,7 @@ struct Size {
 
 /// How many voters a list names, each once: a repeated voter adds no copy.
 fn voter_count(ids: &[u64]) -> usize {
-    ids.iter().collect::<Set<_>>().len()
+    ids.iter().collect::<BTreeSet<_>>().len()
 }
 
 impl Size {
@@ -35,11 +36,11 @@ impl Size {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ReplicationFactor {
     /// The latest configuration each replica holds.
-    local: Map<Replica, Size>,
+    local: BTreeMap<Replica, Size>,
     /// The replicas in office.
-    leaders: Set<Replica>,
+    leaders: BTreeSet<Replica>,
     /// Whether the last configuration seen in force on a leader of each range was full.
-    last_leader_full: Map<u64, bool>,
+    last_leader_full: BTreeMap<u64, bool>,
     /// The first violation.
     pub(super) error: Option<String>,
 }
