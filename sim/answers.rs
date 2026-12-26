@@ -145,11 +145,11 @@ impl Judge {
             // The joint entry is what the check asks about, and a leader that traces a term
             // leads no more.
             TraceEvent::RaftConfig { server, range, .. }
-            | TraceEvent::RaftTerm { server, range, .. } => {
-                self.changing.remove(&(*server, *range));
-                if self.changing.is_empty() {
-                    self.sent.clear();
-                    self.waiting.clear();
+            | TraceEvent::RaftTerm { server, range, .. } => self.ends((*server, *range)),
+            // D-245: the leader takes another change from here on, to the same voters perhaps.
+            TraceEvent::RaftChangeGivenUp { range, .. } => {
+                if let Some(node) = node {
+                    self.ends((node, *range));
                 }
             }
             TraceEvent::MessageSent { id, payload, .. } if !self.changing.is_empty() => {
@@ -190,6 +190,15 @@ impl Judge {
                 self.waiting.retain(|one| one.to != *node);
             }
             _ => {}
+        }
+    }
+
+    /// The change that `leader`, a node and its range, had accepted is over.
+    fn ends(&mut self, leader: (u64, u64)) {
+        self.changing.remove(&leader);
+        if self.changing.is_empty() {
+            self.sent.clear();
+            self.waiting.clear();
         }
     }
 
@@ -562,6 +571,48 @@ mod tests {
         };
         assert!(story(520));
         assert!(!story(500));
+    }
+
+    /// The same change again, once the leader has given it up, is another change: an answer that
+    /// came in the first one says nothing of it.
+    // D-245
+    #[test]
+    fn an_answer_from_before_a_change_was_given_up_says_nothing_of_the_next() {
+        let story = |came: u64, gives_up: bool| {
+            let voters = vec![1, 2, 4];
+            let given_up = TraceEvent::RaftChangeGivenUp {
+                range: GROUP,
+                voters: voters.clone(),
+                silent: 4,
+                term: 2,
+            };
+            let again = TraceEvent::RaftChangeAccepted {
+                range: GROUP,
+                voters,
+                applied: 0,
+                term: 2,
+            };
+            let taken = TraceEvent::RaftAppend {
+                server: 4,
+                range: GROUP,
+                index: 7,
+                entry_term: 2,
+                hash: 7,
+            };
+            let mut middle = delivered(came, 1, 1, payload(0)).to_vec();
+            middle.extend(gives_up.then(|| at(505, 1, given_up)));
+            middle.extend([
+                at(510, 1, again),
+                at(511, 4, created(8)),
+                at(512, 4, taken),
+                at(513, 4, created(9)),
+            ]);
+            middle.sort_by_key(|record| record.at);
+            named(middle, 0)
+        };
+        assert!(story(520, true), "it came in the second change");
+        assert!(!story(500, true), "it came in the first one");
+        assert!(story(500, false), "it is one change, asked for twice");
     }
 
     /// The joint entry of another range takes no answer of this one out of the wait. That there is
