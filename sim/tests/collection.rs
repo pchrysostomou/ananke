@@ -25,13 +25,16 @@
 use ananke_env::sim::TraceRecord;
 use ananke_env::{CollectionRefusal, RebalancePhase, StartOver, TraceEvent};
 use ananke_raft::client::Reply;
+use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::invariants::{self, Fold};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::collection::{
-    self, Abandoned, Back, Collection, Dropped, JOINER, Mark, Moved, Report, Shape, SplitBorn,
+    self, Abandoned, Back, Collection, Dropped, JOINER, Mark, Moved, Report, Ruling, Shape,
+    SplitBorn,
 };
-use ananke_sim::raft::Judged;
+use ananke_sim::r#move::{departed, departures};
+use ananke_sim::raft::{self, Judged};
 use ananke_sim::{
     VariantOutcome, assert_decided, ranges_as_found, seeds, sweep, tally, verdict, write_trace,
 };
@@ -63,8 +66,10 @@ fn correct<T: Send>(
 
 /// [`correct`] with `check` for the run's checks. The timer check and the majority rule are asked
 /// of every run after them. What they had to judge in the shape is printed, and what the other
-/// checks had that can have nothing to judge: check 13, and the range layer's.
+/// checks had that can have nothing to judge: check 13, and the range layer's. So is how long the
+/// nodes that a change left out kept their replicas.
 // D-216
+// D-234: how long.
 fn correct_by<T: Send>(
     shape: Shape,
     holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
@@ -72,11 +77,17 @@ fn correct_by<T: Send>(
 ) -> Vec<T> {
     let incoming = std::sync::Mutex::new(IncomingJudged::default());
     let ranges = std::sync::Mutex::new(invariants::Judged::default());
+    let all_departed = std::sync::Mutex::new(Vec::new());
+    // D-237: how long the nodes hold a core for an install.
+    let install_holds = std::sync::Mutex::new(Vec::new());
     let (judged, held): (Vec<Judged>, Vec<T>) = swept(shape, RangeVariants::correct(), |report| {
         report.built()?;
+        let of_the_run = raft::install_holds(&report.records);
+        tally(&install_holds).extend(of_the_run.into_iter().map(|hold| (hold, report.seed)));
         let (voters, folds) = (check(report)?, invariants::judged(&report.records));
         *tally(&incoming) += voters;
         *tally(&ranges) += folds;
+        tally(&all_departed).extend(departed(&report.records));
         Ok((report.judged()?, holds(report)?))
     })
     .into_iter()
@@ -85,6 +96,10 @@ fn correct_by<T: Send>(
     println!("{name}: {}", judged.into_iter().sum::<Judged>());
     println!("{name}: {}", ranges.into_inner().unwrap());
     println!("{name}: {}", incoming.into_inner().unwrap());
+    let departed = all_departed.into_inner().unwrap();
+    println!("{}", departures(name, departed.iter()));
+    let install_holds = install_holds.into_inner().unwrap();
+    println!("{}", raft::holds_of_a_sweep(name, &install_holds));
     held
 }
 
@@ -95,10 +110,21 @@ fn swept<T: Send>(
     variants: RangeVariants,
     holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
 ) -> Vec<T> {
+    swept_on(shape, variants, Variants::default(), holds)
+}
+
+/// [`swept`] on cores with `core_variants`.
+// D-NNN
+fn swept_on<T: Send>(
+    shape: Shape,
+    variants: RangeVariants,
+    core_variants: Variants,
+    holds: impl Fn(&Report) -> Result<T, String> + Sync + Send,
+) -> Vec<T> {
     let mut verdicts = Vec::new();
     let mut held = Vec::new();
     for outcome in sweep(share(), |seed| {
-        let report = collection::run(seed, shape, variants);
+        let report = collection::run_on(seed, shape, variants, core_variants);
         let outcome = holds(&report);
         if outcome.is_err() {
             write_trace(&format!("{}-{seed}", shape.name()), &report.jsonl());
@@ -151,6 +177,25 @@ fn spread_of(values: impl IntoIterator<Item = u128>) -> String {
     match values.get(values.len() / 2) {
         Some(middle) => format!("{}, {middle} in the middle", span_of(values.clone())),
         None => "none".to_owned(),
+    }
+}
+
+/// How much longer X's leader would have waited for the asker when it refused this read
+/// `InChange`, in milliseconds.
+///
+/// It is the premise of each run whose read has to find a change open. The leader gives a change
+/// up whose new server is silent (D-NNN), and a read that comes after that is not refused. A
+/// quarter of the whole wait is asked for, so that no seed is near the edge.
+// D-NNN
+fn still_waiting(report: &Report, ruling: &Ruling) -> Result<u128, String> {
+    let least = collection::silence() / 4;
+    match report.left_to_the_change(ruling) {
+        Some(left) if left >= least => Ok(left.as_millis()),
+        left => Err(format!(
+            "node {} refused the read of node {} with {left:?} left before it gives its change up, \
+             where {least:?} was to be left at the least",
+            ruling.server, report.asker
+        )),
     }
 }
 
@@ -394,6 +439,7 @@ fn a_leader_refuses_the_collector_of_a_node_it_is_adding_back() {
         collected_nothing(report, 0)?;
         let joint = report.at(Mark::Joint);
         let mut counts = [0_usize; 2];
+        let mut left = Vec::new();
         for ruling in report.rulings(report.at(Mark::Added)) {
             let (which, wanted) = if ruling.at < joint {
                 (0, CollectionRefusal::InChange)
@@ -408,6 +454,9 @@ fn a_leader_refuses_the_collector_of_a_node_it_is_adding_back() {
                 ));
             }
             counts[which] += 1;
+            if which == 0 {
+                left.push(still_waiting(report, &ruling)?);
+            }
         }
         if counts.contains(&0) {
             return Err(format!(
@@ -415,14 +464,15 @@ fn a_leader_refuses_the_collector_of_a_node_it_is_adding_back() {
                 counts[0], counts[1]
             ));
         }
-        Ok(counts)
+        Ok((counts, left))
     });
     println!(
         "collection-blocked: {} seeds, refused InChange {} times and Named {} times, collected \
-         nothing",
+         nothing; the leader would have waited {} ms longer as it refused InChange",
         rulings.len(),
-        rulings.iter().map(|counts| counts[0]).sum::<usize>(),
-        rulings.iter().map(|counts| counts[1]).sum::<usize>()
+        rulings.iter().map(|(counts, _)| counts[0]).sum::<usize>(),
+        rulings.iter().map(|(counts, _)| counts[1]).sum::<usize>(),
+        spread_of(rulings.iter().flat_map(|(_, left)| left.iter().copied()))
     );
 }
 
@@ -439,6 +489,9 @@ fn a_leader_that_answers_the_node_it_is_adding_back_is_caught_on_every_seed() {
 struct Refused {
     in_change: usize,
     named: usize,
+    /// How much longer the leader would have waited at each refusal `InChange`.
+    // D-NNN
+    left: Vec<u128>,
 }
 
 /// The rulings of a race shape from its read on: refused each time, and nothing collected.
@@ -447,7 +500,10 @@ fn refused_and_kept(report: &Report) -> Result<Refused, String> {
     let mut refused = Refused::default();
     for ruling in report.rulings(asked) {
         match ruling.ruled {
-            Err(CollectionRefusal::InChange) => refused.in_change += 1,
+            Err(CollectionRefusal::InChange) => {
+                refused.in_change += 1;
+                refused.left.push(still_waiting(report, &ruling)?);
+            }
             Err(CollectionRefusal::Named) => refused.named += 1,
             other => {
                 return Err(format!(
@@ -472,10 +528,19 @@ fn refused_and_kept(report: &Report) -> Result<Refused, String> {
 /// entries that removed it. The correct node replays nothing: it refuses that checkpoint, once,
 /// for `n` left X at generation 2. The leader's next one is of generation 2 and leaves `n` out
 /// too, so the premise is the same (D-211). The run as it was found is in the test after this one.
+///
+/// The leader gives the change up once before that, since it hears nothing of `n`, and takes it on
+/// again (D-NNN). So the read finds the change that was asked for the second time.
 #[test]
 fn a_learner_added_back_at_its_removal_keeps_its_replica() {
     let refused = correct(Shape::Replayed, |report| {
         comes_back_at_its_removal(report)?;
+        if given_up(report) != 1 {
+            return Err(format!(
+                "X's leader gave up {} changes, and not one",
+                given_up(report)
+            ));
+        }
         // The premise: the asker would take its leader's descriptor for a proof.
         let own = report
             .held_before(report.at(Mark::Asked))
@@ -492,15 +557,31 @@ fn a_learner_added_back_at_its_removal_keeps_its_replica() {
     println!(
         "collection-replayed: {} seeds, refused InChange {} times and Named {} times, collected \
          nothing once it was being added; one stream refused as outdated on each, and the replica \
-         made {} ms after the change",
+         made {} ms after the change; the leader would have waited {} ms longer as it refused \
+         InChange",
         refused.len(),
         refused
             .iter()
             .map(|refused| refused.in_change)
             .sum::<usize>(),
         refused.iter().map(|refused| refused.named).sum::<usize>(),
-        spread_of(made.into_iter().flatten())
+        spread_of(made.into_iter().flatten()),
+        spread_of(
+            refused
+                .iter()
+                .flat_map(|refused| refused.left.iter().copied())
+        )
     );
+}
+
+/// How many changes of X its leaders gave up.
+// D-NNN
+fn given_up(report: &Report) -> usize {
+    let given_up = report.records.iter().filter(|record| match record.event {
+        TraceEvent::RaftChangeGivenUp { range, .. } => range == report.range,
+        _ => false,
+    });
+    given_up.count()
 }
 
 /// `n` came back to X at the generation of its removal and not below it (SHARD.md §7). It left X
@@ -798,6 +879,10 @@ fn a_next_leader_that_answers_the_node_its_change_added_is_caught_on_every_seed(
 /// move's driver gives the move up, and nothing ends the change: the leader refuses node 4
 /// `InChange` though the move is over, and node 4 keeps its replica. Once the leader hears node
 /// 4 the change ends as if nobody had given the move up, with node 4 a voter.
+///
+/// The leader would have given the change up itself after a while (D-NNN). An old answer of node 4
+/// that comes late has it wait for longer than node 4 does, so the read finds the change open. The
+/// run in which the leader hears no more is in the test after the next.
 #[test]
 fn a_change_that_outlives_its_move_keeps_the_replica_of_node_4() {
     let refused = correct(Shape::Abandoned(Abandoned::SameLeader), |report| {
@@ -815,16 +900,21 @@ fn a_change_that_outlives_its_move_keeps_the_replica_of_node_4() {
                 report.leader
             ));
         }
+        let left: Result<Vec<u128>, String> = rulings
+            .iter()
+            .map(|ruling| still_waiting(report, ruling))
+            .collect();
         match report.moves[..] {
-            [Moved::Ended(RebalancePhase::Abandoned)] => Ok(rulings.len()),
+            [Moved::Ended(RebalancePhase::Abandoned)] => left,
             _ => Err(format!("the move ended {:?}", report.moves)),
         }
     });
     println!(
         "collection-same-leader: {} seeds, refused InChange {} times, on each seed after the \
-         move was given up too, collected nothing",
+         move was given up too, collected nothing; the leader would have waited {} ms longer",
         refused.len(),
-        refused.iter().sum::<usize>()
+        refused.iter().map(Vec::len).sum::<usize>(),
+        spread_of(refused.into_iter().flatten())
     );
 }
 
@@ -836,6 +926,104 @@ fn a_leader_that_answers_the_node_of_a_move_given_up_is_caught_on_every_seed() {
         Shape::Abandoned(Abandoned::SameLeader),
         Mark::GivenUp,
         &[CHANGE],
+    );
+}
+
+/// The leader of the two tests before this one does not hear node 4 again. It refuses node 4's read
+/// for as long as it waits. Then it gives the change up (D-NNN), names node 4 in nothing, and
+/// answers the next read. Node 4 collects the replica that the move gave it, once, on an answer
+/// equal to its own descriptor. And the operator can make the same move again: a move that came to
+/// nothing leaves nothing on its destination for good, though the leader kept its office (#316).
+// D-NNN
+#[test]
+fn a_leader_that_gave_its_change_up_answers_the_silent_node_and_the_move_is_made_again() {
+    let runs = correct(Shape::Abandoned(Abandoned::SilentNode), |report| {
+        let collection = given_up_and_made_again(report)?;
+        let dropped = report.at(Mark::ChangeGivenUp);
+        let record = &report.records[dropped];
+        let by = record.node.map(|node| u64::from(node.get()));
+        match &record.event {
+            TraceEvent::RaftChangeGivenUp { silent, voters, .. }
+                if by == Some(report.leader)
+                    && *silent == report.asker
+                    && voters.contains(&report.asker)
+                    && given_up(report) == 1 => {}
+            other => return Err(format!("{by:?} gave a change up with {other:?}")),
+        }
+        let (mut left, mut answered) = (Vec::new(), 0_usize);
+        for ruling in report.rulings(0) {
+            match ruling.ruled {
+                Err(CollectionRefusal::InChange) if ruling.at < dropped => {
+                    left.push(still_waiting(report, &ruling)?);
+                }
+                Ok(_) if ruling.at > dropped && ruling.server == report.leader => answered += 1,
+                other => {
+                    return Err(format!(
+                        "node {} ruled {other:?} on node 4's read at record {}, where its change \
+                         ended at {dropped}",
+                        ruling.server, ruling.at
+                    ));
+                }
+            }
+        }
+        if left.is_empty() || answered != 1 {
+            return Err(format!(
+                "node 4 was refused {} times and answered {answered} times",
+                left.len()
+            ));
+        }
+        let took = report.records[collection.at]
+            .at
+            .duration_since(record.at)
+            .as_millis();
+        Ok((left, took))
+    });
+    println!(
+        "collection-silent-node: {} seeds, refused InChange {} times with {} ms left, then one \
+         equal collection each, {} ms after the leader gave the change up, and the move made again",
+        runs.len(),
+        runs.iter().map(|(left, _)| left.len()).sum::<usize>(),
+        spread_of(runs.iter().flat_map(|(left, _)| left.iter().copied())),
+        spread_of(runs.iter().map(|(_, took)| *took))
+    );
+}
+
+/// The same on the core as built before D-NNN, which never gives a change up. The leader refuses
+/// node 4 every time it asks, and node 4 keeps a replica that nobody admits for as long as the
+/// leader leads. No move can use the node meanwhile (#316).
+// D-NNN
+#[test]
+fn a_leader_that_never_gives_a_change_up_refuses_the_silent_node_every_time() {
+    let refused = swept_on(
+        Shape::Abandoned(Abandoned::SilentNode),
+        RangeVariants::correct(),
+        Variant::SilentServerHoldsTheChange.into(),
+        |report| {
+            let waited = collection::silence() * 2;
+            let never = format!("X's leader gives its change up: not within {waited:?}");
+            if report.unbuilt.as_ref() != Some(&never) {
+                return Err(format!("the run ended otherwise: {:?}", report.unbuilt));
+            }
+            collected_nothing(report, 0)?;
+            let rulings = report.rulings(report.at(Mark::GivenUp));
+            let refused = rulings
+                .iter()
+                .filter(|ruling| ruling.ruled == Err(CollectionRefusal::InChange))
+                .count();
+            if refused != rulings.len() || refused < 2 || given_up(report) != 0 {
+                return Err(format!(
+                    "the leader gave up {} changes and ruled {rulings:?}",
+                    given_up(report)
+                ));
+            }
+            Ok(refused)
+        },
+    );
+    println!(
+        "collection-silent-node under SilentServerHoldsTheChange: {} seeds, refused {} times and \
+         never answered",
+        refused.len(),
+        refused.iter().sum::<usize>()
     );
 }
 
@@ -1302,7 +1490,7 @@ fn a_verdict_beside_the_readd_window_asks_what_waits_at_the_runs_end() {
             end: ananke_raft::apply::user_key(b"zzzzz"),
             generation: last.generation + 1,
             voters: last.voters.clone(),
-            state: last.state,
+            state: last.state.clone(),
         };
         let mut read = wrong.clone();
         read.event = TraceEvent::RaftRead {
