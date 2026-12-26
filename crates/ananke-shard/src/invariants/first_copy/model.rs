@@ -1,380 +1,520 @@
-//! A small model of P around its split, and of who can still make the right half R (#406).
+//! A small model of P after its split `s`, and of who can still make the right half R (#406).
 //!
-//! **What stands for what.** P has the voters 0, 1 and 2. Index 1 of its log is the split `s`, and
-//! index 0 is everything before it. A node has a log, an applied index, what it knows to be
-//! committed, and R or not. Node 0 leads P in term 1, and it and node 1 have `s`, which it knows
-//! to be committed. Node 2 has not heard of it. A leader sends entries as long as its log
-//! has the one before them, and otherwise a snapshot of what it has applied. R is held by whoever
-//! applied `s`. A node that a snapshot took past `s` gets R only from another holder, once one of
-//! the others can vote for that holder (D-251). The search ends where R is on a majority, since R
-//! can commit there and every hold is over.
+//! **What stands for what.** P has the voters 0, 1 and 2, and R has the same three for good. The
+//! first entry of P's log is `s`. Node 0 leads P and knows that `s` is committed, node 1 has `s`
+//! and has not heard that, and node 2 has not heard of it. Whoever applies `s` has R, and has the
+//! record of `s` as an *open* split. One change of P's voters takes a voter out. Where the setting
+//! has a fourth node, that one comes in, and it is no voter of R. A leader sends entries, or a
+//! snapshot of anything that it has applied, whichever it likes: the log's start is not in the
+//! model, so the leader need not have cut anything. A node that is out of P asks whether its
+//! replica may go, and a leader that a majority still follows answers it (D-166, D-211).
 //!
-//! **What is asked** in every state: without a lost store, a majority
-//! has R or can make it by its own log; with one lost store, somebody has or can.
+//! **The rule.** A snapshot from after `s`, and the word that lets a replica go, name `s` where the
+//! node that sends them has the record. A node that has that very entry and has not applied it then
+//! knows that it is committed, and neither installs nor deletes before it has applied it.
 //!
-//! **Not in it**: messages that arrive late, a change of P's voters, the fence behind a lost store.
+//! **What is asked** in every state, with no store lost and with one: of R's voters a majority has R
+//! or `s` in its log of P, a store that was lost taken off. The search ends where R is on a
+//! majority: R's replicas are its own from then on, and no step of P takes one away. So a record
+//! that goes when R has committed goes where nothing is left to ask, and that step is not here.
+//!
+//! **Not in it**: messages that arrive late, a second change of voters, the joint entry apart from
+//! the plain one (one entry stands for both, and both majorities count until it is committed), and
+//! the vote of a node that lost its store, which votes for nobody here.
 
 use std::collections::{BTreeMap, VecDeque};
 
+/// The most entries of any setting, `s` among them.
 const LOG: usize = 5;
-const TERMS: u8 = 4;
+/// The voters of P at `s`, and of R, a bit for each.
+const FIRST: u8 = 0b0111;
+/// An entry is its term, and this times one more than the voter that it takes out.
+const OUT: u8 = 16;
 
-/// What holds R's first copies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rule {
-    /// Every node cuts its log where it has applied it.
-    AsFound,
-    /// A node that made R by `s` keeps its log from `s` on.
-    TheHold,
-    /// The hold, but a follower that its leader gave up as far behind is given a snapshot although
-    /// the log has what it needs.
-    TheHoldWithoutTheFeed,
-    /// The hold, and nobody is given P from after `s`.
-    TheHoldAndNoStream,
-    /// The hold, and a snapshot names `s` and its term. A node that has that entry applies its own
-    /// log up to `s` before it installs.
-    TheHoldAndTheSplitFirst,
-    /// The last without the hold.
-    TheSplitFirstAlone,
+/// Which parts of the rule are there.
+#[derive(Clone, Copy, Debug)]
+struct Rule {
+    /// A node applies the `s` that a snapshot names before it installs.
+    stream: bool,
+    /// A node applies the `s` that the word names before it deletes.
+    deletion: bool,
+    /// A node that was given P from after `s` has the record too, and names `s` to others.
+    handed_on: bool,
+    /// A start finds the record again.
+    durable: bool,
+}
+
+const WHOLE: Rule = Rule {
+    stream: true,
+    deletion: true,
+    handed_on: true,
+    durable: true,
+};
+
+/// How far a search goes: the nodes, the entries of a log, the terms, and the stores lost.
+#[derive(Clone, Copy, Debug)]
+struct Setting {
+    nodes: usize,
+    entries: u8,
+    terms: u8,
+    losses: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Node {
+    /// It has a replica of P.
+    here: bool,
     term: u8,
     leads: bool,
-    /// The term of each entry; `terms[0]` is unused.
-    terms: [u8; LOG],
-    last: usize,
-    /// The log has nothing at or below this index.
-    cut: usize,
-    commit: usize,
-    applied: usize,
-    /// It has R.
+    log: [u8; LOG],
+    last: u8,
+    commit: u8,
+    applied: u8,
+    /// It has a replica of R.
     right: bool,
-    /// It made R by its own log, so the hold is on.
-    made: bool,
-    /// Its store was lost, and it votes for nobody.
-    rebuilt: bool,
-    /// It has no state of P: a lost store that nothing was streamed to yet.
-    empty: bool,
+    /// It has the record of `s` as an open split.
+    names: bool,
+    /// Its store was lost.
+    lost: bool,
+}
+
+fn quorum((old, new): (u8, u8), have: u8) -> bool {
+    let majority = |of: u8| (of & have).count_ones() * 2 > of.count_ones();
+    majority(old) && majority(new)
 }
 
 impl Node {
     /// Whether it has `s` and has not applied it.
     fn can_make(&self) -> bool {
-        !self.empty && self.last >= 1 && self.terms[1] == 1 && self.applied == 0
+        self.here && self.last >= 1 && self.log[0] == 1 && self.applied == 0
     }
 
-    fn apply(&mut self, to: usize) {
-        if self.applied == 0 && to >= 1 {
-            (self.right, self.made) = (true, true);
+    /// Whether the two have the same log up to `upto`.
+    fn agrees(&self, other: &Self, upto: u8) -> bool {
+        let upto_ = usize::from(upto);
+        self.here && self.last >= upto && self.log[..upto_] == other.log[..upto_]
+    }
+
+    fn take(&mut self, from: &Self, upto: u8) {
+        self.log = from.log;
+        self.log[usize::from(upto)..].fill(0);
+        self.last = upto;
+    }
+
+    fn append(&mut self, entry: u8) {
+        self.log[usize::from(self.last)] = entry;
+        self.last += 1;
+    }
+
+    /// The change in its log: the index, and the voters after it.
+    fn change(&self, nodes: usize) -> Option<(u8, u8)> {
+        let at = self.log.iter().position(|entry| *entry >= OUT)?;
+        let new = FIRST & !(1 << (self.log[at] / OUT - 1)) | if nodes == 4 { 0b1000 } else { 0 };
+        Some((u8::try_from(at + 1).expect("a short log"), new))
+    }
+
+    /// Whose majorities count for it, both.
+    fn voters(&self, nodes: usize) -> (u8, u8) {
+        match self.change(nodes) {
+            None => (FIRST, FIRST),
+            Some((at, new)) if self.commit >= at => (new, new),
+            Some((_, new)) => (FIRST, new),
         }
-        self.applied = self.applied.max(to);
     }
 
-    /// Whether the two have the same entry at `index`, and so the same up to it.
-    fn agrees(&self, other: &Self, index: usize) -> bool {
-        !self.empty && self.last >= index && self.terms[..=index] == other.terms[..=index]
+    /// How new its log is, as a voter compares it.
+    fn newness(&self) -> (u8, u8) {
+        let last = usize::from(self.last).checked_sub(1);
+        (last.map_or(0, |at| self.log[at] % OUT), self.last)
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct State {
-    nodes: [Node; 3],
-    losses: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code, reason = "the fields are read by what a test prints")]
 enum Step {
     Writes(usize),
+    TakesOut {
+        by: usize,
+        voter: usize,
+    },
     Sends {
         by: usize,
         to: usize,
-        upto: usize,
+        upto: u8,
         tells: bool,
     },
     Commits {
         by: usize,
-        upto: usize,
+        upto: u8,
     },
     Applies(usize),
-    Cuts {
-        node: usize,
-        through: usize,
-    },
     Streams {
         by: usize,
         to: usize,
-        at: usize,
+        at: u8,
+    },
+    /// The node answers a snapshot that it waits, and knows from it that `s` is committed.
+    HearsOfTheSplit {
+        by: usize,
+        to: usize,
     },
     Leads {
         node: usize,
-        vote: usize,
+        votes: u8,
     },
-    CopiesR(usize),
+    Deletes {
+        node: usize,
+        word_of: usize,
+    },
+    Restarts(usize),
     Loses(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct State {
+    nodes: [Node; 4],
+    losses: u8,
 }
 
 impl State {
     fn first() -> Self {
-        let mut nodes = [Node {
-            term: 1,
-            ..Node::default()
-        }; 3];
-        nodes[0].leads = true;
-        for node in &mut nodes[..2] {
-            (node.terms[1], node.last) = (1, 1);
+        let mut nodes = [Node::default(); 4];
+        for (at, node) in nodes.iter_mut().enumerate().take(3) {
+            (node.here, node.term) = (true, 1);
+            if at < 2 {
+                node.append(1);
+            }
         }
-        nodes[0].commit = 1;
+        (nodes[0].leads, nodes[0].commit) = (true, 1);
         Self { nodes, losses: 0 }
     }
 
-    fn having(&self) -> usize {
-        self.nodes
-            .iter()
-            .filter(|node| node.right || node.can_make())
-            .count()
+    fn those(&self, is: impl Fn(&Node) -> bool) -> u8 {
+        let bit = |at: usize| u8::from(is(&self.nodes[at])) << at;
+        (0..4).map(bit).sum()
     }
 
-    /// Whether R can be on too few nodes for what was lost.
+    /// Whether too few of R's voters have R or can make it, for the stores that were lost.
     fn harm(&self) -> bool {
-        self.having() < if self.losses == 0 { 2 } else { 1 }
+        let have = self.those(|node| node.right || node.can_make()) & FIRST;
+        have.count_ones() + u32::from(self.losses) < 2
     }
 
-    /// R is on a majority, so it can commit.
+    /// Whether R is on a majority of its voters.
     fn over(&self) -> bool {
-        self.nodes.iter().filter(|node| node.right).count() >= 2
+        self.those(|node| node.right).count_ones() >= 2
     }
 
-    fn steps(&self, rule: Rule, losses: u8) -> Vec<(Step, Self)> {
+    fn steps(&self, rule: Rule, setting: Setting) -> Vec<(Step, Self)> {
         let mut out = Vec::new();
-        let mut then = |step, change: &dyn Fn(&mut [Node; 3])| {
-            let mut next = *self;
-            change(&mut next.nodes);
-            if matches!(step, Step::Loses(_)) {
-                next.losses += 1;
-            }
-            if next != *self {
-                out.push((step, next));
-            }
-        };
-        let newest = self.nodes.iter().map(|node| node.term).max().unwrap_or(1);
-        for (at, node) in self.nodes.iter().enumerate() {
-            if node.leads {
-                if node.last + 1 < LOG && node.last < 3 {
-                    then(Step::Writes(at), &|nodes| {
-                        nodes[at].last += 1;
-                        nodes[at].terms[node.last + 1] = node.term;
-                    });
+        for at in 0..setting.nodes {
+            let node = self.nodes[at];
+            let mut then = |step, change: &dyn Fn(&mut Node)| {
+                let mut next = *self;
+                change(&mut next.nodes[at]);
+                next.losses += u8::from(matches!(step, Step::Loses(_)));
+                if next != *self {
+                    out.push((step, next));
                 }
-                for upto in node.commit + 1..=node.last {
-                    let have = self
-                        .nodes
-                        .iter()
-                        .filter(|other| other.agrees(node, upto))
-                        .count();
-                    if node.terms[upto] == node.term && have >= 2 {
-                        then(Step::Commits { by: at, upto }, &|nodes| {
-                            nodes[at].commit = upto
-                        });
-                    }
-                }
-                for (to, other) in self
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter(|(to, other)| *to != at && other.term <= node.term)
-                {
-                    // The highest index up to which the other has the leader's log.
-                    let same = (0..=node.last).rev().find(|upto| other.agrees(node, *upto));
-                    let feeds = same.is_some_and(|same| same >= node.cut);
-                    if let (Some(same), true) = (same, feeds) {
-                        for (upto, tells) in
-                            (same..=node.last).flat_map(|upto| [(upto, false), (upto, true)])
-                        {
-                            then(
-                                Step::Sends {
-                                    by: at,
-                                    to,
-                                    upto,
-                                    tells,
-                                },
-                                &|nodes| {
-                                    let one = &mut nodes[to];
-                                    (one.term, one.leads) = (node.term, false);
-                                    if upto > same {
-                                        (one.terms, one.last) = (node.terms, upto);
-                                        one.terms[upto + 1..].fill(0);
-                                    }
-                                    if tells {
-                                        one.commit = one.commit.max(node.commit.min(upto));
-                                    }
-                                },
-                            );
-                        }
-                    }
-                    let streams = !feeds || rule == Rule::TheHoldWithoutTheFeed;
-                    let held = rule == Rule::TheHoldAndNoStream && node.applied >= 1;
-                    if streams
-                        && !held
-                        && !node.empty
-                        && (node.applied > other.applied || other.empty)
-                    {
-                        then(
-                            Step::Streams {
-                                by: at,
-                                to,
-                                at: node.applied,
-                            },
-                            &|nodes| {
-                                let (one, end) = (&mut nodes[to], node.applied);
-                                let names = matches!(
-                                    rule,
-                                    Rule::TheHoldAndTheSplitFirst | Rule::TheSplitFirstAlone
-                                );
-                                if names && end >= 1 && one.can_make() {
-                                    one.apply(1);
-                                }
-                                if !one.agrees(node, end) {
-                                    (one.terms, one.last) = (node.terms, end);
-                                    one.terms[end + 1..].fill(0);
-                                }
-                                (one.term, one.leads, one.empty) = (node.term, false, false);
-                                (one.cut, one.applied) = (end, end);
-                                one.commit = one.commit.max(end);
-                            },
-                        );
-                    }
-                }
-            }
-            if node.applied < node.commit {
-                then(Step::Applies(at), &|nodes| nodes[at].apply(node.commit));
-            }
-            for through in node.cut + 1..=node.applied {
-                let held = node.made && !matches!(rule, Rule::AsFound | Rule::TheSplitFirstAlone);
-                if through <= 1 || !held {
-                    then(Step::Cuts { node: at, through }, &|nodes| {
-                        nodes[at].cut = through
-                    });
-                }
-            }
-            let log = |one: &Node| (one.terms[one.last], one.last);
-            if newest < TERMS && !node.rebuilt && !node.leads && node.last + 1 < LOG {
-                for (vote, other) in self.nodes.iter().enumerate() {
-                    if vote != at && !other.rebuilt && log(node) >= log(other) {
-                        then(Step::Leads { node: at, vote }, &|nodes| {
-                            (nodes[vote].term, nodes[vote].leads) = (newest + 1, false);
-                            (nodes[at].term, nodes[at].leads) = (newest + 1, true);
-                            nodes[at].last += 1;
-                            nodes[at].terms[node.last + 1] = newest + 1;
-                        });
-                    }
-                }
-            }
-            let voter = |holder: usize| (0..3).any(|one| one != holder && !self.nodes[one].rebuilt);
-            if node.applied >= 1
-                && !node.right
-                && (0..3).any(|one| self.nodes[one].right && voter(one))
-            {
-                then(Step::CopiesR(at), &|nodes| nodes[at].right = true);
-            }
-            if self.losses < losses {
-                then(Step::Loses(at), &|nodes| {
-                    nodes[at] = Node {
-                        rebuilt: true,
-                        empty: true,
+            };
+            if self.losses < setting.losses {
+                then(Step::Loses(at), &|node| {
+                    *node = Node {
+                        lost: true,
                         ..Node::default()
                     };
                 });
             }
+            if !node.here {
+                continue;
+            }
+            then(Step::Restarts(at), &|node| {
+                (node.leads, node.commit) = (false, node.applied);
+                node.names &= rule.durable;
+            });
+            then(Step::Applies(at), &|node| {
+                if node.applied == 0 && node.commit >= 1 {
+                    (node.right, node.names) = (node.right || at < 3, true);
+                }
+                node.applied = node.commit;
+            });
+            if node.leads {
+                self.led_by(at, rule, setting, &mut out);
+            } else {
+                self.elections(at, setting, &mut out);
+            }
         }
         out
     }
+
+    fn elections(&self, at: usize, setting: Setting, out: &mut Vec<(Step, Self)>) {
+        let node = self.nodes[at];
+        let (term, voters) = (
+            self.nodes.iter().map(|node| node.term).max(),
+            node.voters(setting.nodes),
+        );
+        let term = term.unwrap_or(0) + 1;
+        let own = 1 << at;
+        if term > setting.terms
+            || node.lost
+            || node.last == setting.entries
+            || own & (voters.0 | voters.1) == 0
+        {
+            return;
+        }
+        let grant = self.those(|one| one.here && !one.lost && one.newness() <= node.newness());
+        let elects = |votes: u8| quorum(voters, votes | own);
+        for votes in (0u8..16).filter(|votes| votes & (!grant | own) == 0 && elects(*votes)) {
+            // A vote that is not needed changes only the term of the one that gives it.
+            if (0..4).any(|one| votes & (1 << one) != 0 && elects(votes & !(1 << one))) {
+                continue;
+            }
+            let mut next = *self;
+            for (_, one) in next
+                .nodes
+                .iter_mut()
+                .enumerate()
+                .filter(|(one, _)| (votes | own) & (1 << one) != 0)
+            {
+                (one.term, one.leads) = (term, false);
+            }
+            next.nodes[at].leads = true;
+            next.nodes[at].append(term);
+            out.push((Step::Leads { node: at, votes }, next));
+        }
+    }
+
+    fn led_by(&self, at: usize, rule: Rule, setting: Setting, out: &mut Vec<(Step, Self)>) {
+        let node = self.nodes[at];
+        let voters = node.voters(setting.nodes);
+        let mut then = |step, whose: usize, now: Node| {
+            let mut next = *self;
+            next.nodes[whose] = now;
+            if next != *self {
+                out.push((step, next));
+            }
+        };
+        if node.last < setting.entries {
+            let mut now = node;
+            now.append(node.term);
+            then(Step::Writes(at), at, now);
+            // Raft's rule for a change: the leader has committed an entry of its own term.
+            let own = node.commit >= 1 && node.log[usize::from(node.commit) - 1] % OUT == node.term;
+            for voter in (0..3).filter(|voter| own && *voter != at && node.change(4).is_none()) {
+                let mut now = node;
+                now.append(node.term + OUT * (u8::try_from(voter).expect("a node") + 1));
+                then(Step::TakesOut { by: at, voter }, at, now);
+            }
+        }
+        for upto in node.commit + 1..=node.last {
+            let have = self.those(|one| one.agrees(&node, upto));
+            if node.log[usize::from(upto) - 1] % OUT == node.term && quorum(voters, have) {
+                then(
+                    Step::Commits { by: at, upto },
+                    at,
+                    Node {
+                        commit: upto,
+                        ..node
+                    },
+                );
+            }
+        }
+        let follow = self.those(|one| one.here && one.term <= node.term);
+        for to in (0..setting.nodes).filter(|to| *to != at) {
+            let other = self.nodes[to];
+            if other.term > node.term {
+                continue;
+            }
+            let heard = Node {
+                term: node.term,
+                leads: false,
+                ..other
+            };
+            // A fourth node hears its leader before the change too, as one that catches up.
+            if (voters.0 | voters.1 | 0b1000) & (1 << to) == 0 {
+                let out = node
+                    .change(setting.nodes)
+                    .is_some_and(|(change, _)| node.applied >= change);
+                if out && other.here && !other.leads && quorum(voters, follow) {
+                    if rule.deletion && node.names && other.can_make() && other.commit == 0 {
+                        then(
+                            Step::HearsOfTheSplit { by: at, to },
+                            to,
+                            Node { commit: 1, ..other },
+                        );
+                    } else if other.applied >= other.commit {
+                        let gone = Node {
+                            right: other.right,
+                            lost: other.lost,
+                            ..Node::default()
+                        };
+                        then(
+                            Step::Deletes {
+                                node: to,
+                                word_of: at,
+                            },
+                            to,
+                            gone,
+                        );
+                    }
+                }
+                continue;
+            }
+            if let Some(same) = (0..=node.last)
+                .rev()
+                .find(|upto| other.agrees(&node, *upto))
+            {
+                for (upto, tells) in
+                    (same..=node.last).flat_map(|upto| [(upto, false), (upto, true)])
+                {
+                    let mut now = heard;
+                    if upto > same {
+                        now.take(&node, upto);
+                    }
+                    if tells {
+                        now.commit = now.commit.max(node.commit.min(upto));
+                    }
+                    then(
+                        Step::Sends {
+                            by: at,
+                            to,
+                            upto,
+                            tells,
+                        },
+                        to,
+                        now,
+                    );
+                }
+            }
+            for index in if other.here { other.applied + 1 } else { 0 }..=node.applied {
+                let mut now = heard;
+                if index >= 1 && rule.stream && node.names && other.can_make() {
+                    now.commit = now.commit.max(1);
+                    then(Step::HearsOfTheSplit { by: at, to }, to, now);
+                    continue;
+                }
+                if !other.agrees(&node, index) {
+                    now.take(&node, index);
+                }
+                (now.here, now.applied, now.commit) = (true, index, now.commit.max(index));
+                now.names |= index >= 1 && node.names && rule.handed_on;
+                then(
+                    Step::Streams {
+                        by: at,
+                        to,
+                        at: index,
+                    },
+                    to,
+                    now,
+                );
+            }
+        }
+    }
 }
 
-/// The shortest way from `first` to a state that `is` names, and how many states were looked at.
-fn way(
-    first: State,
-    rule: Rule,
-    losses: u8,
-    is: impl Fn(&State) -> bool,
-) -> (usize, Option<Vec<Step>>) {
-    let mut from: BTreeMap<State, Option<(State, Step)>> = BTreeMap::from([(first, None)]);
-    let mut next = VecDeque::from([first]);
-    while let Some(state) = next.pop_front() {
-        if is(&state) {
-            let (mut steps, mut at) = (Vec::new(), state);
-            while let Some(Some((before, step))) = from.get(&at) {
-                steps.push(*step);
-                at = *before;
+/// The shortest order of events that leaves R on too few nodes, or `None` where the whole search
+/// finds none.
+fn harm(rule: Rule, setting: Setting) -> Option<Vec<Step>> {
+    let mut seen: BTreeMap<State, usize> = BTreeMap::from([(State::first(), 0)]);
+    // For each state how it was reached: from which one, by which step.
+    let mut from: Vec<(usize, Option<Step>)> = vec![(0, None)];
+    let mut next = VecDeque::from([(0, State::first())]);
+    let mut way = None;
+    while let Some((number, state)) = next.pop_front() {
+        if state.harm() {
+            let (mut steps, mut at) = (Vec::new(), number);
+            while let (before, Some(step)) = from[at] {
+                steps.push(step);
+                at = before;
             }
             steps.reverse();
-            return (from.len(), Some(steps));
+            way = Some(steps);
+            break;
         }
         if state.over() {
             continue;
         }
-        for (step, after) in state.steps(rule, losses) {
-            from.entry(after).or_insert_with(|| {
-                next.push_back(after);
-                Some((state, step))
+        for (step, after) in state.steps(rule, setting) {
+            seen.entry(after).or_insert_with(|| {
+                from.push((number, Some(step)));
+                next.push_back((from.len() - 1, after));
+                from.len() - 1
             });
         }
     }
-    (from.len(), None)
+    println!("MODEL {rule:?} {setting:?}: {} states, {way:?}", seen.len());
+    way
 }
 
-/// Whether an order of events leaves R on too few nodes, with no lost store and with one.
-fn harmed(rule: Rule) -> [bool; 2] {
-    [0, 1].map(|losses| {
-        let (states, found) = way(State::first(), rule, losses, State::harm);
-        println!("MODEL {rule:?}, {losses} lost: {states} states, {found:?}");
-        found.is_some()
-    })
-}
-
-#[test]
-fn as_found_a_right_half_is_left_on_one_node() {
-    assert_eq!(harmed(Rule::AsFound), [true, true]);
-}
-
-/// The hold on the cut alone is not enough. Node 2 is behind the cut, is given P from after `s` and
-/// leads P then. Its log has nothing of `s`, so node 1, which has `s` and has not applied it, is
-/// given the same snapshot.
-#[test]
-fn the_hold_on_the_cut_alone_does_not_keep_two_copies() {
-    assert_eq!(harmed(Rule::TheHold), [true, true]);
-    assert_eq!(harmed(Rule::TheHoldWithoutTheFeed), [true, true]);
-}
-
-#[test]
-fn a_snapshot_that_names_the_split_keeps_two_copies() {
-    assert_eq!(harmed(Rule::TheHoldAndTheSplitFirst), [false, false]);
-    harmed(Rule::TheSplitFirstAlone);
-}
-
-/// With no stream from after `s` nothing is lost, and a node behind the cut can wait for ever: node
-/// 1 has lost its store, node 2 has no `s`, and R comes to neither.
-#[test]
-fn no_stream_past_the_split_can_wedge_the_range() {
-    assert_eq!(harmed(Rule::TheHoldAndNoStream), [false, false]);
-    let mut wedged = State::first();
-    wedged.losses = 1;
-    wedged.nodes[0].commit = 1;
-    wedged.nodes[0].apply(1);
-    wedged.nodes[0].cut = 1;
-    wedged.nodes[1] = Node {
-        rebuilt: true,
-        empty: true,
-        ..Node::default()
+/// The bounds of the gate, and wider ones where the tests run at the night's count of seeds.
+fn settings() -> Vec<Setting> {
+    let of = |(nodes, entries, terms, losses)| Setting {
+        nodes,
+        entries,
+        terms,
+        losses,
     };
-    for (rule, goes_on) in [
-        (Rule::TheHoldAndNoStream, false),
-        (Rule::TheHoldAndTheSplitFirst, true),
-    ] {
-        let (states, found) = way(wedged, rule, 1, State::over);
-        println!("MODEL wedge {rule:?}: {states} states, {found:?}");
-        assert_eq!(found.is_some(), goes_on, "{rule:?}");
+    let night = std::env::var("ANANKE_SEEDS")
+        .is_ok_and(|seeds| seeds.parse().is_ok_and(|seeds: u64| seeds >= 10_000));
+    let mut all = vec![(3, 3, 2, 0), (3, 2, 2, 1), (4, 2, 2, 0)];
+    if night {
+        all.extend([(3, 3, 2, 1), (4, 2, 2, 1), (4, 3, 2, 0)]);
     }
+    all.into_iter().map(of).collect()
+}
+
+/// With the rule at both places no order of events leaves R on too few nodes, with no store lost and
+/// with one.
+#[test]
+fn a_split_that_is_named_at_both_places_keeps_two_copies() {
+    for setting in settings() {
+        assert_eq!(harm(WHOLE, setting), None, "{setting:?}");
+    }
+}
+
+/// Each part is needed. Without the names at the deletion, the bad order ends with a deletion, and
+/// without them at the stream with a snapshot. A node that was given P from after `s` has to name it
+/// too, and so does one that has started again.
+#[test]
+fn each_part_of_the_rule_is_needed() {
+    let setting = Setting {
+        nodes: 3,
+        entries: 3,
+        terms: 2,
+        losses: 0,
+    };
+    let last = |rule| {
+        *harm(rule, setting)
+            .expect("a bad order")
+            .last()
+            .expect("a step")
+    };
+    let stream_alone = last(Rule {
+        deletion: false,
+        ..WHOLE
+    });
+    assert!(
+        matches!(stream_alone, Step::Deletes { node: 1, .. }),
+        "{stream_alone:?}"
+    );
+    let deletion_alone = last(Rule {
+        stream: false,
+        ..WHOLE
+    });
+    assert!(
+        matches!(deletion_alone, Step::Streams { to: 1, .. }),
+        "{deletion_alone:?}"
+    );
+    let by_the_first_only = last(Rule {
+        handed_on: false,
+        ..WHOLE
+    });
+    assert!(
+        !matches!(by_the_first_only, Step::Streams { by: 0, .. }),
+        "{by_the_first_only:?}"
+    );
+    last(Rule {
+        durable: false,
+        ..WHOLE
+    });
 }
