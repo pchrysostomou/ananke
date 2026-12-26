@@ -253,6 +253,12 @@ pub enum Command {
         /// The index of the attempt's `MergeBegin` in L's log.
         begun: u64,
     },
+    /// Ask this node which replicas it holds, which of them lead and which can not vote
+    /// (SHARD.md §7, Q31). It is asked of a node and not of a range: the range on the message
+    /// is echoed and decides nothing. Never an entry. The range layer answers it from memory
+    /// with an `ananke_shard::summary::NodeSummary`, and a one-group server refuses it.
+    // D-NNN
+    NodeSummary,
 }
 
 impl Command {
@@ -282,7 +288,8 @@ impl Command {
             | Command::MergeAbort { .. }
             | Command::Unfreeze { .. }
             | Command::RequestMerge { .. }
-            | Command::MergeStatus { .. } => None,
+            | Command::MergeStatus { .. }
+            | Command::NodeSummary => None,
         }
     }
 
@@ -580,6 +587,7 @@ impl Command {
                 out.put_u64_le(*left);
                 out.put_u64_le(*begun);
             }
+            Command::NodeSummary => out.put_u8(23),
         }
         out.freeze()
     }
@@ -739,6 +747,7 @@ impl Command {
                 left: get_u64(&mut bytes)?,
                 begun: get_u64(&mut bytes)?,
             },
+            23 => Command::NodeSummary,
             _ => return Err(bad("command malformed")),
         };
         if !bytes.is_empty() {
@@ -795,6 +804,7 @@ pub async fn apply_command<E: Environment>(
         | Some(Command::LookupNode { .. })
         | Some(Command::DescribeRange)
         | Some(Command::ProbeReplica)
+        | Some(Command::NodeSummary)
         | Some(Command::MoveReplica { .. })
         // No server proposes a merge's command yet, so none is in a log (D-240).
         | Some(Command::MergeBegin { .. })
@@ -868,6 +878,7 @@ mod tests {
             Command::LookupNode { node: 4 },
             Command::DescribeRange,
             Command::ProbeReplica,
+            Command::NodeSummary,
             Command::MoveReplica {
                 generation: 7,
                 from: 2,
@@ -1006,6 +1017,19 @@ mod tests {
         counted[count..].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Command::decode(Bytes::from(counted)).is_err());
         assert!(Command::decode(without_voters).is_ok());
+    }
+
+    /// The question what a node holds is one byte, tag 23, and with a byte after it it is none.
+    /// It is no read of a range, since no leader answers it, and no part of a merge.
+    // D-NNN
+    #[test]
+    fn a_nodes_summary_is_asked_with_one_byte() {
+        let asked = Command::NodeSummary;
+        assert_eq!(asked.encode(), &b"\x17"[..]);
+        assert_eq!(Command::decode(asked.encode()).unwrap(), asked);
+        assert!(Command::decode(Bytes::from_static(b"\x17\0")).is_err());
+        assert_eq!(asked.key(), None);
+        assert!(!asked.is_read() && !asked.is_merge());
     }
 
     /// The merge's commands and no others are a merge's. They touch no key, and one of them is
