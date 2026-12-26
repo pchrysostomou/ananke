@@ -78,6 +78,7 @@ use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
+use ananke_sim::answers::Judge;
 use ananke_sim::collection;
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
@@ -1751,6 +1752,8 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     let coverage = std::sync::Mutex::new(Coverage::default());
     // D-216: how often the checks that can have nothing to judge had something.
     let judged = std::sync::Mutex::new(Judged::default());
+    // D-237: how long the nodes hold a core for an install.
+    let install_holds = std::sync::Mutex::new(Vec::new());
     let verdicts = sweep(seeds, |seed| {
         let report = correct(seed);
         let had = invariants::judged(&report.records);
@@ -1766,7 +1769,11 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
             .and_then(|()| report.right_half_held())
             .and_then(|()| report.writes_keep_their_seq())
             .and_then(|()| report.sends_back_to_a_refuser().map(|_| ()))
-            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts));
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
+            // D-237: and every install that replaced a replica had held its core from its decision.
+            .and_then(|()| report.install_holds_have_their_start());
+        let held = report.install_holds();
+        tally(&install_holds).extend(held.into_iter().map(|hold| (hold, seed)));
         let mut mine = Coverage::default();
         mine.add(&report);
         tally(&coverage).merge(mine);
@@ -1775,6 +1782,10 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         }
         outcome
     });
+    println!(
+        "{}",
+        raft::holds_of_a_sweep("node", &install_holds.into_inner().expect("the holds"))
+    );
     let coverage = coverage.into_inner().expect("the coverage");
     let (median_lag, per_range_median) = medians(&coverage.lags_by_range);
     let worst_range_lag = per_range_median.values().copied().max();
@@ -4159,7 +4170,7 @@ fn a_placeholder_that_grants_votes_is_caught_by_check_20() {
     for outcome in &outcomes {
         if let Some(why) = outcome.outcome.violation() {
             assert!(
-                why.contains("placeholder grants nothing"),
+                why.contains("placeholder votes once"),
                 "seed {}: UninitialisedReplicaVotes was caught by something other than check \
                  20: {why}",
                 outcome.seed
@@ -5690,7 +5701,7 @@ fn mechanism(violation: &str) -> &'static str {
         ("owners' generations", "owners' generations"),
         ("client refreshes", "client refreshes"),
         // D-109: check 20.
-        ("placeholder grants nothing", "placeholder grants nothing"),
+        ("placeholder votes once", "placeholder votes once"),
         // D-216: check 24.
         ("installed state:", "installed state"),
         ("liveness", "liveness"),
@@ -6681,13 +6692,13 @@ fn rebuilt_store_group(verdict: &str) -> Option<u64> {
 }
 
 /// The range a check 20 verdict names when the grant is from a node that holds no replica
-/// of it, read off the words `PlaceholderGrantsNothing` writes — "placeholder grants
-/// nothing: node {node} granted range {range}'s {what} in term {term} to node {candidate}
+/// of it, read off the words `PlaceholderVotesOnce` writes — "placeholder votes
+/// once: node {node} granted range {range}'s {what} in term {term} to node {candidate}
 /// from a node that holds no replica of it, ..." — or `None` for any other verdict,
 /// a placeholder's grant among them.
 // PROPOSED(D-136): check 20 off group 0 is the fourth witness of the one bug.
 fn unheld_grant_range(verdict: &str) -> Option<u64> {
-    let (_, after) = verdict.split_once(": placeholder grants nothing: node ")?;
+    let (_, after) = verdict.split_once(": placeholder votes once: node ")?;
     let (_, after) = after.split_once(" granted range ")?;
     let (range, after) = after.split_once("'s ")?;
     if !after.contains(" from a node that holds no replica of it,") {
@@ -11341,10 +11352,14 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     // D-216: how often the checks that can have nothing to judge had something.
     let incoming = std::sync::Mutex::new(IncomingJudged::default());
     let judged = std::sync::Mutex::new(Judged::default());
+    // D-237: how long the nodes hold a core for an install.
+    let install_holds = std::sync::Mutex::new(Vec::new());
     let verdicts = sweep(seeds(), |seed| {
         let report = membership_node(seed, Variants::default());
         let had = invariants::judged(&report.records);
         *tally(&judged) += had;
+        let of_the_run = raft::install_holds(&report.records);
+        tally(&install_holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
         let mut mine = NodeMembershipCoverage::default();
         mine.add(&report);
         // The timer check and the majority rule, which this scenario's report does not have.
@@ -11370,13 +11385,21 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
          virtual second against a TRACE_CAP of {}",
         membership::TRACE_CAP
     );
-    eprintln!("node membership: {}", incoming.into_inner().unwrap());
+    let incoming = incoming.into_inner().unwrap();
+    eprintln!("node membership: {incoming}");
     eprintln!("node membership: {}", judged.into_inner().unwrap());
     eprintln!("node membership: {}", coverage.judged);
+    let install_holds = install_holds.into_inner().unwrap();
+    eprintln!(
+        "{}",
+        raft::holds_of_a_sweep("node membership", &install_holds)
+    );
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
     }
     coverage.assert_complete();
+    // D-237: check 13 had the answers that the run delivered, and not the leaders' word alone.
+    assert!(incoming.answers > 0, "{incoming}");
 }
 
 /// The negative control on the node: a server that counts one merged majority while
@@ -11509,18 +11532,18 @@ fn compare_moves_raft_checks(
 ) -> Result<(), String> {
     let said =
         |checker: &ananke_raft::invariants::Checker| [checker.verdict(), checker.incoming_voters()];
-    let mut incremental = r#move::raft_checker();
+    let mut incremental = Judge::new(r#move::raft_checker());
     let mut fed = 0;
     for step in 1..=FOLD_PREFIXES {
         let stop = records.len() * step / FOLD_PREFIXES;
         while fed < stop {
             let next = (fed + FOLD_CHUNK).min(stop);
-            incremental.extend(ananke_sim::traced(&records[fed..next]));
+            incremental.extend(&records[fed..next]);
             fed = next;
         }
-        let mut whole = r#move::raft_checker();
-        whole.extend(ananke_sim::traced(&records[..stop]));
-        let (in_chunks, over_the_prefix) = (said(&incremental), said(&whole));
+        let mut whole = Judge::new(r#move::raft_checker());
+        whole.extend(&records[..stop]);
+        let (in_chunks, over_the_prefix) = (said(incremental.checker()), said(whole.checker()));
         if in_chunks != over_the_prefix {
             return Err(format!(
                 "seed {seed}: under {system}, over the first {stop} of {} records, the Raft \
@@ -11530,7 +11553,7 @@ fn compare_moves_raft_checks(
             ));
         }
     }
-    let found = said(&incremental);
+    let found = said(incremental.checker());
     if found == expected {
         return Ok(());
     }
@@ -11547,7 +11570,7 @@ fn named_without_the_strict_question(
     run: &HeldMove,
     words: &str,
 ) -> Result<(), String> {
-    let mut checker = r#move::raft_checker().learners_can_lose_their_logs();
+    let mut checker = r#move::raft_checker().with_deliveries();
     checker.extend(ananke_sim::traced(&run.records));
     match checker.incoming_voters() {
         Err(same) if same == words => Ok(()),
@@ -11596,6 +11619,8 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
         "return after removal: node 4 had a replica of range {FIRST_RANGE} at generation 2, and \
          its start neither holds it nor says that the node left the range then or since"
     );
+    // D-237: how long the nodes hold a core for an install.
+    let holds = std::sync::Mutex::new(Vec::new());
     let outcomes: Vec<Result<(Judged, IncomingJudged), String>> = sweep(seeds, |seed| {
         let folds = |run: &r#move::ReceiverRestart, system: &str, expected: &[(Fold, &str)]| {
             if seed >= compared {
@@ -11614,6 +11639,8 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
             Err(format!("seed {seed}: {system}: in violation: {tripped:?}"))
         };
         let run = r#move::restart_receiver(seed, RangeVariants::correct());
+        let of_the_run = raft::install_holds(&run.records);
+        tally(&holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
         let incoming = run.checked()?;
         folds(&run, "the correct node", &[])?;
         let judged = invariants::judged(&run.records);
@@ -11661,6 +11688,11 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
         "move, the receiver's restart: {seeds} seeds, RestartDropsRightHalves caught by check \
          23's fourth clause alone on every one; the correct node: {judged}"
     );
+    let holds = holds.into_inner().unwrap();
+    println!(
+        "{}",
+        raft::holds_of_a_sweep("move, the receiver's restart", &holds)
+    );
     println!("move, the receiver's restart: the correct node: {incoming}");
 }
 
@@ -11677,10 +11709,17 @@ type Holds = (
 /// 13 with node 4's log to judge, the hold's write answered while the stayer was down, and node
 /// 3's replica of X collected after it. How long the write took, how long after node 3 left X it
 /// collected it, what the nodes left and came back to, and what the checks had to judge, check
-/// 13 last. With `compare` the folds are compared too, and none is in violation.
-fn the_correct_move_holds(seed: u64, compare: bool) -> Result<Holds, String> {
+/// 13 last. With `compare` the folds are compared too, and none is in violation. `holds` gets the
+/// holds that the nodes took for an install.
+fn the_correct_move_holds(
+    seed: u64,
+    compare: bool,
+    holds: &std::sync::Mutex<Vec<(raft::InstallHold, u64)>>,
+) -> Result<Holds, String> {
     let system = "the correct move";
     let run = r#move::crash_stayer(seed, RangeVariants::correct());
+    let of_the_run = raft::install_holds(&run.records);
+    tally(holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
     asked_for(system, &run, &[&[1, 2, 4]])?;
     // D-216: the move took one voter on, whose log check 13 compared.
     let incoming = run.checked()?;
@@ -11889,10 +11928,12 @@ struct HeldArms {
 fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash() {
     let seeds = seeds();
     let compared = range_folds_compared();
+    // D-237: how long the nodes hold a core for an install.
+    let holds = std::sync::Mutex::new(Vec::new());
     let outcomes: Vec<Result<HeldArms, String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
         let (latency, collected, departed, returns, judged) =
-            the_correct_move_holds(seed, compare)?;
+            the_correct_move_holds(seed, compare, &holds)?;
         let removal_first = the_removal_first_move_is_caught(seed, compare)?;
         the_early_joint_move_is_caught(seed, compare)?;
         Ok(HeldArms {
@@ -11945,6 +11986,10 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         incoming += arm.judged.1;
     }
     println!("move (a): the correct move: {judged}");
+    println!(
+        "{}",
+        raft::holds_of_a_sweep("move (a)", &holds.into_inner().unwrap())
+    );
     println!("move (a): the correct move: {incoming}");
     println!(
         "move (a): RemoveBeforeCaughtUp: check 15 and an unanswered write on {seeds} seeds; both \
