@@ -95,13 +95,14 @@ use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
-use crate::round::{Cores, Unheld};
+use crate::round::{Cores, HeldFor, Unheld};
 use crate::snapshot::{self, Identity, Snapshots};
 use crate::summary::NodeSummary;
 use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord, ROOT_RANGE};
 use crate::variant::{NodeVariant, NodeVariants};
 
 mod merge;
+mod parked;
 
 /// One range as configuration fixes it at bootstrap (SHARD.md §2): a user range,
 /// whose bounds are user keys, or one of the two system ranges, whose bounds are
@@ -896,6 +897,25 @@ pub enum Local {
         /// Whether deletion completed, or the shared engine needs recovery.
         result: io::Result<bool>,
     },
+    /// The `Merge` at `at` in the log of `left` waits for the core of `right`: an input for `right`,
+    /// which waits behind its persist, its install and its removal as every other does.
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    MergeAsks {
+        /// The range whose core is asked for.
+        right: RangeId,
+        /// The range whose log has the entry.
+        left: RangeId,
+        /// The entry's index there.
+        at: Index,
+    },
+    /// The job of a `Merge` has ended, for which the core of `range` was held.
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    MergeFinished {
+        /// The range on the right.
+        range: RangeId,
+        /// Whether its replica here was taken in and is gone, or the shared engine needs recovery.
+        result: io::Result<bool>,
+    },
     /// One collector poll. A repeated poll for the same key can wait for
     /// the next interval while the core still owes this sender an answer.
     CollectionRead {
@@ -963,6 +983,14 @@ pub struct ServerHost<E: Environment> {
     /// ([`Replica::proposed`]). In memory only, as the record itself.
     // D-249
     left_records: Mutex<LeftRecords>,
+    /// What waits for the core of the range on the right, by the range on the left. The `raft` task
+    /// alone looks here.
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    parked: Mutex<BTreeMap<RangeId, parked::Parked>>,
+    /// What this node keeps of the ranges that it has left. One that has ended for good gets no
+    /// placeholder.
+    // D-NNN: one way to take a replica off a node.
+    marks: Marks,
     jobs: Queue<ApplyJob>,
     /// The answers the `raft` task owes clients, sent by the node's `answers` task.
     ///
@@ -1114,7 +1142,7 @@ impl<E: Environment> ServerHost<E> {
             server: self.id.0,
             range: range.get(),
         });
-        CoreWork::Hold
+        CoreWork::Hold(HeldFor::Removal)
     }
 
     /// What this node was asked for and does not do.
@@ -1733,7 +1761,7 @@ impl<E: Environment> ServerHost<E> {
                 range: range.get(),
             },
         );
-        CoreWork::Release
+        CoreWork::Release(HeldFor::Install)
     }
 
     /// The replica a placeholder's install created (SHARD.md §5, §8; Q22): the store
@@ -1866,7 +1894,10 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::CollectionRead { read, .. } => read.range,
             Local::Snapshot(answer) => answer.range(),
             Local::RemovalVerified(proof) => proof.candidate.descriptor.range,
-            Local::CollectionFinished { range, .. } | Local::RemovalAppended { range } => *range,
+            Local::CollectionFinished { range, .. }
+            | Local::MergeFinished { range, .. }
+            | Local::RemovalAppended { range } => *range,
+            Local::MergeAsks { right, .. } => *right,
         }
     }
 
@@ -1909,6 +1940,9 @@ impl<E: Environment> Host for ServerHost<E> {
     /// one to answer and is dropped, counted by the node, as before.
     // D-195: a node without the range answers a client.
     fn unheld_local(&self, local: Self::Local) {
+        if let Local::MergeAsks { left, at, .. } = &local {
+            return self.merge_without_core(*left, *at);
+        }
         if let Local::Request {
             range,
             from,
@@ -1984,6 +2018,13 @@ impl<E: Environment> Host for ServerHost<E> {
     // D-251: and it votes where its engine has never held the range.
     fn unheld(&self, unheld: Unheld) -> Answer {
         let (range, from) = (unheld.range, unheld.from);
+        // A range that has ended for good gets no placeholder, which would ask for a snapshot that
+        // this node may never install. Nobody waits for the answer: the leader that writes goes on
+        // without this node, and ends when it applies the merge itself.
+        // D-NNN: one way to take a replica off a node.
+        if self.marks.ended(range) {
+            return Answer::default();
+        }
         let mut outputs = Vec::new();
         let reseeded = self.on_a_reseed && !self.variants.contains(Variant::ReseededCountsAtOnce);
         // A range the node holds a descriptor or a store of is initialised here already
@@ -2149,7 +2190,9 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::RangeAdded { .. } => return None,
             Local::RemovalVerified(_)
             | Local::RemovalAppended { .. }
-            | Local::CollectionFinished { .. } => return None,
+            | Local::CollectionFinished { .. }
+            | Local::MergeAsks { .. }
+            | Local::MergeFinished { .. } => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
             // taken by `local_core` before this was reached.
@@ -2618,11 +2661,20 @@ impl<E: Environment> Host for ServerHost<E> {
             local,
             Local::Snapshot(SnapAnswer::Switched { .. } | SnapAnswer::Abandoned { .. })
                 | Local::CollectionFinished { .. }
+                | Local::MergeFinished { .. }
         )
     }
 
     fn local_core(&self, local: &Self::Local, core: &Raft) -> CoreWork {
-        if let Local::CollectionFinished { range, result } = local {
+        if let Local::MergeAsks { right, left, at } = local {
+            return self.hold_to_merge(*right, *left, *at);
+        }
+        let ended = match local {
+            Local::CollectionFinished { range, result } => Some((range, result, HeldFor::Removal)),
+            Local::MergeFinished { range, result } => Some((range, result, HeldFor::Merge)),
+            _ => None,
+        };
+        if let Some((range, result, reason)) = ended {
             let removed = match result {
                 Ok(removed) => *removed,
                 Err(error) => {
@@ -2636,6 +2688,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 if let Some(quiet) = &self.quiet {
                     lock(quiet).forget(*range);
                 }
+                self.drop_parked(*range);
                 return CoreWork::Remove;
             }
             // Untraced, the core would read as one that has run since it was held.
@@ -2644,7 +2697,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 server: self.id.0,
                 range: range.get(),
             });
-            return CoreWork::Release;
+            return CoreWork::Release(reason);
         }
         if let Local::RemovalAppended { range } = local {
             let descriptor = lock(&self.descriptors).get(range).cloned();
@@ -2707,7 +2760,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     server: self.id.0,
                     range: range.get(),
                 });
-                CoreWork::Hold
+                CoreWork::Hold(HeldFor::Install)
             }
             // The switch is durable: this is the replica it built.
             SnapAnswer::Switched {
@@ -2779,6 +2832,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 // applied again after the restate, were it not for D-126, which keeps its index
                 // (PROPOSED D-133, D-220).
                 self.switching.switched(*range);
+                self.installed_past(*range, at.last_index);
                 work
             }
             SnapAnswer::Abandoned { range, decided } => self.released(*range, *decided),
@@ -3185,7 +3239,7 @@ impl<E: Environment> Host for ServerHost<E> {
     }
 
     fn apply(&self, job: ApplyJob) {
-        self.jobs.push(job);
+        self.hand_over(job);
     }
 
     fn snapshot(&self, range: RangeId, action: SnapshotAction) {
@@ -3272,6 +3326,9 @@ struct ServerApplier<E: Environment> {
     /// variant a split's apply reads it on a user range that the re-seed made without one.
     // D-225
     configured: Arc<BTreeMap<RangeId, RangeDescriptor>>,
+    /// The ranges whose `Merge` failed here, each with the entry's index. Only this task looks here.
+    // D-NNN: the entry applies, but for its body.
+    failed_merges: Mutex<BTreeMap<RangeId, Index>>,
 }
 
 impl<E: Environment> ServerApplier<E> {
@@ -3517,6 +3574,7 @@ impl<E: Environment> ServerApplier<E> {
             .contains(RangeVariant::SplitIgnoresHeldRightHalf);
         let right_span = cut.clone()..parent.end.clone();
         let beside = if looks && right_id != range {
+            install::SwitchOrSplit::left_first(&parent.start, &right_span.start);
             let making = self
                 .switching
                 .enter_to_make(&self.env, right_id, right_span.clone());
@@ -4063,14 +4121,32 @@ impl<E: Environment> Applier for ServerApplier<E> {
     fn run(&self, job: ApplyJob) -> Boxed<'_, ()> {
         Box::pin(async move {
             let ApplyJob { range, work } = job;
+            let mut owed = match &work {
+                ApplyWork::Merge {
+                    right, held: true, ..
+                } => Some(parked::Owed::new(&self.local, *right)),
+                _ => None,
+            };
             let store = lock(&self.stores).get(&range).cloned();
             let (store, entries) = match (store, work) {
                 (_, ApplyWork::Collect(order)) => {
                     self.snaps.push(SnapJob::Collect(order));
                     return;
                 }
+                // D-NNN: a merge gets the core of R from the `raft` task.
+                (_, ApplyWork::AsksForRight { right, at }) => {
+                    let left = range;
+                    self.local.push(Local::MergeAsks { right, left, at });
+                    return;
+                }
                 (None, _) => return,
+                (Some(store), ApplyWork::Entries(_) | ApplyWork::Merge { .. })
+                    if self.stands_at_a_merge(range, &store) =>
+                {
+                    return;
+                }
                 (Some(store), ApplyWork::Entries(entries)) => (store, entries),
+                (Some(store), ApplyWork::Merge { entry, .. }) => (store, vec![entry]),
                 // A take and a follower's compaction record run **here**, between two
                 // applies, which is what makes the record exact and what makes D-036's
                 // consequence hold: one range's take stalls every range's applies on
@@ -4193,8 +4269,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     Some(Command::Split { key, right }) => Some((key.clone(), *right)),
                     _ => None,
                 };
-                // One of the four entries of a merge that change a range's state and nothing
-                // else (SHARD.md §6), for `change_state`.
+                // An entry of a merge (SHARD.md §6), for `change_state`.
                 // D-NNN
                 let state_entry = applied_command.and_then(merge::state_entry);
                 let registration = match applied_command {
@@ -4311,7 +4386,17 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             meta_effect = Some(effect);
                             outcome
                         }
+                        // Where a core is held for the entry, the `raft` task waits for the word
+                        // that ends the hold, and the error goes with it.
+                        // D-NNN
                         Err(error) => {
+                            if matches!(entry_of_merge, crate::merge::Entry::Merge(_)) {
+                                lock(&self.failed_merges).insert(range, entry.index);
+                            }
+                            if let Some(owed) = owed.take() {
+                                owed.failed(error);
+                                return;
+                            }
                             self.env.trace(TraceEvent::RaftServerFailed {
                                 server: self.id.0,
                                 reason: error.to_string(),
@@ -5774,6 +5859,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         cores.share_addresses(named, read_those_held);
     }
     let host = ServerHost {
+        marks: marks.clone(),
         env: env.clone(),
         id,
         sock: sock.clone(),
@@ -5783,6 +5869,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         local: local.clone(),
         stores: stores.clone(),
         left_records: Mutex::default(),
+        parked: Mutex::default(),
         replicas: replicas.clone(),
         jobs: Queue::new(),
         answers: Queue::new(),
@@ -5890,6 +5977,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let jobs = host.jobs.clone();
     env.spawn("apply", {
         let applier = ServerApplier {
+            failed_merges: Mutex::default(),
             env: env.clone(),
             id,
             id_block,
@@ -6624,6 +6712,7 @@ pub(crate) async fn split_tried<E: Environment>(
         .expect("a bind");
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
+        failed_merges: Mutex::default(),
         env: env.clone(),
         id: by.id,
         sock: Arc::new(sock),
@@ -6679,6 +6768,7 @@ pub(crate) async fn take_made<E: Environment>(
 ) {
     let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
     let applier = ServerApplier {
+        failed_merges: Mutex::default(),
         env,
         id: ServerId(1),
         sock,
@@ -6971,6 +7061,7 @@ mod tests {
                     .expect("a bind");
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
+                    failed_merges: Mutex::default(),
                     env: env.clone(),
                     id,
                     sock: Arc::new(sock),
@@ -7499,7 +7590,8 @@ mod tests {
             );
             restored.step(Input::Applied(store.applied()));
             assert_eq!((restored.commit(), restored.applied()), (0, 1));
-            assert!(matches!(host.local_core(&proof, &restored), CoreWork::Hold));
+            let work = host.local_core(&proof, &restored);
+            assert!(matches!(work, CoreWork::Hold(HeldFor::Removal)));
             assert_eq!(
                 host.jobs
                     .count(|job| matches!(job.work, ApplyWork::Collect(_))),
@@ -7560,6 +7652,7 @@ mod tests {
             .await
             .expect("a bind");
         ServerHost {
+            marks: Marks::default(),
             env: env.clone(),
             id: ServerId(1),
             sock: Arc::new(sock),
@@ -7569,6 +7662,7 @@ mod tests {
             local: Queue::new(),
             stores: Arc::new(Mutex::new([(R2, store)].into())),
             left_records: Mutex::default(),
+            parked: Mutex::default(),
             replicas: Arc::default(),
             jobs: Queue::new(),
             answers: Queue::new(),
@@ -8151,6 +8245,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A range that has ended for good gets no placeholder and no answer, whatever comes for it. One
+    /// that this node has only left gets both.
+    // D-NNN: one way to take a replica off a node.
+    #[test]
+    fn a_range_that_has_ended_for_good_gets_no_placeholder() {
+        crate::install::tests::on_a_node_with_a_disk(|env| async move {
+            for (excluded_at, made) in [(crate::collection::NEVER, false), (7, true)] {
+                let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                let left = crate::collection::Mark {
+                    excluded_at,
+                    term: 3,
+                    vote: None,
+                };
+                host.marks = Marks::as_left(&[(R9, left)]);
+                let append = Message::AppendEntries {
+                    term: 3,
+                    prev_index: 11,
+                    prev_term: 2,
+                    entries: Vec::new(),
+                    commit: 11,
+                    sent: 0,
+                    settled: false,
+                };
+                let asks = Message::PreVote {
+                    term: 4,
+                    last_index: 11,
+                    last_term: 3,
+                };
+                for message in [append, asks] {
+                    let answer = host.unheld(for_r9(&env, ServerId(2), message));
+                    let silent = answer.early.is_empty() && answer.persist.is_none();
+                    assert!(made || silent, "nothing is answered");
+                }
+                assert_eq!(lock(&host.placeholders).contains(&R9), made);
+            }
+        });
     }
 
     /// What a placeholder says of the loss. On a node whose engine a re-seed built its answer
@@ -9463,6 +9595,7 @@ mod tests {
             state: RangeState::Live,
         };
         let host = ServerHost {
+            marks: Marks::default(),
             env: env.clone(),
             id: ServerId(4),
             sock: Arc::new(sock),
@@ -9472,6 +9605,7 @@ mod tests {
             local: Queue::new(),
             stores: Arc::default(),
             left_records: Mutex::default(),
+            parked: Mutex::default(),
             replicas: Arc::default(),
             jobs: Queue::new(),
             answers: Queue::new(),
@@ -9687,6 +9821,7 @@ mod tests {
             state: RangeState::Live,
         };
         let host = ServerHost {
+            marks: Marks::default(),
             env: env.clone(),
             id: ServerId(1),
             sock: Arc::new(sock),
@@ -9696,6 +9831,7 @@ mod tests {
             local: Queue::new(),
             stores: Arc::default(),
             left_records: Mutex::default(),
+            parked: Mutex::default(),
             replicas: Arc::new(Mutex::new(
                 [(R2, Arc::new(Mutex::new(Replica::new())))].into(),
             )),
@@ -10194,6 +10330,7 @@ mod tests {
                     .expect("a bind");
                 let config = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
                 let applier = ServerApplier {
+                    failed_merges: Mutex::default(),
                     env: env.clone(),
                     id: ServerId(1),
                     sock: Arc::new(sock),
@@ -10554,6 +10691,7 @@ mod tests {
                     .await
                     .expect("a bind");
                 let applier = ServerApplier {
+                    failed_merges: Mutex::default(),
                     env: env.clone(),
                     id,
                     sock: Arc::new(sock),

@@ -52,7 +52,7 @@ use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::returned::{Asked, Returns, is_a_placeholders_rejection};
-use crate::round::{Act, Cores, Meters, Receipt, Round, Unheld};
+use crate::round::{Act, Cores, HeldFor, Meters, Receipt, Round, Unheld};
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// A future a host hands back, borrowing the host and awaited before the task takes
@@ -294,7 +294,8 @@ type Vote = (RangeId, BoxedPersist, Vec<Act>);
 pub enum CoreWork {
     /// A storage switch left the shared engine quiesced. Recovery must reopen it.
     Failed(io::Error),
-    /// A proved collection completed its durable switch. Retire this incarnation. The
+    /// The range's replica is off the disk and out of the node's tables: a collection's, once it is
+    /// proved, or a merge's, whose left neighbour took it in. Retire this incarnation. The
     /// inputs held across the switch are then inputs for a range not held
     /// ([`Host::unheld_local`]).
     Remove,
@@ -304,8 +305,10 @@ pub enum CoreWork {
     /// core's already queue, and nothing steps it until a [`Restore`](Self::Restore)
     /// arrives. A hold asked for while that range's persist is outstanding waits its
     /// turn behind it, like any other local input, so the install never switches under
-    /// a write that is still in flight.
-    Hold,
+    /// a write that is still in flight. A removal and a merge hold a range's core in the same way,
+    /// each with a reason of its own, and only its own end lets the core go.
+    // D-NNN: a hold has a reason.
+    Hold(HeldFor),
     /// The install switched: this is the replica it built, and it replaces the one that
     /// was there. The hold is released with it and the range's held work is stepped
     /// into the new core, in the order it arrived.
@@ -318,7 +321,11 @@ pub enum CoreWork {
     /// already there, because the two differ in what they leave behind: a restore
     /// replaces the replica and a release does not, and a release that quietly
     /// re-restored would hide an install that failed as one that worked.
-    Release,
+    ///
+    /// A removal that did not take place ends so too, and a merge that left the range alone. Each
+    /// names the hold that it ends, and a core that is held for anything else stays held.
+    // D-NNN: a hold has a reason.
+    Release(HeldFor),
 }
 
 /// What the node's `apply` task runs, one job at a time.
@@ -337,6 +344,29 @@ pub enum ApplyWork {
     Collect(crate::collection::Collection),
     /// Committed entries to apply in order.
     Entries(Vec<Entry>),
+    /// Apply the `Merge` that the host parked until R's core stood still (SHARD.md §6, step 3).
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    Merge {
+        /// The entry.
+        entry: Entry,
+        /// The range that it takes in, R.
+        right: RangeId,
+        /// Whether a core of R is held for this job. The job's end lets it go. `false` says that no
+        /// core is held, and not that the node has no R: an install into a placeholder can make one
+        /// between the answer and this job. The body takes nothing in then, whatever the tables say
+        /// of R.
+        held: bool,
+    },
+    /// Everything of the range before its `Merge` at `at` has applied, so the core of `right` is
+    /// asked for now. No sooner: a split of the range that stands before the entry may be what
+    /// makes `right` here, and the core stands still for the entry alone.
+    // D-NNN: a merge gets the core of R from the `raft` task.
+    AsksForRight {
+        /// The range that the entry takes in, R.
+        right: RangeId,
+        /// The entry's index.
+        at: Index,
+    },
     /// Take a checkpoint at the applied index, between two applies (RAFT.md §1).
     ///
     /// D-043's *re*take — a fresh checkpoint even at the recorded index, because the
@@ -712,12 +742,7 @@ impl<E: Environment, H: Host> Node<E, H> {
         // was still in flight would switch the store under that write. What ends a
         // hold is the one thing that must not be queued behind it.
         // PROPOSED(D-083): a live install holds one range and replaces its replica.
-        let held = self.cores.persisting(range)
-            || (self.cores.installing(range)
-                && !self
-                    .config
-                    .variants
-                    .contains(NodeVariant::StepWhileInstalling));
+        let held = self.cores.persisting(range) || self.cores.stands_still(range);
         if self
             .config
             .variants
@@ -767,10 +792,17 @@ impl<E: Environment, H: Host> Node<E, H> {
                 }
                 return Ok(());
             }
-            CoreWork::Restore(core) => return self.restore(range, Some(*core), persists).await,
-            CoreWork::Release => return self.restore(range, None, persists).await,
-            CoreWork::Hold => {
+            CoreWork::Restore(core) => {
+                let ends = HeldFor::Install;
+                return self.restore(range, Some(*core), ends, persists).await;
+            }
+            CoreWork::Release(ends) => return self.restore(range, None, ends, persists).await,
+            CoreWork::Hold(HeldFor::Install) => {
                 self.hold_for_install(range);
+                return Ok(());
+            }
+            CoreWork::Hold(reason) => {
+                self.cores.hold_for(range, reason);
                 return Ok(());
             }
             CoreWork::Step => {}
@@ -895,12 +927,14 @@ impl<E: Environment, H: Host> Node<E, H> {
 
     /// `range`'s live install switched: `core` is the replica it built. It takes the
     /// place of the one it replaced, the hold goes, and the work held while the install
-    /// ran is stepped into it ([`CoreWork::Restore`]).
+    /// ran is stepped into it ([`CoreWork::Restore`]). With no `core` the hold that `range` has for
+    /// `ends` ends, and the work is stepped into the core that was there ([`CoreWork::Release`]).
     // PROPOSED(D-083): the replica a switch builds replaces the one it replaced.
     async fn restore(
         &mut self,
         range: RangeId,
         core: Option<Raft>,
+        ends: HeldFor,
         persists: &mut Persists,
     ) -> io::Result<()> {
         let round = match core {
@@ -916,7 +950,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             // store holds the snapshot and the core goes on from the log it had — the
             // half of an install a server gets for free by reopening its store (D-066).
             // And the ordinary failure path, which replaces nothing on purpose.
-            _ => self.cores.release_install(&self.env, range),
+            _ => self.cores.release(&self.env, range, ends),
         };
         self.drive(round, None, persists).await?;
         // The range's *own* inputs were held beside its messages and are stepped in
@@ -925,10 +959,11 @@ impl<E: Environment, H: Host> Node<E, H> {
         // *held* one is never a restore — a restore is taken before the hold is
         // consulted — but the type system cannot see that.
         Box::pin(self.replay_held(range, persists)).await?;
-        if self
-            .config
-            .variants
-            .contains(NodeVariant::InstallHoldsEveryRange)
+        if ends == HeldFor::Install
+            && self
+                .config
+                .variants
+                .contains(NodeVariant::InstallHoldsEveryRange)
         {
             // The variant's hold is the node's, so its release is too: every other
             // range is let go here, which is what keeps the variant a cost and not a
@@ -1664,6 +1699,8 @@ mod tests {
     enum Work {
         Step,
         Hold,
+        /// What the server returns for a collection that it has asked for.
+        HoldToRemove,
         Restore,
         Abandon,
         /// What the server returns for a collection whose switch is durable.
@@ -1703,6 +1740,8 @@ mod tests {
                 ApplyWork::Entries(entries) => {
                     Job::Entries(entries.iter().map(|entry| entry.index).collect())
                 }
+                ApplyWork::Merge { entry, .. } => Job::Entries(vec![entry.index]),
+                ApplyWork::AsksForRight { .. } => Job::Entries(Vec::new()),
                 ApplyWork::Take => Job::Take,
                 ApplyWork::Record => Job::Record,
             }
@@ -1812,12 +1851,16 @@ mod tests {
                 Work::Step => CoreWork::Step,
                 Work::Hold => {
                     self.note(Note::Held(mine.range));
-                    CoreWork::Hold
+                    CoreWork::Hold(HeldFor::Install)
+                }
+                Work::HoldToRemove => {
+                    self.note(Note::Held(mine.range));
+                    CoreWork::Hold(HeldFor::Removal)
                 }
                 // PROPOSED(D-134): the server returns Release for SnapAnswer::Abandoned.
                 Work::Abandon => {
                     self.note(Note::Abandoned(mine.range));
-                    CoreWork::Release
+                    CoreWork::Release(HeldFor::Install)
                 }
                 Work::Remove => {
                     self.note(Note::Removed(mine.range));
@@ -3008,7 +3051,7 @@ mod tests {
         let delays: [(RangeId, Duration); 0] = [];
         let mine = |range, n, work| Mine { range, n, work };
         let locals = [
-            (Duration::from_millis(1), mine(R1, 0, Work::Hold)),
+            (Duration::from_millis(1), mine(R1, 0, Work::HoldToRemove)),
             (Duration::from_millis(2), mine(R1, 1, Work::Step)),
             (Duration::from_millis(3), mine(R1, 2, Work::Step)),
             (Duration::from_millis(4), mine(R2, 9, Work::Step)),

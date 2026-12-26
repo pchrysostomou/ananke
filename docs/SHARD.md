@@ -1184,7 +1184,18 @@ holds:
 R ends for good, so before the batch the node's mark of R (§5) is raised, durably, to a
 generation that refuses every state: *never* (D-211).
 
-The node stops R's core and traces, in this order, `RangeMerged`, `RangeRemoved { cause:
+The entry applies while the node's core of R stands still. The `raft` task holds that core
+before it hands the entry to the `apply` task. L's entries from `m` on wait until then. The
+question for the core goes out when all of L before `m` has applied, for a split among it can
+be what makes R here, and it goes through R's own queue, behind a persist, an install or a
+removal of R. L's entries wait no longer where the node has no R, where its R is collected first,
+or where an install of L reaches `m`. The `apply` task never waits for a core: it has L's
+hold then, and L's and R's installs could be queued behind that (D-NNN). Once the batch is
+durable, R leaves the node as a collected replica does, and only then its core goes. Where
+`m` has not applied, R's leader goes on and can still write to this node. The mark at *never*
+lets no message and no chunk of R make anything here again.
+
+The node traces, in this order, `RangeMerged`, `RangeRemoved { cause:
 merged }` for R and `RangeDescriptor` for L at `m`, then the entry's `RaftApply` (§8).
 
 **A replica that fails only its own node's check.** The coordinator's wait excludes it,
