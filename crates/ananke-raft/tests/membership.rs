@@ -83,6 +83,10 @@ struct Group {
     /// What the cores have asked of their snapshot tasks, oldest first. The harness
     /// has no such task: a test that needs one answers for it.
     asked: Vec<(ServerId, SnapshotAction)>,
+    /// The answers that were delivered: before which record of the trace, to whom, and what they
+    /// say to check 13. A core here steps with the delivery.
+    // D-237
+    answers: Vec<(usize, ServerId, invariants::Answer)>,
 }
 
 impl Group {
@@ -121,10 +125,17 @@ impl Group {
             ready: Vec::new(),
             now: 0,
             asked: Vec::new(),
+            answers: Vec::new(),
         }
     }
 
     fn step(&mut self, id: ServerId, input: Input) -> Vec<Output> {
+        if let Input::Message { from, message, .. } = &input {
+            let range = self.cores[&id].config().range;
+            let answer = invariants::Answer::of(range, from.0, message);
+            let at = self.events.len();
+            self.answers.extend(answer.map(|answer| (at, id, answer)));
+        }
         let outputs = self.cores.get_mut(&id).expect("a member").step(input);
         for output in &outputs {
             match output {
@@ -223,22 +234,43 @@ impl Group {
         })
     }
 
-    /// A checker that asks check 13, with both its questions.
+    /// A checker that asks check 13 by the answers that were delivered.
     fn checker(&self) -> invariants::Checker {
+        self.strict().with_deliveries()
+    }
+
+    /// A checker that asks check 13 with its strict question.
+    // D-237
+    fn strict(&self) -> invariants::Checker {
         let minimum = self.cores[&s(1)].config().election_ticks.0;
         invariants::Checker::for_membership(3, minimum)
     }
 
-    /// `checker` over the trace. The records that name no server are leader 1's.
+    /// `checker` over the trace, and over the answers where they were delivered. The records that
+    /// name no server are leader 1's.
     fn checked(&self, mut checker: invariants::Checker) -> invariants::Checker {
-        let traced = |event| invariants::Traced::new(Some(1), event);
-        checker.extend(self.events.iter().map(traced));
+        let mut answers = self.answers.iter().peekable();
+        for (at, event) in self.events.iter().enumerate() {
+            while let Some((_, to, answer)) = answers.next_if(|(before, ..)| *before <= at) {
+                checker.delivered(to.0, *answer);
+            }
+            checker.push(invariants::Traced::new(Some(1), event));
+        }
         checker
     }
 
     /// What check 13 says of the trace.
     fn check_13(&self) -> Result<(), String> {
         self.checked(self.checker()).incoming_voters()
+    }
+
+    /// The same by the leader's own word for what it has heard, with no answer given.
+    // D-237
+    fn by_its_word(&self) -> Result<(), String> {
+        let mut checker = self.checker();
+        let traced = |event| invariants::Traced::new(Some(1), event);
+        checker.extend(self.events.iter().map(traced));
+        checker.incoming_voters()
     }
 
     /// The catch-up rounds the trace shows ending for `learner`: each round's
@@ -1111,6 +1143,17 @@ fn adding(learners: &[u64], config: &RaftConfig) -> (Group, Index) {
     let mut members = vec![(1, voters), (2, voters), (3, voters)];
     members.extend(learners.iter().map(|id| (*id, &[][..])));
     let mut group = Group::with_config(&members, config);
+    // A node's start states which store it has.
+    let starts = learners.iter().map(|id| TraceEvent::RaftRecovered {
+        server: *id,
+        range: config.range,
+        term: 0,
+        applied: 0,
+        last_index: 0,
+        incarnation: 1,
+        state: RecoveredAs::Neither,
+    });
+    group.events.extend(starts);
     group.elect(s(1));
     group.settle();
     group.apply_committed(s(1));
@@ -1136,21 +1179,31 @@ fn names_4_once_it_is_filled(mut group: Group) {
     assert_eq!(group.check_13(), Ok(()));
 }
 
-/// Leader 1's joint entry names server 4, whose own log does not hold the target. The leader has
-/// not said that it heard another store. So only the strict question names the entry, and with it
-/// the verdict of all checks does.
+/// Leader 1's joint entry names server 4, whose own log does not hold the target. No answer that
+/// the leader had says so, and it went by all of them. So check 13 passes the entry, and the
+/// strict question alone names it.
 // D-216
+// D-237: by the answers that were delivered.
 fn the_strict_question_alone_names_4(group: &Group, target: Index) {
     assert!(group.takes_on(4));
     assert_eq!(group.cores[&s(4)].last_index(), 0, "4 holds nothing");
-    let without = group.checker().learners_can_lose_their_logs();
-    assert_eq!(group.checked(without).verdict(), Ok(()));
+    assert_eq!(group.checked(group.checker()).verdict(), Ok(()));
     let why = format!("when the learner's own log no longer held its round target {target}");
-    let verdict = group.checked(group.checker()).verdict();
+    let verdict = group.checked(group.strict()).verdict();
     assert!(
         verdict.as_ref().is_err_and(|said| said.ends_with(&why)),
         "{verdict:?}"
     );
+}
+
+/// What check 13 says of a joint entry of a leader that had the answer of a later store and did
+/// not go by it.
+// D-237
+fn had_the_answer(target: Index) -> String {
+    format!(
+        "though it had the learner's answer that the store which reached its round target {target} \
+         was gone"
+    )
 }
 
 /// Two servers join in one change. Server 4 ends its round, and then its store is lost. The
@@ -1160,8 +1213,10 @@ fn the_strict_question_alone_names_4(group: &Group, target: Index) {
 /// takes the round back.
 ///
 /// A leader that ignores the answer of another store names 4 as well, and it never says that it
-/// has heard one. The check names that entry by its strict question alone.
+/// has heard one. By its word alone the entry passes. The check names it by the answer that was
+/// delivered.
 // D-216
+// D-237: by the answers that were delivered.
 #[test]
 fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
     for leader in [
@@ -1193,7 +1248,10 @@ fn a_new_voter_whose_empty_store_its_leader_has_heard_fails_check_13() {
             continue;
         }
         if !says_so {
-            the_strict_question_alone_names_4(&group, target);
+            assert!(group.takes_on(4));
+            assert_eq!(group.by_its_word(), Ok(()));
+            let why = group.check_13().unwrap_err();
+            assert!(why.ends_with(&had_the_answer(target)), "{why}");
             continue;
         }
         assert!(group.takes_on(4));
@@ -1536,6 +1594,162 @@ fn a_new_voter_whose_loss_its_leader_has_not_heard_fails_the_strict_question_alo
     assert_eq!(group.resets(4), 1, "the leader has heard the second");
     assert_eq!(group.rounds(4), [(0, target, true)]);
     the_strict_question_alone_names_4(&group, target);
+}
+
+/// A random world: servers 4 and 5 join in one change of leader 1, over deliveries that `seed`
+/// draws, and 4 loses its store at a random step. The world is the same for every leader up to
+/// the first step in which two leaders differ.
+// #386
+fn world(seed: u64, leader: Variants) -> Group {
+    let state = std::cell::Cell::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let draw = |below: u64| {
+        let mut x = state.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        state.set(x);
+        (x >> 20) % below
+    };
+    let (mut group, _) = adding(&[4, 5], &config(leader));
+    let lose = draw(24);
+    let (of_4, of_5) = (30 + draw(70), 5 + draw(95));
+    for step in 0..60 {
+        if step == lose {
+            group.lose_store(s(4));
+        }
+        group.deliver_where(&|from, to, _| {
+            let one = |id| from == s(id) || to == s(id);
+            draw(100)
+                < if one(5) {
+                    of_5
+                } else if one(4) {
+                    of_4
+                } else {
+                    80
+                }
+        });
+        if step % 3 == 0 {
+            group.tick(s(1), 1);
+        }
+        if step % 5 == 0 && group.cores[&s(1)].role() == Role::Leader {
+            group.propose(s(1), "w");
+        }
+    }
+    group
+}
+
+/// How many worlds [`check_13_names_exactly_the_worlds_whose_leader_had_a_later_stores_answer`]
+/// draws for each leader.
+// #386: 20,000 in the run that D-237 names.
+const WORLDS: u64 = 2_000;
+
+/// How the worlds of one leader came out.
+// #386, D-237
+#[derive(Default)]
+struct Worlds {
+    /// The joint entry names 4 while 4's own log lacks the round's target, an answer of 4's
+    /// later store had reached the leader, and check 13 names the entry.
+    named: u64,
+    /// The same entry with no such answer: check 13 passes it, and the correct leader's run is
+    /// the same, record for record, up to and with it.
+    like_the_correct: u64,
+    /// The joint entry is right, since 4's own log holds the target. Check 13 passes it.
+    right: u64,
+    /// Those of `right` whose leader had an answer of the later store by then. That store took
+    /// the log through the target as well.
+    refilled: u64,
+    /// No joint entry came, and check 13 has nothing to name.
+    without: u64,
+    /// Anything else.
+    others: Vec<u64>,
+}
+
+/// In random worlds a joint entry takes on a server that has lost its store. Check 13 names the
+/// entry exactly where an answer of the later store had reached the leader and that store does not
+/// hold the target. Where no such answer had come, the correct leader's run is the same, record
+/// for record, up to and with that joint entry. So nothing there tells the two leaders apart, and
+/// the strict question, which names those worlds too, names the correct leader with them.
+///
+/// The harness asks for the answer itself, of the messages that it delivered, and not the check. A
+/// core here steps with the delivery, so the margin is nothing.
+///
+/// The correct leader is named in no world. The one from before D-231 is: there the late answer of
+/// the lost store ends the round behind an answer of the next one
+/// ([`a_new_voter_on_a_lost_stores_answer_behind_the_next_ones_fails_check_13`]).
+// #386, D-237
+#[test]
+fn check_13_names_exactly_the_worlds_whose_leader_had_a_later_stores_answer() {
+    let of = Variants::of;
+    let leaders = [
+        ("the correct leader", Variants::correct()),
+        ("before D-231", of(&[Variant::LostStoreEndsTheOpenRound])),
+        ("before D-212", of(&[Variant::ReseededCountsAtOnce])),
+        ("ignores a new store", of(&[Variant::IgnoreIncarnation])),
+        (
+            "ignores it, before D-212",
+            of(&[Variant::IgnoreIncarnation, Variant::ReseededCountsAtOnce]),
+        ),
+    ];
+    let mut came_out = leaders.map(|_| Worlds::default());
+    for seed in 0..WORLDS {
+        let correct = world(seed, Variants::correct());
+        for ((_, leader), worlds) in leaders.iter().zip(&mut came_out) {
+            let group = world(seed, *leader);
+            let named = group.check_13().is_err();
+            let joint = group.events.iter().position(|event| {
+                matches!(
+                    event,
+                    TraceEvent::RaftConfig {
+                        server: 1,
+                        joint: true,
+                        ..
+                    }
+                )
+            });
+            let Some(joint) = joint else {
+                worlds.without += 1;
+                worlds.others.extend(named.then_some(seed));
+                continue;
+            };
+            // Server 4 lost its store once, so the one that it has at the end is the later one.
+            let later = group.incarnation(s(4));
+            let heard = group.answers.iter().any(|(before, to, answer)| {
+                *before <= joint && (*to, answer.from, answer.incarnation) == (s(1), 4, later)
+            });
+            let lacks_the_target = group.checked(group.strict()).incoming_voters().is_err();
+            let same = || correct.events.get(..=joint) == Some(&group.events[..=joint]);
+            match (lacks_the_target, heard, named) {
+                (true, true, true) => worlds.named += 1,
+                (true, false, false) if same() => worlds.like_the_correct += 1,
+                (false, _, false) => {
+                    worlds.right += 1;
+                    worlds.refilled += u64::from(heard);
+                }
+                _ => worlds.others.push(seed),
+            }
+        }
+        assert_eq!(correct.check_13(), Ok(()), "world {seed}");
+        assert_eq!(correct.by_its_word(), Ok(()), "world {seed}");
+    }
+    for ((name, _), worlds) in leaders.iter().zip(&came_out) {
+        println!(
+            "{WORLDS} worlds, {name}: named {}; not named and the same as the correct leader's up \
+             to and with the joint entry {}; the joint entry is right {}, {} of them behind an \
+             answer of the later store; no joint entry {}; anything else {}",
+            worlds.named,
+            worlds.like_the_correct,
+            worlds.right,
+            worlds.refilled,
+            worlds.without,
+            worlds.others.len(),
+        );
+        assert_eq!(worlds.others, [0; 0], "{name}");
+    }
+    let [correct, open_round, _, ignores, both] = &came_out;
+    assert_eq!(correct.named, 0);
+    assert!(open_round.named > 0);
+    assert!(ignores.named > 0 && ignores.like_the_correct > 0);
+    assert!(both.named > 0 && both.like_the_correct > 0);
 }
 
 /// What server 4 answers leader 1 while it has no store, as a placeholder does or a refused

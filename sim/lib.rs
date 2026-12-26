@@ -30,6 +30,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use bytes::Bytes;
 
+pub mod answers;
 pub mod collection;
 pub mod cores;
 pub mod echo;
@@ -154,7 +155,7 @@ pub fn raft_as_found(variants: impl Into<Variants>) -> Variants {
 /// here. This is the one place: `sim/tests/node.rs` and `sim/tests/shard.rs` read it. A
 /// client's request for a range that the node holds no replica of has its own place, the test
 /// files' `as_found` (D-195).
-// D-212, D-217, D-220, D-225, D-226
+// D-212, D-217, D-220, D-225, D-226, D-238
 pub const NODE_AS_FOUND: &[NodeVariant] = &[
     // D-212
     NodeVariant::UnfinishedReseedOpened,
@@ -166,10 +167,12 @@ pub const NODE_AS_FOUND: &[NodeVariant] = &[
     NodeVariant::ReseedMakesUserRanges,
     // D-226
     NodeVariant::StreamOfNoTake,
+    // D-238
+    NodeVariant::StuckSlotIsKept,
 ];
 
 /// The node set of a pin's run as its seed was found: `node` with [`NODE_AS_FOUND`] on as well.
-// D-212, D-217, D-220, D-225, D-226
+// D-212, D-217, D-220, D-225, D-226, D-238
 #[must_use]
 pub fn node_as_found(node: NodeVariants) -> NodeVariants {
     NODE_AS_FOUND
@@ -196,12 +199,15 @@ pub const RANGES_AS_FOUND: &[RangeVariant] = &[
     RangeVariant::SplitIgnoresHeldRightHalf,
     // D-223
     RangeVariant::EntryLeavesOutAddresses,
+    // D-NNN
+    RangeVariant::ClientTakesAnyRefusal,
+    RangeVariant::SpanBeforeRecord,
 ];
 
 /// The range set of a run as its seed or its rate was found: `range` with [`RANGES_AS_FOUND`] on
 /// as well. The node set of such a run is [`node_as_found`], and the test files' own `as_found`
 /// (D-195).
-// D-209, D-210, D-211, D-214, D-223
+// D-209, D-210, D-211, D-214, D-223, D-NNN
 #[must_use]
 pub fn ranges_as_found(range: RangeVariants) -> RangeVariants {
     RANGES_AS_FOUND
