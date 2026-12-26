@@ -151,7 +151,9 @@ pub(super) async fn server_over(
         addrs: BTreeMap::new(),
         peer_lookup: None,
         quiet: None,
+        local: local.clone(),
         stores: applier.stores.clone(),
+        left_records: Mutex::default(),
         replicas: applier.replicas.clone(),
         jobs: Queue::new(),
         answers: Queue::new(),
@@ -1058,6 +1060,7 @@ pub(super) fn running(
         tick: Duration::from_secs(60),
         variants: host.node,
         cores: ananke_raft::core::Variants::correct(),
+        ranges: RangeVariants::correct(),
     };
     Node::new(env.clone(), task, cores, Outbox::new(), host)
 }
@@ -1364,6 +1367,99 @@ fn a_proof_that_its_replica_has_moved_on_from_holds_no_core() {
     }
 }
 
+/// Under `GcBeforeRemovalCommitted` a host asks for the deletion of its replica when the replica
+/// has made a configuration durable that leaves its node out, and not before the disk says so. The
+/// core is held, and what is to go is the replica as it stands, on no leader's answer. The correct
+/// host asks for nothing. Neither does the broken one where the configuration still names the node
+/// on one side, where the replica is a learner's, whose descriptor never named the node, or where
+/// the range is a system range, which nobody collects.
+// D-229
+#[test]
+fn a_host_collects_on_a_durable_append_under_the_variant_alone() {
+    let broken = RangeVariants::of(&[RangeVariant::GcBeforeRemovalCommitted]);
+    let member = described(1, &[1, 2, 3]);
+    let system = RangeDescriptor {
+        range: META_RANGE,
+        ..member.clone()
+    };
+    for (what, variants, held, voters, collects) in [
+        ("the removal", broken, &member, plain(&[2, 3]), true),
+        (
+            "the correct host",
+            RangeVariants::correct(),
+            &member,
+            plain(&[2, 3]),
+            false,
+        ),
+        (
+            "a joint entry",
+            broken,
+            &member,
+            joint(&[1, 2, 3], &[2, 3]),
+            false,
+        ),
+        (
+            "a learner",
+            broken,
+            &described(1, &[2, 3]),
+            plain(&[2, 3]),
+            false,
+        ),
+        ("a system range", broken, &system, plain(&[2, 3]), false),
+    ] {
+        let held = held.clone();
+        let ((), trace) = on_a_node(move |env| async move {
+            let local = Queue::new();
+            let (mut host, _) = server_one(&env, &held, &local).await;
+            host.range_variants = variants;
+            let persist = Persist {
+                term: 1,
+                vote: None,
+                truncate_from: None,
+                append: vec![Entry {
+                    term: 1,
+                    index: 1,
+                    payload: Payload::Config(voters.clone()),
+                }],
+                config: Some((1, voters)),
+                compact_to: None,
+                settled: false,
+            };
+            let mut writing = host.persist(held.range, persist);
+            let early = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(writing.as_mut().poll(cx).is_ready())
+            })
+            .await;
+            assert!(!early, "{what}: the disk takes time");
+            assert_eq!(
+                local.count(|_| true),
+                0,
+                "{what}: asked before it is durable"
+            );
+            writing.await.expect("the append is durable");
+            let asked = local.remove_first(|_| true);
+            assert_eq!(asked.is_some(), collects, "{what}");
+            let Some(asked) = asked else { return };
+
+            let core = Raft::new(ServerId(1), plain(&[1, 2, 3]), config(), 7);
+            assert!(matches!(host.local_core(&asked, &core), CoreWork::Hold));
+            let job = host.jobs.remove_first(|_| true).expect("a job");
+            let incarnation = lock(&host.stores)[&X].incarnation();
+            let order = Collection::Appended {
+                descriptor: held.clone(),
+                incarnation,
+            };
+            assert_eq!(order.out_at(), (0, 1), "no answer, and its own generation");
+            assert_eq!(job.work, ApplyWork::Collect(order));
+        });
+        let holds = trace.iter().filter(|record| {
+            matches!(record.event, TraceEvent::RangeCollectionHeld { server: 1, range }
+                if range == X.get())
+        });
+        assert_eq!(holds.count(), usize::from(collects), "{what}");
+    }
+}
+
 /// The host traces where it holds its replica's core to delete it, and where it lets the core
 /// go on with nothing deleted. A core that takes no tick owes no election, so the timer check
 /// reads both. A proof it does not act on, since the leader was heard after it, holds nothing.
@@ -1461,6 +1557,127 @@ fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_
     let (answers, told) = asked_through_a_collection(dropped);
     assert_eq!(answers, [probed]);
     assert_eq!(told, [(None, true)]);
+}
+
+/// **A replica's record of the writes that it proposed outlives it, and a later replica of the
+/// range has it back** (`ServerHost::left_records`; #327).
+///
+/// Server 1 leads X and proposes two puts to `k5`, numbers 1 and 2. The second is replaced in its
+/// log by the next leader's entry. Then the range drops server 1, which collects its replica, and
+/// takes it in again later, once X has been split at `k5`: an install makes the new replica.
+/// Copies of both puts come where the server has no replica of X, and to the new replica, whose
+/// span no longer has the key. Number 1 may have taken effect, so its copies meet silence. Number
+/// 2 is gone for good, and number 3 never came here: they are refused.
+///
+/// The pair is `SpanBeforeRecord`, the server before that. It refuses every copy, and the client
+/// takes the first refusal for the answer to a write that has taken effect.
+// D-NNN
+#[test]
+fn a_record_of_a_write_outlives_its_replica_and_comes_back_to_a_new_one() {
+    let before = RangeVariants::of(&[RangeVariant::SpanBeforeRecord]);
+    let cases: [(RangeVariants, &'static [u64]); 2] =
+        [(RangeVariants::correct(), &[2, 3]), (before, &[1, 2, 3])];
+    for (variants, refuses) in cases {
+        on_a_node(move |env| async move {
+            let held = described(1, &[1, 2, 3]);
+            let (mut host, _) = server_one(&env, &held, &Queue::new()).await;
+            host.range_variants = variants;
+            let copy = |seq| {
+                let put = Command::Put {
+                    key: Bytes::from_static(b"k5"),
+                    value: Bytes::from(format!("v{seq}")),
+                };
+                request(CLIENT, CLIENT, seq, put)
+            };
+            let mismatch = |seq, descriptors| {
+                let refusal = Reply::RangeMismatch { descriptors };
+                (at(CLIENT), answer(CLIENT, seq, refusal))
+            };
+
+            let mut core = leading(&[1, 2, 3]);
+            for (seq, index) in [(1, 2), (2, 3)] {
+                let proposal = host.local_input(copy(seq), &core).expect("it is proposed");
+                core.step(proposal);
+                host.local_stepped(X, &core, env.decision());
+                assert_eq!((core.last_index(), core.term_at(index)), (index, Some(1)));
+                assert!(host.local_input(copy(seq), &core).is_none(), "a copy");
+            }
+            acknowledged(&mut core, 2, 2, 1);
+            assert_eq!(
+                core.commit(),
+                2,
+                "number 1 is committed, and number 2 is not"
+            );
+            core.step(Input::Message {
+                from: ServerId(2),
+                message: Message::AppendEntries {
+                    term: 2,
+                    prev_index: 2,
+                    prev_term: 1,
+                    entries: vec![Entry {
+                        term: 2,
+                        index: 3,
+                        payload: Payload::Noop,
+                    }],
+                    commit: 2,
+                    sent: 2,
+                    settled: false,
+                },
+                now: 2,
+            });
+            assert_eq!(core.term_at(3), Some(2), "the next leader's entry");
+            assert!(queued(&host).is_empty(), "nothing is answered yet");
+
+            // The collection's switch has taken the store and the descriptor away.
+            let store = lock(&host.stores).remove(&X).expect("X's store");
+            lock(&host.descriptors).remove(&X);
+            let gone = Local::CollectionFinished {
+                range: X,
+                result: Ok(true),
+            };
+            assert!(matches!(host.local_core(&gone, &core), CoreWork::Remove));
+            assert!(host.replica(X).is_none());
+            for seq in 1..=3 {
+                host.unheld_local(copy(seq));
+            }
+            let nothing_here: Vec<_> = refuses
+                .iter()
+                .map(|&seq| mismatch(seq, Vec::new()))
+                .collect();
+            assert_eq!(queued(&host), nothing_here, "{variants}: with no replica");
+
+            // The store as the snapshot task opened it, on what the switch wrote.
+            let narrowed = RangeDescriptor {
+                end: user_key(b"k5"),
+                ..described(5, &[1, 2, 3])
+            };
+            store.restate_after_install(2, None, 31, 30, 30);
+            lock(&host.stores).insert(X, store);
+            lock(&host.placeholders).insert(X);
+            let switched = Local::Snapshot(SnapAnswer::Switched {
+                range: X,
+                at: Identity {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                    take: 0,
+                },
+                config: Box::new(plain(&[1, 2, 3])),
+                descriptor: Some(Box::new(narrowed.clone())),
+                before: None,
+                decided: env.decision(),
+            });
+            let (core, _) = host.local_insert(&switched).expect("the install creates X");
+            for seq in 1..=3 {
+                assert!(host.local_input(copy(seq), &core).is_none());
+            }
+            let out_of_span: Vec<_> = refuses
+                .iter()
+                .map(|&seq| mismatch(seq, vec![narrowed.encode()]))
+                .collect();
+            assert_eq!(queued(&host), out_of_span, "{variants}: at the new replica");
+        });
+    }
 }
 
 /// The `snapshot` task of server 1, which shares the tables of `host` and its one range.
@@ -1714,7 +1931,7 @@ fn a_start_empties_the_checkpoint_that_a_cut_collection_left() {
             applier.run(ApplyJob { range: X, work }).await;
         }
         let proof = silent(&env, &mut host);
-        host.snaps.push(SnapJob::Collect(proof));
+        host.snaps.push(SnapJob::Collect(Collection::Proven(proof)));
         snapshot_task(&env, &host, &local).run().await;
     });
     let removed = |record: &TraceRecord| matches!(record.event, TraceEvent::RangeRemoved { .. });
