@@ -19,9 +19,13 @@
 //! that was told "done" has its write in the range. A state with a harm is not followed further.
 //!
 //! **What bounds it.** The [`Budget`]: three sends, two elections, a log of four entries, and at
-//! most one each of a compaction, a range given up and a restart. Not in it: time, a merge, a
-//! second split, and a record trimmed for its size.
+//! most one each of a compaction, a range given up and a restart. The tests take these troubles in
+//! turn. Searches with a larger limit have run two elections, a compaction and a range given up
+//! together (18,959,811 states), three elections (9,011,835), four sends with two elections
+//! (2,489,860), and another client's write with two (28,919,634), with the same verdict. Not in it:
+//! time, a merge, a second split, and a record trimmed for its size.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
@@ -42,8 +46,10 @@ const SPLIT: u8 = 3;
 /// The rules that a run has. Without one, the code before D-NNN decides in its place.
 #[derive(Clone, Copy, Debug)]
 struct Rules {
-    /// The server's: the record before the span, and kept when the range is given up.
+    /// The server's: the record before the span.
     record: bool,
+    /// The server's: the record outlives the replica, when the node gives the range up.
+    kept: bool,
     /// The client's: a refusal from the last target alone.
     attributed: bool,
     /// The client's: no new number while a send to another server is open.
@@ -55,6 +61,7 @@ struct Rules {
 
 const ALL: Rules = Rules {
     record: true,
+    kept: true,
     attributed: true,
     closed: true,
     old_number: false,
@@ -247,8 +254,10 @@ impl fmt::Display for Step {
 enum Harm {
     /// The write took effect under two numbers: what #327 is about.
     TwoNumbers,
-    /// It took effect twice under one number: a second server had no record of it (#21).
+    /// It took effect twice under one number in one range: a second server had no record of it (#21).
     OneNumber,
+    /// It took effect in both halves under one number: the right half has no record of the left.
+    BothHalves,
     /// The client was told that it is done, and it is nowhere.
     NotThere,
 }
@@ -324,6 +333,7 @@ impl State {
             [first, rest @ ..] if rest.iter().any(|number| number != first) => {
                 Some(Harm::TwoNumbers)
             }
+            _ if self.applied_right.contains(&10) => Some(Harm::BothHalves),
             _ => Some(Harm::OneNumber),
         }
     }
@@ -408,7 +418,7 @@ impl State {
         }
         let node = self.nodes[n];
         if node.gone {
-            if rules.record && node.record.is_some() {
+            if rules.kept && node.record.is_some() {
                 return None;
             }
             self.says(slot, at, Says::Unheld);
@@ -455,7 +465,9 @@ impl State {
             self.client = Client::Done;
             return Some(());
         }
-        if self.client != Client::Waits || next == from {
+        // A server that does not lead names another one, and one without the range is not asked
+        // again. The right half can be led by the server that refused.
+        if self.client != Client::Waits || (from_target && next == from && says != Says::Span) {
             return None;
         }
         match says {
@@ -598,8 +610,13 @@ impl State {
             }
         }
         state.commit();
-        state.forget();
-        (state != *self).then_some(state)
+        Some(state)
+    }
+
+    /// Whether the client has ended the write under its first number, so that it sends no second
+    /// one. What can still come is a second effect of the first number.
+    fn over(&self) -> bool {
+        self.client != Client::Waits && self.slot() == 0
     }
 
     fn steps(&self) -> Vec<Step> {
@@ -638,78 +655,201 @@ impl State {
     }
 }
 
+/// An order of events: the client's first send, and then each step with the state before it.
+type Order = Vec<(State, Step)>;
+
 /// What a run of the model found: how many states it saw, and for each harm the shortest order of
 /// events that leads to it.
 struct Found {
     states: usize,
-    harms: HashMap<Harm, (Vec<String>, bool)>,
+    harms: HashMap<Harm, Order>,
 }
 
 impl Found {
     fn show(&self, what: &str) {
         println!("{what}: {} states", self.states);
-        for (harm, (steps, _)) in &self.harms {
-            println!("  {harm:?}, in {} events:", steps.len());
-            for (n, step) in steps.iter().enumerate() {
-                println!("    {}. {step}", n + 1);
+        for (harm, order) in &self.harms {
+            println!("  {harm:?}, in {} events:", order.len() + 1);
+            let first = usize::from(order[0].0.target);
+            println!("    1. the client sends W(0) to {}", ["A", "B", "C"][first]);
+            for (n, (_, step)) in order.iter().enumerate() {
+                println!("    {}. {step}", n + 2);
             }
         }
+    }
+
+    fn finds(&self, harm: Harm) -> bool {
+        self.harms.contains_key(&harm)
+    }
+
+    /// How many events the shortest order of `harm` has.
+    fn events(&self, harm: Harm) -> Option<usize> {
+        self.harms.get(&harm).map(Vec::len)
     }
 }
 
-/// Every state that `rules` and `left` allow, breadth first. With `seen`, only a harm that another
-/// client's write makes visible is one.
-fn explore(rules: Rules, left: Budget, seen: bool) -> Found {
-    let mut known: HashMap<State, u32> = HashMap::new();
-    let mut states: Vec<(State, u32, Option<Step>)> = Vec::new();
-    let mut queue = VecDeque::new();
-    for first in 0..NODES as u8 {
-        let state = State::start(first, left);
-        known.insert(state, states.len() as u32);
-        queue.push_back(states.len() as u32);
-        states.push((state, u32::MAX, None));
-    }
-    let mut harms = HashMap::new();
-    while let Some(at) = queue.pop_front() {
-        let state = states[at as usize].0;
-        if let Some(harm) = state.harm() {
-            if !seen || state.seen() || harm == Harm::NotThere {
-                harms.entry(harm).or_insert_with(|| {
-                    let (mut steps, mut at) = (Vec::new(), at);
-                    while let (_, before, Some(step)) = states[at as usize] {
-                        steps.push(step.to_string());
-                        at = before;
-                    }
-                    let first = states[at as usize].0.target;
-                    steps.push(format!(
-                        "the client sends W(0) to {}",
-                        ["A", "B", "C"][usize::from(first)]
-                    ));
-                    steps.reverse();
-                    (steps, state.seen())
-                });
-            }
-            continue;
-        }
-        for step in state.steps() {
-            if let Some(next) = state.after(rules, step)
-                && !known.contains_key(&next)
-            {
-                assert!(
-                    states.len() < MOST,
-                    "more than {MOST} states under {rules:?}, {left:?}"
-                );
-                known.insert(next, states.len() as u32);
-                queue.push_back(states.len() as u32);
-                states.push((next, at, Some(step)));
-            }
-        }
-    }
-    Found {
-        states: states.len(),
-        harms,
+/// Which hole an order goes through: what is true of the server whose refusal for its span sends
+/// the client on to a second number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hole {
+    /// It had proposed the write itself (rule 1).
+    Proposer,
+    /// It had not, and the client's last send went to another server (rule 2).
+    NotTheTarget,
+    /// It had not, the last send went to it, and an earlier one went elsewhere (rule 3).
+    OpenSend,
+}
+
+fn hole(order: &Order) -> Hole {
+    let (before, from) = order
+        .iter()
+        .rev()
+        .find_map(|(before, step)| match step {
+            Step::Answer {
+                number: 0,
+                from,
+                says: Says::Span,
+                ..
+            } => Some((before, *from)),
+            _ => None,
+        })
+        .expect("a refusal sends the client on");
+    if before.nodes[usize::from(from)].record.is_some() {
+        Hole::Proposer
+    } else if from != before.target {
+        Hole::NotTheTarget
+    } else {
+        Hole::OpenSend
     }
 }
+
+/// One search: every state that `rules` and `left` allow, breadth first.
+#[derive(Clone, Copy, Debug)]
+struct Search {
+    rules: Rules,
+    left: Budget,
+    /// The servers that the write may be sent to first. `A` leads.
+    first: &'static [u8],
+    /// Only a harm that another client's write makes visible is one.
+    seen: bool,
+    /// Ends when it has found this harm, for a test that asks only whether there is one.
+    until: Option<Harm>,
+    /// Follows a client that has ended the write under its first number ([`State::over`]).
+    past_the_end: bool,
+    /// Drops what no later step reads ([`State::forget`]).
+    forgets: bool,
+}
+
+impl Search {
+    fn of(rules: Rules, left: Budget) -> Self {
+        Search {
+            rules,
+            left,
+            first: &[0, 1, 2],
+            seen: false,
+            until: None,
+            past_the_end: false,
+            forgets: true,
+        }
+    }
+
+    fn run(self, what: &str) -> Found {
+        let mut known: HashMap<State, u32> = HashMap::new();
+        let mut states: Vec<(State, u32, Option<Step>)> = Vec::new();
+        let mut queue = VecDeque::new();
+        for first in self.first {
+            let state = State::start(*first, self.left);
+            known.insert(state, states.len() as u32);
+            queue.push_back(states.len() as u32);
+            states.push((state, u32::MAX, None));
+        }
+        let mut harms = HashMap::new();
+        while let Some(at) = queue.pop_front() {
+            let state = states[at as usize].0;
+            if let Some(harm) = state.harm() {
+                if !self.seen || state.seen() || harm == Harm::NotThere {
+                    harms.entry(harm).or_insert_with(|| order(&states, at));
+                    if self.until == Some(harm) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if state.over() && !self.past_the_end {
+                continue;
+            }
+            for step in state.steps() {
+                let Some(mut next) = state.after(self.rules, step) else {
+                    continue;
+                };
+                if self.forgets {
+                    next.forget();
+                }
+                if let Entry::Vacant(place) = known.entry(next) {
+                    assert!(states.len() < MOST, "more than {MOST} states: {self:?}");
+                    place.insert(states.len() as u32);
+                    queue.push_back(states.len() as u32);
+                    states.push((next, at, Some(step)));
+                }
+            }
+        }
+        let found = Found {
+            states: states.len(),
+            harms,
+        };
+        found.show(what);
+        found
+    }
+}
+
+/// The events that lead to the state `at`.
+fn order(states: &[(State, u32, Option<Step>)], mut at: u32) -> Order {
+    let mut steps = Vec::new();
+    while let (_, before, Some(step)) = states[at as usize] {
+        steps.push((states[before as usize].0, step));
+        at = before;
+    }
+    steps.reverse();
+    steps
+}
+
+/// Two changes of leader, and nothing else that goes wrong.
+const ELECTIONS: Budget = Budget {
+    compactions: 0,
+    given_up: 0,
+    ..QUIET
+};
+
+/// One change of leader, a compaction and a range given up.
+const TROUBLES: Budget = Budget {
+    elections: 1,
+    ..QUIET
+};
+
+/// One change of leader alone.
+const SMALL: Budget = Budget {
+    elections: 1,
+    ..ELECTIONS
+};
+
+/// Without the server's rule, the client's second and its third.
+const NO_RECORD: Rules = Rules {
+    record: false,
+    ..ALL
+};
+const ANY_SERVER: Rules = Rules {
+    attributed: false,
+    ..ALL
+};
+const OPEN_SENDS: Rules = Rules {
+    closed: false,
+    ..ALL
+};
+/// The client before D-NNN: without its two rules.
+const OLD_CLIENT: Rules = Rules {
+    attributed: false,
+    ..OPEN_SENDS
+};
 
 /// With the three rules a write never takes effect under two numbers, and a client that is told
 /// "done" has its write, in every order of events without a restart. What is left is a second effect
@@ -717,132 +857,93 @@ fn explore(rules: Rules, left: Budget, seen: bool) -> Found {
 /// it by a late answer (#21). It needs no split.
 #[test]
 fn no_order_of_events_writes_twice_under_two_numbers() {
-    // Two elections alone, and then one with a compaction and a range given up.
-    let elections = Budget {
-        compactions: 0,
-        given_up: 0,
-        ..QUIET
-    };
-    let found = explore(ALL, elections, false);
-    found.show("all three rules, two elections");
-    assert!(
-        !found.harms.contains_key(&Harm::TwoNumbers) && !found.harms.contains_key(&Harm::NotThere),
-        "with two elections"
-    );
-    let once = Budget {
-        elections: 1,
-        ..QUIET
-    };
-    let found = explore(ALL, once, false);
-    found.show("all three rules, a compaction and a range given up");
-    assert!(
-        !found.harms.contains_key(&Harm::TwoNumbers),
-        "a write took effect under two numbers"
-    );
-    assert!(
-        !found.harms.contains_key(&Harm::NotThere),
-        "a write that is done is nowhere"
-    );
-    let (steps, _) = &found.harms[&Harm::OneNumber];
-    assert!(
-        !steps.iter().any(|step| step.contains("split")),
-        "the shortest order that writes twice under one number has no split: {steps:?}"
-    );
-}
-
-/// Each rule closes a hole of its own. Without it the write takes effect under two numbers, though
-/// the other two rules hold.
-#[test]
-fn each_rule_closes_a_hole_of_its_own() {
-    let small = Budget {
-        elections: 1,
-        compactions: 0,
-        given_up: 0,
-        ..QUIET
-    };
-    for (what, rules) in [
+    for (what, left) in [
+        ("all rules, two elections", ELECTIONS),
         (
-            "without the record before the span",
-            Rules {
-                record: false,
-                ..ALL
-            },
-        ),
-        (
-            "without the last target alone",
-            Rules {
-                attributed: false,
-                ..ALL
-            },
-        ),
-        (
-            "without the open sends",
-            Rules {
-                closed: false,
-                ..ALL
-            },
+            "all rules, an election, a compaction and a range given up",
+            TROUBLES,
         ),
     ] {
-        let found = explore(rules, small, false);
-        found.show(what);
+        let found = Search::of(ALL, left).run(what);
+        assert!(!found.finds(Harm::TwoNumbers), "{what}: two numbers");
+        assert!(!found.finds(Harm::NotThere), "{what}: done, and nowhere");
         assert!(
-            found.harms.contains_key(&Harm::TwoNumbers),
-            "{what} the model finds no harm"
-        );
-        assert!(
-            !found.harms.contains_key(&Harm::NotThere),
-            "{what}: a done write is nowhere"
+            !found.harms[&Harm::OneNumber]
+                .iter()
+                .any(|(_, step)| matches!(step, Step::Split(_))),
+            "{what}: the shortest order that writes twice under one number has a split"
         );
     }
 }
 
+/// Without the first rule, or without the third, the write takes effect under two numbers though
+/// the others hold, and the order goes through the hole that the rule closes.
+///
+/// Without the second alone it does not. A refusal from a server that the last send did not go to
+/// says that an earlier send went there, so the third rule ends the write as unknown. The second
+/// spares the client that end: the server that has the last send can still do the write, or name
+/// another one. Without both, the shortest order goes through the second rule's hole.
+#[test]
+fn each_rule_closes_a_hole_of_its_own() {
+    for (what, rules, through) in [
+        (
+            "without the record before the span",
+            NO_RECORD,
+            Hole::Proposer,
+        ),
+        ("without the open sends", OPEN_SENDS, Hole::OpenSend),
+        (
+            "without the last target and the open sends",
+            OLD_CLIENT,
+            Hole::NotTheTarget,
+        ),
+    ] {
+        let found = Search::of(rules, SMALL).run(what);
+        let order = found.harms.get(&Harm::TwoNumbers);
+        assert_eq!(order.map(hole), Some(through), "{what}");
+        assert!(!found.finds(Harm::NotThere), "{what}: done, and nowhere");
+    }
+    let found = Search::of(ANY_SERVER, SMALL).run("without the last target alone");
+    assert!(!found.finds(Harm::TwoNumbers), "the third rule covers it");
+}
+
 /// The record has to outlive the replica, too. Without it a node that gave the range up answers a
-/// copy of a write that it proposed as a node that never had the range, and sends the client on.
+/// copy of a write that it proposed as a node that never had the range, and the client goes on to
+/// another server under the number that it has. The write is sent to the proposer first, so nothing
+/// else can lead to a second effect.
 #[test]
 fn a_node_that_gave_the_range_up_still_knows_what_it_proposed() {
     let left = Budget {
-        elections: 1,
         compactions: 0,
-        ..QUIET
+        ..TROUBLES
     };
-    let gave_up = |found: &Found| {
-        found
-            .harms
-            .get(&Harm::OneNumber)
-            .map(|(steps, _)| steps.join("; "))
-            .unwrap_or_default()
+    let from_the_leader = |rules| Search {
+        first: &[0],
+        past_the_end: true,
+        ..Search::of(rules, left)
     };
-    // With the record kept, the shortest order of one number has no part for the node that left.
-    let kept = explore(ALL, left, false);
+    let kept = from_the_leader(ALL).run("sent to the leader, all rules");
+    assert!(kept.harms.is_empty(), "with the record kept");
+    let lost = from_the_leader(Rules { kept: false, ..ALL })
+        .run("sent to the leader, the record gone with the replica");
     assert!(
-        !gave_up(&kept).contains("gives the range up"),
-        "{}",
-        gave_up(&kept)
+        lost.harms[&Harm::OneNumber]
+            .iter()
+            .any(|(_, step)| matches!(step, Step::GiveUp(0))),
+        "the order has a part for the node that left"
     );
-    assert!(!kept.harms.contains_key(&Harm::TwoNumbers));
 }
 
 /// The other way with an open send, to go on at the right half under the old number, writes twice as
 /// well: that range has no record of what the left half did. So the write ends as unknown.
 #[test]
 fn the_old_number_at_the_right_half_writes_twice() {
-    let small = Budget {
-        compactions: 0,
-        given_up: 0,
-        ..QUIET
+    let rules = Rules {
+        old_number: true,
+        ..OPEN_SENDS
     };
-    let found = explore(
-        Rules {
-            closed: false,
-            old_number: true,
-            ..ALL
-        },
-        small,
-        false,
-    );
-    found.show("the old number at the right half");
-    let (steps, _) = &found.harms[&Harm::OneNumber];
-    println!("  its shortest order: {}", steps.join("; "));
+    let found = Search::of(rules, SMALL).run("the old number at the right half");
+    assert!(found.finds(Harm::BothHalves));
 }
 
 /// What stays open: a restart loses the record, and with it what the first rule stands on. The
@@ -851,60 +952,64 @@ fn the_old_number_at_the_right_half_writes_twice() {
 fn a_restart_loses_the_record_and_leaves_one_order_open() {
     let left = Budget {
         restarts: 1,
-        elections: 1,
-        compactions: 0,
-        given_up: 0,
-        ..QUIET
+        ..SMALL
     };
-    let found = explore(ALL, left, false);
-    found.show("all three rules and a restart");
-    let (steps, _) = &found.harms[&Harm::TwoNumbers];
+    let found = Search::of(ALL, left).run("all rules and a restart");
     assert!(
-        steps.iter().any(|step| step.contains("restarts")),
-        "{steps:?}"
+        found.harms[&Harm::TwoNumbers]
+            .iter()
+            .any(|(_, step)| matches!(step, Step::Restart(_))),
+        "the order has a restart"
     );
-    assert!(!found.harms.contains_key(&Harm::NotThere));
+    assert!(!found.finds(Harm::NotThere));
 }
 
 /// Another client's write can stand between the two effects, so a reader sees the first one come
 /// back: the harm is not only a count.
 #[test]
 fn another_clients_write_can_stand_between_the_two_effects() {
-    let left = Budget {
-        elections: 1,
-        compactions: 0,
-        given_up: 0,
-        others: 1,
-        ..QUIET
-    };
+    let left = Budget { others: 1, ..SMALL };
     for (what, rules) in [
+        ("seen, without the record before the span", NO_RECORD),
+        ("seen, without the open sends", OPEN_SENDS),
         (
-            "seen, without the record",
-            Rules {
-                record: false,
-                ..ALL
-            },
-        ),
-        (
-            "seen, without the last target alone",
-            Rules {
-                attributed: false,
-                ..ALL
-            },
-        ),
-        (
-            "seen, without the open sends",
-            Rules {
-                closed: false,
-                ..ALL
-            },
+            "seen, without the last target and the open sends",
+            OLD_CLIENT,
         ),
     ] {
-        let found = explore(rules, left, true);
-        found.show(what);
+        let search = Search {
+            seen: true,
+            until: Some(Harm::TwoNumbers),
+            ..Search::of(rules, left)
+        };
+        let found = search.run(what);
         assert!(
-            found.harms.contains_key(&Harm::TwoNumbers),
+            found.finds(Harm::TwoNumbers),
             "{what}: nobody can see the harm"
         );
+    }
+}
+
+/// The search makes two savings: it drops what no later step reads, and it does not follow a client
+/// that has ended the write under its first number. Neither changes a verdict or a shortest order.
+#[test]
+fn the_two_savings_change_no_verdict() {
+    for (what, rules) in [
+        ("all rules", ALL),
+        ("without the record before the span", NO_RECORD),
+        ("without the open sends", OPEN_SENDS),
+        ("without the last target and the open sends", OLD_CLIENT),
+    ] {
+        let short = Search::of(rules, SMALL);
+        let whole = Search {
+            past_the_end: true,
+            forgets: false,
+            ..short
+        };
+        let (short, whole) = (short.run(what), whole.run(what));
+        for harm in [Harm::TwoNumbers, Harm::OneNumber, Harm::NotThere] {
+            assert_eq!(short.events(harm), whole.events(harm), "{what}, {harm:?}");
+        }
+        assert!(short.states < whole.states);
     }
 }
