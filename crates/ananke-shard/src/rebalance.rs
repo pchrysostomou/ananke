@@ -217,6 +217,10 @@ pub struct Settings {
     /// Whether leaders are evened out. `false` is SHARD.md §10's `RebalancerIgnoresLeaders`, a
     /// broken policy: it evens out replicas only, and leaders stay where splits put them.
     pub leaders: bool,
+    /// Whether what is in flight counts, against `moves` and against `per_node`. `false` is
+    /// `RebalancerIgnoresTheCap`, a broken policy: every step fills every slot.
+    // PROPOSED(D-NNN)
+    pub counts: bool,
 }
 
 impl Default for Settings {
@@ -226,6 +230,7 @@ impl Default for Settings {
             per_node: 2,
             transfers: 1,
             leaders: true,
+            counts: true,
         }
     }
 }
@@ -310,8 +315,10 @@ impl<'a> Plan<'a> {
                 Some(Pending::Change) => None,
                 _ => continue,
             };
-            in_flight += 1;
-            take_part(&mut busy, range.leader, to);
+            if settings.counts {
+                in_flight += 1;
+                take_part(&mut busy, range.leader, to);
+            }
         }
         Self {
             view,

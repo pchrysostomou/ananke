@@ -205,6 +205,15 @@ impl Grown {
         self.moves().iter().filter(|moved| gave_up(moved)).count()
     }
 
+    /// The cap on moves, read off the trace (Q31).
+    ///
+    /// # Errors
+    ///
+    /// The first time that more were under way.
+    pub fn capped(&self) -> Result<(), String> {
+        capped(&self.records, AT_ONCE)
+    }
+
     /// Every check of the range layer and of Raft; the cap on moves; rest, `bound` after the last
     /// thing that was done to the cluster, with leaders and replicas spread evenly; and an end for
     /// each move and each change of voters.
@@ -215,7 +224,7 @@ impl Grown {
     pub fn check(&self, bound: Duration) -> Result<(), String> {
         checked(self.seed, &self.records)?;
         let said = |what: String| format!("seed {}: {what}", self.seed);
-        capped(&self.records, AT_ONCE).map_err(said)?;
+        self.capped().map_err(said)?;
         if let Some(open) = self.moves().iter().find(|moved| moved.ended.is_none()) {
             return Err(said(format!("a move has no end: {open:?}")));
         }

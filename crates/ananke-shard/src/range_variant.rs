@@ -490,6 +490,11 @@ pub enum RangeVariant {
     /// for a whole election timeout. An instrument outside §10's count.
     // D-251
     VoteRequestNotKept,
+    /// The rebalancer counts nothing that is in flight: neither against the moves that it may have at
+    /// once, nor against those of one node (SHARD.md §7, Q30, Q31). So every round begins as many
+    /// moves as if none were under way. Outside §10's count.
+    // PROPOSED(D-NNN)
+    RebalancerIgnoresTheCap,
 }
 
 impl RangeVariant {
@@ -538,6 +543,7 @@ impl RangeVariant {
         RangeVariant::PlaceholderVoteNotDurable,
         RangeVariant::ReplicaForgetsPromise,
         RangeVariant::VoteRequestNotKept,
+        RangeVariant::RebalancerIgnoresTheCap,
         RangeVariant::RebalancerIgnoresLeaders,
     ];
 
@@ -627,6 +633,7 @@ impl RangeVariant {
             RangeVariant::PlaceholderVoteNotDurable => 1 << 41,
             RangeVariant::ReplicaForgetsPromise => 1 << 42,
             RangeVariant::VoteRequestNotKept => 1 << 43,
+            RangeVariant::RebalancerIgnoresTheCap => 1 << 47,
         }
     }
 
@@ -679,7 +686,8 @@ impl RangeVariant {
             | RangeVariant::PlaceholderNeverVotes
             | RangeVariant::PlaceholderVoteNotDurable
             | RangeVariant::ReplicaForgetsPromise
-            | RangeVariant::VoteRequestNotKept => false,
+            | RangeVariant::VoteRequestNotKept
+            | RangeVariant::RebalancerIgnoresTheCap => false,
         }
     }
 
@@ -731,6 +739,7 @@ impl RangeVariant {
             RangeVariant::PlaceholderVoteNotDurable => "PlaceholderVoteNotDurable",
             RangeVariant::ReplicaForgetsPromise => "ReplicaForgetsPromise",
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
+            RangeVariant::RebalancerIgnoresTheCap => "RebalancerIgnoresTheCap",
         }
     }
 }
@@ -880,7 +889,7 @@ mod tests {
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, and D-251's four for a placeholder's
         // vote, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 44);
+        assert_eq!(RangeVariant::BUGS.len(), 45);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -934,6 +943,7 @@ mod tests {
                 "PlaceholderVoteNotDurable",
                 "ReplicaForgetsPromise",
                 "VoteRequestNotKept",
+                "RebalancerIgnoresTheCap",
             ],
             "the range layer's instruments outside §10's count"
         );

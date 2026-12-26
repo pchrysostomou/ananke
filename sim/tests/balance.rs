@@ -143,3 +143,22 @@ fn replicas_and_leaders_spread_out_to_nodes_that_join() {
     });
     verdict(&runs).expect("replicas and leaders spread out and rest");
 }
+
+/// `RebalancerIgnoresTheCap`: nothing in flight counts, so every round fills every slot, and the
+/// check of the cap says so, whatever another check says of the same run. Two empty nodes with two moves each are four at once in any case, so
+/// a rebalancer that forgot the cap alone, and not what a node takes on, is not seen in this run.
+#[test]
+fn a_rebalancer_that_counts_nothing_in_flight_is_caught() {
+    let variants = RangeVariants::of(&[RangeVariant::RebalancerIgnoresTheCap]);
+    let runs = sweep(share(), |seed| {
+        let report = grown::run(seed, variants, GROWN_BOUND + REST);
+        let said = report.capped().err();
+        println!("C {seed} {said:?}");
+        let named = said
+            .as_ref()
+            .is_some_and(|said| said.contains("moves under way"));
+        let why = || format!("seed {seed}: {said:?}");
+        named.then_some(()).ok_or_else(why)
+    });
+    verdict(&runs).expect("the check of the cap names the policy that ignores it");
+}

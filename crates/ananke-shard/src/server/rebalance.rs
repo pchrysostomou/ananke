@@ -294,6 +294,8 @@ impl<E: Environment> Rebalancer<E> {
     ) -> Self {
         let ignores = RangeVariant::RebalancerIgnoresLeaders;
         let leaders = !host.range_variants.contains(ignores);
+        let ignores = RangeVariant::RebalancerIgnoresTheCap;
+        let counts = !host.range_variants.contains(ignores);
         Self {
             env: host.env.clone(),
             id: host.id,
@@ -307,6 +309,7 @@ impl<E: Environment> Rebalancer<E> {
             settings: Settings {
                 moves: config.moves,
                 leaders,
+                counts,
                 ..Settings::default()
             },
             never_retried: host.range_variants.contains(RangeVariant::MoveNeverRetried),
