@@ -206,6 +206,12 @@ pub(super) struct InstalledStates {
     violation: Option<String>,
 }
 
+/// The range whose whole Raft interval `span` is, in a switch of an engine. A split's step on a
+/// node that is no voter names single keys of one.
+pub(super) fn raft_interval_of((start, end): &(Bytes, Bytes)) -> Option<u64> {
+    raft_group_of(start).filter(|range| KeyPrefix::group(*range).span().end == *end)
+}
+
 impl InstalledStates {
     /// Folds one record.
     pub(super) fn push(&mut self, record: &TraceRecord) {
@@ -217,10 +223,8 @@ impl InstalledStates {
             TraceEvent::SpanInstalled { spans, .. } => {
                 // An install of a range replaces its whole Raft interval. A split's step on a
                 // node that is no voter names single keys of it, and is no install.
-                for (start, end) in spans {
-                    let range = raft_group_of(start)
-                        .filter(|range| KeyPrefix::group(*range).span().end == *end);
-                    if let Some(range) = range
+                for span in spans {
+                    if let Some(range) = raft_interval_of(span)
                         && !self.installing.insert((node, range))
                     {
                         // The one before it read nothing back.

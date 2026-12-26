@@ -254,7 +254,8 @@ pub(crate) fn refusal(core: &Raft, read: &CollectionRead) -> Option<CollectionRe
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark {
     /// The generation of the answer that told the node it was out. No state of the range from
-    /// below it is taken again.
+    /// below it is taken again. `u64::MAX` stands for *never*: the range has ended. A generation
+    /// grows by one at a time and does not come there.
     pub(crate) excluded_at: u64,
     /// The last term that the replica stood in.
     pub(crate) term: Term,
@@ -284,9 +285,11 @@ impl Mark {
 /// task writes them and asks them at an install, the `apply` task asks them at a split, and a
 /// start reads them back from the files' names. Nothing takes a mark away or lowers it.
 ///
-/// **They are asked where a replica is made**, and nowhere else. While the node holds a replica of
-/// the range, that replica is the later word.
+/// **They are asked where a replica is made**, and where a placeholder is asked for its vote, which
+/// it gives for no range that the node has left. While the node holds a replica of the range, that
+/// replica is the later word.
 // D-211
+// D-251: the placeholder's vote.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Marks(Arc<Mutex<BTreeMap<RangeId, Mark>>>);
 
