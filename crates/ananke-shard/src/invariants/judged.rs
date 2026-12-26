@@ -1,5 +1,6 @@
 //! How often some of the checks had something to judge.
 
+use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
 
 use super::Descriptors;
@@ -31,6 +32,10 @@ pub struct Judged {
     /// Check 20: the replicas made on a node that had voted as a placeholder.
     // D-NNN
     pub heirs: usize,
+    /// The answers that a leader left out because they said more than its own log holds. The
+    /// correct node has none.
+    // D-NNN
+    pub beyond: usize,
 }
 
 impl std::ops::AddAssign for Judged {
@@ -42,6 +47,7 @@ impl std::ops::AddAssign for Judged {
         self.installs += other.installs;
         self.votes += other.votes;
         self.heirs += other.heirs;
+        self.beyond += other.beyond;
     }
 }
 
@@ -51,14 +57,16 @@ impl std::fmt::Display for Judged {
             f,
             "check 21 judged {} recoveries after {} removals; check 23's fourth clause judged \
              {} starts after a crash, which had {} replicas to name; {}; check 20 judged {} votes \
-             of placeholders and {} replicas that took over a promise",
+             of placeholders and {} replicas that took over a promise; {} answers said more than \
+             their leader's log holds",
             self.returns,
             self.removals,
             self.starts,
             self.replicas,
             self.installs,
             self.votes,
-            self.heirs
+            self.heirs,
+            self.beyond
         )
     }
 }
@@ -73,7 +81,12 @@ pub fn judged(records: &[TraceRecord]) -> Judged {
     let mut returning = Returning::default();
     let mut installed = InstalledStates::default();
     let mut placeholders = PlaceholderVotesOnce::default();
+    let mut beyond = 0;
     for record in records {
+        beyond += usize::from(matches!(
+            record.event,
+            TraceEvent::RaftAnswerBeyondLog { .. }
+        ));
         descriptors.push(record);
         durability.push(record, &descriptors);
         returning.push(record);
@@ -88,5 +101,6 @@ pub fn judged(records: &[TraceRecord]) -> Judged {
         installs: installed.counts(),
         votes: placeholders.votes,
         heirs: placeholders.heirs,
+        beyond,
     }
 }

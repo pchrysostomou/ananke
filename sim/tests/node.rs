@@ -1757,6 +1757,11 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     let verdicts = sweep(seeds, |seed| {
         let report = correct(seed);
         let had = invariants::judged(&report.records);
+        // D-NNN: a leader counts no answer that says more than its own log holds.
+        assert_eq!(
+            had.beyond, 0,
+            "seed {seed}: an answer said more than its leader's log holds"
+        );
         *tally(&judged) += had;
         // PROPOSED(D-141): check 8's right half's clause under reading R, asked of the
         // correct node beside the checker's verdict.

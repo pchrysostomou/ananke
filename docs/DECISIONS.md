@@ -46814,6 +46814,20 @@ has held the range, a grant with no such promise behind it, a promise that goes 
 Each of its grants is still named alone. A vote that a restart has lost is named when the node makes the placeholder again, so no
 second candidate has to ask.
 
+### A leader counts no answer that says more than its own log holds
+
+A sweep of `IdBlockResumed` stopped a node in the core: a leader's `last - matched` went below zero. The variant gives one range id to
+two ranges. On seed 6 of the node's sweep range 3 split at index 35 and made range 22 on nodes 1 to 3, and node 3 led it with a log to
+index 45. Then range 2 split at index 76 and took the id 22 again. The apply wrote the second range's state over the first one's on
+each node, while the core of the first ran on. Node 3's snapshot of 22 was one of the second range, to index 76. Node 2 installed it,
+and node 3's core took 76 for how far node 2 had its own log. No placeholder had voted for 22.
+
+A leader only appends, and what a follower holds of its log came from it. So an answer that says more than the leader's log holds is
+about another log. The leader leaves out all of it, whether it is a follower's answer or the end of a snapshot's stream, and traces
+`RaftAnswerBeyondLog`. Counted, it could commit an entry that the follower never had. The correct node's sweeps assert that there is
+none. Measured before the guard: 2 of 1,000 seeds of the node's sweep under `IdBlockResumed`, each on an id that two splits had named,
+and none on the correct node on 1,000 seeds of that sweep, 1,000 of the sharded one and 200 of each directed run.
+
 ### Where it is not what was asked
 
 The ruling's text also has a placeholder silent where *a part of the range* is on the node: a range that R has split into, which

@@ -58,6 +58,7 @@
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
 //! | `RangePromised`                         | `log` `ananke.range.promised`                 |
+//! | `RaftAnswerBeyondLog`                   | `log` `ananke.raft.answer-beyond-log`         |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
@@ -1516,6 +1517,25 @@ fn convert(
                 ("follower", int(*follower)),
                 ("incarnation", int(*incarnation)),
                 ("matched", int(*matched)),
+            ])),
+        ),
+        // D-NNN
+        TraceEvent::RaftAnswerBeyondLog {
+            server,
+            range,
+            term,
+            follower,
+            matched,
+            last,
+        } => log(
+            "ananke.raft.answer-beyond-log",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("follower", int(*follower)),
+                ("matched", int(*matched)),
+                ("last", int(*last)),
             ])),
         ),
         TraceEvent::RaftLearnerRound {

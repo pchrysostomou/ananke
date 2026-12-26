@@ -1265,6 +1265,24 @@ pub enum TraceEvent {
         /// The match index the rise reached.
         matched: u64,
     },
+    /// A leader left out an answer by which a follower holds more of the log than the leader has
+    /// itself. A leader only appends, so no such answer is about its log. It takes a range id that
+    /// two ranges were given, and the correct node never traces it.
+    // D-NNN: a leader counts no answer that says more than its own log holds.
+    RaftAnswerBeyondLog {
+        /// The leader.
+        server: u64,
+        /// The range.
+        range: u64,
+        /// The leader's term.
+        term: u64,
+        /// Whose answer it was.
+        follower: u64,
+        /// How far the follower holds the log, by the answer.
+        matched: u64,
+        /// Where the leader's log ends.
+        last: u64,
+    },
     /// A leader ended a catch-up round for a learner (SHARD.md §7, thesis §4.2.1). An
     /// answer with the re-seeded mark ends none, and none ends while the learner's fence is
     /// open (D-212). The leader is the record's node.
