@@ -20,12 +20,13 @@
 //! R in one term.
 // D-NNN
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::{Sim, TraceRecord};
 use ananke_env::{Environment, NodeId, RangeCause, TraceEvent};
 use ananke_raft::client::Reply;
+use ananke_raft::core::Variants;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::client::RangedResponse;
 use ananke_shard::range_variant::RangeVariants;
@@ -34,7 +35,7 @@ use ananke_shard::variant::NodeVariants;
 use super::restated::step_until;
 use super::{
     NODES, PARENT, Prefix, Report, SETTLE, SLICE, SPLIT_BUDGET, Shape, checked, cut_and_split,
-    leader_of, prefix, server_config, spawn,
+    leader_of, prefix, server_config_with, spawn,
 };
 use crate::raft::client_addr;
 
@@ -54,6 +55,12 @@ pub const LEADER_WITHIN: Duration = Duration::from_millis(500);
 /// first. On 602 of those seeds it loses its office meanwhile, because it hears no voter with a
 /// replica for an election timeout, and is elected once more.
 pub const ANSWERED_WITHIN: Duration = Duration::from_millis(1_500);
+/// How often a server takes office in R until a client has its first answer, at most. The first
+/// office can end before the first chunk of R's snapshot is acknowledged, and one more while the
+/// followers install what they have.
+pub const MOST_OFFICES: usize = 3;
+/// How long R's snapshot streams in [`run_long`], at least: ten windows of check quorum.
+pub const LONG_STREAM: Duration = Duration::from_secs(1);
 /// How long the second candidate has `x` alone.
 const APART: Duration = Duration::from_millis(1_500);
 
@@ -129,6 +136,56 @@ impl Stood {
         led.collect()
     }
 
+    /// The first term that two servers led R in, over the whole run, and whether the first of the
+    /// two took office before the crash.
+    #[must_use]
+    pub fn led_twice(&self) -> Option<(u64, bool)> {
+        let mut led = BTreeMap::new();
+        let records = self.records.iter().enumerate();
+        let mut twice = records.filter_map(|(at, record)| match record.event {
+            TraceEvent::RaftLeader {
+                server,
+                range,
+                term,
+                ..
+            } if range == self.right => {
+                let &mut (first, of) = led.entry(term).or_insert((server, at));
+                (first != server).then_some((term, of < self.from))
+            }
+            _ => None,
+        });
+        twice.next()
+    }
+
+    /// How often a server took office in R from the crash to the first answered write, or to the
+    /// end of the run where none was answered.
+    #[must_use]
+    pub fn offices(&self) -> usize {
+        let served = self.served().unwrap_or(Duration::MAX);
+        self.leaders().iter().filter(|led| led.2 <= served).count()
+    }
+
+    /// The stream that gave R its second replica since the crash: how long it took from its first
+    /// chunk to the replica, and how often a server took office in R meanwhile. `None` where no
+    /// snapshot of R was installed.
+    #[must_use]
+    pub fn second_copy(&self) -> Option<(Duration, usize)> {
+        let since = &self.records[self.from..];
+        let made = since.iter().position(|record| {
+            matches!(record.event, TraceEvent::RangeCreated { range, cause: RangeCause::Snapshot, .. }
+                if range == self.right)
+        })?;
+        let at = u64::from(since[made].node?.get());
+        let opened = since[..made].iter().rposition(|record| {
+            matches!(record.event, TraceEvent::RaftSnapshotStreams { range, to, .. }
+                if (range, to) == (self.right, at))
+        })?;
+        let (from, to) = (self.after(&since[opened]), self.after(&since[made]));
+        let leaders = self.leaders();
+        let meanwhile = leaders.iter().filter(|led| led.2 > from && led.2 < to);
+        Some((to - from, meanwhile.count()))
+    }
+
     /// The votes that `x` gave in R since the crash: for whom, the term, and whether `x` had a
     /// replica of R.
     #[must_use]
@@ -162,7 +219,7 @@ impl Stood {
     #[must_use]
     pub fn served(&self) -> Option<Duration> {
         let mut proposed = BTreeSet::new();
-        let mut answers = std::collections::BTreeMap::new();
+        let mut answers = BTreeMap::new();
         for record in &self.records[self.from..] {
             match &record.event {
                 TraceEvent::RaftProposed {
@@ -228,7 +285,23 @@ fn led_by_one_of_two(sim: &Sim, right: u64) -> Option<u64> {
 /// The start of the shape was not built. The message names the seed.
 #[must_use]
 pub fn run_lost_and_behind(seed: u64, variants: RangeVariants) -> Stood {
-    let shape = prefix(seed, variants, NodeVariants::correct(), Shape::Vote);
+    lost_and_behind(seed, variants, Shape::Vote)
+}
+
+/// [`run_lost_and_behind`] with an R so long that its snapshot streams for tens of the windows in
+/// which a leader has to hear a majority, on cores with Raft's variants `raft`.
+///
+/// # Panics
+///
+/// The start of the shape was not built. The message names the seed.
+#[must_use]
+pub fn run_long(seed: u64, raft: Variants) -> Stood {
+    lost_and_behind(seed, RangeVariants::correct(), Shape::Long(raft))
+}
+
+fn lost_and_behind(seed: u64, variants: RangeVariants, of: Shape) -> Stood {
+    let correct = NodeVariants::correct();
+    let shape = prefix(seed, variants, correct, of);
     let Prefix {
         mut sim,
         nodes,
@@ -245,7 +318,7 @@ pub fn run_lost_and_behind(seed: u64, variants: RangeVariants) -> Stood {
     sim.restart(at);
     let env = sim.env(at);
     env.clone().spawn("node", async move {
-        let config = server_config(lost, variants);
+        let config = server_config_with(lost, variants, correct, of);
         mark_store_lost(&env, &config.engine.dir, "lost by the run")
             .await
             .expect("the mark is written");

@@ -57,6 +57,7 @@ use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
+use ananke_raft::core::{Variant, Variants};
 use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
@@ -64,8 +65,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::shard::moves::placements;
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
 use ananke_sim::split::placeholder::{
-    AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, Stood, run_lost_and_behind,
-    run_two_candidates,
+    AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, LONG_STREAM, MOST_OFFICES, Stood,
+    run_long, run_lost_and_behind, run_two_candidates,
 };
 use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
@@ -3025,26 +3026,96 @@ fn a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again() {
                 run.served()
             ));
         };
-        Ok((led.2, served))
+        Ok((led.2, served, run.offices()))
     });
     let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
     let took = took.unwrap_or_else(|why| panic!("{why}"));
-    let spread = |of: fn(&(Duration, Duration)) -> Duration| {
+    let spread = |of: fn(&(Duration, Duration, usize)) -> Duration| {
         let mut all: Vec<_> = took.iter().map(of).collect();
         all.sort_unstable();
         (all[all.len() / 2], all[all.len() - 1])
     };
+    let offices = took.iter().map(|took| took.2).max().unwrap_or(0);
     println!(
         "one store lost and another node behind: {count} seeds; from the loss to a leader (median, \
-         most) {:?}, to the first answered write {:?}",
+         most) {:?}, to the first answered write {:?}, with {offices} offices at most",
         spread(|took| took.0),
         spread(|took| took.1)
     );
     let most = (spread(|took| took.0).1, spread(|took| took.1).1);
     assert!(
-        most.0 <= LEADER_WITHIN && most.1 <= ANSWERED_WITHIN,
-        "the longest from the loss to a leader and to an answered write are {most:?}, and they \
-         should be within {LEADER_WITHIN:?} and {ANSWERED_WITHIN:?}"
+        most.0 <= LEADER_WITHIN && most.1 <= ANSWERED_WITHIN && offices <= MOST_OFFICES,
+        "the longest from the loss to a leader and to an answered write are {most:?}, in {offices} \
+         offices, and they should be within {LEADER_WITHIN:?} and {ANSWERED_WITHIN:?}, in \
+         {MOST_OFFICES}"
+    );
+}
+
+/// The same with an R so long that its snapshot streams for [`LONG_STREAM`] at least. Until it is
+/// there no follower of R's leader has a replica, and what keeps the leader in office is that a
+/// chunk is acknowledged in each window (D-049). On every seed the stream that gave R its second
+/// replica went on in one office, and R answered a write after no more offices than a short R does.
+// D-NNN
+#[test]
+fn a_long_right_half_with_one_store_lost_comes_back_in_as_few_offices_as_a_short_one() {
+    let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
+        let run = run_long(seed, Variants::default());
+        run.check()?;
+        run.is_behind()?;
+        let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
+        match (copy, served) {
+            (Some((took, 0)), Some(served)) if took >= LONG_STREAM && offices <= MOST_OFFICES => {
+                Ok((took, served, offices))
+            }
+            _ => Err(format!(
+                "seed {seed}: range {}'s second replica took a stream of {copy:?} (how long, and \
+                 offices begun meanwhile), and its first write was answered after {served:?}, in \
+                 {offices} offices: {:?}",
+                run.right,
+                run.leaders()
+            )),
+        }
+    });
+    let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let took = took.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a long right half: {} seeds; the stream took {:?} at least and {:?} at most, the first \
+         write was answered after {:?} at most, in {:?} offices at most",
+        took.len(),
+        took.iter().map(|took| took.0).min(),
+        took.iter().map(|took| took.0).max(),
+        took.iter().map(|took| took.1).max(),
+        took.iter().map(|took| took.2).max()
+    );
+}
+
+/// The same where an acknowledged chunk counts for nothing (`RefusedNeverCounts`): R's leader loses
+/// its office in every window, the next one begins the stream anew, and in all of
+/// [`AFTER_THE_LOSS`] R has no second replica and answers no write.
+// D-NNN
+#[test]
+fn a_long_right_half_never_comes_back_where_an_acknowledged_chunk_keeps_no_office() {
+    let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
+        let run = run_long(seed, Variants::from(Variant::RefusedNeverCounts));
+        run.check()?;
+        run.is_behind()?;
+        let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
+        if copy.is_some() || served.is_some() || offices <= MOST_OFFICES {
+            return Err(format!(
+                "seed {seed}: range {}'s second replica took a stream of {copy:?}, its first write \
+                 was answered after {served:?}, and it had {offices} offices",
+                run.right
+            ));
+        }
+        Ok(offices)
+    });
+    let offices = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let offices = offices.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a long right half where no chunk counts: {} seeds, {:?} offices at least and {:?} at most",
+        offices.len(),
+        offices.iter().min(),
+        offices.iter().max()
     );
 }
 
@@ -3084,7 +3155,8 @@ fn a_placeholder_votes_once_in_a_term_over_a_restart_and_over_the_split() {
             voted_first_for_the_one_that_was_left(&run)?;
             let (leaders, votes) = (run.leaders(), run.votes_of_x());
             let of = votes[0].1;
-            if votes[1..].iter().any(|vote| vote.1 <= of) || !leaders.iter().any(|led| led.1 > of) {
+            let again = votes[1..].iter().any(|vote| vote.1 <= of);
+            if again || run.led_twice().is_some() || !leaders.iter().any(|led| led.1 > of) {
                 return Err(format!(
                     "seed {seed}, {between:?}: node {} voted {votes:?}, and range {} had the \
                      leaders {leaders:?}",
@@ -3112,7 +3184,8 @@ fn voted_first_for_the_one_that_was_left(run: &Stood) -> Result<(), String> {
 
 /// The same where the vote is lost: under `PlaceholderVoteNotDurable` at the restart, and under
 /// `ReplicaForgetsPromise` where the split makes the replica. On every seed two servers lead R in
-/// one term, and check 1 says so.
+/// one term, and check 1 says so. The first of the two can have led before the crash: the split
+/// that made the replica of the node that was left forgot its placeholder's vote too.
 // D-NNN
 #[test]
 fn a_placeholders_vote_that_is_lost_elects_two_leaders_in_one_term() {
@@ -3120,31 +3193,29 @@ fn a_placeholders_vote_that_is_lost_elects_two_leaders_in_one_term() {
         (Between::Restart, RangeVariant::PlaceholderVoteNotDurable),
         (Between::TheSplit, RangeVariant::ReplicaForgetsPromise),
     ] {
-        let outcomes = sweep(seeds(), |seed| -> Result<(), String> {
+        let outcomes = sweep(seeds(), |seed| -> Result<bool, String> {
             let run = run_two_candidates(seed, RangeVariants::of(&[broken]), between);
             voted_first_for_the_one_that_was_left(&run)?;
-            let leaders = run.leaders();
-            let twice = leaders.iter().any(|led| {
-                leaders
-                    .iter()
-                    .any(|other| other.1 == led.1 && other.0 != led.0)
-            });
             let said = run.check().err().unwrap_or_default();
-            if !twice || !said.contains("election safety") {
-                return Err(format!(
-                    "seed {seed}, {broken:?}: range {} had the leaders {leaders:?} by the votes \
-                     {:?}, and the checks say {said:?}",
+            match run.led_twice() {
+                Some((_, before)) if said.contains("election safety") => Ok(before),
+                twice => Err(format!(
+                    "seed {seed}, {broken:?}: range {} had the leaders {:?} by the votes {:?}, \
+                     two of them in one term: {twice:?}, and the checks say {said:?}",
                     run.right,
+                    run.leaders(),
                     run.votes_of_x()
-                ));
+                )),
             }
-            Ok(())
         });
         let told = outcomes.iter().filter(|told| told.is_ok()).count();
+        let before = outcomes.iter().filter(|told| **told == Ok(true)).count();
         println!(
-            "two leaders in one term under {broken:?}: {told} of {} seeds",
+            "two leaders in one term under {broken:?}: {told} of {} seeds, the first of them from \
+             before the crash on {before}",
             outcomes.len()
         );
+        let outcomes: Vec<_> = outcomes.into_iter().map(|told| told.map(drop)).collect();
         verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
     }
 }

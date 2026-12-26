@@ -46863,13 +46863,23 @@ that broken node, and these counts do not show it. The correct node had none on 
 
 ### What the directed runs show
 
-`sim/split/placeholder.rs`, on shape (ii)'s nodes. Over 20 seeds, all of them:
+`sim/split/placeholder.rs`, on shape (ii)'s nodes. Over 1,000 seeds, all of them:
 
-- **#220 itself.** R's leader loses its store, another voter is behind the split, and the one that is left has R. It leads R 156 ms after
-the loss at the median and 196 ms at most, with a placeholder's vote, and a client's write to R is answered. Under `PlaceholderNeverVotes` R has
-no leader in the eight seconds that the run goes on.
+- **#220 itself.** R's leader loses its store, another voter is behind the split, and the one that is left has R. It leads R 149 ms after
+the loss at the median and 206 ms at most, with a placeholder's vote. A client's first write to R is answered after 574 ms at the median and
+766 ms at most. The test asserts 500 ms and 1,500 ms. Under `PlaceholderNeverVotes` R has no leader in the eight seconds that the run goes on.
 - **A vote that is lost.** Two candidates ask one placeholder in one term, with a restart of its node between them, or the split's apply.
 The correct node votes for the first alone. Under `PlaceholderVoteNotDurable` and `ReplicaForgetsPromise` two servers lead R in one term.
+Under the second one, on 8 of the 1,000 seeds, the first of the two led before the crash. On seed 83 node 1 led term 2 by the vote of node 2's
+placeholder, node 2's own split forgot that vote, and node 2 stood in term 2 again. The test counts the leaders of the whole run.
+
+**The leader's office while its followers have no replica.** A follower without a replica counts for check quorum only in a window in which it
+acknowledged a chunk of its snapshot (D-049). Before the first chunk the leader can lose its office, and the next office begins the stream anew.
+So on 602 of the 1,000 seeds R had more than one leader, and 3 at most.
+
+**Two older pairs.** `a_split_that_ignores_a_right_half_makes_one_over_it` and `..._removes_its_keys` run with `PlaceholderNeverVotes` added, as
+the node was before D-214. Without that, check 20 names their variant too: its split takes no hold of R, so it loses a placeholder's vote. That
+is so on 38 and 36 of 200 seeds, and on none for the correct node.
 
 **Shape (iii) looked for the wrong sync.** It crashes node 4 at its first sync after its commit of the split. A placeholder's vote is a sync
 too, and on 32 of seeds 0 to 199 it came first, so node 4 crashed before its apply. The run passes over a sync at whose instant node 4 says
