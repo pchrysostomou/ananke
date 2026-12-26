@@ -3561,7 +3561,9 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftSwitchWaited { range, .. }
         | TraceEvent::RaftMatchStarted { range, .. }
         | TraceEvent::RaftLearnerRound { range, .. }
-        | TraceEvent::RaftChangeAccepted { range, .. } => Some(*range),
+        | TraceEvent::RaftChangeAccepted { range, .. }
+        // D-245: a change whose new server is silent is given up.
+        | TraceEvent::RaftChangeGivenUp { range, .. } => Some(*range),
         _ => None,
     }
 }
@@ -3933,6 +3935,11 @@ pub fn match_starts_are_first_rises(records: &[TraceRecord]) -> Result<(), Strin
                     }
                 }
                 last_accepted.insert((*range, node), voters.clone());
+            }
+            // The same change asked for again is another one from here on.
+            // D-245: a change whose new server is silent is given up.
+            TraceEvent::RaftChangeGivenUp { range, .. } => {
+                last_accepted.remove(&(*range, node));
             }
             TraceEvent::RaftProgressReset {
                 range,
