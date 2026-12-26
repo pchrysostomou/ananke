@@ -41,3 +41,23 @@ pub use message::{Frame, Message};
 pub use node::{NodeConfig, run};
 pub use store::{LostState, RaftStore};
 pub use types::{Configuration, Entry, Index, Payload, ServerId, Term};
+
+/// Temporary: what an instrument has to say, by thread.
+pub mod zz {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Keeps a line.
+    pub fn say(line: String) {
+        SAID.with_borrow_mut(|said| said.push(line));
+    }
+
+    /// The lines so far, which are forgotten.
+    #[must_use]
+    pub fn take() -> Vec<String> {
+        SAID.take()
+    }
+}

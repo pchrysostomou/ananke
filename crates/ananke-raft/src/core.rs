@@ -2036,6 +2036,9 @@ impl Raft {
     }
 
     fn send(&mut self, to: ServerId, message: Message) {
+        if self.config.range > 2 && matches!(message, Message::PreVote { .. } | Message::PreVoteResponse { .. } | Message::RequestVote { .. } | Message::RequestVoteResponse { .. }) {
+            crate::zz::say(format!("tick {} node {} core of {} in {:?} term {} vote {:?} sends {}: {message:?}", self.ticks, self.id.0, self.config.range, self.role, self.term, self.vote, to.0));
+        }
         self.outputs.push(Output::Send { to, message });
     }
 
@@ -2170,6 +2173,7 @@ impl Raft {
     /// from before its start does not stand either, since it would vote for itself. The
     /// election timer needs no such condition: it never fires sooner than the promise ends.
     fn on_campaign(&mut self) {
+        crate::zz::say(format!("tick {} node {} core of {} is told to stand: {:?} term {} promised until {}", self.ticks, self.id.0, self.config.range, self.role, self.term, self.promised_until));
         if self.role != Role::Follower
             || self.leader.is_some()
             || self.ticks < self.promised_until
@@ -2776,6 +2780,13 @@ impl Raft {
         if self.role != Role::Leader {
             return;
         }
+        if index > self.last_index() {
+            crate::zz::say(format!(
+                "INSTALLED range {} leader {} term {} its log ends at {} commit {} applied {} snap {}; follower {} has a snapshot to {}, incarnation {}",
+                self.config.range, self.id.0, self.term, self.last_index(), self.commit, self.applied, self.snap_index,
+                to.0, index, incarnation,
+            ));
+        }
         // The install may have built a new store, a re-seed's: what was known of
         // the old one is forgotten before the install's match is recorded.
         // D-042: store incarnations.
@@ -3378,6 +3389,9 @@ impl Raft {
     }
 
     fn on_message(&mut self, from: ServerId, message: Message, now: u64) {
+        if self.config.range > 2 && matches!(message, Message::PreVote { .. } | Message::PreVoteResponse { .. } | Message::RequestVote { .. } | Message::RequestVoteResponse { .. }) {
+            crate::zz::say(format!("{now} tick {} node {} core of {} in {:?} term {} vote {:?} elapsed {} of {} has from {}: {message:?}", self.ticks, self.id.0, self.config.range, self.role, self.term, self.vote, self.election_elapsed, self.election_timeout, from.0));
+        }
         if self.config.variants.contains(Variant::ResetTimerOnAnyRpc) {
             self.election_elapsed = 0;
         }
@@ -3877,6 +3891,14 @@ impl Raft {
             reseeded,
             now,
         } = ack;
+        if success && match_index > self.last_index() {
+            crate::zz::say(format!(
+                "ANSWER range {} leader {} term {} its log ends at {} commit {} applied {} snap {}; follower {} says it matches to {}, prev_index {}, incarnation {}, echo {}, now {}, matched so far {:?}",
+                self.config.range, self.id.0, self.term, self.last_index(), self.commit, self.applied, self.snap_index,
+                from.0, match_index, prev_index, incarnation, echo, now,
+                self.progress.get(&from).map(|p| (p.matched, p.next, p.incarnation)),
+            ));
+        }
         // An answer from a store other than the one recorded: what was known of
         // the follower's log is forgotten first, and the answer then processed
         // as usual — a rejection's hint is where the rebuilt log ends, and the
