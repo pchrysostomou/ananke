@@ -4612,3 +4612,90 @@ fn only_a_leader_that_a_newer_term_deposes_waits() {
     assert!(next.is_some(), "within one election timeout");
     assert_eq!(stands(&mut back), next);
 }
+
+/// Ticks `id` until it leads, with the others' timers aged; only what `allow` lets through arrives.
+fn zz_elect_where(
+    group: &mut Group,
+    id: ServerId,
+    allow: impl Fn(ServerId, ServerId, &Message) -> bool,
+) {
+    let min = group.cores[&id].config().election_ticks.0;
+    let others: Vec<ServerId> = group.cores.keys().copied().filter(|&o| o != id).collect();
+    for other in others {
+        group.tick(other, min);
+    }
+    group.inbox.clear();
+    for _ in 0..200 {
+        group.tick(id, 1);
+        group.settle_where(&allow);
+        if group.cores[&id].role() == Role::Leader {
+            return;
+        }
+    }
+    panic!("{id} was not elected");
+}
+
+/// Whether a message is an AppendEntries that brings an entry at `index` or past it.
+fn zz_brings(message: &Message, index: Index) -> bool {
+    matches!(message, Message::AppendEntries { entries, .. } if entries.iter().any(|e| e.index >= index))
+}
+
+/// Server 1 leads {1, 2, 3} and proposes W while the range moves from it to server 4. W reaches
+/// server 4 alone. Server 2 is elected and its entry takes the place of what followed the joint
+/// entry in server 1's log. Then server 4 is elected in {2, 3, 4} and W commits.
+#[test]
+fn zz_an_entry_that_is_gone_from_its_proposers_log_commits_after_a_move() {
+    let mut group = before_the_change(Variant::Correct);
+    let outputs = group.step(s(1), Input::Change(ids(&[2, 3, 4])));
+    assert!(!rejected(&outputs), "the move of the replica from 1 to 4");
+    group.settle_where(|_, _, m| !carries_config(m));
+    let joint = group.cores[&s(1)].membership_index();
+    assert!(group.membership(s(1)).new_voters.is_some());
+    // The joint entry reaches 2 and 4, what follows it only 4.
+    let flows = |_: ServerId, to: ServerId, m: &Message| {
+        !(to == s(3) && zz_brings(m, joint)) && !(to == s(2) && zz_brings(m, joint + 1))
+    };
+    group.settle_where(flows);
+    assert!(group.commit(s(1)) >= joint, "the joint entry is committed");
+    assert_eq!(group.membership(s(1)).voters, ids(&[2, 3, 4]), "C_new follows");
+    group.propose(s(1), "W");
+    let (w, term) = (group.cores[&s(1)].last_index(), group.cores[&s(1)].term());
+    group.settle_where(flows);
+    let place = |group: &Group, at: u64| group.cores[&s(at)].term_at(w);
+    println!("W is at ({w}, {term}); the joint entry at {joint}");
+    assert_eq!([place(&group, 1), place(&group, 4)], [Some(term); 2]);
+    assert_eq!([place(&group, 2), place(&group, 3)], [None; 2]);
+    assert!(group.commit(s(1)) < w);
+
+    // 2 leads with 3's vote, and only server 1 hears its first entry.
+    zz_elect_where(&mut group, s(2), |_, _, m| {
+        !matches!(m, Message::AppendEntries { .. })
+    });
+    let second = group.cores[&s(2)].term();
+    assert!(second > term);
+    let pair = [s(1), s(2)];
+    group.settle_where(|from, to, _| pair.contains(&from) && pair.contains(&to));
+    let one = &group.cores[&s(1)];
+    println!(
+        "server 1 in term {}: log {}..={}, at W's place {:?}, commit {}",
+        one.term(), one.first_index(), one.last_index(), one.term_at(w), one.commit()
+    );
+    assert_ne!(one.term_at(w), Some(term), "server 1's log shows that W is gone");
+    // What `once::may_stand` asks.
+    let stands = one.term_at(w).map_or(w < one.first_index(), |found| found == term);
+    assert!(!stands, "may_stand says no");
+    group.inbox.clear();
+
+    // 4 leads {2, 3, 4} with 3's vote.
+    let pair = [s(3), s(4)];
+    zz_elect_where(&mut group, s(4), |from, to, _| {
+        pair.contains(&from) && pair.contains(&to)
+    });
+    group.settle_where(|from, to, _| pair.contains(&from) && pair.contains(&to));
+    println!(
+        "server 4 leads term {} with commit {}; W's place holds {:?} there and {:?} at 3, {:?} at 1",
+        group.cores[&s(4)].term(), group.commit(s(4)), place(&group, 4), place(&group, 3), place(&group, 1)
+    );
+    assert_eq!([place(&group, 3), place(&group, 4)], [Some(term); 2]);
+    assert!(group.commit(s(4)) >= w, "W is committed, and takes effect");
+}
