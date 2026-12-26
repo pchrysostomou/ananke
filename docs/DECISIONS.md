@@ -44892,6 +44892,9 @@ answer went back in any of these 10,000 runs: with D-223 a node there always has
 asks it. So the sweeps do not move, and they do not reach this rule either. The directed scenarios above are
 what tests it.
 
+**Amended by D-239.** The sharded sweep moves replicas now, and there answers go back on 70 of 1,000 seeds. It
+asks from a hundred seeds on that one did.
+
 ### Checks that changed
 
 Three checks failed on the new node and were changed. Each is a claim about the tests, not a weaker check:
@@ -46418,6 +46421,15 @@ The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-sha
 - **Check 21 and a crash before `RangeCreated`** (D-174, rule 4) agree. Check 21 has read the incarnation since
   D-216, so a start that states such a replica passes, and the majority rule takes that start for the end
   of the removal (D-187).
+- **#220's exception, counted.** Of seeds 0 to 999 it excuses eight ranges, four of them only by D-142's
+  reading, and none by D-214's or by D-211's. The sweep prints each of the three (run 51929164927).
+- **Answers without a route** (D-230, D-180). 383 answers went back to where their request came from, on 70 of
+  1,000 seeds, ten of them among the first hundred, and 1,346 rejections of placeholders on 67. The sweep
+  asks from a hundred seeds on that an answer went back (run 51929164927).
+- **The third rule of D-231** never acted: no learner changed its store while its round was open, and without
+  the rule the 1,000 runs are the same, record for record. What the rule says of the word "no store" acts all
+  the time. Learners in an open round gave it 11,191 times, on 795 seeds, and 782 times, on 759 seeds, a first
+  store came after it, which takes nothing back (run 51929164927).
 
 ### What is not covered
 
@@ -46430,7 +46442,8 @@ The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-sha
   on #220. The write bound passes it, since a write that no leader proposed leaves the history (D-113,
   section 5). Of seeds 0 to 999 eight have such a range on a uniform run, with 12 to 30 writes called on
   its keys after the heal, and all eight pass (run 51925808295). It was so before the sweep moved
-  anything.
+  anything. The sweep prints them now, so that a repair of #220 has a figure to be measured against: 21
+  such ranges on 17 of 1,000 seeds, and those eight among them (run 51929164927).
 - An operator that never says an end is not named on a range whose leader is still in office while two
   of its voters are in quarantine.
 - A seed moves one replica, and none of ranges 0 and 1.

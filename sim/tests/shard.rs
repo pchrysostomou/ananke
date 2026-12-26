@@ -621,8 +621,9 @@ fn print_moves(seen: &[Seen]) {
     let let_go: Vec<u64> = seen.iter().filter(|s| s.let_go).map(|s| s.seed).collect();
     few_moves_are_let_go("the correct system", seen.len(), &let_go);
     // Of seeds 0 to 999 a move was seen done on 739, was begun again on 109, gave nodes 4 or 5 a
-    // right half on 247 and had a node remove its replica on 532. The rarest of these is missing
-    // from a hundred seeds about once in a hundred thousand times (D-061).
+    // right half on 247 and had a node remove its replica on 532. An answer went back for want of a
+    // route on 70, 10 of them among the first hundred. The rarest of these is missing from a
+    // hundred seeds about once in 1,400 times (D-061).
     if seen.len() >= 100 {
         let on = seen.iter().filter(|s| s.moves.done > 0).count();
         assert!(
@@ -636,6 +637,10 @@ fn print_moves(seen: &[Seen]) {
             (
                 "no node removed a replica that a move had left it",
                 collected,
+            ),
+            (
+                "no answer went back to where its request came from for want of a route (D-230)",
+                answers,
             ),
         ] {
             assert!(times > 0, "{what}");
