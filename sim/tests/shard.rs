@@ -4851,10 +4851,19 @@ fn never_made_by(
 /// range 36, split from range 2 at 148, which an install took past the split on nodes 1 and 3, to
 /// 157; and range 37, split from range 36 at 152, of whose parent nodes 1 and 3 hold nothing. Node 2
 /// alone holds both. Meta had named both in time, so the bound holds without the exception still.
+///
+/// **D-251 ended the exception here.** A placeholder votes now where its engine has never held the
+/// range. Node 1's has not, and its vote and node 2's own elect node 2, so #220 wedges neither
+/// range any more. The exception takes no right half that can be led so
+/// ([`shard::RightHalf::still_excused`]), and [`shard::RightHalf::excused`] goes on saying which
+/// ones have the shape. As found no placeholder votes: the server has #220 there, and the bound
+/// names range 36 again, as it did before the ruling. That is the check seeing the fault. The
+/// server as it stands leaves no right half with the shape on this seed, and the bound holds there
+/// without the exception.
 // PROPOSED(D-127): seed 7949's schedule moved off the shape; seed 2272 keeps it.
 // D-195: run as found.
-// D-221: and on the correct node's run, which reaches an excused right half again.
-// D-231: with the right halves of that run, one by one.
+// D-221, D-231: what the correct node's run excused, until D-251.
+// D-251: as found the bound names the range; as things stand there is nothing to excuse.
 #[test]
 fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound() {
     use shard::Stuck::{NoParent, ParentPastTheSplit as Past};
@@ -4971,8 +4980,18 @@ fn seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bou
 /// ([`as_found`]). The correct node's run excuses a right half again (D-221), but one that meta had
 /// named in time. The bound would not trip there with a condition broken, so a right half that the
 /// bound fails without the exception is what is asserted absent from it.
+///
+/// **D-251 added a condition**: no server of the range can be elected with the votes of its
+/// placeholders either. The trace as it was found breaks that one by itself, since node 1's
+/// placeholder votes and node 2 can stand, and it is the first case here. The exception still
+/// stands on the same trace where node 2 never made the two right halves ([`never_made_by`]), since
+/// a range that nobody holds elects nobody, whoever votes. The other conditions are broken on that
+/// trace, one at a time. One is not broken here, that a majority could elect were #220 fixed
+/// ([`shard::RightHalf::a_majority_were_220_fixed`]): each voter of this range is able or stuck, and
+/// it asks nothing of such a range. The cases of `sim/shard.rs` with quarantined replicas hold it.
 // D-195: run as found; the situation asserted absent from the correct node's run.
 // D-221: the situation is a right half whose excuse decides the verdict.
+// D-251: the exception stands where nobody holds the right half, and a vote more ends it.
 #[test]
 fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken() {
     let (range, parent, split) = (36, 2, 119);
@@ -5150,9 +5169,17 @@ fn seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken
 /// exception, and the wedge that this pin is for, a range that meta never names, is on none. So the
 /// seed stays as it was found, on a node that makes the user ranges again (`ReseedMakesUserRanges`,
 /// in [`node_as_found`]).
+///
+/// **D-251 ended the exception here too.** Node 1's placeholder votes now, and with node 2 that is a
+/// majority, so the range can be led, and the bound asks of it. As found no placeholder votes, and
+/// the bound says again what the integration found: that is the check seeing #220. `excused` still
+/// reads the range as D-142 does. Where node 2 never made it ([`never_made_by`]), nobody can stand,
+/// and the exception stands by D-142's reading alone. That trace carries what the ruling is held by:
+/// with the replica made by an install, or with its quarantine ended, the bound trips on it.
 // D-142
 // D-195: run as found; the situation asserted absent from the correct node's run.
 // D-225: how far another seed was looked for.
+// D-251: as found the bound names the range; D-142's reading stands where nobody holds it.
 #[test]
 fn seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound() {
     use shard::Stuck::ParentPastTheSplit as Past;
