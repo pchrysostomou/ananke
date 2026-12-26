@@ -48278,8 +48278,8 @@ stays silent, once D-245's rule is off on both sides ([run](https://github.com/p
 
 **Two things came out that were no pins.** One is a check that would have failed the correct node on the first
 refused store that a run reached (below, "A refusal of the node's store"). The other is seed 612 of the sharded
-sweep, on which a range had a leader and committed nothing. An old replica stood in the way of the one that the
-range needed, and D-254 is what came of it.
+sweep, on which a range had a leader and committed nothing for 2.2 s. An old replica stood in the way of the one
+that the range needed (ananke#415).
 
 ### One group of servers
 
