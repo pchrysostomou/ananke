@@ -427,3 +427,388 @@ fn removal_by_merge_follows_the_merge_of_that_right_range_on_that_node() {
     }
     assert!(check_14(&[wrong_range, gone]).is_err());
 }
+
+/// Node 1 states range 6 at generation 4 in `state`, at index 8.
+fn states_the_right_range(state: RangeState) -> TraceRecord {
+    let mut shown = stated(1, 6, 8, b"k", b"z", 4);
+    if let TraceEvent::RangeDescriptor { state: of, .. } = &mut shown.event {
+        *of = state;
+    }
+    shown
+}
+
+fn frozen_for(into: u64, begun: u64, index: u64) -> TraceRecord {
+    states_the_right_range(RangeState::Subsumed {
+        into,
+        into_start: user_key(b"a"),
+        begun,
+        index,
+    })
+}
+
+/// Range 6 on node 1, made by a split or by an install.
+fn makes_the_right_range(by: RangeCause) -> TraceRecord {
+    let mut made = created(1, 6, b"k", b"z", 4, &[1, 2, 3]);
+    if let TraceEvent::RangeCreated { cause, .. } = &mut made.event {
+        *cause = by;
+    }
+    made
+}
+
+/// The merge takes range 6 as the freeze of its attempt left it, however node 1 told of that.
+#[test]
+fn a_merge_takes_a_range_as_its_freeze_left_it() {
+    let split = makes_the_right_range(RangeCause::Split);
+    let install = makes_the_right_range(RangeCause::Snapshot);
+    let frozen = frozen_for(2, 7, 8);
+    let start = [crashed(1), frozen.clone(), restated(1, &[6])];
+    for (what, before) in [
+        ("at the freeze", vec![split.clone(), frozen.clone()]),
+        ("at a start", [vec![split.clone()], start.to_vec()].concat()),
+        ("not at all, by an install", vec![install.clone()]),
+        ("and again by an install", vec![frozen, install]),
+    ] {
+        let records = [before, merged_away(1, 6).to_vec()].concat();
+        assert_eq!(check_14(&records), Ok(()), "{what}");
+    }
+}
+
+#[test]
+fn a_merge_takes_no_range_that_its_freeze_did_not_leave() {
+    let live = || states_the_right_range(RangeState::Live);
+    let split = makes_the_right_range(RangeCause::Split);
+    let install = makes_the_right_range(RangeCause::Snapshot);
+    for (what, before) in [
+        ("never frozen", vec![split]),
+        ("let go again", vec![frozen_for(2, 7, 8), live()]),
+        ("installed and live", vec![install, live()]),
+        ("frozen into another range", vec![frozen_for(5, 7, 8)]),
+        ("frozen for another attempt", vec![frozen_for(2, 6, 8)]),
+        ("frozen by another entry", vec![frozen_for(2, 7, 6)]),
+    ] {
+        let records = [before, merged_away(1, 6).to_vec()].concat();
+        let said = check_14(&records).expect_err(what);
+        assert!(said.contains("its replica was last stated as"), "{said}");
+    }
+
+    let [merged, mut gone] = merged_away(1, 6);
+    if let TraceEvent::RangeRemoved { generation, .. } = &mut gone.event {
+        *generation = 5;
+    }
+    let said = check_14(&[frozen_for(2, 7, 8), merged, gone]).expect_err("another generation");
+    assert!(said.contains("at generation 5, and not 4"), "{said}");
+
+    let [mut merged, gone] = merged_away(1, 6);
+    if let TraceEvent::RangeMerged { right_applied, .. } = &mut merged.event {
+        *right_applied = 7;
+    }
+    let said = check_14(&[frozen_for(2, 7, 8), merged, gone]).expect_err("below the freeze");
+    assert!(said.contains("applied up to 7"), "{said}");
+}
+
+// Range 2, `[a, k)`, takes range 6, `[k, z)` at generation 4, by the attempt begun at 7, and is
+// `[a, z)` at generation 5. It splits at `k` again later, and range 9 is `[k, z)` at generation 6.
+const RIGHT: (u64, u64) = (6, u64::MAX);
+
+/// `node` states `range` over `start..z`, or `a..k`, in `state`.
+fn shows(
+    node: u64,
+    range: u64,
+    index: u64,
+    start: &[u8],
+    at: u64,
+    state: RangeState,
+) -> TraceRecord {
+    let end: &[u8] = if at < 4 { b"k" } else { b"z" };
+    let mut shown = stated(node, range, index, start, end, at);
+    if let TraceEvent::RangeDescriptor { state: of, .. } = &mut shown.event {
+        *of = state;
+    }
+    shown
+}
+
+/// Node 4's range 6, frozen for the attempt.
+fn waits() -> TraceRecord {
+    let state = RangeState::Subsumed {
+        into: 2,
+        into_start: user_key(b"a"),
+        begun: 7,
+        index: 8,
+    };
+    shows(4, 6, 8, b"k", 4, state)
+}
+
+/// Node 4's range 2 at `index`, in the attempt begun at `begun`, if one is.
+fn left(index: u64, begun: Option<u64>) -> TraceRecord {
+    let state = begun.map_or(RangeState::Live, |begun| RangeState::Merging {
+        right: 6,
+        right_generation: 4,
+        begun,
+    });
+    shows(4, 2, index, b"a", 3, state)
+}
+
+fn merged_range() -> TraceRecord {
+    shows(1, 2, 10, b"a", 5, RangeState::Live)
+}
+
+fn heir() -> TraceRecord {
+    shows(1, 9, 5, b"k", 6, RangeState::Live)
+}
+
+/// Node 4 removes its range 6 for `cause` and keeps a mark at never, told by its read `seq`.
+fn ends(why: RangeRemovedCause, seq: Option<u64>) -> TraceRecord {
+    let mut gone = removed(4, 6);
+    if let TraceEvent::RangeRemoved { cause, kept, .. } = &mut gone.event {
+        *cause = why;
+        *kept = seq.map(|seq| ananke_env::RemovalKept {
+            seq,
+            excluded_at: u64::MAX,
+            term: 5,
+            vote: None,
+        });
+    }
+    gone
+}
+
+/// An install on node 4 that names the Raft keys of `ranges`, and range 6 replaced by it.
+fn replaced_by(ranges: &[u64]) -> Vec<TraceRecord> {
+    let named = ranges.iter().map(|range| raft_span(*range)).collect();
+    vec![repaired(4, named), ends(RangeRemovedCause::Replaced, None)]
+}
+
+/// Node 4's read of its present run, answered by `range` at `at` to `voters`, and range 6
+/// collected on it.
+fn collected_on(range: u64, at: u64, voters: &[u64]) -> Vec<TraceRecord> {
+    let seq = run_of(4) + 1;
+    let answer = answered_with(4, range, seq, Some(at), voters);
+    vec![answer, ends(RangeRemovedCause::Ended, Some(seq))]
+}
+
+/// Node 4 crashed inside the deletion, and starts with `stated` and a mark of range 6 at never.
+fn cut(stated: &[TraceRecord], ranges: &[u64]) -> Vec<TraceRecord> {
+    let start = restated_leaving(4, ranges, &[RIGHT]);
+    [&[crashed(4)], stated, &[start]].concat()
+}
+
+fn ending(before: &[TraceRecord], deed: Vec<TraceRecord>) -> Result<(), String> {
+    let start = [waits(), restated(4, &[6])];
+    check_14(&[&start, before, &deed].concat())
+}
+
+#[test]
+fn a_replica_goes_once_its_range_has_ended_and_its_node_needs_it_no_more() {
+    let grown = || shows(4, 2, 10, b"a", 5, RangeState::Live);
+    let theirs = || shows(4, 9, 5, b"k", 6, RangeState::Live);
+    let both = [merged_range(), heir()];
+    for (what, before, deed) in [
+        (
+            "L's own install",
+            vec![left(9, Some(7)), merged_range()],
+            replaced_by(&[2, 6]),
+        ),
+        (
+            "cut",
+            vec![left(9, Some(7)), merged_range()],
+            cut(&[grown()], &[2]),
+        ),
+        ("an heir's install", both.to_vec(), replaced_by(&[9, 6])),
+        ("cut", both.to_vec(), cut(&[theirs()], &[9])),
+        (
+            "L goes with it",
+            [vec![left(6, None)], both.to_vec()].concat(),
+            replaced_by(&[9, 2, 6]),
+        ),
+        (
+            "cut",
+            [vec![left(6, None)], both.to_vec()].concat(),
+            cut(&[theirs()], &[9]),
+        ),
+        (
+            "L is past the attempt",
+            [vec![left(9, None)], both.to_vec()].concat(),
+            replaced_by(&[9, 6]),
+        ),
+        (
+            "an heir's answer",
+            both.to_vec(),
+            collected_on(9, 6, &[1, 2, 3]),
+        ),
+        ("cut", both.to_vec(), cut(&[], &[])),
+        (
+            "a crash before the deletion",
+            Vec::new(),
+            cut(&[waits()], &[6]),
+        ),
+    ] {
+        assert_eq!(ending(&before, deed), Ok(()), "{what}");
+    }
+}
+
+#[test]
+fn a_replica_stays_while_its_range_lives_or_its_node_needs_it() {
+    let lives = "nobody has shown another range";
+    let needs = "still needs it for the merge begun at 7";
+    let answer = "no leader answered its read";
+    let both = [merged_range(), heir()];
+    let with = |left: TraceRecord| [vec![left], both.to_vec()].concat();
+    let elsewhere = || shows(1, 9, 5, b"p", 6, RangeState::Live);
+    let below = || shows(1, 9, 5, b"k", 4, RangeState::Live);
+    let previous = || {
+        let seq = run_of(4) - 5;
+        vec![
+            answered_with(4, 9, seq, Some(6), &[1, 2, 3]),
+            ends(RangeRemovedCause::Ended, Some(seq)),
+        ]
+    };
+    let mut leased = collected_on(9, 6, &[1, 2, 3]);
+    if let TraceEvent::RangeCollectionAnswered { lease, .. } = &mut leased[0].event {
+        *lease = true;
+    }
+    let markless = vec![ends(RangeRemovedCause::Ended, None)];
+    for (what, before, deed, word) in [
+        (
+            "replaced, it lives",
+            vec![elsewhere()],
+            replaced_by(&[9, 6]),
+            lives,
+        ),
+        ("cut, it lives", vec![elsewhere()], cut(&[], &[]), lives),
+        (
+            "replaced, not above",
+            vec![below()],
+            replaced_by(&[9, 6]),
+            lives,
+        ),
+        ("cut, not above", vec![below()], cut(&[], &[]), lives),
+        (
+            "ended, not above",
+            vec![below()],
+            collected_on(9, 4, &[1, 2, 3]),
+            answer,
+        ),
+        (
+            "L has not begun",
+            with(left(6, None)),
+            replaced_by(&[9, 6]),
+            needs,
+        ),
+        (
+            "L merges",
+            with(left(9, Some(7))),
+            replaced_by(&[9, 6]),
+            needs,
+        ),
+        (
+            "collected, L has not begun",
+            with(left(6, None)),
+            collected_on(9, 6, &[1, 2, 3]),
+            needs,
+        ),
+        (
+            "collected, L merges",
+            with(left(9, Some(7))),
+            collected_on(9, 6, &[1, 2, 3]),
+            needs,
+        ),
+        (
+            "cut, L has not begun",
+            both.to_vec(),
+            cut(&[left(6, None)], &[2]),
+            needs,
+        ),
+        (
+            "cut, L merges",
+            both.to_vec(),
+            cut(&[left(9, Some(7))], &[2]),
+            needs,
+        ),
+        (
+            "no install",
+            both.to_vec(),
+            vec![ends(RangeRemovedCause::Replaced, None)],
+            "no install",
+        ),
+        (
+            "another's install",
+            both.to_vec(),
+            replaced_by(&[9]),
+            "no install",
+        ),
+        ("the previous run's read", both.to_vec(), previous(), answer),
+        (
+            "without its first key",
+            vec![merged_range(), elsewhere()],
+            collected_on(9, 6, &[1, 2, 3]),
+            answer,
+        ),
+        (
+            "it names the node",
+            both.to_vec(),
+            collected_on(9, 6, &[1, 2, 4]),
+            answer,
+        ),
+        ("by a lease", both.to_vec(), leased, answer),
+        (
+            "no mark",
+            both.to_vec(),
+            markless,
+            "keeps no mark of it at never",
+        ),
+    ] {
+        let said = ending(&before, deed).expect_err(what);
+        assert!(said.contains(word), "{what}: {said}");
+    }
+}
+
+/// Ends of a range that the lists above leave out.
+#[test]
+fn revm3bb_ends_of_a_range() {
+    let ok = |what: &str, before: &[TraceRecord], deed: Vec<TraceRecord>| {
+        assert_eq!(ending(before, deed), Ok(()), "{what}");
+    };
+    let bad = |what: &str, before: &[TraceRecord], deed: Vec<TraceRecord>| {
+        assert!(ending(before, deed).is_err(), "{what}");
+    };
+    let own = || shows(4, 9, 5, b"k", 6, RangeState::Live);
+    let merging = [merged_range(), left(7, Some(7))];
+    ok("one switch took both", &merging, cut(&[own()], &[9]));
+    bad(
+        "the left one stays",
+        &merging,
+        cut(&[left(7, Some(7)), own()], &[2, 9]),
+    );
+    let lost = record(
+        4,
+        TraceEvent::RaftRefused {
+            server: 4,
+            reason: String::new(),
+        },
+    );
+    let start = restated_leaving(4, &[], &[RIGHT]);
+    ok("a lost engine", &[], vec![crashed(4), lost, start]);
+    let later = [merged_range(), left(12, Some(12))];
+    ok("a later attempt", &later, collected_on(2, 5, &[1, 2, 3]));
+    bad(
+        "it is a voter",
+        &[merged_range()],
+        collected_on(2, 5, &[1, 2, 4]),
+    );
+    let mut low = collected_on(2, 5, &[1, 2, 3]);
+    for deed in &mut low {
+        if let TraceEvent::RangeRemoved {
+            kept: Some(kept), ..
+        } = &mut deed.event
+        {
+            kept.excluded_at = 6;
+        }
+    }
+    bad("a mark below never", &[merged_range()], low);
+    let mut deletion = replaced_by(&[6]);
+    ok("an install", &[merged_range()], deletion.clone());
+    if let TraceEvent::SpanInstalled { added, repair, .. } = &mut deletion[0].event {
+        added.clear();
+        *repair = None;
+    }
+    bad("a deletion's switch", &[merged_range()], deletion);
+}
