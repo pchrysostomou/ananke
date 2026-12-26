@@ -12,6 +12,7 @@ use ananke_env::sim::TraceRecord;
 use ananke_env::{ClientOp, DropReason, Instant, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::{self, Checker, IncomingJudged};
+use ananke_raft::message::Message;
 use ananke_raft::store::{LOST_STATE, STORE_MARKER};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::NodeVariants;
@@ -5989,4 +5990,152 @@ fn on_the_sweeps_disk_the_install_silence_deposes_the_leader_under_either_count(
             );
         }
     }
+}
+
+/// What `follower` got of the snapshot streams of `leader` and what it answered, in words and in
+/// the order of the trace: a chunk when it is delivered, an answer when it is sent.
+// D-254
+fn on_the_stream(report: &raft::Report, leader: u64, follower: u64) -> Vec<(Instant, String)> {
+    let mut chunks = BTreeMap::new();
+    let mut steps = Vec::new();
+    for record in &report.records {
+        match &record.event {
+            TraceEvent::MessageSent {
+                id,
+                from,
+                to,
+                payload,
+            } => {
+                let ends = (raft::server_of(*from), raft::server_of(*to));
+                for (_, message) in raft::messages_of(payload) {
+                    match message {
+                        Message::InstallSnapshot {
+                            file, offset, done, ..
+                        } if ends == (Some(leader), Some(follower)) => {
+                            let last = if done { ", the last" } else { "" };
+                            let file = String::from_utf8_lossy(&file).into_owned();
+                            chunks.insert(*id, format!("{file} at {offset}{last}"));
+                        }
+                        Message::InstallSnapshotResponse {
+                            file,
+                            offset,
+                            status,
+                            ..
+                        } if ends == (Some(follower), Some(leader)) => {
+                            let file = String::from_utf8_lossy(&file).into_owned();
+                            steps.push((record.at, format!("{status:?} {file} to {offset}")));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TraceEvent::MessageDelivered { id, .. } => {
+                steps.extend(chunks.get(id).map(|chunk| (record.at, chunk.clone())));
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+/// Seed 1268, which a ten-thousand-seed night found: a snapshot stream that no answer ends, so that
+/// no client write completes after the last heal.
+///
+/// The checkpoint that leader 2 of term 11 streams to server 1 has a flipped bit. Server 1 refuses
+/// it, and the stream starts anew. A late copy of the refused pass's last chunk ends the new pass
+/// right after its first file, and the table that the leader sent meanwhile reaches a server that
+/// has no stream. As built the table begins one. The first file comes behind it and is taken, and
+/// server 1 answers with that file. The leader sends the table, which server 1 holds already, and
+/// the answer is the same again, until the run ends.
+///
+/// With D-254 the same table arrives at the same server and begins nothing. Server 1 asks for the
+/// stream from its start, and installs.
+// D-254
+#[test]
+fn seed_1268_a_late_chunk_begins_a_stream_that_no_answer_ends_as_built() {
+    const RANGE: u64 = 2;
+    const TABLE: &str = "000014.sst at 0";
+    const FIRST_FILE: &str = "More RAFT-FORMAT to 74";
+    // From the refusal of the damaged checkpoint to the table that finds no stream.
+    const BOTH: [&str; 6] = [
+        "Restart  to 0",
+        "RAFT-FORMAT at 0",
+        "MANIFEST-000001 at 0, the last",
+        FIRST_FILE,
+        "Restart  to 0",
+        TABLE,
+    ];
+    let built = run_before_d_254(1268, Variant::Correct);
+    let why = built
+        .check()
+        .expect_err("seed 1268 is no longer caught as built: read its stream to server 1");
+    assert!(
+        why.starts_with(
+            "seed 1268: liveness: no client write to k0 completed after the last heal at \
+             Instant(11.131s)"
+        ),
+        "the violation seed 1268 is pinned for: {why}"
+    );
+    let now = raft::run(1268, Variant::Correct);
+    assert_eq!(now.check(), Ok(()), "seed 1268 on the server as it stands");
+
+    let from_the_refusal = |report: &raft::Report| -> Vec<(Instant, String)> {
+        on_the_stream(report, 2, 1)
+            .into_iter()
+            .skip_while(|(_, step)| !step.starts_with("Restart"))
+            .collect()
+    };
+    let (as_built, as_it_stands) = (from_the_refusal(&built), from_the_refusal(&now));
+    for (steps, then) in [
+        (
+            &as_built,
+            ["RAFT-FORMAT at 0", "More 000014.sst to 677", FIRST_FILE],
+        ),
+        (
+            &as_it_stands,
+            ["Restart  to 0", "RAFT-FORMAT at 0", FIRST_FILE],
+        ),
+    ] {
+        let words: Vec<&str> = steps
+            .iter()
+            .take(9)
+            .map(|(_, step)| step.as_str())
+            .collect();
+        assert_eq!(words, [&BOTH[..], &then[..]].concat());
+    }
+
+    // As built, the table and that one answer are all there is from here to the end of the run.
+    let rest = &as_built[9..];
+    let other = rest
+        .iter()
+        .find(|(_, step)| step != TABLE && step != FIRST_FILE);
+    assert_eq!(other, None, "the stream of seed 1268 goes on as built");
+    let looped = built.duplicate_chunk_loop(2, RANGE, 1, built.last_heal);
+    assert!(looped > 400, "481 times after the last heal: {looped}");
+    let (last, end) = (
+        rest.last().expect("the loop").0,
+        built.records.last().expect("a trace").at,
+    );
+    assert!(
+        end.as_nanos() - last.as_nanos() < 100_000_000,
+        "the loop ends at {last:?} and the run at {end:?}"
+    );
+
+    // As it stands, server 1 installs a snapshot between the table and the last heal.
+    let table = as_it_stands[5].0;
+    assert!(
+        now.records.iter().any(|record| {
+            record.at > table
+                && record.at < now.last_heal
+                && matches!(
+                    record.event,
+                    TraceEvent::RaftSnapshot {
+                        server: 1,
+                        taken: false,
+                        ..
+                    }
+                )
+        }),
+        "server 1 installs nothing after the table at {table:?}"
+    );
 }
