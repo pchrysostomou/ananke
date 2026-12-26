@@ -94,8 +94,7 @@ use std::time::Duration;
 use ananke_env::moirae::Export;
 use ananke_env::sim::{RunHeader, Sim, SimConfig, TraceRecord};
 use ananke_env::{
-    Clock, DropReason, Either, Environment, Instant, MessageId, Network, NodeId, Socket,
-    TraceEvent, race,
+    Clock, DropReason, Either, Environment, Instant, Network, NodeId, Socket, TraceEvent, race,
 };
 use ananke_raft::apply::Command;
 use ananke_raft::client::{Reply, Request};
@@ -112,9 +111,8 @@ use ananke_shard::variant::NodeVariants;
 
 use crate::lin::{self, History};
 use crate::raft::{
-    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, Judged, LIVENESS_TIMEOUTS,
-    OP_TIMEOUT, SLICE, TICK, WRITE_TIMEOUT, admin_addr, client_on, election_max, leader_of_range,
-    server_addr, server_of,
+    self, CLIENTS, ClientStats, Cluster, DIR, DRIFT_BOUND_PPM, Judged, LIVENESS_TIMEOUTS, SLICE,
+    TICK, admin_addr, client_on, election_max, leader_of_range, server_addr, server_of,
 };
 
 /// The raft sweep's snapshot threshold, which the membership servers run too, so that
@@ -769,16 +767,6 @@ pub struct Report {
     pub clients: ClientStats,
 }
 
-/// One client operation that says something of its range ([`Report::heard_after_heal_of`]).
-// D-222
-#[derive(Clone, Copy, Debug)]
-struct Heard {
-    /// Whether it is a write.
-    write: bool,
-    /// Whether it returned.
-    returned: bool,
-}
-
 impl Report {
     /// The trace as moirae JSONL, written from [`Report::records`] under the run's
     /// header now, when it is asked for, rather than at the end of every run; the
@@ -831,6 +819,20 @@ impl Report {
     #[must_use]
     pub fn snapshot_fed_joiners(&self) -> Vec<(u64, Instant, u64)> {
         snapshot_fed_joiners_of(&self.records, self.grow)
+    }
+
+    /// The servers joining the configuration that the leader's log was outrunning when the
+    /// driver stopped driving the grow (#382). Each had been fed at least two snapshots, the
+    /// last less than [`FED_LATELY`] before, and by the time it had installed either of the last
+    /// two, the leader had compacted its log past that snapshot. So the next entry it needed was
+    /// gone, and the leader gave it another snapshot.
+    ///
+    /// Nothing holds a server up there but the pace of the log, which the clients set. A joiner
+    /// that is given nothing, or that nobody hears, is not among these.
+    // D-236
+    #[must_use]
+    pub fn outrun_joiners(&self) -> Vec<u64> {
+        outrun_joiners_of(&self.records, self.grow)
     }
 
     /// The ranges this run's cluster holds.
@@ -903,7 +905,7 @@ impl Report {
     ///
     /// This is what makes "no write of the range completed after the heal" evidence of a
     /// wedge. The network here drops a twentieth of the messages. A client that gets no answer
-    /// to a write does not send it again, and gives it up after [`WRITE_TIMEOUT`]. And a run
+    /// to a write does not send it again, and gives it up after [`raft::WRITE_TIMEOUT`]. And a run
     /// can ask a range for a single write after the heal. Seed 4088 did: the network lost the
     /// request, range 2 went on answering reads, and the clause called the range wedged
     /// (nightly 51762051463, the only failure of ten thousand). A write whose client still
@@ -931,72 +933,21 @@ impl Report {
     #[must_use]
     pub fn operations_after_heal_of(&self, range: u64) -> (usize, usize) {
         let heard = self.heard_after_heal_of(range);
-        (heard.len(), heard.iter().filter(|it| it.returned).count())
+        let returned = heard.iter().filter(|it| it.returned.is_some()).count();
+        (heard.len(), returned)
     }
 
-    /// The operations of `range` asked for at or after the last heal that say something of it.
-    /// One that returned does. So does one of which a request was delivered to a server, if
-    /// its client's wait for it ([`WRITE_TIMEOUT`], or [`OP_TIMEOUT`] for a read) was over
-    /// before the run ended.
+    /// The operations of `range` asked for at or after the last heal that say something of it
+    /// ([`raft::heard`]).
     ///
-    /// A request that was dropped says nothing of the servers: the network lost it, cut the
-    /// link or let no frame of that length through, or the client's own send queue was full.
-    /// The one drop that does, for a server that is not there, fails the run by itself
-    /// ([`Report::gone_after_heal`]).
+    /// A request that was dropped says nothing of the servers. The one drop that does, for a
+    /// server that is not there, fails the run by itself ([`Report::gone_after_heal`]).
     // D-222
-    fn heard_after_heal_of(&self, range: u64) -> Vec<Heard> {
+    fn heard_after_heal_of(&self, range: u64) -> Vec<raft::Heard> {
         let key_range = self.cluster.key_range();
-        let end = self.records.last().map_or(self.last_heal, |r| r.at);
-        // Each operation, by its client and its own number: whether it is a write, and whether
-        // its client's wait was over at the end.
-        let mut asked: BTreeMap<(u64, u64), (bool, bool)> = BTreeMap::new();
-        let mut sends: BTreeMap<(u64, u64), u64> = BTreeMap::new();
-        let mut under_way: BTreeMap<MessageId, (u64, u64)> = BTreeMap::new();
-        let mut heard: BTreeMap<(u64, u64), Heard> = BTreeMap::new();
-        for record in &self.records {
-            match &record.event {
-                TraceEvent::ClientInvoke { client, seq, op }
-                    if record.at >= self.last_heal && key_range(op.key()) == range =>
-                {
-                    let write = op.is_write();
-                    let wait = if write { WRITE_TIMEOUT } else { OP_TIMEOUT };
-                    asked.insert((*client, *seq), (write, record.at + wait < end));
-                }
-                TraceEvent::ClientSend {
-                    client,
-                    seq,
-                    invoked,
-                    ..
-                } if asked.contains_key(&(*client, *invoked)) => {
-                    sends.insert((*client, *seq), *invoked);
-                }
-                TraceEvent::MessageSent {
-                    id, from, payload, ..
-                } if server_of(*from).is_none() => {
-                    if let Some(request) = self.cluster.decode_request(payload.clone())
-                        && let Some(invoked) = sends.get(&(request.client, request.seq))
-                    {
-                        under_way.insert(*id, (request.client, *invoked));
-                    }
-                }
-                TraceEvent::MessageDelivered { id, .. } => {
-                    if let Some(operation) = under_way.get(id)
-                        && let (write, true) = asked[operation]
-                    {
-                        let returned = false;
-                        heard.entry(*operation).or_insert(Heard { write, returned });
-                    }
-                }
-                TraceEvent::ClientReturn { client, seq, .. } => {
-                    if let Some((write, _)) = asked.get(&(*client, *seq)) {
-                        let (write, returned) = (*write, true);
-                        heard.insert((*client, *seq), Heard { write, returned });
-                    }
-                }
-                _ => {}
-            }
-        }
-        heard.into_values().collect()
+        raft::heard(&self.records, self.cluster, self.last_heal, |key| {
+            key_range(key) == range
+        })
     }
 
     /// The first server that a message did not find after the last heal, and when: no socket was
@@ -1791,6 +1742,58 @@ fn snapshot_fed_joiners_of(
     joiners
 }
 
+/// How long before the end of the grow a joiner's last install may have ended for the leader's
+/// log to be outrunning it. A stream and its install take about 0.3 s in this scenario.
+// D-236
+const FED_LATELY: Duration = Duration::from_secs(1);
+
+/// [`Report::outrun_joiners`] over a trace's records and the window the grow was driven in, so
+/// that it can be asked of records built by hand.
+// D-236
+fn outrun_joiners_of(records: &[TraceRecord], grow: Option<(Instant, Instant)>) -> Vec<u64> {
+    let Some((from, grow_end)) = grow else {
+        return Vec::new();
+    };
+    let mut leader = None;
+    let mut compacted: BTreeMap<u64, u64> = BTreeMap::new();
+    // For each joiner its installs: when, of which index, and whether the leader's log began
+    // past it by then.
+    let mut fed: BTreeMap<u64, Vec<(Instant, u64, bool)>> = BTreeMap::new();
+    for record in records.iter().take_while(|record| record.at <= grow_end) {
+        match record.event {
+            TraceEvent::RaftLeader { server, .. } => leader = Some(server),
+            TraceEvent::RaftCompacted {
+                server, through, ..
+            } => {
+                compacted.insert(server, through);
+            }
+            TraceEvent::RaftSnapshot {
+                server,
+                last_index,
+                taken: false,
+                ..
+            } if server > INITIAL_VOTERS && record.at >= from => {
+                let past = leader.and_then(|leader| compacted.get(&leader));
+                let outrun = past.is_some_and(|through| *through > last_index);
+                let installs = fed.entry(server).or_default();
+                // The adoption after an install states the same snapshot again.
+                if installs.last().is_none_or(|last| last.1 != last_index) {
+                    installs.push((record.at, last_index, outrun));
+                }
+            }
+            _ => {}
+        }
+    }
+    let outrun = |installs: &[(Instant, u64, bool)]| {
+        matches!(installs, [.., before, last]
+            if before.2 && last.2 && grow_end.duration_since(last.0) < FED_LATELY)
+    };
+    fed.into_iter()
+        .filter(|(_, installs)| outrun(installs))
+        .map(|(joiner, _)| joiner)
+        .collect()
+}
+
 /// What the sliced advance watches for, as the sweep's does.
 struct Watch {
     slices: u32,
@@ -2393,12 +2396,13 @@ mod tests {
     //! refusal at any tier, so neither the fold's bounds nor the refusal clause is
     //! held by a sweep; both are held here.
 
+    use ananke_env::MessageId;
     use ananke_raft::core::Variant;
     use ananke_raft::node::SINGLE_GROUP;
     use ananke_shard::range_variant::RangeVariant;
 
     use super::*;
-    use crate::raft::client_addr;
+    use crate::raft::{OP_TIMEOUT, WRITE_TIMEOUT, client_addr};
 
     fn at(millis: u64) -> Instant {
         Instant::from_nanos(millis * 1_000_000)
@@ -2496,6 +2500,63 @@ mod tests {
         );
     }
 
+    /// A joiner is outrun by the leader's log only while it is fed one snapshot after another
+    /// and each is behind that log once it is installed. Each case takes one part of that away.
+    // D-236
+    #[test]
+    fn a_joiner_is_outrun_only_while_each_snapshot_it_gets_is_behind_the_log() {
+        let leads = |millis, server| {
+            let event = TraceEvent::RaftLeader {
+                server,
+                range: SINGLE_GROUP,
+                term: 1,
+                last_index: 1,
+            };
+            record(millis, event)
+        };
+        let compacts = |millis, server, through| {
+            let event = TraceEvent::RaftCompacted {
+                server,
+                range: SINGLE_GROUP,
+                through,
+            };
+            record(millis, event)
+        };
+        let until = |millis| Some((at(100), at(millis)));
+        let outrun = |records: &[TraceRecord]| outrun_joiners_of(records, until(3_000));
+        // Two snapshots, each behind the log by the time it is installed.
+        let run = vec![
+            leads(50, 1),
+            compacts(1_900, 1, 20),
+            installed(2_000, 4, 10),
+            compacts(2_300, 1, 30),
+            installed(2_400, 4, 20),
+        ];
+        assert_eq!(outrun(&run), [4]);
+        assert!(outrun_joiners_of(&run, None).is_empty(), "no grow");
+        let late = outrun_joiners_of(&run, until(3_400));
+        assert!(late.is_empty(), "fed nothing in the last second");
+        // The leader's log still has what follows the third.
+        let caught = [&run[..], &[installed(2_700, 4, 30)]].concat();
+        assert!(outrun(&caught).is_empty(), "the last is as new as the log");
+        // One snapshot, stated again when it is adopted, is not two.
+        let once = [&run[..3], &[installed(2_100, 4, 10)]].concat();
+        assert!(outrun(&once).is_empty(), "one snapshot");
+        // Server 1 compacted its log, and server 2 leads: that one has every entry.
+        let another = [&run[..1], &[leads(1_800, 2)], &run[1..]].concat();
+        assert!(outrun(&another).is_empty(), "not the leader's log");
+        // An initial voter joins nothing.
+        let voter = INITIAL_VOTERS;
+        let of_a_voter = [
+            run[0].clone(),
+            run[1].clone(),
+            installed(2_000, voter, 10),
+            run[3].clone(),
+            installed(2_400, voter, 20),
+        ];
+        assert!(outrun(&of_a_voter).is_empty(), "no joiner");
+    }
+
     /// A store refused for anything but lost state fails the run (D-058): no crash is
     /// scheduled in this scenario, so such a refusal is an install's adoption gone
     /// wrong — a configuration key its repair wrote out of step with the log — and must
@@ -2564,9 +2625,14 @@ mod tests {
     /// and where range 5 is cut, range 4 is still owed the write that it was asked. Seed 1969
     /// has the whole shape again. So has about every third seed after it: 91 of the 300 from
     /// 1969 on.
+    ///
+    /// D-231 serves some reads earlier, which moved seed 1969 off the shape: where range 5 is cut,
+    /// range 4 is still owed a write. The first from 1969 on that has the whole shape is seed 1972
+    /// again. 327 of the 1,000 from 1969 on have it, where 329 did.
     // PROPOSED(D-127)
-    // D-195: from seed 1972. D-166: back to it from seed 1973. D-221: to seed 1969.
-    const SHAPE_SEED: u64 = 1969;
+    // D-195: from seed 1972. D-166: back to it from seed 1973. D-221: to seed 1969. D-231: back
+    // to seed 1972.
+    const SHAPE_SEED: u64 = 1972;
 
     /// Seed 1969, pinned in CLAUDE.md's absence form: **on this tree no range of its run
     /// is left unasked for a write after the heal**, so the situation it was pinned for is
@@ -2626,9 +2692,9 @@ mod tests {
     /// The run was seed 1969's own until PROPOSED D-127, whose answers to the chunks a node
     /// holds moved its schedule so that no range of it was asked reads before its first write
     /// after the heal any more, and seed 1972's until D-195 moved that one's schedule off the
-    /// shape. Then it was seed 1973's until D-166 and seed 1972's again until D-209 and D-213,
-    /// and it is seed 1969's own once more, the first from 1969 on that carries it
-    /// ([`SHAPE_SEED`]).
+    /// shape. Then it was seed 1973's until D-166, seed 1972's again until D-209 and D-213, and
+    /// seed 1969's own until D-231. It is seed 1972's once more, the first from 1969 on that
+    /// carries it ([`SHAPE_SEED`]).
     ///
     /// On 314ac8f the seed's range 5 was asked for reads and no write after the heal, and
     /// answered every read. On this tree no range of the run is left so (the pin above),
@@ -2661,6 +2727,7 @@ mod tests {
     // D-195: built on seed 1973, since D-195 moved seed 1972 off it.
     // D-166: built on seed 1972 again, since D-166 moved seed 1973 off it and 1972 back.
     // D-221: built on seed 1969 again, since D-209 and D-213 moved seed 1972 off it.
+    // D-231: built on seed 1972 again, since D-231 moved seed 1969 off it.
     #[test]
     fn a_range_not_asked_for_a_write_after_the_heal_is_no_evidence_and_one_asked_still_is() {
         let mut report = run_on(Cluster::Node, SHAPE_SEED, Variant::Correct);
@@ -2881,7 +2948,7 @@ mod tests {
             panic!("the last record of the write is its message, not {sent:?}");
         };
         let gone = format!(
-            "seed 1969: server {} is gone: at {:?}, after the last heal at {heal:?}, a message \
+            "seed {SHAPE_SEED}: server {} is gone: at {:?}, after the last heal at {heal:?}, a message \
              found no socket at its address, and this scenario stops no server",
             server_of(to).expect("the write went to a server"),
             sent.at
@@ -3037,10 +3104,11 @@ mod tests {
     /// before it, this was the only range that completed no write after the heal.
     ///
     /// The nodes run as they did when the seed was found, which is what
-    /// `EntryLeavesOutAddresses` keeps. Since D-223 a leader asks range 0 about servers 4 and
-    /// 5 before they join, so every run of this scenario is another one, and none of a hundred
-    /// thousand uniform ones has such a range.
-    // D-222: a write that no server heard is no evidence. D-223: the run as it was found.
+    /// `EntryLeavesOutAddresses` and `UnroutedAnswerDropped` keep. Since D-223 a leader asks
+    /// range 0 about servers 4 and 5 before they join, so every run of this scenario is another
+    /// one, and none of a hundred thousand uniform ones has such a range. Since D-230 servers 4
+    /// and 5 answer a leader that they have no address of.
+    // D-222: a write that no server heard is no evidence. D-223, D-230: the run as it was found.
     #[test]
     fn seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal() {
         const RANGE: u64 = 2;
@@ -3049,7 +3117,10 @@ mod tests {
             4088,
             Variant::Correct,
             NodeVariants::correct(),
-            RangeVariants::of(&[RangeVariant::EntryLeavesOutAddresses]),
+            RangeVariants::of(&[
+                RangeVariant::EntryLeavesOutAddresses,
+                RangeVariant::UnroutedAnswerDropped,
+            ]),
         );
         assert!(report.uniform(), "seed 4088 is uniformly scheduled");
         let key_range = Cluster::Node.key_range();
