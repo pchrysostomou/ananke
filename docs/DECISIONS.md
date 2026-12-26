@@ -48207,4 +48207,143 @@ the two.
 
 ---
 
-_Next entry: D-252. Add one before implementing anything not covered above._
+## D-253 — The sharded sweep also draws the three moves that go wrong most easily (SHARD.md §10, §12; Stage D; follows D-239)
+
+Decided 2026-12-26 under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Words.** A *range* is a piece of the keyspace that three nodes hold, its *voters*. One of them, the *leader*, takes
+the writes and puts them in the range's *log*. A *split* cuts a range in two and is an entry of that log. A *move*
+takes one voter's place away and gives it to another node, the *node that comes*. That node first *catches up*: the
+leader sends it a *checkpoint*, a copy of the range at some place of the log, and then the entries after it. Only then
+do the voters change. The *operator* is the client that asks for a move, and the *driver* the one that asks for splits
+all through a run. The *sweep* is the random test, one run for each *seed*. It breaks things for a while, the *faults'
+time*.
+
+**Question.** D-239 lets a seed that draws a shape, seven in eight, make one *plain* move. SHARD.md §12 also asks for
+four situations in which earlier work found faults. How often does the plain move come to them, and what has to be
+drawn for the others? No server changes.
+
+### What the plain move reaches, and what is drawn
+
+Over seeds 0 to 999, before anything was drawn for them
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51936096243)):
+
+| | situation | seeds | what is done |
+|---|---|---|---|
+| a | a node that is no voter applies a split, so it must drop the right half's keys and make no replica of it (D-228) | 43 | drawn: `Kind::AfterSplit` |
+| b | the leader crashes while the node that comes catches up, and the change is lost with it (D-032, D-234) | 62 | drawn: `Kind::LeaderLost` |
+| c | a split is asked for while a move is under way, and the leader refuses it (Q23) | 104 | counted, not drawn |
+| d | a node is given a range again whose replica it had deleted, because the range had left it or because a move to it had come to nothing (Q26) | 37 | drawn: `Kind::Back` |
+
+A hundred seeds, the tier of CI, miss a situation that 104 of 1,000 reach once in 58,000 tries. So (c) needs no draw.
+The bar for the other three is 67 of 1,000: a hundred seeds miss that once in 1,000 tries.
+
+- Of 32 seeds that move something, 8 draw (a), 4 draw (b), 4 draw (d) and 16 make the plain move. The shares are set
+  by what each draw was measured to reach, so that all three pass the bar and half stay plain.
+- The new numbers come from the stream `shard-moves` after the plain move's five, so every other draw stays where it was.
+- **After a split.** The operator splits the range and moves the left half at once. It comes in the first half of the
+  faults' time: the driver splits ranges too, and fewer and fewer have the four keys that a split needs. Where every
+  moving seed drew it, 286 of 861 came to (a) so, and 246 with the whole time. Where the drawn range has too few keys,
+  the operator goes on to the next one that has enough. Before it did, half of those moves had no split in front of
+  them, and 51 of 260 came to (a).
+- **Leader lost.** `Fault::CrashFeeding` crashes the node that the operator sent the change to, 0 to 250 ms after it
+  was sent. Half of the nodes that come have caught up 321 ms after the leader took the change.
+- **Back.** The first move comes in the first third of the faults' time, and then the range goes back to the node that
+  it left. That node deletes its replica only after a long silence (Q27), so the operator is refused until then and
+  asks again.
+
+### The operator that is quick enough
+
+A leader takes a new checkpoint every 12 entries, and the node that comes applies the split only if its checkpoint is
+from before it. The first operator waited for the split's answer and began 413 ms after the split, at the median. Then
+107 of 861 seeds came to (a) where every one drew it. Now it first registers the node that comes, for a split changes no
+voters. A process of its own asks for the split, the one that asks for the driver's, so D-092's check holds it too. The
+move begins beside it, with the left half as SHARD.md §5 says that a split leaves it. Nothing is assumed:
+`MoveDriver::begin` begins only if the range's leader has exactly that, and is asked again for a second at most. Of the
+moves that begin within a second of the split, half begin within 39 ms.
+
+### How often each is reached
+
+Seeds 0 to 9,999, the full check ([run](https://github.com/pchrysostomou/ananke/actions/runs/51958264685)):
+
+| | drawn on | reached on | on all seeds | a hundred seeds miss it once in |
+|---|---|---|---|---|
+| a, after a split | 2,229 | 787 | 1,138 | 3,600 |
+| b, the leader lost | 1,073 | 846 | 1,459 | 6,900 |
+| d, back | 1,079 | 705 | 1,274 | 1,500 |
+| c, a split refused | not drawn | | 1,156 | 216,000 |
+
+On (d) the table counts both ways to it. A plain move never brings a range back, so it reaches (d) only by a move that
+came to nothing and was begun again. Of the 105 seeds below 1,000 that draw `Kind::Back`, 67 come to (d): 58 give the
+range back to the node that it had left, and 9 only begin a failed move again
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51965808172)).
+
+Of the 861 seeds below 1,000 that move something, 432 make the plain move. A seed with a harder one is good for the
+plain one's checks too, for each of them begins as a plain move or ends as one. The sweep now takes 5,735.7 CPU
+seconds at 10,000 seeds, by D-206's recipe on three machines
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51957803208)). It was 5,227.5.
+
+- **What is asserted.** From a hundred seeds on, each draw came to its situation on a seed that drew it, and a split
+  was refused while a node caught up. From a thousand on, more than one in six of the seeds that drew (a) came to it,
+  and more than one in three of those that drew (b) or (d). On every run, no replica applied a split as nothing under
+  a joint configuration, the one in force while the voters change, for a leader refuses such a split.
+- **What a hundred seeds do not hold.** A seed whose draw does nothing still comes to its situation now and then, as a
+  plain move does. A hundred seeds draw (a) about 26 times. An operator that asks for no split came to (a) on 2 of
+  them, and CI is green under it. The tiers of 1,000 and 10,000 seeds are not: on 1,000 it is 12 of 213, against 82.
+- **The breaks.** Each draw switched off, each count blind: seven breaks, each red by the assertion made for it, and
+  the control green ([run](https://github.com/pchrysostomou/ananke/actions/runs/51944253663)). Then four in which the
+  draw stays and its part goes, at 1,000 seeds: no split is asked for, the split's left half is given a wrong
+  generation, the range never goes back, another node than the leader crashes. Each is red by the bar of a thousand
+  seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51968274370)). A leader that lets a split through under a joint configuration is red by the last
+  assertion, on seed 96 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957659855)).
+
+### What the harder moves found
+
+- **No seed of the 10,000 is red.** Two were in trial runs, 184 and 493, before the timer check measured a hold for a
+  deletion from the deletion's turn (#407, the entry before this one). Seed 184's node held the replica at 8,760.9 ms,
+  ended installs of three other ranges at 8,770.3, 8,919.5 and 9,053.2, and deleted at 9,062.6. Seed 493's held at
+  8,153.1 ms, ended three installs too, and deleted at 8,736.8, which is 583.5 ms in all and 81.5 ms from the turn
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957659855)). Both pass now, also where every seed
+  draws (a).
+- **The room that the timer check has left** (#412). The 10,000 seeds have 7,177 holds for a deletion, and 331 of them
+  waited behind another job. Four last longer than 230 ms from their turn, by the node's clock, against the 300 ms of
+  the check ([run](https://github.com/pchrysostomou/ananke/actions/runs/51960005995)). On the seeds that the check is
+  asked of, the ones scheduled uniformly, the longest is 258.1 ms, on seed 1549. That is the figure of the plain move,
+  so 41.9 ms are left. But **one hold on a seed that is not asked is past the bound**: 382.2 ms, on seed 2614. Its
+  node held range 43 at 8,513.9 ms. The turn is 8,528.0, where a take from before the hold ended. Two takes that began
+  in the hold stood before the deletion too, and ended at 8,679.3 and 8,819.3. The deletion came at 8,910.0. The node
+  did nothing wrong, and #412 describes this case.
+- **The variants**, at 1,000 seeds with the plain move and with these
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51958723401)): of the thirteen that print a rate none is
+  caught clearly less often. `RefuseOneRangeOnly` lost the most, from 314 to 306, and `RefillNotResent` gained the
+  most, from 291 to 432. One test of the 22 was red, see the next point.
+- **A leader that stopped at a wrong answer.** `IdBlockResumed` hands out range ids that an earlier run of the node had
+  given. On its seed 129, which draws (d), range 2 splits twice, at entries 61 and 139 of its log, and both right halves
+  get the id 19 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51960508466)). Then a follower of the first
+  one acknowledges more than the second one's leader has. `last - progress.matched` in `crates/ananke-raft/src/core.rs`
+  went below zero, and the run ended in a panic before check 18 could read it. Such a follower is not behind, so the
+  difference stops at zero now. No correct node gives an id twice, and none goes through this. The seed is caught by
+  check 18 like the others ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962088176); its page is red
+  for a third case that never ran, since its patch did not apply), and
+  `an_answer_that_says_more_than_the_log_holds_stops_no_leader` holds the core: with the difference as it was it is red
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962187785)). A follower that acknowledges all that it
+  has, and not only what it was sent, comes to that line too. With one, the old line panics on six seeds of the first
+  1,000 of the membership sweep. The new one lets the run go on, and the check on a commit's majority names eleven,
+  those six among them ([run](https://github.com/pchrysostomou/ananke/actions/runs/51966969115)).
+
+**Check 22.** A leader may take a change of voters only after it has applied the first entry of its own term. The first lines of
+`Raft::on_change` alone decide that. By reading, none of Stage D's twelve broken servers changes them, what the leader
+counts as applied, or the records that the check reads. `ChangeWhileFrozen` breaks the clause, and Stage E builds it.
+
+**SHARD.md §12** asked for splits applied as nothing under a joint configuration. No correct run has any, so they are asserted zero.
+
+### Not covered
+
+- No replica that was deleted answered after its node had the range again (Q26), on any of the 10,000 seeds.
+- A node that comes and stands still in the middle of its move (#378) is not drawn.
+- That no variant breaks check 22 is shown by reading, and by no run.
+
+---
+
+_Next entry: D-254. Add one before implementing anything not covered above._
