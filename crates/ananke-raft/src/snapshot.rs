@@ -14,7 +14,8 @@
 //!
 //! Streaming is `InstallSnapshot` chunks of at most `snapshot_chunk` bytes, each
 //! naming its file, the offset the data starts at and the file's total size, files
-//! in the order the checkpoint directory lists them. [`Sender`] is the leader's
+//! in one order: the format record, and then the others by name, as the checkpoint
+//! directory lists them (D-254). [`Sender`] is the leader's
 //! bookkeeping: one chunk outstanding, the receiver's acknowledgement naming the
 //! next byte it wants, so a resend after loss resumes from the last acknowledged
 //! offset of the last file rather than from zero (RAFT.md §1). [`Assembler`] is the
@@ -694,6 +695,14 @@ async fn take_numbered<E: Environment>(
     Ok(())
 }
 
+/// Where a stream has the file `name`: the format record goes first (D-060), and the other
+/// files go by their names. The sender sends a checkpoint's files in this order, and between
+/// two files the receiver takes only one that comes after the last one that it has.
+// D-254: a snapshot stream begins with its first file and goes on in one order.
+fn place_in_stream(name: &[u8]) -> (bool, &[u8]) {
+    (name != format::FORMAT_FILE.as_bytes(), name)
+}
+
 /// The leader's side of one stream (RAFT.md §1): which follower, which snapshot,
 /// which files, and the next byte to send. One chunk is outstanding at a time;
 /// the driver resends it on a timeout and moves wherever an acknowledgement says.
@@ -712,7 +721,7 @@ pub struct Sender {
     // D-226: a stream is known by its take as well.
     pub take: u32,
     dir: PathBuf,
-    /// The checkpoint's files in directory order, each with its size.
+    /// The checkpoint's files in the stream's order (`place_in_stream`), each with its size.
     files: Vec<(Bytes, u64)>,
     /// The next byte to send: file position and offset. `file == files.len()`
     /// once everything was sent and the final acknowledgement is awaited.
@@ -743,15 +752,13 @@ impl Sender {
         // and syncs it before any staged table exists — and, under
         // `SnapshotWithoutCurrentLast`, before the staged `CURRENT` the variant
         // writes on arrival, which would otherwise reach the adoption as an
-        // install with no version. A stable reorder: the final chunk is still
-        // the manifest, as it was.
-        if let Some(at) = listing
-            .iter()
-            .position(|n| n.to_str() == Some(format::FORMAT_FILE))
-        {
-            let record = listing.remove(at);
-            listing.insert(0, record);
-        }
+        // install with no version. The final chunk is still the manifest, as it
+        // was.
+        // D-254: the receiver goes by the same order.
+        listing.sort_by(|a, b| {
+            let [a, b] = [a, b].map(|name| name.as_os_str().as_encoded_bytes());
+            place_in_stream(a).cmp(&place_in_stream(b))
+        });
         let mut files = Vec::new();
         for name in listing {
             let file = fs
@@ -1318,13 +1325,19 @@ impl<E: Environment> Assembler<E> {
 
     /// Feeds one chunk. The identity is (sender, leader term, last index, last
     /// term, take): a chunk of a different identity starts the staging directory over
-    /// if it starts a stream (offset 0), and asks for a restart otherwise. The take is
+    /// if it starts a stream, and asks for a restart otherwise. The take is
     /// part of it because two takes at one index and term can hold other files, and
     /// other contents under one name: a receiver that took the second's chunks for the
     /// first's would answer with a place that the second does not have, for ever, or
     /// install a store of files that never stood together (D-226). A
     /// duplicate or out-of-order chunk is answered with where the stream stands,
     /// which is what lets the sender resume after loss.
+    ///
+    /// Only the first byte of the format record, the first file, starts a stream. Between two
+    /// files the receiver takes the first byte of a file that comes after the last one that it
+    /// has, in the order in which a leader sends them. So the place that an answer names is
+    /// always one from which the leader's next chunk is taken, whatever chunks came late
+    /// (D-254).
     ///
     /// # Errors
     ///
@@ -1356,9 +1369,13 @@ impl<E: Environment> Assembler<E> {
                 // D-226: a stream is known by its take as well.
                 && s.take == take
         });
+        let anywhere = self.variants.contains(Variant::StreamBeginsAnywhere);
         if !matches {
             self.abandon().await;
-            if offset != 0 {
+            // D-254: a chunk of any other file is a late one, or the checkpoint has no format
+            // record. A stream that began with it would lack the files before it.
+            let first = anywhere || file[..] == *format::FORMAT_FILE.as_bytes();
+            if offset != 0 || !first {
                 return Ok(Feed::Restart);
             }
             self.env.fs().create_dir_all(&self.staging).await?;
@@ -1375,9 +1392,14 @@ impl<E: Environment> Assembler<E> {
             });
         }
         let stream = self.stream.as_mut().expect("a stream");
-        let acceptable = match &stream.current {
-            Some((name, have, _)) => *name == file && *have == offset,
-            None => offset == 0 && !stream.done.contains_key(&file),
+        let acceptable = match (&stream.current, &stream.last_done) {
+            (Some((name, have, _)), _) => *name == file && *have == offset,
+            (None, _) if anywhere => offset == 0 && !stream.done.contains_key(&file),
+            // D-254: a file from before the last one is late, though the receiver may lack it.
+            (None, Some((last, _))) => {
+                offset == 0 && place_in_stream(&file) > place_in_stream(last)
+            }
+            (None, None) => offset == 0,
         };
         if !acceptable {
             // A duplicate, or the sender ran ahead: say where the stream stands.
