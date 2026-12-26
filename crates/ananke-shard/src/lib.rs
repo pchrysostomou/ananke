@@ -72,7 +72,9 @@
 //!
 //! What the node holds a range by is in modules that say so themselves: [`mod@descriptor`],
 //! [`mod@meta`], [`mod@ids`], [`mod@registry`], [`mod@movement`] and [`mod@system`]. A split
-//! is applied in [`mod@server`]. Merge and the rebalancer are each a later slice's.
+//! is applied in [`mod@server`]. [`mod@rebalance`] decides what the rebalancer does next, and
+//! [`invariants::balance`] is the check of what it is for. The task that carries it out, and
+//! merge, are each a later slice's.
 
 pub mod client;
 pub mod collection;
@@ -85,9 +87,11 @@ pub mod invariants;
 pub mod meta;
 pub mod movement;
 pub mod node;
+pub mod once;
 pub mod outbox;
 pub mod range;
 pub mod range_variant;
+pub mod rebalance;
 pub mod registry;
 pub mod reseed;
 mod returned;
