@@ -1207,7 +1207,7 @@ fn a_node_that_leaves_a_refused_reads_registration_behind_is_caught() {
 /// `high_rate_share` (D-061). Each was measured over a thousand first.
 // D-180
 fn share() -> u64 {
-    (seeds() / 10).max(seeds().min(20))
+    seeds()
 }
 
 /// What `run` made of each of `seeds` seeds, every one of which must hold.
