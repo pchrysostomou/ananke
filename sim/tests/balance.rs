@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use ananke_env::RebalancePhase;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_sim::balance::{Report, Shape, five, grown, run};
 use ananke_sim::{seeds, sweep, verdict};
@@ -131,7 +132,12 @@ const GROWN_BOUND: Duration = Duration::from_secs(30);
 #[test]
 fn replicas_and_leaders_spread_out_to_nodes_that_join() {
     let runs = sweep(share(), |seed| {
-        let report = grown::run(seed, RangeVariants::correct(), GROWN_BOUND + REST);
+        let report = grown::run(
+            seed,
+            grown::Shape::Calm,
+            RangeVariants::correct(),
+            GROWN_BOUND + REST,
+        );
         println!(
             "G {seed} records {} settled {:?} moves {} given up {}",
             report.records.len(),
@@ -144,6 +150,53 @@ fn replicas_and_leaders_spread_out_to_nodes_that_join() {
     verdict(&runs).expect("replicas and leaders spread out and rest");
 }
 
+/// A run in which a node goes away while replicas move: every check of the calm one holds from the
+/// node's return on, and `also` of the move that the shape struck.
+fn struck(shape: grown::Shape, also: impl Fn(&grown::Grown) -> bool + Sync) {
+    let runs = sweep(share(), |seed| {
+        let report = grown::run(seed, shape, RangeVariants::correct(), GROWN_BOUND + REST);
+        let (moved, taken) = (report.struck_move(), report.taken());
+        println!(
+            "S {shape:?} {seed} settled {:?} moves {} given up {} taken in {taken:?} {moved:?}",
+            report.settled_in().map(|after| after.as_millis()),
+            report.moves().len(),
+            report.abandoned(),
+        );
+        report.check(GROWN_BOUND)?;
+        let why = || format!("seed {seed}: {shape:?} struck {moved:?}, taken in {taken:?}");
+        also(&report).then_some(()).ok_or_else(why)
+    });
+    verdict(&runs).expect("the moves end and the cluster rests");
+}
+
+/// A leader crashes that has just taken a move, and the change goes with it (D-032). The task asks
+/// the range's next leader for the same move, and it is done.
+#[test]
+fn a_move_that_went_with_its_leader_is_asked_for_again() {
+    struck(grown::Shape::Leader, |report| {
+        let done = |moved: grown::Moved| matches!(moved.ended, Some((_, RebalancePhase::Done)));
+        let taken = report.taken();
+        report.struck_move().is_some_and(done) && taken.len() == 2 && taken[0] < taken[1]
+    });
+}
+
+/// The node that a replica goes to crashes while it is fed. The move ends one way or the other.
+#[test]
+fn a_move_to_a_node_that_crashes_has_an_end() {
+    struck(grown::Shape::Destination, |report| {
+        report.struck_move().is_some()
+    });
+}
+
+/// The node that leads range 0 is cut off with moves open. It says that it gives them up, and the
+/// next rebalancer goes on.
+#[test]
+fn an_office_that_ends_leaves_no_move_without_an_end() {
+    struck(grown::Shape::Office, |report| {
+        report.struck_move().is_some()
+    });
+}
+
 /// `RebalancerIgnoresTheCap`: nothing in flight counts, so every round fills every slot, and the
 /// check of the cap says so, whatever another check says of the same run. Two empty nodes with two moves each are four at once in any case, so
 /// a rebalancer that forgot the cap alone, and not what a node takes on, is not seen in this run.
@@ -151,7 +204,7 @@ fn replicas_and_leaders_spread_out_to_nodes_that_join() {
 fn a_rebalancer_that_counts_nothing_in_flight_is_caught() {
     let variants = RangeVariants::of(&[RangeVariant::RebalancerIgnoresTheCap]);
     let runs = sweep(share(), |seed| {
-        let report = grown::run(seed, variants, GROWN_BOUND + REST);
+        let report = grown::run(seed, grown::Shape::Calm, variants, GROWN_BOUND + REST);
         let said = report.capped().err();
         println!("C {seed} {said:?}");
         let named = said

@@ -4,7 +4,7 @@
 //! Nodes 1 to 3 hold 58 user ranges and the two system ranges, as in the runs of [`super`]. The
 //! driver registers nodes 4 and 5, which hold nothing. Then the rebalancers begin, with four moves at
 //! once. 180 replicas and 60 leaders on five nodes are 36 and 12 for each. So 72 replicas have to
-//! move, and 24 leaders.
+//! move, and 24 leaders. What else happens to the cluster meanwhile is the run's [`Shape`].
 // PROPOSED(D-NNN)
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +19,7 @@ use ananke_shard::variant::NodeVariants;
 
 use super::changes::Changes;
 use super::five::ALL;
-use super::{Decision, Driver, EVERY, capped, even, lead, rests, user_ranges};
+use super::{AWAY, Decision, Driver, EVERY, LOOK, capped, even, lead, rests, user_ranges};
 use crate::r#move::checked;
 use crate::ranges::fixture::{Cluster, start};
 use crate::ranges::{SNAPSHOT_THRESHOLD, server_config_of};
@@ -29,6 +29,36 @@ pub const WAIT: Duration = Duration::from_secs(3);
 
 /// How many moves may be under way at once: what the rebalancers here are given (Q30).
 pub const AT_ONCE: usize = 4;
+
+/// What happens to the cluster while its replicas move. A node that goes away is away for [`AWAY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// Nothing.
+    Calm,
+    /// The leader of a range crashes as soon as it has taken a move of it. Nothing has gone out to
+    /// the new server yet and nothing of the change is in a log, so the change goes with it. It is
+    /// neither the node that leads range 0 nor the one that the replica goes to.
+    Leader,
+    /// The node that a replica goes to crashes while it is fed: it has made the replica, and does
+    /// not hold the range's data yet. It does not lead range 0.
+    Destination,
+    /// The node that leads range 0 is cut off from the others while its rebalancer has moves open.
+    /// It lives and stands down, and another node takes over.
+    Office,
+}
+
+/// The move that a run's [`Shape`] strikes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Struck {
+    /// The node that went away.
+    pub node: u64,
+    /// The range that moves.
+    pub range: u64,
+    /// The node that its replica goes to.
+    pub to: u64,
+    /// When the node went away.
+    pub at: Instant,
+}
 
 /// A move of a replica, as the rebalancer that asked for it traced it (`RebalanceMove`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +82,8 @@ pub struct Moved {
 pub struct Grown {
     /// Its seed.
     pub seed: u64,
+    /// The move that its shape struck. A calm run has none.
+    pub struck: Option<Struck>,
     /// Its trace.
     pub records: Vec<TraceRecord>,
     /// When the rebalancers began.
@@ -62,7 +94,7 @@ pub struct Grown {
 
 /// The run of `seed`, which goes on for `afterwards` once nothing is done to it any more.
 #[must_use]
-pub fn run(seed: u64, variants: RangeVariants, afterwards: Duration) -> Grown {
+pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duration) -> Grown {
     let mut simulation = SimConfig::new(seed);
     simulation.fs.latency_min = Duration::from_micros(100);
     simulation.fs.latency_max = Duration::from_millis(2);
@@ -80,18 +112,106 @@ pub fn run(seed: u64, variants: RangeVariants, afterwards: Duration) -> Grown {
     let began = Instant::ZERO + WAIT;
     let mut driver = Driver::new(Cluster::with_sim(simulation, configs, start));
     driver.register_the_others();
+    let struck = (shape != Shape::Calm).then(|| strike(&mut driver, shape));
+    if let Some(Struck { node, .. }) = struck {
+        let crashes = shape != Shape::Office;
+        driver.leaves(node, crashes);
+        driver.cluster.sim.run_for(AWAY);
+        driver.returns(node, crashes);
+    }
     let calm = driver.now().max(began);
     let rest = calm.duration_since(driver.now()) + afterwards;
     driver.cluster.sim.run_for(rest);
     Grown {
         seed,
+        struck,
         records: driver.cluster.sim.trace(),
         began,
         calm,
     }
 }
 
+/// Lets the run go on until a move stands as `shape` strikes it. It looks at the trace every
+/// [`LOOK`], which is less than a message takes.
+fn strike(driver: &mut Driver, shape: Shape) -> Struck {
+    let end = driver.now() + Duration::from_secs(10);
+    let mut moves: BTreeMap<u64, u64> = BTreeMap::new();
+    loop {
+        let read = driver.read;
+        driver.look();
+        let root = driver.leader(0);
+        for record in driver.cluster.sim.trace_from(read) {
+            let Some(node) = record.node.map(|node| u64::from(node.get())) else {
+                continue;
+            };
+            let struck = |range: u64, to: u64| Struck {
+                node,
+                range,
+                to,
+                at: driver.now(),
+            };
+            let to = |range: &u64| moves.get(range).copied().filter(|_| node != root);
+            let found = match (&record.event, shape) {
+                (TraceEvent::RaftChangeAccepted { range, .. }, Shape::Leader) => to(range)
+                    .filter(|to| *to != node)
+                    .map(|to| struck(*range, to)),
+                (TraceEvent::RangeReplicaCreated { range, .. }, Shape::Destination) => to(range)
+                    .filter(|to| *to == node)
+                    .map(|to| struck(*range, to)),
+                (
+                    TraceEvent::RebalanceMove {
+                        range,
+                        to,
+                        phase: RebalancePhase::Began,
+                        ..
+                    },
+                    _,
+                ) => {
+                    moves.insert(*range, *to);
+                    (shape == Shape::Office && moves.len() > 1).then(|| struck(*range, *to))
+                }
+                _ => None,
+            };
+            if let Some(found) = found {
+                return found;
+            }
+        }
+        let seed = driver.cluster.sim.seed();
+        assert!(driver.now() < end, "seed {seed}: no move for {shape:?}");
+        driver.cluster.sim.run_for(LOOK);
+    }
+}
+
 impl Grown {
+    /// The move that the run's shape struck, with its end.
+    #[must_use]
+    pub fn struck_move(&self) -> Option<Moved> {
+        let struck = self.struck?;
+        let mut moves = self.moves().into_iter().rev();
+        moves.find(|moved| moved.range == struck.range && moved.began <= struck.at)
+    }
+
+    /// The terms in which a leader took the change of the move that was struck, until it ended.
+    #[must_use]
+    pub fn taken(&self) -> Vec<u64> {
+        let Some(moved) = self.struck_move() else {
+            return Vec::new();
+        };
+        let end = moved
+            .ended
+            .map_or(Instant::from_nanos(u64::MAX), |(at, _)| at);
+        let during = self.records.iter();
+        let during = during.filter(|record| record.at >= moved.began && record.at <= end);
+        during
+            .filter_map(|record| match &record.event {
+                TraceEvent::RaftChangeAccepted { range, term, .. } if *range == moved.range => {
+                    Some(*term)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The moves that the rebalancers began, in order, each with its end.
     #[must_use]
     pub fn moves(&self) -> Vec<Moved> {
