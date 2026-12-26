@@ -1550,11 +1550,19 @@ only when its consequence lands.
    second value for one (range, index) is a violation. A restatement at a node's start,
    and an install — its `RangeCreated { cause: snapshot }` or its `RangeDescriptor` —
    carry an index and must equal the map's latest value at or below that index,
-   whichever of the two is traced first. This is state machine safety for
-   descriptors, and where the single batch of §5's split and §6's merge is proven: a
-   node that restarts with a descriptor its applied index cannot hold is seen here. Every
-   check below that reads "check 7's map" reads this map; a lookup by (range,
-   generation) takes the first value traced at that generation. Cheap, exact.
+   whichever of the two is traced first. A begin, a freeze, an abort and an unfreeze
+   change the state and keep the generation, and a crash can cut the record of one. So a
+   statement that differs from the value in the state alone waits as long as an index is
+   left for the change (D-NNN): one after the value, at or below the statement, whose
+   apply no replica has traced, and for a begin or a freeze the one that the state
+   names. It is judged again at each index that is traced for the first time and at each
+   new value. It is a violation once no index is left, or once a replica has shown the
+   value's state above the statement's index, and a run may end while it waits. The
+   `RangeCreated` of an install says no state and is held to the rest. This is state
+   machine safety for descriptors, and where the single batch of §5's split and §6's
+   merge is proven: a node that restarts with a descriptor its applied index cannot hold
+   is seen here. Every check below that reads "check 7's map" reads this map; a lookup
+   by (range, generation) takes the first value traced at that generation. Cheap, exact.
 8. **One owner per key on a node.** Fold `RangeCreated`, `RangeDescriptor`,
    `RangeRemoved`, `RangesRestated`, `NodeCrashed` and a node's `RaftRefused`: per node,
    the spans of its initialised replicas, subsumed ones included, since they still hold
@@ -1596,16 +1604,19 @@ only when its consequence lands.
 9. **Serving within span.** Fold `RaftApply` and `RaftRead` with check 7's map. A
    `RaftApply` whose effect is `applied` and whose key lies outside the span of its
    range's descriptor in force before its index, or whose descriptor is subsumed, is a
-   violation; so is one whose effect is `out_of_span` for a key inside it. A `RaftRead`
+   violation; so is one whose effect is `out_of_span` for a key inside it, whatever the
+   state, and one whose effect is `frozen` on a range that is not subsumed. A `RaftRead`
    whose key lies outside the span of the descriptor at its `applied`, or on a subsumed
-   one, is a violation. Where the replica had stated a later generation of its range
-   than any value traced at or below that index — a restatement or an install, after a
-   crash between a durable apply and its trace — what it did must agree with its own
-   statement. It is then judged by check 7's map once a value of that generation, or of
-   a later one, is traced at or below the statement's index, and again at each later
-   value of the range. If none is when the whole run ends, it is a violation there if
-   the map made it one at once, or if the map as it stands does. The statement only
-   defers the verdict and is never the value, as in check 16 (D-224). Cheap, exact.
+   one, is a violation. Where the replica had stated a later generation of its range, or
+   another state at the same one (D-NNN), than any value traced at or below that index —
+   a restatement or an install, after a crash between a durable apply and its trace —
+   what it did must agree with its own statement. It is then judged by check 7's map
+   once a value of that generation and state, or a later one, is traced at or below the
+   statement's index, and again at each later value of the range. If none is when the
+   whole run ends, it is a violation there if the map made it one at once, or if the map
+   as it stands does. An install says no state, so what a replica does after one waits
+   too where the state alone is wrong with it. The statement only defers the verdict and
+   is never the value, as in check 16 (D-224). Cheap, exact.
 10. **Owners' generations rise.** Fold the first `RaftApply` of each (range, index) with
     effect `applied` and a key, with the generation of its range's descriptor in force
     before that index from check 7: a map from key to the (generation, range) that last
