@@ -764,6 +764,8 @@ fn a_range_tells_how_an_attempt_stands_once_the_trace_has_it() {
             let mut writes = WriteBatch::new();
             writes.put(store.prefix().descriptor_key(), own.encode());
             writes.put(abort_key(store.prefix(), OTHER, BEGUN), own.start.clone());
+            let before = store.apply(FIRST - 1, WriteBatch::new()).await;
+            before.expect("the entry before");
             store.apply(FIRST, writes).await.expect("the batch");
             for noted in [FIRST - 1, FIRST] {
                 let applied = Applied {
