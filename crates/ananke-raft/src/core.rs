@@ -306,6 +306,11 @@ pub enum Variant {
     /// nothing (#377).
     // D-231: a late answer of a lost store ends no round.
     LostStoreEndsTheOpenRound,
+    /// A leader never gives up a change whose new server is silent: the core as built before
+    /// D-245. The change stays in flight for as long as the leader leads, and every other
+    /// change and every split of the range is refused meanwhile (#317).
+    // D-245: a change whose new server is silent is given up.
+    SilentServerHoldsTheChange,
 }
 
 impl Variant {
@@ -351,6 +356,7 @@ impl Variant {
         Variant::ConfirmedReadWaitsForSuccess,
         Variant::JointEntryBesideAnOpenFence,
         Variant::LostStoreEndsTheOpenRound,
+        Variant::SilentServerHoldsTheChange,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -397,6 +403,7 @@ impl Variant {
             Variant::ConfirmedReadWaitsForSuccess => 1 << 34,
             Variant::JointEntryBesideAnOpenFence => 1 << 35,
             Variant::LostStoreEndsTheOpenRound => 1 << 36,
+            Variant::SilentServerHoldsTheChange => 1 << 37,
         }
     }
 }
@@ -534,6 +541,12 @@ impl fmt::Debug for Variants {
         f.write_str("}")
     }
 }
+
+/// How long a server that a change adds may be silent before its leader gives the change up,
+/// in maximum election timeouts. After the same time without a leader a replica asks whether
+/// its range has left it (SHARD.md §7, D-166).
+// D-245: a change whose new server is silent is given up.
+pub const SILENT_TIMEOUTS: u64 = 10;
 
 /// The core's parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -858,6 +871,14 @@ pub enum SnapshotAction {
         /// That entry's term.
         term: Term,
     },
+    /// End the stream to `to`, if one runs, and answer nothing. The leader has given up the
+    /// change that brought `to` in, and an install would leave it a replica that nobody
+    /// admits.
+    // D-245: a change whose new server is silent is given up.
+    Stop {
+        /// The follower that is fed no more.
+        to: ServerId,
+    },
 }
 
 /// The drift guard's view of one follower (RAFT.md §1): the follower's clock
@@ -957,7 +978,8 @@ impl Guard {
 /// (RAFT.md §1): the servers being added catch up as non-voting learners first
 /// (thesis §4.2.1), and every fence that is open has to commit (D-231). The state is
 /// leader-local and volatile: a leadership change or a step-down abandons the change, the operator sees no joint entry in the trace
-/// and asks again. D-032: the catch-up phase is not replicated. All it leaves on the
+/// and asks again. The leader itself gives the change up when a server that it adds is silent
+/// for too long ([`SILENT_TIMEOUTS`]). D-032: the catch-up phase is not replicated. All it leaves on the
 /// log is no-ops: the one the leader appends when it accepts the change, the learners'
 /// first round's target (D-196), and one for each catch-up that starts over (D-212);
 /// the learners, their rounds and the target voters stay here.
@@ -1009,6 +1031,11 @@ struct Learner {
     /// from the start for a host that says nothing ([`RaftConfig::host_tells_addresses`]).
     // D-223: a configuration carries its voters' addresses.
     located: bool,
+    /// The tick at which the leader last heard of the learner, or accepted the change: an
+    /// answer to an append, whatever it says, or word that the snapshot streamed to it has got
+    /// further than before. The leader gives the change up [`SILENT_TIMEOUTS`] after it.
+    // D-245: a change whose new server is silent is given up.
+    heard: u64,
 }
 
 /// A membership change a leader has accepted and not proposed yet, as
@@ -1426,6 +1453,14 @@ impl Raft {
         self.applied
     }
 
+    /// Whether this server leads and has applied an entry of its own term. Only then has it applied
+    /// every entry that an earlier leader left in its log and that can commit (Q23, D-208).
+    // D-NNN
+    #[must_use]
+    pub fn applied_own_term(&self) -> bool {
+        self.role == Role::Leader && self.applied >= self.first_of_term
+    }
+
     /// The log's tail past the compacted prefix (all of it while nothing is
     /// compacted).
     #[must_use]
@@ -1570,7 +1605,9 @@ impl Raft {
     /// The change this leader has accepted and not proposed yet (RAFT.md §1): the voters
     /// it was asked for and the learners among them. `None` on a server that leads no such
     /// change: before one is accepted, on a follower, after a step-down, which abandons
-    /// it, and from the joint entry's append on, where the configuration in force names
+    /// it, once the leader has given it up because a server that it adds is silent
+    /// ([`SILENT_TIMEOUTS`]), and from the joint entry's append on, where the configuration in
+    /// force names
     /// the new voters instead ([`Raft::membership`]). A change that only removes has no
     /// learner. It is here only while a fence is open: otherwise its joint entry is appended
     /// as it is accepted (D-231).
@@ -2193,6 +2230,7 @@ impl Raft {
         match self.role {
             Role::Leader => {
                 self.leader_ticks = self.leader_ticks.saturating_add(1);
+                self.give_up_silent_change();
                 if self.heartbeat_elapsed >= self.config.heartbeat_ticks {
                     self.heartbeat_elapsed = 0;
                     for peer in self.replication_peers() {
@@ -2780,6 +2818,7 @@ impl Raft {
         // the old one is forgotten before the install's match is recorded.
         // D-042: store incarnations.
         self.note_incarnation(to, incarnation);
+        self.heard_of(to);
         let Some(progress) = self.progress.get_mut(&to) else {
             return;
         };
@@ -2838,6 +2877,7 @@ impl Raft {
         if self.role != Role::Leader {
             return;
         }
+        self.heard_of(to);
         if let Some(progress) = self.progress.get_mut(&to) {
             progress.stream_acked = true;
         }
@@ -2929,8 +2969,9 @@ impl Raft {
     /// committed ([`Raft::propose_joint`]). One change is in flight
     /// at a time, the catch-up phase included: a request for different voters while
     /// one is under way, or while the latest configuration entry is uncommitted, is
-    /// refused the way a proposal to a non-leader is; a request for the voters of
-    /// the change under way, or for the voters already in force, asks for what is
+    /// refused the way a proposal to a non-leader is, until the change completes or the leader
+    /// gives it up for a server that is silent ([`Raft::give_up_silent_change`]); a request
+    /// for the voters of the change under way, or for the voters already in force, asks for what is
     /// already true and changes nothing, no-op included (D-029).
     fn on_change(&mut self, voters: Vec<ServerId>) {
         // Q23 also covers retries and requests for the voters already in force.
@@ -3022,6 +3063,7 @@ impl Raft {
                             stores: BTreeSet::new(),
                             caught_up: false,
                             located: !self.config.host_tells_addresses,
+                            heard: self.ticks,
                         },
                     );
                 }
@@ -3065,6 +3107,67 @@ impl Raft {
                 term: self.term,
             });
         }
+    }
+
+    /// The leader has heard of `from`: where it is a learner of the change under way, its
+    /// silence starts over ([`Raft::give_up_silent_change`]).
+    // D-245: a change whose new server is silent is given up.
+    fn heard_of(&mut self, from: ServerId) {
+        let ticks = self.ticks;
+        if let Some(learner) = self.learner(from) {
+            learner.heard = ticks;
+        }
+    }
+
+    /// Gives the change under way up once a server that it adds has been silent for
+    /// [`SILENT_TIMEOUTS`] (thesis §4.2.1). Until then nothing else can happen to the group's
+    /// voters or to its range: the leader refuses every other change and every split while it
+    /// waits, and it could wait for as long as it leads.
+    ///
+    /// Only silence ends a change. A server that answers and never catches up keeps it, and
+    /// so does a voter in force that is silent, whatever the change waits for.
+    ///
+    /// Nothing of the change was in the log but its no-op, so nothing is taken back there and
+    /// the configuration in force is what it was. The leader forgets what it knew of the
+    /// servers that the change was to add, unless the configuration names one of them. It
+    /// sends them nothing more, a stream to one of them ends, and a late answer finds nobody
+    /// to count for.
+    // D-245: a change whose new server is silent is given up.
+    fn give_up_silent_change(&mut self) {
+        let bound = SILENT_TIMEOUTS * self.config.election_ticks.1;
+        let silent = self.change.as_ref().and_then(|change| {
+            let mut silent = change.learners.iter();
+            silent.find(|(_, learner)| self.ticks - learner.heard >= bound)
+        });
+        let Some((&silent, _)) = silent else {
+            return;
+        };
+        if self
+            .config
+            .variants
+            .contains(Variant::SilentServerHoldsTheChange)
+        {
+            return;
+        }
+        let Some(change) = self.change.take() else {
+            return;
+        };
+        let members = self.membership.members();
+        for to in change.learners.into_keys() {
+            if members.contains(&to) {
+                continue;
+            }
+            if self.progress.remove(&to).is_some_and(|p| p.installing) {
+                self.outputs
+                    .push(Output::Snapshot(SnapshotAction::Stop { to }));
+            }
+        }
+        self.trace(TraceEvent::RaftChangeGivenUp {
+            range: self.config.range,
+            voters: change.new_voters.iter().map(|server| server.0).collect(),
+            silent: silent.0,
+            term: self.term,
+        });
     }
 
     /// Proposes the joint entry of the change under way, unless something holds it back. It
@@ -3883,6 +3986,7 @@ impl Raft {
         // probe resumes from there rather than from the stale match.
         // D-042: store incarnations.
         let reset = self.note_incarnation(from, incarnation);
+        self.heard_of(from);
         // D-212: the store that answers was built by a re-seed, and nobody has told it that
         // its loss is settled. The fence comes before anything of the answer is counted, so
         // nothing it says counts before the fence is committed. The leader before D-212 does

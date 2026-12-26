@@ -73,6 +73,9 @@
 //!   [`RangeVariant::RefillTurnMovesTwice`] (D-209), and
 //!   [`RangeVariant::AppliedCopyDropped`] (D-210). A set with all three runs the node as it
 //!   was before the two decisions, schedule for schedule.
+//!   Two keep what let a write take effect twice around a split (#327, D-249):
+//!   [`RangeVariant::ClientTakesAnyRefusal`] the client's half, and
+//!   [`RangeVariant::SpanBeforeRecord`] the server's.
 //!
 //! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the thirteen
 //! instruments beside them are more than a `u32` has bits for, and the node's own set,
@@ -98,6 +101,7 @@
 // D-228: `SplitCreatesRightOnNonVoter`, §10's variant for a split on a learner.
 // D-229: `GcBeforeRemovalCommitted`, §10's variant for what a collection rests on.
 // D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
+// D-249: a client and a server as they were before a late copy of a write was looked into.
 // D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
 
 use std::fmt;
@@ -441,6 +445,18 @@ pub enum RangeVariant {
     /// bound of §8 on a move sees it. The bug is the rebalancer's, so no node reads it.
     // D-234
     MoveNeverRetried,
+    /// The client as it was before D-249. It takes a refusal, or a "not the leader", of its
+    /// request's number from any server, until a node with no replica of the range has refused
+    /// it (D-195, K1). And it writes again under a new number after any replica's refusal, though
+    /// another server that it sent the write to may have done it. Either way one write can take
+    /// effect in both halves of a split (#327). The bug is the client's, so no node reads it.
+    // D-249
+    ClientTakesAnyRefusal,
+    /// A replica looks at its span before its record of the writes that it proposed, as before
+    /// D-249, and the record goes with the replica when its node gives the range up. So a late
+    /// copy of a write that this node has proposed is refused after a split (#327).
+    // D-249
+    SpanBeforeRecord,
     /// A node drops an answer that it has no route for, as before D-230, but for a placeholder's
     /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
     /// arrives, and with range 0 silent nobody is elected (issue #320). It drops the chunks of a
@@ -489,6 +505,8 @@ impl RangeVariant {
         RangeVariant::SplitCreatesRightOnNonVoter,
         RangeVariant::UnroutedAnswerDropped,
         RangeVariant::MoveNeverRetried,
+        RangeVariant::ClientTakesAnyRefusal,
+        RangeVariant::SpanBeforeRecord,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -567,6 +585,9 @@ impl RangeVariant {
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 23,
             // D-234
             RangeVariant::MoveNeverRetried => 1 << 36,
+            // D-249
+            RangeVariant::ClientTakesAnyRefusal => 1 << 38,
+            RangeVariant::SpanBeforeRecord => 1 << 39,
         }
     }
 
@@ -612,7 +633,9 @@ impl RangeVariant {
             | RangeVariant::EntryLeavesOutAddresses
             | RangeVariant::StartIgnoresAddresses
             | RangeVariant::LeaderTrustsItsFile
-            | RangeVariant::UnroutedAnswerDropped => false,
+            | RangeVariant::UnroutedAnswerDropped
+            | RangeVariant::ClientTakesAnyRefusal
+            | RangeVariant::SpanBeforeRecord => false,
         }
     }
 
@@ -656,6 +679,8 @@ impl RangeVariant {
             RangeVariant::SplitNotAtomicWithDescriptor => "SplitNotAtomicWithDescriptor",
             RangeVariant::SplitCreatesRightOnNonVoter => "SplitCreatesRightOnNonVoter",
             RangeVariant::MoveNeverRetried => "MoveNeverRetried",
+            RangeVariant::ClientTakesAnyRefusal => "ClientTakesAnyRefusal",
+            RangeVariant::SpanBeforeRecord => "SpanBeforeRecord",
             RangeVariant::UnroutedAnswerDropped => "UnroutedAnswerDropped",
         }
     }
@@ -804,7 +829,7 @@ mod tests {
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address, and
         // D-230's one for an answer without a route, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 37);
+        assert_eq!(RangeVariant::BUGS.len(), 39);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -850,7 +875,9 @@ mod tests {
                 "EntryLeavesOutAddresses",
                 "StartIgnoresAddresses",
                 "LeaderTrustsItsFile",
-                "UnroutedAnswerDropped"
+                "UnroutedAnswerDropped",
+                "ClientTakesAnyRefusal",
+                "SpanBeforeRecord"
             ],
             "the range layer's instruments outside §10's count"
         );
