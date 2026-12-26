@@ -306,6 +306,7 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
             Command::LookupNode { .. } => "lookup-node",
             Command::DescribeRange => "describe-range",
             Command::ProbeReplica => "probe-replica",
+            Command::NodeSummary => "node-summary",
             Command::MoveReplica { .. } => "move-replica",
             Command::MergeBegin { .. } => "merge-begin",
             Command::Subsume { .. } => "subsume",
