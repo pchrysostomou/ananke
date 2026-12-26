@@ -49,13 +49,13 @@ const BEGINNINGS: usize = 2;
 
 /// Of so many seeds that move something, [`BACK`] draw a [`Kind::Back`], [`LOST`] a
 /// [`Kind::LeaderLost`], [`SPLIT`] a [`Kind::AfterSplit`] and the rest a plain move.
-const PARTS: u64 = 16;
+const PARTS: u64 = 32;
 /// See [`PARTS`].
-const BACK: u64 = 3;
+const BACK: u64 = 5;
 /// See [`PARTS`].
-const LOST: u64 = 2;
+const LOST: u64 = 4;
 /// See [`PARTS`].
-const SPLIT: u64 = 3;
+const SPLIT: u64 = 6;
 /// How long a [`Fault::CrashFeeding`] waits for its move's operator to send the change. Nothing
 /// crashes after that.
 pub(super) const SENT_WITHIN: Duration = Duration::from_millis(500);
