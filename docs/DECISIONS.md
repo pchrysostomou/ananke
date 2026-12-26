@@ -47005,6 +47005,15 @@ is so on 38 and 36 of 200 seeds, and on none for the correct node.
 too, and on 32 of seeds 0 to 199 it came first, so node 4 crashed before its apply. The run passes over a sync at whose instant node 4 says
 `RangePromised`. Nothing that it asserts has changed.
 
+### What the meta bound no longer excuses
+
+The bound on how soon meta names every range (D-113 §6) excused a right half that nobody can lead, because of #220 and until it is
+mended. Now it excuses such a range only where the votes of its placeholders do not make a majority either
+(`RightHalf::still_excused`): two voters lost their stores, or one did and the other had left the range, or no voter has it. #220's own
+shape is asked like any range. Over 1,000 seeds of the sharded sweep the exception now takes no range, and no range ends with nobody who
+can lead it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51956390988)). Before the rule it took 8 ranges there, and 21
+ranges on 17 seeds ended so.
+
 ### Where it is not what was asked
 
 The ruling's text also has a placeholder silent where *a part of the range* is on the node: a range that R has split into, which

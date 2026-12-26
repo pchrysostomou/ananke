@@ -901,14 +901,18 @@ replica of P removed before it applied `s`: its node's R is then initialised onl
 snapshot, after the stale P is collected (Q27). The second (PROPOSED D-113, #220) is a
 replica of P installed past `s`, which never applies `s`, so that its R is a placeholder
 only R's leader can end, or a voter that holds no P at all, which has nothing to apply `s`.
-Where R's other voters are one that was refused and one that is
-initialised, R has no leader and can get none: the initialised voter stays a pre-candidate
-for good, and no data is lost. Nothing built today ends that shape. §8's meta convergence
-bound excuses exactly it, by the owner's ruling of 2026-11-09 recorded in #220 and D-113
-§6, and #220 tracks the fix. Until that fix, by the owner's ruling of 2026-11-15 (D-142), the
-bound's exception and nothing else counts a voter holding a replica of R quarantined under
-D-130, one a split's apply made on a quarantined replica of P, as one that cannot vote, as it
-counts such a placeholder, where the voters able to vote and the placeholders are a majority.
+Where R's other voters are one that was refused and one that is initialised, the
+placeholder's vote elects the initialised one (D-NNN), and its streams bring the others
+their replicas. Before D-NNN nobody voted for it. R had no leader and could get none, no
+data was lost, and §8's meta convergence bound excused exactly that shape, by the owner's
+ruling of 2026-11-09 recorded in #220 and D-113 §6. By the owner's ruling of 2026-11-15
+(D-142) that exception and nothing else counts a voter holding a replica of R quarantined
+under D-130, one a split's apply made on a quarantined replica of P, as one that cannot
+vote, as it counted such a placeholder, where the voters able to vote and the placeholders
+are a majority. Of all that the bound still excuses an R where the votes of its
+placeholders do not make a majority either: two voters lost their stores, or one did and
+the other had left R, or no voter has R. It asks of every other R what it asks of any
+range.
 The third is a replica of P that applies `s` on a node which holds a range that R has split
 into, and no R (D-214). That apply makes no R, so there too only R's leader can bring one. Since
 D-225 no node comes to that: its P has a descriptor from the start, which keeps such a range out,
@@ -2186,16 +2190,17 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 
   *A placeholder's vote* (`sim/split/placeholder.rs`, D-NNN), on (ii)'s nodes and with its
   cut-off follower `x`, which holds a placeholder of R. Four runs, every seed of each.
-  *One store lost, another node behind* (#220): R's leader loses its store as `x` comes back,
-  and all three nodes run from then on. The one that has R leads it with `x`'s vote, and a
-  client's write is answered; under `PlaceholderNeverVotes` R has no leader for the eight
-  seconds that the run goes on. *The same with a long R*, whose snapshot streams for a second at
-  least: no office begins inside the stream that gives R its second replica, and under
-  `RefusedNeverCounts` (D-049) R gets none and answers nothing. *Two candidates in one term*:
-  `x` votes for one, which takes office and is cut off, and the other comes back to `x` alone and stands in the same term. In
-  between `x` starts again, or it applies the split and has a replica of R. `x` gives no second
-  vote in that term. Under `PlaceholderVoteNotDurable` at the restart, and under
-  `ReplicaForgetsPromise` at the split, two servers lead R in one term, and check 1 says so.
+  *One store lost, another node behind* (#220): R's leader loses its store as `x` comes
+  back, and all three nodes run from then on. The one that has R leads it with `x`'s vote,
+  and a client's write is answered; under `PlaceholderNeverVotes` R has no leader for the
+  eight seconds that the run goes on. *The same with a long R*, whose snapshot streams for
+  a second at least: no office begins inside the stream that gives R its second replica,
+  and under `RefusedNeverCounts` (D-049) R gets none and answers nothing. *Two candidates
+  in one term*: `x` votes for one, which takes office and is cut off, and the other comes
+  back to `x` alone and stands in the same term. In between `x` starts again, or it
+  applies the split and has a replica of R. `x` gives no second vote in that term. Under
+  `PlaceholderVoteNotDurable` at the restart, and under `ReplicaForgetsPromise` at the
+  split, two servers lead R in one term, and check 1 says so.
 - `sim/merge.rs`, directed, every seed, four nodes, two adjacent ranges L and R, both on
   nodes 1 to 3 as every range has three replicas (Q32), and a merge, in six shapes:
   (a) a move takes R's replica from node 3 to node 4 and the merge is proposed, which the
