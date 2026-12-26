@@ -2738,6 +2738,8 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RangeCollectionReleased { server, .. }
         | TraceEvent::RaftLeaseRevoked { server, .. }
         | TraceEvent::RaftTransfer { server, .. }
+        | TraceEvent::RaftHandOver { server, .. }
+        | TraceEvent::RaftHandOverEnded { server, .. }
         | TraceEvent::RaftQuorumLost { server, .. }
         | TraceEvent::RaftProposed { server, .. }
         | TraceEvent::RaftRefused { server, .. }
@@ -3534,6 +3536,8 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RangeCollectionReleased { range, .. }
         | TraceEvent::RaftLeaseRevoked { range, .. }
         | TraceEvent::RaftTransfer { range, .. }
+        | TraceEvent::RaftHandOver { range, .. }
+        | TraceEvent::RaftHandOverEnded { range, .. }
         | TraceEvent::RaftQuorumLost { range, .. }
         | TraceEvent::RaftRecovered { range, .. }
         | TraceEvent::RaftProposed { range, .. }
@@ -12142,10 +12146,15 @@ pub fn run_on_engine(
                 } else {
                     aimed_range
                 };
-                let leader = leader_of_range(&sim, range);
-                if leader != proposer {
-                    let seq = SPLIT_ADMIN + splits_asked;
-                    splits_asked += 1;
+                // Asks whoever leads the range to hand it to the proposer, and says whether it
+                // asked: not where the proposer leads.
+                let ask = |sim: &mut Sim, asked: &mut u64| {
+                    let leader = leader_of_range(sim, range);
+                    if leader == proposer {
+                        return false;
+                    }
+                    let seq = SPLIT_ADMIN + *asked;
+                    *asked += 1;
                     let env = sim.env(admin);
                     let inner = env.clone();
                     env.spawn("transfer", async move {
@@ -12164,7 +12173,24 @@ pub fn run_on_engine(
                             )
                             .await;
                     });
+                    true
+                };
+                // A leader gives a hand-over up after one election timeout, and a server that
+                // has just come back seldom has the whole log by then. So the operator asks
+                // again, until the proposer has led once. A leader as found kept at it for as
+                // long as it led, and there the operator asks once.
+                // D-NNN: a leader takes no new write while it hands over.
+                let once = variants.contains(ananke_raft::core::Variant::WritesDuringAHandOver);
+                let mut wanted = leader_of_range(&sim, range) != proposer;
+                if wanted && once {
+                    wanted = false;
+                    ask(&mut sim, &mut splits_asked);
                     advance(&mut sim, TRANSFER_WAIT, &mut watch);
+                }
+                if wanted {
+                    advance_asking(&mut sim, TRANSFER_WAIT, &mut watch, &mut wanted, |sim| {
+                        ask(sim, &mut splits_asked)
+                    });
                 }
                 let key = split_key_of(range);
                 let seq = SPLIT_ADMIN + splits_asked;
@@ -12175,7 +12201,9 @@ pub fn run_on_engine(
                 env.spawn("split", async move {
                     split_admin(cluster, inner, seq, proposer, range, key, stats, true).await;
                 });
-                advance(&mut sim, *settle, &mut watch);
+                advance_asking(&mut sim, *settle, &mut watch, &mut wanted, |sim| {
+                    ask(sim, &mut splits_asked)
+                });
             }
             Fault::IsolateOnTermRaise {
                 tries,
@@ -12731,6 +12759,26 @@ fn adoption_change(sim: &mut Sim, watch: &mut Watch, victim: u64) {
 /// the end of every run.
 fn advance(sim: &mut Sim, duration: Duration, watch: &mut Watch) {
     advance_with(sim, duration, watch, |watch, sim| watch.look(sim, |_| {}));
+}
+
+/// Advances by `duration`. While something is `wanted`, `ask` is called at the start and after each
+/// [`SPLIT_RETRY`] of it. It says whether it had anything left to ask for, and the first time that it
+/// had not ends the asking.
+// D-NNN: a leader takes no new write while it hands over.
+fn advance_asking(
+    sim: &mut Sim,
+    duration: Duration,
+    watch: &mut Watch,
+    wanted: &mut bool,
+    mut ask: impl FnMut(&mut Sim) -> bool,
+) {
+    let mut left = duration;
+    while !left.is_zero() {
+        *wanted = *wanted && ask(sim);
+        let step = if *wanted { left.min(SPLIT_RETRY) } else { left };
+        advance(sim, step, watch);
+        left -= step;
+    }
 }
 
 /// The sliced advance, with `look` as what every [`CHECK_EVERY`] slices do.
