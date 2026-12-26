@@ -142,6 +142,16 @@ fn holds(shape: Shape, attempts: usize) {
         held.iter().all(|shown| shown.proposed >= attempts),
         "{shape:?}: an attempt ended without a record of who proposed that"
     );
+    // A leader that is lost can take the whole wait of the attempt, so that it ends without a freeze.
+    let without = held.iter().filter(|shown| shown.froze.is_empty()).count();
+    let most = match shape {
+        Shape::Lost(..) => held.len() / 10,
+        _ => 0,
+    };
+    assert!(
+        without <= most,
+        "{shape:?}: {without} of {seeds} runs froze nothing"
+    );
     let never = held.iter().filter(|shown| shown.closed.contains(&None));
     assert_eq!(never.count(), 0, "{shape:?}: a range never served again");
 }

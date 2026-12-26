@@ -103,12 +103,19 @@ impl Pair {
     }
 
     /// Runs until `free` nodes have ended every freeze of [`RIGHT`] that a record from `from` on shows
-    /// on them.
-    fn freed(&mut self, from: usize, free: usize) {
+    /// on them. Where a leader is lost, the attempt `begun` can be given up before it froze the range
+    /// anywhere. Then it is over once `free` nodes have applied its abort.
+    fn freed(&mut self, from: usize, begun: u64, free: usize) {
         let mut ended: BTreeSet<Option<NodeId>> = BTreeSet::new();
+        let mut aborted: BTreeSet<Option<NodeId>> = BTreeSet::new();
+        let mut froze = false;
         self.until(from, "the end of the freeze", |record| {
+            if takes(At::GivenUp, &record.event, begun) {
+                aborted.insert(record.node);
+            }
             match record.event {
                 TraceEvent::RangeSubsumed { range: RIGHT, .. } => {
+                    froze = true;
                     ended.remove(&record.node);
                 }
                 TraceEvent::RangeUnfrozen { range: RIGHT, .. } => {
@@ -116,7 +123,7 @@ impl Pair {
                 }
                 _ => {}
             }
-            (ended.len() >= free).then_some(())
+            (ended.len() >= free || (!froze && aborted.len() >= free)).then_some(())
         });
     }
 
@@ -180,10 +187,10 @@ pub fn attempt(seed: u64, shape: Shape) -> Report {
     let begun = pair.asks();
     if let Shape::Lost(range, at) = shape {
         pair.loses(from, begun, range, at);
-        pair.freed(from, 1);
+        pair.freed(from, begun, 1);
         pair.cluster.sim.heal();
     }
-    pair.freed(from, pair.cluster.nodes.len());
+    pair.freed(from, begun, pair.cluster.nodes.len());
     let from = pair.cluster.sim.trace_len();
     match shape {
         Shape::Alone | Shape::Lost(..) => {}
@@ -203,7 +210,7 @@ pub fn attempt(seed: u64, shape: Shape) -> Report {
             pair.repeats(RIGHT, &subsume(begun), from, |record| {
                 takes(At::Frozen, &record.event, begun).then_some(())
             });
-            pair.freed(from, pair.cluster.nodes.len());
+            pair.freed(from, begun, pair.cluster.nodes.len());
         }
     }
     pair.run_for(Duration::from_secs(1));
