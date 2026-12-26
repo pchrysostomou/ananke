@@ -12,7 +12,7 @@
 
 use std::io;
 
-use ananke_env::{ApplyEffect, Environment, TraceEvent};
+use ananke_env::{ApplyEffect, Environment, RangeState, TraceEvent};
 use ananke_raft::client::Reply;
 use ananke_raft::store::{KeyPrefix, PURPOSE_ABORTS, RaftStore};
 use ananke_raft::types::{Configuration, Index, Term};
@@ -21,7 +21,7 @@ use ananke_storage::WriteBatch;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{ServerApplier, ServerHost, lock, state_descriptor};
-use crate::descriptor::{RangeDescriptor, RangeState};
+use crate::descriptor::RangeDescriptor;
 use crate::merge::{self, AbortRecord, Entry, LookAt, MergeEffect, Question, Rules, Standing};
 use crate::once::{self, Places};
 use crate::range::RangeId;
