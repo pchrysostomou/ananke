@@ -88,7 +88,9 @@ pub mod merge;
 pub mod meta;
 pub mod movement;
 pub mod node;
+pub mod once;
 pub mod outbox;
+pub mod promise;
 pub mod range;
 pub mod range_variant;
 pub mod rebalance;
@@ -98,6 +100,7 @@ mod returned;
 pub mod round;
 pub mod server;
 pub mod snapshot;
+pub mod summary;
 pub mod system;
 pub mod variant;
 
