@@ -46450,10 +46450,15 @@ The sweep takes 1.37 times as long as it did, so its row in `scripts/nightly-sha
 | the node that is to come needs none | `a_destination_that_holds_nothing_yet_keeps_no_leader_from_the_operator` | it is asked for one |
 | the majority rule does not read it | `a_move_is_let_go_while_two_of_three_voters_hold_no_replica`, and 41 tests that were there | it does |
 | few moves pass for that reason alone | `every_seed_passes_on_the_correct_sharded_sweep` | nobody is found to hold a replica, and the operator never says an end: 14 of 100 seeds |
+| for #220's exception a node that left the parent applies its split no more | `a_voter_whose_node_left_the_parent_before_the_split_can_apply_it_no_more` | it has the parent still |
+| and a node that removed its replica of the right half keeps the range asked | the same | the removal is read there too |
+| a part that its node left is no part beside which a split makes nothing | `a_voter_whose_split_made_nothing_beside_a_part_counts_as_one_that_cannot_vote` | it is there still |
+| what D-211's reading alone excuses is told apart | `a_voter_whose_split_made_nothing_after_a_removal_counts_as_one_that_cannot_vote` | the list is D-214's |
+| a range that nobody can lead is named, with the writes called on its keys | `a_range_that_nobody_can_lead_is_named_with_the_writes_called_on_its_keys` | a placeholder can lead |
 | the sweep's moves are done, begun again, split and collected | the same | no move is begun again; one seed in two moves; the halves or the removals are not seen |
 
 Each plant ran alone, and the test named beside it was red (runs 51858635863, 51857578187, 51856010809,
-51855163824, 51923154833, 51923577487, 51923991340 and 51924126874).
+51855163824, 51923154833, 51923577487, 51923991340, 51924126874 and 51929181243).
 
 ### What changed in SHARD.md
 
