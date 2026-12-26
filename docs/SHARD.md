@@ -2375,7 +2375,8 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   where the disk can keep the deletion and the trace has no record of it (D-167). In
   `collection-in-the-way` a node's old replica lies over the span of a new range's: the
   node asks at its first refusal, deletes the old one on the answer and has the new one
-  within 1 s, or within 2 s where the first answer is lost (D-254).
+  within 1 s, or within 2 s where the first answer is lost. Where the new range needs the
+  node for its majority, that is 1.3 s and 2.5 s (D-254).
 - `sim/balance.rs`: a thousand ranges made by driver splits (Q18) on ten nodes, an
   eleventh added and a non-bootstrap node removed, under Phase 2's network faults with
   every crash restarted, at most four moves across the cluster and one per range at
