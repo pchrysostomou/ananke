@@ -36,7 +36,7 @@
 //! scenarios that run this node, with the reason, rather than left to be discovered
 //! (CLAUDE.md's rule for a pinned situation's absence).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::ops::Range as KeyRange;
@@ -84,6 +84,7 @@ use crate::node::{
     Applier, ApplyJob, ApplyWork, Boxed, BoxedPersist, CoreWork, Host, Node,
     NodeConfig as TaskConfig, apply,
 };
+use crate::once::{self, Places};
 use crate::outbox::Outbox;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
@@ -93,6 +94,8 @@ use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
 use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord, ROOT_RANGE};
 use crate::variant::{NodeVariant, NodeVariants};
+
+mod merge;
 
 /// One range as configuration fixes it at bootstrap (SHARD.md §2): a user range,
 /// whose bounds are user keys, or one of the two system ranges, whose bounds are
@@ -475,7 +478,12 @@ struct Replica {
     /// dropped with no answer: the entry gives the one answer, when it applies (D-026). The
     /// exception is a refill or a meta update whose entry has applied, which is proposed
     /// again and takes the new entry's place here ([`asked_until_answered`]; D-210).
-    proposed: BTreeMap<(u64, u64), (Index, Term)>,
+    /// A write's record is read before the span, and also when its entry has left the log
+    /// ([`once::may_stand`]; #327). A write that was proposed twice has both places here, as long as
+    /// the first can still commit ([`once::Places`]). The record goes with the replica to
+    /// [`ServerHost::left_records`] when the node gives the range up. A restart loses it.
+    // D-249
+    proposed: Proposed,
     /// Reads waiting on the core, by the id handed to it.
     reads: BTreeMap<u64, WaitingRead>,
     next_read: u64,
@@ -491,7 +499,7 @@ impl Replica {
     fn new() -> Self {
         Self {
             pending: BTreeMap::new(),
-            proposed: BTreeMap::new(),
+            proposed: Proposed::new(),
             reads: BTreeMap::new(),
             next_read: 0,
             reads_high_water: 0,
@@ -578,6 +586,46 @@ impl Replica {
 
 /// How many proposals a replica remembers against duplicates (the server's figure).
 const PROPOSED_REMEMBERED: usize = 4096;
+
+/// How many ranges' records a node keeps after it gave the ranges up.
+// D-249
+const RECORDS_KEPT: usize = 64;
+
+/// A replica's record of the requests that it proposed: [`Replica::proposed`].
+type Proposed = BTreeMap<(u64, u64), Places>;
+
+/// The records of the last [`RECORDS_KEPT`] ranges that a node gave up, in the order in which it
+/// gave them up. By range id would be wrong: the left half of a split keeps its id, so a range that
+/// was given up just now can have the lowest id of all.
+// D-249
+#[derive(Default)]
+struct LeftRecords(VecDeque<(RangeId, Proposed)>);
+
+impl LeftRecords {
+    /// Keeps `record` for `range`, given up now, and drops what was given up first.
+    fn keep(&mut self, range: RangeId, record: Proposed) {
+        let mut all = self.take(range);
+        all.extend(record);
+        self.0.push_back((range, all));
+        while self.0.len() > RECORDS_KEPT {
+            self.0.pop_front();
+        }
+    }
+
+    /// Whether a replica of `range` that the node gave up had proposed the write `(client, seq)`.
+    fn has(&self, range: RangeId, write: (u64, u64)) -> bool {
+        self.0
+            .iter()
+            .any(|(left, record)| *left == range && record.contains_key(&write))
+    }
+
+    /// The record of `range`, for a new replica of it.
+    fn take(&mut self, range: RangeId) -> Proposed {
+        let at = self.0.iter().position(|(left, _)| *left == range);
+        at.and_then(|at| self.0.remove(at))
+            .map_or_else(Proposed::new, |(_, record)| record)
+    }
+}
 
 /// How many reads one replica may have registered and not yet answered or refused.
 ///
@@ -828,6 +876,10 @@ pub struct ServerHost<E: Environment> {
     local: Queue<Local>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     replicas: Arc<Mutex<BTreeMap<RangeId, Arc<Mutex<Replica>>>>>,
+    /// The records of the replicas that this node gave up, by range: what each had proposed
+    /// ([`Replica::proposed`]). In memory only, as the record itself.
+    // D-249
+    left_records: Mutex<LeftRecords>,
     jobs: Queue<ApplyJob>,
     /// The answers the `raft` task owes clients, sent by the node's `answers` task.
     ///
@@ -1122,7 +1174,13 @@ impl<E: Environment> ServerHost<E> {
     /// the range until a restart opens the replica from its keys.
     // D-195: a node without the range answers a client.
     // D-166: a collected replica leaves nothing the guard would take for a creation.
+    // D-249: a copy of a write that an earlier replica here proposed gets no answer.
     fn refuse_unheld(&self, range: RangeId, to: SocketAddr, request: &Request) {
+        if once::is_write(&request.command)
+            && lock(&self.left_records).has(range, (request.client, request.seq))
+        {
+            return;
+        }
         let key = request.command.key().map(|key| user_key(key));
         let (described, held) = {
             let table = lock(&self.descriptors);
@@ -1181,6 +1239,29 @@ impl<E: Environment> ServerHost<E> {
                  confirm",
                 range.get()
             ));
+        }
+    }
+
+    /// Keeps the record of a replica that this node gives up, for the copies of its writes that
+    /// still come: [`Self::refuse_unheld`] reads it, and a later replica of the range takes it back.
+    ///
+    /// Only a write that is gone for good is left out ([`once::is_gone`]). The replica may not have
+    /// applied a split, so its log says nothing for certain above its commit. It can be behind and
+    /// not have come to the write yet. Or another leader's entry has the write's place in it, and a
+    /// server that still has the write's own entry leads later and commits it. That can happen while
+    /// the range is being moved, which is also when a node gives it up.
+    // D-249
+    fn keep_record(&self, range: RangeId, core: &Raft, replica: &mut Replica) {
+        if self.range_variants.contains(RangeVariant::SpanBeforeRecord) {
+            return;
+        }
+        let (first, commit) = (core.first_index(), core.commit());
+        let gone =
+            |place: (Index, Term)| once::is_gone(place, core.term_at(place.0), first, commit);
+        let mut record = std::mem::take(&mut replica.proposed);
+        record.retain(|_, places| places.forget(gone));
+        if !record.is_empty() {
+            lock(&self.left_records).keep(range, record);
         }
     }
 
@@ -1573,7 +1654,11 @@ impl<E: Environment> ServerHost<E> {
         let descriptor = descriptor?;
         lock(&self.placeholders).remove(&range);
         lock(&self.descriptors).insert(range, descriptor.clone());
-        lock(&self.replicas).insert(range, Arc::new(Mutex::new(Replica::new())));
+        // The range is back: what an earlier replica of it proposed here is its record again.
+        // D-249
+        let mut replica = Replica::new();
+        replica.proposed = lock(&self.left_records).take(range);
+        lock(&self.replicas).insert(range, Arc::new(Mutex::new(replica)));
         // Q13, D-057: the replica draws its election timeout from its own range's
         // stream, as every core of the node does.
         let seed = if self.node.contains(NodeVariant::OneSeedForEveryCore) {
@@ -1995,6 +2080,21 @@ impl<E: Environment> Host for ServerHost<E> {
             self.refuse_unheld(range, from, &request);
             return None;
         };
+        // A copy of a write that this replica proposed: the original's entry gives the one answer.
+        // Read before the span, since a refusal would send the client on to write it again under a
+        // new number, in the other half of a split (#327).
+        // D-249
+        if once::is_write(&request.command)
+            && !self.range_variants.contains(RangeVariant::SpanBeforeRecord)
+        {
+            let places = lock(&replica)
+                .proposed
+                .get(&(request.client, request.seq))
+                .cloned();
+            if places.is_some_and(|places| self.record_stands(range, core, &places)) {
+                return None;
+            }
+        }
         if let Some(key) = &key
             && !self
                 .range_variants
@@ -2167,7 +2267,8 @@ impl<E: Environment> Host for ServerHost<E> {
             // D-155: §5's "plain and committed" is asked here, through `changing()`, so a
             // split is refused while `C_new` is appended and uncommitted.
             Command::Split { key, .. } => {
-                if let Some(&(index, term)) = state.proposed.get(&(request.client, request.seq))
+                let own = state.proposed.get(&(request.client, request.seq));
+                if let Some((index, term)) = own.map(Places::last)
                     && core.term_at(index) == Some(term)
                 {
                     return None;
@@ -2249,7 +2350,8 @@ impl<E: Environment> Host for ServerHost<E> {
                 ))
             }
             _ => {
-                if let Some(&(index, term)) = state.proposed.get(&(request.client, request.seq))
+                let own = state.proposed.get(&(request.client, request.seq));
+                if let Some((index, term)) = own.map(Places::last)
                     && core.term_at(index) == Some(term)
                 {
                     // A copy of a request whose entry is in the log: it is answered
@@ -2293,7 +2395,9 @@ impl<E: Environment> Host for ServerHost<E> {
                 }
             };
             if removed {
-                lock(&self.replicas).remove(range);
+                if let Some(replica) = lock(&self.replicas).remove(range) {
+                    self.keep_record(*range, core, &mut lock(&replica));
+                }
                 if let Some(quiet) = &self.quiet {
                     lock(quiet).forget(*range);
                 }
@@ -2491,10 +2595,17 @@ impl<E: Environment> Host for ServerHost<E> {
                         seq,
                     },
                 );
-                state.proposed.insert((client, seq), (index, term));
+                let place = (index, term);
+                state
+                    .proposed
+                    .entry((client, seq))
+                    .and_modify(|places| places.again(place, core.commit()))
+                    .or_insert(Places::of(place));
                 if state.proposed.len() > PROPOSED_REMEMBERED {
                     let keep_from = index.saturating_sub(PROPOSED_REMEMBERED as Index / 2);
-                    state.proposed.retain(|_, (i, _)| *i >= keep_from);
+                    state
+                        .proposed
+                        .retain(|_, places| places.last().0 >= keep_from);
                 }
             }
         }
@@ -3806,6 +3917,10 @@ impl<E: Environment> Applier for ServerApplier<E> {
                     Some(Command::Split { key, right }) => Some((key.clone(), *right)),
                     _ => None,
                 };
+                // One of the four entries of a merge that change a range's state and nothing
+                // else (SHARD.md §6), for `change_state`.
+                // D-NNN
+                let state_entry = applied_command.and_then(merge::state_entry);
                 let registration = match applied_command {
                     Some(Command::AddNode { node, address }) => {
                         Some((ServerId(*node), address, false))
@@ -3903,6 +4018,23 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         // the head of the loop (PROPOSED D-107, D-133). Under the two variants
                         // that do not hold P from there (D-220).
                         Ok(None) => continue,
+                        Err(error) => {
+                            self.env.trace(TraceEvent::RaftServerFailed {
+                                server: self.id.0,
+                                reason: error.to_string(),
+                            });
+                            return;
+                        }
+                    }
+                } else if let Some(entry_of_merge) = &state_entry {
+                    match self
+                        .change_state(range, entry.index, entry_of_merge, &store)
+                        .await
+                    {
+                        Ok((effect, outcome)) => {
+                            meta_effect = Some(effect);
+                            outcome
+                        }
                         Err(error) => {
                             self.env.trace(TraceEvent::RaftServerFailed {
                                 server: self.id.0,
@@ -4016,10 +4148,11 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 // PROPOSED(D-069): `key` and `effect` (SHARD.md §8).
                 // D-097: `out_of_span` for a keyed command the apply check
                 // refused.
-                let (key, effect) = match command.as_ref().and_then(Command::key) {
-                    Some(key) if refused.is_some() => (Some(key.clone()), ApplyEffect::OutOfSpan),
-                    Some(key) => (Some(key.clone()), ApplyEffect::Applied),
-                    None => (None, meta_effect.unwrap_or(ApplyEffect::None)),
+                // D-NNN: `frozen` where the range is.
+                let (key, effect) = match (command.as_ref().and_then(Command::key), &refused) {
+                    (Some(key), Some(own)) => (Some(key.clone()), merge::refused_as(own)),
+                    (Some(key), None) => (Some(key.clone()), ApplyEffect::Applied),
+                    (None, _) => (None, meta_effect.unwrap_or(ApplyEffect::None)),
                 };
                 self.env.trace_decided(
                     took,
@@ -5347,6 +5480,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         quiet: Some(quiet.clone()),
         local: local.clone(),
         stores: stores.clone(),
+        left_records: Mutex::default(),
         replicas: replicas.clone(),
         jobs: Queue::new(),
         answers: Queue::new(),
@@ -7096,6 +7230,7 @@ mod tests {
             quiet: None,
             local: Queue::new(),
             stores: Arc::new(Mutex::new([(R2, store)].into())),
+            left_records: Mutex::default(),
             replicas: Arc::default(),
             jobs: Queue::new(),
             answers: Queue::new(),
@@ -8398,6 +8533,7 @@ mod tests {
             quiet: None,
             local: Queue::new(),
             stores: Arc::default(),
+            left_records: Mutex::default(),
             replicas: Arc::default(),
             jobs: Queue::new(),
             answers: Queue::new(),
@@ -8618,6 +8754,7 @@ mod tests {
             quiet: None,
             local: Queue::new(),
             stores: Arc::default(),
+            left_records: Mutex::default(),
             replicas: Arc::new(Mutex::new(
                 [(R2, Arc::new(Mutex::new(Replica::new())))].into(),
             )),
@@ -10484,6 +10621,56 @@ mod tests {
         }
     }
 
+    /// A copy of a write that this replica proposed gets no answer while the range is frozen, also
+    /// where the log holds another entry at the place of the write: the freeze can end, and a server
+    /// that still holds the write can lead then. In a live range such a write is gone, so a copy
+    /// is taken as a new one. Another client's write is refused in the frozen range.
+    // D-NNN
+    #[test]
+    fn a_frozen_range_never_refuses_a_copy_of_a_write_that_it_proposed() {
+        let (_sim, host, core, live) = led_host();
+        let last = core.last_index();
+        let replaced = core.term_at(last).expect("the log's last entry") + 1;
+        let replica = lock(&host.replicas).get(&live.range).cloned();
+        let replica = replica.expect("the host's replica");
+        let frozen = RangeState::Subsumed {
+            into: 1,
+            into_start: user_key(b"a"),
+            begun: 4,
+            index: 5,
+        };
+        let put = Command::Put {
+            key: Bytes::from_static(b"k3"),
+            value: Bytes::from_static(b"v"),
+        };
+        for (seq, (state, handed)) in (0..)
+            .step_by(2)
+            .zip([(RangeState::Live, true), (frozen, false)])
+        {
+            let own = RangeDescriptor {
+                state,
+                ..live.clone()
+            };
+            lock(&host.descriptors).insert(own.range, own.clone());
+            lock(&replica)
+                .proposed
+                .insert((1, seq), Places::of((last, replaced)));
+            assert_eq!(
+                asked_of(&host, &core, own.range, seq, put.clone()),
+                (handed, None),
+                "a copy, {own:?}"
+            );
+            let refused = Reply::RangeMismatch {
+                descriptors: vec![own.encode()],
+            };
+            assert_eq!(
+                asked_of(&host, &core, own.range, seq + 1, put.clone()),
+                (handed, (!handed).then_some(refused)),
+                "another write, {own:?}"
+            );
+        }
+    }
+
     /// Nothing applies a merge's command yet, so a leader proposes none and keeps no read that
     /// asks after one. The asker is told at receipt that the command did not take effect, with
     /// the range as the replica has it. Without the refusal the leader would append the entry,
@@ -10999,6 +11186,9 @@ mod tests {
     /// before D-209, each lookup begins the period again, so there is no tick at all and
     /// nothing is sent a second time while the lookups last.
     ///
+    /// Nor does a request of the same errand put its tick off. Otherwise updates that come faster
+    /// than one in a period would all go to a silent server for ever.
+    ///
     /// A name with no address in the node's configuration is a server that says nothing: the
     /// tick that follows it sends nothing, and the next one drops it. The variant sends nothing
     /// ever again.
@@ -11026,6 +11216,30 @@ mod tests {
         };
         assert_eq!(no_address(&[]), [(1, 1, 2), (201, 2, 2), (301, 3, 2)]);
         assert_eq!(no_address(&[OUTLIVES]), [(1, 1, 2)]);
+
+        // Four updates, none of them a period after the one before: each goes out at once, and the
+        // ticks come where the first one put them.
+        let script = vec![
+            (0, update(5)),
+            (60, update(6)),
+            (130, update(7)),
+            (190, update(8)),
+        ];
+        assert_eq!(
+            meta_task(&[], 220, script).0,
+            [
+                (1, 1, 2),
+                (61, 1, 3),
+                (101, 2, 2),
+                (101, 2, 3),
+                (131, 2, 4),
+                (191, 2, 5),
+                (201, 3, 2),
+                (201, 3, 3),
+                (201, 3, 4),
+                (201, 3, 5),
+            ]
+        );
     }
 
     /// An answer that names nobody moves the target once, at the tick (issue #260). It moves

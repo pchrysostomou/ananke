@@ -1,0 +1,613 @@
+//! The four entries at their apply: the real `apply` task over one replica's store, on a
+//! simulated disk.
+
+use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_raft::store::PURPOSE_ABORTS;
+
+use super::super::*;
+use super::{abort_key, state_entry};
+use crate::merge::{AbortRecord, Entry as Merging, MergeAbort, MergeBegin, Subsume, Unfreeze};
+
+/// The range that the entries are applied to.
+const HERE: RangeId = RangeId(4);
+
+/// The other range of the merge.
+const OTHER: u64 = 9;
+
+/// The index of the first entry that the task is given.
+const FIRST: Index = 2;
+
+/// The generation of every range before the entries.
+const GENERATION: u64 = 7;
+
+/// `h` of an attempt that another range's log has.
+const BEGUN: Index = 40;
+
+fn voters() -> Vec<ServerId> {
+    vec![ServerId(1), ServerId(2), ServerId(3)]
+}
+
+/// `[k0, k5)` in `state`.
+fn here(state: RangeState) -> RangeDescriptor {
+    RangeDescriptor {
+        range: HERE,
+        start: user_key(b"k0"),
+        end: user_key(b"k5"),
+        generation: GENERATION,
+        voters: voters(),
+        state,
+    }
+}
+
+/// `MergeBegin` as [`HERE`]'s leader proposes it for the range to its right.
+fn begin() -> Merging {
+    Merging::Begin(MergeBegin {
+        right: OTHER,
+        right_generation: GENERATION,
+        boundary: user_key(b"k5"),
+        voters: voters(),
+    })
+}
+
+/// [`HERE`] after [`begin`] at `begun`.
+fn merging(begun: Index) -> RangeState {
+    RangeState::Merging {
+        right: OTHER,
+        right_generation: GENERATION,
+        begun,
+    }
+}
+
+fn abort(begun: Index) -> Merging {
+    Merging::Abort(MergeAbort {
+        right: OTHER,
+        begun,
+    })
+}
+
+/// `Subsume` as the leader of the range to the left sends it.
+fn subsume() -> Merging {
+    Merging::Subsume(Subsume {
+        into: OTHER,
+        into_start: user_key(b"a"),
+        begun: BEGUN,
+        right_generation: GENERATION,
+        voters: voters(),
+    })
+}
+
+/// [`HERE`] after [`subsume`] at `index`.
+fn frozen(index: Index) -> RangeState {
+    RangeState::Subsumed {
+        into: OTHER,
+        into_start: user_key(b"a"),
+        begun: BEGUN,
+        index,
+    }
+}
+
+fn unfreeze(index: Index) -> Merging {
+    Merging::Unfreeze(Unfreeze {
+        from: OTHER,
+        begun: BEGUN,
+        index,
+    })
+}
+
+/// What a replica starts from.
+struct Start {
+    range: RangeId,
+    /// The descriptor on disk.
+    held: Option<RangeDescriptor>,
+    /// The one of configuration.
+    configured: Option<RangeDescriptor>,
+    /// The configuration in force before the first entry.
+    at: Configuration,
+}
+
+impl Start {
+    /// A replica of [`HERE`] in `state`, whose configuration is plain.
+    fn at(state: RangeState) -> Self {
+        Self {
+            range: HERE,
+            held: Some(here(state)),
+            configured: None,
+            at: Configuration::of(&voters()),
+        }
+    }
+}
+
+/// What the task left.
+#[derive(Debug, PartialEq)]
+struct Left {
+    /// The events of the entries, in order.
+    said: Vec<TraceEvent>,
+    /// The descriptor on disk and in the host's table.
+    held: Option<RangeDescriptor>,
+    records: Vec<AbortRecord>,
+    applied: Index,
+}
+
+/// Gives `entries` to the `apply` task of a node with one replica, from index [`FIRST`] on.
+fn applied(start: Start, entries: &[Merging]) -> Left {
+    applied_commands(start, entries.iter().map(Merging::command).collect())
+}
+
+/// [`applied`], for any commands.
+fn applied_commands(start: Start, commands: Vec<Command>) -> Left {
+    let mut sim = Sim::new(SimConfig::new(11));
+    let node = sim.add_node();
+    let env: SimEnv = sim.env(node);
+    let out: Arc<Mutex<Option<Left>>> = Arc::default();
+    env.clone().spawn("test", {
+        let (env, out) = (env.clone(), out.clone());
+        async move { *lock(&out) = Some(run(env, start, commands).await) }
+    });
+    sim.run_for(Duration::from_secs(2));
+    let mut left = lock(&out).take().expect("the task comes to its end");
+    left.said = sim
+        .trace()
+        .into_iter()
+        .map(|record| record.event)
+        .filter(|event| {
+            matches!(
+                event,
+                TraceEvent::RangeSubsumed { .. }
+                    | TraceEvent::RangeMergeAborted { .. }
+                    | TraceEvent::RangeUnfrozen { .. }
+                    | TraceEvent::RangeDescriptor { .. }
+                    | TraceEvent::RaftApply { .. }
+                    | TraceEvent::RaftServerFailed { .. }
+            )
+        })
+        .collect();
+    left
+}
+
+async fn run(env: SimEnv, start: Start, commands: Vec<Command>) -> Left {
+    let range = start.range;
+    let prefix = KeyPrefix::group(range.get());
+    let (store, _) = RaftStore::open_dir(
+        env.clone(),
+        EngineConfig::new(PathBuf::from("/n1")),
+        prefix.clone(),
+    )
+    .await
+    .expect("the store opens");
+    let store = Arc::new(store);
+    let mut batch = WriteBatch::new();
+    if let Some(held) = &start.held {
+        batch.put(prefix.descriptor_key(), held.encode());
+    }
+    store.apply(FIRST - 1, batch).await.expect("an apply");
+    let sock = env
+        .net()
+        .bind(SocketAddr::from(([10, 0, 0, 1], 7000)))
+        .await
+        .expect("a bind");
+    let before = Applied {
+        index: FIRST - 1,
+        term: 1,
+        config: start.at,
+    };
+    let applier = ServerApplier {
+        env: env.clone(),
+        id: ServerId(1),
+        sock: Arc::new(sock),
+        stores: Arc::new(Mutex::new([(range, store.clone())].into())),
+        replicas: Arc::default(),
+        local: Queue::new(),
+        snaps: Queue::new(),
+        engine_dir: PathBuf::from("/n1"),
+        node_variants: NodeVariants::correct(),
+        range_variants: RangeVariants::correct(),
+        cores: Variants::default(),
+        descriptors: Arc::new(Mutex::new(
+            start
+                .held
+                .iter()
+                .map(|held| (range, held.clone()))
+                .collect(),
+        )),
+        applied: Arc::new(Mutex::new([(range, before)].into())),
+        id_block: 8,
+        raft: RaftConfig::default(),
+        switching: Arc::default(),
+        marks: Marks::default(),
+        configured: Arc::new(
+            start
+                .configured
+                .iter()
+                .map(|named| (range, named.clone()))
+                .collect(),
+        ),
+    };
+    let entries = (FIRST..)
+        .zip(&commands)
+        .map(|(index, command)| Entry {
+            term: 1,
+            index,
+            payload: Payload::Command(command.encode()),
+        })
+        .collect();
+    applier
+        .run(ApplyJob {
+            range,
+            work: ApplyWork::Entries(entries),
+        })
+        .await;
+    let on_disk = store
+        .engine()
+        .get(&prefix.descriptor_key())
+        .await
+        .expect("a read")
+        .map(|bytes| RangeDescriptor::decode(bytes).expect("a descriptor"));
+    let in_the_table = lock(&applier.descriptors).get(&range).cloned();
+    assert_eq!(on_disk, in_the_table, "the table has what the disk has");
+    let span = prefix.purpose_span(PURPOSE_ABORTS);
+    let version = store.engine().snapshot();
+    let records = store
+        .engine()
+        .scan(&span.start[..]..&span.end[..], &version)
+        .await
+        .expect("a scan")
+        .into_iter()
+        .map(|(key, left_start)| {
+            let number = |at: usize| u64::from_be_bytes(key[at..at + 8].try_into().expect("8"));
+            let (left, begun) = (number(24), number(32));
+            assert_eq!(key, abort_key(&prefix, left, begun));
+            AbortRecord {
+                left,
+                left_start,
+                begun,
+            }
+        })
+        .collect();
+    Left {
+        said: Vec::new(),
+        held: on_disk,
+        records,
+        applied: store.applied(),
+    }
+}
+
+/// The trace of an entry at `index` that takes effect: what it did, the descriptor after it and
+/// then the apply. An entry that applies as nothing has the apply alone.
+fn said(
+    range: RangeId,
+    index: Index,
+    entry: &Merging,
+    took: Option<(Option<TraceEvent>, RangeDescriptor)>,
+) -> Vec<TraceEvent> {
+    let effect = if took.is_some() {
+        ApplyEffect::Took
+    } else {
+        ApplyEffect::Refused
+    };
+    let apply = TraceEvent::RaftApply {
+        server: 1,
+        range: range.get(),
+        index,
+        entry_term: 1,
+        hash: Payload::Command(entry.command().encode()).hash(),
+        key: None,
+        effect,
+    };
+    let Some((deed, held)) = took else {
+        return vec![apply];
+    };
+    let stated = TraceEvent::RangeDescriptor {
+        range: range.get(),
+        index,
+        applied: index,
+        start: held.start,
+        end: held.end,
+        generation: held.generation,
+        voters: held.voters.iter().map(|voter| voter.0).collect(),
+        state: held.state,
+    };
+    deed.into_iter().chain([stated, apply]).collect()
+}
+
+/// `MergeBegin` leaves L merging, under its own index. A second copy applies as nothing: the
+/// attempt keeps the index of the first.
+#[test]
+fn a_begin_takes_effect_once() {
+    let left = applied(Start::at(RangeState::Live), &[begin(), begin()]);
+    let after = here(merging(FIRST));
+    let first = said(HERE, FIRST, &begin(), Some((None, after.clone())));
+    let second = said(HERE, FIRST + 1, &begin(), None);
+    assert_eq!(
+        left,
+        Left {
+            said: [first, second].concat(),
+            held: Some(after),
+            records: Vec::new(),
+            applied: FIRST + 1,
+        }
+    );
+}
+
+/// `Subsume` freezes R under its own index, and a second copy changes nothing. `Unfreeze` frees R,
+/// and a second copy of that one applies as nothing too.
+#[test]
+fn a_freeze_and_its_end_take_effect_once() {
+    let entries = [subsume(), subsume(), unfreeze(FIRST), unfreeze(FIRST)];
+    let left = applied(Start::at(RangeState::Live), &entries);
+    let subsumed = TraceEvent::RangeSubsumed {
+        range: HERE.get(),
+        into: OTHER,
+        begun: BEGUN,
+        index: FIRST,
+        generation: GENERATION,
+        voters: vec![1, 2, 3],
+    };
+    let unfrozen = TraceEvent::RangeUnfrozen {
+        range: HERE.get(),
+        from: OTHER,
+        begun: BEGUN,
+        subsumed: FIRST,
+        index: FIRST + 2,
+    };
+    let live = here(RangeState::Live);
+    let expected = [
+        said(
+            HERE,
+            FIRST,
+            &subsume(),
+            Some((Some(subsumed), here(frozen(FIRST)))),
+        ),
+        said(HERE, FIRST + 1, &subsume(), None),
+        said(
+            HERE,
+            FIRST + 2,
+            &unfreeze(FIRST),
+            Some((Some(unfrozen), live.clone())),
+        ),
+        said(HERE, FIRST + 3, &unfreeze(FIRST), None),
+    ];
+    assert_eq!(
+        left,
+        Left {
+            said: expected.concat(),
+            held: Some(live),
+            records: Vec::new(),
+            applied: FIRST + 3,
+        }
+    );
+}
+
+/// `MergeAbort` makes L live again and leaves a record that names L and the attempt. A second copy
+/// writes no second one. L can begin again after it, and that attempt leaves a record of its own.
+#[test]
+fn an_abort_leaves_a_record_of_its_attempt() {
+    let again = FIRST + 3;
+    let entries = [begin(), abort(FIRST), abort(FIRST), begin(), abort(again)];
+    let left = applied(Start::at(RangeState::Live), &entries);
+    let aborted = |begun, index| TraceEvent::RangeMergeAborted {
+        range: HERE.get(),
+        right: OTHER,
+        begun,
+        index,
+    };
+    let live = here(RangeState::Live);
+    let gave_up = |begun, index| Some((Some(aborted(begun, index)), live.clone()));
+    let expected = [
+        said(HERE, FIRST, &begin(), Some((None, here(merging(FIRST))))),
+        said(HERE, FIRST + 1, &abort(FIRST), gave_up(FIRST, FIRST + 1)),
+        said(HERE, FIRST + 2, &abort(FIRST), None),
+        said(HERE, again, &begin(), Some((None, here(merging(again))))),
+        said(HERE, again + 1, &abort(again), gave_up(again, again + 1)),
+    ];
+    let record = |begun| AbortRecord {
+        left: HERE.get(),
+        left_start: user_key(b"k0"),
+        begun,
+    };
+    assert_eq!(
+        left,
+        Left {
+            said: expected.concat(),
+            held: Some(live),
+            records: vec![record(FIRST), record(again)],
+            applied: again + 1,
+        }
+    );
+}
+
+/// An entry that does not fit the replica's descriptor changes nothing and says nothing but that
+/// it was refused: an attempt or a freeze that the range is not in, another right range, another
+/// index of the freeze, a boundary where L does not end, a generation that R has left.
+#[test]
+fn an_entry_that_does_not_fit_applies_as_nothing() {
+    let Merging::Begin(fits) = begin() else {
+        unreachable!("a begin")
+    };
+    let Merging::Subsume(freeze) = subsume() else {
+        unreachable!("a freeze")
+    };
+    let cases = [
+        (RangeState::Live, abort(FIRST)),
+        (RangeState::Live, unfreeze(FIRST)),
+        (merging(1), subsume()),
+        (merging(1), abort(FIRST)),
+        (merging(1), unfreeze(1)),
+        (frozen(1), begin()),
+        (frozen(1), abort(BEGUN)),
+        (frozen(1), unfreeze(FIRST)),
+        (
+            merging(1),
+            Merging::Abort(MergeAbort {
+                right: OTHER + 1,
+                begun: 1,
+            }),
+        ),
+        (
+            RangeState::Live,
+            Merging::Begin(MergeBegin {
+                boundary: user_key(b"k6"),
+                ..fits
+            }),
+        ),
+        (
+            RangeState::Live,
+            Merging::Subsume(Subsume {
+                right_generation: GENERATION - 1,
+                ..freeze
+            }),
+        ),
+    ];
+    for (state, entry) in cases {
+        let held = here(state);
+        let left = applied(Start::at(held.state.clone()), std::slice::from_ref(&entry));
+        assert_eq!(
+            left,
+            Left {
+                said: said(HERE, FIRST, &entry, None),
+                held: Some(held),
+                records: Vec::new(),
+                applied: FIRST,
+            },
+            "{entry:?}"
+        );
+    }
+}
+
+/// `MergeBegin` and `Subsume` go by the configuration at their own index, and not by the voters
+/// that the descriptor names: a joint one, one with a learner and one with other voters each make
+/// the entry apply as nothing.
+#[test]
+fn a_begin_and_a_freeze_ask_for_the_configuration_at_their_index() {
+    let plain = Configuration::of(&voters());
+    let others = [
+        Configuration {
+            new_voters: Some(vec![ServerId(1), ServerId(2), ServerId(4)]),
+            ..plain.clone()
+        },
+        Configuration {
+            learners: vec![ServerId(4)],
+            ..plain.clone()
+        },
+        Configuration::of(&[ServerId(1), ServerId(2), ServerId(4)]),
+        Configuration::of(&[ServerId(1), ServerId(2)]),
+    ];
+    for entry in [begin(), subsume()] {
+        let took = applied(Start::at(RangeState::Live), std::slice::from_ref(&entry));
+        assert_ne!(took.held, Some(here(RangeState::Live)), "{entry:?}");
+        for at in &others {
+            let start = Start {
+                at: at.clone(),
+                ..Start::at(RangeState::Live)
+            };
+            let left = applied(start, std::slice::from_ref(&entry));
+            assert_eq!(
+                left.held,
+                Some(here(RangeState::Live)),
+                "{entry:?} at {at:?}"
+            );
+            assert_eq!(left.said, said(HERE, FIRST, &entry, None));
+        }
+    }
+}
+
+/// A replica without a descriptor on disk starts from the one of configuration, and has one on
+/// disk after the entry. One that configuration does not name either applies the entry as nothing.
+#[test]
+fn a_replica_without_a_descriptor_starts_from_the_configured_one() {
+    let without = |configured| Start {
+        held: None,
+        configured,
+        ..Start::at(RangeState::Live)
+    };
+    let left = applied(without(Some(here(RangeState::Live))), &[subsume()]);
+    assert_eq!(left.held, Some(here(frozen(FIRST))));
+    let left = applied(without(None), &[subsume()]);
+    assert_eq!((left.held, left.applied), (None, FIRST));
+    assert_eq!(left.said, said(HERE, FIRST, &subsume(), None));
+}
+
+/// The two system ranges neither merge nor split, whatever stands in their logs.
+#[test]
+fn a_system_range_is_neither_merged_nor_frozen() {
+    for range in [ROOT_RANGE, META_RANGE] {
+        for entry in [begin(), subsume()] {
+            let held = RangeDescriptor {
+                range,
+                ..here(RangeState::Live)
+            };
+            let start = Start {
+                range,
+                held: Some(held.clone()),
+                ..Start::at(RangeState::Live)
+            };
+            let left = applied(start, std::slice::from_ref(&entry));
+            assert_eq!(left.held, Some(held), "{entry:?} in range {range:?}");
+            assert_eq!(left.said, said(range, FIRST, &entry, None));
+        }
+    }
+}
+
+/// A frozen range applies a client's command as nothing, and the trace says that it was frozen. A
+/// key outside the span of a range that serves is refused as that. Once the freeze has ended the
+/// same command applies.
+#[test]
+fn a_command_in_a_frozen_range_applies_as_nothing_until_the_freeze_ends() {
+    let put = |key: &'static [u8]| Command::Put {
+        key: Bytes::from_static(key),
+        value: Bytes::from_static(b"v"),
+    };
+    let commands = vec![
+        put(b"k3"),
+        put(b"k7"),
+        subsume().command(),
+        put(b"k3"),
+        unfreeze(FIRST + 2).command(),
+        put(b"k3"),
+    ];
+    let left = applied_commands(Start::at(RangeState::Live), commands);
+    let effects: Vec<ApplyEffect> = left
+        .said
+        .iter()
+        .filter_map(|event| match event {
+            TraceEvent::RaftApply { effect, .. } => Some(*effect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        effects,
+        [
+            ApplyEffect::Applied,
+            ApplyEffect::OutOfSpan,
+            ApplyEffect::Took,
+            ApplyEffect::Frozen,
+            ApplyEffect::Took,
+            ApplyEffect::Applied,
+        ]
+    );
+}
+
+/// The merge's own entry, the operator's request and the read are none of the four.
+#[test]
+fn only_four_commands_change_a_state() {
+    let four = [begin(), subsume(), abort(FIRST), unfreeze(FIRST)];
+    for entry in four {
+        assert_eq!(state_entry(&entry.command()), Some(entry));
+    }
+    let merge = Merging::Merge(crate::merge::Merge {
+        right: here(frozen(FIRST)),
+        begun: BEGUN,
+        right_index: FIRST,
+    });
+    let none = [
+        merge.command(),
+        Command::RequestMerge { right: OTHER },
+        Command::MergeStatus {
+            left: OTHER,
+            begun: BEGUN,
+        },
+        Command::DescribeRange,
+    ];
+    for command in none {
+        assert_eq!(state_entry(&command), None, "{command:?}");
+    }
+}
