@@ -5896,7 +5896,16 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         )
     };
 
-    let report = shard::run(SEED);
+    let run = |node| {
+        shard::run_with(
+            SEED,
+            shard::Schedule::moving_plainly(SEED),
+            Variants::default(),
+            node,
+            RangeVariants::correct(),
+        )
+    };
+    let report = run(NodeVariants::correct());
     let records = report.records();
     let returned = first(records, 0, &|event| {
         matches!(
@@ -5967,7 +5976,7 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
 
     // 5: the node that drops it.
     let node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
-    let named = shard::run_of(SEED, Variants::default(), node, RangeVariants::correct());
+    let named = run(node);
     let why = named.check().unwrap_err();
     assert!(
         why.contains(
@@ -5984,7 +5993,13 @@ fn seed_7745_a_rejection_sent_back_tells_a_leader_that_it_can_confirm_no_read() 
         records[returned].decided,
         "check 25 did not name the first rejection that was dropped"
     );
-    let whole = shard::run_to_the_end(SEED, Variants::default(), node, RangeVariants::correct());
+    let whole = shard::run_to_the_end_with(
+        SEED,
+        shard::Schedule::moving_plainly(SEED),
+        Variants::default(),
+        node,
+        RangeVariants::correct(),
+    );
     let whole = whole.records();
     let dropped_at = first(whole, 0, &unrouted).expect("the same run");
     let failed = first(whole, dropped_at, &|event| {

@@ -199,7 +199,7 @@ impl Reached {
 
     /// How a change of `range`'s voters stood at its leader `node` as a refusal of a split came to
     /// its asker, which was at `at` on the asker's clock. `clock` reads a time of the trace there.
-    fn phase_at(
+    pub(super) fn phase_at(
         &self,
         range: u64,
         node: u64,

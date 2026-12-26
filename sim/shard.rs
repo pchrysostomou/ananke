@@ -405,9 +405,17 @@ impl Schedule {
     /// The schedule the sweep runs for `seed`: [`Schedule::without_moves`] and, on every seed that
     /// draws its shapes, one move of a replica from stream `shard-moves` at an instant in the
     /// faults' span. The one seed in [`PLAIN_ONE_IN`] that draws no shape moves nothing either.
-    // D-239: §12, Stage D's moves.
     #[must_use]
     pub fn draw(seed: u64) -> Self {
+        Self::moving_plainly(seed)
+    }
+
+    /// The schedule of a sweep whose only move is the plain one: [`Schedule::without_moves`] and, on
+    /// every seed that draws its shapes, one move of a replica ([`moves::Kind::Replace`]). The pin
+    /// found on it runs it.
+    // D-239: §12, Stage D's moves.
+    #[must_use]
+    pub fn moving_plainly(seed: u64) -> Self {
         let mut schedule = Self::without_moves(seed);
         if !Self::draws_no_shape(seed) {
             moves::draw(seed, &mut schedule);
@@ -4388,7 +4396,7 @@ impl Report {
     pub fn reached(&self) -> (reached::Reached, Vec<reached::Phase>) {
         let reached = reached::Reached::of(self.records());
         let clock = |at: Instant| {
-            (self.checked.header.node_time(self.admin, at)).expect("the admins' node is the run's")
+            (self.checked.run.node_time(self.admin, at)).expect("the admins' node is the run's")
         };
         let refused = (self.driver.while_changing.iter())
             .map(|(range, node, at)| reached.phase_at(*range, *node, *at, clock))
