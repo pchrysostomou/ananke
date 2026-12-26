@@ -29,7 +29,7 @@
 //! have the orders in which such an entry comes back.
 //!
 //! **What waits for the night.** A debug build takes about 10 µs for a state. So a change runs the
-//! searches that together have 1.8 million states, and a tier of a thousand seeds or more runs all
+//! searches that together have 1.9 million states, and a tier of a thousand seeds or more runs all
 //! of them, 12.2 million ([`at_night`]). Every test asks its question at both. Each says what it
 //! leaves to the night.
 

@@ -46814,7 +46814,7 @@ events.
 **The model.** `once/model.rs` runs the three functions against every order of events of one split on three servers. Its
 network loses, doubles and delays. No write is done under two numbers, and none is reported done and is nowhere. Each rule
 that is left out leads to its harm, and the model prints the shortest order that does. A change runs the smaller searches,
-1.8 million states in 20 s on one thread. A tier of a thousand seeds or more runs all, 12.2 million, and among them two
+1.9 million states in 20 s on one thread. A tier of a thousand seeds or more runs all, 12.2 million, and among them two
 elections, and one election with a log that drops entries and a range that is given up. Four larger searches, of 2.5 to
 28.9 million states each, were run once and found the same.
 
