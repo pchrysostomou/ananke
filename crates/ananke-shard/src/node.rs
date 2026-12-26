@@ -81,9 +81,10 @@ pub trait Host {
     /// stepped or held, so a client's request waits for its own range's persist and
     /// for no other's (SHARD.md §4).
     fn local_range(&self, local: &Self::Local) -> RangeId;
-    /// Answers a node-local inventory request, including for a range with no core.
-    /// The Raft task only drains its queue after initial recovery.
-    fn inspect_local(&self, _local: &Self::Local, _has_core: bool) -> bool {
+    /// Answers a node-local inventory request, including for a range with no core, and one
+    /// about every core of the node. The Raft task only drains its queue after initial
+    /// recovery.
+    fn inspect_local(&self, _local: &Self::Local, _cores: &Cores) -> bool {
         false
     }
 
@@ -641,10 +642,7 @@ impl<E: Environment, H: Host> Node<E, H> {
     // of its range is.
     async fn local(&mut self, mine: H::Local, persists: &mut Persists) -> io::Result<()> {
         let range = self.host.local_range(&mine);
-        if self
-            .host
-            .inspect_local(&mine, self.cores.core(range).is_some())
-        {
+        if self.host.inspect_local(&mine, &self.cores) {
             return Ok(());
         }
         // A live install's two asks of the core are not steps of it (D-066). The
