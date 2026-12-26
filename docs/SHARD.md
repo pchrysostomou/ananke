@@ -1922,11 +1922,13 @@ install, from its `RaftSnapshotHeld` to its restatement at the switch or to its
 `RaftSnapshotReleased`, where a hold longer than ten maximum election timeouts is a gap itself,
 however it ends (D-091, D-134, D-237); one whose node holds its core to delete it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to
 its `RangeCollectionReleased`, where its clock goes on without that time, if the node ends the
-hold within three minimum election timeouts of its clock (D-166); and one after its
+hold within three minimum election timeouts of its clock from the deletion's turn (D-166), and
+within ten maximum ones in all. The turn is where the node last ended an install of another
+range in the hold, or a take of one that it had begun before the hold (D-NNN); and one after its
 `RangeRemoved`. A longer hold excuses nothing, nor does one that a crash cuts, and a second one
 before the replica campaigned, voted or heard its leader takes the excuse of the first back. A
 hold to delete a replica that neither record ends is a gap itself too, once it has lasted longer
-than the bound (D-166). A removed replica that waits ten
+than the bound from its turn, or than an install's in all (D-166, D-NNN). A removed replica that waits ten
 maximum election timeouts before asking for a newer descriptor (§7) is the first of
 these. While it does not know of the commit it stands for election as well, and an answer to
 that is no message from a leader. The membership scenario on the node, whose servers delete
@@ -3205,15 +3207,17 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   out, for one that its node holds to delete it (D-166) and for a removed one (§8).
 - `sim/shard.rs` draws moves, among them a move onto a range just after a split, before
   its log is compacted, so the incoming learner replays `s`, and a crash of a range's
-  leader while a move's learner catches up (§10). This plan adds two draws to §10's
-  workload (SHARD.md:1603-1610), which names neither: a split drawn while a move's joint
-  configuration is in force, between the joint entry's append and `C_new`'s, so that
-  Q23's refusal at apply is reached; and a move back onto a node whose replica of the
-  range was collected, so that the re-add window's shape is drawn rather than hoped for.
-  Before these comes the ordinary move (D-239): on each seed that draws a shape, a voter of
-  one user range gives its place to a node that has none, at an instant in the faults' span.
+  leader while a move's learner catches up (§10). This plan adds one draw to §10's
+  workload, which does not name it: a move back onto a node whose replica of the range
+  was collected, so that the re-add window's shape is drawn rather than hoped for. A
+  split asked for while a move is under way needs no draw: the driver's splits meet one
+  on about one seed in ten, and the leader refuses them (Q23). It appends none while the
+  voters change, so no replica applies a split with a joint configuration in force
+  (D-146, D-NNN). On half of the seeds that draw a shape, and on a few more, the move is
+  the ordinary one (D-239): a voter of one user range gives its place to a node that has
+  none, at an instant in the faults' span. The others draw one of the three (D-NNN).
   Such a run goes on until the move's operator has finished. Nodes 4 and 5 hold only what a
-  move brought, a move with no end needs a reason, and check 13 is asked of the whole run.
+  move brought, and a move that has no end when the run is over needs a reason for that.
 - `sim/move.rs` (a), (b) and (c), with `Fault::CrashCollecting` on stream `collect-crash`,
   the replayed split, and the move begun again (§10).
 - `sim/split.rs` (iii), with `Fault::CrashSplitting` on stream `split-crash`, which first
@@ -3231,12 +3235,14 @@ resolved in Stage A, before `sim/move.rs` is built. Stage C's exit. Question 1 a
   tier; every key linearizable across the splits and moves it makes under faults, on
   which SPEC's "rebalance" rests (§9); checks 1 to 4, 6 to 10, 13 to 21 and 23 to 25,
   and check 22's first-entry clause, hold.
-- `sim/shard.rs`'s coverage, counted per run and printed at every tier, and each asserted
-  non-zero over CI's hundred seeds and above: splits refused at proposal while a change
-  catches up; splits applied as `refused` because the configuration at or below `s` was
-  joint; learners that apply `s` and range-delete the right span; and re-adds of a
-  collected replica. A count that a hundred seeds leave at zero is a hole in the driver's
-  draw, fixed there, not a tier raised.
+- `sim/shard.rs`'s coverage, counted per run and printed at every tier, and each
+  asserted non-zero over CI's hundred seeds and above: splits refused at proposal while
+  a change catches up; learners that apply `s` and range-delete the right span; leaders
+  that crash while a move's learner catches up; and re-adds of a collected replica. A
+  count that a hundred seeds leave at zero is a hole in the driver's draw, fixed there,
+  not a tier raised. Splits applied as `refused` because the configuration at or below
+  `s` was joint are counted and asserted zero: the leader refuses such a split before it
+  appends it (D-146 section 3, D-NNN).
 - The re-add window assertion holds on every seed of `sim/shard.rs`. The first seed on
   which a leader that re-admitted a node traces, in that term, a `RaftMatchStarted` or
   `RaftProgressReset` for it carrying a collected incarnation is pinned, whether or not
