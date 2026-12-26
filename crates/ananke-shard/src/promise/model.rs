@@ -253,6 +253,8 @@ enum Harm {
     },
     /// Nobody can be elected, in this state and in every one after it.
     Wedged,
+    /// One store was lost, and a committed entry of R is on no replica that may vote.
+    Gone,
 }
 
 /// Progress and trouble. `of` is the term of the leader whose message arrives, `upto` the index
@@ -260,6 +262,7 @@ enum Harm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     ReadsThePromise(usize),
+    LetsGo(usize),
     AppliesTheSplit(usize),
     IsTakenPastTheSplit(usize),
     Stands(usize),
@@ -347,13 +350,16 @@ impl State {
         }
     }
 
-    /// Whether a replica that may vote is left, or P's log still brings one.
+    /// Whether nobody can be elected, once P's log has brought the split wherever it still can and
+    /// whoever makes a replica has finished or let go. `None` where no replica that may vote is
+    /// left.
     fn wedged(&self, out: usize, without: Without) -> Option<bool> {
         let mut after = *self;
-        for node in 0..NEW {
+        for node in 0..NODES {
             if after.nodes[node].behind {
                 after.split(node, without);
             }
+            after.nodes[node].making = None;
         }
         let mut able = (0..NODES)
             .filter(|node| after.may_stand(*node, out))
@@ -411,6 +417,12 @@ impl State {
                     None
                 });
             }
+            if node.making.is_some() {
+                step(Step::LetsGo(at), &|s| {
+                    s.nodes[at].making = None;
+                    None
+                });
+            }
             if node.behind {
                 step(Step::IsTakenPastTheSplit(at), &|s| {
                     (s.nodes[at].behind, s.nodes[at].making) = (false, None);
@@ -458,7 +470,10 @@ impl State {
                 if s.led[place(term)].is_some() {
                     return Some(Harm::TwoLeaders { term });
                 }
-                if !node.log.has(&s.committed) {
+                // What a leader of a later term has committed is not asked of this one.
+                let earlier = s.led[..place(term)].iter().flatten();
+                let mut committed = earlier.map(|(_, log, safe)| log.upto(*safe));
+                if committed.any(|committed| !node.log.has(&committed)) {
                     return Some(Harm::LeaderLacks { term, leader });
                 }
                 s.nodes[at].log = log;
@@ -541,6 +556,7 @@ impl State {
             }
         }
         if self.restarts > 0 {
+            // A restart also ends the work of whoever was making a replica.
             step(Step::Restarts(at), &|s| {
                 let node = &mut s.nodes[at];
                 (node.role, node.making) = (Role::Follower, None);
@@ -736,7 +752,8 @@ struct Found {
     states: usize,
     harm: Option<(Harm, Vec<Step>)>,
     /// The shortest way to a state in which no replica that may vote is left, though at most one
-    /// store was lost: the lost one was the only one that had R. That is no matter of votes.
+    /// store was lost. The lost one was the only one that had R, before R committed anything of
+    /// its own. That is no matter of votes, and no rule of a vote can mend it.
     gone: Option<Vec<Step>>,
     /// Offices taken with a vote that a placeholder gave and that the majority needed.
     by_a_placeholder: usize,
@@ -771,6 +788,10 @@ fn search(setting: &Setting, without: Without) -> Found {
             match state.wedged(out, without) {
                 Some(true) => {
                     found.harm = Some((Harm::Wedged, way(&from, id)));
+                    break;
+                }
+                None if state.committed.len > 0 => {
+                    found.harm = Some((Harm::Gone, way(&from, id)));
                     break;
                 }
                 None if found.gone.is_none() => found.gone = Some(way(&from, id)),
@@ -883,6 +904,16 @@ fn a_range_with_placeholders_that_vote_is_safe_and_can_be_led_in_every_order() {
         assert_eq!(found.harm, None, "{name}");
         assert!(found.by_a_placeholder > 0, "{name}: no vote was needed");
         assert!(found.promised > 0, "{name}: no promise met a replica");
+        // The one store that had R is lost before any other has it.
+        let alone = found.gone.is_some_and(|steps| {
+            let past = |step: &&Step| matches!(step, Step::IsTakenPastTheSplit(_));
+            steps.iter().filter(past).count() == 2 && steps.len() == 3
+        });
+        assert_eq!(
+            alone,
+            setting.losses == 1,
+            "{name}: R is gone with one store"
+        );
     }
 }
 
