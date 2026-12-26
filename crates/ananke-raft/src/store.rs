@@ -107,6 +107,11 @@ pub const PURPOSE_SNAPSHOT: u64 = 3;
 /// other state so the whole of a replica is one key interval.
 // D-096: the descriptor beside the replica's Raft state.
 pub const PURPOSE_DESCRIPTOR: u64 = 4;
+/// The purpose the range's open splits live under (SHARD.md §5): the splits whose right halves
+/// may be on too few nodes still, as this node knows. The content is the range layer's
+/// (`ananke_shard`'s `open_splits`), as the descriptor's is.
+// D-NNN
+pub const PURPOSE_OPEN_SPLITS: u64 = 5;
 const NO_VOTE: u64 = u64::MAX;
 
 /// A key under `tenant` and `table`, SPEC §2.6's encoding.
