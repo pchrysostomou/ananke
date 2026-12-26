@@ -39,8 +39,9 @@ pub fn is_write(command: &Command) -> bool {
 }
 
 /// Whether the entry that a replica proposed for a write, at `index` in `term`, may have taken
-/// effect or may do so yet. `found` is the term of the entry that its log holds at `index`, and
-/// `first` is the first index that the log still holds.
+/// effect or may do so yet, for a replica whose range no longer has the write's key. `found` is the
+/// term of the entry that its log holds at `index`, and `first` is the first index that the log
+/// still holds.
 ///
 /// - The log holds that entry: it has been applied, or may be.
 /// - The log holds another entry there: a later leader has replaced it. A replica that has applied
@@ -49,11 +50,78 @@ pub fn is_write(command: &Command) -> bool {
 /// - The log starts after `index`: the entry was applied and dropped, or another was. The replica
 ///   cannot tell which, so the answer is yes.
 /// - The log ends before `index`: a later leader has cut it off, as in the second case.
+///
+/// Both "no" need the split. Without one an entry above the commit can come back: a server that
+/// still has it in its log can lead later, and commit it. [`is_gone`] is the question for that case.
+/// In a range that has the key the "no" means only that a copy may be proposed again, which writes
+/// nothing twice: an entry and the one that replaced it are never both committed.
 #[must_use]
 pub fn may_stand((index, term): (Index, Term), found: Option<Term>, first: Index) -> bool {
     match found {
         Some(found) => found == term,
         None => index < first,
+    }
+}
+
+/// Whether the entry that a replica proposed for a write can never take effect, whatever the range
+/// does next. That is known only at or below the replica's `commit`: what its log holds there is
+/// what every log will hold. `found` and `first` are [`may_stand`]'s.
+#[must_use]
+pub fn is_gone(place: (Index, Term), found: Option<Term>, first: Index, commit: Index) -> bool {
+    place.0 <= commit && !may_stand(place, found, first)
+}
+
+/// Where the entries are that one server proposed for one write: as a rule one entry. A copy is
+/// proposed again once the log has another entry in the first one's place. But the first one can
+/// commit after all, at a server that still has it, and the second is cut off then. So the server
+/// remembers both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Places {
+    last: (Index, Term),
+    before: Vec<(Index, Term)>,
+}
+
+impl Places {
+    /// The place of a first proposal.
+    #[must_use]
+    pub const fn of(place: (Index, Term)) -> Self {
+        Self {
+            last: place,
+            before: Vec::new(),
+        }
+    }
+
+    /// The place of the last proposal.
+    #[must_use]
+    pub const fn last(&self) -> (Index, Term) {
+        self.last
+    }
+
+    /// Notes that the write was proposed again, at `place`, by a replica that has committed up to
+    /// `commit`. An older place at or below that is settled, and is forgotten.
+    pub fn again(&mut self, place: (Index, Term), commit: Index) {
+        self.before.push(self.last);
+        self.before.retain(|old| old.0 > commit);
+        self.last = place;
+    }
+
+    /// Whether `is` holds of one of the places.
+    #[must_use]
+    pub fn any(&self, is: impl Fn((Index, Term)) -> bool) -> bool {
+        is(self.last) || self.before.iter().any(|place| is(*place))
+    }
+
+    /// Forgets the places that `gone` names. False if none is left.
+    pub fn forget(&mut self, gone: impl Fn((Index, Term)) -> bool) -> bool {
+        self.before.retain(|place| !gone(*place));
+        if !gone(self.last) {
+            return true;
+        }
+        let Some(place) = self.before.pop() else {
+            return false;
+        };
+        self.last = place;
+        true
     }
 }
 
@@ -103,6 +171,7 @@ impl Sends {
 mod tests {
     use super::*;
     use ananke_raft::apply::Outcome;
+    use bytes::Bytes;
 
     #[test]
     fn a_record_stands_unless_the_log_shows_that_its_entry_was_replaced() {
@@ -116,6 +185,67 @@ mod tests {
         // Below the log nobody can say, and past its end the entry was cut off.
         assert!(may_stand(record, None, 7));
         assert!(!may_stand(record, None, 3));
+    }
+
+    #[test]
+    fn an_entry_is_gone_only_where_the_log_is_committed() {
+        let record = (5, 2);
+        // Another entry is there, or the log ends before it, and the replica has not committed so far.
+        assert!(!is_gone(record, Some(3), 1, 4));
+        assert!(!is_gone(record, None, 1, 4));
+        assert!(is_gone(record, Some(3), 1, 5));
+        // The entry itself, committed or not, and one below a log that starts later.
+        assert!(!is_gone(record, Some(2), 1, 4));
+        assert!(!is_gone(record, Some(2), 1, 9));
+        assert!(!is_gone(record, None, 7, 9));
+    }
+
+    #[test]
+    fn a_write_that_is_proposed_again_keeps_the_places_that_can_still_commit() {
+        let has = |places: &Places, place| places.any(|own| own == place);
+        let mut places = Places::of((2, 1));
+        // Committed up to 1, so what was at 2 can come back.
+        places.again((4, 3), 1);
+        assert_eq!(places.last(), (4, 3));
+        assert!(has(&places, (2, 1)) && has(&places, (4, 3)));
+        // Committed up to 2 now: whatever is there is settled.
+        places.again((6, 5), 2);
+        assert_eq!(places.last(), (6, 5));
+        assert!(!has(&places, (2, 1)) && has(&places, (4, 3)));
+
+        // The older one is left where the last is gone, and nothing where both are.
+        let mut one = places.clone();
+        assert!(one.forget(|place| place == (6, 5)));
+        assert_eq!(one, Places::of((4, 3)));
+        assert!(places.clone().forget(|place| place == (4, 3)));
+        assert!(!places.forget(|_| true));
+    }
+
+    /// Of all commands these three write a client's key. A copy of one that is refused can write
+    /// twice, whichever it is.
+    #[test]
+    fn a_put_a_delete_and_a_swap_are_writes_and_no_other_command_is() {
+        let key = Bytes::from_static(b"k");
+        let put = Command::Put {
+            key: key.clone(),
+            value: key.clone(),
+        };
+        let delete = Command::Delete { key: key.clone() };
+        let swap = Command::Cas {
+            key: key.clone(),
+            expect: None,
+            value: key.clone(),
+        };
+        for write in [put, delete, swap] {
+            assert!(is_write(&write), "{write:?}");
+        }
+        let split = Command::Split {
+            key: key.clone(),
+            right: 7,
+        };
+        for other in [Command::Get { key }, Command::DescribeRange, split] {
+            assert!(!is_write(&other), "{other:?}");
+        }
     }
 
     #[test]

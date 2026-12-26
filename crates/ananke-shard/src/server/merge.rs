@@ -14,7 +14,7 @@ use std::io;
 
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::store::{KeyPrefix, PURPOSE_ABORTS, RaftStore};
-use ananke_raft::types::{Configuration, Index, Term};
+use ananke_raft::types::{Configuration, Index};
 use ananke_raft::{Command, Outcome, Raft};
 use ananke_storage::WriteBatch;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -22,7 +22,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use super::{ServerApplier, ServerHost, lock, state_descriptor};
 use crate::descriptor::RangeDescriptor;
 use crate::merge::{self, AbortRecord, Entry, Rules};
-use crate::once;
+use crate::once::{self, Places};
 use crate::range::RangeId;
 
 #[cfg(test)]
@@ -129,15 +129,20 @@ fn effect_of(
 }
 
 impl<E: Environment> ServerHost<E> {
-    /// Whether a write that this replica of `range` proposed, at an index in a term, may have taken
-    /// effect or may do so yet. A copy of such a write gets no answer (D-249).
+    /// Whether a copy of a write that this replica of `range` proposed, at `places`, gets no answer
+    /// (D-249).
     ///
-    /// The log answers that where the range is live ([`once::may_stand`]): an entry that another has
-    /// replaced is gone, or it stood after a split, which is never taken back. A freeze can end.
-    /// So in a frozen range every write that was proposed may still take effect: a third server can
-    /// hold the entry that this log has lost, and lead once the range is free.
-    pub(super) fn record_stands(&self, range: RangeId, core: &Raft, place: (Index, Term)) -> bool {
-        once::may_stand(place, core.term_at(place.0), core.first_index())
+    /// Where the range is live its log says so ([`once::may_stand`]): an entry that another has
+    /// replaced is gone, or it stood after a split, which is never taken back. A freeze can end, so
+    /// in a frozen range the log is not asked, and every record stands. A third server can hold the
+    /// entry that this log has lost, and lead once the range is free.
+    ///
+    /// [`once::is_gone`] would name the few writes that a frozen range could refuse all the same. It
+    /// is not asked here: to hear nothing is never wrong for a client, and it could write nothing in
+    /// this range anyway. A node that gives the range up does ask it, and that answer holds in
+    /// every state of the range.
+    pub(super) fn record_stands(&self, range: RangeId, core: &Raft, places: &Places) -> bool {
+        places.any(|place| once::may_stand(place, core.term_at(place.0), core.first_index()))
             || lock(&self.descriptors)
                 .get(&range)
                 .is_some_and(|own| own.state.is_subsumed())
