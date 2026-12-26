@@ -1273,8 +1273,8 @@ proposes `Merge` at `m` and loses office; a new leader X takes office with `m` i
 and not yet applied, sees L `Merging`, finds one of R's replicas down, and proposes
 `MergeAbort` at `i > m`. `m` applies as a merge and `i` as nothing; an unfreeze proposed
 on reading `i` applied would leave R and the merged L both owning `[k, b)`. `Unfreeze`
-applies in R only while R is `Subsumed { into: L, into_start: a, begun: h, index: f }`,
-and otherwise as nothing; applied, R returns to `Live`. Since no `Merge` of `h` can take
+applies in R only while R is `Subsumed` with these three, `into: L`, `begun: h` and
+`index: f`, and otherwise as nothing; applied, R returns to `Live`. Since no `Merge` of `h` can take
 effect once the abort record of L and `h` is written, anyone who has read that record
 from a replica's applied state may propose the unfreeze. Check 12 of §8 folds the order.
 
