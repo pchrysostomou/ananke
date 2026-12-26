@@ -49070,7 +49070,8 @@ rate on the sharded sweep, as §12 asks, and has it now, see 2.
    correct system and on the seeds of the others, 42 alone and 40 to 43 together. So are four
    directed runs of one node that are older than the tag. A walk over the cores starts no simulator
    and leaves no trace, so eight of its seeds are compared by what the walk says of itself. The
-   seven runs of the rebalancer (D-257) have a test of their own there.
+   seven runs of the rebalancer (D-257) came in when the two were joined, with a test of their own
+   whose row weighs 14.6 by D-206's recipe ([run](https://github.com/pchrysostomou/ananke/actions/runs/51993872148)).
 
    No two traces of a seed differed. The test also reads the trace that a panic leaves after a
    scenario's report (D-198), and there one scenario was wrong: the runs of `sim/split/twice.rs` took

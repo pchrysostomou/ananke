@@ -207,7 +207,7 @@
 9	raft	0.2	seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time	6
 9	node	0.1	the_first_violation_print_cuts_a_verdict_on_a_character_boundary	6
 9	wal	0.1	the_seed_42_trace_is_written_for_the_studio	4
-# shard 10: 9451.1 cpu s
+# shard 10: 9465.7 cpu s
 10	engine	3659.7	the_live_install_crash_test_passes_every_seed	2
 10	engine	1843.7	an_engine_that_acknowledges_before_the_log_is_caught	6
 10	node	1230.1	d_049s_rule_has_a_site_on_the_node_now_and_its_pair_waits_on_the_scenarios_own_threshold	5
@@ -220,6 +220,7 @@
 10	lease	97.7	a_leader_whose_lease_outlives_its_hand_over_is_caught	2
 10	ranges	44.4	a_split_after_another_leaves_a_right_half_that_reached_its_node_first	2
 10	parallel	29.1	a_seed_of_a_directed_run_of_the_node_inside_the_driver_gives_the_sequential_trace	4
+10	parallel	14.6	a_seed_of_the_rebalancer_inside_the_driver_gives_the_sequential_trace	4
 10	cores	11.9	a_leader_that_counts_a_reseeded_follower_at_once_is_caught	2
 10	raft	2.7	the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches	4
 10	raft	0.8	seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges	6
