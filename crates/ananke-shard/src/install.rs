@@ -5846,15 +5846,18 @@ pub(crate) mod tests {
     /// durable and R out of the tables, and the `snapshot` task has not come to its own part. A
     /// chunk of R that comes now begins nothing and is answered by nobody, as on any node that has
     /// no replica of the range. Then the task lets go of the stream that it was receiving and
-    /// empties what that had staged. Only then the `raft` task hears the word that ends the hold of
-    /// R's core, on which it could take the range for one that it does not know.
+    /// empties what that had staged, and of the one that it was sending with the checkpoint that it
+    /// was read from. Only then the `raft` task hears the word that ends the hold of R's core, on
+    /// which it could take the range for one that it does not know.
     // D-NNN: one way to take a replica off a node.
     #[test]
     fn a_range_that_a_merge_took_in_is_let_go_whole_before_the_word_for_its_core() {
-        let staged = |env: ananke_env::sim::SimEnv| async move {
-            let names = env.fs().read_dir(Path::new("/n1/staging-r2-s3")).await;
+        let files = |env: ananke_env::sim::SimEnv, dir: &'static str| async move {
+            let names = env.fs().read_dir(Path::new(dir)).await;
             names.map_or(0, |names| names.len())
         };
+        let staged = move |env| files(env, "/n1/staging-r2-s3");
+        let sent = move |env| files(env, "/n1/snap-r2-30-1");
         let chunk = |take| Message::InstallSnapshot {
             term: 2,
             last_index: 30,
@@ -5872,6 +5875,23 @@ pub(crate) mod tests {
             task.chunk(R2, asker(FOLLOWER), chunk(TAKE)).await;
             assert!(answered(&env, &follower).await.is_some());
             assert_eq!(staged(env.clone()).await, 1, "a stream of R under way");
+
+            // This node sends R to another server too, and waits to stream to a third.
+            let version = PathBuf::from("/n1/snap-r2-30-1");
+            checkpoint_of(&env, R2, 30, Some(&described(R2, "k2", "k4", 1)), &version).await;
+            let format = ananke_raft::format::write_checkpoint_record(&env, &version).await;
+            format.expect("the version's format record");
+            task.open(R2, ServerId(2), 30, 2).await;
+            assert!(task.sending.contains_key(&(R2, ServerId(2))), "it opens");
+            let due = env.clock().now() + Duration::from_secs(60);
+            let wait = Overlapped { due, version };
+            task.overlapped.insert((R2, ServerId(4)), wait);
+            let at = crate::server::Applied {
+                index: 30,
+                term: 2,
+                config: Configuration::of(&[ServerId(1), ServerId(2), FOLLOWER]),
+            };
+            lock(&task.applied).insert(R2, at);
 
             // What the merge's apply does, in its order.
             let hold = task.switching.try_enter(R2).expect("nobody has R");
@@ -5896,6 +5916,12 @@ pub(crate) mod tests {
                 &task.placeholders,
             );
             drop(hold);
+            assert!(
+                !lock(&task.stores).contains_key(&R2)
+                    && !lock(&task.descriptors).contains_key(&R2)
+                    && !lock(&task.applied).contains_key(&R2),
+                "a table still has R"
+            );
 
             task.chunk(R2, asker(FOLLOWER), chunk(TAKE + 1)).await;
             assert_eq!(answered(&env, &follower).await, None, "a chunk in between");
@@ -5907,7 +5933,8 @@ pub(crate) mod tests {
                 let (env, local, heard) = (env.clone(), local.clone(), heard.clone());
                 async move {
                     let word = local.pop().await;
-                    heard.push((word, staged(env).await));
+                    let left = (staged(env.clone()).await, sent(env).await);
+                    heard.push((word, left));
                 }
             });
             task.job(SnapJob::TakenIn(R2)).await;
@@ -5919,8 +5946,12 @@ pub(crate) mod tests {
                     result: Ok(true)
                 })
             ));
-            assert_eq!(left, 0, "what the stream staged was gone before the word");
+            assert_eq!(left, (0, 0), "what the streams staged and read was gone");
             assert!(task.receiving.is_empty() && task.stagings.of(R2).is_empty());
+            assert!(
+                task.sending.is_empty() && task.deadline().is_none(),
+                "no chunk of R falls due any more, and no wait to send one"
+            );
 
             // R's leader, where the merge has not applied, writes again. No placeholder is made for
             // it (`ServerHost::unheld`), and one that were there would stage nothing.
