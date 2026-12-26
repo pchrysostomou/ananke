@@ -7073,7 +7073,9 @@ mod tests {
             node: NodeId::new(2),
         };
         for end in [office(500, 2, "follower"), record(500, 2, crash)] {
-            let given_up = with(vec![accepted(200, 2, &[2, 3, 4]), end]);
+            // Back in office it has no such change any more.
+            let back = office(700, 2, "leader");
+            let given_up = with(vec![accepted(200, 2, &[2, 3, 4]), end, back]);
             assert_eq!(spans(&given_up), [(200, Some(500))]);
         }
         // Asked for the voters that it has, a leader accepts that and changes nothing.
