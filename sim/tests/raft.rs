@@ -1254,10 +1254,18 @@ fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge
 /// with the pair. The other two leaders reset server 3 and re-seed it, the correct one at
 /// 9.191377 s and 9.321565 s. Server 1 takes one index twice under `SharedSnapshotDir` alone, 312
 /// at 13.979 s, under no live stream. The pair is still caught on none of seeds 0..1000.
+///
+/// D-249 and D-250 moved the four runs, so what is said above stands on the runs before them.
+/// As things stand the stream half is back and D-042's half is not: leader 1 takes index 117 again,
+/// twice, while it streams that index to server 2, which never installs it.
 // D-221: D-042's half under IgnoreIncarnation alone, on server 1.
 // D-231: D-042's half on server 3, under the pair as well.
+// D-249, D-250: two re-takes under a stream that never ends, and no wedge.
 #[test]
 fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
+    // D-249, D-250: as things stand the stream half is back. Under a shared directory leader 1 takes
+    // index 117 again, twice, while it streams that index to server 2, which never installs it.
+    // Nobody is stale or uncounted on any of the four runs, so there is no wedge.
     for variants in [
         Variants::of(&[Variant::IgnoreIncarnation, Variant::SharedSnapshotDir]),
         Variants::from(Variant::SharedSnapshotDir),
@@ -1265,6 +1273,60 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
         Variants::from(Variant::Correct),
     ] {
         let report = raft::run(680, variants);
+        let ignores = variants.contains(Variant::IgnoreIncarnation);
+        let shares = variants.contains(Variant::SharedSnapshotDir);
+        let under = report.retakes_under_streams();
+        assert_eq!(
+            (
+                report.check().err(),
+                took_an_index_twice(&report.snapshot_takes()),
+                under.len()
+            ),
+            (None, shares, if shares { 2 } else { 0 }),
+            "seed 680 under {variants:?} is caught, or its re-takes have moved: {under:?}"
+        );
+        assert!(
+            under.iter().all(|r| {
+                (r.leader, r.follower, r.index, r.same_dir, r.installed_after)
+                    == (1, 2, 117, true, false)
+            }),
+            "seed 680 under {variants:?} re-takes under another stream: {under:?}"
+        );
+        if !shares {
+            assert_no_stream_wedge(&report);
+        }
+        let stale: Vec<u64> = (1..=raft::SERVERS)
+            .filter(|&s| report.stale_progress(s).is_some())
+            .collect();
+        assert_eq!(
+            (stale, report.uncounted_after_heal()),
+            (Vec::new(), BTreeSet::new()),
+            "seed 680 under {variants:?} leaves a progress stale, or a follower uncounted after \
+             the last heal: assert D-042's half here once more"
+        );
+        assert!(
+            refusals(&report)
+                .iter()
+                .any(|e| matches!(e, TraceEvent::RaftRefused { server: 3, .. })),
+            "seed 680 under {variants:?} refuses server 3 no more, so nothing above is about a \
+             refused server: re-audit the pin"
+        );
+        assert_eq!(
+            report.refusal_reset_reseed(3).is_some(),
+            !ignores,
+            "seed 680 under {variants:?}: whether the leader resets its progress for server 3 and \
+             re-seeds it has moved: re-audit the pin"
+        );
+    }
+
+    // The runs before D-249 and D-250.
+    for variants in [
+        Variants::of(&[Variant::IgnoreIncarnation, Variant::SharedSnapshotDir]),
+        Variants::from(Variant::SharedSnapshotDir),
+        Variants::from(Variant::IgnoreIncarnation),
+        Variants::from(Variant::Correct),
+    ] {
+        let report = run_before_d_249(680, variants);
         assert_eq!(
             report.check().err(),
             None,
@@ -3670,7 +3732,14 @@ fn a_refused_followers_zero_opens_no_window(report: &raft::Report, follower: u64
 /// the refused server and a restart after the loss, found three: 3905, 5644 and 13913. On seed
 /// 3905 server 1 opens the store that lost its state as if whole and recovers an applied index
 /// of 316, and its log does not hold index 1. The correct server passes the seed.
+///
+/// D-249 and D-250 moved both seeds, so what is said above stands on the runs before them. As
+/// things stand seed 102 has the pair on server 2: as built its refused store is opened again
+/// and loses the same table, and the correct server refuses it on the mark. The catch is on
+/// seed 574, whose server 2 opens the store that lost state. It is the one such catch of seeds
+/// 0..1000, and there was none before.
 // D-231: both halves on seed 102, and the catch by state machine safety on seed 3905.
+// D-249, D-250: the pair on server 2 of seed 102, and the catch on seed 574.
 #[test]
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
 fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it() {
@@ -3688,16 +3757,16 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
     };
     // The refusal of server 1 that lives in the process alone, and what the schedule does to
     // it: the server goes down and starts again before an install replaces the store.
-    let laundering_begins = |report: &raft::Report| {
+    let laundering_begins = |report: &raft::Report, of: u64| {
         let seed = report.seed;
         let lost = lost_state(report);
         let refused = lost
             .iter()
-            .find(|(server, _)| *server == 1)
+            .find(|(server, _)| *server == of)
             .map(|(_, at)| *at)
             .unwrap_or_else(|| {
                 panic!(
-                    "seed {seed} as built no longer refuses server 1 for lost state: {lost:?}; \
+                    "seed {seed} as built no longer refuses server {of} for lost state: {lost:?}; \
                      re-audit the pin"
                 )
             });
@@ -3709,20 +3778,47 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
         assert!(
             restarts
                 .iter()
-                .any(|&(server, from, _)| (server, from) == (1, refused)),
-            "seed {seed} as built no longer restarts server 1 between its refusal for lost state \
+                .any(|&(server, from, _)| (server, from) == (of, refused)),
+            "seed {seed} as built no longer restarts server {of} between its refusal for lost state \
              and an install: {restarts:?}; re-audit the pin"
         );
         refused
     };
 
+    // D-249, D-250: as things stand the pair of seed 102 is on server 2. As built it loses table 2 at
+    // two opens in a row, and the correct server refuses the second one on the mark.
     let built = raft::run(102, Variant::RefusalNotDurable);
+    assert_eq!(built.check().err(), None, "seed 102 as built is caught");
+    laundering_begins(&built, 2);
+    let correct = raft::run(102, Variant::Correct);
+    correct.check().unwrap();
+    refused_on_its_marker_after_a_loss(&correct, 2, "the engine's recovery lost sta");
+    // The store that lost state is opened on seed 574, and not on seed 3905 any more.
+    let built = raft::run(574, Variant::RefusalNotDurable);
+    laundering_begins(&built, 2);
+    let violation = built.check().expect_err("seed 574 as built is caught");
+    assert!(
+        violation.starts_with(
+            "seed 574: state machine safety: server 2 recovered an applied index of 161 in group \
+             2 but its log does not hold index 1"
+        ),
+        "seed 574 as built is caught over something else: {violation}"
+    );
+    raft::run(574, Variant::Correct).check().unwrap();
+    assert_eq!(
+        raft::run(3905, Variant::RefusalNotDurable).check().err(),
+        None,
+        "seed 3905 as built is caught again on the server as it stands: run the pin there"
+    );
+
+    // The runs before D-249 and D-250.
+    let built = run_before_d_249(102, Variant::RefusalNotDurable);
     assert_eq!(
         built.check().err(),
         None,
         "seed 102 as built is caught again: assert the catch here, as on seed 3905"
     );
-    let refused = laundering_begins(&built);
+    let refused = laundering_begins(&built, 1);
     let drops: Vec<(usize, u64)> = built
         .records
         .iter()
@@ -3745,13 +3841,13 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
         "seed 102 as built: the refused engine writes no manifest before the open that has \
          forgotten table 12, so something else forgot it: re-audit the pin"
     );
-    let correct = raft::run(102, Variant::Correct);
+    let correct = run_before_d_249(102, Variant::Correct);
     correct.check().unwrap();
     refused_on_its_marker_after_a_loss(&correct, 1, "the engine's recovery lost sta");
 
     // D-231: the catch, on a seed where nothing else refuses the store again.
-    let built = raft::run(3905, Variant::RefusalNotDurable);
-    laundering_begins(&built);
+    let built = run_before_d_249(3905, Variant::RefusalNotDurable);
+    laundering_begins(&built, 1);
     let violation = built.check().expect_err("seed 3905 as built is caught");
     assert!(
         violation.starts_with(
@@ -3760,7 +3856,7 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
         ),
         "seed 3905 as built is caught over something else: {violation}"
     );
-    raft::run(3905, Variant::Correct).check().unwrap();
+    run_before_d_249(3905, Variant::Correct).check().unwrap();
 }
 
 /// Seed 158, which held the pin above from the key layout and the store's format record
@@ -3788,7 +3884,12 @@ fn seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it()
 /// The companion for non-vacuity as built is the refusal matcher, asserted non-empty: what is
 /// absent is the lost-state refusal, not every refusal, so a matcher narrowed until it finds
 /// nothing fails on this seed itself.
+///
+/// D-249 and D-250 moved the seed, so what is said above stands on the runs before them. As
+/// things stand the built server refuses the store of server 3 for a lost table, is started
+/// again and finds the same loss, so it forgets nothing. The correct server loses no table.
 // D-231: the fix on server 3 of the correct server; the variant's absence as before.
+// D-249, D-250: a loss as built that is found again.
 #[test]
 fn seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing_as_built()
  {
@@ -3804,8 +3905,32 @@ fn seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_l
             })
             .collect()
     };
+    // D-249, D-250: as things stand the built server loses table 61 of server 3 at two opens in a row.
+    // The second open finds the loss itself, so nothing is forgotten and the run passes. The
+    // correct server loses nothing.
     let built = raft::run(158, Variant::RefusalNotDurable);
+    let times = [20_050_205_939, 20_133_416_119].map(Instant::from_nanos);
+    assert_eq!(
+        (built.check().err(), lost_state(&built)),
+        (None, times.map(|at| (3, at)).to_vec()),
+        "seed 158 as built is caught, or no longer finds the loss at two opens: re-audit the pin"
+    );
+    assert_eq!(
+        built.restarts_after_lost_state_refusal(),
+        [(3, times[0], Instant::from_nanos(20_077_000_000))],
+        "seed 158 as built no longer starts server 3 again after its refusal for lost state"
+    );
     let correct = raft::run(158, Variant::Correct);
+    correct.check().unwrap();
+    assert!(
+        !refusals(&correct).is_empty() && lost_state(&correct).is_empty(),
+        "seed 158 refuses no store, or refuses one for lost state on the server as it stands: \
+         run the pin of the mark there"
+    );
+
+    // The runs before D-249 and D-250.
+    let built = run_before_d_249(158, Variant::RefusalNotDurable);
+    let correct = run_before_d_249(158, Variant::Correct);
     assert_eq!(
         built.check().err(),
         None,
