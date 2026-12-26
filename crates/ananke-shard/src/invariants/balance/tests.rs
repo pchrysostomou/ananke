@@ -4,6 +4,8 @@
 //! [`judged`], which takes each state anew from all the records before it. [`read`] compares the
 //! two after every record.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ananke_env::sim::{Sim, SimConfig};
 use ananke_env::{Environment, RangeCause, RangeRemovedCause, RecoveredAs, Rng};
 use ananke_raft::ServerId;
