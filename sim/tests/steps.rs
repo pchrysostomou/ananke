@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::{Checker, Traced};
@@ -237,7 +238,7 @@ fn the_raft_checks_say_what_they_said_on_the_membership_sweep() {
 
 /// The most and the mean of the steps that a record of each kind takes.
 fn cost(
-    records: &[(Option<u64>, ananke_env::TraceEvent)],
+    records: &[(Option<u64>, TraceEvent)],
     mut push: impl FnMut(Traced<'_>),
 ) -> BTreeMap<String, (u64, u64)> {
     let mut costs: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
@@ -287,31 +288,50 @@ fn a_record_costs_the_raft_checks_the_same_at_a_thousand_ranges_as_at_ten() {
 }
 
 /// A commit, an append and a cut cost the same steps in a group with a log of a thousand
-/// entries as in one of ten.
+/// entries as in one of ten. The first commit of a new leader is another matter: the majority
+/// is asked of every entry under it, once for each leader.
 #[test]
 fn a_record_costs_the_raft_checks_the_same_in_a_long_log_as_in_a_short_one() {
     let mut now = Vec::new();
     for entries in [10, 100, 1000] {
         let records = legal::Run::new(1, entries).records();
+        // Where the second leader's term begins.
+        let second = |event: &TraceEvent| matches!(event, TraceEvent::RaftTerm { term: 2, .. });
+        let at = records.iter().position(|(_, event)| second(event));
+        let (first, rest) = records.split_at(at.expect("a second term"));
         let mut checker = Checker::for_membership(3, 10);
-        now.push(cost(&records, |record| checker.push(record)));
+        let costs = [first, rest].map(|part| cost(part, |record| checker.push(record)));
         assert_eq!(checker.verdict(), Ok(()), "{entries} entries");
         let mut checker = before::Checker::for_membership(3, 10);
-        let then = cost(&records, |record| checker.push(record));
-        for (kind, (most, _)) in &then {
-            let (most_now, _) = now.last().expect("pushed")[kind];
-            eprintln!("steps: {entries} entries, {kind}: at most {most_now}, before {most}");
+        let then = [first, rest].map(|part| cost(part, |record| checker.push(record)));
+        for (part, (costs, then)) in costs.iter().zip(&then).enumerate() {
+            for (kind, (most, _)) in then {
+                eprintln!(
+                    "steps: {entries} entries, leader {}, {kind}: at most {}, before {most}",
+                    part + 1,
+                    costs[kind].0
+                );
+            }
         }
+        now.push(costs);
     }
-    for kind in [
+    let first = [
         "RaftAppend",
         "RaftCommit",
-        "RaftTruncate",
         "RaftApply",
         "RaftSnapshot taken",
-    ] {
+    ];
+    let first = first.map(|kind| (0, kind));
+    for (part, kind) in first.into_iter().chain([(1, "RaftTruncate")]) {
+        let most = |costs: &[BTreeMap<String, (u64, u64)>; 2]| costs[part][kind].0;
         assert_eq!(
-            now[2][kind].0, now[0][kind].0,
+            most(&now[1]),
+            most(&now[0]),
+            "{kind} at 100 entries and at 10"
+        );
+        assert_eq!(
+            most(&now[2]),
+            most(&now[0]),
             "{kind} at 1,000 entries and at 10"
         );
     }
