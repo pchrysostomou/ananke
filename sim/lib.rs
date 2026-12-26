@@ -137,6 +137,8 @@ pub const RAFT_AS_FOUND: &[Variant] = &[
     Variant::ConfirmedReadWaitsForSuccess,
     Variant::JointEntryBesideAnOpenFence,
     Variant::LostStoreEndsTheOpenRound,
+    // D-245
+    Variant::SilentServerHoldsTheChange,
 ];
 
 /// The cores' set of a pin's run as its seed was found: `variants` with [`RAFT_AS_FOUND`] on as
