@@ -914,19 +914,42 @@ fn the_check_agrees_with_the_second_reading_on_the_models_trace() {
     assert_eq!(check.windows().len(), 2);
 }
 
+/// The policy with the cap on moves alone: one node may take part in all of them.
+fn the_cap_alone() -> Settings {
+    let settings = Settings::default();
+    Settings {
+        per_node: settings.moves,
+        ..settings
+    }
+}
+
+/// The bound of a thousand ranges with two moves for each node, in ticks. An added node is the only
+/// one that gets replicas, so it gets them two at a time and not four, and rest takes 1,393 to 1,655
+/// ticks on twenty seeds where the cap alone takes 646 to 753. The bound is a fifth more than the
+/// longest.
+///
+/// That is the model's price and not a cluster's: the model has no queue on a node, so a move lasts
+/// as long whatever else its nodes do. On the server a node does one job of a move after the other.
+/// There one empty node beside three gets its share in 17 s with two moves at once and in 25 s with
+/// four, and two empty nodes get theirs in 18 s and 15 s (the middle of a hundred seeds).
+// PROPOSED(D-NNN)
+const TWO_AT_ONCE: u64 = 2_000;
+
 /// SPEC §4's second exit criterion on the model: ten nodes and a thousand ranges.
 #[test]
 fn the_policy_at_rest_is_balanced_with_a_thousand_ranges() {
-    for seed in 0..2 {
-        let (run, rests) = scenario(10, 1000, Settings::default(), seed, 1_000);
-        let check = folded(&asked(10, 1_000), &run);
-        println!(
-            "seed {seed}: at rest after {}, {}",
-            rests[0].ticks, rests[1].ticks
-        );
-        assert!(rests.iter().all(|rest| rest.ticks < 1_000));
-        assert_eq!(check.verdict(), Ok(()), "seed {seed}");
-        assert_eq!(check.windows().len(), 2);
+    for (settings, bound) in [(the_cap_alone(), 1_000), (Settings::default(), TWO_AT_ONCE)] {
+        for seed in 0..2 {
+            let (run, rests) = scenario(10, 1000, settings, seed, bound);
+            let check = folded(&asked(10, bound), &run);
+            println!(
+                "{} for a node, seed {seed}: at rest after {}, {}",
+                settings.per_node, rests[0].ticks, rests[1].ticks
+            );
+            assert!(rests.iter().all(|rest| rest.ticks < bound));
+            assert_eq!(check.verdict(), Ok(()), "seed {seed}");
+            assert_eq!(check.windows().len(), 2);
+        }
     }
 }
 
@@ -936,7 +959,7 @@ fn the_policy_at_rest_is_balanced_with_a_thousand_ranges() {
 fn a_policy_that_ignores_leaders_is_caught() {
     let ignores = Settings {
         leaders: false,
-        ..Settings::default()
+        ..the_cap_alone()
     };
     for (nodes, user, bound) in [(5, 58, SMALL), (5, 118, SMALL), (10, 1000, 1_000)] {
         for seed in 0..2 {
