@@ -47166,10 +47166,10 @@ range meanwhile (#317), and a server that it had fed kept a replica that nobody 
    been silent for ten maximum election timeouts. The time runs for each of those servers by itself, in the
    leader's own ticks, from the moment the change is accepted. An answer to an append starts it over,
    whatever the answer says, and so does word that the snapshot streamed to the server has got further than
-   before. So a server that is slow is cut off in two cases only. Its answers to appends are lost while a
-   stream that started over covers the same ground for ten timeouts. Or it takes longer than that to switch to
-   a snapshot that it has whole. The time is the one after which a replica asks whether its range has left it
-   (D-166).
+   before. So a server that is slow but answers is cut off in two cases only. Its answers to appends are lost
+   while a stream that started over covers the same ground for ten timeouts. Or it takes longer than that to
+   switch to a snapshot that it has whole. The time is the one after which a replica asks whether its range
+   has left it (D-166).
 2. **Only silence ends a change.** A server that answers and never catches up keeps it (#382), and so does a
    voter in force that is silent. A collector's question is no answer, though it shows that the node is up:
    it says nothing of the log.

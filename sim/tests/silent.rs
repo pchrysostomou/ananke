@@ -1,7 +1,7 @@
 //! A move of a range whose new server falls silent (`sim/move/silent.rs`; RAFT.md §1, SHARD.md §7,
 //! step 6), on five nodes. The leader gives the change up and takes the next one (#317), an
 //! operator that knows nobody who leads the range asks meta (#399) and ends its move on meta's word
-//! only where that says enough, and a server that is slow is never given up.
+//! only where that says enough, and a server that is slow but answers is not given up here.
 // D-245
 
 use std::cmp::Ordering;
