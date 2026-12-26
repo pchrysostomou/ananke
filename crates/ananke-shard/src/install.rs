@@ -94,7 +94,7 @@ pub enum SnapJob {
     // D-NNN: and the staging directories, which a range that was merged away has for good.
     SweepRetired(RangeId),
     /// A merge has taken this range in, and its replica has left the node: its batch is durable and
-    /// [`leave_the_tables`] has run, both in the `apply` task, which does not wait for this. What
+    /// `leave_the_tables` has run, both in the `apply` task, which does not wait for this. What
     /// the `snapshot` task alone keeps of the range goes now. Then the word goes to the `raft`
     /// task, which has held the range's core until here.
     // D-NNN: one way to take a replica off a node.
@@ -1214,7 +1214,7 @@ impl Stagings {
     fn of(&self, range: RangeId) -> Vec<PathBuf> {
         let its = |dir: &Path| {
             let name = dir.file_name().map(|name| name.to_string_lossy());
-            name.is_some_and(|name| snapshot::stages(&name, range))
+            name.is_some_and(|name| crate::snapshot::stages(&name, range))
         };
         let known = self.known.iter();
         let holding = known.filter(|(dir, holds)| **holds && its(dir));
