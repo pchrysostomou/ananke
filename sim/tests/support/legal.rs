@@ -19,6 +19,12 @@ fn right_of(range: u64) -> u64 {
     BLOCKS + BLOCK * range
 }
 
+/// The term of the last entry that `range` holds once all have split: a right half begins on
+/// a floor of term 1.
+fn last_term(range: u64) -> u64 {
+    if range < BLOCKS { 2 } else { 1 }
+}
+
 /// The key that `range` starts with and writes, and the one that its right half does.
 fn key_of(range: u64) -> Bytes {
     let place = if range < BLOCKS {
@@ -251,7 +257,13 @@ impl Run {
             };
             self.say(server, split);
             self.described(server, range, index);
-            self.created_by(RangeCause::Split, server, right, 1, (index, term));
+            self.created_by(
+                RangeCause::Split,
+                server,
+                right,
+                1,
+                (index, last_term(right)),
+            );
             let apply = TraceEvent::RaftApply {
                 server,
                 range,
@@ -426,19 +438,24 @@ impl Run {
         self.say(1, TraceEvent::NodeCrashed { node });
         let both = [first, split].concat();
         for &range in &both {
-            self.recovered(1, range, 1_000_000_000 + range * 10 + 1, (last + 2, 2));
+            self.recovered(
+                1,
+                range,
+                1_000_000_000 + range * 10 + 1,
+                (last + 2, last_term(range)),
+            );
             self.described(1, range, last + 2);
         }
         self.restated(1, 2, both.clone());
         let reason = "the store is lost".to_owned();
         self.say(2, TraceEvent::RaftRefused { server: 2, reason });
         for &range in &both {
-            self.created(2, range, 2, (last + 2, 2));
+            self.created(2, range, 2, (last + 2, last_term(range)));
             let given = TraceEvent::RaftSnapshot {
                 server: 2,
                 range,
                 last_index: last + 2,
-                last_term: 2,
+                last_term: last_term(range),
                 taken: false,
             };
             self.say(2, given);

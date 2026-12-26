@@ -25,6 +25,9 @@ use ananke_sim::{membership, raft, seeds, shard, sweep, verdict};
 mod before;
 #[path = "support/legal.rs"]
 mod legal;
+#[path = "support/range_folds_before/mod.rs"]
+#[allow(dead_code)]
+mod range_before;
 
 /// The most seeds of the correct system that each sweep compares, and of a broken variant.
 const COMPARED: u64 = 200;
@@ -42,6 +45,38 @@ const CHECKS: [&str; 8] = [
     "incoming voters",
 ];
 
+/// `record` in the form that the Raft checks read.
+fn traced(record: &TraceRecord) -> Traced<'_> {
+    Traced::new(record.node.map(|node| u64::from(node.get())), &record.event)
+}
+
+/// [`the_same`], for the checks of the range layer: all 21 after every record, and what each of
+/// them says of the end of the run.
+fn the_same_of_ranges(records: &[TraceRecord]) -> Result<Vec<String>, String> {
+    let mut now = range_checks::Checker::for_moves();
+    let mut then = range_before::Checker::for_moves();
+    let differ = |at: &str, says: &[Result<(), String>], said: &[Result<(), String>]| {
+        let what = format!("the range checks say {says:?} and said {said:?} before");
+        (says != said).then(|| format!("{at}, {what}"))
+    };
+    for (at, record) in records.iter().enumerate() {
+        now.push(record);
+        then.push(record);
+        let says = now.verdicts().map(|(_, verdict)| verdict);
+        let said = then.verdicts().map(|(_, verdict)| verdict);
+        let at = format!("after record {at}, {:?}", record.event);
+        differ(&at, &says, &said).map_or(Ok(()), Err)?;
+    }
+    let says = now.ends().map(|(_, verdict)| verdict);
+    let said = then.ends().map(|(_, verdict)| verdict);
+    differ("at the end", &says, &said).map_or(Ok(()), Err)?;
+    let violated = now
+        .ends()
+        .into_iter()
+        .filter(|(_, verdict)| verdict.is_err());
+    Ok(violated.map(|(fold, _)| format!("{fold:?}")).collect())
+}
+
 /// Feeds the records of one run to the Raft checks as they are and as they were, and compares
 /// all eight after every record. Gives back which of them were violated.
 fn the_same(
@@ -49,10 +84,6 @@ fn the_same(
     servers: u64,
     variants: Variants,
 ) -> Result<Vec<&'static str>, String> {
-    let traced = |record| {
-        let TraceRecord { node, event, .. } = record;
-        Traced::new(node.map(|node| u64::from(node.get())), event)
-    };
     the_same_words(records.iter().map(traced), servers, variants)
         .map(|violated| violated.into_iter().map(|(check, _)| check).collect())
 }
@@ -105,17 +136,30 @@ fn compare(sweep_of: &str, servers: u64, arms: &[Arm], seen: &[&str]) {
     let mut found: BTreeMap<&str, u64> = BTreeMap::new();
     for (arm, (name, most, variants, run)) in arms.iter().enumerate() {
         let outcomes = sweep(seeds().min(*most), |seed| {
-            the_same(&run(seed), servers, *variants)
+            let records = run(seed);
+            let raft = the_same(&records, servers, *variants);
+            // The raft sweep has no ranges, and its runs trace none.
+            let ranges = match sweep_of {
+                "raft" => Ok(Vec::new()),
+                _ => the_same_of_ranges(&records),
+            };
+            raft.and_then(|raft| Ok((raft, ranges?)))
                 .map_err(|why| format!("seed {seed} of {name} on the {sweep_of} sweep: {why}"))
         });
         let results: Vec<_> = outcomes.iter().map(|o| o.clone().map(|_| ())).collect();
         verdict(&results).unwrap_or_else(|why| panic!("{why}"));
         let mut violated: BTreeMap<&str, u64> = BTreeMap::new();
-        for check in outcomes.into_iter().flatten().flatten() {
-            *violated.entry(check).or_default() += 1;
+        let mut of_ranges: BTreeMap<String, u64> = BTreeMap::new();
+        for (raft, ranges) in outcomes.into_iter().flatten() {
+            for check in raft {
+                *violated.entry(check).or_default() += 1;
+            }
+            for check in ranges {
+                *of_ranges.entry(check).or_default() += 1;
+            }
         }
         eprintln!(
-            "steps: {sweep_of} sweep, {name}: {} seeds, {violated:?}",
+            "steps: {sweep_of} sweep, {name}: {} seeds, {violated:?}, ranges {of_ranges:?}",
             results.len()
         );
         if arm == 0 {
@@ -515,9 +559,19 @@ fn a_record_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
             },
         ));
         assert_eq!(checker.ended(), Ok(()), "{ranges} ranges");
+        let mut checker = range_before::Checker::new(true);
+        let then = cost(
+            &records,
+            |record| &record.event,
+            |record| {
+                checker.push(record);
+            },
+        );
         for (kind, (most, mean)) in &now[now.len() - 1] {
+            let (before, mean_before) = then[kind];
             eprintln!(
-                "steps: range layer, {ranges} ranges, {kind}: at most {most}, on average {mean}"
+                "steps: range layer, {ranges} ranges, {kind}: at most {most}, before {before}; on \
+                 average {mean}, before {mean_before}"
             );
         }
     }
