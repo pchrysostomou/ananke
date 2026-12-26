@@ -49,6 +49,8 @@ struct Seen {
     fates: Vec<shard::moves::Fate>,
     /// Why the moves without an end have none.
     unended: Vec<shard::moves::Unended>,
+    /// Whether a move passes only because a voter without a replica votes for nobody.
+    let_go: bool,
     /// The ranges that the checks about time ask nothing of, with the reasons.
     excused: BTreeMap<u64, BTreeMap<u64, &'static str>>,
     verdict: Result<(), String>,
@@ -468,14 +470,36 @@ fn seen_of(seed: u64) -> Seen {
         moves: shard::moves::Figures::of(&checked.records),
         fates: report.driver.moves.clone(),
         unended: report.moves_without_an_end().unwrap_or_default(),
+        let_go: verdict.is_ok() && report.moves_let_go() == Ok(true),
         excused: checked.ranges_excused(),
         seed,
         verdict,
     }
 }
 
+/// Prints the seeds on which a move passes only because a voter that holds no replica of the range
+/// votes for nobody ([`shard::Report::moves_let_go`], #220), and holds their number down. A fault
+/// that leaves voters without the range would otherwise go unseen here. On the correct system it
+/// was one seed of 0 to 9999, 3234. At that rate a thousand seeds have more than the three that they
+/// may have about four times in a million, and ten thousand more than twelve far less often.
+// D-NNN
+fn few_moves_are_let_go(system: &str, seeds: usize, let_go: &[u64]) {
+    let most = 2 + seeds / 1000;
+    println!(
+        "shard moves: {system}: on {} of {seeds} seeds a move is let go only because a voter without \
+         a replica votes for nobody (#220), and {most} may have one; the seeds: {let_go:?}",
+        let_go.len()
+    );
+    assert!(
+        let_go.len() <= most,
+        "{system}: a move is let go on {} of {seeds} seeds only because a voter without a replica \
+         votes for nobody, and {most} may have one: {let_go:?}",
+        let_go.len()
+    );
+}
+
 /// Prints what the sweep's moves came to, a line for each seed that moved and then the totals, and
-/// asks that a sweep of a hundred seeds saw a move done.
+/// asks of a hundred seeds or more that they saw what a move brings about.
 // D-NNN
 fn print_moves(seen: &[Seen]) {
     let mut to_done: Vec<Duration> = Vec::new();
@@ -544,8 +568,28 @@ fn print_moves(seen: &[Seen]) {
         "shard moves: the drawn moves without an end when their run was over, by the reason: \
          {unended:?}"
     );
+    let let_go: Vec<u64> = seen.iter().filter(|s| s.let_go).map(|s| s.seed).collect();
+    few_moves_are_let_go("the correct system", seen.len(), &let_go);
+    // Of seeds 0 to 999 a move was seen done on 739, was begun again on 109, gave nodes 4 or 5 a
+    // right half on 247 and had a node remove its replica on 532. The rarest of these is missing
+    // from a hundred seeds about once in a hundred thousand times (D-061).
     if seen.len() >= 100 {
-        assert!(done > 0, "no move of the sweep was seen done");
+        let on = seen.iter().filter(|s| s.moves.done > 0).count();
+        assert!(
+            2 * on >= seen.len(),
+            "a move was seen done on {on} of {} seeds, which is less than half",
+            seen.len()
+        );
+        for (what, times) in [
+            ("no move was begun again", again),
+            ("neither node 4 nor node 5 made a right half", split),
+            (
+                "no node removed a replica that a move had left it",
+                collected,
+            ),
+        ] {
+            assert!(times > 0, "{what}");
+        }
     }
 }
 
@@ -2047,6 +2091,41 @@ fn a_node_that_does_not_resend_its_refill_leaves_the_askers_retries_unanswered()
         short, 0,
         "askers refused `NoRangeId` stopped with no answer before their window closed"
     );
+}
+
+/// An operator that never says how its move ended is caught on the sharded sweep. The bound on a
+/// move names it, and where the bound's time stands still the rule that a move without an end has a
+/// reason ([`shard::Report::moves_without_an_end`]). A run waits for its operators, or most would be
+/// over before the bound could speak. Of seeds 0 to 199 33 are red, 27 by the bound and 6 by the
+/// rule. The rule's share is under 5 %, so its catch is asserted from a thousand seeds on (D-061). A
+/// move that has no end since two of its range's three voters hold no replica stays rare here too.
+// D-NNN
+#[test]
+fn an_operator_that_never_says_an_end_is_caught_on_the_sharded_sweep() {
+    let variant = RangeVariants::of(&[RangeVariant::MoveNeverRetried]);
+    let outcomes = sweep(seeds().min(1000), |seed| {
+        let report = shard::run_of(seed, Variants::default(), NodeVariants::correct(), variant);
+        let red = report.check().err();
+        let let_go = red.is_none() && report.moves_let_go() == Ok(true);
+        (red, let_go.then_some(seed))
+    });
+    let by = |what: &str| {
+        let red = outcomes.iter().filter_map(|(red, _)| red.as_ref());
+        red.filter(|why| why.contains(what)).count()
+    };
+    let (bound, rule) = (by("move bound: "), by("has no end in a run that was over"));
+    println!(
+        "shard: MoveNeverRetried failed {}/{} seeds, by the bound on a move {bound}, by the rule on \
+         a move without an end {rule}",
+        outcomes.iter().filter(|(red, _)| red.is_some()).count(),
+        outcomes.len()
+    );
+    assert!(bound + rule > 0, "nothing named the operator");
+    if outcomes.len() >= 1000 {
+        assert!(rule > 0, "the rule on a move without an end named nobody");
+    }
+    let let_go: Vec<u64> = outcomes.iter().filter_map(|(_, seed)| *seed).collect();
+    few_moves_are_let_go("MoveNeverRetried", outcomes.len(), &let_go);
 }
 
 /// The reading of D-092's check as first written, which took any answer but `NoRangeId` for the
