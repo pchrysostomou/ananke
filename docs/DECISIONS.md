@@ -47229,9 +47229,8 @@ system show that nothing changed for what it does today.
 ### What it costs
 
 Checks 7 and 9 take three steps more for an apply and one or two for a descriptor. The folds of D-244 walked over all
-merges, unfreezes and freezes. They look one up now. Only what waits in one range is walked. The cost tests in
-sim/tests/steps.rs count the steps: a record costs the same at a thousand ranges as at ten, also in a run with merges
-that goes to the whole checker. Each of the three old walks, put back, turns them red.
+merges, unfreezes and freezes. They look one up now. The cost tests in sim/tests/steps.rs count the steps: a record
+costs the same at a thousand ranges as at ten, also in a run with merges that goes to the whole checker.
 
 ### The runs
 
@@ -47243,7 +47242,7 @@ that goes to the whole checker. Each of the three old walks, put back, turns the
 | Breaks of check 18 (15), and of the end of a run in it (6) | [51952852648](https://github.com/pchrysostomou/ananke/actions/runs/51952852648), [51953344559](https://github.com/pchrysostomou/ananke/actions/runs/51953344559); [51954306004](https://github.com/pchrysostomou/ananke/actions/runs/51954306004), [51955391588](https://github.com/pchrysostomou/ananke/actions/runs/51955391588) |
 | Breaks of the folds of checks 12 and 22 (4) | [51955391588](https://github.com/pchrysostomou/ananke/actions/runs/51955391588), [51956072140](https://github.com/pchrysostomou/ananke/actions/runs/51956072140) |
 | Breaks of check 8 (6), check 14 (15), check 23 (7) and the timer check (6) | [51955525589](https://github.com/pchrysostomou/ananke/actions/runs/51955525589); [51955745966](https://github.com/pchrysostomou/ananke/actions/runs/51955745966), [51957503236](https://github.com/pchrysostomou/ananke/actions/runs/51957503236); [51961726303](https://github.com/pchrysostomou/ananke/actions/runs/51961726303); [51961968035](https://github.com/pchrysostomou/ananke/actions/runs/51961968035) |
-| The 12 cost tests, two breaks of the run with merges, and the three walks put back | [51964658224](https://github.com/pchrysostomou/ananke/actions/runs/51964658224); [51955145623](https://github.com/pchrysostomou/ananke/actions/runs/51955145623) |
+| The 12 cost tests, two breaks of the run with merges, and the three old walks put back, each of which turns them red | [51964658224](https://github.com/pchrysostomou/ananke/actions/runs/51964658224); [51955145623](https://github.com/pchrysostomou/ananke/actions/runs/51955145623) |
 | Every scenario with ranges and its variants at 20 seeds, before and after: 13,319 runs judged by every check, 5,273 of them with a red one, and no word differs | [51964756641](https://github.com/pchrysostomou/ananke/actions/runs/51964756641), [51964769941](https://github.com/pchrysostomou/ananke/actions/runs/51964769941) |
 | The same at 200 seeds for checks 8, 14 and 23 and the timer check: 83,222 runs, 27,797 with a red one, and no word differs | [51962240870](https://github.com/pchrysostomou/ananke/actions/runs/51962240870), [51964807618](https://github.com/pchrysostomou/ananke/actions/runs/51964807618), [51963140598](https://github.com/pchrysostomou/ananke/actions/runs/51963140598) |
 | The correct system at 1,000 seeds: the sharded system, the node, and the node's membership and ranges | [51967178930](https://github.com/pchrysostomou/ananke/actions/runs/51967178930) |
