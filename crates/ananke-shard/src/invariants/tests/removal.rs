@@ -427,3 +427,81 @@ fn removal_by_merge_follows_the_merge_of_that_right_range_on_that_node() {
     }
     assert!(check_14(&[wrong_range, gone]).is_err());
 }
+
+/// Node 1 states range 6 at generation 4 in `state`, at index 8.
+fn states_the_right_range(state: RangeState) -> TraceRecord {
+    let mut shown = stated(1, 6, 8, b"k", b"z", 4);
+    if let TraceEvent::RangeDescriptor { state: of, .. } = &mut shown.event {
+        *of = state;
+    }
+    shown
+}
+
+fn frozen_for(into: u64, begun: u64, index: u64) -> TraceRecord {
+    states_the_right_range(RangeState::Subsumed {
+        into,
+        into_start: user_key(b"a"),
+        begun,
+        index,
+    })
+}
+
+/// Range 6 on node 1, made by a split or by an install.
+fn makes_the_right_range(by: RangeCause) -> TraceRecord {
+    let mut made = created(1, 6, b"k", b"z", 4, &[1, 2, 3]);
+    if let TraceEvent::RangeCreated { cause, .. } = &mut made.event {
+        *cause = by;
+    }
+    made
+}
+
+/// The merge takes range 6 as the freeze of its attempt left it, however node 1 told of that.
+#[test]
+fn a_merge_takes_a_range_as_its_freeze_left_it() {
+    let split = makes_the_right_range(RangeCause::Split);
+    let install = makes_the_right_range(RangeCause::Snapshot);
+    let frozen = frozen_for(2, 7, 8);
+    let start = [crashed(1), frozen.clone(), restated(1, &[6])];
+    for (what, before) in [
+        ("at the freeze", vec![split.clone(), frozen.clone()]),
+        ("at a start", [vec![split.clone()], start.to_vec()].concat()),
+        ("not at all, by an install", vec![install.clone()]),
+        ("and again by an install", vec![frozen, install]),
+    ] {
+        let records = [before, merged_away(1, 6).to_vec()].concat();
+        assert_eq!(check_14(&records), Ok(()), "{what}");
+    }
+}
+
+#[test]
+fn a_merge_takes_no_range_that_its_freeze_did_not_leave() {
+    let live = || states_the_right_range(RangeState::Live);
+    let split = makes_the_right_range(RangeCause::Split);
+    let install = makes_the_right_range(RangeCause::Snapshot);
+    for (what, before) in [
+        ("never frozen", vec![split]),
+        ("let go again", vec![frozen_for(2, 7, 8), live()]),
+        ("installed and live", vec![install, live()]),
+        ("frozen into another range", vec![frozen_for(5, 7, 8)]),
+        ("frozen for another attempt", vec![frozen_for(2, 6, 8)]),
+        ("frozen by another entry", vec![frozen_for(2, 7, 6)]),
+    ] {
+        let records = [before, merged_away(1, 6).to_vec()].concat();
+        let said = check_14(&records).expect_err(what);
+        assert!(said.contains("its replica was last stated as"), "{said}");
+    }
+
+    let [merged, mut gone] = merged_away(1, 6);
+    if let TraceEvent::RangeRemoved { generation, .. } = &mut gone.event {
+        *generation = 5;
+    }
+    let said = check_14(&[frozen_for(2, 7, 8), merged, gone]).expect_err("another generation");
+    assert!(said.contains("at generation 5, and not 4"), "{said}");
+
+    let [mut merged, gone] = merged_away(1, 6);
+    if let TraceEvent::RangeMerged { right_applied, .. } = &mut merged.event {
+        *right_applied = 7;
+    }
+    let said = check_14(&[frozen_for(2, 7, 8), merged, gone]).expect_err("below the freeze");
+    assert!(said.contains("applied up to 7"), "{said}");
+}
