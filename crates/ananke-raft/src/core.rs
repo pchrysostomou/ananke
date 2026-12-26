@@ -1239,6 +1239,15 @@ pub struct Raft {
     compacted_to: Option<Index>,
 }
 
+thread_local! {
+    /// Trial only.
+    pub static EXTRA: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Trial only.
+    pub static WAITS: std::cell::RefCell<Vec<(u64, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Trial only.
+    pub static HITS: std::cell::RefCell<Vec<(u8, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl Raft {
     /// A fresh server: term 0, no vote, an empty log, a follower.
     #[must_use]
@@ -1299,6 +1308,8 @@ impl Raft {
         log: Vec<Entry>,
         quarantined: bool,
     ) -> Self {
+        let mut config = config;
+        config.variants = Variants(config.variants.0 | EXTRA.get());
         debug_assert!(
             log.first().is_none_or(|e| e.index == snap_index + 1),
             "the log is the tail past the snapshot"
