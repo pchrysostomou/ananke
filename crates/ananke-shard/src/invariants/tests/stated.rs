@@ -2,11 +2,12 @@
 //! hand, and on every short history of one replica (D-216).
 //!
 //! Node 4 is the node throughout and range 6 the range, unless a case is about another one. A
-//! removal is one by a merge, of which nothing is kept. What a collection keeps is in
-//! `returning.rs`.
+//! removal is one by a merge, and a collection where the range comes back after it. What is asked
+//! of either is in `returning.rs`.
 
 use std::collections::VecDeque;
 
+use crate::invariants::removal::NEVER;
 use crate::invariants::returning::Returning;
 
 use super::*;
@@ -19,7 +20,35 @@ fn states(node: u64, range: u64) -> TraceRecord {
     stated(node, range, 12, b"a", b"m", 1)
 }
 
-/// `node` removed its replica of `range`, which a merge ended.
+/// Node 4 collected its replica of range 6 on node 1's answer at `generation`, which is also the
+/// number of the read. The range can come back.
+fn collected(generation: u64) -> [TraceRecord; 2] {
+    let answer = TraceEvent::RangeCollectionAnswered {
+        server: 1,
+        range: 6,
+        asker: 4,
+        seq: generation,
+        index: 9,
+        lease: false,
+        applied: 9,
+        generation: Some(generation),
+        voters: vec![1, 2, 3],
+    };
+    let mut removal = removed(4, 6);
+    let TraceEvent::RangeRemoved { kept, .. } = &mut removal.event else {
+        unreachable!()
+    };
+    *kept = Some(ananke_env::RemovalKept {
+        seq: generation,
+        excluded_at: generation,
+        term: 2,
+        vote: None,
+    });
+    [record(1, answer), removal]
+}
+
+/// `node` removed its replica of `range`, which a merge ended. The range does not come back, and
+/// every later start names its mark at never.
 fn merged(node: u64, range: u64) -> TraceRecord {
     let mut removal = removed(node, range);
     let TraceEvent::RangeRemoved { cause, .. } = &mut removal.event else {
@@ -29,9 +58,25 @@ fn merged(node: u64, range: u64) -> TraceRecord {
     removal
 }
 
+/// `records`, with the mark of range 8 in each start of node 4 after its removal of that range.
+fn marked(mut records: Vec<TraceRecord>) -> Vec<TraceRecord> {
+    let removal = (records.iter())
+        .position(|record| matches!(record.event, TraceEvent::RangeRemoved { range: 8, .. }));
+    let after = removal.map_or(records.len(), |place| place + 1);
+    for record in &mut records[after..] {
+        let of_node_4 = record.node.is_some_and(|node| node.get() == 4);
+        if let TraceEvent::RangesRestated { departed, .. } = &mut record.event
+            && of_node_4
+        {
+            departed.push((8, NEVER));
+        }
+    }
+    records
+}
+
 /// The clause's verdict on `records`. It is the same with each record of node 8 put in at each
-/// place, and with node 4's removal of range 8, and so are its counts. No case below is about
-/// that node or that range.
+/// place, and with node 4's removal of range 8, whose mark its starts then name, and so are its
+/// counts. No case below is about that node or that range.
 fn starts_state(records: &[TraceRecord]) -> Result<(), String> {
     let told = |records: &[TraceRecord]| {
         let verdict = folded(records).verdict_of(Fold::ReturnAfterRemoval);
@@ -49,7 +94,7 @@ fn starts_state(records: &[TraceRecord]) -> Result<(), String> {
         merged(4, 8),
     ];
     for other in others {
-        for beside in with_another(records, &other) {
+        for beside in with_another(records, &other).into_iter().map(marked) {
             assert_eq!(told(&beside), alone, "with {other:?} in {beside:?}");
         }
     }
@@ -84,16 +129,6 @@ fn a_start_that_leaves_out_a_replica_its_node_had_is_caught() {
             vec![creates(4, 2), creates(4, 6), crashed(4), restated(4, &[2])],
         ),
         (
-            "it was put back after a removal",
-            vec![
-                creates(4, 6),
-                merged(4, 6),
-                creates(4, 6),
-                crashed(4),
-                restated(4, &[]),
-            ],
-        ),
-        (
             "it was put there after the store was lost",
             vec![
                 creates(4, 6),
@@ -112,7 +147,7 @@ fn a_start_that_leaves_out_a_replica_its_node_had_is_caught() {
                 creates(4, 6),
                 merged(4, 2),
                 crashed(4),
-                restated(4, &[]),
+                restated_leaving(4, &[], &[(2, NEVER)]),
             ],
         ),
         (
@@ -135,6 +170,16 @@ fn a_start_that_leaves_out_a_replica_its_node_had_is_caught() {
     for (name, records) in fails {
         assert_eq!(starts_state(&records), Err(words.to_owned()), "{name}");
     }
+    // It was put back after a removal, at a generation above its mark.
+    let mut again = vec![creates(4, 6)];
+    again.extend(collected(1));
+    again.extend([
+        created(4, 6, b"a", b"m", 2, &[1, 2, 4]),
+        crashed(4),
+        restated_leaving(4, &[], &[(6, 1)]),
+    ]);
+    let words = words.replace("generation 1", "generation 2");
+    assert_eq!(starts_state(&again), Err(words));
     let passes = [
         (
             "the start states both",
@@ -147,7 +192,12 @@ fn a_start_that_leaves_out_a_replica_its_node_had_is_caught() {
         ),
         (
             "it was removed",
-            vec![creates(4, 6), merged(4, 6), crashed(4), restated(4, &[])],
+            vec![
+                creates(4, 6),
+                merged(4, 6),
+                crashed(4),
+                restated_leaving(4, &[], &[(6, NEVER)]),
+            ],
         ),
         (
             "the store was lost",
@@ -218,15 +268,35 @@ enum Step {
     },
 }
 
-/// Node 4's disk: whether it holds a replica of range 6, and whether a record has shown it.
+/// Node 4's disk: whether it holds a replica of range 6, and whether a record has shown it. A
+/// collection takes the replica off, and the next one is of a later generation.
 #[derive(Clone, Copy, Debug)]
 struct Node {
     up: bool,
     holds: bool,
     shown: bool,
+    /// How many replicas the node has collected. The next one's generation is one above, and the
+    /// mark is the last one's.
+    collected: u64,
 }
 
 impl Node {
+    /// The replica on the disk is made, or stated by a start.
+    fn shows(self, made: bool) -> TraceRecord {
+        let generation = self.collected + 1;
+        if made {
+            created(4, 6, b"a", b"m", generation, &[1, 2, 4])
+        } else {
+            stated(4, 6, 12, b"a", b"m", generation)
+        }
+    }
+
+    /// A start that holds a replica of `ranges` closes, with the mark that the node has.
+    fn closes(self, ranges: &[u64]) -> TraceRecord {
+        let mark = (self.collected > 0).then_some((6, self.collected));
+        restated_leaving(4, ranges, mark.as_slice())
+    }
+
     fn steps(self) -> Vec<Step> {
         if self.up {
             let switches = if self.holds {
@@ -253,29 +323,30 @@ impl Node {
         match step {
             Step::Put { traced } => {
                 (self.up, self.holds, self.shown) = (traced, true, traced);
-                records.extend(traced.then(|| creates(4, 6)));
+                records.extend(traced.then(|| self.shows(true)));
             }
             Step::Remove => {
                 (self.holds, self.shown) = (false, false);
-                records.push(merged(4, 6));
+                self.collected += 1;
+                records.extend(collected(self.collected));
             }
             Step::Crash => self.up = false,
             Step::Start { whole } => {
                 (self.up, self.shown) = (whole, self.holds);
                 if self.holds {
-                    records.extend([recovered(4, 6, 12), states(4, 6)]);
+                    records.extend([recovered(4, 6, 12), self.shows(false)]);
                 }
                 let ranges: &[u64] = if self.holds { &[6] } else { &[] };
-                records.extend(whole.then(|| restated(4, ranges)));
+                records.extend(whole.then(|| self.closes(ranges)));
             }
             Step::Drop => {
                 self.up = true;
-                records.push(restated(4, &[]));
+                records.push(self.closes(&[]));
             }
             Step::Refuse { whole } => {
                 (self.up, self.holds, self.shown) = (whole, false, false);
                 records.push(refused(4));
-                records.extend(whole.then(|| restated(4, &[])));
+                records.extend(whole.then(|| self.closes(&[])));
             }
         }
         if !self.up {
@@ -295,6 +366,7 @@ fn the_starts_clause_fails_exactly_where_a_start_leaves_out_a_replica_it_was_sho
         up: true,
         holds: false,
         shown: false,
+        collected: 0,
     };
     let mut open = VecDeque::from([(start, Returning::default(), Vec::new())]);
     let (mut histories, mut failed, mut unseen) = (0, 0, 0);
