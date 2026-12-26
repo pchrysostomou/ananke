@@ -44,7 +44,7 @@ pub struct RangeDescriptor {
     /// The plain configuration the range last committed: never joint, never a
     /// learner (SHARD.md §1).
     pub voters: Vec<ServerId>,
-    /// `Live`, or the merge states §6 builds.
+    /// `Live`, or the state of a merge, with its attempt (§6).
     pub state: RangeState,
 }
 
@@ -73,7 +73,11 @@ impl RangeDescriptor {
     }
 
     /// The descriptor's bytes: `range | start_len | start | end_len | end | generation
-    /// | voters_len | voters | state`, every integer little-endian.
+    /// | voters_len | voters | state`, every integer little-endian. The state is one byte,
+    /// and nothing follows it on a live range. On a merging one `right | right_generation |
+    /// begun` follows, and on a subsumed one `into | into_start_len | into_start | begun |
+    /// index`.
+    // D-NNN: the fields of a merge's states. A live range's bytes are those of Stage C.
     #[must_use]
     pub fn encode(&self) -> Bytes {
         let mut out = BytesMut::with_capacity(64 + self.start.len() + self.end.len());
@@ -87,12 +91,34 @@ impl RangeDescriptor {
         for voter in &self.voters {
             out.put_u64_le(voter.0);
         }
-        out.put_u8(match self.state {
-            RangeState::Live => TAG_LIVE,
-            RangeState::Merging => TAG_MERGING,
-            RangeState::Subsumed => TAG_SUBSUMED,
-            _ => TAG_LIVE,
-        });
+        match &self.state {
+            RangeState::Merging {
+                right,
+                right_generation,
+                begun,
+            } => {
+                out.put_u8(TAG_MERGING);
+                out.put_u64_le(*right);
+                out.put_u64_le(*right_generation);
+                out.put_u64_le(*begun);
+            }
+            RangeState::Subsumed {
+                into,
+                into_start,
+                begun,
+                index,
+            } => {
+                out.put_u8(TAG_SUBSUMED);
+                out.put_u64_le(*into);
+                out.put_u32_le(u32::try_from(into_start.len()).expect("a key fits u32"));
+                out.put_slice(into_start);
+                out.put_u64_le(*begun);
+                out.put_u64_le(*index);
+            }
+            RangeState::Live => out.put_u8(TAG_LIVE),
+            // Live is the worst guess for a state without bytes: a frozen range would serve.
+            _ => unreachable!("a range's state that has no bytes"),
+        }
         out.freeze()
     }
 
@@ -134,8 +160,33 @@ impl RangeDescriptor {
         let voters = (0..n).map(|_| ServerId(bytes.get_u64_le())).collect();
         let state = match bytes.get_u8() {
             TAG_LIVE => RangeState::Live,
-            TAG_MERGING => RangeState::Merging,
-            TAG_SUBSUMED => RangeState::Subsumed,
+            TAG_MERGING => {
+                if bytes.len() < 24 {
+                    return Err(bad());
+                }
+                RangeState::Merging {
+                    right: bytes.get_u64_le(),
+                    right_generation: bytes.get_u64_le(),
+                    begun: bytes.get_u64_le(),
+                }
+            }
+            TAG_SUBSUMED => {
+                if bytes.len() < 12 {
+                    return Err(bad());
+                }
+                let into = bytes.get_u64_le();
+                let n = bytes.get_u32_le() as usize;
+                let into_start = take(&mut bytes, n)?;
+                if bytes.len() < 16 {
+                    return Err(bad());
+                }
+                RangeState::Subsumed {
+                    into,
+                    into_start,
+                    begun: bytes.get_u64_le(),
+                    index: bytes.get_u64_le(),
+                }
+            }
             _ => return Err(bad()),
         };
         if !bytes.is_empty() {
@@ -177,5 +228,99 @@ mod tests {
         let mut torn = descriptor.encode().to_vec();
         torn.push(0);
         assert!(RangeDescriptor::decode(Bytes::from(torn)).is_err());
+    }
+
+    fn in_state(state: RangeState) -> RangeDescriptor {
+        RangeDescriptor {
+            range: RangeId(7),
+            start: Bytes::from_static(b"b"),
+            end: Bytes::from_static(b"cc"),
+            generation: 3,
+            voters: vec![ServerId(1), ServerId(9)],
+            state,
+        }
+    }
+
+    /// The bytes before the state of [`in_state`]'s descriptor, written out by hand.
+    const BEFORE_THE_STATE: &[u8] = b"\x07\0\0\0\0\0\0\0\
+        \x01\0\0\0b\
+        \x02\0\0\0cc\
+        \x03\0\0\0\0\0\0\0\
+        \x02\0\0\0\
+        \x01\0\0\0\0\0\0\0\
+        \x09\0\0\0\0\0\0\0";
+
+    /// A store of a build from before a merge had bytes holds live descriptors and no other.
+    /// It still opens, so the bytes of a live one are written out here and may not move.
+    // D-NNN
+    #[test]
+    fn a_live_descriptor_has_the_bytes_that_a_store_of_an_earlier_build_holds() {
+        let stored = [BEFORE_THE_STATE, b"\0"].concat();
+        let live = in_state(RangeState::Live);
+        assert_eq!(live.encode(), stored);
+        assert_eq!(RangeDescriptor::decode(Bytes::from(stored)).unwrap(), live);
+    }
+
+    /// Both states of a merge keep every field, in the order that `encode` states. A state cut
+    /// short anywhere is refused, and so is a byte after its last. A state's byte alone is one
+    /// cut short too: no build has written that.
+    // D-NNN
+    #[test]
+    fn a_merges_states_keep_their_attempt_and_a_torn_one_is_refused() {
+        let merging = RangeState::Merging {
+            right: 8,
+            right_generation: 0x0102,
+            begun: 40,
+        };
+        let subsumed = |into_start: &'static [u8]| RangeState::Subsumed {
+            into: 6,
+            into_start: Bytes::from_static(into_start),
+            begun: 40,
+            index: 17,
+        };
+        let cases: [(RangeState, &[u8]); 3] = [
+            (
+                merging,
+                b"\x01\
+                \x08\0\0\0\0\0\0\0\
+                \x02\x01\0\0\0\0\0\0\
+                \x28\0\0\0\0\0\0\0",
+            ),
+            (
+                subsumed(b"a"),
+                b"\x02\
+                \x06\0\0\0\0\0\0\0\
+                \x01\0\0\0a\
+                \x28\0\0\0\0\0\0\0\
+                \x11\0\0\0\0\0\0\0",
+            ),
+            (
+                subsumed(b""),
+                b"\x02\
+                \x06\0\0\0\0\0\0\0\
+                \0\0\0\0\
+                \x28\0\0\0\0\0\0\0\
+                \x11\0\0\0\0\0\0\0",
+            ),
+        ];
+        for (state, bytes) in cases {
+            let descriptor = in_state(state);
+            let whole = Bytes::from([BEFORE_THE_STATE, bytes].concat());
+            assert_eq!(descriptor.encode(), whole, "{descriptor:?}");
+            assert_eq!(RangeDescriptor::decode(whole.clone()).unwrap(), descriptor);
+            for cut in 0..whole.len() {
+                assert!(
+                    RangeDescriptor::decode(whole.slice(..cut)).is_err(),
+                    "{descriptor:?} cut at {cut}"
+                );
+            }
+            let longer = [&whole[..], b"\0"].concat();
+            assert!(
+                RangeDescriptor::decode(Bytes::from(longer)).is_err(),
+                "{descriptor:?} with a byte after it"
+            );
+        }
+        let unknown = [BEFORE_THE_STATE, b"\x03"].concat();
+        assert!(RangeDescriptor::decode(Bytes::from(unknown)).is_err());
     }
 }
