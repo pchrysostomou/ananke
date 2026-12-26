@@ -36,6 +36,10 @@
 //! So has an install that meets the deletes of its range that still wait in its node's queue
 //! (`ranges::queued`, SHARD.md §5, D-220): the snapshot's keys stay, and without the rule a late
 //! delete takes them.
+//!
+//! So has a node whose receive slots are all taken by streams that nobody goes on with
+//! (`ranges::slots`, RAFT.md §1, D-238): the next range gets one of them, and without the rule it
+//! stays out.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,6 +57,7 @@ use ananke_sim::ranges::lags;
 use ananke_sim::ranges::left::{self, Back};
 use ananke_sim::ranges::placeholder::{self, Arm, Third, Traffic};
 use ananke_sim::ranges::queued;
+use ananke_sim::ranges::slots::{self, Fate};
 use ananke_sim::ranges::waits::{self, End};
 use ananke_sim::ranges::ways::{self, Case as Way};
 use ananke_sim::switch::SwitchWaits;
@@ -1961,6 +1966,51 @@ fn an_install_loses_the_keys_whose_deletes_run_inside_it() {
     assert!(
         share_of(|f| f.lost > 0) > 0.5 && share_of(|f| f.unread > 0) > 0.05,
         "too few seeds lost a key, or too few clients found one missing: {found:?}"
+    );
+}
+
+/// How long after the cut the ranges of `ranges::slots` were back on the correct node.
+// D-238
+fn third(fate: Fate, seeds: u64) {
+    let asked = Asked::default();
+    let back = each(seeds, |seed| {
+        let run = slots::third(seed, NodeVariants::correct(), fate)?;
+        asked.add(&run.records);
+        run.check()
+    });
+    let what = format!("a third range for two slots, {fate:?}");
+    asked.print(&what);
+    println!(
+        "ranges: {what}, on {seeds} seeds, least and most a seed: back {:?} ms after the cut",
+        spread(&back, |back| back.as_millis() as u64),
+    );
+}
+
+/// Two streams hold both receive slots of a node that lost its store, and their ranges leave it
+/// while it is cut off (`slots::third`). Nobody goes on with them, and the third range gets one of
+/// the slots as soon as its leader asks. Beside it the same run in which nobody leaves: all three
+/// ranges come back. On every seed.
+// D-238
+#[test]
+fn a_range_comes_back_to_a_node_whose_slots_are_held_for_ranges_that_left_it() {
+    third(Fate::Leave, seeds());
+    third(Fate::Stay, share());
+}
+
+/// The pair, `StuckSlotIsKept`, the node before D-238: the third range's leader asks for ten
+/// seconds, is told to wait each time, and gets no slot. On every seed.
+// D-238
+#[test]
+fn a_range_stays_out_of_a_node_that_keeps_every_slot_for_ranges_that_left_it() {
+    let kept = NodeVariants::of(&[NodeVariant::StuckSlotIsKept]);
+    let waits = each(share(), |seed| {
+        slots::third(seed, kept, Fate::Leave)?.kept_out()
+    });
+    println!(
+        "ranges: a third range for two slots, StuckSlotIsKept, on {} seeds, least and most a seed: \
+         told to wait {:?} times and never back",
+        waits.len(),
+        spread(&waits, |waits| *waits as u64),
     );
 }
 

@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Output, Persist, Raft, RaftConfig, Role, SnapshotAction, Variants};
-use ananke_raft::invariants;
+use ananke_raft::invariants::{self, Answer};
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
@@ -121,6 +121,10 @@ struct Group {
     events: Vec<TraceEvent>,
     /// The server that traced each of them.
     tracers: Vec<u64>,
+    /// The answers that were delivered: before which event, to whom, and what they say. A core
+    /// steps with the delivery.
+    // D-237
+    answers: Vec<(usize, u64, Answer)>,
     /// The entry at each index that a server learned first to be committed, with the server.
     committed: BTreeMap<Index, (u64, Entry)>,
     /// The first index at which another server learned of another entry.
@@ -159,6 +163,7 @@ impl Group {
             wire: Vec::new(),
             events: Vec::new(),
             tracers: Vec::new(),
+            answers: Vec::new(),
             committed: BTreeMap::new(),
             twice: None,
             compared: BTreeMap::new(),
@@ -466,6 +471,10 @@ impl Group {
             }
             _ => None,
         };
+        let answer = Answer::of(self.core(to).config().range, from, &message);
+        let before = self.events.len();
+        self.answers
+            .extend(answer.map(|answer| (before, to, answer)));
         let now = self.clock;
         self.step(
             to,
@@ -518,15 +527,21 @@ impl Group {
     }
 
     /// What check 13 says of the run: no joint entry brings in a server whose log its leader
-    /// knows to be short of the round's target (SHARD.md §8, D-216). Stores are lost here, so a
-    /// loss that no leader has heard of is not held against it.
+    /// knows to be short of the round's target (SHARD.md §8, D-216). It goes by the answers that
+    /// were delivered (D-237). Stores are lost here, so a loss that no leader has heard of is not
+    /// held against it.
     fn check_13(&self) -> Result<(), String> {
         let minimum = self.cores.values().next().expect("a server");
         let minimum = minimum.config().election_ticks.0;
-        let mut checker = invariants::Checker::for_membership(self.voters, minimum)
-            .learners_can_lose_their_logs();
-        let traced = self.tracers.iter().zip(&self.events);
-        checker.extend(traced.map(|(&id, event)| invariants::Traced::new(Some(id), event)));
+        let mut checker =
+            invariants::Checker::for_membership(self.voters, minimum).with_deliveries();
+        let mut answers = self.answers.iter().peekable();
+        for (at, (&id, event)) in self.tracers.iter().zip(&self.events).enumerate() {
+            while let Some((_, to, answer)) = answers.next_if(|(before, ..)| *before <= at) {
+                checker.delivered(*to, *answer);
+            }
+            checker.push(invariants::Traced::new(Some(id), event));
+        }
         checker.incoming_voters()
     }
 

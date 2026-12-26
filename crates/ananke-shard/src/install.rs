@@ -79,7 +79,7 @@ use crate::descriptor::RangeDescriptor;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::server::lock;
-use crate::snapshot::{Identity, Install, Landing, Route, Snapshots, Started};
+use crate::snapshot::{Identity, Install, Landing, Moment, Route, Snapshots, Started};
 use crate::variant::{NodeVariant, NodeVariants};
 
 /// What the node's `snapshot` task takes from its queue.
@@ -578,6 +578,15 @@ fn refusal(status: SnapshotStatus, term: Term, at: snapshot::Echoed) -> Message 
 fn answered_in(snaps: &Queue<SnapJob>, range: RangeId, to: ServerId) -> bool {
     snaps.count(|job| {
         matches!(job, SnapJob::Response { range: of, from, .. } if *of == range && *from == to)
+    }) > 0
+}
+
+/// Whether a chunk of `range`'s stream from `from` waits in the `snapshot` task's queue: it has
+/// reached the node, and the task has been too busy to take it.
+// D-238: a slot whose stream stands still goes to one that asks.
+fn chunk_waits(snaps: &Queue<SnapJob>, range: RangeId, from: ServerId) -> bool {
+    snaps.count(|job| {
+        matches!(job, SnapJob::Chunk { range: of, from: sender, .. } if *of == range && *sender == from)
     }) > 0
 }
 
@@ -1319,7 +1328,11 @@ impl<E: Environment> Task<E> {
                 from,
                 repair,
                 held,
-            } => self.finish(range, from, *repair, held).await,
+            } => {
+                let began = self.env.clock().now();
+                self.finish(range, from, *repair, held).await;
+                self.installed_since(began);
+            }
             SnapJob::Taken { range, version } => self.sweep(range, version).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
@@ -1832,7 +1845,24 @@ impl<E: Environment> Task<E> {
         };
         let bytes = data.len();
         let begins = self.plan.begins(range, from);
-        let landing = self.plan.on_chunk(range, from, at, bytes, done);
+        let landing = {
+            // D-238: a slot whose stream stands still goes to one that asks.
+            let when = Moment {
+                now: self.env.clock().now(),
+                patience: self.slot_patience(),
+                waits: &|range, from| chunk_waits(&self.snaps, range, from),
+            };
+            self.plan.on_chunk(range, from, at, bytes, done, &when)
+        };
+        if let Some((passed, had)) = self.plan.passed_on() {
+            self.env.trace(TraceEvent::RaftSnapshotSlotPassed {
+                server: self.id.0,
+                range: passed.get(),
+                from: had.0,
+                by_range: range.get(),
+                by: from.0,
+            });
+        }
         // D-226: an assembly begins with the first byte of a file and in an empty directory.
         // What may lie there is of a stream that this task no longer holds: one from before the
         // node's restart, which the task forgets and the disk does not, one whose assembly was
@@ -1924,6 +1954,8 @@ impl<E: Environment> Task<E> {
                 let inbound = self.receiving.entry((range, from)).or_default();
                 advance(inbound, &file, offset, total, data.len());
                 let (want, at_offset) = wanted(inbound);
+                let held = holding(inbound);
+                self.plan.holds(range, from, held, self.env.clock().now());
                 let answer = snapshot::ack(held_term(), echoed, want, at_offset);
                 self.answer(range, asker, answer, incarnation()).await;
             }
@@ -1933,6 +1965,10 @@ impl<E: Environment> Task<E> {
                     .await
                     .is_err()
                 {
+                    // The planner took the stream for complete as its last chunk came. It is
+                    // not: nothing is installed, and the sender comes with its first byte.
+                    // D-238: a last chunk that could not be written completes nothing (#393).
+                    self.plan.not_begun(range, from);
                     return self
                         .start_over(range, asker, StartOver::Unusable, held_term(), echoed)
                         .await;
@@ -1941,7 +1977,9 @@ impl<E: Environment> Task<E> {
                     // No core to hold and no replica's state to repair: the install is
                     // made here (SHARD.md §5, Q22).
                     // D-109
-                    return self.install_placeholder(range, asker, *install).await;
+                    let began = self.env.clock().now();
+                    self.install_placeholder(range, asker, *install).await;
+                    return self.installed_since(began);
                 }
                 self.receiving.entry((range, from)).or_default().pending =
                     Some((install, asker.sender));
@@ -3493,6 +3531,23 @@ impl<E: Environment> Task<E> {
     fn chunk_timeout(&self) -> Duration {
         Duration::from_nanos(self.config.tick_nanos * self.config.election_ticks.0 / 2)
     }
+
+    /// For how long a stream may get no further before its receive slot goes to another one
+    /// that asks and finds every slot taken: as long as a leader goes on with a chunk that
+    /// nobody answers, which is once and [`CHUNK_RESENDS`] times again, and as long once more.
+    /// That is for what the network adds, and for clocks that do not run alike.
+    // D-238: a slot whose stream stands still goes to one that asks.
+    fn slot_patience(&self) -> Duration {
+        self.chunk_timeout() * (CHUNK_RESENDS + 1) * 2
+    }
+
+    /// An install that began at `began` is over. The task took in no chunk meanwhile, so that
+    /// time counts against no stream.
+    // D-238: a slot whose stream stands still goes to one that asks.
+    fn installed_since(&mut self, began: ananke_env::Instant) {
+        let now = self.env.clock().now();
+        self.plan.held_up(now.duration_since(began));
+    }
 }
 
 /// Which staging directories a completed install clears: **its own assembly's, and no
@@ -3576,6 +3631,18 @@ fn advance(inbound: &mut Inbound, file: &Bytes, offset: u64, total: u64, len: us
     inbound.current = Some((file.clone(), at, total));
 }
 
+/// How many bytes of its snapshot an assembly holds: the files that are whole, and what is
+/// there of the one arriving now. That can be a whole one again, whose sender has begun anew.
+// D-238: a slot whose stream stands still goes to one that asks.
+fn holding(inbound: &Inbound) -> u64 {
+    let whole: u64 = inbound.done.values().sum();
+    let arriving = inbound
+        .current
+        .as_ref()
+        .filter(|(file, ..)| !inbound.done.contains_key(file));
+    whole + arriving.map_or(0, |(_, at, _)| *at)
+}
+
 /// What an assembly wants next: the file it is in the middle of, or the one it last
 /// completed, which is where a sender between files resumes.
 fn wanted(inbound: &Inbound) -> (Bytes, u64) {
@@ -3639,6 +3706,7 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::snapshot::ONCE;
 
     /// Two takes at one index, and a late message of the older one's stream.
     // D-226
@@ -3881,7 +3949,7 @@ pub(crate) mod tests {
                     continue;
                 }
                 let last = stream.chunks + 1 == CHUNKS;
-                let landing = plan.on_chunk(stream.range, LEADER, at, 16, last);
+                let landing = plan.on_chunk(stream.range, LEADER, at, 16, last, &ONCE);
                 let status = match landing {
                     Landing::Staged { .. } => SnapshotStatus::More,
                     Landing::Waiting { .. } => cap_status(variants),
@@ -4499,7 +4567,8 @@ pub(crate) mod tests {
         range: RangeId,
         at: Identity,
     ) -> PathBuf {
-        let Landing::Complete(install) = task.plan.on_chunk(range, FOLLOWER, at, 16, true) else {
+        let Landing::Complete(install) = task.plan.on_chunk(range, FOLLOWER, at, 16, true, &ONCE)
+        else {
             panic!("the stream completes");
         };
         let staged = install.source.clone();
@@ -5390,7 +5459,8 @@ pub(crate) mod tests {
                     last_term: 2,
                     take: TAKE,
                 };
-                let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
+                let Landing::Complete(install) =
+                    task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
                 else {
                     panic!("the stream completes");
                 };
@@ -5433,7 +5503,8 @@ pub(crate) mod tests {
                 last_term: 2,
                 take: TAKE,
             };
-            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
+            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
+            else {
                 panic!("the stream completes");
             };
             checkpoint_of(&env, R2, 30, Some(&parent), &install.source).await;
@@ -5642,7 +5713,8 @@ pub(crate) mod tests {
                 id: FROM,
                 sender: SocketAddr::from(([10, 0, 9, 44], 7000)),
             };
-            let Landing::Complete(install) = task.plan.on_chunk(R2, FROM, at, 16, true) else {
+            let Landing::Complete(install) = task.plan.on_chunk(R2, FROM, at, 16, true, &ONCE)
+            else {
                 panic!("the stream completes");
             };
             let inbound = task.receiving.entry((R2, FROM)).or_default();
@@ -5714,11 +5786,13 @@ pub(crate) mod tests {
     fn a_start_over_that_the_disk_draws_goes_back_to_its_chunk() {
         const FROM: ServerId = ServerId(4);
         /// The host each chunk came from, its take, its file, whether it is the last, and what it
-        /// is answered. No file can have the name of the second and the third.
-        const CHUNKS: [(u8, u32, &[u8], bool, SnapshotStatus); 5] = [
+        /// is answered. No file can have the name of the second and the third. The one behind them
+        /// begins the stream again, though the third was its last one (D-238).
+        const CHUNKS: [(u8, u32, &[u8], bool, SnapshotStatus); 6] = [
             (41, TAKE, b"CURRENT", false, SnapshotStatus::More),
             (42, TAKE, b"\xff", false, SnapshotStatus::Restart),
             (43, TAKE, b"\xff", true, SnapshotStatus::Restart),
+            (46, TAKE, b"CURRENT", false, SnapshotStatus::More),
             (44, TAKE + 1, b"CURRENT", false, SnapshotStatus::Restart),
             (45, TAKE + 1, b"CURRENT", false, SnapshotStatus::Restart),
         ];
@@ -6796,7 +6870,8 @@ pub(crate) mod tests {
                         last_term: 2,
                         take: TAKE,
                     };
-                    let Landing::Complete(install) = task.plan.on_chunk(R2, from, at, 16, true)
+                    let Landing::Complete(install) =
+                        task.plan.on_chunk(R2, from, at, 16, true, &ONCE)
                     else {
                         panic!("the stream from {from:?} completes");
                     };
@@ -6972,7 +7047,7 @@ pub(crate) mod tests {
                             take: TAKE,
                         };
                         let Landing::Complete(install) =
-                            task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
+                            task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
                         else {
                             panic!("the stream completes");
                         };
@@ -7208,7 +7283,8 @@ pub(crate) mod tests {
                         last_term: 2,
                         take: TAKE,
                     };
-                    let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
+                    let Landing::Complete(install) =
+                        task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
                     else {
                         panic!("the stream completes");
                     };
@@ -7905,7 +7981,7 @@ pub(crate) mod tests {
                     end: part.end.clone(),
                     generation: part.generation,
                     voters: vec![1, 2, 3],
-                    state: part.state,
+                    state: part.state.clone(),
                 });
                 let last_contact = env.clock().now();
                 let quiet = QuietRanges::silent_since(R12, last_contact);
@@ -8127,7 +8203,8 @@ pub(crate) mod tests {
                 last_term: 2,
                 take: TAKE,
             };
-            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
+            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
+            else {
                 panic!("the stream completes");
             };
             let left = described(R2, "k0", "k5", 2);
@@ -8498,7 +8575,7 @@ pub(crate) mod tests {
                 end: of.end.clone(),
                 generation: of.generation,
                 voters: of.voters.iter().map(|voter| voter.0).collect(),
-                state: of.state,
+                state: of.state.clone(),
             });
         };
         let run = |variants: NodeVariants| {
@@ -8685,7 +8762,8 @@ pub(crate) mod tests {
                 last_term: 2,
                 take: TAKE,
             };
-            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true) else {
+            let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
+            else {
                 panic!("the stream completes");
             };
             checkpoint_with(&env, R2, 30, Some(&left), &["k0x"], &install.source).await;
@@ -9141,7 +9219,8 @@ pub(crate) mod tests {
                     last_term: 2,
                     take: TAKE,
                 };
-                let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
+                let Landing::Complete(install) =
+                    task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
                 else {
                     panic!("the stream completes");
                 };
@@ -9247,7 +9326,8 @@ pub(crate) mod tests {
                     last_term: 2,
                     take: TAKE,
                 };
-                let Landing::Complete(install) = task.plan.on_chunk(R2, FOLLOWER, at, 16, true)
+                let Landing::Complete(install) =
+                    task.plan.on_chunk(R2, FOLLOWER, at, 16, true, &ONCE)
                 else {
                     panic!("the stream completes");
                 };

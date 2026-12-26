@@ -1142,13 +1142,13 @@ fn incoming_verdict(events: &[(u64, TraceEvent)]) -> Result<(), String> {
     whole
 }
 
-/// What check 13 says with both its questions, and what it says with the strict one left out.
-/// What the second names, the first names in the same words.
+/// What check 13 says with both its questions, and what it says for a caller that knows the
+/// answers that were delivered, which here are none. That leaves out the strict question. What
+/// the second names, the first names in the same words.
 // D-216
 fn with_and_without_the_strict_question(events: &[(u64, TraceEvent)]) -> [Result<(), String>; 2] {
     let both = incoming_verdict(events);
-    let mut checker =
-        invariants::Checker::for_membership(SERVERS, 10).learners_can_lose_their_logs();
+    let mut checker = invariants::Checker::for_membership(SERVERS, 10).with_deliveries();
     checker.extend(events.iter().map(|(node, e)| Traced::new(Some(*node), e)));
     let without = checker.verdict();
     assert_eq!(checker.incoming_voters(), without);
@@ -1565,7 +1565,11 @@ fn a_cut_under_a_later_term_says_nothing_against_the_leader_that_heard_the_answe
     // The check says that it compared the log of a learner that had gone on.
     let mut checker = invariants::Checker::for_membership(SERVERS, 10);
     checker.extend(events.iter().map(|(node, e)| Traced::new(Some(*node), e)));
-    let judged = |voters, gone_on| invariants::IncomingJudged { voters, gone_on };
+    let judged = |voters, gone_on| invariants::IncomingJudged {
+        voters,
+        gone_on,
+        answers: 0,
+    };
     assert_eq!(checker.incoming_judged(), judged(1, 1));
     // With the answer first there is nothing to look back for.
     let mut first = events.to_vec();
@@ -1579,6 +1583,128 @@ fn a_cut_under_a_later_term_says_nothing_against_the_leader_that_heard_the_answe
     let mut unasked = invariants::Checker::new(SERVERS);
     unasked.extend(events.iter().map(|(node, e)| Traced::new(Some(*node), e)));
     assert_eq!(unasked.incoming_judged(), judged(0, 0));
+}
+
+/// An answer of server `from` in term `term`, on the store at `incarnation`.
+// D-237
+fn answer(from: u64, term: u64, incarnation: u64) -> invariants::Answer {
+    invariants::Answer {
+        group: A,
+        from,
+        term,
+        incarnation,
+    }
+}
+
+/// Leader 1 of term 2 takes on learner 4 after a round to index 7. The store of 4 that took the
+/// leader's entry there is gone since, and `answers` were delivered in that order. Whether the
+/// check names the joint entry by them, and never without them.
+// D-237
+fn joined_on_a_lost_store(answers: &[(u64, invariants::Answer)]) -> bool {
+    let before = [
+        (1, leader(1, A, 2)),
+        (4, at_incarnation(5, created(A, &[1, 2, 3], 3, 1))),
+        (4, removed(A)),
+        (1, accepted(A, &[1, 2, 4], 2)),
+        (4, at_incarnation(6, created(A, &[1, 2, 3], 3, 1))),
+        (4, append(4, A, 7, 2, 0xa7)),
+        (4, removed(A)),
+        (4, at_incarnation(7, created(A, &[1, 2, 3], 3, 1))),
+    ];
+    let after = [
+        (1, learner_round(A, 4, 1, true)),
+        (1, joint(1, A, &[1, 2, 4])),
+    ];
+    let mut checker = invariants::Checker::for_membership(SERVERS, 10).with_deliveries();
+    checker.extend(before.iter().map(|(node, e)| Traced::new(Some(*node), e)));
+    for (to, answer) in answers {
+        checker.delivered(*to, *answer);
+    }
+    checker.extend(after.iter().map(|(node, e)| Traced::new(Some(*node), e)));
+    let whole: Vec<_> = before.into_iter().chain(after).collect();
+    assert_eq!(
+        says(with_and_without_the_strict_question(&whole)),
+        Says::Lost,
+        "by the leader's word alone the entry passes"
+    );
+    match checker.incoming_voters() {
+        Ok(()) => false,
+        Err(why) => {
+            let had = "though it had the learner's answer that the store which reached its round \
+                       target 7 was gone";
+            assert!(why.ends_with(had), "{why}");
+            true
+        }
+    }
+}
+
+/// One case for each line of the rule on the answers that were delivered. Store 6 of learner 4
+/// took the target and is gone. Store 5 was there before it, and store 7 is there now.
+// D-237
+#[test]
+fn check_13_goes_by_the_answers_that_were_delivered_to_the_leader() {
+    for (what, expected, answers) in [
+        ("none came", false, vec![]),
+        (
+            "the store that took the target answered",
+            false,
+            vec![(1, answer(4, 2, 6))],
+        ),
+        ("an earlier one did", false, vec![(1, answer(4, 2, 5))]),
+        ("the later one did", true, vec![(1, answer(4, 2, 7))]),
+        (
+            "the later one did, and an answer of the lost one came behind it",
+            true,
+            vec![(1, answer(4, 2, 7)), (1, answer(4, 2, 6))],
+        ),
+        (
+            "4 said that it has no store",
+            true,
+            vec![(1, answer(4, 2, 0))],
+        ),
+        (
+            "that came late, and the store that took the target answered after it",
+            false,
+            vec![(1, answer(4, 2, 0)), (1, answer(4, 2, 6))],
+        ),
+        (
+            "it was in another term",
+            false,
+            vec![(1, answer(4, 1, 7)), (1, answer(4, 3, 7))],
+        ),
+        ("it was another server's", false, vec![(1, answer(3, 2, 7))]),
+        (
+            "it went to a node that does not lead",
+            false,
+            vec![(2, answer(4, 2, 7))],
+        ),
+    ] {
+        assert_eq!(joined_on_a_lost_store(&answers), expected, "{what}");
+    }
+}
+
+/// An answer that 4 has no store counts for nothing once the leader accepts another change: its
+/// record of a learner begins anew there. And the check says how many answers it was given.
+// D-237
+#[test]
+fn an_answer_from_before_the_change_says_nothing_of_it() {
+    let before = [
+        (1, leader(1, A, 2)),
+        (4, at_incarnation(6, created(A, &[1, 2, 3], 3, 1))),
+    ];
+    let after = [
+        (1, accepted(A, &[1, 2, 4], 2)),
+        (4, append(4, A, 7, 2, 0xa7)),
+        (4, removed(A)),
+        (1, learner_round(A, 4, 1, true)),
+        (1, joint(1, A, &[1, 2, 4])),
+    ];
+    let mut checker = invariants::Checker::for_membership(SERVERS, 10).with_deliveries();
+    checker.extend(before.iter().map(|(node, e)| Traced::new(Some(*node), e)));
+    checker.delivered(1, answer(4, 2, 0));
+    checker.extend(after.iter().map(|(node, e)| Traced::new(Some(*node), e)));
+    assert_eq!(checker.incoming_voters(), Ok(()));
+    assert_eq!(checker.incoming_judged().answers, 1);
 }
 
 /// One trace for each line of the rule, by what learner 4 did before the leader of term 2
