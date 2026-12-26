@@ -109,6 +109,18 @@ fn correct_by<T: Send>(
     held
 }
 
+/// The seeds that `shape` runs: the share, and never fewer than a hundred of a crash inside the
+/// switch. That crash keeps the new name of `CURRENT` on 18 of 100 seeds (184 and 172 of 1,000 for
+/// the two shapes), which its test asks for. Twenty seeds have none about once in fifty times, as
+/// seeds 0 to 19 of one shape do, and a hundred about once in a billion.
+// D-251
+fn runs_of(shape: Shape) -> u64 {
+    match shape {
+        Shape::InTheSwitch(_) => share().max(100),
+        _ => share(),
+    }
+}
+
 /// `shape` over the share with `variants`: `holds` of every run, in seed order, and the trace of
 /// each run it does not hold of is written.
 fn swept<T: Send>(
@@ -129,7 +141,7 @@ fn swept_on<T: Send>(
 ) -> Vec<T> {
     let mut verdicts = Vec::new();
     let mut held = Vec::new();
-    for outcome in sweep(share(), |seed| {
+    for outcome in sweep(runs_of(shape), |seed| {
         let report = collection::run_on(seed, shape, variants, core_variants);
         let outcome = holds(&report);
         if outcome.is_err() {
