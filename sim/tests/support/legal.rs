@@ -515,7 +515,7 @@ impl Run {
     fn given_up_twice(&mut self, range: u64, right: u64) {
         for begun in [self.entries + 1, self.entries + 3] {
             self.frozen(range, right, begun);
-            self.given_up(range, right, begun);
+            self.merge_given_up(range, right, begun);
         }
     }
 
@@ -546,7 +546,7 @@ impl Run {
     }
 
     /// `range` gives the attempt at `begun` up, and then `right` is let go.
-    fn given_up(&mut self, range: u64, right: u64, begun: u64) {
+    fn merge_given_up(&mut self, range: u64, right: u64, begun: u64) {
         let index = begun + 1;
         let aborted = TraceEvent::RangeMergeAborted {
             range,
