@@ -15,6 +15,7 @@
 
 mod support;
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,7 +34,7 @@ use ananke_raft::format::{Verdict, check_format, record_format};
 use ananke_raft::message::{Frame, Message, SIZE_LIMIT, SnapshotStatus};
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::snapshot::{
-    self, Assembler, Feed, Repair, Sender, adopt_staged, parse_version, take_version,
+    self, Assembler, Feed, Repair, Sender, adopt_staged, parse_version, staging_dir, take_version,
 };
 use ananke_raft::store::{KeyPrefix, RaftStore, mark_store_lost};
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
@@ -241,9 +242,8 @@ impl Receiver {
         self.assembler = Assembler::new(env.clone(), &self.dir, variants, prefix());
     }
 
-    /// Feeds it one chunk, as the `snapshot` task does; a stream that is whole and sound
-    /// is installed at once.
-    async fn take(&mut self, env: &SimEnv, chunk: Message) -> Fed {
+    /// What its assembler says to one chunk.
+    async fn on_chunk(&mut self, chunk: Message) -> io::Result<Feed> {
         let Message::InstallSnapshot {
             term,
             last_index,
@@ -258,8 +258,7 @@ impl Receiver {
         else {
             unreachable!("a sender's message is a chunk")
         };
-        let fed = self
-            .assembler
+        self.assembler
             .on_chunk(
                 ServerId(1),
                 term,
@@ -272,8 +271,23 @@ impl Receiver {
                 done,
                 data,
             )
-            .await;
-        match fed {
+            .await
+    }
+
+    /// The names in its staging directory. None where it has not made the directory.
+    async fn staged(&self, env: &SimEnv) -> Vec<PathBuf> {
+        let staging = staging_dir(&self.dir);
+        match env.fs().read_dir(&staging).await {
+            Ok(names) => names,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("{}: {error}", staging.display()),
+        }
+    }
+
+    /// Feeds it one chunk, as the `snapshot` task does; a stream that is whole and sound
+    /// is installed at once.
+    async fn take(&mut self, env: &SimEnv, chunk: Message) -> Fed {
+        match self.on_chunk(chunk).await {
             Ok(Feed::Ack { file, offset }) => Fed::Wants(file, offset),
             Ok(Feed::Staged(staged)) => {
                 let repair = Repair {
@@ -610,6 +624,88 @@ impl Leader {
         }
         End::Never
     }
+}
+
+/// What a receiver without a stream makes of one chunk of a stream.
+#[derive(Clone, Debug)]
+struct Opening {
+    /// Which chunk of the stream it is, from 0, and the byte of its file that it starts at.
+    at: usize,
+    offset: u64,
+    /// Whether the receiver asked for the whole stream and holds nothing of this one.
+    over: bool,
+    case: String,
+}
+
+/// Feeds each chunk of a stream, by itself, to a receiver that has no part of that stream: to
+/// one that never held any, and to one that holds a part of an older take's.
+fn every_opening(variants: Variants) -> Vec<Opening> {
+    let mut sim = Sim::new(SimConfig::new(381));
+    let node = sim.add_node();
+    on_node(&mut sim, node, move |env| async move {
+        let [older, dir] = takes_around_a_compaction(&env, Path::new("/leader"), 3).await;
+        let older = chunks(&env, &older, variants).await;
+        let mut openings = Vec::new();
+        for bytes in SIZES {
+            let all = chunks_of(&env, &dir, variants, bytes).await;
+            for (at, chunk) in all.iter().enumerate() {
+                for held in [0, 2] {
+                    let own = format!("/follower-{bytes}-{at}-{held}");
+                    let mut to = Receiver::new(&env, own, variants).await;
+                    for chunk in &older[..held] {
+                        to.on_chunk(chunk.clone()).await.unwrap();
+                    }
+                    assert_eq!(to.staged(&env).await.len(), held, "a file for each chunk");
+                    let Message::InstallSnapshot { file, offset, .. } = chunk else {
+                        unreachable!("a sender's message is a chunk")
+                    };
+                    let answer = to.on_chunk(chunk.clone()).await;
+                    let staged = to.staged(&env).await;
+                    let says = match &answer {
+                        Ok(Feed::Restart) => "asks for the whole stream".to_owned(),
+                        Ok(Feed::Ack { file, offset }) => format!("wants {file:?} from {offset}"),
+                        Ok(Feed::Staged(_)) => "has the whole stream".to_owned(),
+                        Err(error) => format!("refuses the stream: {error}"),
+                    };
+                    openings.push(Opening {
+                        at,
+                        offset: *offset,
+                        over: matches!(answer, Ok(Feed::Restart)) && staged.is_empty(),
+                        case: format!(
+                            "chunk {at} of {}, {bytes} bytes each, {file:?} from {offset}, to a \
+                             receiver with {held} files of an older take: it {says}, and has \
+                             staged {staged:?}",
+                            all.len()
+                        ),
+                    });
+                }
+            }
+        }
+        openings
+    })
+}
+
+/// A receiver without a stream begins one only with the stream's first chunk. At every other it
+/// asks for the whole stream and stages nothing. The receiver as built begins one with the first
+/// byte of any file, and so goes on without the files before it.
+///
+/// The two tests below ask for the end of a stream, and the order between two files brings that
+/// about by itself: a stream that began with a late file ends too, a pass later. So they do not
+/// see whether this rule stands, and this one asks for it alone.
+// D-254: a snapshot stream begins with its first file and goes on in one order.
+#[test]
+fn a_receiver_without_a_stream_begins_one_only_with_the_first_chunk() {
+    for opening in every_opening(Variants::correct()) {
+        assert_eq!(opening.over, opening.at != 0, "{}", opening.case);
+    }
+    let buggy = every_opening(Variant::StreamBeginsAnywhere.into());
+    for opening in &buggy {
+        assert_eq!(opening.over, opening.offset != 0, "{}", opening.case);
+    }
+    let begun = |opening: &&Opening| !opening.over && opening.at != 0;
+    let begun = buggy.iter().filter(begun).count();
+    println!("as built {begun} of {} begin a stream", buggy.len());
+    assert!(begun > 0, "as built only the first chunk begins a stream");
 }
 
 /// A leader has started its stream over, and one chunk from before that is still on its way.
