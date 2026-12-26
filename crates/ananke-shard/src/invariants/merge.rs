@@ -108,16 +108,16 @@ pub struct Merges {
     /// The attempts that a merge ended, each with its right range.
     merged: Map<Attempt, u64>,
     /// The freezes that the records of these merges name.
-    // D-255
+    // D-256
     named: Set<Freeze>,
     /// The freezes that an unfreeze ended.
     unfrozen: Set<Freeze>,
     /// The first of them, by its index, of each attempt and range.
-    // D-255
+    // D-256
     unfrozen_of: Map<(Attempt, u64), u64>,
     freezes: Map<Freeze, Frozen>,
     /// The freezes of each attempt.
-    // D-255
+    // D-256
     freezes_of: Set<(Attempt, Freeze)>,
     first: Option<String>,
     broken: Map<FreezeClause, String>,
@@ -1174,9 +1174,9 @@ mod tests {
         }
     }
 
-    /// How the fold found the ends of attempts and freezes before D-255: by a walk over all that
+    /// How the fold found the ends of attempts and freezes before D-256: by a walk over all that
     /// it had seen.
-    // D-255
+    // D-256
     #[derive(Default)]
     struct Walks {
         merged: BTreeMap<Attempt, (u64, BTreeSet<u64>)>,
@@ -1238,7 +1238,7 @@ mod tests {
         }
     }
 
-    // D-255
+    // D-256
     #[test]
     fn the_ends_are_those_that_a_walk_over_everything_finds() {
         let mut seen = BTreeSet::new();

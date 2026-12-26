@@ -1,4 +1,4 @@
-//! What check 8 says of a replica that a merge took, where a crash cut the record of it (D-255), on
+//! What check 8 says of a replica that a merge took, where a crash cut the record of it (D-256), on
 //! traces written by hand.
 //!
 //! Range 2 splits at `k`, index 5, and range 3 is its right half. Each is at generation 2 on nodes

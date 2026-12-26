@@ -29,7 +29,7 @@
 //!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110),
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168),
 //!   [`RangeVariant::MoveNeverRetried`] (the same, D-234),
-//!   [`RangeVariant::RebalancerIgnoresLeaders`] (the rebalancer, D-256),
+//!   [`RangeVariant::RebalancerIgnoresLeaders`] (the rebalancer, D-257),
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
 //!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166),
 //!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
@@ -463,7 +463,7 @@ pub enum RangeVariant {
     /// moves put them (SHARD.md §10): the policy with
     /// [`Settings::leaders`](crate::rebalance::Settings::leaders) off. It breaks SPEC §4's
     /// balance of the leader count, and the balance check of §8 catches it.
-    // D-256
+    // D-257
     RebalancerIgnoresLeaders,
     /// A node drops an answer that it has no route for, as before D-230, but for a placeholder's
     /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
@@ -617,7 +617,7 @@ impl RangeVariant {
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 23,
             // D-234
             RangeVariant::MoveNeverRetried => 1 << 36,
-            // D-256
+            // D-257
             RangeVariant::RebalancerIgnoresLeaders => 1 << 37,
             // D-249
             RangeVariant::ClientTakesAnyRefusal => 1 << 38,
@@ -870,7 +870,7 @@ mod tests {
         // and for how the node comes back, D-167's one for the deletion itself, D-181's one
         // for a split's batch, D-228's one for a split on a learner, D-229's one for a
         // deletion on an entry that has not committed, D-234's one for a move that came to
-        // nothing, and D-256's one for a rebalancer without leaders, all of them §10's; and
+        // nothing, and D-257's one for a rebalancer without leaders, all of them §10's; and
         // the two instruments PROPOSED D-108 moved here from the node's set, D-113's one for D-092's
         // refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED

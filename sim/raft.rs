@@ -6689,7 +6689,7 @@ impl Report {
     /// A replica that starts to owe one is measured from there. A removed replica owes
     /// none from its `RangeRemoved` until the node holds the range again. One that stands still at
     /// a merge owes none from its `RangeMergeStalled` until an install brings it to the merge's
-    /// index, or its node crashes (SHARD.md §6, D-255). A frozen range's owe theirs. A re-seeded
+    /// index, or its node crashes (SHARD.md §6, D-256). A frozen range's owe theirs. A re-seeded
     /// server is exempt: it never campaigns on that store, by design (RAFT.md §3,
     /// D-035). So is a placeholder, from its `RangeReplicaCreated` to its range's
     /// `RangeCreated` on that node: it has no core and runs no timer (SHARD.md §8,
@@ -7016,7 +7016,7 @@ impl Report {
         // that it stopped below. The install that brings a replica there ends the wait, and its
         // restatement starts the clock. A crash ends it too: the replica applies its log again,
         // up to the merge, and says so again. A second word of one wait begins nothing.
-        // D-255: the timer check skips a stalled replica.
+        // D-256: the timer check skips a stalled replica.
         let mut stalled: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         let mut terms: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         let mut clocks = TimerClocks::default();
@@ -7094,7 +7094,7 @@ impl Report {
                 }
                 _ => {}
             }
-            // D-255: the wait of a stalled replica.
+            // D-256: the wait of a stalled replica.
             let on = record.node.map(|node| u64::from(node.get()));
             match &record.event {
                 TraceEvent::RangeMergeStalled { range, index, .. } => {
@@ -7625,7 +7625,7 @@ pub struct TimerSkips {
     /// Replicas whose state their node deleted.
     pub removed: BTreeSet<(u64, u64)>,
     /// Replicas that stood still at a merge which their node could not apply.
-    // D-255
+    // D-256
     pub stalled: BTreeSet<(u64, u64)>,
 }
 
@@ -16914,13 +16914,13 @@ mod tests {
     }
 
     /// No replica owes an election.
-    // D-255
+    // D-256
     const NOBODY: [Instant; 0] = [];
 
     /// When the timer check began to measure each gap of server 1's replica of `OTHER`. The replica
     /// has a term at 0 and hears nobody, and each event of `then` comes to its node at its time in
     /// milliseconds. The node's other replica votes all the while. The trace ends at 1 500 ms.
-    // D-255
+    // D-256
     fn silent_since(then: &[(u64, TraceEvent)]) -> Vec<Instant> {
         let follows = |range| (0, term_of(1, range, 1, "follower"));
         let votes = (1..=15).map(|tenth| (tenth * 100, vote_in(1, SINGLE_GROUP)));
@@ -16941,7 +16941,7 @@ mod tests {
     /// merge's index or past it. From that restatement on it does (SHARD.md §6 and §8). A second
     /// word of the wait changes nothing. A crash ends it, and so does the replica's removal, for one
     /// that is made later. The wait is the left range's alone: the frozen one elects as ever.
-    // D-255: the timer check skips a stalled replica.
+    // D-256: the timer check skips a stalled replica.
     #[test]
     fn a_replica_stalled_at_a_merge_owes_no_election_until_a_snapshot_brings_it_there() {
         let stall = |at, range, right, index| {
@@ -17009,7 +17009,7 @@ mod tests {
 
     /// A crash can cut the record of the removal that a merge made. The next start states the range
     /// no more, so no replica of it owes an election from there. One that the start states does.
-    // D-255
+    // D-256
     #[test]
     fn a_replica_that_a_merge_took_owes_no_election_after_a_start_without_it() {
         let node = NodeId::new(1);

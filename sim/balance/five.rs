@@ -7,7 +7,7 @@
 //! The balance check of SHARD.md §8 does not fit so few ranges: no whole number is within 10 % of
 //! six fifths. The run asserts what the policy calls rest: no node leads two ranges more than
 //! another, and nothing more is decided.
-// D-256
+// D-257
 
 use std::collections::BTreeMap;
 use std::time::Duration;

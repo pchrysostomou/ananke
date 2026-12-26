@@ -20,7 +20,7 @@
 //! - a range whose new leader crashed is decided on again soon, after some others;
 //! - ranges 0 and 1 are never handed over, and a node that is away is neither taken from nor given
 //!   to once a round's wait has passed.
-// D-256
+// D-257
 
 pub mod five;
 

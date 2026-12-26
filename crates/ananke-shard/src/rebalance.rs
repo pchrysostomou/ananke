@@ -5,7 +5,7 @@
 //! view has one answer. [`View::of`] makes a view of meta's records and of what the nodes
 //! answer. The rebalancer's task on the node that leads range 0 asks for these every round, and
 //! asks the ranges' leaders for the hand-overs that the policy names. It begins no move yet: it
-//! gives the policy no move slot (D-256).
+//! gives the policy no move slot (D-257).
 //!
 //! A step counts what is under way as done. It fills the free move slots in this order: ranges
 //! with two quarantined replicas, ranges with one, nodes that are to go, and then replicas from
@@ -47,13 +47,13 @@ pub struct NodeView {
     /// it, and nothing is evened out with it. Only a node that is to go is still emptied while
     /// it is silent, since it may be down for good.
     // D-246
-    // D-256: the policy leaves a silent node alone.
+    // D-257: the policy leaves a silent node alone.
     pub silent: bool,
 }
 
 impl NodeView {
     /// Whether replicas and leaders may go to this node. Loads are evened out over these.
-    // D-256: nothing goes to a silent node.
+    // D-257: nothing goes to a silent node.
     const fn usable(self) -> bool {
         !self.draining && !self.reseeded && !self.silent
     }
@@ -804,7 +804,7 @@ mod tests {
 
     /// A node that gives no answer gets no leader and no replica, and nothing is evened out with
     /// it. A node that is to go is emptied although it is silent.
-    // D-256
+    // D-257
     #[test]
     fn a_silent_node_is_given_nothing_and_only_a_drain_takes_from_it() {
         // Every range is led by node 1: node 2 leads the fewest, then node 3.

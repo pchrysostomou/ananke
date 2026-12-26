@@ -1,7 +1,7 @@
 //! The rebalancer's task on three nodes and sixty ranges (`sim/balance.rs`; SHARD.md §7, Q29, Q31):
 //! the leaders spread out from one node, whatever happens to range 0's leader or to another node
 //! meanwhile, and then the cluster rests.
-// D-256
+// D-257
 
 use std::time::Duration;
 

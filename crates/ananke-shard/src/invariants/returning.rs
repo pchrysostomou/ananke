@@ -25,7 +25,7 @@
 //! 5. **The term and the vote go on.** A collection keeps the term its replica stated last, or a
 //!    later one, with the vote given in it. The first term of a later replica is not below the
 //!    kept one, and in the kept term it votes for nobody but the kept vote's server.
-//! 6. **A range that has ended does not come back** (D-255). A merge took it in. Whatever ended the
+//! 6. **A range that has ended does not come back** (D-256). A merge took it in. Whatever ended the
 //!    node's replica then, the merge itself, a snapshot that replaced it or a collection on the word
 //!    of the range that holds its keys now, the node raised its mark to *never* before (SHARD.md
 //!    §6). So clause 1 refuses every later replica and clause 3 asks each start for that mark. No
@@ -56,7 +56,7 @@
 //! right half have left the node.
 // D-211
 // D-216: how often clause 4 had something to judge.
-// D-255: clause 6.
+// D-256: clause 6.
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{RangeRemovedCause, RemovalKept, TraceEvent};
@@ -254,7 +254,7 @@ impl Returning {
 
     /// The node of `replica` says that it holds it, and not that it made it. That is a violation
     /// of clause 6 where the range has ended and the node had no replica of it left.
-    // D-255
+    // D-256
     fn stands(&mut self, replica: Replica) {
         let (node, range) = replica;
         let held = self.held.get(&node);
@@ -276,7 +276,7 @@ impl Returning {
             held.remove(&range);
         }
         if cause != RangeRemovedCause::Collected {
-            // D-255
+            // D-256
             self.left.insert(replica, NEVER);
             return;
         }
@@ -332,7 +332,7 @@ impl Returning {
     /// `node` closed a start with replicas of `ranges`, and says that it left those of
     /// `departed`: clauses 3 and 4, and clause 6 of a start.
     fn started(&mut self, node: u64, ranges: &[u64], departed: &[(u64, u64)]) {
-        // D-255
+        // D-256
         for &range in ranges {
             self.stands((node, range));
         }
@@ -359,7 +359,7 @@ impl Returning {
             self.starts += 1;
             self.replicas += held.len();
         }
-        // D-255: what the start holds, for the first replica that is gone and asks it.
+        // D-256: what the start holds, for the first replica that is gone and asks it.
         let mut standing: Option<Spans> = None;
         for (&range, gone) in held.iter().filter(|(range, _)| !ranges.contains(range)) {
             let generation = gone.generation;
@@ -371,7 +371,7 @@ impl Returning {
                      since"
                 ));
             }
-            // D-255
+            // D-256
             if let Some(&found) = found.filter(|found| **found < NEVER)
                 && gone.start < gone.end
                 && let Some((over, _)) = standing
@@ -452,7 +452,7 @@ impl Returning {
 }
 
 /// The spans of `ranges`, as `held` has them.
-// D-255
+// D-256
 fn spans_of(ranges: &[u64], held: &Map<u64, Held>) -> Spans {
     let mut spans = Spans::default();
     for range in ranges {
@@ -464,7 +464,7 @@ fn spans_of(ranges: &[u64], held: &Map<u64, Held>) -> Spans {
 }
 
 /// In words, since when a node is out of a range that it left at generation `left`.
-// D-255
+// D-256
 fn since(left: u64) -> String {
     if left == NEVER {
         "for good".to_owned()

@@ -1698,7 +1698,7 @@ pub enum TraceEvent {
     /// A node's rebalancer took or lost its office, which is the lead of range 0 (SHARD.md §7,
     /// Q29). The rebalancer traces it when it learns of it. So a node that has lost range 0 and
     /// has not heard of the later term yet has traced no end.
-    // D-256
+    // D-257
     RebalancerOffice {
         /// The term in which the node leads range 0, or led it.
         term: u64,
@@ -1707,7 +1707,7 @@ pub enum TraceEvent {
     },
     /// The rebalancer decided on a hand-over and asks the range's leader for it (SHARD.md §7,
     /// Q42). It says nothing of whether the leader hands over.
-    // D-256
+    // D-257
     LeaderTransferDecided {
         /// The range.
         range: u64,
@@ -2111,11 +2111,11 @@ pub enum RangeRemovedCause {
     Collected,
     /// The range was merged away, and a snapshot of the range that took it in, or of an heir of
     /// that one, has replaced the replica (SHARD.md §6, the two exceptions to the overlap rule).
-    // D-255: no node writes it before a server merges.
+    // D-256: no node writes it before a server merges.
     Replaced,
     /// The range was merged away, and the node has collected its replica on the word of the range
     /// that holds its first key now (SHARD.md §6, the second proof of D-208).
-    // D-255: no node writes it before a server merges.
+    // D-256: no node writes it before a server merges.
     Ended,
 }
 
@@ -2143,7 +2143,7 @@ pub struct RemovalKept {
     /// The generation of the descriptor in that answer. The node makes no replica of the range
     /// from a state below it. It is `u64::MAX`, which stands for *never*, where the range has
     /// ended. A generation grows by one at a time and does not come there.
-    // D-255: never.
+    // D-256: never.
     pub excluded_at: u64,
     /// The last term that the replica stood in. The next one starts in no lower term.
     pub term: u64,

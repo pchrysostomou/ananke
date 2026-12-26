@@ -466,7 +466,7 @@ impl Run {
 
     /// The records of a run in which the ranges go in pairs, and in each pair the left one begins
     /// two merges with the right one. The right one is frozen for each, and each is given up.
-    // D-255
+    // D-256
     pub fn attempts(mut self) -> Vec<(Option<u64>, TraceEvent)> {
         for &[range, right] in self.begun().as_chunks::<2>().0 {
             self.given_up_twice(range, right);
@@ -477,7 +477,7 @@ impl Run {
     /// The same run, but that the left range of each pair then begins again and takes the right
     /// one in, before the next pair begins. The entry that merges removes the right one's replica
     /// on each node. At the end node 3 starts again, with its marks of the ranges that are gone.
-    // D-255
+    // D-256
     pub fn merges(mut self) -> Vec<(Option<u64>, TraceEvent)> {
         let begun = self.entries + 5;
         let ranges = self.begun();

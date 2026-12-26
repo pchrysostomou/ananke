@@ -223,7 +223,7 @@ pub struct ServerConfig {
     /// The rebalancer (SHARD.md §7, Q29), which works on the node that leads range 0. `None` runs
     /// none: no task is started, nobody is asked and nothing is traced. Every node of a cluster
     /// that is to be rebalanced needs it, since any bootstrap node can come to lead range 0.
-    // D-256
+    // D-257
     pub rebalance: Option<RebalanceConfig>,
 }
 
@@ -1009,7 +1009,7 @@ pub struct ServerHost<E: Environment> {
     on_a_reseed: bool,
     /// Where the rebalancer's task reads the term in which this node leads range 0. `None` on a
     /// node without a rebalancer.
-    // D-256
+    // D-257
     office: Option<rebalance::Office>,
     /// Shared with the `apply` task and the `snapshot` task: a switched range's hold
     /// against its jobs is let go here, at `Switched` (PROPOSED D-133, D-220).
@@ -1780,7 +1780,7 @@ impl<E: Environment> Host for ServerHost<E> {
     type Local = Local;
 
     fn ticked(&self, cores: &Cores) {
-        // D-256: the rebalancer's office is the lead of range 0.
+        // D-257: the rebalancer's office is the lead of range 0.
         if let Some(office) = &self.office {
             let root = cores.core(ROOT_RANGE);
             let leads = root.filter(|core| core.role() == Role::Leader);
@@ -5028,7 +5028,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // Set while the `snapshot` task makes an install, which it answers nothing during.
     // PROPOSED(D-127)
     let installing = install::Installing::default();
-    // D-256: what the rebalancer's task shares with the host and with the `net` task.
+    // D-257: what the rebalancer's task shares with the host and with the `net` task.
     let office = rebalance.map(|_| rebalance::Office::default());
     let rebalance_answers = rebalance.map(|_| Queue::new());
     env.spawn("net", {
@@ -5078,7 +5078,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                         } else if let Some(answers) = &rebalance_answers
                             && answered.response.client == rebalance::rebalance_client(id)
                         {
-                            // D-256
+                            // D-257
                             answers.push(answered);
                         }
                     }
@@ -5688,7 +5688,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         }
     });
     // The rebalancer (SHARD.md §7, Q29), on a node that is configured with it.
-    // D-256
+    // D-257
     if let (Some(config), Some(office), Some(answers)) = (rebalance, office, &rebalance_answers) {
         let nonce = lock(&ids).run();
         let task =

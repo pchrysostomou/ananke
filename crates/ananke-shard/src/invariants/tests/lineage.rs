@@ -1,4 +1,4 @@
-//! What check 18 says of a range whose state changes, and of one that takes another in (D-255),
+//! What check 18 says of a range whose state changes, and of one that takes another in (D-256),
 //! on traces written by hand.
 //!
 //! Range 2 is `[a, z)`, or `[a, m)` where it takes range 3 in, which is `[m, z)`. A node can have

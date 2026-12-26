@@ -24,7 +24,7 @@
 //! counts for nothing.
 //!
 //! What the task remembers ends with the office.
-// D-256
+// D-257
 
 use std::collections::BTreeMap;
 use std::io;
@@ -531,7 +531,7 @@ mod tests {
     /// A hand-over that this task asked for is under way for its limit, then its range is left
     /// alone for [`PASSED_OVER`] rounds, and then the leader's word of that term counts for
     /// nothing. A later office of the range ends all of it.
-    // D-256
+    // D-257
     #[test]
     fn a_hand_over_that_comes_to_nothing_ends_after_its_limit() {
         let mut memory = Memory::default();
@@ -564,7 +564,7 @@ mod tests {
 
     /// The word of a hand-over that another rebalancer asked for is under way from the round in
     /// which this task first saw it, and has the same limit.
-    // D-256
+    // D-257
     #[test]
     fn a_word_that_this_task_did_not_ask_for_has_the_same_limit() {
         let mut memory = Memory::default();
@@ -581,7 +581,7 @@ mod tests {
 
     /// A range whose leader says that its voters are changing is left alone, whatever the task
     /// remembers of a hand-over of it: before the limit, at it and long after it.
-    // D-256
+    // D-257
     #[test]
     fn a_change_of_voters_stands_before_a_hand_over() {
         let mut memory = Memory::default();
@@ -603,7 +603,7 @@ mod tests {
     }
 
     /// The task's number is its node's alone, and none of the node's other tasks has it.
-    // D-256
+    // D-257
     #[test]
     fn the_rebalancer_asks_under_a_number_of_its_own() {
         for id in [ServerId(1), ServerId(5)] {

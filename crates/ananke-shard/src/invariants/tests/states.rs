@@ -1,4 +1,4 @@
-//! What checks 7 and 9 say of a range whose state changes while its generation stays (D-255), on
+//! What checks 7 and 9 say of a range whose state changes while its generation stays (D-256), on
 //! traces written by hand.
 //!
 //! Range 2 is `[a, k)` at generation 1 on nodes 1, 2 and 3. A begin and an abort, or a freeze and

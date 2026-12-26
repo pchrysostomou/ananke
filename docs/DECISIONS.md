@@ -48566,7 +48566,7 @@ counts as applied, or the records that the check reads. `ChangeWhileFrozen` brea
 
 ---
 
-## D-255 — The checks stay right where a merge ends a range and where a crash cut a change of its state (SHARD.md §8, checks 7, 8, 9, 12, 14, 18, 22, 23 and the timer check; Stage E; after D-208, D-211, D-224 and D-244; decided under the owner's delegation)
+## D-256 — The checks stay right where a merge ends a range and where a crash cut a change of its state (SHARD.md §8, checks 7, 8, 9, 12, 14, 18, 22, 23 and the timer check; Stage E; after D-208, D-211, D-224 and D-244; decided under the owner's delegation)
 
 **Words.** A merge takes a range L and the range R to its right into one. It *begins* in L's log, *freezes* R in R's
 log, and then either *merges* in L's log or is *given up*: an abort in L's log and an unfreeze in R's. A *descriptor*
@@ -48719,7 +48719,7 @@ No other older entry changes.
 
 ---
 
-## D-256 — The node that leads range 0 has the leaders spread out evenly over the nodes (SHARD.md §7, Q29, Q42; Stage E, R4; decided under the owner's delegation)
+## D-257 — The node that leads range 0 has the leaders spread out evenly over the nodes (SHARD.md §7, Q29, Q42; Stage E, R4; decided under the owner's delegation)
 
 **Question.** D-241 has a policy that says which leader goes where, and D-246 a question that each node answers from
 memory. Nothing uses them: a leader stays where a split, an election or an operator put it. Which node runs the
@@ -48854,4 +48854,4 @@ record for record (51967025226, 51967915103). A seed of Calm has 94 132 records 
 
 ---
 
-_Next entry: D-257. Add one before implementing anything not covered above._
+_Next entry: D-258. Add one before implementing anything not covered above._

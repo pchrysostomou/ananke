@@ -1308,7 +1308,7 @@ DECISIONS.md:1099-1104). The rebalancer's state is volatile; a new one starts by
 reading descriptors, and treats a move it did not start as in flight until it is done
 or until the move bound passes, when it traces the move abandoned (Q29).
 
-**A round (D-256).** A node runs the rebalancer's task only if it is configured with it.
+**A round (D-257).** A node runs the rebalancer's task only if it is configured with it.
 The host tells the task at every tick whether the node's replica of range 0 leads, and in
 which term. The task looks at that before each thing that it sends, so a node that was
 deposed asks for nothing more from the tick on in which it learns of it. Every 500 ms, a
@@ -1544,7 +1544,7 @@ New events:
 |---|---|---|
 | `RangeCreated` | a replica of a range is initialised: at bootstrap, at a split's apply, at an install on a node that held no initialised replica of the range | `range`, `cause`, `parent`, `start`, `end`, `generation`, `voters`, `floor_index`, `floor_term`, and `incarnation`, the replica's, drawn at this creation (Q26) |
 | `RangeDescriptor` | a replica's descriptor changes at an apply; an install onto an initialised replica changes it (with `applied` the snapshot's last index); or it is restated at its node's start | `range`, `index`, `applied`, `start`, `end`, `generation`, `voters`, `state` |
-| `RangesRestated` | a node has restated every replica it holds | `ranges`; `run`, the run nonce this start drew (§5; D-137); and `departed`, each range the node has a mark of, with the mark's generation, `u64::MAX` where the range has ended (§5, D-211, D-255) |
+| `RangesRestated` | a node has restated every replica it holds | `ranges`; `run`, the run nonce this start drew (§5; D-137); and `departed`, each range the node has a mark of, with the mark's generation, `u64::MAX` where the range has ended (§5, D-211, D-256) |
 | `RangeReplicaCreated` | a node made a placeholder for a range it does not hold (§5) | `range` |
 | `RangePromised` | what the node of a placeholder that may vote has promised: when the placeholder is made, and after each vote's write (§5) | `range`, `term`, `vote` |
 | `FrameUnrouted` | a node dropped a Raft message because it has no address of the server that it is for: once for each range, server and kind of message while the range's configuration stays the same (D-223) | `range`, `to`, and `answer`: whether it answers a message of that server |
@@ -1554,12 +1554,12 @@ New events:
 | `RangeMergeAborted` | a replica of L applied a `MergeAbort`, or a `Merge` whose shared checks failed, that moved L from `Merging` with `begun` to `Live`; never for one that applied as nothing | `range`, `right`, `begun`, `index` |
 | `RangeMergeStalled` | a replica of L stopped at `m − 1` on its own node's check (§6) | `range`, `right`, `index` |
 | `RangeUnfrozen` | a replica of R applied an `Unfreeze` that took effect | `range`, `from`, `begun`, `subsumed`, the index of the `Subsume` it ends, and `index` |
-| `RangeRemoved` | a replica's state was deleted: for a collection right after the `CurrentSwitched` that makes the deletion durable, and before the engine cleans up behind it (§7, step 5; D-167) | `range`, `generation`, `incarnation`, the replica's (Q26), `cause`: `merged`, `collected`, or, of a range that has ended, `replaced` by a snapshot of the range that took it in or of its heir, or `ended`, on D-208's second proof (§6, D-255), and for a collection and an end what the node keeps (D-211), at the generation `u64::MAX`, *never*, for a range that has ended: the `seq` of the answer it rests on, and its mark's generation, term and vote |
+| `RangeRemoved` | a replica's state was deleted: for a collection right after the `CurrentSwitched` that makes the deletion durable, and before the engine cleans up behind it (§7, step 5; D-167) | `range`, `generation`, `incarnation`, the replica's (Q26), `cause`: `merged`, `collected`, or, of a range that has ended, `replaced` by a snapshot of the range that took it in or of its heir, or `ended`, on D-208's second proof (§6, D-256), and for a collection and an end what the node keeps (D-211), at the generation `u64::MAX`, *never*, for a range that has ended: the `seq` of the answer it rests on, and its mark's generation, term and vote |
 | `RangeCollectionAnswered` | a leader answered a replica that asks whether X has dropped it (§7, step 5; D-166) | `range`, `asker`, `seq`, `index`, `applied`, `generation`, `voters`, and `lease`: whether a lease confirmed the answer and no round (D-211) |
 | `RangeCollectionRefused` | a leader refused such a question or took back one that waited at it, or a replica got one that does not carry its asker's client (§7, step 5; D-166). A replica that does not lead refuses it as any read, and traces nothing | `range`, `asker`, and `cause`: `named`, `in-change`, `voided` or `mismatch` |
 | `RangeDescriptorRead` | a leader answered a `DescribeRange` of an operator or a move's driver (Q31), which it refuses for no change | `range`, `index`, `lease`, `applied`, `generation`, `voters` |
-| `RebalancerOffice` | the rebalancer learned that its node leads range 0, or leads it no more (§7, Q29; D-256). A node that was deposed and has not heard of it has traced no end | `term`, range 0's, and `began` |
-| `LeaderTransferDecided` | the rebalancer decided on a leader transfer and is about to ask the range's leader for it (§7, Q42; D-256). It does not say that the leader hands over | `range`, `from`, `to`, and `term`, range 0's |
+| `RebalancerOffice` | the rebalancer learned that its node leads range 0, or leads it no more (§7, Q29; D-257). A node that was deposed and has not heard of it has traced no end | `term`, range 0's, and `began` |
+| `LeaderTransferDecided` | the rebalancer decided on a leader transfer and is about to ask the range's leader for it (§7, Q42; D-257). It does not say that the leader hands over | `range`, `from`, `to`, and `term`, range 0's |
 | `RangeCollectionHeld` | a node holds the core of its own replica, which it is about to delete on such an answer (§7, step 5; D-166) | `range` |
 | `RangeCollectionReleased` | the node let that hold go with nothing deleted, because something had changed since the answer or because the mark or the deletion failed (D-166). A deletion's `RangeRemoved` ends it otherwise, or the stop of the node: at a crash, or on an error, such as a deletion that quiesces the engine | `range` |
 | `RaftSnapshotHeld` | a node holds the core of its own replica for a live install of the range, traced in the step that takes the hold (§11, D-066; D-237) | `server`, `range` |
@@ -1638,7 +1638,7 @@ only when its consequence lands.
    whichever of the two is traced first. A begin, a freeze, an abort and an unfreeze
    change the state and keep the generation, and a crash can cut the record of one. So a
    statement that differs from the value in the state alone waits as long as an index is
-   left for the change (D-255): one after the value, at or below the statement, whose
+   left for the change (D-256): one after the value, at or below the statement, whose
    apply no replica has traced, and for a begin or a freeze the one that the state
    names. Where a replica has shown the value's state, the entry lies above the last
    index that shows it. It is judged again at each index that is traced for the first time
@@ -1660,7 +1660,7 @@ only when its consequence lands.
    `RaftRefused` on that node; a `RangesRestated` without it is a violation, unless it says
    that the node has left R since. Where a crash cut the `RangeRemoved` from the trace,
    only that says so (§7, step 5; D-167). Where a start says nothing of it, the spans that
-   it states can still show that a merge took R in (§6, D-255): they hold every key that the
+   it states can still show that a merge took R in (§6, D-256): they hold every key that the
    node's replica had, each at a generation above that replica's, and none of them has grown
    without a rise of its own generation. Behind an install that the crash cut as well, R's
    first key is enough, since the range that the install brought may end sooner. The node
@@ -1694,7 +1694,7 @@ only when its consequence lands.
    state, and one whose effect is `frozen` on a range that is not subsumed. A `RaftRead`
    whose key lies outside the span of the descriptor at its `applied`, or on a subsumed
    one, is a violation. Where the replica had stated a later generation of its range, or
-   another state at the same one (D-255), than any value traced at or below that index —
+   another state at the same one (D-256), than any value traced at or below that index —
    a restatement or an install, after a crash between a durable apply and its trace —
    what it did must agree with its own statement. It is then judged by check 7's map
    once a value of that generation and state, or a later one, is traced at or below the
@@ -1703,7 +1703,7 @@ only when its consequence lands.
    as it stands does. An install says no state, so what a replica does after one waits
    too where the state alone is wrong with it. If at the end the map lacks the state
    alone, and check 7 lets the statement wait, what the replica did stands by what it had
-   stated (D-255). Elsewhere the statement only defers the verdict and
+   stated (D-256). Elsewhere the statement only defers the verdict and
    is never the value, as in check 16 (D-224). Cheap, exact.
 10. **Owners' generations rise.** Fold the first `RaftApply` of each (range, index) with
     effect `applied` and a key, with the generation of its range's descriptor in force
@@ -1784,9 +1784,9 @@ only when its consequence lands.
     of X answered `n` so (D-166); check 18 ties those voters to the committed `C_new`. One
     with `cause: merged` is a violation unless `n`'s previous record is a `RangeMerged` with
     `right: X`, the fixed order above, and unless the merge took X as its freeze left it
-    (§6, D-255): at the generation of the freeze, by a replica that had applied it, and
+    (§6, D-256): at the generation of the freeze, by a replica that had applied it, and
     that `n` had said last to be frozen into that range, for that attempt, at that index.
-    Three more deletions rest on X having ended (§6, D-255): `cause: replaced`, by a
+    Three more deletions rest on X having ended (§6, D-256): `cause: replaced`, by a
     snapshot of the range that took X in, or of its heir; `cause: ended`, by D-208's
     second proof; and a start of `n` that does not state X and finds its mark at *never*,
     where a crash cut the record. Each is a violation unless somebody has shown another
@@ -1852,7 +1852,7 @@ only when its consequence lands.
     change that no apply has traced, or where no apply has traced the latest
     configuration below it. A merge waits as well until the map has R at the generation
     that its record names. And all of them wait for a change of the state, which keeps
-    the generation (D-255): where the replica had stated another state than the map has,
+    the generation (D-256): where the replica had stated another state than the map has,
     and where an install made it, whose record says no state, above a value that is not
     live, until every entry between the two has been traced. Only a live range takes a
     split or new voters, so above a live value these two are judged at once, and the
@@ -1933,7 +1933,7 @@ only when its consequence lands.
     stated last or a later one. And a term or a vote that goes back across a removal: the
     removal keeps less than its replica had stated, the next replica starts in a lower
     term than the kept one, or it votes for another server in the kept term. The sixth is
-    of a range that has ended (§6, D-255). A `RangeRemoved` of any other cause than
+    of a range that has ended (§6, D-256). A `RangeRemoved` of any other cause than
     `collected` leaves X at *never*, `u64::MAX`, which is above every generation: no
     `RangeCreated` brings it back on `n`, each later start names it so, and none holds X
     or states it. Where a crash cut that record, a start that holds X no more and holds
@@ -2093,7 +2093,7 @@ one that its configuration in force leaves out and that knows that entry to be c
 stalled at a merge (§6), from its `RangeMergeStalled` to the restatement of the install
 that brings its applied index to the merge's or past it, or to a crash of its node, after
 which it applies its log up to `m − 1` and stalls anew (a second record of one stall
-begins nothing, and the frozen right range gets no such skip; D-255); one whose node holds
+begins nothing, and the frozen right range gets no such skip; D-256); one whose node holds
 its core for a live install, from its `RaftSnapshotHeld` to its restatement at the switch
 or to its `RaftSnapshotReleased`, where a hold longer than ten maximum election timeouts
 is a gap itself, however it ends (D-091, D-134, D-237); one whose node holds its core to
@@ -2467,7 +2467,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   without payloads or polls, raises its record cap, and runs the balance check of §8,
   checks 7 to 25, linearizability and the re-add window assertion (D-208), but not the
   timer check (Q39). So far it has sixty ranges on three nodes, whose leaders alone are
-  spread out, and a small run on five (D-256).
+  spread out, and a small run on five (D-257).
 
 | Variant | The rule it breaks | What catches it | Needs |
 |---|---|---|---|
@@ -4057,7 +4057,7 @@ replica of range 0 leads, for as long as it leads; a new leader's rebalancer rea
 descriptors and treats moves it did not start as in flight until done or until the move
 bound passes (traced abandoned). What it remembers ends with the lead. A leader transfer that
 it did not ask for counts as under way for two minimum election timeouts after it first saw
-it, and its range is then left alone for five rounds (D-256). Reason: SPEC's
+it, and its range is then left alone for five rounds (D-257). Reason: SPEC's
 "leaseholder-elected node" names a lease
 the tree does not define, and two rebalancers at once cost liveness, not safety, since
 one change is in flight per group (D-029, DECISIONS.md:1099-1104).
