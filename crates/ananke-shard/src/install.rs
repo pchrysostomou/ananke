@@ -2338,19 +2338,9 @@ impl<E: Environment> Task<E> {
                 .await;
         }
         if admitted == Admission::Overlaps {
-            let _ = self.empty(&install.source).await;
-            self.plan.finish(range, from);
-            self.receiving.remove(&(range, from));
-            self.refuse(
-                range,
-                asker,
-                SnapshotStatus::Overlaps,
-                StartOver::Overlaps,
-                repair.term,
-                install.at.echoed(),
-            )
-            .await;
-            return self.release(range, installing);
+            return self
+                .overlaps(range, asker, &install, repair.term, installing)
+                .await;
         }
         // Admitted, so the descriptor names a span (`admission`): the snapshot's, which a
         // replica with no descriptor is made of, and what its switch replaces.
@@ -2427,6 +2417,32 @@ impl<E: Environment> Task<E> {
             drop(source);
             return self
                 .caught_up(range, asker, &install, repair.term, &store, installing)
+                .await;
+        }
+        // The first question was asked before the hold, and two awaits lie between. So it is asked
+        // again, now that nobody else changes the range: the node still has the replica that this
+        // install replaces, and still nothing beside it that the snapshot's span meets. Today
+        // neither can have changed. A collection is this task's own job, a merge that would take
+        // the range in waits for the core that this install holds, and what a split of the range
+        // changed is in a snapshot above it. An install made on an old answer would bring a range
+        // back beside the one that took it in, so the answer is not left to those three. Nothing
+        // awaits between here and the engine's numbering. The variant asks neither.
+        // D-NNN: a finished install asks again under its hold.
+        let still_here = lock(&self.stores)
+            .get(&range)
+            .is_some_and(|here| Arc::ptr_eq(here, &store));
+        let admitted = admission(
+            range,
+            Some(&streamed),
+            &lock(&self.descriptors),
+            None,
+            self.range_variants,
+        );
+        if !copied && !(still_here && admitted == Admission::Install) {
+            drop(inside);
+            drop(source);
+            return self
+                .overlaps(range, asker, &install, repair.term, installing)
                 .await;
         }
         let in_force = lock(&self.descriptors).get(&range).cloned();
@@ -2711,6 +2727,35 @@ impl<E: Environment> Task<E> {
         self.release(range, decided);
     }
 
+    /// A completed stream that must not be installed as the node stands: its span meets another
+    /// replica, or the replica that it was for has gone. Its files go, the sender streams again
+    /// from a fresh take after a minimum election timeout, and the range's hold, taken at
+    /// `decided`, ends without a switch.
+    // D-110
+    // D-NNN: also where the question is asked again.
+    async fn overlaps(
+        &mut self,
+        range: RangeId,
+        asker: Asker,
+        install: &Install,
+        term: Term,
+        decided: Decision,
+    ) {
+        let _ = self.empty(&install.source).await;
+        self.plan.finish(range, asker.id);
+        self.receiving.remove(&(range, asker.id));
+        self.refuse(
+            range,
+            asker,
+            SnapshotStatus::Overlaps,
+            StartOver::Overlaps,
+            term,
+            install.at.echoed(),
+        )
+        .await;
+        self.release(range, decided);
+    }
+
     /// Keeps the plan's hosting of `range` in step with what the range is on this node
     /// (SHARD.md §5, Q22): a placeholder is hosted at its Raft interval alone, since its
     /// span is the snapshot's and unknown until a stream of it completes; a range hosted
@@ -2866,7 +2911,11 @@ impl<E: Environment> Task<E> {
                 Some(&self.marks),
                 self.range_variants,
             );
-            if let Some(reason) = admitted.refused() {
+            // A range that has a store here is no placeholder, whatever the table says of it.
+            // D-NNN: a finished install asks again under its hold.
+            let made = lock(&self.stores).contains_key(&range);
+            let reason = admitted.refused();
+            if let Some(reason) = reason.or(made.then_some(StartOver::Overlaps)) {
                 drop(inside);
                 drop(source);
                 return self
@@ -5611,6 +5660,80 @@ pub(crate) mod tests {
             None,
             "under `SilentWhileInstalling` it is answered nothing, the node before D-127"
         );
+    }
+
+    /// The order of events that a merge could bring. An install of R has passed its questions, and
+    /// before it has R's hold, the range on the left takes R in. The install asks again under the
+    /// hold and is given up, so R does not come back beside the range that has its keys. Either of
+    /// the two questions is enough where the other sees nothing: R's replica is another one now, or
+    /// its neighbour has grown over the snapshot's span.
+    // D-NNN: a finished install asks again under its hold.
+    #[test]
+    fn an_install_whose_range_changed_before_its_switch_is_given_up() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Meanwhile {
+            Nothing,
+            TakenIn,
+            MadeAnew,
+            NeighbourGrew,
+        }
+        let ended = |meanwhile: Meanwhile| {
+            let (ended, _) = on_a_node(move |env| async move {
+                let own = described(R2, "k2", "k4", 1);
+                let held = [described(R9, "k0", "k2", 1), own.clone()];
+                let (mut task, store, local, follower) = task_on(&env, R2, &held).await;
+                let at = Identity {
+                    term: 2,
+                    last_index: 30,
+                    last_term: 2,
+                    take: TAKE,
+                };
+                let staged = completed(&mut task, R2, at);
+                checkpoint_of(&env, R2, 30, Some(&own), &staged).await;
+                let sibling = store.open_sibling(KeyPrefix::group(R2.get())).await;
+                let another = Arc::new(sibling.expect("it opens").0);
+                let (stores, descriptors) = (task.stores.clone(), task.descriptors.clone());
+                *lock(&task.at_the_switch) = Some(Box::pin(async move {
+                    let grown = described(R9, "k0", "k4", 2);
+                    match meanwhile {
+                        Meanwhile::Nothing => {}
+                        Meanwhile::TakenIn => {
+                            lock(&stores).remove(&R2);
+                            lock(&descriptors).remove(&R2);
+                            lock(&descriptors).insert(R9, grown);
+                        }
+                        Meanwhile::MadeAnew => {
+                            lock(&stores).insert(R2, another);
+                        }
+                        Meanwhile::NeighbourGrew => {
+                            lock(&descriptors).insert(R9, grown);
+                        }
+                    }
+                }));
+                task.finish(R2, FOLLOWER, r2_repair(), env.decision()).await;
+                assert!(!task.switching.holds(R2) || meanwhile == Meanwhile::Nothing);
+                let switched = match local.remove_first(|_| true) {
+                    Some(crate::server::Local::Snapshot(SnapAnswer::Switched { .. })) => true,
+                    Some(crate::server::Local::Snapshot(SnapAnswer::Abandoned { .. })) => false,
+                    _ => panic!("the install says how it ended"),
+                };
+                (switched, answered(&env, &follower).await)
+            });
+            ended
+        };
+        let installed = ended(Meanwhile::Nothing);
+        assert!(installed.0 && installed.1 != Some(SnapshotStatus::Overlaps));
+        for meanwhile in [
+            Meanwhile::TakenIn,
+            Meanwhile::MadeAnew,
+            Meanwhile::NeighbourGrew,
+        ] {
+            assert_eq!(
+                ended(meanwhile),
+                (false, Some(SnapshotStatus::Overlaps)),
+                "{meanwhile:?}: the install is given up, and its sender streams again"
+            );
+        }
     }
 
     /// #120's second silence: the task answers nothing while it makes an install, so it
