@@ -56,9 +56,11 @@
 //! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
 //! | `RaftSnapshotSlotPassed`                 | `log` `ananke.raft.snapshot-slot-passed`      |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
+//! | `RaftChangeGivenUp`                      | `log` `ananke.raft.change-given-up`           |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
+//! | `RangeMergeProposed`                     | `log` `ananke.range.merge-proposed`           |
 //! | `RangeRemoved` / `RangeMismatchSent` / `RangeIdsLeased`  | `log` `ananke.range.removed` / `.mismatch-sent` / `.ids-leased` |
 //! | `RangeUnheldAnswered`                    | `log` `ananke.range.unheld-answered`          |
 //! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
@@ -1549,6 +1551,20 @@ fn convert(
                 ("term", int(*term)),
             ])),
         ),
+        TraceEvent::RaftChangeGivenUp {
+            range,
+            voters,
+            silent,
+            term,
+        } => log(
+            "ananke.raft.change-given-up",
+            Some(Json::obj(vec![
+                ("range", int(*range)),
+                ("voters", ids(voters)),
+                ("silent", int(*silent)),
+                ("term", int(*term)),
+            ])),
+        ),
         TraceEvent::RangeCreated {
             range,
             cause,
@@ -1776,6 +1792,28 @@ fn convert(
                 ("range", int(*range)),
                 ("right", int(*right)),
                 ("index", int(*index)),
+            ])),
+        ),
+        TraceEvent::RangeMergeProposed {
+            server,
+            range,
+            right,
+            begun,
+            end,
+            index,
+            term,
+            own_term_applied,
+        } => log(
+            "ananke.range.merge-proposed",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("right", int(*right)),
+                ("begun", int(*begun)),
+                ("end", Json::str(end.as_str())),
+                ("index", int(*index)),
+                ("term", int(*term)),
+                ("ownTermApplied", Json::Bool(*own_term_applied)),
             ])),
         ),
         TraceEvent::RangeUnfrozen {
