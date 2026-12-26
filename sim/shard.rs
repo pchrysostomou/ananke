@@ -104,6 +104,7 @@ use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, user_key};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
+use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::store::KeyPrefix;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
@@ -971,8 +972,8 @@ pub struct Retried {
     /// When each retry came back refused `configuration-changing`: a change of the range's voters
     /// was under way at its leader. Such a refusal ends with the change, so the asker asked again
     /// after each one, inside the window that `NoRangeId` had opened. The last of them says how long
-    /// it asked ([`stops_asking`]), and none of them excuses anything: what a change of the voters
-    /// excuses is read off the trace ([`SplitFate::changing`]).
+    /// it asked ([`stops_asking`]). An asker without one is let go nothing, and how much one with
+    /// some is let go is read off the trace ([`SplitFate::changing`]).
     // D-237: a change of the voters ends by itself, as an empty block does.
     pub changing: Vec<Instant>,
 }
@@ -1008,10 +1009,11 @@ impl Retried {
     /// An answer alone was enough until #222: a retry refused for another reason, the split
     /// never applied, passed. A refusal while a change of the range's voters is under way is no
     /// answer in this sense since #365: the asker asks again after it. The time in which the trace
-    /// shows such a change under way ([`SplitFate::changing`]) is not counted against the bound,
-    /// for a leader has to refuse every split in it (Q23). It is let go for at most [`MOVE_BOUND`],
-    /// the time in which a move has to end. An asker with no answer is let go nothing: it asked for
-    /// a whole bound after the last such refusal, or past the end of all that could be let go.
+    /// shows such a change under way ([`SplitFate::changing`]) is not counted against the bound of
+    /// an asker that was refused so, for a leader has to refuse every split in it (Q23). It is let
+    /// go for at most [`MOVE_BOUND`], the time in which a move has to end. An asker with no answer is
+    /// let go nothing: it asked for a whole bound after the last such refusal, or past the end of
+    /// all that could be let go.
     // D-092: answer A; the asker retries.
     // D-113: read from the heal, §8.
     // PROPOSED(D-137): the retry takes effect, not only gets an answer.
@@ -1054,10 +1056,16 @@ impl Retried {
                 self.range, self.key, self.refused, self.ended
             ));
         }
-        // D-237: no split of the range can be taken while its voters change.
-        let counted = took.saturating_sub(fate.changing.min(MOVE_BOUND));
+        // D-237: no split of the range can be taken while its voters change. Nothing is let go to
+        // an asker that was never refused for that: such a change did not hold it up.
+        let let_go = if self.changing.is_empty() {
+            Duration::ZERO
+        } else {
+            fate.changing.min(MOVE_BOUND)
+        };
+        let counted = took.saturating_sub(let_go);
         (counted > bound).then(|| {
-            let changing = if fate.changing.is_zero() {
+            let changing = if let_go.is_zero() {
                 String::new()
             } else {
                 format!(", {counted:?} of it with no change of the range's voters let go")
@@ -4389,16 +4397,47 @@ impl Report {
             || ananke_shard::invariants::move_bound_counting_placeholders(self.records()).is_err())
     }
 
+    /// Check 13 of SHARD.md §8 over the whole run: a leader counts a new voter only once the
+    /// voter's store has its log. It goes by the answers that reached the leader's node
+    /// ([`crate::answers::judged`]). The watch over the run is given none, so it does not ask this.
+    /// Also how many new voters the check had to judge, and by how many answers.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, naming the seed.
+    // D-237: by the answers. D-239: of the voters that a move brings.
+    pub fn new_voters(&self) -> Result<IncomingJudged, String> {
+        let servers = usize::try_from(raft::SERVERS).expect("small");
+        let checker = Checker::for_membership(servers, RaftConfig::default().election_ticks.0);
+        let checker = crate::judging(checker, self.variants);
+        let checker = crate::answers::judged(checker, self.records());
+        match checker.verdict() {
+            Ok(()) => Ok(checker.incoming_judged()),
+            Err(violation) => Err(format!("seed {}: {violation}", self.seed)),
+        }
+    }
+
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
     /// meta convergence bound, D-092's retries, a reason for each move without an end and #45's
-    /// kinds, and last that no server voted after it lost its store
-    /// (`raft::Report::no_vote_after_a_loss`, D-212).
+    /// kinds, then that no server voted after it lost its store
+    /// (`raft::Report::no_vote_after_a_loss`, D-212), and last that every new voter had caught up
+    /// ([`Self::new_voters`]).
     ///
     /// # Errors
     ///
     /// The first violation, naming the seed.
     pub fn check(&self) -> Result<(), String> {
+        self.check_counting().map(|_| ())
+    }
+
+    /// [`Self::check`], and what its last check had to judge ([`Self::new_voters`]).
+    ///
+    /// # Errors
+    ///
+    /// The first violation, naming the seed.
+    // D-239
+    pub fn check_counting(&self) -> Result<IncomingJudged, String> {
         self.checked.check_by_final_range()?;
         self.shape()?;
         self.operators_worked()?;
@@ -4408,7 +4447,8 @@ impl Report {
             self.moves_without_an_end()?;
         }
         self.losses_are_named()?;
-        self.checked.no_vote_after_a_loss()
+        self.checked.no_vote_after_a_loss()?;
+        self.new_voters()
     }
 }
 
@@ -7145,30 +7185,50 @@ mod tests {
         }
     }
 
+    /// Whether an asker is late whose split took effect `took` past the heal, with a change of its
+    /// range's voters under way for `changing` of that. `refused_for_it` says whether one of its
+    /// retries was refused for that change.
+    // D-237
+    fn is_late(took: Duration, changing: Duration, refused_for_it: bool) -> bool {
+        let heal = at(HEAL);
+        let ended = heal + took;
+        let asker = Retried {
+            range: ASKED,
+            key: key(4),
+            refused: at(900),
+            ended,
+            answered: true,
+            refusal: None,
+            changing: refused_for_it.then_some(ended).into_iter().collect(),
+        };
+        let fate = SplitFate {
+            applied: Some(ended),
+            outside: None,
+            changing,
+        };
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        asker.took_no_effect(heal, bound, fate).is_some()
+    }
+
+    /// A change of the voters lets an asker go nothing that was refused `NoRangeId` alone, however
+    /// long it was under way: it is not what held the split up.
+    // D-237
+    #[test]
+    fn a_change_of_voters_lets_nothing_go_to_an_asker_it_did_not_refuse() {
+        let bound = election_max() * LIVENESS_TIMEOUTS;
+        let ms = Duration::from_millis;
+        for changing in [Duration::ZERO, ms(1), ms(700), MOVE_BOUND] {
+            assert!(!is_late(bound, changing, false), "{changing:?}");
+            assert!(is_late(bound + ms(1), changing, false), "{changing:?}");
+        }
+        assert!(!is_late(bound + ms(1), ms(1), true), "refused for it once");
+    }
+
     /// What a change of the voters lets go is its time in the trace and at most the bound on a move.
     // D-237
     #[test]
     fn a_change_of_voters_counts_for_at_most_the_bound_on_a_move() {
-        let heal = at(HEAL);
         let bound = election_max() * LIVENESS_TIMEOUTS;
-        let late = |took: Duration, changing: Duration| {
-            let ended = heal + took;
-            let asker = Retried {
-                range: ASKED,
-                key: key(4),
-                refused: at(900),
-                ended,
-                answered: true,
-                refusal: None,
-                changing: vec![ended],
-            };
-            let fate = SplitFate {
-                applied: Some(ended),
-                outside: None,
-                changing,
-            };
-            asker.took_no_effect(heal, bound, fate).is_some()
-        };
         let ms = Duration::from_millis;
         for (changing, let_go) in [
             (Duration::ZERO, Duration::ZERO),
@@ -7176,8 +7236,11 @@ mod tests {
             (MOVE_BOUND, MOVE_BOUND),
             (MOVE_BOUND + ms(500), MOVE_BOUND),
         ] {
-            assert!(!late(bound + let_go, changing), "{changing:?}");
-            assert!(late(bound + let_go + ms(1), changing), "{changing:?}");
+            assert!(!is_late(bound + let_go, changing, true), "{changing:?}");
+            assert!(
+                is_late(bound + let_go + ms(1), changing, true),
+                "{changing:?}"
+            );
         }
     }
 

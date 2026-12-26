@@ -652,7 +652,9 @@ impl Figures {
 
 #[cfg(test)]
 mod tests {
-    use ananke_env::RangeState;
+    use ananke_env::{MessageId, RangeState};
+    use ananke_raft::message::{Frame, Message};
+    use ananke_raft::node::SINGLE_GROUP;
 
     use super::*;
 
@@ -1054,5 +1056,171 @@ mod tests {
                 .collect();
             assert_eq!(named, vec![1, 2, 3], "node {id}");
         }
+    }
+
+    /// What a move does to range 2, at the least: node 4 gets a replica, takes the leader's one
+    /// entry, and is counted among the voters. The leader decides that at 1,000 ms, after a
+    /// catch-up round if `round` says so. With `answer`, a store of node 4 that came after the one
+    /// that took the entry answers the leader, and that reaches it at `answer` ms.
+    fn counted(round: bool, answer: Option<u64>) -> Vec<TraceRecord> {
+        let (server, range, term) = (1, SINGLE_GROUP, 1);
+        let made = |ms, node, range, cause, incarnation| {
+            let event = TraceEvent::RangeCreated {
+                range,
+                start: user_key(&key(0)),
+                end: user_key(&key(16)),
+                generation: 1,
+                voters: vec![1, 2, 3],
+                cause,
+                parent: None,
+                floor_index: 0,
+                floor_term: 0,
+                incarnation,
+            };
+            record(ms, node, event)
+        };
+        let took = |ms, node| {
+            let event = TraceEvent::RaftAppend {
+                server: node,
+                range,
+                index: 1,
+                entry_term: term,
+                hash: 7,
+            };
+            record(ms, node, event)
+        };
+        let mut records: Vec<TraceRecord> = (1..=3)
+            .map(|node| made(0, node, range, RangeCause::Bootstrap, 1))
+            .collect();
+        let leads = TraceEvent::RaftLeader {
+            server,
+            range,
+            term,
+            last_index: 0,
+        };
+        let began = TraceEvent::RebalanceMove {
+            range,
+            from: 3,
+            to: 4,
+            phase: RebalancePhase::Began,
+        };
+        let accepted = TraceEvent::RaftChangeAccepted {
+            range,
+            voters: vec![1, 2, 4],
+            applied: 0,
+            term,
+        };
+        records.extend([
+            record(1, 1, leads),
+            took(2, 1),
+            record(10, 1, TraceEvent::NodeAdded { node: 4 }),
+            record(20, 1, began),
+            record(21, 1, accepted),
+            made(40, 4, range, RangeCause::Snapshot, 7),
+            took(50, 4),
+        ]);
+        if let Some(ms) = answer {
+            records.push(made(ms - 2, 4, range, RangeCause::Snapshot, 8));
+            let message = Message::AppendEntriesResponse {
+                term,
+                success: false,
+                prev_index: 1,
+                match_index: 0,
+                hint: 1,
+                echo: 1,
+                local: 1,
+                incarnation: 8,
+                refused: false,
+                reseeded: false,
+            };
+            let from = ananke_raft::ServerId(4);
+            let payload = Frame { from, message }.encode();
+            let (id, len) = (MessageId::new(1), payload.len());
+            let (from, to) = (server_addr(4), server_addr(1));
+            let sent = TraceEvent::MessageSent {
+                id,
+                from,
+                to,
+                payload,
+            };
+            let dup = false;
+            let there = TraceEvent::MessageDelivered {
+                id,
+                from,
+                to,
+                len,
+                dup,
+            };
+            records.extend([record(ms - 1, 4, sent), record(ms, 1, there)]);
+        }
+        let caught_up = TraceEvent::RaftLearnerRound {
+            range,
+            learner: 4,
+            from_index: 0,
+            to_index: 1,
+            ticks: 1,
+            caught_up: true,
+        };
+        if round {
+            records.push(record(1000, 1, caught_up));
+        }
+        let joint = TraceEvent::RaftConfig {
+            server,
+            range,
+            index: 2,
+            old: vec![1, 2, 3],
+            new: vec![1, 2, 4],
+            joint: true,
+            learners: Vec::new(),
+        };
+        records.push(record(1000, 1, joint));
+        records
+    }
+
+    /// The verdict of the sweep asks check 13. A run passes as it is, and fails once no record says
+    /// that the node which came had caught up. No other check of the sweep reads those records.
+    // D-239
+    #[test]
+    fn a_new_voter_without_a_catch_up_round_fails_the_run() {
+        let mut report = crate::shard::run(0);
+        let judged = report
+            .check_counting()
+            .expect("the run is correct as it is");
+        assert!(judged.voters > 0 && judged.answers > 0, "{judged}");
+        let done = |record: &TraceRecord| {
+            let event = &record.event;
+            matches!(event, TraceEvent::RaftLearnerRound { caught_up, .. } if *caught_up)
+        };
+        report.checked.records.retain(|record| !done(record));
+        let hasty = report.check().expect_err("nobody has caught up");
+        let words = "without a completed catch-up round";
+        assert!(hasty.contains(words), "{hasty}");
+    }
+
+    /// The sweep's check 13 names a leader that counts a new voter without a round, or whose
+    /// caught-up store it knows to be gone. An answer that comes less than the margin before says
+    /// nothing (D-237), so the answers are read, and at the time at which they were delivered.
+    // D-239
+    #[test]
+    fn a_leader_that_counts_a_voter_whose_store_is_gone_is_named() {
+        let mut report = crate::shard::run(0);
+        let mut says = |round, answer| {
+            report.checked.records = counted(round, answer);
+            report.new_voters()
+        };
+        let judged = |answers| IncomingJudged {
+            voters: 1,
+            gone_on: 0,
+            answers,
+        };
+        assert_eq!(says(true, None), Ok(judged(0)));
+        assert_eq!(says(true, Some(801)), Ok(judged(0)), "too late to count");
+        let gone = says(true, Some(800)).expect_err("the store that took the log is gone");
+        assert!(gone.contains("round target 1 was gone"), "{gone}");
+        let hasty = says(false, None).expect_err("node 4 was given no round");
+        assert!(
+            hasty.contains("without a completed catch-up round"),
+            "{hasty}"
+        );
     }
 }
