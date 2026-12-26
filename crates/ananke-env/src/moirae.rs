@@ -54,6 +54,7 @@
 //! | `RaftSnapshotOverlapped` / `RaftSnapshotRestream` | `log` `ananke.raft.snapshot-overlapped` / `.snapshot-restream` |
 //! | `RaftSnapshotGaveUp`                     | `log` `ananke.raft.snapshot-gave-up`          |
 //! | `RaftMatchStarted` / `RaftLearnerRound` / `RaftChangeAccepted` | `log` `ananke.raft.match-started` / `.learner-round` / `.change-accepted` |
+//! | `RaftChangeGivenUp`                      | `log` `ananke.raft.change-given-up`           |
 //! | `RangeCreated` / `RangeDescriptor` / `RangesRestated` / `RangeReplicaCreated` | `log` `ananke.range.created` / `.descriptor` / `.restated` / `.replica-created` |
 //! | `RangeSplit` / `RangeSubsumed` / `RangeMerged`           | `log` `ananke.range.split` / `.subsumed` / `.merged` |
 //! | `RangeMergeAborted` / `RangeMergeStalled` / `RangeUnfrozen` | `log` `ananke.range.merge-aborted` / `.merge-stalled` / `.unfrozen` |
@@ -62,6 +63,7 @@
 //! | `RangeDescriptorRead` / `RangeCollectionAnswered` / `RangeCollectionRefused` | `log` `ananke.range.descriptor-read` / `.collection-answered` / `.collection-refused` |
 //! | `RangeCollectionHeld` / `RangeCollectionReleased` | `log` `ananke.range.collection-held` / `.collection-released` |
 //! | `PlaceholderRefusalReturned`             | `log` `ananke.range.refusal-returned`         |
+//! | `AnswerReturned`                         | `log` `ananke.range.answer-returned`          |
 //! | `FrameUnrouted`                          | `log` `ananke.range.frame-unrouted`           |
 //! | `MetaApplied` / `RebalanceMove`          | `log` `ananke.meta.applied` / `ananke.rebalance.move` |
 //! | `NodeAdded` / `NodeRemoved`              | `log` `ananke.node.added` / `.removed`        |
@@ -1519,6 +1521,20 @@ fn convert(
                 ("term", int(*term)),
             ])),
         ),
+        TraceEvent::RaftChangeGivenUp {
+            range,
+            voters,
+            silent,
+            term,
+        } => log(
+            "ananke.raft.change-given-up",
+            Some(Json::obj(vec![
+                ("range", int(*range)),
+                ("voters", ids(voters)),
+                ("silent", int(*silent)),
+                ("term", int(*term)),
+            ])),
+        ),
         TraceEvent::RangeCreated {
             range,
             cause,
@@ -1613,6 +1629,21 @@ fn convert(
                 ("range", int(*range)),
                 ("term", int(*term)),
                 ("prev_index", int(*prev_index)),
+            ])),
+        ),
+        // D-230
+        TraceEvent::AnswerReturned {
+            server,
+            range,
+            to,
+            kind,
+        } => log(
+            "ananke.range.answer-returned",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+                ("kind", Json::str(kind)),
             ])),
         ),
         // D-223
