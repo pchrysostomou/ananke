@@ -240,6 +240,39 @@ pub fn attempt(seed: u64, shape: Shape) -> Attempt {
     }
 }
 
+/// The range to the right of [`RIGHT`].
+pub const NEXT: u64 = RIGHT + 1;
+
+/// **Two neighbours at once.** An operator asks [`LEFT`] to take [`RIGHT`] in, and [`RIGHT`] to take in
+/// [`NEXT`], and asks both again every 100 ms until one of them has begun. The run then goes on for four
+/// seconds: a request lives for one, and an attempt waits for one more until it is given up.
+#[must_use]
+pub fn neighbours(seed: u64) -> Report {
+    let mut pair = Pair::merging(seed);
+    pair.run_for(Duration::from_millis(300));
+    let from = pair.cluster.sim.trace_len();
+    let limit = pair.cluster.sim.now() + STUCK;
+    loop {
+        pair.send(LEFT, Command::RequestMerge { right: RIGHT });
+        pair.send(RIGHT, Command::RequestMerge { right: NEXT });
+        let begun = watch(&mut pair.cluster.sim, from, AGAIN, SLICE, |record| {
+            let state = match &record.event {
+                TraceEvent::RangeDescriptor { state, .. } => state,
+                _ => return None,
+            };
+            matches!(state, RangeState::Merging { .. }).then_some(())
+        });
+        if begun.is_some() {
+            break;
+        }
+        if pair.cluster.sim.now() >= limit {
+            pair.give_up("no attempt began");
+        }
+    }
+    pair.run_for(Duration::from_secs(4));
+    pair.end()
+}
+
 impl Pair {
     /// Brings `entry` to the leader of `range`, again after every [`AGAIN`] until `shown` finds its
     /// effect on a node.

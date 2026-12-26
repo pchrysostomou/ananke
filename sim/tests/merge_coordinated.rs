@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use ananke_env::{Instant, RangeState, TraceEvent};
 use ananke_sim::merge::coordinated::At::{Begun, Frozen, GivenUp};
-use ananke_sim::merge::coordinated::{Attempt, Shape, attempt};
-use ananke_sim::merge::{Freer, LEFT, RIGHT};
+use ananke_sim::merge::coordinated::{Attempt, NEXT, Shape, attempt, neighbours};
+use ananke_sim::merge::{Freer, LEFT, RIGHT, Report};
 use ananke_sim::{seeds, sweep};
 
 /// The longest that it may take from the begin of an attempt, or of a freeze that came after it, until
@@ -246,4 +246,113 @@ fn a_late_copy_of_the_subsume_freezes_the_right_range_until_its_leader_asks() {
 #[test]
 fn the_leader_of_a_frozen_range_asks_the_left_range_where_its_node_has_no_record() {
     holds(Shape::LateSubsumeAfterStart, 1);
+}
+
+/// What a run of two neighbours showed.
+struct Both {
+    /// How many attempts the left range began, and how many the right one.
+    began: [usize; 2],
+    /// Whether an attempt of the one was open while one of the other was.
+    together: bool,
+    /// For each attempt of the left range, how long it took from its begin until both served again.
+    closed: Vec<Option<Duration>>,
+}
+
+/// Every check of the run; that each attempt of either range was given up and each freeze ended; that
+/// no node had the right range frozen while it took its own neighbour in, nor the other way round; and that
+/// every range is live on every node at the end.
+fn read_both(run: &Report) -> Result<Both, String> {
+    run.check()?;
+    let failed = |what: String| Err(format!("seed {}: {what}", run.seed));
+    let mut open: BTreeMap<(u64, u64), (Instant, Option<Instant>)> = BTreeMap::new();
+    let mut last = BTreeMap::new();
+    for record in &run.records {
+        match &record.event {
+            TraceEvent::RangeDescriptor { range, state, .. } => {
+                let before = last.insert((record.node, *range), state.clone());
+                match (before, state) {
+                    (Some(RangeState::Merging { .. }), RangeState::Subsumed { .. })
+                    | (Some(RangeState::Subsumed { .. }), RangeState::Merging { .. }) => {
+                        return failed(format!("range {range} merges on both sides: {record:?}"));
+                    }
+                    (_, RangeState::Merging { begun, .. }) => {
+                        open.entry((*range, *begun)).or_insert((record.at, None));
+                    }
+                    _ => {}
+                }
+            }
+            TraceEvent::RangeMergeAborted { range, begun, .. } => {
+                if let Some((_, end)) = open.get_mut(&(*range, *begun)) {
+                    end.get_or_insert(record.at);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(other) = last.iter().find(|(_, state)| **state != RangeState::Live) {
+        return failed(format!("not live at the end: {other:?}"));
+    }
+    let merges = run.merges();
+    if let Some(freeze) = merges.freezes().find(|freeze| freeze.ended.is_none()) {
+        return failed(format!("a freeze that did not end: {freeze:?}"));
+    }
+    let mut spans = [Vec::new(), Vec::new()];
+    for ((range, begun), (since, end)) in open {
+        let Some(end) = end else {
+            return failed(format!("range {range} did not give up its attempt {begun}"));
+        };
+        spans[usize::from(range == RIGHT)].push((begun, since, end));
+    }
+    let [left, right] = &spans;
+    let together = left
+        .iter()
+        .any(|(_, since, end)| right.iter().any(|(_, from, to)| since < to && from < end));
+    let closed = left.iter().map(|(begun, since, end)| {
+        let own = merges.freezes().filter(|freeze| {
+            (freeze.range, freeze.begun) == (RIGHT, *begun) && freeze.since < *end
+        });
+        let end = own
+            .filter_map(|freeze| freeze.ended)
+            .fold(*end, |last, thawed| last.max(thawed));
+        let [left, right] = [LEFT, RIGHT].map(|range| run.serves_after(range, end));
+        Some(end.duration_since(*since) + left?.max(right?))
+    });
+    Ok(Both {
+        began: [left.len(), right.len()],
+        together,
+        closed: closed.collect(),
+    })
+}
+
+/// **Two neighbours at once**: the left range is asked to take the right one in, and the right one to take
+/// in its own neighbour. A range does one of the two at a time, so one attempt is refused, or it waits in vain
+/// and is given up. No wait hangs on another one's: each ends by itself, and every range serves again.
+#[test]
+fn a_range_that_merges_to_its_right_is_not_taken_in_from_its_left() {
+    let seeds = seeds();
+    let shown = sweep(seeds, |seed| read_both(&neighbours(seed)));
+    let (held, failed): (Vec<_>, Vec<_>) = shown.into_iter().partition(Result::is_ok);
+    let failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
+    let held: Vec<Both> = held.into_iter().filter_map(Result::ok).collect();
+    let count = |which: fn(&Both) -> bool| held.iter().filter(|both| which(both)).count();
+    let of_both = count(|both| both.began.iter().all(|began| *began > 0));
+    let together = count(|both| both.together);
+    let closed: Vec<_> = held.iter().flat_map(|both| both.closed.clone()).collect();
+    println!(
+        "{LEFT}, {RIGHT} and {NEXT}: {seeds} seeds, {} failed; only the left one began in {}, only the right one in \
+         {}, both in {of_both}, at the same time in {together}; at most {:?} attempts; until both served {:?}",
+        failed.len(),
+        count(|both| both.began[1] == 0),
+        count(|both| both.began[0] == 0),
+        held.iter().map(|both| both.began).max(),
+        span(closed.iter().copied().flatten().collect()),
+    );
+    assert!(failed.is_empty(), "two neighbours:\n{}", failed.join("\n"));
+    assert!(together > 0, "no two attempts were open at the same time");
+    assert!(!closed.contains(&None), "a range never served again");
+    let longest = closed.iter().flatten().max();
+    assert!(
+        longest <= Some(&SERVES),
+        "both ranges served again only after {longest:?}, and not within {SERVES:?}"
+    );
 }
