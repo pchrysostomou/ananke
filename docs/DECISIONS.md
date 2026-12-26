@@ -37439,6 +37439,9 @@ Replay with `cargo test --profile sweep -p ananke-sim --test collection --test r
 `cargo test -p ananke-shard --lib -- collection::tests install::tests server::tests invariants::tests` and
 `cargo test -p ananke-raft --test paper --test membership`.
 
+**Amended by D-254:** a replica that stands in the way of a new one is asked about after one timeout, and not
+after ten.
+
 ---
 
 ## D-167 — A removal is traced at the switch that makes it durable, and a node crashes at its collection (SHARD.md §5, §7, §8, §10; #313; amends D-141, D-166 and D-214; decided under the owner's delegation)
@@ -48559,4 +48562,150 @@ counts as applied, or the records that the check reads. `ChangeWhileFrozen` brea
 
 ---
 
-_Next entry: D-254. Add one before implementing anything not covered above._
+## D-254 — A node asks at once about an old replica that stands in the way of a new one (SHARD.md §5, §7, §8, Q27; amends D-166; decided under the owner's delegation)
+
+**Question.** A range X is moved off a node. The node keeps its replica of X until X's leader has confirmed that the
+node is out (D-166), and until then it makes no other replica over those keys (SHARD.md §5, the overlap rule). It asks
+only after ten longest election timeouts (2 s) without a word of a leader, and it sends each question once. If the
+question or its answer is lost on the network, it waits another ten. Meanwhile the range R that has those keys today is
+refused on that node again and again. If R needs the node for a majority, R commits nothing. How long may that last?
+
+**What was found.** Seed 612 of the sharded sweep. Range 27 was on node 1 alone. Node 2 had lost its store, and node 3
+was to get range 27 by a snapshot. But node 3 still held an old replica of range 36, which had been moved off it before
+it had applied the split that made range 27. So it refused every snapshot of range 27. It had heard range 36's leader
+last at 6.015 s, and it asked at 8.160 s, by a read of the meta range. Node 1 answered at 8.184 s, and the network lost
+that one packet, as it loses one in twenty. The next question was due at about 10.3 s. For 2.2 s after the last fault
+range 27 committed nothing, and the sweep's bound on a write (2 s) named it
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51976969125)). That is
+[#415](https://github.com/pchrysostomou/ananke/issues/415).
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+
+1. **A refusal asks.** A node refuses to make a new replica because one of its own lies over that span. Then it asks
+   about that one at its next tick, if for one longest election timeout (200 ms) it has neither heard a leader of its
+   range nor asked about it.
+2. **The wait doubles.** While the old replica stays in the way and no leader is heard, the next question comes two
+   timeouts after the last one, then four, then eight, and at the latest the ten that it always was. A leader's word
+   starts this over. A new question makes the answer to the last one worthless. With one timeout between them, a node
+   whose answers take longer than that would ask for ever and never delete, where before it did.
+3. **Nothing else changes.** It is the same question on the same way, with the same proof, the same hold of the old
+   replica's core and the same look at the silence before the deletion (D-166, D-211). Nobody asks about a system
+   range. A replica in nobody's way still waits ten timeouts: D-234 measured how long that takes, and left it so.
+4. **Only a new replica asks.** Where the node holds R already and refuses a snapshot for it, what lies in the way is
+   as a rule the replica that belongs there: the right half of a split, beside its parent's snapshot from before that
+   split. A newer snapshot of the parent ends that by itself.
+
+The code is `QuietRanges::in_the_way` (crates/ananke-shard/src/collection.rs) and `ask_about` (install.rs). The overlap
+rule and the question take the ranges in the way from one function, so they cannot name different ones.
+
+### Why a short silence is enough
+
+D-166 rests on the silence *from the question to the deletion*. It never uses how long the node had heard nothing
+before it asked. Its argument was gone through again with that in mind:
+
+- **A later leader** was elected after the question had reached the leader that answers. So whatever it sends reaches
+  the node after the question, and a node that has heard a leader since it asked deletes nothing.
+- **A change that takes the node back in** is a reason to refuse the question, or takes it back. One that is asked for
+  after the answer finds no replica there, or its first message ends the silence.
+- **The replica's vote and term** go into the node's mark of the range, which is written while the core is held
+  (D-211). A node that has left a range gives no vote for it from a placeholder either (D-251).
+- **A node that has just started** counts the silence from its first tick. What it heard before the crash came before
+  that, and so before the question.
+- **Pieces of a snapshot that came before the question** can still wait in the node's queue. Whoever sent them led
+  before the question. If that leader is out of office, it commits nothing any more with the node's answer. If it is
+  the one that answers, its configuration does not name the node, so the node's answer counts for nothing.
+
+**What has less room is Q26's window.** A node that left a range can be given it back. A late success of the deleted
+replica would then be taken for the new one's. For that a message had to be more than ten timeouts old. Now one
+timeout and the way of a question are enough. By reading, no commit is lost by it. Such a success counts only in the
+same leader's term. The entry that it names lies below the change that takes the node back, and each entry there needs
+a majority of the old voters too, of which the node was none. The sweep asserts on every seed that no replica that was
+deleted is counted, and none was on 1,000 seeds with
+the harder moves drawn and 1,000 with the plain one ([run](https://github.com/pchrysostomou/ananke/actions/runs/51979731579)).
+
+### What was measured
+
+**The sweeps**, 1,000 seeds each: (a) the sharded sweep with its harder moves drawn, (b) the same with the plain move
+alone, (c) the sweep of whole nodes. Before the change ([run](https://github.com/pchrysostomou/ananke/actions/runs/51978095788))
+and with it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51979731579)). They
+print a red seed and do not fail for it, so both pages are green.
+
+| | (a) before | (a) with it | (b) before | (b) with it | (c) before and with it |
+|---|---|---|---|---|---|
+| Red seeds | 0 | 0 | 1, seed 612 | 0 | 0 |
+| Questions of a node | 2,038 | 2,063 | 1,545 | 1,602 | 1,250 |
+| Questions that a leader refused, since the asker is still named or in a change | 0 | 11 | 2 | 12 | 52 |
+| Replicas deleted | 719 | 713 | 563 | 560 | 0 |
+| Snapshots refused for a replica over their span | 501 | 503 | 538 | 519 | 6 |
+
+A node asks a little more often, and sometimes while its range still names it. The leader refuses that question, and
+nothing is deleted. The longest time from the last heal to a range's first commit is the same as before in each class of
+ranges. Range 27 of seed 612 was the only one in (a) and (b) that had a leader and never committed after the heal. With
+the change there is none. In (c) there is one, before and with it.
+
+**The directed run**, 1,000 seeds in each arm ([run](https://github.com/pchrysostomou/ananke/actions/runs/51986233471)).
+Node n holds an old replica of X over the span of R, and R's leader streams R to it. The times are in milliseconds from
+the first refusal to R's replica on n. The last column is the longest time from a question to its proof.
+
+| What happens | The node | Seeds with a refusal | Least | Middle | Longest | Bound | Past it | Proof |
+|---|---|---|---|---|---|---|---|---|
+| nothing lost | as decided | 930 | 239 | 275 | 546 | 1 s | 0 | 61 |
+| nothing lost | waits, as before | 930 | 239 | 1,018 | 2,168 | 1 s | 504 | 60 |
+| the first answer lost | as decided | 1,000 | 472 | 751 | 1,052 | 2 s | 0 | 52 |
+| the first answer lost | waits, as before | 1,000 | 1,977 | 2,978 | 4,178 | 2 s | 992 | 50 |
+| R needs the node | as decided | 950 | 240 | 410 | 879 | 1.3 s | 0 | 67 |
+| R needs the node | waits, as before | 950 | 257 | 1,217 | 2,327 | 1.3 s | 402 | 64 |
+| R needs the node, the first answer lost | as decided | 1,000 | 503 | 898 | 1,646 | 2.5 s | 0 | 69 |
+| R needs the node, the first answer lost | waits, as before | 1,000 | 1,977 | 3,158 | 4,338 | 2.5 s | 796 | 56 |
+
+On the other seeds the usual question fell due just after the heal, before R's first snapshot came, and nothing was
+refused.
+
+**Why the bounds are longer where R needs the node** ([run](https://github.com/pchrysostomou/ananke/actions/runs/51985488365)). R's leader hears no
+majority there while the node refuses R's snapshot. It gives up its office, and the next leader begins the snapshot anew
+([#410](https://github.com/pchrysostomou/ananke/issues/410)). Between the first refusal and its replica on the node R had
+up to two elections, and up to four where an answer was lost. Where it has its majority without the node, it had none on
+any seed. On seed 300, the slowest, the node refused four leaders of R, 161, 580, 983 and 1,308 ms after the heal, and took
+the snapshot of the fifth at 1,808 ms. Its usual question had gone out 23 ms before the heal and was lost with the cut, so
+the first refusal asked nobody (point 1). The second one's question lost its answer, and the fourth one asked again. Each
+bound is about half as long again as the longest time of its arm. No question on these 4,000 seeds came later than points 1
+and 2 say. The test also asks that the node that waits misses its bound on one seed in four, and on one in two where an
+answer is lost.
+
+### What holds it
+
+| What | Test |
+|---|---|
+| One timeout after a word or a question, to the nanosecond; ten for a replica in nobody's way; no question about the meta range | `a_replica_in_the_way_is_asked_about_after_one_timeout_without_a_word_or_a_question` |
+| The waits of 1, 2, 4, 8, 10 and 10 timeouts, and a word that starts them over | `each_question_about_a_replica_that_stays_in_the_way_waits_twice_as_long` |
+| Answers that take 300 ms, 600 ms, 1.2 s and 1.9 s: the first question that has the time gets its proof | `a_slow_answer_about_a_replica_in_the_way_still_counts` |
+| A replica that leads is asked about by nobody | `a_leader_in_the_way_is_never_asked_about` |
+| Both places at which the overlap rule is asked; the range itself, a system range and the variant ask nobody | `a_refused_new_replica_has_its_node_ask_about_the_old_one_in_its_way_at_the_next_tick` |
+| A refused snapshot for a replica that the node holds asks nobody | `an_install_onto_a_held_replica_is_refused_...` |
+| An old replica in the way of a new one, with and without a lost answer, and where R commits nothing without the node: R's replica is there within 1 s of the first refusal, within 2 s where the answer is lost, and within 1.3 s and 2.5 s where R needs the node. The node that waits misses each of them on many seeds | `an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once` |
+| Seed 612. As it was found, one question without an answer and no commit of range 27. As things stand, a refusal, a question, its proof, the deletion, the new replica and a commit, in this order | `an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep` |
+
+`RangeVariant::ReplicaInTheWayWaits` is the node as it was before, outside §10's count. A run as it was found has it on.
+
+Four broken versions ran on the crate's own tests ([run](https://github.com/pchrysostomou/ananke/actions/runs/51980200838)):
+one asks at every refusal, however lately it heard a leader or asked, one waits ten timeouts, one does not double the
+wait, and one deletes without a look at the silence. The third is red in three tests and each other one in four. The
+page is red for the last one alone, whose case had named another test than the four that fail. On the directed run
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51984383575)) only the one that waits ten is red.
+No leader of X is heard there, so the first and the last change nothing, and a wait that does not double asks sooner.
+
+### Not covered
+
+- **A lost question about a replica in nobody's way** still costs ten timeouts more. No range waits for it there.
+- **An answer that takes longer than ten timeouts** proves nothing, as before.
+- A snapshot that is refused for a replica that the node holds asks nobody (point 4). If what lies in the way there is
+  a replica that the node has left, it goes after ten timeouts. The refusals in the
+  table above hold both kinds, and nothing tells them apart.
+
+**SHARD.md.** §5 says at the overlap rule that a refusal asks. §7, step 5, has the two waits, and no longer calls the
+ten timeouts unmeasured. Q27 and the note on its trigger say the same. §10 names the variant.
+
+---
+
+_Next entry: D-255. Add one before implementing anything not covered above._
