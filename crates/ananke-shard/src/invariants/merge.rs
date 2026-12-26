@@ -1167,6 +1167,7 @@ mod tests {
                     let early = self.fault == 1 && self.logs[&into].iter().any(|e| matches!(e, E::Abort(_, h) if *h == begun));
                     if recorded || early { self.append(r, E::Unfreeze(into, begun, index)); }
                 }
+                _ => {}
             }
         }
         fn run(mut self) -> Self {
