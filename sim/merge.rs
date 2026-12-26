@@ -7,6 +7,7 @@
 //! only once the trace shows that the one before took effect on every replica. The network loses,
 //! repeats and delays messages, so the driver proposes an entry again until then. It also sends
 //! entries again that have taken effect, and asks for changes of voters that a merge forbids.
+//! In [`crash`] a node crashes at one of the entries.
 // D-NNN
 
 use std::time::Duration;
@@ -29,6 +30,8 @@ use crate::raft::{
 use crate::ranges::fixture::{self, Cluster};
 use crate::ranges::{FIRST_RANGE, NODES};
 use crate::split::watch;
+
+pub mod crash;
 
 /// The range that would take its neighbour in.
 pub const LEFT: u64 = FIRST_RANGE;
@@ -115,13 +118,7 @@ impl Pair {
 
     /// `MergeBegin` in [`LEFT`]'s log. Returns its index, which names the attempt.
     pub fn begin(&mut self) -> u64 {
-        let right = self.descriptor(RIGHT);
-        let command = Command::MergeBegin {
-            right: RIGHT,
-            right_generation: right.generation,
-            boundary: right.start,
-            voters: right.voters.iter().map(|voter| voter.0).collect(),
-        };
+        let command = self.begins();
         self.takes_effect(LEFT, &command, |event| match event {
             TraceEvent::RangeDescriptor {
                 range: LEFT,
@@ -134,14 +131,7 @@ impl Pair {
 
     /// `Subsume` in [`RIGHT`]'s log, for the attempt `begun`. Returns its index.
     pub fn freeze(&mut self, begun: u64) -> u64 {
-        let right = self.descriptor(RIGHT);
-        let command = Command::Subsume {
-            into: LEFT,
-            into_start: self.descriptor(LEFT).start,
-            begun,
-            right_generation: right.generation,
-            voters: right.voters.iter().map(|voter| voter.0).collect(),
-        };
+        let command = self.freezes(begun);
         self.takes_effect(RIGHT, &command, |event| match event {
             TraceEvent::RangeSubsumed {
                 range: RIGHT,
@@ -155,11 +145,7 @@ impl Pair {
 
     /// `MergeAbort` in [`LEFT`]'s log, which gives the attempt `begun` up.
     pub fn abort(&mut self, begun: u64) {
-        let command = Command::MergeAbort {
-            right: RIGHT,
-            begun,
-        };
-        self.takes_effect(LEFT, &command, |event| {
+        self.takes_effect(LEFT, &aborts(begun), |event| {
             matches!(event, TraceEvent::RangeMergeAborted { range: LEFT, begun: of, .. }
                 if *of == begun)
             .then_some(())
@@ -168,16 +154,34 @@ impl Pair {
 
     /// `Unfreeze` in [`RIGHT`]'s log, which ends the freeze at `index`.
     pub fn unfreeze(&mut self, begun: u64, index: u64) {
-        let command = Command::Unfreeze {
-            from: LEFT,
-            begun,
-            index,
-        };
-        self.takes_effect(RIGHT, &command, |event| {
+        self.takes_effect(RIGHT, &unfreezes(begun, index), |event| {
             matches!(event, TraceEvent::RangeUnfrozen { range: RIGHT, subsumed, .. }
                 if *subsumed == index)
             .then_some(())
         });
+    }
+
+    /// The `MergeBegin` that fits the two ranges as they stand.
+    fn begins(&self) -> Command {
+        let right = self.descriptor(RIGHT);
+        Command::MergeBegin {
+            right: RIGHT,
+            right_generation: right.generation,
+            boundary: right.start,
+            voters: right.voters.iter().map(|voter| voter.0).collect(),
+        }
+    }
+
+    /// The `Subsume` of the attempt `begun` that fits the two ranges as they stand.
+    fn freezes(&self, begun: u64) -> Command {
+        let right = self.descriptor(RIGHT);
+        Command::Subsume {
+            into: LEFT,
+            into_start: self.descriptor(LEFT).start,
+            begun,
+            right_generation: right.generation,
+            voters: right.voters.iter().map(|voter| voter.0).collect(),
+        }
     }
 
     /// Sends the entries that have taken effect and that `which` takes once more, each to the
@@ -197,10 +201,13 @@ impl Pair {
         self.send(range, Command::Change { voters });
     }
 
-    fn send(&mut self, range: u64, command: Command) {
+    /// Sends `command` to `range`'s leader and waits for nothing. The request's number.
+    fn send(&mut self, range: u64, command: Command) -> u64 {
         let leader = raft::leader_of_range(&self.cluster.sim, range);
-        self.cluster
+        let (seq, _) = self
+            .cluster
             .send_at(range, command, raft::server_addr(leader));
+        seq
     }
 
     /// Ends a run in which a wait ran out. What the checks name comes first: it can be the reason.
@@ -297,6 +304,23 @@ impl Pair {
         self.give_up(&format!(
             "{command:?} did not take effect on every node within {STEP:?}"
         ))
+    }
+}
+
+/// The `MergeAbort` that gives the attempt `begun` up.
+fn aborts(begun: u64) -> Command {
+    Command::MergeAbort {
+        right: RIGHT,
+        begun,
+    }
+}
+
+/// The `Unfreeze` that ends the freeze at `index`.
+fn unfreezes(begun: u64, index: u64) -> Command {
+    Command::Unfreeze {
+        from: LEFT,
+        begun,
+        index,
     }
 }
 

@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use ananke_sim::merge::crash::{Entry, Moment, crash_at};
 use ananke_sim::merge::{LEFT, RIGHT, Report, doubled_write, frozen_and_freed_twice};
 use ananke_sim::{seeds, sweep};
 
@@ -142,4 +143,95 @@ fn a_write_that_the_network_doubles_around_a_freeze_takes_effect_once() {
         failed.len(),
         failed.join("\n")
     );
+}
+
+/// What a run with a crash showed.
+struct Recovered {
+    moment: Moment,
+    /// How long the freeze lasted after the node was back.
+    froze: Duration,
+    /// How long after the thaw an operation returned, on each range.
+    serves: [Option<Duration>; 2],
+}
+
+fn recovered(seed: u64, entry: Entry) -> Result<Recovered, String> {
+    let crashed = crash_at(seed, entry);
+    // The checks first, since what they name can be why the node came back as it did.
+    crashed.run.check()?;
+    let again = crashed.came_back()?;
+    let run = &crashed.run;
+    let merges = run.merges();
+    let freezes: Vec<_> = merges.freezes().copied().collect();
+    let [freeze] = freezes[..] else {
+        return Err(format!("seed {seed}: not one freeze: {freezes:?}"));
+    };
+    let Some(ended) = freeze.ended else {
+        return Err(format!("seed {seed}: the freeze did not end: {freeze:?}"));
+    };
+    let mut after = run.whole();
+    after.healed = again;
+    Ok(Recovered {
+        moment: crashed.crash.moment,
+        froze: freeze.lasted(after),
+        serves: [LEFT, RIGHT].map(|range| run.serves_after(range, ended)),
+    })
+}
+
+/// A node crashes at `entry` on every seed, and both ranges serve again.
+fn a_crash_at(entry: Entry) {
+    let seeds = seeds();
+    let shown = sweep(seeds, |seed| recovered(seed, entry));
+    let failed: Vec<&String> = shown.iter().filter_map(|one| one.as_ref().err()).collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {seeds} seeds:\n{}",
+        failed.len(),
+        failed
+            .iter()
+            .map(|why| format!("{why}\n"))
+            .collect::<String>()
+    );
+    let shown: Vec<&Recovered> = shown.iter().filter_map(|one| one.as_ref().ok()).collect();
+    let froze = shown.iter().map(|one| one.froze).max();
+    let serves = [0, 1].map(|range| shown.iter().filter_map(|one| one.serves[range]).max());
+    let never = shown
+        .iter()
+        .filter(|one| one.serves.contains(&None))
+        .count();
+    let at = |moment| shown.iter().filter(|one| one.moment == moment).count();
+    let moments = [Moment::Committed, Moment::Synced, Moment::Traced].map(at);
+    println!(
+        "{seeds} seeds, a crash at {entry:?} {moments:?} times before the batch, before the record \
+         and after it: the freeze lasted {froze:?} after the node was back, the ranges served \
+         {serves:?} after the thaw, {never} runs without"
+    );
+    assert_eq!(never, 0, "runs in which a range never served again");
+    assert!(!moments.contains(&0), "a moment had no run: {moments:?}");
+}
+
+/// **A node crashes at `MergeBegin`**, on every seed: before the entry's batch is on its disk,
+/// between the batch and its record, or after that. It is the leader of either range, or the node
+/// that leads neither. It comes back with the state that its disk holds, the attempt goes on and is
+/// given up, and both ranges serve again. Every check of the case without a crash is asked.
+#[test]
+fn a_node_that_crashes_as_a_merge_begins_comes_back_with_what_it_wrote() {
+    a_crash_at(Entry::Begin);
+}
+
+/// **A node crashes at `Subsume`**, as at `MergeBegin`.
+#[test]
+fn a_node_that_crashes_as_a_range_is_frozen_comes_back_with_what_it_wrote() {
+    a_crash_at(Entry::Freeze);
+}
+
+/// **A node crashes at `MergeAbort`**, as at `MergeBegin`.
+#[test]
+fn a_node_that_crashes_as_a_merge_is_given_up_comes_back_with_what_it_wrote() {
+    a_crash_at(Entry::Abort);
+}
+
+/// **A node crashes at `Unfreeze`**, as at `MergeBegin`.
+#[test]
+fn a_node_that_crashes_as_a_range_is_freed_comes_back_with_what_it_wrote() {
+    a_crash_at(Entry::Unfreeze);
 }
