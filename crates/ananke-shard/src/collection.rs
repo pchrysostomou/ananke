@@ -27,11 +27,12 @@ use std::time::Duration;
 use ananke_env::{CollectionRefusal, Environment, File, FileSystem, Instant, OpenOptions, Socket};
 use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::{Raft, Role, ServerId, Term};
+use ananke_raft::{Index, Raft, Role, ServerId, Term};
 use bytes::Bytes;
 
 use crate::client::{CollectionRead, RangedResponse};
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use crate::open_splits;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::round::Cores;
@@ -47,10 +48,17 @@ pub struct Candidate {
     pub(crate) last_contact: Instant,
 }
 
-/// One clock per local user range, shared by the existing net and Raft tasks.
+/// The longest election timeouts that a replica hears no leader before its node asks about it, and
+/// that the node waits before it asks again.
+pub(crate) const ASKS_AFTER: u32 = 10;
+
+/// One clock per local user range, shared by the existing net and Raft tasks: when a leader was
+/// last heard, and when the next question about the replica is due. A word and a question both put
+/// that [`ASKS_AFTER`] timeouts on. A replica that stands in the way of a new one is asked about
+/// sooner, and the number says after how many timeouts ([`QuietRanges::in_the_way`]).
 pub(crate) struct QuietRanges {
     interval: Duration,
-    ranges: BTreeMap<RangeId, (Instant, Instant)>,
+    ranges: BTreeMap<RangeId, (Instant, Instant, u32)>,
 }
 
 impl QuietRanges {
@@ -67,6 +75,7 @@ impl QuietRanges {
                 now,
                 now.checked_add(self.interval)
                     .unwrap_or(Instant::from_nanos(u64::MAX)),
+                1,
             );
         }
     }
@@ -77,13 +86,14 @@ impl QuietRanges {
             .checked_add(self.interval)
             .unwrap_or(Instant::from_nanos(u64::MAX));
         for range in cores.ranges().filter(|range| !range.is_system()) {
-            let (last, next) = self.ranges.entry(range).or_insert((now, next_probe));
+            let (last, next, wait) = self.ranges.entry(range).or_insert((now, next_probe, 1));
             if cores
                 .core(range)
                 .is_some_and(|core| core.role() == Role::Leader)
             {
                 *last = now;
                 *next = next_probe;
+                *wait = 1;
             } else if now >= *next {
                 due.push((range, *last));
                 *next = next_probe;
@@ -92,10 +102,40 @@ impl QuietRanges {
         due
     }
 
+    /// The replica of `range` stands in the way of a new one, which this node has just refused to
+    /// make over its span. Its question is due now, and so asked at the next tick, where for one
+    /// longest election timeout there was neither a word of a leader nor a question about it. A
+    /// word and a question both make the next one due [`ASKS_AFTER`] timeouts later, so that is
+    /// one comparison. A range without a clock is left alone: a system range never has one, and a
+    /// replica gets its own at the first tick that sees it.
+    ///
+    /// **Each question waits longer after the one before**, two timeouts, then four, then eight, and
+    /// never more than [`ASKS_AFTER`], until a leader is heard. A new question makes the answer to
+    /// the one before worthless ([`Queries`]). With one timeout between them, a node whose answers
+    /// take longer than that would ask for ever and never take one.
+    ///
+    /// **The length of the silence before a question proves nothing**, and so it may be short. What
+    /// the leader's answer is worth rests on the silence from the question to the deletion
+    /// ([`refusal`], [`QuietRanges::still_quiet`]), and this moves no last word.
+    // D-254
+    pub(crate) fn in_the_way(&mut self, range: RangeId, now: Instant) {
+        let one = self.interval / ASKS_AFTER;
+        // A question that is due already is not asked twice, and does not count twice.
+        if let Some((_, next, wait)) = self.ranges.get_mut(&range)
+            && *next > now
+            && now
+                .checked_add(self.interval.saturating_sub(one * *wait))
+                .is_some_and(|by| *next <= by)
+        {
+            *next = now;
+            *wait = (*wait * 2).min(ASKS_AFTER);
+        }
+    }
+
     pub(crate) fn still_quiet(&self, candidate: &Candidate) -> bool {
         self.ranges
             .get(&candidate.descriptor.range)
-            .is_some_and(|&(last, _)| last == candidate.last_contact)
+            .is_some_and(|&(last, ..)| last == candidate.last_contact)
     }
 
     pub(crate) fn forget(&mut self, range: RangeId) {
@@ -106,9 +146,26 @@ impl QuietRanges {
     #[cfg(test)]
     pub(crate) fn silent_since(range: RangeId, last_contact: Instant) -> Self {
         let mut quiet = Self::new(Duration::from_secs(2));
-        quiet.ranges.insert(range, (last_contact, last_contact));
+        quiet.ranges.insert(range, (last_contact, last_contact, 1));
         quiet
     }
+}
+
+/// A follower for each of `ranges`, on node 3 of three voters, as its node holds them.
+#[cfg(test)]
+pub(crate) fn followers(ranges: &[RangeId]) -> Cores {
+    use ananke_raft::{Configuration, RaftConfig};
+
+    let voters = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+    let mut cores = Cores::new(crate::variant::NodeVariants::correct());
+    for range in ranges {
+        let raft = RaftConfig {
+            range: range.get(),
+            ..RaftConfig::default()
+        };
+        cores.insert(*range, Raft::new(ServerId(3), voters.clone(), raft, 7));
+    }
+    cores
 }
 
 /// What the range's leader answered, where it proves that the range dropped the replica
@@ -122,6 +179,10 @@ pub struct RemovalProof {
     /// ([`TraceEvent::RangeCollectionAnswered`](ananke_env::TraceEvent)).
     // D-211
     pub(crate) seq: u64,
+    /// The index and the term of each entry of the range that the answer named as an open split's
+    /// (SHARD.md §5). One that the replica holds and has not applied goes before the deletion.
+    // D-NNN
+    pub(crate) open: Vec<(Index, Term)>,
 }
 
 /// On what the `snapshot` task deletes a replica, whose core is held.
@@ -191,9 +252,11 @@ impl Collection {
 /// appends can, and that leader can be there before this one answers, since this one may still
 /// be applying what it confirmed. But a majority acknowledged this one in a round that it sent
 /// at or after the question, by its own clock (`ServerHost::local_input`). So the later leader
-/// was elected after the question came, when the asker had been silent for ten timeouts, and
-/// the asker has acknowledged nothing of its. A collector that has heard from it by the time it
-/// deletes deletes nothing ([`QuietRanges::still_quiet`]).
+/// was elected after the question came. The asker had not heard it when it asked, and
+/// acknowledges nothing of its before it hears it. A collector that has heard a leader since it
+/// asked deletes nothing ([`QuietRanges::still_quiet`]). How long the asker had been silent before
+/// it asked does not matter: one that stands in the way of a new replica asks after one timeout
+/// ([`QuietRanges::in_the_way`]).
 ///
 /// **Why the lease may not answer.** It gives no such order. It runs by the leader's own
 /// clock, and a machine that was suspended can wake with a clock that stood still. Its lease is
@@ -284,9 +347,11 @@ impl Mark {
 /// task writes them and asks them at an install, the `apply` task asks them at a split, and a
 /// start reads them back from the files' names. Nothing takes a mark away or lowers it.
 ///
-/// **They are asked where a replica is made**, and nowhere else. While the node holds a replica of
-/// the range, that replica is the later word.
+/// **They are asked where a replica is made**, and where a placeholder is asked for its vote, which
+/// it gives for no range that the node has left. While the node holds a replica of the range, that
+/// replica is the later word.
 // D-211
+// D-251: the placeholder's vote.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Marks(Arc<Mutex<BTreeMap<RangeId, Mark>>>);
 
@@ -546,6 +611,7 @@ impl Candidate {
                 candidate: self.clone(),
                 excluded_at: answer.generation,
                 seq,
+                open: Vec::new(),
             })
     }
 }
@@ -667,6 +733,8 @@ impl Queries {
         let Reply::Outcome(Outcome::Value(Some(bytes))) = answered.response.reply else {
             return None;
         };
+        // D-NNN
+        let (bytes, open) = open_splits::answered(bytes).ok()?;
         let descriptor = RangeDescriptor::decode(bytes).ok()?;
         if descriptor.range != query.candidate.descriptor.range {
             return None;
@@ -677,7 +745,7 @@ impl Queries {
             return query
                 .candidate
                 .exclusion(&descriptor, seq)
-                .map(Observed::Proof);
+                .map(|proof| Observed::Proof(RemovalProof { open, ..proof }));
         }
         if !descriptor.contains(&query.candidate.descriptor.start) {
             return None;
@@ -708,10 +776,12 @@ mod tests {
 
     use super::*;
     use crate::install::tests::on_a_node;
+    use crate::variant::NodeVariants;
     use ananke_env::RangeState;
     use ananke_env::sim::{Sim, SimConfig, SimEnv};
     use ananke_raft::apply::user_key;
     use ananke_raft::client::Response;
+    use ananke_raft::{Configuration, Input, RaftConfig};
 
     fn candidate() -> Candidate {
         Candidate {
@@ -747,7 +817,7 @@ mod tests {
         let mut quiet = QuietRanges::new(Duration::from_secs(2));
         quiet.ranges.insert(
             range,
-            (local.last_contact, Instant::from_nanos(2_000_000_000)),
+            (local.last_contact, Instant::from_nanos(2_000_000_000), 1),
         );
         assert!(quiet.still_quiet(&local));
         quiet.heard(RangeId(7), Instant::from_nanos(3_000_000_000));
@@ -769,6 +839,181 @@ mod tests {
             term,
             vote: vote.map(ServerId),
         }
+    }
+
+    fn at(millis: u64) -> Instant {
+        Instant::from_nanos(millis * 1_000_000)
+    }
+
+    /// A replica that stands in the way of a new one is asked about at the next tick, where for
+    /// one longest election timeout, 200 ms here, there was neither a word of a leader nor a
+    /// question. One nanosecond less is too soon, for a word and for a question alike. The
+    /// question names the last word as it was, so that the proof can be held against the silence
+    /// since. A replica in nobody's way waits ten, before and after.
+    // D-254
+    #[test]
+    fn a_replica_in_the_way_is_asked_about_after_one_timeout_without_a_word_or_a_question() {
+        let (old, other) = (RangeId(2), RangeId(7));
+        let cores = followers(&[META_RANGE, old, other]);
+        let mut quiet = QuietRanges::new(Duration::from_secs(2));
+        let early = |millis: u64| Instant::from_nanos(millis * 1_000_000 - 1);
+        // Before its first tick a replica has no clock, and nothing is asked of it.
+        quiet.in_the_way(old, at(50));
+        assert!(quiet.due(&cores, at(100)).is_empty());
+
+        // The clock began at the first tick. The meta range never has one.
+        for range in [META_RANGE, old] {
+            quiet.in_the_way(range, early(300));
+        }
+        assert!(quiet.due(&cores, early(300)).is_empty());
+        for range in [META_RANGE, old] {
+            quiet.in_the_way(range, at(300));
+        }
+        assert_eq!(quiet.due(&cores, at(310)), [(old, at(100))]);
+
+        // A leader's word is young, and then it is not.
+        quiet.heard(old, at(520));
+        quiet.in_the_way(old, early(720));
+        assert!(quiet.due(&cores, early(720)).is_empty());
+        quiet.in_the_way(old, at(720));
+        assert_eq!(quiet.due(&cores, at(720)), [(old, at(520))]);
+        let asked = |last_contact| Candidate {
+            last_contact,
+            ..candidate()
+        };
+        assert!(quiet.still_quiet(&asked(at(520))));
+        quiet.heard(old, at(730));
+        assert!(!quiet.still_quiet(&asked(at(520))));
+
+        // Whoever stands in nobody's way is asked about ten timeouts after its last word.
+        assert!(quiet.due(&cores, early(2100)).is_empty());
+        assert_eq!(quiet.due(&cores, at(2100)), [(other, at(100))]);
+
+        // Then it stands in the way. That question is young, and then it is not. The last word
+        // stays what it was.
+        quiet.in_the_way(other, early(2300));
+        assert!(quiet.due(&cores, early(2300)).is_empty());
+        quiet.in_the_way(other, at(2300));
+        assert_eq!(quiet.due(&cores, at(2300)), [(other, at(100))]);
+    }
+
+    /// While the replica stays in the way and no leader is heard, the wait between two questions
+    /// doubles: one longest election timeout after the last word, then two, four and eight after
+    /// the last question, and never more than the ten of a replica in nobody's way. One nanosecond
+    /// less is too soon each time, however often the new replica is refused. A leader's word
+    /// starts the waits over.
+    // D-254
+    #[test]
+    fn each_question_about_a_replica_that_stays_in_the_way_waits_twice_as_long() {
+        let old = RangeId(2);
+        let cores = followers(&[old]);
+        let mut quiet = QuietRanges::new(Duration::from_secs(2));
+        let mut then = at(100);
+        assert!(quiet.due(&cores, then).is_empty());
+        for _ in 0..3 {
+            let heard = then;
+            for timeouts in [1, 2, 4, 8, 10, 10] {
+                let wait = Duration::from_millis(200) * timeouts;
+                let (early, next) = (then + (wait - Duration::from_nanos(1)), then + wait);
+                for refused in [then, early, early] {
+                    quiet.in_the_way(old, refused);
+                    assert!(quiet.due(&cores, refused).is_empty(), "{timeouts}");
+                }
+                // Refused twice before the tick, it is asked once and has waited once.
+                for _ in 0..2 {
+                    quiet.in_the_way(old, next);
+                }
+                assert_eq!(quiet.due(&cores, next), [(old, heard)], "{timeouts}");
+                then = next;
+            }
+            then += Duration::from_millis(50);
+            quiet.heard(old, then);
+        }
+    }
+
+    /// An answer that takes longer than one longest election timeout still counts, where the new
+    /// replica is refused at every tick. Whoever asked again after each timeout would make every
+    /// such answer worthless before it came, and the old replica would stand there for good. The
+    /// question whose answer counts is the first that has the time: 400 ms, 800 ms, 1.6 s and 2 s.
+    // D-254
+    #[test]
+    fn a_slow_answer_about_a_replica_in_the_way_still_counts() {
+        let meta: SocketAddr = "127.0.0.1:91".parse().unwrap();
+        let voter: SocketAddr = "127.0.0.1:92".parse().unwrap();
+        let old = candidate().descriptor.range;
+        let cores = followers(&[old]);
+        let mut excluded = candidate().descriptor;
+        excluded.generation += 1;
+        excluded.voters = vec![ServerId(1), ServerId(2), ServerId(4)];
+        // Both reads together, the question that counts, and when its proof is there, all from
+        // the last word on.
+        for (takes, counts, proven) in [
+            (300, 1, 500),
+            (600, 2, 1_200),
+            (1_200, 3, 2_600),
+            (1_900, 4, 4_900),
+        ] {
+            let mut quiet = QuietRanges::new(Duration::from_secs(2));
+            let mut queries = Queries::new(13, 17);
+            let (mut asked, mut answers, mut proof) = (0, Vec::new(), None);
+            for now in (0..=10_000).step_by(10) {
+                quiet.in_the_way(old, at(now));
+                for (range, last_contact) in quiet.due(&cores, at(now)) {
+                    assert_eq!(range, old);
+                    let silent = Candidate {
+                        last_contact,
+                        ..candidate()
+                    };
+                    let read = queries.begin(silent, BTreeSet::from([meta])).unwrap();
+                    asked += 1;
+                    answers.push((now + takes / 2, meta, reply(&read, &excluded)));
+                }
+                let (here, later): (Vec<_>, Vec<_>) =
+                    answers.into_iter().partition(|(by, ..)| *by <= now);
+                answers = later;
+                for (_, from, answer) in here {
+                    match queries.observe(from, answer, |_| Some(voter)) {
+                        Some(Observed::Read(read)) => {
+                            answers.push((now + takes / 2, voter, reply(&read, &excluded)));
+                        }
+                        Some(Observed::Proof(found)) => {
+                            assert!(quiet.still_quiet(&found.candidate));
+                            proof = proof.or(Some((asked, now)));
+                        }
+                        None => {}
+                    }
+                }
+                if proof.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(proof, Some((counts, proven)), "answers after {takes} ms");
+        }
+    }
+
+    /// Whoever leads its range hears its leader at every tick, and is asked about by nobody,
+    /// however long the node's ticks were held up before it stood in the way.
+    // D-254
+    #[test]
+    fn a_leader_in_the_way_is_never_asked_about() {
+        let old = RangeId(2);
+        let mut cores = Cores::new(NodeVariants::correct());
+        let raft = RaftConfig {
+            range: old.get(),
+            ..RaftConfig::default()
+        };
+        let mut leader = Raft::new(ServerId(3), Configuration::of(&[ServerId(3)]), raft, 7);
+        for _ in 0..200 {
+            leader.step(Input::Tick);
+        }
+        assert_eq!(leader.role(), Role::Leader);
+        cores.insert(old, leader);
+        let mut quiet = QuietRanges::new(Duration::from_secs(2));
+        assert!(quiet.due(&cores, at(100)).is_empty());
+        quiet.in_the_way(old, at(5_000));
+        assert!(quiet.due(&cores, at(5_000)).is_empty());
+        quiet.in_the_way(old, at(5_100));
+        assert!(quiet.due(&cores, at(5_100)).is_empty());
     }
 
     /// A mark's file name says all of it and is read back to that. It belongs to one engine:
@@ -1152,6 +1397,7 @@ mod tests {
                 candidate: of.clone(),
                 excluded_at,
                 seq: 18,
+                open: Vec::new(),
             })
         };
 
