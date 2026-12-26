@@ -145,8 +145,9 @@ pub const BITROT: f64 = 0.02;
 const DRIVER: u64 = 96 << 32;
 /// How long a split's admin waits for each answer before it tries the next node.
 const SPLIT_WAIT: Duration = Duration::from_millis(600);
-/// How long the split's admin waits before asking again after `NoRangeId`
-/// (D-092's A: the asker retries): the node sweep's `SPLIT_RETRY`.
+/// How long the split's admin waits before asking again after `NoRangeId`, and inside its window
+/// after `configuration-changing` (D-092's A: the asker retries; D-NNN): the node sweep's
+/// `SPLIT_RETRY`.
 const SPLIT_RETRY: Duration = Duration::from_millis(150);
 /// How long a transfer's admin waits for its answer.
 const TRANSFER_WAIT: Duration = Duration::from_millis(300);
@@ -935,6 +936,11 @@ pub struct Retried {
     /// or not answered.
     // PROPOSED(D-137): what the retry was answered.
     pub refusal: Option<SplitRefusal>,
+    /// When each retry came back refused `configuration-changing`: a change of the range's voters
+    /// was under way at its leader. Such a refusal ends with the change, so the asker asked again
+    /// after each one, inside the window that `NoRangeId` had opened.
+    // D-NNN: a change of the voters ends by itself, as an empty block does.
+    pub changing: Vec<Instant>,
 }
 
 impl Retried {
@@ -966,7 +972,9 @@ impl Retried {
     /// that came after the heal. The violation, in words, if it did not.
     ///
     /// An answer alone was enough until #222: a retry refused for another reason, the split
-    /// never applied, passed.
+    /// never applied, passed. A refusal while a change of the range's voters is under way is no
+    /// answer in this sense since #365: the asker asks again after it. So the change has to end
+    /// inside the window, and one that does not leaves the asker with no answer.
     // D-092: answer A; the asker retries.
     // D-113: read from the heal, §8.
     // PROPOSED(D-137): the retry takes effect, not only gets an answer.
@@ -983,9 +991,16 @@ impl Retried {
         }
         let took = self.took(heal);
         if !self.answered {
+            // D-NNN: a change that never ends is reported by its own name.
+            let changing = self.changing.last().map_or_else(String::new, |last| {
+                format!(
+                    "; {} of its retries were refused `configuration-changing`, the last at {last:?}",
+                    self.changing.len()
+                )
+            });
             return Some(format!(
                 "the split of range {} refused at {:?} stopped asking at {:?}, {took:?} past the \
-                 last heal at {heal:?}, with no answer",
+                 last heal at {heal:?}, with no answer{changing}",
                 self.range, self.refused, self.ended
             ));
         }
@@ -1047,6 +1062,22 @@ pub fn window_closes(heal: Instant, refused: Instant) -> Instant {
     heal.max(refused) + election_max() * LIVENESS_TIMEOUTS + RETRY_WAIT
 }
 
+/// Whether a split's asker asks again after a refusal for `reason`, its window open (`opened`) or
+/// not. Two reasons end by themselves: the node's block of range ids is refilled, and a change of
+/// the range's voters is over once its last configuration is committed (Q23). `NoRangeId` is
+/// asked again wherever it comes, since the first one opens the window. `configuration-changing`
+/// is asked again inside the window alone: before it nothing is asked of the asker's retries, and
+/// the refusal ends it as any other does.
+// D-092: answer A; the asker retries.
+// D-NNN: and it retries after a change of the voters too.
+fn asks_again(reason: SplitRefusal, opened: bool) -> bool {
+    match reason {
+        SplitRefusal::NoRangeId => true,
+        SplitRefusal::ConfigurationChanging => opened,
+        SplitRefusal::KeyOutsideSpan | SplitRefusal::NotLive | SplitRefusal::SystemRange => false,
+    }
+}
+
 /// How an answer ended a split's asker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answered {
@@ -1063,8 +1094,9 @@ fn reply_to(n: u64, bytes: Bytes) -> Option<Reply> {
     (answer.response.seq % ASK_ANEW == n).then_some(answer.response.reply)
 }
 
-/// What an answer other than `NoRangeId` does to a split's asker, counted in the driver's
-/// figures: done or a refusal ends it; `NotLeader` and `RangeMismatch` move its target on.
+/// What an answer that the asker does not ask again after ([`asks_again`]) does to it, counted in
+/// the driver's figures: done or a refusal ends it; `NotLeader` and `RangeMismatch` move its target
+/// on.
 fn answered(reply: Reply, target: &mut u64, stats: &Driver) -> Option<Answered> {
     match reply {
         Reply::Outcome(Outcome::Refused(reason)) => {
@@ -1126,8 +1158,16 @@ fn queued(sock: &impl Socket) -> Vec<Bytes> {
 /// the answer to the next one, and read as that answer a stale `NoRangeId` can hide a lost ask.
 /// A queued `NoRangeId` is dropped, the ask about to go being its retry; any other answer is
 /// taken as one read after an ask is (D-143).
+///
+/// Inside its window it asks again after `configuration-changing` as it does after `NoRangeId`,
+/// and drops a queued copy the same way: a change of the range's voters was under way at the
+/// leader, and that ends by itself. The window stays the one that the first `NoRangeId` opened, so
+/// a change that outlasts it leaves the asker with no answer, which D-092's check reports. Seed 896
+/// of a workload that moves replicas found it: the asker stopped 143 ms past the heal, on a move
+/// that was under way (#365; D-NNN).
 // D-092: answer A; the asker retries.
 // D-143: the asker asks until its window closes.
+// D-NNN: and it asks again after `configuration-changing` inside the window.
 #[allow(clippy::too_many_arguments)]
 async fn split_admin<E: Environment>(
     env: E,
@@ -1152,6 +1192,8 @@ async fn split_admin<E: Environment>(
     // PROPOSED(D-137): the refusal the asker stopped on, if it stopped on one, is kept here.
     let mut ended_on: Option<Answered> = None;
     let mut first_refused: Option<Instant> = None;
+    // D-NNN: when each retry was refused because the range's voters were changing.
+    let mut changing: Vec<Instant> = Vec::new();
     let mut seq = n;
     loop {
         // D-143: what the socket already holds answers an earlier ask, never the next one.
@@ -1159,7 +1201,10 @@ async fn split_admin<E: Environment>(
         // as after an ask, and the queue read before the asker stops as well as before each ask.
         for bytes in queued(&sock) {
             match reply_to(n, bytes) {
-                None | Some(Reply::Outcome(Outcome::Refused(SplitRefusal::NoRangeId))) => {}
+                None => {}
+                // D-NNN: and so is a queued `configuration-changing`, inside the window.
+                Some(Reply::Outcome(Outcome::Refused(reason)))
+                    if asks_again(reason, first_refused.is_some()) => {}
                 Some(reply) => ended_on = answered(reply, &mut target, &stats),
             }
             if ended_on.is_some() {
@@ -1220,18 +1265,23 @@ async fn split_admin<E: Environment>(
             continue;
         };
         match reply {
-            Reply::Outcome(Outcome::Refused(SplitRefusal::NoRangeId)) => {
+            Reply::Outcome(Outcome::Refused(reason))
+                if asks_again(reason, first_refused.is_some()) =>
+            {
                 let now = env.clock().now();
                 {
                     let mut stats = lock(&stats);
-                    *stats
-                        .refused
-                        .entry(SplitRefusal::NoRangeId.name())
-                        .or_default() += 1;
-                    stats.no_range_id.push((target, now));
+                    *stats.refused.entry(reason.name()).or_default() += 1;
+                    if reason == SplitRefusal::NoRangeId {
+                        stats.no_range_id.push((target, now));
+                    }
                 }
-                // D-143: the first opens the window the retries ask in; see above.
-                first_refused.get_or_insert(now);
+                if reason == SplitRefusal::NoRangeId {
+                    // D-143: the first opens the window the retries ask in; see above.
+                    first_refused.get_or_insert(now);
+                } else {
+                    changing.push(now);
+                }
                 env.clock().sleep(SPLIT_RETRY).await;
             }
             // PROPOSED(D-143): inside the window a bounce is asked again at once, as before it, its
@@ -1255,6 +1305,7 @@ async fn split_admin<E: Environment>(
                 Some(Answered::Refused(reason)) => Some(reason),
                 Some(Answered::Done) | None => None,
             },
+            changing,
         });
     }
     stats.outstanding -= 1;
@@ -4217,6 +4268,7 @@ mod tests {
             ended: at(ended),
             answered,
             refusal: None,
+            changing: Vec::new(),
         };
         // The split applied as its answer came, so what is read here is the answer and its
         // time (PROPOSED D-137).
@@ -4266,6 +4318,7 @@ mod tests {
             ended: at(ended),
             answered: true,
             refusal,
+            changing: Vec::new(),
         };
         let fate = |applied: Option<u64>, outside: Option<u64>| SplitFate {
             applied: applied.map(at),
@@ -4386,6 +4439,7 @@ mod tests {
             ended: on_admin(1150),
             answered: true,
             refusal: Some(SplitRefusal::KeyOutsideSpan),
+            changing: Vec::new(),
         };
         let fate = report.split_fate(&asker);
         assert_eq!(fate.applied, None, "the split at k05 never applied");
@@ -4478,6 +4532,7 @@ mod tests {
             ended: on_admin(at(1350)),
             answered: true,
             refusal: None,
+            changing: Vec::new(),
         };
         let delivery = report
             .records()
@@ -6520,5 +6575,175 @@ mod tests {
         );
         assert!(stats.retried.is_empty(), "{stats:?}");
         assert_eq!(stats.splits_unanswered, 1);
+    }
+
+    /// The answer to a split while a change of the range's voters is under way at its leader.
+    fn voters_changing() -> Reply {
+        Reply::Outcome(Outcome::Refused(SplitRefusal::ConfigurationChanging))
+    }
+
+    /// What D-092's check says of the one asker in `stats`, on a run that healed at [`HEAL`], where
+    /// the split it asked for applied at `applied`, if it did. The check has to ask of it, so that
+    /// its silence means something.
+    fn verdict_on(stats: &DriverStats, applied: Option<Instant>) -> Result<(), String> {
+        let retried = &stats.retried[0];
+        let mut records = vec![
+            recovered(100, 1, ROOT_RANGE, RecoveredAs::Neither),
+            recovered(100, 2, retried.range, RecoveredAs::Neither),
+        ];
+        records.extend(applied.map(|at| {
+            let split = TraceEvent::RangeSplit {
+                range: retried.range,
+                right: RIGHT,
+                key: user_key(&retried.key),
+                index: SPLIT_AT,
+            };
+            TraceRecord {
+                at,
+                ..record(0, 2, split)
+            }
+        }));
+        let mut report = report_over(records, 0);
+        report.driver = stats.clone();
+        assert_eq!(
+            report.retries_asked(),
+            stats.retried,
+            "the check asks of it"
+        );
+        report.retries_take_effect()
+    }
+
+    /// #365: a change of the range's voters is under way when the asker retries, and it ends inside
+    /// the window. The leader refuses the first ask `NoRangeId` and the ten after it
+    /// `configuration-changing`, the last of them past the heal; then the change is over and the
+    /// split is done. The asker asks the same server again after each refusal, `SPLIT_RETRY` later
+    /// and under the same number. The refusals are counted apart, and D-092's check passes it.
+    // D-NNN
+    #[test]
+    fn a_change_of_voters_that_ends_inside_the_window_lets_the_retry_take_effect() {
+        let refusals = 10;
+        let (asks, stats) = asker_against(
+            HEAL,
+            Arc::new(move |k, _| match k {
+                0 => vec![(0, no_range_id())],
+                k if k <= refusals => vec![(0, voters_changing())],
+                _ => vec![(40, split_done())],
+            }),
+        );
+        assert_eq!(asks.len(), refusals + 2, "{asks:?}");
+        assert!(
+            asks.iter().all(|ask| (ask.1, ask.2) == (1, ASKER)),
+            "every retry goes to the leader that refused, under one number: {asks:?}"
+        );
+        assert!(
+            asks.windows(2)
+                .all(|two| two[1].0.duration_since(two[0].0) >= SPLIT_RETRY),
+            "{asks:?}"
+        );
+        assert_eq!(
+            stats.refused,
+            BTreeMap::from([("configuration-changing", 10), ("no-range-id", 1)])
+        );
+        assert_eq!(
+            (
+                stats.no_range_id.len(),
+                stats.splits_done,
+                stats.splits_unanswered
+            ),
+            (1, 1, 0),
+            "{stats:?}"
+        );
+        let retried = &stats.retried[0];
+        assert_eq!(
+            (retried.answered, retried.refusal, retried.changing.len()),
+            (true, None, refusals),
+            "{retried:?}"
+        );
+        let last = retried.changing[refusals - 1];
+        assert!(
+            retried.changing[0] < at(HEAL) && at(HEAL) < last,
+            "the change is under way at the heal: {retried:?}"
+        );
+        let applied = retried.ended - Duration::from_millis(60);
+        assert!(last < applied, "the split waits for the change's end");
+        verdict_on(&stats, Some(applied)).unwrap();
+    }
+
+    /// #365, the other half: a change that never ends is still reported. Every retry is refused
+    /// `configuration-changing`; the asker asks until its window closes, stops with no answer, and
+    /// D-092's check says so and names the refusals.
+    // D-NNN
+    #[test]
+    fn a_change_of_voters_that_never_ends_is_still_reported() {
+        let (asks, stats) = asker_against(
+            HEAL,
+            Arc::new(|k, _| match k {
+                0 => vec![(0, no_range_id())],
+                _ => vec![(0, voters_changing())],
+            }),
+        );
+        let retried = &stats.retried[0];
+        assert!(!retried.answered, "{retried:?}");
+        let closes = window_closes(at(HEAL), retried.refused);
+        assert!(
+            asks.iter().all(|ask| ask.0 < closes) && retried.ended >= closes,
+            "it asks until its window closes at {closes:?}: {retried:?}, {asks:?}"
+        );
+        assert_eq!(retried.changing.len(), asks.len() - 1, "{retried:?}");
+        assert_eq!(stats.splits_unanswered, 1, "{stats:?}");
+        let why = verdict_on(&stats, None).expect_err("the retry never took effect");
+        let named = format!(
+            "with no answer; {} of its retries were refused `configuration-changing`, the last at \
+             {:?}",
+            asks.len() - 1,
+            retried.changing.last().expect("refused")
+        );
+        assert!(why.contains(&named), "{why}");
+    }
+
+    /// Inside the window a queued `configuration-changing` is no answer to the ask about to go, as a
+    /// queued `NoRangeId` is none (D-143). The second ask's refusal arrives twice; the copy is
+    /// dropped and not counted, and the third ask ends on its own answer, 50 ms after it arrives.
+    // D-NNN
+    #[test]
+    fn the_asker_drops_a_queued_copy_of_a_refusal_while_the_voters_change() {
+        let (asks, stats) = asker_against(
+            0,
+            Arc::new(|k, _| match k {
+                0 => vec![(0, no_range_id())],
+                1 => vec![(0, voters_changing()), (0, voters_changing())],
+                _ => vec![(50, split_done())],
+            }),
+        );
+        assert_eq!(asks.len(), 3, "{asks:?}");
+        let retried = &stats.retried[0];
+        assert_eq!(
+            (
+                retried.answered,
+                retried.changing.len(),
+                stats.refused.get("configuration-changing")
+            ),
+            (true, 1, Some(&1)),
+            "{stats:?}"
+        );
+        assert!(
+            retried.ended >= asks[2].0 + Duration::from_millis(50),
+            "ended on the third ask's own answer: {retried:?}, {asks:?}"
+        );
+    }
+
+    /// Before a `NoRangeId` has opened the window, `configuration-changing` ends the asker as any
+    /// other refusal does: it asked once, and it is no retry that the check asks of.
+    // D-NNN
+    #[test]
+    fn a_change_of_voters_before_the_window_ends_the_asker() {
+        let (asks, stats) = asker_against(HEAL, Arc::new(|_, _| vec![(0, voters_changing())]));
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(
+            stats.refused,
+            BTreeMap::from([("configuration-changing", 1)])
+        );
+        assert!(stats.retried.is_empty(), "{stats:?}");
+        assert_eq!(stats.splits_unanswered, 0, "{stats:?}");
     }
 }
