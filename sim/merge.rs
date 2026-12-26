@@ -5,7 +5,8 @@
 //! same voters. The sweeps' clients work on the keys of both. A driver does by hand what the
 //! coordinator of a merge does: it proposes each entry to the leader of its range, and the next one
 //! only once the trace shows that the one before took effect on every replica. The network loses,
-//! repeats and delays messages, so the driver proposes an entry again until then.
+//! repeats and delays messages, so the driver proposes an entry again until then. It also sends
+//! entries again that have taken effect, and asks for changes of voters that a merge forbids.
 // D-NNN
 
 use std::time::Duration;
@@ -41,6 +42,8 @@ const KEYS: u64 = 4;
 const AGAIN: Duration = Duration::from_millis(100);
 /// The most that one entry may take until every replica has applied it.
 const STEP: Duration = Duration::from_secs(5);
+/// Longer than a message's longest way, and so the time in which a copy has reached its server.
+const LANDS: Duration = Duration::from_millis(20);
 /// How often the driver looks at the trace.
 const SLICE: Duration = Duration::from_millis(1);
 
@@ -48,11 +51,13 @@ const SLICE: Duration = Duration::from_millis(1);
 pub struct Pair {
     pub(crate) cluster: Cluster,
     stats: SharedStats,
+    /// The entries that the driver has proposed, each with its range.
+    proposed: Vec<(u64, Command)>,
 }
 
 impl Pair {
-    /// Three nodes that have elected, and [`CLIENTS`] clients at work, on the network and the disk
-    /// of the ranges' sweep.
+    /// Three nodes that have elected, and three clients at work, on the network and the disk of the
+    /// ranges' sweep.
     #[must_use]
     pub fn new(seed: u64) -> Self {
         let mut pair = Self::quiet(seed, 0.05);
@@ -78,6 +83,7 @@ impl Pair {
         Self {
             cluster: Cluster::with_sim(config, nodes, fixture::start),
             stats: SharedStats::default(),
+            proposed: Vec::new(),
         }
     }
 
@@ -174,16 +180,48 @@ impl Pair {
         });
     }
 
+    /// Sends the entries that have taken effect and that `which` takes once more, each to the
+    /// leader of its range, as the network can bring a late copy.
+    pub fn send_again(&mut self, which: impl Fn(&Command) -> bool) {
+        for (range, command) in self.proposed.clone() {
+            if which(&command) {
+                self.send(range, command);
+            }
+        }
+    }
+
+    /// Asks the leader of `range` to take its last voter out.
+    pub fn ask_for_a_change(&mut self, range: u64) {
+        let mut voters: Vec<u64> = (1..=NODES).collect();
+        voters.pop();
+        self.send(range, Command::Change { voters });
+    }
+
+    fn send(&mut self, range: u64, command: Command) {
+        let leader = raft::leader_of_range(&self.cluster.sim, range);
+        self.cluster
+            .send_at(range, command, raft::server_addr(leader));
+    }
+
+    /// Ends a run in which a wait ran out. What the checks name comes first: it can be the reason.
+    fn give_up(&self, waited_for: &str) -> ! {
+        let report = self.so_far();
+        if let Err(violation) = report.check() {
+            panic!("{violation}; and {waited_for}");
+        }
+        panic!("seed {}: {waited_for}", report.seed)
+    }
+
     /// Runs until `operations` of the clients' operations have returned in all.
     fn returns(&mut self, operations: u64) {
         let limit = self.cluster.sim.now() + STEP;
         while self.stats.lock().unwrap().completed < operations {
-            let seed = self.cluster.sim.seed();
-            assert!(
-                self.cluster.sim.now() < limit,
-                "seed {seed}: fewer than {operations} operations returned within {STEP:?}: {:?}",
-                self.stats.lock().unwrap()
-            );
+            if self.cluster.sim.now() >= limit {
+                let counted = self.stats.lock().unwrap().clone();
+                self.give_up(&format!(
+                    "fewer than {operations} operations returned within {STEP:?}: {counted:?}"
+                ));
+            }
             self.run_for(SLICE);
         }
     }
@@ -191,6 +229,11 @@ impl Pair {
     /// Ends the run.
     #[must_use]
     pub fn end(self) -> Report {
+        self.so_far()
+    }
+
+    /// What the run has left until now.
+    fn so_far(&self) -> Report {
         let stats = self.stats.lock().unwrap().clone();
         Report {
             seed: self.cluster.sim.seed(),
@@ -237,9 +280,7 @@ impl Pair {
         let from = self.cluster.sim.trace_len();
         let limit = self.cluster.sim.now() + STEP;
         while self.cluster.sim.now() < limit {
-            let leader = raft::leader_of_range(&self.cluster.sim, range);
-            let target = raft::server_addr(leader);
-            self.cluster.send_at(range, command.clone(), target);
+            self.send(range, command.clone());
             let mut nodes = Vec::new();
             let found = watch(&mut self.cluster.sim, from, AGAIN, SLICE, |record| {
                 let found = shown(&record.event)?;
@@ -249,11 +290,13 @@ impl Pair {
                 (nodes.len() == self.cluster.nodes.len()).then_some(found)
             });
             if let Some(found) = found {
+                self.proposed.push((range, command.clone()));
                 return found;
             }
         }
-        let seed = self.cluster.sim.seed();
-        panic!("seed {seed}: {command:?} did not take effect on every node within {STEP:?}")
+        self.give_up(&format!(
+            "{command:?} did not take effect on every node within {STEP:?}"
+        ))
     }
 }
 
@@ -314,6 +357,24 @@ impl Report {
         self.records.iter().filter(frozen).count()
     }
 
+    /// The entries of a merge that applied as nothing on [`LEFT`] or [`RIGHT`], each counted once:
+    /// those that came late, or a second time.
+    #[must_use]
+    pub fn applied_as_nothing(&self) -> usize {
+        let refused = |record: &TraceRecord| match &record.event {
+            TraceEvent::RaftApply {
+                range: range @ (LEFT | RIGHT),
+                index,
+                effect: ApplyEffect::Refused,
+                ..
+            } => Some((*range, *index)),
+            _ => None,
+        };
+        let entries: std::collections::BTreeSet<_> =
+            self.records.iter().filter_map(refused).collect();
+        entries.len()
+    }
+
     /// How many entries that client `n` sent took effect in [`RIGHT`], each counted once.
     fn effects_of(&self, n: u64) -> usize {
         let mut proposed = Vec::new();
@@ -366,7 +427,12 @@ impl Report {
 }
 
 /// Two attempts at a merge that are given up while the clients work: each begins, freezes
-/// [`RIGHT`] for `held`, aborts and frees it. Then a second in which both ranges serve.
+/// [`RIGHT`] for `held` and 20 ms, aborts and frees it. Then a second in which both ranges serve.
+///
+/// While [`RIGHT`] is frozen, each range is asked for a change of its voters, and every entry so
+/// far comes a second time. After each thaw the aborts and the unfreezes come once more. A late
+/// `MergeBegin` or `Subsume` would take effect there: it begins or freezes anew, and only a
+/// coordinator ends that (SHARD.md §6).
 #[must_use]
 pub fn frozen_and_freed_twice(seed: u64, held: Duration) -> Report {
     let mut pair = Pair::new(seed);
@@ -374,9 +440,18 @@ pub fn frozen_and_freed_twice(seed: u64, held: Duration) -> Report {
     for _ in 0..2 {
         let begun = pair.begin();
         let index = pair.freeze(begun);
-        pair.run_for(held);
+        pair.ask_for_a_change(LEFT);
+        pair.ask_for_a_change(RIGHT);
+        pair.send_again(|_| true);
+        pair.run_for(LANDS + held);
         pair.abort(begun);
         pair.unfreeze(begun, index);
+        pair.send_again(|command| {
+            matches!(
+                command,
+                Command::MergeAbort { .. } | Command::Unfreeze { .. }
+            )
+        });
         pair.run_for(Duration::from_millis(300));
     }
     pair.run_for(Duration::from_secs(1));
@@ -404,7 +479,7 @@ pub struct Doubled {
 
 /// A write that the network brings twice around a freeze, on a network without other faults.
 ///
-/// 1. [`RIGHT`] is frozen. The writer puts [`DOUBLED`] at its leader, and the network keeps a
+/// 1. [`RIGHT`] is frozen. The writer puts one of its keys at its leader, and the network keeps a
 ///    second copy. The first one is refused.
 /// 2. The attempt is given up and the range is freed. The writer's put goes again and returns.
 /// 3. A second client reads it and puts a value of its own.
