@@ -10,6 +10,9 @@
 //!   and no apply sees that one. So the voters change on a frozen R, which has to stay frozen. The
 //!   coordinator hears of R's other voters and gives the attempt up.
 //!
+//! R's leader takes a split in the same way, and that one applies on a frozen R too. R's span is what
+//! L gets at the merge, so the split has to be refused at its apply.
+//!
 //! From the leader's proposal on, the network keeps what the followers send to it, until the operator
 //! has an answer. So the entry cannot commit before that.
 // D-NNN
@@ -17,11 +20,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, NodeId, RangeState, TraceEvent};
-use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::apply::{Command, Outcome, user_key_of};
 use ananke_raft::client::Reply;
 use ananke_shard::descriptor::RangeDescriptor;
 use ananke_shard::merge::Standing;
+use bytes::Bytes;
 
 use super::crash::{Attempt, Entry};
 use super::{AGAIN, FINE, LEFT, Pair, RIGHT, Report, SLICE, STEP};
@@ -58,7 +63,14 @@ pub struct Asked {
 pub fn asked_in_the_window(seed: u64, entry: Entry) -> Asked {
     let mut attempt = Attempt::up_to(seed, entry);
     let from = attempt.pair.cluster.sim.trace_len();
-    let (leader, answer) = attempt.asks_in_the_window(entry);
+    let change = Command::Change {
+        voters: STAY.to_vec(),
+    };
+    let (leader, _, answer) = attempt.asks_in_the_window(entry, &change, |answers, _| {
+        answers
+            .into_iter()
+            .find(|one| !matches!(one, Reply::NotLeader { .. }))
+    });
     if entry == Entry::Begin {
         if !names_a_live_range(&answer) {
             attempt.goes_on_with_others(leader, &answer, from);
@@ -70,11 +82,59 @@ pub fn asked_in_the_window(seed: u64, entry: Entry) -> Asked {
     } else {
         attempt.is_frozen_with_others(leader, &answer, from);
     }
-    let since = attempt.pair.cluster.sim.now();
-    attempt.pair.run_for(Duration::from_secs(1));
-    Asked {
-        run: attempt.pair.end(),
-        since,
+    attempt.serves_on()
+}
+
+/// One attempt at a merge that is given up while the clients work. R's leader is asked for a split of R
+/// between its proposal of the `Subsume` and the apply, and takes it, so that the split applies on
+/// the frozen R.
+///
+/// # Panics
+///
+/// If the leader takes no split, if the split changes R or makes a range of it, or if anything hangs.
+#[must_use]
+pub fn split_in_the_window(seed: u64) -> Asked {
+    let mut attempt = Attempt::up_to(seed, Entry::Freeze);
+    let from = attempt.pair.cluster.sim.trace_len();
+    let right = attempt.pair.descriptor(RIGHT);
+    // Behind R's first key and before every other one.
+    let mut cut = user_key_of(&right.start).expect("a user key").to_vec();
+    cut.push(b'x');
+    let split = Command::Split {
+        key: Bytes::from(cut),
+        right: 0,
+    };
+    let (_, frozen, at) = attempt.asks_in_the_window(Entry::Freeze, &split, |_, fresh| {
+        fresh.iter().find_map(|record| match &record.event {
+            TraceEvent::RaftProposed {
+                range,
+                client,
+                index,
+                ..
+            } if (*range, client >> 32) == (RIGHT, 0) => Some(*index),
+            _ => None,
+        })
+    });
+    assert!(
+        frozen < at,
+        "the split at {at} came before the freeze at {frozen}"
+    );
+    attempt.take(Entry::Freeze);
+    attempt.is_not_cut(at, from);
+    attempt.take(Entry::Abort);
+    attempt.take(Entry::Unfreeze);
+    attempt.serves_on()
+}
+
+impl Attempt {
+    /// The run, a second after the attempt has ended.
+    fn serves_on(mut self) -> Asked {
+        let since = self.pair.cluster.sim.now();
+        self.pair.run_for(Duration::from_secs(1));
+        Asked {
+            run: self.pair.end(),
+            since,
+        }
     }
 }
 
@@ -89,9 +149,15 @@ fn names_a_live_range(answer: &Reply) -> bool {
 }
 
 impl Attempt {
-    /// Sends `entry`, and the change to [`STAY`] from the leader's proposal of the entry on, until the
-    /// leader answers that. The leader, and its answer.
-    fn asks_in_the_window(&mut self, entry: Entry) -> (u64, Reply) {
+    /// Sends `entry`, and `asks` from the leader's proposal of the entry on, until `heard` finds what it
+    /// looks for in the answers to that or in the records since. The leader, the entry's index and
+    /// what `heard` found.
+    fn asks_in_the_window<T>(
+        &mut self,
+        entry: Entry,
+        asks: &Command,
+        mut heard: impl FnMut(Vec<Reply>, &[TraceRecord]) -> Option<T>,
+    ) -> (u64, u64, T) {
         let range = entry.range();
         let leader = leader_of_range(&self.pair.cluster.sim, range);
         let index = self.step_until(entry, |_, fresh| {
@@ -117,16 +183,13 @@ impl Attempt {
             let now = self.pair.cluster.sim.now();
             if now >= proposed + OPEN {
                 self.pair.give_up(&format!(
-                    "server {leader}, which had proposed {entry:?} at {index}, answered no change \
-                     of voters within {OPEN:?}"
+                    "server {leader}, which had proposed {entry:?} at {index}, answered no \
+                     {asks:?} within {OPEN:?}"
                 ));
             }
             if now >= again {
-                let change = Command::Change {
-                    voters: STAY.to_vec(),
-                };
                 let to = server_addr(leader);
-                asked.push(self.pair.cluster.send_at(range, change, to).1);
+                asked.push(self.pair.cluster.send_at(range, asks.clone(), to).1);
                 again = now + ASKS;
             }
             // A frame is under way for a millisecond at least, so none slips by.
@@ -134,9 +197,9 @@ impl Attempt {
             for follower in &followers {
                 self.pair.cluster.sim.hold_frames(*follower, to);
             }
-            let mut heard = asked.iter().filter_map(|one| one.lock().unwrap().take());
-            if let Some(answer) = heard.find(|one| !matches!(one, Reply::NotLeader { .. })) {
-                break answer;
+            let answers = asked.iter().filter_map(|one| one.lock().unwrap().take());
+            if let Some(found) = heard(answers.collect(), &self.pair.cluster.sim.trace_from(from)) {
+                break found;
             }
         };
         let since = self.pair.cluster.sim.trace_from(from);
@@ -151,7 +214,51 @@ impl Attempt {
         for follower in followers {
             self.pair.cluster.sim.release_frames(follower, to);
         }
-        (leader, answer)
+        (leader, index, answer)
+    }
+
+    /// The split at `at` has applied on every server, and R is whole and frozen as before it. `from` is
+    /// a record from before R's freeze.
+    fn is_not_cut(&mut self, at: u64, from: usize) {
+        let mut applied = BTreeMap::new();
+        let all = watch(&mut self.pair.cluster.sim, from, STEP, SLICE, |record| {
+            if let TraceEvent::RaftApply {
+                server,
+                range: RIGHT,
+                index,
+                ..
+            } = &record.event
+                && *index == at
+            {
+                applied.insert(*server, record.at);
+            }
+            (applied.len() == self.pair.cluster.nodes.len()).then_some(())
+        });
+        if all.is_none() {
+            self.pair.give_up(&format!(
+                "the split of R at {at} applied on {applied:?} alone within {STEP:?}"
+            ));
+        }
+        let since = self.pair.cluster.sim.trace_from(from);
+        let made: Vec<&TraceEvent> = since
+            .iter()
+            .map(|record| &record.event)
+            .filter(|event| {
+                matches!(
+                    event,
+                    TraceEvent::RangeCreated {
+                        parent: Some(RIGHT),
+                        ..
+                    }
+                )
+            })
+            .collect();
+        if !made.is_empty() {
+            let frozen = self.frozen;
+            self.pair.give_up(&format!(
+                "R was frozen at {frozen} when a split applied at {at}, and that cut it: {made:?}"
+            ));
+        }
     }
 
     /// Proposes `entry` until the servers that [`STAY`] have recorded it. The third one may never hear

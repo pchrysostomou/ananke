@@ -7,7 +7,7 @@ use std::time::Duration;
 use ananke_sim::merge::crash::{Entry, Moment, crash_at};
 use ananke_sim::merge::fed::fed;
 use ananke_sim::merge::told::asked_as_it_aborts;
-use ananke_sim::merge::window::asked_in_the_window;
+use ananke_sim::merge::window::{Asked, asked_in_the_window, split_in_the_window};
 use ananke_sim::merge::{LEFT, RIGHT, Report, doubled_write, frozen_and_freed_twice};
 use ananke_sim::{seeds, sweep};
 
@@ -341,9 +341,17 @@ fn a_replica_that_a_snapshot_brings_into_a_freeze_refuses_clients_and_takes_the_
 
 /// A change of voters is asked for between the proposal of `entry` and its apply, on every seed.
 fn a_change_in_the_window(entry: Entry) {
+    in_the_window(&format!("a change in the window of {entry:?}"), |seed| {
+        asked_in_the_window(seed, entry)
+    });
+}
+
+/// `asked` runs an attempt that is given up, on every seed: no check fails, the one freeze ends and
+/// both ranges serve again.
+fn in_the_window(what: &str, asked: impl Fn(u64) -> Asked + Sync) {
     let seeds = seeds();
     let shown = sweep(seeds, |seed| {
-        let asked = asked_in_the_window(seed, entry);
+        let asked = asked(seed);
         let run = &asked.run;
         run.check()?;
         let freezes: Vec<_> = run.merges().freezes().copied().collect();
@@ -371,9 +379,7 @@ fn a_change_in_the_window(entry: Entry) {
             .collect::<String>()
     );
     let serves = [0, 1].map(|range| shown.iter().flatten().map(|one| one[range]).max());
-    println!(
-        "{seeds} seeds, a change in the window of {entry:?}: the ranges served {serves:?} in the end"
-    );
+    println!("{seeds} seeds, {what}: the ranges served {serves:?} in the end");
 }
 
 /// **L's leader takes no change of voters from its proposal of `MergeBegin` on** (SHARD.md §6), though
@@ -390,4 +396,12 @@ fn a_change_of_ls_voters_is_refused_from_the_proposal_of_the_merge_on() {
 #[test]
 fn a_change_of_rs_voters_that_was_taken_before_the_freeze_leaves_r_frozen() {
     a_change_in_the_window(Entry::Freeze);
+}
+
+/// **A split of R that its leader took before the freeze applied does not cut the frozen range**
+/// (SHARD.md §6, D-240). It is refused at its apply, R keeps its whole span and makes no range, and
+/// it serves again once it is freed.
+#[test]
+fn a_split_of_r_that_was_taken_before_the_freeze_is_refused_at_its_apply() {
+    in_the_window("a split in the window of Freeze", split_in_the_window);
 }
