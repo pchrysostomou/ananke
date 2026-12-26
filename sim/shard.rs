@@ -681,6 +681,7 @@ pub fn client_keys() -> ClientKeys {
         count: KEYS,
         name: key,
         fallback: first_range_of_key,
+        write: crate::raft::WRITE_TIMEOUT,
     }
 }
 
@@ -742,6 +743,7 @@ pub fn server_config(
         snapshot_cap: SNAPSHOT_CAP,
         id_block: ID_BLOCK,
         refill_at: REFILL_AT,
+        merge_wait: None,
         node,
         range_variants,
     }
@@ -1143,7 +1145,10 @@ fn asks_again(reason: SplitRefusal, opened: bool) -> bool {
     match reason {
         SplitRefusal::NoRangeId => true,
         SplitRefusal::ConfigurationChanging => opened,
-        SplitRefusal::KeyOutsideSpan | SplitRefusal::NotLive | SplitRefusal::SystemRange => false,
+        SplitRefusal::KeyOutsideSpan
+        | SplitRefusal::NotLive
+        | SplitRefusal::SystemRange
+        | SplitRefusal::NoMergeWait => false,
     }
 }
 

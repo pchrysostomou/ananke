@@ -257,17 +257,44 @@ parent's leader appended after the split entry, before it had applied the split 
 safety for writes. The read check is safety for reads.
 
 **What `RangeMismatch` guarantees.** A delivery of a write that a replica answered
-`RangeMismatch` did not take effect: refused at receipt, it was never proposed; refused
-at apply, its entry applied as nothing on every replica. Another delivery of the same
-write may have taken effect, or may yet (Q10's residual, issue #327). The client sends
-the write again to the range the descriptors name, under a fresh sequence number that the
-history pairs with the original's (§9), and the leader keeps its record of the original
-(Q10). A refusal from a node with no replica of the range is likewise definite for that
-delivery alone. At each such refusal, and nowhere else, the client asks whether the write
-goes on. It does, under the same sequence number and to the same range only, if every
-send of that number so far was refused by such a node. Otherwise it sends nothing more,
-waits out the write's deadline for its outcome, and abandons it as pending if none comes.
-A replica's `NotLeader` is followed as it is where no such node answered, before such a
+`RangeMismatch` did not take effect: refused at receipt, it was never proposed; refused at
+apply, its entry applied as nothing on every replica. Another delivery of the same write
+may have taken effect, or may yet, since the network can bring a request late or twice. A
+client that wrote again under a new number then would write in both halves of a split.
+Three rules keep it from that (D-249, issue #327):
+
+1. *The server's.* A replica looks for a write among those that it has proposed before it
+   looks at its span. A copy of a write that it proposed gets the original's one answer or
+   none, and no refusal, as long as the original's entry can take effect. That ends when
+   another entry is committed in its place. One that is not committed ends nothing, since
+   a server that still has the original can lead later. The rule holds also when a
+   compaction has dropped the entry, when the replica has proposed the write a second
+   time, and when the node has given the range up: it keeps the records of the 64 ranges
+   that it gave up last, and a later replica of the range takes its record back.
+2. *The client's.* A refusal or a `NotLeader` counts only from the server that the last
+   send went to, and only for the range that this send named. An outcome counts from any
+   server.
+3. *The client's.* It takes a new number only if every send of the old one went to the
+   server that refused it. Any other server that the write was sent to may have done it,
+   or may do it yet: one that answered `NotLeader` can have come to lead before the split,
+   and have proposed a late copy then.
+
+So where every send went to the replica that refused it, the client sends the write again
+to the range the descriptors name, under a fresh sequence number that the history pairs
+with the original's (§9), and the leader keeps its record of the original (Q10). Where a
+send to another server is open, the client sends nothing more, waits out the write's
+deadline for its outcome from any server, and abandons it as pending if none comes. To go
+on at the other half under the old number would write twice as well, since that range has
+no record of what this one did. What is left open is a proposer that has lost its record:
+by a restart, because the record was full, or because the node has given up 64 other
+ranges since. It refuses a copy of a write that took effect, and the client writes again
+(issue #21).
+
+A refusal from a node with no replica of the range is likewise definite for that delivery
+alone. At each such refusal, and nowhere else, the client asks whether the write goes on
+under its number. It does, to the same range only, if every send of that number so far was
+refused by such a node. Otherwise it sends nothing more, and waits in the way above. A
+replica's `NotLeader` is followed as it is where no such node answered, before such a
 refusal and after it. A replica's `RangeMismatch` after such a refusal ends the write's
 sends too, and the write waits in the same way. With nothing to wait for, the client
 abandons the write as pending at once when the key has moved to another range or every
@@ -281,8 +308,8 @@ no record of the write, so it proposes it again. That server can be:
 - a replica that had answered the send `NotLeader`;
 - the node that had refused it, or had answered it while creating the range, once that
   node holds the range, as a voter does that had not applied a split yet;
-- the replica that proposed the write. It holds its record in memory, and loses it when it
-  restarts, and once the entry has left its log.
+- the replica that proposed the write, if it has restarted: it holds its record in memory.
+  It also drops the oldest records once it holds more than 4,096.
 
 The client can also send the second copy itself, while it waits on the replica that
 proposed the write. If that replica has lost the lead with its record, it answers a late
@@ -353,6 +380,26 @@ update (§6). After a move the client's replicas may have left; a node that no l
 the range answers with what it holds, and the client moves to another replica (D-195);
 `NotLeader` hints reach the new ones, and `RangeMismatch` with the new voters corrects
 the cache.
+
+**A frozen range holds the key and serves nothing** (§6), so its refusal names the range
+itself, and a client that only routed again would come straight back. The client waits for
+one election timeout, asks meta where the key is, and goes on to another voter of the range
+that it knows then. It does the same after each such refusal, until the range serves again
+or meta names another. It goes to another voter because a replica refuses by its own
+descriptor whether it leads or not: one that is cut off from the others stays frozen when
+the freeze has ended.
+
+So a read goes. A write does not, because a frozen range's refusal is not final: a freeze
+can end, and the server keeps no record of the write that it refused. The network can bring
+a copy of the request after the freeze, and the server would propose it, beside the write
+under a new number. So a new number needs a final refusal: the range's own descriptor in it
+is at least as new as the one that the request named and does not hold the key, or another
+range in it holds the key at a newer generation. And as before, every send of the number
+went to the server that refuses. Until then the write keeps its number and the range, waits
+as above, and goes back to the server that refused it. After a completed merge that server
+gives the final refusal, or none if a copy was proposed there between two freezes. An
+operation ends at its deadline and is sent nowhere after it. A write that is still waiting
+then is abandoned as pending, and the client's next operation on the range asks meta first.
 
 ## 4. Multi-raft: one ticker, batched frames, and what breaks at 1 000 and 10 000 ranges
 
@@ -775,6 +822,7 @@ apply is (RAFT.md §3); a crash after it restarts both replicas from their keys.
 | proposals remembered (node.rs:952-957, 2031) | P's; entries above `s` for right-half keys apply as nothing (§3) | none |
 | pending reads | right-half keys refused at serving | none |
 | store incarnation (D-042), quarantine (D-035) | P's replica's | an incarnation drawn fresh; no quarantine, P's replica's not being copied (Q26), except that a replica of R made on a quarantined replica of P takes its quarantine (D-130) |
+| abort records of merges (§6) | those whose L starts below `key` | those whose L starts at `key` or above, in the split's batch (D-243) |
 | meta record | P's until the leader's update | none until then; P's record still names R's span at generation g, so meta has no gap (§1) |
 
 The quarantine is not copied (Q26), except where P's replica is quarantined (D-130). A
@@ -1038,7 +1086,9 @@ R's leader how R stands, by the read `MergeStatus { left: L, begun: h }`. It goe
 that answer and not by the answer to its `Subsume`, since a copy of `Subsume` applies as
 nothing where the first took effect. R's leader looks first at whether R is frozen for
 this attempt and whether its core has a change in flight. After that it reads R's
-descriptor as it stands, by a linearizable read, and answers with all three.
+descriptor as it stands, by a linearizable read, and answers with all three. It takes
+all three looks in one term of its office. One that lost its office in between begins
+again.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
@@ -1150,9 +1200,11 @@ returns to `Live`, the batch writes an abort record under L's tenant-0 keys, and
 node traces `RangeMergeAborted`. The record names the attempt by L's id and `h`. It
 needs both: `h` is an index of L's log, and an heir of L has attempts of its own in a
 log of its own. The record is kept while L lives. It follows L's start key when L is
-merged into another range, and when the range that holds it splits. How it does is
-settled with the merge's model (D-208). Otherwise the attempt has already ended and it
-applies as nothing. The same holds for a `Merge` whose shared checks fail.
+merged into another range, and when the range that holds it splits. So it holds that key.
+The batch of a merge writes the records of the range that ends under the keys of the one
+that takes it in, and the batch of a split writes each record into the half that holds
+its key (D-243). If L is not `Merging` with `begun: h`, the attempt has already ended and
+`MergeAbort` applies as nothing. The same holds for a `Merge` whose shared checks fail.
 
 **When a coordinator may propose.** It proposes `Merge` or `MergeAbort` only once it has
 applied an entry of its own term, as a leader accepts a `Change` (D-158). And one that has
@@ -1379,15 +1431,22 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
 6. The rebalancer learns completion by reading X's descriptor from X's leader. `Change`
    is answered `Done` on accept and its completion shows only as configuration entries
    (node.rs:848-856, 902-915; D-029). A leadership change before the joint entry
-   abandons the change (D-032); a rebalancer that still finds the old voters at the old
+   abandons the change (D-032), and so does the leader itself once the new server has
+   answered nothing for ten maximum election timeouts (D-245); a rebalancer that still finds the old voters at the old
    generation after a bound traces the move `abandoned` and may begin it again. `abandoned`
    says only that the operator stopped waiting. The change can still be under way in a leader
-   that goes on leading, and can complete later (#317). To begin again is an ordinary begin.
+   that goes on leading, and can complete later, for as long as the new server answers. Until
+   it has completed or is given up, the leader refuses every other change of X's voters and
+   every split of X. To begin again is an ordinary begin. A replica that the new server was
+   given is refused its question until then, and collected by step 5 after it. An operator that hears no
+   leader of X within its patience reads X's descriptor again from meta and asks the voters that it
+   names too: an earlier move that it gave up may have completed, and the leader may be on a node
+   that it does not know (D-245).
    `d` may hold a replica of X from the first attempt. Then the move is refused until `d` has
    deleted it by step 5, and the operator is told that waiting helps. If X's leader has
    another descriptor by then, the operator is told to read it again (D-234). And a
-   request for the voters already under way or in force is answered `Done` and proposes
-   nothing (DECISIONS.md:1099-1104).
+   request for the voters of the change under way or, with none under way, the voters in force
+   is answered `Done` and proposes nothing (D-029).
 
 The rebalancer traces each decision as `RebalanceMove { range, from, to, phase }`, with
 phases `begun`, `done` and `abandoned` (§8).
@@ -1629,12 +1688,18 @@ only when its consequence lands.
     that lacks R, a learner or not, is caught by the last clause if it merges at all.
     Cheap, exact.
 12. **A freeze ends only by its merge or an abort that took effect.** Fold
-    `RangeSubsumed`, `RangeMerged`, `RangeMergeAborted` and `RangeUnfrozen`, in record
-    order, by first apply across replicas. Per attempt `h` of L on R, and per subsume of
-    it at `f`: a `RangeUnfrozen { range: R, begun: h, subsumed: f }` not preceded by
-    a `RangeMergeAborted { range: L, begun: h }` is a violation; a `RangeMerged` of `h`
-    and a `RangeUnfrozen` of `h` at `f` are a violation whichever comes first; so are a
-    `RangeMerged` and a `RangeMergeAborted` of one `h`. The first clause sees an unfreeze
+    `RangeSubsumed`, `RangeMerged`, `RangeMergeAborted`, `RangeUnfrozen` and
+    `RangeDescriptor`, in record order, by first apply across replicas. An attempt is
+    known by L and `h`, a freeze by R and `f`. A `RangeUnfrozen { range: R, from: L,
+    begun: h, subsumed: f }` is a violation unless one of two records stands before it: a
+    `RangeMergeAborted { range: L, right: R, begun: h }`, or a start's statement of L that
+    only an abort of `h` leaves. That one is at an applied index above `h`, is `Live`, and
+    is otherwise the descriptor that L last had while it was `Merging` with `h`; a merge
+    raises the generation and moves the end. A crash between the abort's batch and its
+    record leaves no other trace of it. A merge and an unfreeze of one freeze or of one
+    attempt are a violation whichever comes first; so are a merge and an abort of one
+    attempt. Where a crash cut the record of a freeze, a merge or an unfreeze, the next
+    descriptor that shows it counts (D-244). The first clause sees an unfreeze
     whose apply lands before any abort of its attempt took effect; the proposal itself is
     not traced, so an unfreeze proposed early whose apply happens to follow the abort is
     seen only if the merge wins. Cheap.
@@ -1753,10 +1818,12 @@ only when its consequence lands.
     here, nor by check 14 or the re-add window below. Checks 8 and 23 read it from the next
     start (D-167). Cheap, exact.
 22. **Changes are accepted only on a live range, by a leader that has applied its term's
-    first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with check 7's map,
-    `RaftLeader`, and each leader's `RaftApply`s. A `RaftChangeAccepted` whose range's
-    descriptor at its `applied` is `Merging` or `Subsumed`, or whose leader has traced no
-    `RaftApply` of an entry of its own term, is a violation. Cheap, exact.
+    first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with every descriptor that
+    the trace has shown, those that a start states included, `RaftLeader`, and each
+    leader's `RaftApply`s. Two things are violations: a `RaftChangeAccepted` where the
+    range is `Merging` or `Subsumed` at the later of its `applied` and the last index at
+    which the accepting node has shown its own replica (D-244), and one whose leader has
+    traced no `RaftApply` of an entry of its own term. Cheap, exact.
 23. **A range comes back to a node no older than it left** (a rule fold, D-211). Fold
     `RangeCollectionAnswered`, `RangeRemoved`, `RangesRestated`, `RangeCreated`,
     `RangeDescriptor`, `RaftRefused`, and each replica's `RaftTerm`, `RaftVote` and
@@ -1876,8 +1943,9 @@ of them up and able to vote, and with `d` where `d` may lead them. A replica in
 quarantine, on a refused store or removed by its node is not able to vote. Nor is a voter
 that holds no replica yet, with a placeholder or without one, and this bound alone asks
 that of a voter (#220, D-239). An operator that begins a move of a range has said how its
-last one there ended (D-234); a subsumed range is merged or unfrozen within a bound (each
-bound measured on the correct system before it is asserted, Q39).
+last one there ended (D-234); a subsumed range is merged or unfrozen within a bound, asked
+of each freeze by itself and counted from the later of its first record and the last heal
+(each bound measured on the correct system before it is asserted, Q39).
 
 In the balance scenario, the balance check judges in windows (D-242). One follows the add
 and one the removal. A window opens one bound after the later of its change and the end of
@@ -1962,39 +2030,37 @@ sharding changes is how the history is closed, and nothing about how it is searc
 (sim/raft.rs:3022-3034), and is never a return; an operation sent to three ranges
 returns once. A write resent after a replica's `RangeMismatch` goes under a fresh `seq`
 (Q10, §3), and one resent after a refusal from a node with no replica of the range keeps
-its `seq`, on that range only (D-195); the history pairs a resend with the original
-either way: each `ClientSend` names the `seq` of its operation's `ClientInvoke` as
-`invoked`, so the proposals made under every
-`seq` of one operation close that one operation, which returns once. A replica's refusal
-of a late duplicate can still race the write's own outcome, and the resend can then apply
-the one operation twice: Q10's residual, left open (D-195, issue #327). So can a late copy
-of a send, under the same `seq`, at a server that leads the range by then and has no record
-of the operation: a replica that answered the send `NotLeader`, a node that had no replica
-when it answered, or the replica that proposed the operation and has lost its record. The
-client can be what sends the operation on, where that last one no longer leads, or its node
-has lost the range, or a late `NotLeader` reaches the client (issue #21; §3, Q10, D-195).
-The history holds that operation once, so it shows the second effect only where
+its `seq`, on that range only (D-195); the history pairs a resend with the original either
+way: each `ClientSend` names the `seq` of its operation's `ClientInvoke` as `invoked`, so
+the proposals made under every `seq` of one operation close that one operation, which
+returns once. A replica's refusal of a late duplicate cannot lead to a second effect under
+a fresh `seq`, but for a proposer that has lost its record: §3's three rules keep the
+client from it (D-249, issue #327). A late copy of a send can still apply the operation twice
+under the same `seq`, at a server that leads the range by then and has no record of the
+operation: a replica that answered the send `NotLeader`, a node that had no replica when
+it answered, or the replica that proposed the operation and has lost its record. The
+client can be what sends the operation on, where that last one no longer leads, or its
+node has lost the range, or a late `NotLeader` reaches the client (issue #21; §3, Q10,
+D-195). The history holds that operation once, so it shows the second effect only where
 another operation on the key met it, or where the operation is a `Cas` that was given its
 second proposal's answer, a failure that nothing else on the key explains. The trace
 closes pending operations as today, by their entries' fate, with two changes. Today
-`RaftProposed` records `(index, term)` and `RaftApply` records the first apply of
-`(index, entry_term)` on any server (sim/lin.rs:93-109), so with several groups in one
-trace an operation proposed at `(5, 2)` in one range would be closed by the first apply
-of `(5, 2)` in any range. The closure is keyed by `(range, index,
-term)`. And today an applied entry took effect (sim/lin.rs:8-11); with the apply check
-of §3 an entry can apply as nothing. Only an apply whose effect is `applied` closes an
-operation, and `applied` is any client command executed within its span, whatever it
-wrote, so a `Cas` whose compare failed still closes its operation with the boolean the
-model must match (RAFT.md §4). An abandoned operation with a proposal applied to that
-effect returns at the earliest such apply's durability time (D-047), with a result the
-model may choose; one
-whose every proposal applied with another effect did not take effect and leaves the
-history, as one never proposed does (sim/lin.rs:113-131); one with a proposal never
-applied stays pending. The list of an operation's proposals is already a list
-(sim/lin.rs:68, 100-103), which a resend to a second range after a definite
-`RangeMismatch` needs; it is keyed by the operation's `invoked` sequence number, and a
-`RaftProposed` under a resend's `seq` joins the list of the operation that `seq`'s
-`ClientSend` names.
+`RaftProposed` records `(index, term)` and `RaftApply` records the first apply of `(index,
+entry_term)` on any server (sim/lin.rs:93-109), so with several groups in one trace an
+operation proposed at `(5, 2)` in one range would be closed by the first apply of `(5, 2)`
+in any range. The closure is keyed by `(range, index, term)`. And today an applied entry
+took effect (sim/lin.rs:8-11); with the apply check of §3 an entry can apply as nothing.
+Only an apply whose effect is `applied` closes an operation, and `applied` is any client
+command executed within its span, whatever it wrote, so a `Cas` whose compare failed still
+closes its operation with the boolean the model must match (RAFT.md §4). An abandoned
+operation with a proposal applied to that effect returns at the earliest such apply's
+durability time (D-047), with a result the model may choose; one whose every proposal
+applied with another effect did not take effect and leaves the history, as one never
+proposed does (sim/lin.rs:113-131); one with a proposal never applied stays pending. The
+list of an operation's proposals is already a list (sim/lin.rs:68, 100-103), which a
+resend to a second range after a definite `RangeMismatch` needs; it is keyed by the
+operation's `invoked` sequence number, and a `RaftProposed` under a resend's `seq` joins
+the list of the operation that `seq`'s `ClientSend` names.
 
 **Partitioning, and why moving boundaries do not move it.** The KV model is a product of
 independent registers, so a history is linearizable iff each key's sub-history is
@@ -3015,11 +3081,12 @@ per-replica incarnation and quarantine (Q26), the re-seed shape and its variant
   checks at receipt, at a read's serving and at apply, with the apply's `effect` traced;
   `RangeMismatch` carrying the node's descriptors for the key; a write answered
   `RangeMismatch` resent under a fresh `seq` that `ClientSend`'s `invoked` pairs with the
-  original, the leader keeping its record of the original (Q10); a write with no answer
-  abandoned as pending (Q11); the client cache merged by generation, with lookups
-  through ranges 0 and 1 kept out of the history (Q36); the history closed only by an
-  apply whose effect is `applied`, with an operation's proposals gathered by `invoked`
-  (§9).
+  original, the leader keeping its record of the original (Q10), read before the span; a
+  refusal counted only from the last send's target, and a new number taken only if every send
+  went to it (D-249); a write with no answer abandoned as pending (Q11); the client cache
+  merged by generation, with lookups through ranges 0 and 1 kept out of the history (Q36);
+  the history closed only by an apply whose effect is `applied`, with an operation's
+  proposals gathered by `invoked` (§9).
 - Bootstrap (§2; Q7, Q9, Q32): exactly three bootstrap nodes, each with a fresh store
   writing the same initial state from configuration in one synced batch before its tasks
   run — ranges 0, 1 and 2, range 0's range-id counter at 3 with no block leased, a node
@@ -3649,30 +3716,32 @@ is abandoned as pending; with nothing to wait for, it is abandoned at once when 
 has moved or every server has refused it (§3, D-195). "Definite" is for the one delivery
 refused: a duplicate of a write can reach any replica that an earlier send of the same
 number went to, the leader that proposed it or a follower that answered it `NotLeader`,
-after that replica applied a split. It is refused with the new descriptors, since the
-receipt check runs before any role or record is read, and that refusal races the write's
-own outcome, so a resend under a fresh number can apply the write twice. That residual
-is recorded and left open (D-195, issue #327). A second one waits for client sessions
-(D-195, issue #21): the network's late copy of a send, proposed again by the server that
-send went to, which leads the range by then and has no record of the write. It can be a
-replica that answered the send `NotLeader`; a node that had no replica when it answered and
-holds the range since, as a voter does that had not applied a split yet; or the replica
-that proposed the write, once it has lost its record, by a restart or because the entry has
-left its log. A client still waiting on that replica can send the second copy itself: when
-the replica, its lead lost too, answers a late copy `NotLeader`; when its node, the range
-lost as well, refuses the copy, where nodes with no replica refused every other send too, or
+after that replica applied a split. A refusal of it races the write's own outcome, so a
+resend under a fresh number could apply the write twice. D-195 recorded that residual and
+left it open (issue #327). §3's three rules close it: the proposer reads its record before
+its span and does not refuse the copy, a refusal counts only from the last send's target,
+and the write takes a fresh number only if every send went to the server that refused it
+(D-249). A proposer that has lost its record is the one case left. A second one waits for
+client sessions (D-195, issue #21): the network's late copy of a send, proposed
+again by the server that send went to, which leads the range by then and has no record of
+the write. It can be a replica that answered the send `NotLeader`; a node that had no
+replica when it answered and holds the range since, as a voter does that had not applied a
+split yet; or the replica that proposed the write, once it has lost its record by a
+restart. A client still waiting on that replica can send the second copy itself: when the
+replica, its lead lost too, answers a late copy `NotLeader`; when its node, the range lost
+as well, refuses the copy, where nodes with no replica refused every other send too, or
 answers `NotLeader` while the range is being created again; and when a `NotLeader` comes
-late, one that the replica gave before it led or, before a node with no replica has refused
-the write, one from any other server. Wherever the client is still waiting when the write is
-proposed again, a `Cas` can answer that it failed though it took effect. So a write that
-goes on past the refusal of a node with no replica can take effect twice, where a client that
-stopped there would have applied it at most once. The hole the review found — a refused write
-forgotten by the leader, resent, applied in R, then R merged back so a delayed copy of the original
-applies again — is the same class as seed 42's duplicate-proposal bug (D-026,
-DECISIONS.md:872-876), and the implementing entry says so. Reason: a receipt check alone
-lets a split miss proposals in flight, and the apply check makes `RangeMismatch`
-definite; a fresh `seq` with the original's record kept answers the resend without
-letting a copy of the original apply twice (§3, §9).
+late, one that the replica gave before it led or, before a node with no replica has
+refused the write, one from any other server. Wherever the client is still waiting when
+the write is proposed again, a `Cas` can answer that it failed though it took effect. So a
+write that goes on past the refusal of a node with no replica can take effect twice, where
+a client that stopped there would have applied it at most once. The hole the review found
+— a refused write forgotten by the leader, resent, applied in R, then R merged back so a
+delayed copy of the original applies again — is the same class as seed 42's
+duplicate-proposal bug (D-026, DECISIONS.md:872-876), and the implementing entry says so.
+Reason: a receipt check alone lets a split miss proposals in flight, and the apply check
+makes `RangeMismatch` definite; a fresh `seq` with the original's record kept answers the
+resend without letting a copy of the original apply twice (§3, §9).
 
 **Q11. Client sessions in Phase 3.** _Answered by precedent._ No client sessions in
 Phase 3 (CLAUDE.md: never widen scope inside a phase; D-026). A write with no answer is
