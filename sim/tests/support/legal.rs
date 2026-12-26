@@ -464,6 +464,180 @@ impl Run {
         self.records
     }
 
+    /// The records of a run in which the ranges go in pairs, and in each pair the left one begins
+    /// two merges with the right one. The right one is frozen for each, and each is given up.
+    // D-256
+    pub fn attempts(mut self) -> Vec<(Option<u64>, TraceEvent)> {
+        for &[range, right] in self.begun().as_chunks::<2>().0 {
+            self.given_up_twice(range, right);
+        }
+        self.records
+    }
+
+    /// The same run, but that the left range of each pair then begins again and takes the right
+    /// one in, before the next pair begins. The entry that merges removes the right one's replica
+    /// on each node. At the end node 3 starts again, with its marks of the ranges that are gone.
+    // D-256
+    pub fn merges(mut self) -> Vec<(Option<u64>, TraceEvent)> {
+        let begun = self.entries + 5;
+        let ranges = self.begun();
+        let pairs = ranges.as_chunks::<2>().0;
+        for &[range, right] in pairs {
+            self.given_up_twice(range, right);
+            self.frozen(range, right, begun);
+            let merged = TraceEvent::RangeMerged {
+                range,
+                right,
+                begun,
+                index: begun + 1,
+                right_index: begun,
+                right_generation: 1,
+                right_applied: begun,
+            };
+            let grown = (right + 1, 2, RangeState::Live);
+            self.took(range, begun + 1, Some(merged), &grown);
+        }
+        let node = NodeId::new(3);
+        self.say(3, TraceEvent::NodeCrashed { node });
+        for &[range, right] in pairs {
+            self.recovered(3, range, 2_000_000_000 + range * 10 + 3, (begun + 1, 1));
+            self.holds(3, range, begun + 1, &(right + 1, 2, RangeState::Live));
+        }
+        let started = TraceEvent::RangesRestated {
+            ranges: pairs.iter().map(|[range, _]| *range).collect(),
+            run: 23,
+            departed: pairs.iter().map(|[_, right]| (*right, u64::MAX)).collect(),
+        };
+        self.say(3, started);
+        self.records
+    }
+
+    fn given_up_twice(&mut self, range: u64, right: u64) {
+        for begun in [self.entries + 1, self.entries + 3] {
+            self.frozen(range, right, begun);
+            self.merge_given_up(range, right, begun);
+        }
+    }
+
+    /// `range` begins an attempt at `begun`, and `right` is frozen for it at the same index of its
+    /// own log.
+    fn frozen(&mut self, range: u64, right: u64, begun: u64) {
+        let merging = RangeState::Merging {
+            right,
+            right_generation: 1,
+            begun,
+        };
+        self.took(range, begun, None, &(range + 1, 1, merging));
+        let subsumed = TraceEvent::RangeSubsumed {
+            range: right,
+            into: range,
+            begun,
+            index: begun,
+            generation: 1,
+            voters: NODES.to_vec(),
+        };
+        let frozen = RangeState::Subsumed {
+            into: range,
+            into_start: user_key(&key_of(range)),
+            begun,
+            index: begun,
+        };
+        self.took(right, begun, Some(subsumed), &(right + 1, 1, frozen));
+    }
+
+    /// `range` gives the attempt at `begun` up, and then `right` is let go.
+    fn merge_given_up(&mut self, range: u64, right: u64, begun: u64) {
+        let index = begun + 1;
+        let aborted = TraceEvent::RangeMergeAborted {
+            range,
+            right,
+            begun,
+            index,
+        };
+        self.took(
+            range,
+            index,
+            Some(aborted),
+            &(range + 1, 1, RangeState::Live),
+        );
+        let unfrozen = TraceEvent::RangeUnfrozen {
+            range: right,
+            from: range,
+            begun,
+            subsumed: begun,
+            index,
+        };
+        self.took(
+            right,
+            index,
+            Some(unfrozen),
+            &(right + 1, 1, RangeState::Live),
+        );
+    }
+
+    /// `node` says that it has `range`, by the entry at `index`, up to the first key of another
+    /// one, at a generation and in a state.
+    fn holds(
+        &mut self,
+        node: u64,
+        range: u64,
+        index: u64,
+        (end, generation, state): &(u64, u64, RangeState),
+    ) {
+        let descriptor = TraceEvent::RangeDescriptor {
+            range,
+            index,
+            applied: index,
+            start: user_key(&key_of(range)),
+            end: user_key(&key_of(*end)),
+            generation: *generation,
+            voters: NODES.to_vec(),
+            state: state.clone(),
+        };
+        self.say(node, descriptor);
+    }
+
+    /// Every replica of `range` applies the entry at `index`, says `of` it, and has the range as
+    /// `held` says. If the entry merges, its node gives up its replica of the right range first.
+    fn took(
+        &mut self,
+        range: u64,
+        index: u64,
+        of: Option<TraceEvent>,
+        held: &(u64, u64, RangeState),
+    ) {
+        for server in Self::cast(range) {
+            self.append(server, range, index, 1);
+        }
+        for server in Self::cast(range) {
+            self.commit(server, range, index, 1);
+            if let Some(of) = &of {
+                self.say(server, of.clone());
+            }
+            if let Some(TraceEvent::RangeMerged { right, .. }) = of {
+                let removed = TraceEvent::RangeRemoved {
+                    range: right,
+                    generation: 1,
+                    incarnation: 1_000_000_000 + right * 10 + server,
+                    cause: RangeRemovedCause::Merged,
+                    kept: None,
+                };
+                self.say(server, removed);
+            }
+            self.holds(server, range, index, held);
+            let apply = TraceEvent::RaftApply {
+                server,
+                range,
+                index,
+                entry_term: 1,
+                hash: range * 1_000_003 + index * 101 + 1,
+                key: None,
+                effect: ApplyEffect::Took,
+            };
+            self.say(server, apply);
+        }
+    }
+
     /// The records of a run that the check on how evenly the cluster is loaded judges from the third
     /// node's registration on. Each range then has another leader and the first one again, and one of
     /// its replicas goes and comes back, so no node is ever off the mean by more than one. At the end
