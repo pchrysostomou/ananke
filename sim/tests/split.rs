@@ -51,16 +51,24 @@
 // D-181: shape (iii) under `SplitNotAtomicWithDescriptor`.
 // D-232: a leader that comes back with a split no node has traced.
 
+use std::collections::BTreeSet;
+use std::time::Duration;
+
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
 use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
+use ananke_raft::core::{Variant, Variants};
 use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::shard::moves::placements;
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
+use ananke_sim::split::placeholder::{
+    AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, LONG_STREAM, MOST_OFFICES,
+    MOST_OFFICES_LONG, Stood, run_long, run_lost_and_behind, run_two_candidates,
+};
 use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
     lin, r#move, raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace,
@@ -133,34 +141,79 @@ fn the_right_half_elects_at_once(report: &split::Report) -> Result<(), String> {
     ))
 }
 
-/// Shape (ii) on the correct system, every seed of the tier: the run passes its checks,
-/// the shape is built and a vote request of the right half reached `x` before `x`
+/// Shape (ii) on the correct system, every seed of the tier: `x`'s placeholder votes, since
+/// its engine has never held the right half. So the right half has a leader while the node that
+/// led it is down, and that leader brings `x` its replica.
+// D-251
+#[test]
+fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
+    vote_shape(RangeVariants::correct(), |report| {
+        let (Some(crash), Some((_, right))) = (report.healed, report.split) else {
+            return Err(format!("seed {}: no split or no heal", report.seed));
+        };
+        let back = report.records.iter().position(|record| {
+            record.at > crash && matches!(record.event, TraceEvent::RangesRestated { .. })
+        });
+        let led = report.records.iter().position(|record| {
+            record.at > crash
+                && matches!(&record.event, TraceEvent::RaftLeader { range, .. } if *range == right)
+        });
+        let granted = grants_by_x_before_its_creation(report);
+        let created = report.x_created_right_at();
+        let while_down = |at: Option<usize>| at.is_some_and(|at| back.is_none_or(|back| at < back));
+        if granted > 0 && while_down(led) && while_down(created) {
+            return Ok(());
+        }
+        Err(format!(
+            "seed {}: with one node of three down the right half has its leader at record {led:?} \
+             and node {} its replica at {created:?}, after {granted} grants of its placeholder; \
+             the crashed node was back at {back:?} (SHARD.md §5, Q22)",
+            report.seed, report.x
+        ))
+    });
+}
+
+/// Shape (ii) as it was before a placeholder voted, every seed of the tier: the run passes its
+/// checks, the shape is built and a vote request of the right half reached `x` before `x`
 /// created it, and `x` granted none of them. `x`'s right half comes once the crashed
 /// node is back and the right half elects without `x`, from that leader's stream to `x`'s
 /// placeholder: measured before it was asserted, on the first seeds, 2.1 to 2.6 s after
-/// the heal, past the ten maximum election timeouts the crashed node is down for. Before
-/// that the other two elect its first leader at once: over a thousand seeds this took 22 ms at
-/// the median and 35 ms at most, from when the second of them was made (D-215).
+/// the heal, past the ten maximum election timeouts the crashed node is down for.
+// D-251
 #[test]
-fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
+fn every_seed_of_the_vote_shape_waits_for_the_crashed_node_where_no_placeholder_votes() {
+    let silent = RangeVariants::of(&[RangeVariant::PlaceholderNeverVotes]);
+    vote_shape(silent, |report| {
+        match grants_by_x_before_its_creation(report) {
+            0 => Ok(()),
+            granted => Err(format!(
+                "seed {}: node {} granted the right half {granted} votes or pre-votes before it \
+                 created the right half, where its placeholder votes for nobody (SHARD.md §5, Q22)",
+                report.seed, report.x
+            )),
+        }
+    });
+}
+
+/// Shape (ii) under `variants`, every seed of the tier: the run passes its checks, the shape is
+/// built and `also` holds of it. Before the cut's end the other two elect the right half's first
+/// leader at once: over a thousand seeds this took 22 ms at the median and 35 ms at most, from
+/// when the second of them was made (D-215).
+fn vote_shape(variants: RangeVariants, also: impl Fn(&split::Report) -> Result<(), String> + Sync) {
     let seeds = seeds();
     // D-216: how often the checks that can have nothing to judge had something.
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
-        let report = split::run(seed, RangeVariants::correct());
+        let report = split::run(seed, variants);
         let had = invariants::judged(&report.records);
+        // D-251: a leader counts no answer that says more than its own log holds.
+        assert_eq!(
+            had.beyond, 0,
+            "seed {seed}: an answer said more than its leader's log holds"
+        );
         *tally(&judged) += had;
-        let outcome = report.check().and_then(|()| report.shape()).and_then(|()| {
-            match grants_by_x_before_its_creation(&report) {
-                0 => Ok(()),
-                granted => Err(format!(
-                    "seed {seed}: node {} granted the right half {granted} votes or pre-votes \
-                     before it created the right half, where a placeholder grants nothing \
-                     (SHARD.md §5, Q22)",
-                    report.x
-                )),
-            }
-        });
+        let shaped = report.check().and_then(|()| report.shape());
+        let outcome = shaped.and_then(|()| also(&report));
         let outcome = outcome.and_then(|()| the_right_half_elects_at_once(&report));
         if outcome.is_err() {
             write_trace(&format!("split-vote-{seed}"), &report.jsonl());
@@ -178,7 +231,7 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
     );
     let verdicts: Vec<Result<(), String>> =
         outcomes.into_iter().map(|(outcome, _)| outcome).collect();
-    verdict(&verdicts).expect("the correct node passes every seed of shape (ii)");
+    verdict(&verdicts).expect("every seed of shape (ii) passes");
 }
 
 /// Shape (ii) under `UninitialisedReplicaVotes`, every seed of the tier: the shape is
@@ -913,22 +966,73 @@ fn late_line(measured: &[&LateMeasured]) -> String {
     )
 }
 
-/// Copies (i) to (iii) were refused at receipt by their targets, and each copier got that
-/// refusal and nothing else: one message, from its target, a `RangeMismatch` for P and W's
-/// `(client, seq)` carrying P's descriptor, as a replica's refusal does, delivered. Copy
-/// (iv) was answered by node 4, which holds no replica of P, as a node with no replica
-/// answers (SHARD.md §3; D-195): traced `RangeUnheldAnswered` once and never refused as a
-/// replica, and its copier got that answer and nothing else, one message from node 4, a
-/// `RangeMismatch` for P and W's `(client, seq)` carrying no descriptor of P, delivered.
-/// No copy was proposed, and nothing proposed W's `(client, seq)` but `L`, once, for W
-/// itself.
+/// What `L`, which proposed W, does with a late copy of it (SHARD.md §3; #327).
+// D-249
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtTheProposer {
+    /// Nothing, for as long as it holds P: it reads its record of W before its span, and the
+    /// record stands when W's entry has left its log (`once::may_stand`).
+    Silence,
+    /// The server before that, under `SpanBeforeRecord`. It refuses the copy at receipt. With the
+    /// receipt check off it is silent while W's entry is in its log, and proposes the copy after.
+    Refusal,
+}
+
+impl AtTheProposer {
+    /// `with`, on the server that does so.
+    fn set(self, with: &[RangeVariant]) -> RangeVariants {
+        let set = RangeVariants::of(with);
+        match self {
+            AtTheProposer::Silence => set,
+            AtTheProposer::Refusal => set.with(RangeVariant::SpanBeforeRecord),
+        }
+    }
+
+    /// The end of the name of a run's file.
+    fn name(self) -> &'static str {
+        match self {
+            AtTheProposer::Silence => "",
+            AtTheProposer::Refusal => "-span-first",
+        }
+    }
+}
+
+/// `L` neither proposed nor refused `copy`, and its copier gets no message of any kind to the end
+/// of the run.
+fn met_with_silence(report: &split::LateCopy, copy: &split::CopySent) -> Result<(), String> {
+    let answered = report.answered(copy);
+    if answered != split::CopyAnswered::default() {
+        return Err(format!(
+            "seed {}: copy {} was answered {answered:?}, where L, which proposed W, keeps its \
+             record of it, neither proposes nor refuses a copy, and sends its copier nothing \
+             (SHARD.md §3, Q10)",
+            report.seed,
+            copy.to.name()
+        ));
+    }
+    Ok(())
+}
+
+/// Copies (i) and (ii), to `L`, met with silence, or were refused as copy (iii) was, as `at_l`
+/// says. A refusal is at receipt, by the copy's target, and each copier got that refusal and
+/// nothing else: one message, from its target, a `RangeMismatch` for P and W's `(client, seq)`
+/// carrying P's descriptor, as a replica's refusal does, delivered. Copy (iv) was answered by
+/// node 4, which holds no replica of P, as a node with no replica answers (SHARD.md §3; D-195):
+/// traced `RangeUnheldAnswered` once and never refused as a replica, and its copier got that
+/// answer and nothing else, one message from node 4, a `RangeMismatch` for P and W's `(client,
+/// seq)` carrying no descriptor of P, delivered. No copy was proposed, and nothing proposed W's
+/// `(client, seq)` but `L`, once, for W itself.
 ///
 /// Until D-195 copy (iv) was exempt: the node dropped a client's request for a range it
 /// holds no core of before the receipt check, counting it and answering nothing, which
 /// PROPOSED D-147 recorded against SHARD.md §3 (#276).
-fn every_copy_refused_at_receipt(report: &split::LateCopy) -> Result<(), String> {
+fn no_copy_is_proposed(report: &split::LateCopy, at_l: AtTheProposer) -> Result<(), String> {
     let seed = report.seed;
     for copy in &report.copies {
+        if at_l == AtTheProposer::Silence && copy.to.is_to_the_proposer() {
+            met_with_silence(report, copy)?;
+            continue;
+        }
         let answered = report.answered(copy);
         let unheld = copy.to == split::CopyTo::NoReplica;
         let refused = if unheld {
@@ -987,44 +1091,38 @@ fn every_copy_refused_at_receipt(report: &split::LateCopy) -> Result<(), String>
     Ok(())
 }
 
-/// **Q10's late copy, as far as a split reaches it, on the correct node** (SHARD.md §3,
-/// "Why a resend takes a fresh `seq`"; Q10; PROPOSED D-147), every seed, at every tier.
-/// `split::run_late_copy` builds a write W proposed by P's leader `L` above P's split, so
-/// refused at apply, resent under a fresh `seq` and applied in R, then overwritten through
-/// R; and delivers W's bytes again to `L` with W's entry still in its log, to `L` past its
-/// compaction, to P's next leader after a transfer, and to node 4, which holds no P. On every
-/// seed: the shape is built; W applied `out_of_span` on `L` and was answered `RangeMismatch`
-/// at apply, once in the run; copies (i) to (iii) were refused at receipt by their targets,
-/// and each copier got that refusal and no other message, matched by the copier's address
-/// and decoded for P and W's `(client, seq)`; copy (iv) was not proposed, and nothing
-/// proposed W's `(client, seq)` again; W's operation took effect at exactly one entry, its
-/// resend's in R, counted from every `RaftProposed` and every `RaftApply`, since the history
-/// closes an operation at its first apply and would not see a second (D-131); the read after
-/// the copies found the overwrite; and the run's checks and the history pass.
+/// **Q10's late copy, as far as a split reaches it** (SHARD.md §3, "Why a resend takes a fresh
+/// `seq`"; Q10; PROPOSED D-147), on the server that `at_l` names, every seed, at every tier.
+/// `split::run_late_copy` builds a write W proposed by P's leader `L` above P's split, so refused
+/// at apply, resent under a fresh `seq` and applied in R, then overwritten through R; and
+/// delivers W's bytes again to `L` with W's entry still in its log, to `L` past its compaction,
+/// to P's next leader after a transfer, and to node 4, which holds no P. On every seed: the shape
+/// is built; W applied `out_of_span` on `L` and was answered `RangeMismatch` at apply, once in
+/// the run; copies (i) and (ii) met at `L` what `at_l` says, and copy (iii) was refused at
+/// receipt, and each copier got its target's refusal and no other message, or none, matched by
+/// the copier's address and decoded for P and W's `(client, seq)`; copy (iv) was not proposed,
+/// and nothing proposed W's `(client, seq)` again; W's operation took effect at exactly one
+/// entry, its resend's in R, counted from every `RaftProposed` and every `RaftApply`, since the
+/// history closes an operation at its first apply and would not see a second (D-131); the read
+/// after the copies found the overwrite; and the run's checks and the history pass.
 ///
-/// What this does **not** show. On the correct node the receipt check, which runs before
-/// the leader's record of W is read (`ServerHost::local_input`), refuses every copy that
-/// reaches a replica of P: the leader's own copy of P is narrowed by the split's apply,
-/// which comes before W's. So the
-/// leader's record, which Q10 says it keeps, is never consulted here, and a leader that
-/// forgot it would pass this test. The record shows only with the receipt check off, in
-/// `TrustStaleDescriptor`'s test below. And the hole Q10 names, a copy after R merges back
-/// into P, where P's span covers the key again and only the record stops the copy, needs
-/// Stage E's merge: it is Stage E's to build.
+/// What this does **not** show. The hole Q10 names, a copy after R merges back into P, where P's
+/// span covers the key again and only the record stops the copy, needs Stage E's merge: it is
+/// Stage E's to build.
 // PROPOSED(D-147)
-#[test]
-fn a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once() {
+// D-249: what `L` does with a copy.
+fn the_late_copy_of_a_write_refused_at_apply(at_l: AtTheProposer) {
     let seeds = seeds();
     // D-216: how often the checks that can have nothing to judge had something.
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
-        let report = split::run_late_copy(seed, RangeVariants::correct());
+        let report = split::run_late_copy(seed, at_l.set(&[]));
         let had = invariants::judged(&report.records);
         *tally(&judged) += had;
         let outcome = report
             .built()
             .and_then(|()| report.refused_at_apply())
-            .and_then(|()| every_copy_refused_at_receipt(&report))
+            .and_then(|()| no_copy_is_proposed(&report, at_l))
             .and_then(|()| match report.mismatches_at_apply() {
                 1 => Ok(()),
                 n => Err(format!(
@@ -1037,16 +1135,48 @@ fn a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effec
             .and_then(|()| report.check())
             .and_then(|()| report.linearizable());
         if outcome.is_err() {
-            write_trace(&format!("split-late-copy-{seed}"), &report.jsonl());
+            write_trace(
+                &format!("split-late-copy{}-{seed}", at_l.name()),
+                &report.jsonl(),
+            );
         }
         (outcome, late_measured(&report))
     });
     let measured: Vec<&LateMeasured> = outcomes.iter().map(|(_, m)| m).collect();
-    println!("split's late copy: {}", judged.into_inner().unwrap());
-    println!("split's late copy: {seeds} seeds; {}", late_line(&measured));
+    println!(
+        "split's late copy, {at_l:?}: {}",
+        judged.into_inner().unwrap()
+    );
+    println!(
+        "split's late copy, {at_l:?}: {seeds} seeds; {}",
+        late_line(&measured)
+    );
     let verdicts: Vec<Result<(), String>> =
         outcomes.into_iter().map(|(outcome, _)| outcome).collect();
-    verdict(&verdicts).expect("every late copy is refused at receipt and W takes effect once");
+    verdict(&verdicts).expect("no late copy is proposed and W takes effect once");
+}
+
+/// **A late copy of a write that was refused at apply meets silence at the server that proposed
+/// it, and the write takes effect once**: [`the_late_copy_of_a_write_refused_at_apply`] on the
+/// correct node, whose record of W is read before its span (#327). A leader that forgot W would
+/// refuse copies (i) and (ii) and fail here, and so would one whose record ended with its log.
+// D-249
+#[test]
+fn a_late_copy_of_a_write_refused_at_apply_meets_silence_where_it_was_proposed_and_takes_effect_once()
+ {
+    the_late_copy_of_a_write_refused_at_apply(AtTheProposer::Silence);
+}
+
+/// The same on the server before that, `SpanBeforeRecord`. Its receipt check runs before the
+/// leader's record of W is read (`ServerHost::local_input`), and refuses every copy that reaches
+/// a replica of P: the leader's own copy of P is narrowed by the split's apply, which comes
+/// before W's. So the leader's record, which Q10 says it keeps, is never consulted here, and a
+/// leader that forgot it would pass this test. On this server the record shows only with the
+/// receipt check off, in `TrustStaleDescriptor`'s test below.
+// PROPOSED(D-147)
+#[test]
+fn a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effect_once() {
+    the_late_copy_of_a_write_refused_at_apply(AtTheProposer::Refusal);
 }
 
 /// The entry `proposal`, (server, index, term) in P, applied on at least one replica and
@@ -1085,16 +1215,23 @@ fn copy_to(report: &split::LateCopy, to: split::CopyTo) -> Result<split::CopySen
 /// A copy of W and its one proposal inside the copy's records, as (server, index, term).
 type ProposedCopy = (split::CopySent, (u64, u64, u64));
 
-/// The copies past the record's window, (ii) to `L` past its compaction and (iii) to P's
-/// next leader, each with its one proposal of W's `(client, seq)` inside the copy's
-/// records, by its target.
-fn copies_past_the_window(report: &split::LateCopy) -> Result<Vec<ProposedCopy>, String> {
+/// The copies past the record's window, each with its one proposal of W's `(client, seq)` inside
+/// the copy's records, by its target: (iii) to P's next leader, which has no record of W, and
+/// (ii) to `L` past its compaction where `at_l`'s record ends there.
+fn copies_past_the_window(
+    report: &split::LateCopy,
+    at_l: AtTheProposer,
+) -> Result<Vec<ProposedCopy>, String> {
     let mut past = Vec::new();
     for to in [
         split::CopyTo::LeaderPastCompaction,
         split::CopyTo::NextLeader,
     ] {
         let copy = copy_to(report, to)?;
+        if at_l == AtTheProposer::Silence && to.is_to_the_proposer() {
+            met_with_silence(report, &copy)?;
+            continue;
+        }
         let answered = report.answered(&copy);
         match answered.proposed.as_slice() {
             [proposal] if proposal.0 == copy.target => past.push((copy, *proposal)),
@@ -1114,11 +1251,11 @@ fn copies_past_the_window(report: &split::LateCopy) -> Result<Vec<ProposedCopy>,
 }
 
 /// The entries of W's `(client, seq)` the run should hold past the record's window, as
-/// (server, range, index, term) in trace order: W's own, by `L` in P at `i_w`, then copy
-/// (ii)'s proposal by `L` and copy (iii)'s by P's next leader, each inside its copy's
-/// records.
+/// (server, range, index, term) in trace order: W's own, by `L` in P at `i_w`, then the proposal
+/// of each of [`copies_past_the_window`], inside its copy's records.
 fn w_and_the_copies_past_the_window(
     report: &split::LateCopy,
+    at_l: AtTheProposer,
 ) -> Result<Vec<(u64, u64, u64, u64)>, String> {
     let (Some((leader, _)), Some((index, term))) = (report.leader, report.original) else {
         return Err(format!(
@@ -1127,30 +1264,25 @@ fn w_and_the_copies_past_the_window(
         ));
     };
     let mut entries = vec![(leader, split::PARENT, index, term)];
-    for (_, (server, index, term)) in copies_past_the_window(report)? {
+    for (_, (server, index, term)) in copies_past_the_window(report, at_l)? {
         entries.push((server, split::PARENT, index, term));
     }
     Ok(entries)
 }
 
-/// The leader's record under `TrustStaleDescriptor`: copy (i) is neither proposed nor
-/// refused, and its copier gets no message of any kind to the end of the run; copies (ii)
-/// and (iii) are each proposed once, by their target, apply `out_of_span` on every replica,
-/// and their copiers each get one message, from the target, a `RangeMismatch` for P and
-/// W's `(client, seq)`, delivered; copy (iv) is not proposed by a node with no P, and that
-/// node answers it once as a node with no replica (D-195).
-fn the_record_holds_inside_its_window(report: &split::LateCopy) -> Result<(), String> {
+/// The leader's record under `TrustStaleDescriptor`: copy (i) is neither proposed nor refused,
+/// and its copier gets no message of any kind to the end of the run, and so copy (ii) where
+/// `at_l`'s record outlives W's entry; each of [`copies_past_the_window`] is proposed once, by
+/// its target, applies `out_of_span` on every replica, and its copier gets one message, from the
+/// target, a `RangeMismatch` for P and W's `(client, seq)`, delivered; copy (iv) is not proposed
+/// by a node with no P, and that node answers it once as a node with no replica (D-195).
+fn the_record_holds_inside_its_window(
+    report: &split::LateCopy,
+    at_l: AtTheProposer,
+) -> Result<(), String> {
     let seed = report.seed;
-    let within = copy_to(report, split::CopyTo::LeaderInWindow)?;
-    let answered = report.answered(&within);
-    if answered != split::CopyAnswered::default() {
-        return Err(format!(
-            "seed {seed}: copy (i), delivered to L with W's entry still in its log, was \
-             answered {answered:?}, where L keeps its record of W, neither proposes nor \
-             refuses a copy of it, and sends its copier nothing (SHARD.md §3, Q10)"
-        ));
-    }
-    for (past, proposal) in copies_past_the_window(report)? {
+    met_with_silence(report, &copy_to(report, split::CopyTo::LeaderInWindow)?)?;
+    for (past, proposal) in copies_past_the_window(report, at_l)? {
         applied_out_of_span(report, &past, proposal)?;
         let replies = report.answered(&past).replies;
         match replies.as_slice() {
@@ -1183,72 +1315,69 @@ fn the_record_holds_inside_its_window(report: &split::LateCopy) -> Result<(), St
 }
 
 /// Over the whole run, not only inside the copies' records, W's `(client, seq)` was
-/// proposed at W's own entry and once by each of copies (ii)'s and (iii)'s targets, and
-/// nowhere else, and answered `RangeMismatch` at apply once for each of the three.
-fn proposed_only_at_w_and_past_the_window(report: &split::LateCopy) -> Result<(), String> {
+/// proposed at W's own entry and once by the target of each of [`copies_past_the_window`], and
+/// nowhere else, and answered `RangeMismatch` at apply once for each of these entries.
+fn proposed_only_at_w_and_past_the_window(
+    report: &split::LateCopy,
+    at_l: AtTheProposer,
+) -> Result<(), String> {
     let seed = report.seed;
-    let expected = w_and_the_copies_past_the_window(report)?;
+    let expected = w_and_the_copies_past_the_window(report, at_l)?;
     let proposals = report.proposals_of_the_original();
     if proposals != expected {
         return Err(format!(
             "seed {seed}: W's (client, seq) was proposed at {proposals:?} in the run, where \
-             it is proposed at W's own entry and once by each of copies (ii)'s and (iii)'s \
-             targets, {expected:?}, and nowhere else (D-104's note on D-097)"
+             it is proposed at W's own entry and once by the target of each copy past the \
+             record's window, {expected:?}, and nowhere else (D-104's note on D-097)"
         ));
     }
     match report.mismatches_at_apply() {
-        3 => Ok(()),
+        n if n == expected.len() => Ok(()),
         n => Err(format!(
             "seed {seed}: W's (client, seq) was answered RangeMismatch at apply {n} times, \
-             where W's apply and copies (ii)'s and (iii)'s each answer it once (SHARD.md §3)"
+             where the applies of {expected:?} each answer it once (SHARD.md §3)"
         )),
     }
 }
 
-/// **Under `TrustStaleDescriptor` the leader keeps its record past an out-of-span apply,
-/// while W's entry is in its log** (SHARD.md §3, Q10; PROPOSED D-147), every seed, at
-/// every tier. The variant skips the receipt check (SHARD.md §10, Q38), which on the
-/// correct node refuses every copy before the record is read; here the record is what
-/// stands. The same run as the correct node's test beside it. On every seed: the shape is
-/// built and W was refused at apply on `L`. Copy (i), delivered to `L` while `L` led P,
-/// after W applied `out_of_span` there with W's entry still in `L`'s log, is neither
-/// proposed nor refused, and no message of any kind is sent to its copier to the end of the
-/// run, read from the network's trace to the copier's address: `L` kept its record of W,
-/// Q10's "keeps (does not forget) its record of the original". Copy (ii), past `L`'s
-/// compaction, and copy (iii), at P's next leader, which holds no record of W, are each
-/// proposed again and apply `out_of_span` on every replica, never `applied`, and each
-/// copier gets its target's `RangeMismatch` for P and W's `(client, seq)` and nothing else:
-/// the window D-104's note on D-097 names, made concrete, with the apply check behind
-/// receipt. Over the whole run W's `(client, seq)` was proposed at those three
-/// entries and no other, each answered `RangeMismatch` at apply once. W's operation still
-/// took effect at exactly one entry, its resend's in R, the read found the overwrite, and
-/// the run's checks and the history pass.
+/// **Under `TrustStaleDescriptor` the leader keeps its record past an out-of-span apply**
+/// (SHARD.md §3, Q10; PROPOSED D-147), on the server that `at_l` names, every seed, at every
+/// tier. The variant skips the receipt check (SHARD.md §10, Q38), so the record is what stands.
+/// The same run as [`the_late_copy_of_a_write_refused_at_apply`]. On every seed: the shape is
+/// built and W was refused at apply on `L`. Copy (i), delivered to `L` while `L` led P, after W
+/// applied `out_of_span` there with W's entry still in `L`'s log, is neither proposed nor
+/// refused, and no message of any kind is sent to its copier to the end of the run, read from the
+/// network's trace to the copier's address: `L` kept its record of W, Q10's "keeps (does not
+/// forget) its record of the original". Copy (iii), at P's next leader, which holds no record of
+/// W, and for [`AtTheProposer::Refusal`] copy (ii), past `L`'s compaction, are each proposed
+/// again and apply `out_of_span` on every replica, never `applied`, and each copier gets its
+/// target's `RangeMismatch` for P and W's `(client, seq)` and nothing else: the window D-104's
+/// note on D-097 names, made concrete, with the apply check behind receipt. Over the whole run
+/// W's `(client, seq)` was proposed at W's own entry and those and no other, each answered
+/// `RangeMismatch` at apply once. W's operation still took effect at exactly one entry, its
+/// resend's in R, the read found the overwrite, and the run's checks and the history pass.
 ///
 /// What this does not show: a copy past the window that the apply check does not refuse.
 /// Before a merge none exists, since P's span no longer covers the key; after a merge it
 /// would apply, and that is #21's residual, which D-104's note carries.
 // PROPOSED(D-147)
-#[test]
-fn under_trust_stale_descriptor_the_leader_keeps_its_record_past_an_out_of_span_apply_while_its_entry_is_in_its_log()
- {
+// D-249: what `L` does with a copy.
+fn the_leader_keeps_its_record(at_l: AtTheProposer) {
     let seeds = seeds();
     let outcomes = sweep(seeds, |seed| {
-        let report = split::run_late_copy(
-            seed,
-            RangeVariants::of(&[RangeVariant::TrustStaleDescriptor]),
-        );
+        let report = split::run_late_copy(seed, at_l.set(&[RangeVariant::TrustStaleDescriptor]));
         let outcome = report
             .built()
             .and_then(|()| report.refused_at_apply())
-            .and_then(|()| the_record_holds_inside_its_window(&report))
-            .and_then(|()| proposed_only_at_w_and_past_the_window(&report))
+            .and_then(|()| the_record_holds_inside_its_window(&report, at_l))
+            .and_then(|()| proposed_only_at_w_and_past_the_window(&report, at_l))
             .and_then(|()| report.took_effect_once())
             .and_then(|()| report.read_the_overwrite())
             .and_then(|()| report.check())
             .and_then(|()| report.linearizable());
         if outcome.is_err() {
             write_trace(
-                &format!("split-late-copy-trust-stale-{seed}"),
+                &format!("split-late-copy-trust-stale{}-{seed}", at_l.name()),
                 &report.jsonl(),
             );
         }
@@ -1256,18 +1385,38 @@ fn under_trust_stale_descriptor_the_leader_keeps_its_record_past_an_out_of_span_
     });
     let measured: Vec<&LateMeasured> = outcomes.iter().map(|(_, m)| m).collect();
     println!(
-        "split's late copy under TrustStaleDescriptor: {seeds} seeds; {}",
+        "split's late copy under TrustStaleDescriptor, {at_l:?}: {seeds} seeds; {}",
         late_line(&measured)
     );
     let verdicts: Vec<Result<(), String>> =
         outcomes.into_iter().map(|(outcome, _)| outcome).collect();
-    verdict(&verdicts).expect("L keeps its record of W while W's entry is in its log");
+    verdict(&verdicts).expect("L keeps its record of W");
 }
 
-/// W's operation took effect at exactly W's own entry and copies (ii)'s and (iii)'s,
-/// each applied `applied` on some replica, and at no other entry.
-fn took_effect_at_w_and_past_the_window(report: &split::LateCopy) -> Result<(), String> {
-    let expected = w_and_the_copies_past_the_window(report)?;
+/// **The leader's record outlives W's entry**: [`the_leader_keeps_its_record`] on the correct
+/// node, where copy (ii), past `L`'s compaction, meets the same silence as copy (i) (#327).
+// D-249
+#[test]
+fn under_trust_stale_descriptor_the_leader_keeps_its_record_past_its_compaction() {
+    the_leader_keeps_its_record(AtTheProposer::Silence);
+}
+
+/// The server before that, `SpanBeforeRecord`: its record of W stands while W's entry is in its
+/// log, and copy (ii) is proposed again.
+// PROPOSED(D-147)
+#[test]
+fn under_trust_stale_descriptor_the_leader_keeps_its_record_past_an_out_of_span_apply_while_its_entry_is_in_its_log()
+ {
+    the_leader_keeps_its_record(AtTheProposer::Refusal);
+}
+
+/// W's operation took effect at exactly W's own entry and that of each of
+/// [`copies_past_the_window`], each applied `applied` on some replica, and at no other entry.
+fn took_effect_at_w_and_past_the_window(
+    report: &split::LateCopy,
+    at_l: AtTheProposer,
+) -> Result<(), String> {
+    let expected = w_and_the_copies_past_the_window(report, at_l)?;
     let took: Vec<(u64, u64, u64, u64)> = report
         .took_effect()
         .iter()
@@ -1276,36 +1425,35 @@ fn took_effect_at_w_and_past_the_window(report: &split::LateCopy) -> Result<(), 
     if took != expected {
         return Err(format!(
             "seed {}: under TrustStaleDescriptor and ApplyIgnoresSpan W's operation took \
-             effect at {took:?}, where it takes effect at W's own entry and at copies (ii)'s \
-             and (iii)'s, each proposed once by its target past the record's window, \
-             {expected:?}, and nowhere else",
+             effect at {took:?}, where it takes effect at W's own entry and at those of the \
+             copies past the record's window, each proposed once by its target, {expected:?}, \
+             and nowhere else",
             report.seed
         ));
     }
     Ok(())
 }
 
-/// **The pair of the effect count: with the apply check off as well, a late copy takes
-/// effect again** (SHARD.md §3, §10; PROPOSED D-147), every seed, at every tier. Under
-/// `TrustStaleDescriptor` and `ApplyIgnoresSpan` together, W applies `applied` in P past
-/// the split, so the client is answered `Done` and does not resend it, and copies (ii) and
-/// (iii), proposed again past the record's window, apply `applied` too. On every seed the
-/// shape is built, the correct node's effect count fails, and W's operation took effect at
-/// exactly three entries, in trace order: W's own, by `L` in P at `i_w`, then the one
-/// proposal each of copies (ii) and (iii), by its target inside its copy's records. So a
-/// record that outlived its window, or a copy proposed where none should be, fails here
-/// too. The count sees each effect directly. The history fails this run as well, but only
-/// through the later read, which finds W's value after the overwrite returned: it closes
-/// W at its first apply and does not see the second effect as such. The run's checks'
-/// verdict and the history's are printed, not asserted.
+/// **The pair of the effect count: with the apply check off as well, a late copy takes effect
+/// again** (SHARD.md §3, §10; PROPOSED D-147), on the server that `at_l` names, every seed, at
+/// every tier. Under `TrustStaleDescriptor` and `ApplyIgnoresSpan` together, W applies `applied`
+/// in P past the split, so the client is answered `Done` and does not resend it, and the
+/// [`copies_past_the_window`], proposed again, apply `applied` too. On every seed the shape is
+/// built, the correct node's effect count fails, and W's operation took effect at exactly these
+/// entries, in trace order: W's own, by `L` in P at `i_w`, then the one proposal of each such
+/// copy, by its target inside its copy's records. So a record that outlived its window, or a copy
+/// proposed where none should be, fails here too. The count sees each effect directly. The
+/// history fails this run as well, but only through the later read, which finds W's value after
+/// the overwrite returned: it closes W at its first apply and does not see the second effect as
+/// such. The run's checks' verdict and the history's are printed, not asserted.
 // PROPOSED(D-147)
-#[test]
-fn a_late_copy_where_the_apply_ignores_span_takes_effect_again() {
+// D-249: what `L` does with a copy.
+fn a_late_copy_takes_effect_again(at_l: AtTheProposer) {
     let seeds = seeds();
     let outcomes = sweep(seeds, |seed| {
         let report = split::run_late_copy(
             seed,
-            RangeVariants::of(&[
+            at_l.set(&[
                 RangeVariant::TrustStaleDescriptor,
                 RangeVariant::ApplyIgnoresSpan,
             ]),
@@ -1317,10 +1465,13 @@ fn a_late_copy_where_the_apply_ignores_span_takes_effect_again() {
                     "seed {seed}: under TrustStaleDescriptor and ApplyIgnoresSpan W took effect \
                      once, so the count saw no second effect"
                 )),
-                Err(_) => took_effect_at_w_and_past_the_window(&report),
+                Err(_) => took_effect_at_w_and_past_the_window(&report, at_l),
             });
         if outcome.is_err() {
-            write_trace(&format!("split-late-copy-pair-{seed}"), &report.jsonl());
+            write_trace(
+                &format!("split-late-copy-pair{}-{seed}", at_l.name()),
+                &report.jsonl(),
+            );
         }
         let checks = report.check().err();
         let history = variant_violation(report.linearizable());
@@ -1336,8 +1487,8 @@ fn a_late_copy_where_the_apply_ignores_span_takes_effect_again() {
         .filter_map(|(_, _, _, h)| h.as_ref())
         .collect();
     println!(
-        "split's late copy under TrustStaleDescriptor+ApplyIgnoresSpan: {seeds} seeds; {}; the \
-         run's checks tripped on {} seeds, first {:?}; the history on {}, first {:?}",
+        "split's late copy under TrustStaleDescriptor+ApplyIgnoresSpan, {at_l:?}: {seeds} seeds; \
+         {}; the run's checks tripped on {} seeds, first {:?}; the history on {}, first {:?}",
         late_line(&measured),
         checks.len(),
         checks.first(),
@@ -1349,6 +1500,22 @@ fn a_late_copy_where_the_apply_ignores_span_takes_effect_again() {
         .map(|(outcome, _, _, _)| outcome)
         .collect();
     verdict(&verdicts).expect("with the apply check off a late copy takes effect again");
+}
+
+/// Two effects on the correct node: W's own, and copy (iii)'s, which P's next leader proposes,
+/// since it has no record of W ([`a_late_copy_takes_effect_again`]).
+// D-249
+#[test]
+fn a_late_copy_at_the_next_leader_takes_effect_again_where_the_apply_ignores_span() {
+    a_late_copy_takes_effect_again(AtTheProposer::Silence);
+}
+
+/// Three on the server before it, `SpanBeforeRecord`: copy (ii)'s too, which `L` proposes again
+/// once W's entry has left its log.
+// PROPOSED(D-147)
+#[test]
+fn a_late_copy_where_the_apply_ignores_span_takes_effect_again() {
+    a_late_copy_takes_effect_again(AtTheProposer::Refusal);
 }
 
 /// One directed client's operation (SHARD.md §3; D-195, K1 to K5), on the correct client:
@@ -1776,12 +1943,12 @@ fn never_back_to_node_4_and_returned(report: &split::UnheldClient, n: u64) -> Re
     Ok(())
 }
 
-/// **The pair of the node's answer: `UnheldLocalDropped`, the node as built, drops a request
-/// for a range it holds no core of** (SHARD.md §3; D-195), every seed, at every tier, on
-/// both of this file's runs that reach it. In the late copy node 4 answers copy (iv) 0
-/// times and its copier gets nothing, and `every_copy_refused_at_receipt`, the correct
-/// node's assertion, fails on copy (iv) and nowhere else. In T1 on the lossless network
-/// node 4 answers neither operation, and the correct node's assertion fails for both.
+/// **The pair of the node's answer: `UnheldLocalDropped`, the node as built, drops a request for
+/// a range it holds no core of** (SHARD.md §3; D-195), every seed, at every tier, on both of this
+/// file's runs that reach it. In the late copy node 4 answers copy (iv) 0 times and its copier
+/// gets nothing, and `no_copy_is_proposed`, the correct node's assertion, fails on copy (iv) and
+/// nowhere else. In T1 on the lossless network node 4 answers neither operation, and the correct
+/// node's assertion fails for both.
 // D-195
 #[test]
 fn a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed() {
@@ -1802,7 +1969,7 @@ fn a_node_that_drops_a_request_for_a_range_with_no_core_is_caught_on_every_seed(
                     answered.unheld, answered.replies
                 ));
             }
-            match every_copy_refused_at_receipt(&late) {
+            match no_copy_is_proposed(&late, AtTheProposer::Silence) {
                 Ok(()) => Err(format!(
                     "seed {seed}: under UnheldLocalDropped the late copy's assertion passed"
                 )),
@@ -2404,6 +2571,105 @@ fn a_follower_proposes_the_late_copy_of_a_write_its_leader_applied_until_session
     verdict(&verdicts).unwrap_or_else(|why| panic!("T7: {why}"));
 }
 
+/// Runs `split::twice::run` about `refuser` on every seed, with the rules of `once` and with
+/// `without`, the behaviour before them.
+///
+/// With the rules the copy reaches the refuser after the split, the write has one effect and one
+/// number, and its client hears nothing, since the one answer was lost: it ends as unknown. Without
+/// them the client writes again in the right half, over the second client's value, and no order of
+/// one write explains what that client reads.
+// D-249
+fn the_late_copy_after_a_split(
+    refuser: split::twice::Refuser,
+    without: RangeVariant,
+    heard: impl Fn(&split::UnheldClient) -> bool + Sync,
+) {
+    let run = |seed, set| {
+        let report = split::twice::run(seed, (set, NodeVariants::correct()), refuser);
+        report.built().and_then(|()| {
+            if !report.copied {
+                return Err(format!("seed {seed}: no copy came after the split"));
+            }
+            Ok(report)
+        })
+    };
+    let with = |seed| {
+        let report: split::UnheldClient = run(seed, RangeVariants::correct())?;
+        let write = report.operation(split::UNHELD_WRITER);
+        let numbers: BTreeSet<u64> = write.sends.iter().map(|send| send.3).collect();
+        let judged = report.check().and_then(|()| report.linearizable());
+        if judged.is_err()
+            || write.took_effect != 1
+            || write.returned_after.is_some()
+            || numbers != BTreeSet::from([0])
+            || !heard(&report)
+        {
+            write_trace(&format!("split-twice-{refuser:?}-{seed}"), &report.jsonl());
+            return Err(format!(
+                "seed {seed}, {refuser:?}: {judged:?}; {write:?}; {:?}",
+                report.stats[0]
+            ));
+        }
+        Ok(())
+    };
+    let before = |seed| {
+        let report: split::UnheldClient = run(seed, RangeVariants::of(&[without]))?;
+        let write = report.operation(split::UNHELD_WRITER);
+        if report.linearizable().is_ok() || write.took_effect != 2 {
+            write_trace(
+                &format!("split-twice-{refuser:?}-before-{seed}"),
+                &report.jsonl(),
+            );
+            return Err(format!(
+                "seed {seed}, {refuser:?}: {without:?} is not found out; {write:?}; {:?}",
+                report.stats[0]
+            ));
+        }
+        Ok(())
+    };
+    let verdicts: Vec<Result<(), String>> =
+        sweep(seeds(), |seed| with(seed).and_then(|()| before(seed)));
+    verdict(&verdicts).unwrap_or_else(|why| panic!("{refuser:?}: {why}"));
+}
+
+/// **The server that proposed a write refuses no copy of it after a split** (`once::may_stand`;
+/// #327): the copy meets silence. `SpanBeforeRecord`, the server before that, refuses it.
+// D-249
+#[test]
+fn a_late_copy_at_the_proposer_after_a_split_writes_once() {
+    the_late_copy_after_a_split(
+        split::twice::Refuser::Proposer,
+        RangeVariant::SpanBeforeRecord,
+        |report| report.stats[0].mismatched == 0,
+    );
+}
+
+/// **A refusal from a server that the last send did not go to is no answer** (`once::counts`;
+/// #327): the client drops the follower's. `ClientTakesAnyRefusal`, the client before that, does
+/// not.
+// D-249
+#[test]
+fn a_late_copy_at_a_follower_after_a_split_writes_once() {
+    the_late_copy_after_a_split(
+        split::twice::Refuser::Follower,
+        RangeVariant::ClientTakesAnyRefusal,
+        |report| report.stats[0].mismatched == 0 && report.stats[0].unattributed > 0,
+    );
+}
+
+/// **A write is not sent under a new number while an earlier send is open**
+/// (`once::Sends::all_went_to`; #327): its last target refuses it, the follower that it went to
+/// first has done it, and the client ends it as unknown. `ClientTakesAnyRefusal` writes again.
+// D-249
+#[test]
+fn a_late_send_after_a_split_with_an_earlier_one_open_writes_once() {
+    the_late_copy_after_a_split(
+        split::twice::Refuser::LastTarget,
+        RangeVariant::ClientTakesAnyRefusal,
+        |report| report.stats[0].refused_with_a_send_open == 1,
+    );
+}
+
 /// The `RangeUnheldAnswered` node `node` traced for `client`'s process under `range`.
 fn unheld_answers(report: &split::UnheldClient, node: u64, client: u64, range: u64) -> usize {
     report
@@ -2675,7 +2941,7 @@ fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
 /// Whether check 20 holds node 3's vote in the right half by its restatement and by nothing else:
 /// with every `RangesRestated` out of the trace the vote is one of a node that holds no replica.
 fn votes_by_its_restatement(run: &Restated, order: &Order) -> Result<(), String> {
-    let mut unstated = invariants::PlaceholderGrantsNothing::default();
+    let mut unstated = invariants::PlaceholderVotesOnce::default();
     for record in &run.records {
         if !matches!(record.event, TraceEvent::RangesRestated { .. }) {
             unstated.push(record);
@@ -2692,12 +2958,54 @@ fn votes_by_its_restatement(run: &Restated, order: &Order) -> Result<(), String>
     ))
 }
 
+/// Whether what the meta range named of either half before node 4 applied the split waited in
+/// check 16 until node 4 said how it came by that half, and agreed with it then. Node 3 leads the
+/// right half before that where node 4's placeholder votes for it, and tells the meta range so.
+/// How many descriptors of the right half waited.
+// D-251
+fn both_halves_wait(run: &Restated, order: &Order, of_p: usize) -> Result<usize, String> {
+    let (seed, records) = (run.seed, &run.records[..]);
+    let created = records.iter().position(|record| {
+        matches!(record.event, TraceEvent::RangeCreated { range, .. } if range == order.right)
+    });
+    let created = created.ok_or_else(|| format!("seed {seed}: node 4 made no right half"))?;
+    let named = records[..order.traced]
+        .iter()
+        .flat_map(|record| match &record.event {
+            TraceEvent::MetaApplied { descriptors, .. } => &descriptors[..],
+            _ => &[],
+        });
+    let of_right = named.filter(|of| of.range == order.right).count();
+    let mut checker = invariants::folded(&records[..order.traced]);
+    let before = (checker.meta().waiting(), checker.meta().agreed());
+    checker.extend(&records[order.traced..=created]);
+    let after = (checker.meta().waiting(), checker.meta().agreed());
+    let all = of_p + of_right;
+    if created < order.traced || before != (all, 0) || after != (0, all) {
+        return Err(format!(
+            "seed {seed}: the meta range named P {of_p} times and the right half {of_right} times \
+             before node 4's apply, and check 16 stood at {before:?} then and at {after:?} after it"
+        ));
+    }
+    Ok(of_right)
+}
+
 /// Whether check 16 lets what the meta range names of P wait for the first apply of the split
 /// that a node traces, and no longer, and lets it wait for node 3's statement alone: with that
 /// out of the trace it fails at the record where the meta range names P. How many it let wait.
+///
+/// What the meta range names of the right half is no part of this, so it is taken out of the
+/// records first. [`both_halves_wait`] asks for it.
 // D-192
+// D-251: the right half can have a leader before the split is traced.
 fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, String> {
-    let (seed, records) = (run.seed, &run.records[..]);
+    let mut of_p = run.records.clone();
+    for record in &mut of_p {
+        if let TraceEvent::MetaApplied { descriptors, .. } = &mut record.event {
+            descriptors.retain(|of| of.range != order.right);
+        }
+    }
+    let (seed, records) = (run.seed, &of_p[..]);
     let split = |record: &TraceRecord| {
         matches!(record.event, TraceEvent::RangeDescriptor { range: split::PARENT, generation, .. }
             if generation == order.generation)
@@ -2773,24 +3081,43 @@ fn a_joiners_placeholder_comes_first(run: &Restated, order: &Order) -> Result<bo
 /// check 20 had one seed of the sharded sweep for it (9699), and check 16 had none.
 ///
 /// Node 4 holds nothing but what a move brought. Where it makes the right half's placeholder first,
-/// the sharded sweep's rule on that takes it for one in its place.
+/// the sharded sweep's rule on that takes it for one in its place. That placeholder votes, so the
+/// right half can be led, and named by the meta range, before the split is traced too
+/// ([`both_halves_wait`]).
 // D-232
 // D-239: the rule on what a node that joins may hold.
+// D-251: the right half's descriptors.
 #[test]
 fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range() {
     let count = seeds();
-    let outcomes = sweep(count, |seed| -> Result<(usize, bool), String> {
+    let outcomes = sweep(count, |seed| -> Result<(usize, bool, usize), String> {
         let run = crash_before_the_trace(seed);
         run.check()?;
         let order = run.order()?;
         votes_by_its_restatement(&run, &order)?;
         let first = a_joiners_placeholder_comes_first(&run, &order)?;
-        Ok((waits_for_the_first_apply(&run, &order)?, first))
+        let of_p = waits_for_the_first_apply(&run, &order)?;
+        Ok((of_p, first, both_halves_wait(&run, &order, of_p)?))
     });
     let outcomes = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
     let outcomes = outcomes.unwrap_or_else(|why| panic!("{why}"));
-    let waited = || outcomes.iter().map(|(waited, _)| *waited);
-    let first = outcomes.iter().filter(|(_, first)| *first).count();
+    let waited = || outcomes.iter().map(|(waited, _, _)| *waited);
+    let first = outcomes.iter().filter(|(_, first, _)| *first).count();
+    let led = outcomes.iter().filter(|(_, _, of_right)| *of_right > 0);
+    let led = led.count();
+    println!(
+        "a restated split: the meta range named the right half before its first trace on {led} of \
+         {count} seeds"
+    );
+    // On 561 of seeds 0 to 999. It is a draw, so a small sweep prints it. On none of a thousand,
+    // `both_halves_wait` would ask nothing of the right half.
+    // D-251
+    if count >= 1000 {
+        assert!(
+            led > 0,
+            "the meta range named the right half before its first trace on none of {count} seeds"
+        );
+    }
     println!(
         "a restated split: {count} seeds; the meta range named the left half before its first \
          trace {} times, {} of the seeds more than once; on {first} the node that joined made the \
@@ -2886,4 +3213,226 @@ fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
         caught as u64 >= at_least,
         "{caught} of {count} crashes fell between the two batches, and {at_least} should (D-181)"
     );
+}
+
+/// ananke#220 on the correct node, at every tier: R's leader loses its store, another voter is
+/// behind the split, and the voter that is left leads R with the vote of the one that is behind.
+/// On every seed that vote is a placeholder's, R's first leader since the loss is the node that
+/// has R, and a client's write to R is answered, each within its bound.
+// D-251
+#[test]
+fn a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again() {
+    let count = seeds();
+    let outcomes = sweep(count, |seed| -> Result<_, String> {
+        let run = run_lost_and_behind(seed, RangeVariants::correct());
+        run.check()?;
+        run.is_behind()?;
+        let (leaders, votes) = (run.leaders(), run.votes_of_x());
+        let led = leaders.first().filter(|led| led.0 == run.stays);
+        let voted = led.is_some_and(|led| votes.first() == Some(&(led.0, led.1, false)));
+        let (Some(led), true, Some(served)) = (led, voted, run.served()) else {
+            return Err(format!(
+                "seed {seed}: node {} lost its store, node {} was behind, and range {} had the \
+                 leaders {leaders:?} by the votes {votes:?}; its first write was answered after {:?}",
+                run.crashed,
+                run.x,
+                run.right,
+                run.served()
+            ));
+        };
+        Ok((led.2, served, run.offices()))
+    });
+    let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let took = took.unwrap_or_else(|why| panic!("{why}"));
+    let spread = |of: fn(&(Duration, Duration, usize)) -> Duration| {
+        let mut all: Vec<_> = took.iter().map(of).collect();
+        all.sort_unstable();
+        (all[all.len() / 2], all[all.len() - 1])
+    };
+    let offices = took.iter().map(|took| took.2).max().unwrap_or(0);
+    println!(
+        "one store lost and another node behind: {count} seeds; from the loss to a leader (median, \
+         most) {:?}, to the first answered write {:?}, with {offices} offices at most",
+        spread(|took| took.0),
+        spread(|took| took.1)
+    );
+    let most = (spread(|took| took.0).1, spread(|took| took.1).1);
+    assert!(
+        most.0 <= LEADER_WITHIN && most.1 <= ANSWERED_WITHIN && offices <= MOST_OFFICES,
+        "the longest from the loss to a leader and to an answered write are {most:?}, in {offices} \
+         offices, and they should be within {LEADER_WITHIN:?} and {ANSWERED_WITHIN:?}, in \
+         {MOST_OFFICES}"
+    );
+}
+
+/// The same with an R so long that its snapshot streams for [`LONG_STREAM`] at least. Until it is
+/// there no follower of R's leader has a replica, and what keeps the leader in office is that a
+/// chunk is acknowledged in each window (D-049). On every seed the stream that gave R its second
+/// replica went on in one office. What comes before its first chunk can still cost offices, and R
+/// answered a write after [`MOST_OFFICES_LONG`] at most.
+// D-251
+#[test]
+fn a_long_right_half_with_one_store_lost_loses_no_office_to_the_length_of_its_stream() {
+    let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
+        let run = run_long(seed, Variants::default());
+        run.check()?;
+        run.is_behind()?;
+        let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
+        match (copy, served) {
+            (Some((took, 0)), Some(served))
+                if took >= LONG_STREAM && offices <= MOST_OFFICES_LONG =>
+            {
+                Ok((took, served, offices))
+            }
+            _ => Err(format!(
+                "seed {seed}: range {}'s second replica took a stream of {copy:?} (how long, and \
+                 offices begun meanwhile), and its first write was answered after {served:?}, in \
+                 {offices} offices: {:?}",
+                run.right,
+                run.leaders()
+            )),
+        }
+    });
+    let took = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let took = took.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a long right half: {} seeds; the stream took {:?} at least and {:?} at most, the first \
+         write was answered after {:?} at most, in {:?} offices at most",
+        took.len(),
+        took.iter().map(|took| took.0).min(),
+        took.iter().map(|took| took.0).max(),
+        took.iter().map(|took| took.1).max(),
+        took.iter().map(|took| took.2).max()
+    );
+}
+
+/// The same where an acknowledged chunk counts for nothing (`RefusedNeverCounts`): R's leader loses
+/// its office in every window, the next one begins the stream anew, and in all of
+/// [`AFTER_THE_LOSS`] R has no second replica and answers no write.
+// D-251
+#[test]
+fn a_long_right_half_never_comes_back_where_an_acknowledged_chunk_keeps_no_office() {
+    let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
+        let run = run_long(seed, Variants::from(Variant::RefusedNeverCounts));
+        run.check()?;
+        run.is_behind()?;
+        let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
+        if copy.is_some() || served.is_some() || offices <= MOST_OFFICES_LONG {
+            return Err(format!(
+                "seed {seed}: range {}'s second replica took a stream of {copy:?}, its first write \
+                 was answered after {served:?}, and it had {offices} offices",
+                run.right
+            ));
+        }
+        Ok(offices)
+    });
+    let offices = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
+    let offices = offices.unwrap_or_else(|why| panic!("{why}"));
+    println!(
+        "a long right half where no chunk counts: {} seeds, {:?} offices at least and {:?} at most",
+        offices.len(),
+        offices.iter().min(),
+        offices.iter().max()
+    );
+}
+
+/// The same under `PlaceholderNeverVotes`, as the node was before D-251: on every seed R has no
+/// leader again, for as long as the run lasts, and no check says so.
+// D-251
+#[test]
+fn a_range_with_one_store_lost_and_another_node_behind_was_lost_without_a_placeholders_vote() {
+    let never = RangeVariants::of(&[RangeVariant::PlaceholderNeverVotes]);
+    let outcomes = sweep(seeds(), |seed| -> Result<(), String> {
+        let run = run_lost_and_behind(seed, never);
+        run.check()?;
+        run.is_behind()?;
+        let (leaders, served) = (run.leaders(), run.served());
+        if !leaders.is_empty() || served.is_some() {
+            return Err(format!(
+                "seed {seed}: in {AFTER_THE_LOSS:?} range {} had the leaders {leaders:?} and \
+                 answered a write after {served:?}",
+                run.right
+            ));
+        }
+        Ok(())
+    });
+    verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
+}
+
+/// Two candidates of R ask `x` for its vote in one term. `x`'s placeholder votes for the first, and
+/// then `x` starts again, or applies the split and has a replica of R. On every seed the second gets
+/// no vote of `x` in that term, and leads in a later one, or `x` does.
+// D-251
+#[test]
+fn a_placeholder_votes_once_in_a_term_over_a_restart_and_over_the_split() {
+    for between in [Between::Restart, Between::TheSplit] {
+        let outcomes = sweep(seeds(), |seed| -> Result<(), String> {
+            let run = run_two_candidates(seed, RangeVariants::correct(), between);
+            run.check()?;
+            voted_first_for_the_one_that_was_left(&run)?;
+            let (leaders, votes) = (run.leaders(), run.votes_of_x());
+            let of = votes[0].1;
+            let again = votes[1..].iter().any(|vote| vote.1 <= of);
+            if again || run.led_twice().is_some() || !leaders.iter().any(|led| led.1 > of) {
+                return Err(format!(
+                    "seed {seed}, {between:?}: node {} voted {votes:?}, and range {} had the \
+                     leaders {leaders:?}",
+                    run.x, run.right
+                ));
+            }
+            Ok(())
+        });
+        verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
+    }
+}
+
+/// That `x` voted first as a placeholder and for the node that was left, which led in that term.
+fn voted_first_for_the_one_that_was_left(run: &Stood) -> Result<(), String> {
+    let (leaders, votes) = (run.leaders(), run.votes_of_x());
+    let first = votes.first().filter(|vote| vote.0 == run.stays && !vote.2);
+    if first.is_some_and(|vote| leaders.iter().any(|led| (led.0, led.1) == (vote.0, vote.1))) {
+        return Ok(());
+    }
+    Err(format!(
+        "seed {}: node {} voted {votes:?}, and range {} had the leaders {leaders:?}",
+        run.seed, run.x, run.right
+    ))
+}
+
+/// The same where the vote is lost: under `PlaceholderVoteNotDurable` at the restart, and under
+/// `ReplicaForgetsPromise` where the split makes the replica. On every seed two servers lead R in
+/// one term, and check 1 says so. The first of the two can have led before the crash: the split
+/// that made the replica of the node that was left forgot its placeholder's vote too.
+// D-251
+#[test]
+fn a_placeholders_vote_that_is_lost_elects_two_leaders_in_one_term() {
+    for (between, broken) in [
+        (Between::Restart, RangeVariant::PlaceholderVoteNotDurable),
+        (Between::TheSplit, RangeVariant::ReplicaForgetsPromise),
+    ] {
+        let outcomes = sweep(seeds(), |seed| -> Result<bool, String> {
+            let run = run_two_candidates(seed, RangeVariants::of(&[broken]), between);
+            voted_first_for_the_one_that_was_left(&run)?;
+            let said = run.check().err().unwrap_or_default();
+            match run.led_twice() {
+                Some((_, before)) if said.contains("election safety") => Ok(before),
+                twice => Err(format!(
+                    "seed {seed}, {broken:?}: range {} had the leaders {:?} by the votes {:?}, \
+                     two of them in one term: {twice:?}, and the checks say {said:?}",
+                    run.right,
+                    run.leaders(),
+                    run.votes_of_x()
+                )),
+            }
+        });
+        let told = outcomes.iter().filter(|told| told.is_ok()).count();
+        let before = outcomes.iter().filter(|told| **told == Ok(true)).count();
+        println!(
+            "two leaders in one term under {broken:?}: {told} of {} seeds, the first of them from \
+             before the crash on {before}",
+            outcomes.len()
+        );
+        let outcomes: Vec<_> = outcomes.into_iter().map(|told| told.map(drop)).collect();
+        verdict(&outcomes).unwrap_or_else(|why| panic!("{why}"));
+    }
 }
