@@ -13,6 +13,7 @@
 //! them arrive at every place of the newer one.
 
 use ananke_raft::store::{PURPOSE_CONFIG, PURPOSE_META, SnapshotRecord};
+use ananke_storage::engine::Variant as EngineVariant;
 
 use super::*;
 
@@ -43,6 +44,13 @@ fn name(i: usize) -> String {
 fn small_tables(dir: &str) -> ananke_storage::EngineConfig {
     let mut config = ananke_storage::EngineConfig::new(PathBuf::from(dir));
     config.sst_bytes = SST_BYTES;
+    config
+}
+
+/// The receiver's engine, under `engine`.
+fn receivers(engine: EngineVariant) -> ananke_storage::EngineConfig {
+    let mut config = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
+    config.variant = engine;
     config
 }
 
@@ -253,9 +261,11 @@ enum Has {
     Placeholder,
 }
 
-/// The receiver of a case, its socket at `port`, as its process starts on what the disk holds.
+/// The receiver of a case, its engine under `engine` and its socket at `port`, as its process
+/// starts on what the disk holds.
 async fn receiver_at<E: Environment>(
     env: &E,
+    engine: EngineVariant,
     port: u16,
     has: Has,
 ) -> (
@@ -264,7 +274,7 @@ async fn receiver_at<E: Environment>(
     Queue<crate::server::Local>,
     Follower<E>,
 ) {
-    let disk = ananke_storage::EngineConfig::new(PathBuf::from("/n1"));
+    let disk = receivers(engine);
     match has {
         Has::Replica => task_at(env, disk, port, R2, &[range()]).await,
         Has::Placeholder => {
@@ -276,33 +286,101 @@ async fn receiver_at<E: Environment>(
     }
 }
 
-/// [`case_of`] a receiver that has a replica of the range.
+/// What a case came to.
+#[derive(Clone, Debug)]
+struct Outcome {
+    /// How many messages of the older stream arrived in time.
+    messages: usize,
+    /// How the newer one ended.
+    end: End,
+    /// Whether the receiver installed, for each time that a stream had ended with a table of
+    /// the older take under the name of another one of the newer take.
+    older: Vec<bool>,
+}
+
+/// The whole file at `path`, or `None` where there is none.
+async fn bytes_of<E: Environment>(env: &E, path: &Path) -> Option<Bytes> {
+    let options = OpenOptions::new().read(true);
+    let file = env.fs().open(path, options).await.ok()?;
+    let size = usize::try_from(file.size().await.ok()?).ok()?;
+    file.read_at(0, size).await.ok()
+}
+
+/// Whether the store staged at `staged` holds the newer take's manifest, and beside it a table
+/// of the older take, whole, under a name for which the newer take has another one. It compares
+/// the files with the leader's two checkpoints, so it says nothing of what an engine makes of
+/// them. A whole stream of the older take is no such store: its manifest is its own.
+async fn holds_an_older_table<E: Environment>(env: &E, staged: &Path) -> bool {
+    let of = |take| crate::snapshot::version_name(R2, AT.0, take);
+    let [older, newer] = TAKES.map(|take| Path::new(LEADER_DIR).join(of(take)));
+    let (mut newer_manifest, mut older_table) = (false, false);
+    for name in env.fs().read_dir(staged).await.unwrap_or_default() {
+        let held = bytes_of(env, &staged.join(&name)).await;
+        let is_older = held == bytes_of(env, &older.join(&name)).await;
+        let is_newer = held == bytes_of(env, &newer.join(&name)).await;
+        if name.extension().is_some_and(|kind| kind == "sst") {
+            older_table |= held.is_some() && is_older && !is_newer;
+        } else if name.to_string_lossy().starts_with("MANIFEST") {
+            newer_manifest |= held.is_some() && is_newer && !is_older;
+        }
+    }
+    newer_manifest && older_table
+}
+
+/// [`case_on`] with the engine as it stands: how many messages of the older stream arrived in
+/// time, and how the newer one ended.
 fn case(
     variants: NodeVariants,
     layout: &Layout,
     chunk: usize,
     late: Option<(Late, usize)>,
 ) -> (usize, End) {
-    case_of(Has::Replica, variants, layout, chunk, late)
+    let outcome = case_on(EngineVariant::Correct, variants, layout, chunk, late);
+    // D-233: the engine refuses an older table, and the stream that comes again can end whole.
+    // So the end alone no longer shows that none was staged.
+    let older = &outcome.older;
+    assert!(
+        older.is_empty(),
+        "the correct node staged an older table: {late:?}"
+    );
+    (outcome.messages, outcome.end)
+}
+
+/// [`case_of`] a receiver that has a replica of the range.
+fn case_on(
+    engine: EngineVariant,
+    variants: NodeVariants,
+    layout: &Layout,
+    chunk: usize,
+    late: Option<(Late, usize)>,
+) -> Outcome {
+    case_of(Has::Replica, engine, variants, layout, chunk, late)
 }
 
 /// One case: the older take is streamed until its last chunk, which is lost with every resend
 /// of it, so the leader gives the stream up and takes its snapshot anew at the same index.
 /// The newer take is streamed, and in front of its round `place` the message `late` arrives.
-/// How many messages of the older stream arrived in time, and how the newer one ended.
+///
+/// The receiver's engine is under `engine`. Where the engine as it stands refused an older
+/// table and the leader gives its stream up, the case goes on as the leader's server does: it
+/// takes the snapshot once more and streams that, with nothing late.
+///
+/// Of a placeholder, whose install the task makes by itself, no older table is told.
 fn case_of(
     has: Has,
+    engine: EngineVariant,
     variants: NodeVariants,
     layout: &Layout,
     chunk: usize,
-    late: Option<(Late, usize)>,
-) -> (usize, End) {
+    mut late: Option<(Late, usize)>,
+) -> Outcome {
     let layout = layout.clone();
     let (ended, _) = on_a_node(move |env| async move {
         let held = [range()];
         let (mut leader, from, _raft, sent) =
             task_at(&env, small_tables(LEADER_DIR), 7100, R2, &held).await;
-        let (mut receiver, mut to, _local, mut answered) = receiver_at(&env, 7000, has).await;
+        let (mut receiver, mut to, _local, mut answered) =
+            receiver_at(&env, engine, 7000, has).await;
         let mut port = 7200;
         for task in [&mut leader, &mut receiver] {
             task.variants = variants;
@@ -320,7 +398,7 @@ fn case_of(
             if matches!(now[0], Message::InstallSnapshot { done: true, .. }) {
                 break;
             }
-            receiver.chunk(R2, FOLLOWER, now[0].clone()).await;
+            receiver.chunk(R2, asker(FOLLOWER), now[0].clone()).await;
             let now = arriving(&env, &answered).await;
             assert_eq!(now.len(), 1, "one answer to a chunk");
             leader.response(R2, FOLLOWER, now[0].clone()).await;
@@ -342,6 +420,7 @@ fn case_of(
             Some((Late::Drawn(seed), _)) => (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
             _ => 1,
         });
+        let (mut older_tables, mut fresh) = (Vec::new(), false);
         for round in 0..ROUNDS {
             let mut lost = false;
             let mut chunks_lost = false;
@@ -357,7 +436,7 @@ fn case_of(
                     lost = true;
                 }
                 Some((Late::Chunk(i), place)) if place == round => {
-                    receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
+                    receiver.chunk(R2, asker(FOLLOWER), chunks[i].clone()).await;
                 }
                 Some((Late::Restarts { chunk, how, .. }, place)) if place == round => {
                     anew = how.chars().map(|step| (step, chunk)).collect();
@@ -375,7 +454,7 @@ fn case_of(
                             }
                             Event::OwnChunk if !own_chunks.is_empty() => {
                                 let chunk = own_chunks[draws.below(own_chunks.len())].clone();
-                                receiver.chunk(R2, FOLLOWER, chunk).await;
+                                receiver.chunk(R2, asker(FOLLOWER), chunk).await;
                             }
                             Event::OwnAnswer if !own.is_empty() => {
                                 let answer = own[draws.below(own.len())].clone();
@@ -393,7 +472,7 @@ fn case_of(
             }
             for (step, i) in anew {
                 if step == 'c' {
-                    receiver.chunk(R2, FOLLOWER, chunks[i].clone()).await;
+                    receiver.chunk(R2, asker(FOLLOWER), chunks[i].clone()).await;
                 } else if step == 'x' {
                     let Some((Late::Restarts { gone, .. }, _)) = late else {
                         unreachable!("only a restart deletes files");
@@ -413,7 +492,7 @@ fn case_of(
                     }
                     // All that the process knew is gone. The disk stays.
                     drop((receiver, to, answered));
-                    (receiver, to, _, answered) = receiver_at(&env, port, has).await;
+                    (receiver, to, _, answered) = receiver_at(&env, engine, port, has).await;
                     receiver.variants = variants;
                     receiver.config.snapshot_chunk = chunk;
                     port += 10;
@@ -441,13 +520,15 @@ fn case_of(
                 if chunks_lost {
                     continue;
                 }
-                receiver.chunk(R2, FOLLOWER, chunk).await;
+                receiver.chunk(R2, asker(FOLLOWER), chunk).await;
                 // A placeholder's install is made in the task itself, with the last chunk.
+                let mut older = false;
                 if has == Has::Replica {
                     let waits = receiver.receiving.get(&(R2, FOLLOWER));
                     if waits.is_none_or(|inbound| inbound.pending.is_none()) {
                         continue;
                     }
+                    older = holds_an_older_table(&env, &receiver.plan.staging(R2, FOLLOWER)).await;
                     let decided = receiver.env.decision();
                     receiver.finish(R2, FOLLOWER, r2_repair(), decided).await;
                 } else if !lock(&receiver.stores).contains_key(&R2) {
@@ -463,6 +544,9 @@ fn case_of(
                         }
                     )
                 });
+                if older {
+                    older_tables.push(whole);
+                }
                 if !whole {
                     own.extend(said.clone());
                     for answer in said {
@@ -483,46 +567,100 @@ fn case_of(
                 } else {
                     End::Lost(missing)
                 };
-                return (answers.len(), end);
+                return Outcome {
+                    messages: answers.len(),
+                    end,
+                    older: older_tables,
+                };
             }
             if idle {
                 if !leader.sending.contains_key(&(R2, FOLLOWER)) {
-                    return (answers.len(), End::GivenUp);
+                    let refused = engine == EngineVariant::Correct && !older_tables.is_empty();
+                    if refused && !fresh {
+                        fresh = true;
+                        late = None;
+                        take(&env, &from, LEADER_DIR, TAKES[1] + 1).await;
+                        leader.open(R2, FOLLOWER, AT.0, AT.1).await;
+                        continue;
+                    }
+                    return Outcome {
+                        messages: answers.len(),
+                        end: End::GivenUp,
+                        older: older_tables,
+                    };
                 }
                 env.clock().sleep(leader.chunk_timeout()).await;
                 leader.due().await;
             }
         }
-        (answers.len(), End::Never)
+        Outcome {
+            messages: answers.len(),
+            end: End::Never,
+            older: older_tables,
+        }
     });
     ended
 }
 
-/// Every late message of the older stream at every place of the newer one: the cases, and
-/// those that did not end whole.
+/// Every late message of the older stream at every place of the newer one: what each case came
+/// to.
 fn every_place(
+    engine: EngineVariant,
     variants: NodeVariants,
     layout: &Layout,
     chunk: usize,
-) -> (usize, Vec<(String, End)>) {
-    let (messages, end) = case(variants, layout, chunk, None);
-    assert_eq!(end, End::Whole, "nothing late: {layout:?}");
-    let mut wrong = Vec::new();
-    let mut cases = 0;
+) -> Vec<(String, Outcome)> {
+    let nothing_late = case_on(engine, variants, layout, chunk, None);
+    assert_eq!(nothing_late.end, End::Whole, "nothing late: {layout:?}");
+    let messages = nothing_late.messages;
+    let mut all = Vec::new();
     for i in 0..messages {
         // Twice over: where the newer take's first table is the shorter one, the older one's
         // tail stays behind it, the first install is refused, and the stream starts over.
         for place in 0..2 * messages + 4 {
             for late in [Late::Answer(i), Late::AnswerAlone(i), Late::Chunk(i)] {
-                cases += 1;
-                let (_, end) = case(variants, layout, chunk, Some((late, place)));
-                if end != End::Whole {
-                    wrong.push((format!("{late:?} in front of round {place}"), end));
-                }
+                let outcome = case_on(engine, variants, layout, chunk, Some((late, place)));
+                all.push((format!("{late:?} in front of round {place}"), outcome));
             }
         }
     }
-    (cases, wrong)
+    all
+}
+
+/// The three servers that the two tests below run. The correct one. The one before D-226 as it
+/// was found: its streams do not say their take, and its engine takes any whole table for the
+/// one that the manifest lists. And that server over the engine as it stands, which compares
+/// the two (D-233).
+fn servers() -> [(NodeVariants, EngineVariant); 3] {
+    let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
+    [
+        (NodeVariants::correct(), EngineVariant::Correct),
+        (before, EngineVariant::OpenIgnoresEntry),
+        (before, EngineVariant::Correct),
+    ]
+}
+
+/// How often the receiver installed a store with an older table, and how often it refused one.
+fn older_tables(all: &[(String, Outcome)]) -> (usize, usize) {
+    let each = || all.iter().flat_map(|(_, outcome)| &outcome.older);
+    let installed = each().filter(|installed| **installed).count();
+    (installed, each().count() - installed)
+}
+
+/// What the engine as it stands makes of the server before D-226. It installs no older table
+/// and loses no key, and where it refused one the receiver has the range whole in the end, by
+/// the same take's stream or by a fresh one's. How many it refused.
+// D-233
+fn the_comparison_keeps_every_key(all: &[(String, Outcome)]) -> usize {
+    for (which, outcome) in all {
+        let lost = matches!(outcome.end, End::Lost(_));
+        assert!(!lost, "a key is gone: {which}: {outcome:?}");
+        let whole = outcome.older.is_empty() || outcome.end == End::Whole;
+        assert!(whole, "refused and never whole: {which}: {outcome:?}");
+    }
+    let (installed, refused) = older_tables(all);
+    assert_eq!(installed, 0, "an older table was installed");
+    refused
 }
 
 /// That a follower has the snapshot is true whichever take brought it. So the leader's stream
@@ -617,7 +755,7 @@ fn a_chunk_from_the_middle_of_a_file_begins_no_assembly() {
                 done,
                 data: Bytes::from(vec![b'x'; 700]),
             };
-            receiver.chunk(R2, FOLLOWER, chunk).await;
+            receiver.chunk(R2, asker(FOLLOWER), chunk).await;
             let staged = env.fs().read_dir(&dir).await.unwrap_or_default().len();
             for answer in arriving(&env, &answered).await {
                 if let Message::InstallSnapshotResponse { status, offset, .. } = answer {
@@ -677,11 +815,11 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
             receiver.addrs.insert(ServerId(2), at);
             let dir = receiver.plan.staging(R2, FOLLOWER);
             let older = first_of(2, TAKES[0], "000001.sst");
-            receiver.chunk(R2, FOLLOWER, older).await;
+            receiver.chunk(R2, asker(FOLLOWER), older).await;
             match way {
                 "displaced" => {
                     let next = first_of(3, 1, "000001.sst");
-                    receiver.chunk(R2, ServerId(2), next).await;
+                    receiver.chunk(R2, asker(ServerId(2)), next).await;
                     assert_eq!(receiver.plan.meters().displaced, 1);
                 }
                 "started anew" => {
@@ -694,7 +832,7 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
                     let stays = dir.join("stays");
                     env.fs().create_dir_all(&stays).await.expect("a directory");
                     let newer = first_of(2, TAKES[1], "000002.sst");
-                    receiver.chunk(R2, FOLLOWER, newer).await;
+                    receiver.chunk(R2, asker(FOLLOWER), newer).await;
                 }
                 _ => {
                     let decided = receiver.env.decision();
@@ -710,7 +848,7 @@ fn no_assembly_begins_beside_a_file_of_an_older_stream() {
             if let Message::InstallSnapshot { done, .. } = &mut newer {
                 *done = last;
             }
-            receiver.chunk(R2, FOLLOWER, newer).await;
+            receiver.chunk(R2, asker(FOLLOWER), newer).await;
             let more = arriving(&env, &answered).await.iter().any(|answer| {
                 matches!(
                     answer,
@@ -771,7 +909,7 @@ fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
                 for range in ranges {
                     let mut chunk = named(2, TAKES[0]);
                     if last != "the middle of a file" {
-                        receiver.chunk(range, FOLLOWER, chunk).await;
+                        receiver.chunk(range, asker(FOLLOWER), chunk).await;
                         chunk = named(2, TAKES[1]);
                     }
                     if let Message::InstallSnapshot {
@@ -784,7 +922,7 @@ fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
                             _ => {}
                         }
                     }
-                    receiver.chunk(range, FOLLOWER, chunk).await;
+                    receiver.chunk(range, asker(FOLLOWER), chunk).await;
                 }
                 let said = |all: Vec<Message>| -> Vec<SnapshotStatus> {
                     let status = |answer| match answer {
@@ -795,7 +933,7 @@ fn a_leader_that_is_gone_holds_no_slot_against_the_ranges_next_leader() {
                 };
                 let old = said(arriving(&env, &answered).await);
                 for range in ranges {
-                    receiver.chunk(range, ServerId(2), named(3, 1)).await;
+                    receiver.chunk(range, asker(ServerId(2)), named(3, 1)).await;
                 }
                 let new = said(arriving(&env, &answered).await);
                 (old, new, receiver.plan.meters())
@@ -845,7 +983,7 @@ fn an_assembly_looks_only_where_something_can_lie() {
         ] {
             let before = env.clock().now();
             let chunk = first_of(2, take, file);
-            receiver.chunk(R2, FOLLOWER, chunk).await;
+            receiver.chunk(R2, asker(FOLLOWER), chunk).await;
             took.push(env.clock().now().duration_since(before));
         }
         took
@@ -950,7 +1088,13 @@ fn a_late_chunk_between_two_restarts_costs_the_newer_takes_install_no_key() {
 fn a_late_chunk_between_two_restarts_costs_a_placeholders_install_no_key() {
     let layouts = layouts();
     let moved = layouts.iter().find(|layout| layout.moved).expect("one");
-    let ended = |late| case_of(Has::Placeholder, NodeVariants::correct(), moved, 4096, late);
+    // The engine is the one from before D-233, which takes any whole table for the one listed. So
+    // a key is gone where an older table was staged, and no refusal hides it.
+    let ended = |late| {
+        let (engine, correct) = (EngineVariant::OpenIgnoresEntry, NodeVariants::correct());
+        let outcome = case_of(Has::Placeholder, engine, correct, moved, 4096, late);
+        (outcome.messages, outcome.end)
+    };
     let (messages, end) = ended(None);
     assert_eq!(end, End::Whole, "the stream alone");
     let mut wrong = Vec::new();
@@ -1022,43 +1166,63 @@ fn an_answer_from_before_a_restart_costs_the_install_no_key() {
 /// Orders that nobody wrote down: late chunks and answers of both streams, restarts, losses,
 /// several of them within one stream, drawn from a seed. Whatever comes, a store that is
 /// installed holds every key. Under the variant that knows a stream by its index and term alone,
-/// the same draws lose keys.
+/// the same draws lose keys, where the engine takes any whole table for the one listed. The
+/// engine as it stands refuses each older table, and no draw loses a key.
 // D-226: a stream is known by its take as well, and begins with an empty directory.
+// D-233: the variant as it was found, and what the comparison makes of it.
 #[test]
 fn no_drawn_order_of_late_messages_and_restarts_installs_a_store_without_a_key() {
     let layouts = layouts();
     let moved = layouts.iter().find(|layout| layout.moved).expect("one");
-    let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
-    let mut lost_by_the_variant = 0;
+    let [correct, found, compared] = servers();
+    let (mut lost_by_the_variant, mut refused_by_the_comparison) = (0, 0);
     for (bytes, seeds) in [(4096, 6000), (300, 1000)] {
-        for variants in [NodeVariants::correct(), before] {
+        for server in [correct, found, compared] {
             let mut ends = Vec::new();
             for seed in 0..seeds {
                 let late = Late::Drawn(seed);
-                let (_, end) = case(variants, moved, bytes, Some((late, 0)));
-                ends.push((format!("{late:?}"), end));
+                let outcome = case_on(server.1, server.0, moved, bytes, Some((late, 0)));
+                ends.push((format!("{late:?}"), outcome));
             }
+            let (installed, refused) = older_tables(&ends);
+            if server == compared {
+                refused_by_the_comparison += the_comparison_keeps_every_key(&ends);
+            }
+            let mut ends: Vec<(String, End)> = ends.into_iter().map(|(d, o)| (d, o.end)).collect();
             let whole = count(&ends, |end| *end == End::Whole);
             let lost = count(&ends, |end| matches!(end, End::Lost(_)));
             let never = count(&ends, |end| *end == End::Never);
             ends.retain(|(_, end)| matches!(end, End::Lost(_) | End::Never));
             println!(
-                "TAKES| drawn, chunk {bytes}, before the rule: {}: {seeds} cases, {whole} whole, \
-                 {lost} lost keys, {never} never ended; the first three: {:?}",
-                variants == before,
+                "TAKES| drawn, chunk {bytes}, {server:?}: {seeds} cases, {whole} whole, {lost} \
+                 lost keys, {never} never ended, {installed} older tables installed, {refused} \
+                 refused; the first three: {:?}",
                 &ends[..ends.len().min(3)],
             );
-            if variants == before {
+            if server == found {
                 lost_by_the_variant += lost;
             } else {
-                assert!(ends.is_empty(), "the correct node: {ends:?}");
+                assert!(ends.is_empty(), "{server:?}: {ends:?}");
                 assert!(whole > 0, "no stream of {seeds} was installed");
+            }
+            if server == correct {
+                assert_eq!(
+                    installed + refused,
+                    0,
+                    "the correct node staged an older table"
+                );
             }
         }
     }
     assert!(lost_by_the_variant > 0, "the variant lost no key");
+    assert!(refused_by_the_comparison > 0, "no older table was refused");
 }
 
+/// The same with one late message of the older stream, at every place of the newer one. The
+/// server before D-226 as it was found installs an older table and lacks a key. Over the engine
+/// as it stands the same server refuses the table, and has the range whole in the end.
+// D-226: a stream is known by its take as well.
+// D-233: the variant as it was found, and what the comparison makes of it.
 #[test]
 fn a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key() {
     let layouts = layouts();
@@ -1068,31 +1232,180 @@ fn a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key(
         panic!("no layout of each kind: {layouts:?}");
     };
     println!("TAKES| another boundary: {moved:?}; the same: {same:?}");
-    let before = NodeVariants::of(&[NodeVariant::StreamOfNoTake]);
-    let mut lost_by_the_variant = 0;
+    let [correct, found, compared] = servers();
+    let (mut lost_by_the_variant, mut refused_by_the_comparison) = (0, 0);
     for (layout, chunk) in [(moved, 4096), (moved, 300), (same, 4096), (same, 300)] {
-        for variants in [NodeVariants::correct(), before] {
-            let (cases, wrong) = every_place(variants, layout, chunk);
+        let mut given_up_as_found = Vec::new();
+        for server in [correct, found, compared] {
+            let all = every_place(server.1, server.0, layout, chunk);
+            let cases = all.len();
+            let (installed, refused) = older_tables(&all);
+            if server == compared {
+                refused_by_the_comparison += the_comparison_keeps_every_key(&all);
+            }
+            let mut wrong: Vec<(String, End)> = all.into_iter().map(|(d, o)| (d, o.end)).collect();
+            wrong.retain(|(_, end)| *end != End::Whole);
             let lost = count(&wrong, |end| matches!(end, End::Lost(_)));
             println!(
-                "TAKES| boundary moved: {}, chunk {chunk}, before the rule: {}: {cases} cases, \
-                 {lost} lost keys, {} given up, {} never ended; the first ten: {:?}",
+                "TAKES| boundary moved: {}, chunk {chunk}, {server:?}: {cases} cases, {lost} \
+                 lost keys, {} given up, {} never ended, {installed} older tables installed, \
+                 {refused} refused; the first ten: {:?}",
                 layout.moved,
-                variants == before,
                 count(&wrong, |end| *end == End::GivenUp),
                 count(&wrong, |end| *end == End::Never),
                 &wrong[..wrong.len().min(10)],
             );
-            if variants == before {
-                if layout.moved {
-                    lost_by_the_variant += lost;
-                } else {
-                    assert_eq!(lost, 0, "one layout, and a key is gone: {wrong:?}");
-                }
+            if server == found {
+                given_up_as_found.clone_from(&wrong);
+                given_up_as_found.retain(|(_, end)| *end == End::GivenUp);
+            }
+            if server == found && layout.moved {
+                lost_by_the_variant += lost;
+            } else if server == found {
+                assert_eq!(lost, 0, "one layout, and a key is gone: {wrong:?}");
+            } else if server == compared {
+                // The leader gives up where it did as found, and nowhere else: there an older
+                // table's end stays behind a shorter one, which is no whole table.
+                assert_eq!(wrong, given_up_as_found, "{server:?}");
             } else {
-                assert!(wrong.is_empty(), "the correct node: {wrong:?}");
+                assert!(wrong.is_empty(), "{server:?}: {wrong:?}");
+                assert_eq!(
+                    installed + refused,
+                    0,
+                    "the correct node staged an older table"
+                );
             }
         }
     }
     assert!(lost_by_the_variant > 0, "the variant lost no key");
+    assert!(refused_by_the_comparison > 0, "no older table was refused");
 }
+
+/// One stream of the older take as a leader sends it, each chunk and its answer in the test's
+/// hands. The two counters are those that a leader ends a stream by.
+// D-238
+struct Fed {
+    sender: Sender,
+    counted: Counted,
+}
+
+impl Fed {
+    /// The stream's first chunk is outstanding. The leader's store is made here, too.
+    async fn open<E: Environment>(env: &E) -> Self {
+        let prefix = KeyPrefix::group(R2.get());
+        let (store, _) = RaftStore::open_dir(env.clone(), small_tables(LEADER_DIR), prefix)
+            .await
+            .expect("the store opens");
+        fill(&store, 1).await;
+        take(env, &store, LEADER_DIR, TAKES[0]).await;
+        let dir = Path::new(LEADER_DIR).join(crate::snapshot::version_name(R2, AT.0, TAKES[0]));
+        let sender = Sender::open(env, &dir, ServerId(1), AT.0, AT.1, 2).await;
+        Self {
+            sender: sender.expect("the take opens").of_take(TAKES[0]),
+            counted: Counted::default(),
+        }
+    }
+
+    /// Sends the chunk outstanding to `receiver` and does with the answer what a leader does.
+    /// Whether that was the stream's last chunk, and the step that its answer asked for. `spoilt`
+    /// gives a last chunk a file name that is no path, so that it cannot be written.
+    async fn step<E: Environment>(
+        &mut self,
+        env: &E,
+        (receiver, answered): (&mut Task<E>, &Follower<E>),
+        spoilt: bool,
+    ) -> (bool, Step) {
+        let mut chunk = self.sender.chunk(env, 700).await.expect("a chunk");
+        let mut last = false;
+        if let Message::InstallSnapshot { file, done, .. } = &mut chunk {
+            last = *done;
+            if last && spoilt {
+                *file = Bytes::from_static(b"\xff");
+            }
+        }
+        receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+        let answers = arriving(env, answered).await;
+        let [
+            Message::InstallSnapshotResponse {
+                status,
+                file,
+                offset,
+                ..
+            },
+        ] = &answers[..]
+        else {
+            panic!("one answer to one chunk: {answers:?}");
+        };
+        let step = step_for(*status, self.counted.restarts, NodeVariants::correct());
+        self.counted = booked(step, self.counted);
+        match step {
+            Step::Resume => {
+                self.sender.on_more(file, *offset);
+            }
+            Step::Restart => self.sender.restart(),
+            _ => {}
+        }
+        (last, step)
+    }
+
+    /// Goes on until the stream's last chunk has its answer. The steps on the way, that one last.
+    async fn go_on_to_its_last_chunk<E: Environment>(
+        &mut self,
+        env: &E,
+        (receiver, answered): (&mut Task<E>, &Follower<E>),
+        spoilt: bool,
+    ) -> Vec<Step> {
+        let mut steps = Vec::new();
+        for _ in 0..ROUNDS {
+            let (last, step) = self.step(env, (&mut *receiver, answered), spoilt).await;
+            steps.push(step);
+            if last {
+                return steps;
+            }
+        }
+        panic!("the stream has no end: {steps:?}");
+    }
+}
+
+/// Where the receiver's store of the range is, and how many of its keys it has.
+// D-238
+async fn installed<E: Environment>(receiver: &Task<E>) -> Option<(Index, usize)> {
+    let store = lock(&receiver.stores).get(&R2).cloned()?;
+    let mut keys = 0;
+    for i in 0..KEYS {
+        let value = store.engine().get(&key(&name(i))).await.expect("a read");
+        keys += usize::from(value.is_some());
+    }
+    Some((store.applied(), keys))
+}
+
+/// The last chunk of a stream cannot be written, and the follower has the leader start over. It
+/// then takes the stream as one that it has nothing of. It says `Installed` once it has installed
+/// the snapshot, and not before. The node before said it to the next chunk, with nothing there,
+/// and to the first chunk of every later stream of that snapshot.
+// D-238: a last chunk that could not be written completes nothing (#393).
+#[test]
+fn a_stream_whose_last_chunk_cannot_be_written_is_not_installed_before_it_is_sent_again() {
+    on_a_node(|env| async move {
+        let (mut receiver, _store, _local, answered) =
+            receiver_at(&env, 7000, Has::Placeholder).await;
+        let mut fed = Fed::open(&env).await;
+        let mut steps = fed
+            .go_on_to_its_last_chunk(&env, (&mut receiver, &answered), true)
+            .await;
+        assert_eq!(steps.pop(), Some(Step::Restart), "the last chunk");
+        let chunks = steps.len();
+        assert!(chunks > 2, "a stream of several chunks: {steps:?}");
+        assert_eq!(steps, vec![Step::Resume; chunks], "every chunk before it");
+        assert_eq!(installed(&receiver).await, None);
+
+        let mut again = fed
+            .go_on_to_its_last_chunk(&env, (&mut receiver, &answered), false)
+            .await;
+        assert_eq!(again.pop(), Some(Step::Done), "the last chunk, sent again");
+        assert_eq!(again, vec![Step::Resume; chunks], "every chunk before that");
+        assert_eq!(installed(&receiver).await, Some((AT.0, KEYS)));
+    });
+}
+
+mod slots;
