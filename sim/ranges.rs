@@ -768,6 +768,7 @@ pub fn server_config_of(
         // PROPOSED(D-108): the sweep and the scenarios beside it run none; the
         // refusal scenario runs `IncarnationPerRangeStream` (`refused_whole`).
         range_variants: range,
+        rebalance: None,
     }
 }
 
