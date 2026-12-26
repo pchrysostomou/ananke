@@ -36380,6 +36380,10 @@ runs, leads or may stand.
 replicas were deleted 2.04 s to 2.17 s after their range had left them. The timeouts stay as they
 are.
 
+**Amended by D-247.** The 300 ms that excuse a replica begin at the deletion's turn: after the
+installs of other ranges that the node ended in the hold, and after the take that it had begun
+before the hold. The whole hold may be no longer than an install's (D-237).
+
 ---
 
 ## D-214 — A split's apply leaves what its node already holds of the right half, and an install into a placeholder asks the overlap rule once more before its switch (SHARD.md §5, §8; #248, window 1; amends D-107, D-109, D-116, D-138, D-141 and D-142; decided under the owner's delegation)
@@ -47381,4 +47385,99 @@ leads the range says it".
 
 ---
 
-_Next entry: D-247. Add one before implementing anything not covered above._
+## D-247 — A replica that is held for its deletion is excused from the deletion's turn on (RAFT.md §2, SHARD.md §8, #407; amends D-166; decided under the owner's delegation)
+
+**Question.** A node that is to delete its replica of a range holds the replica's core first, and a held core takes no
+tick. D-166 excuses such a replica from the timer check if the node ends the hold within 300 ms by its own clock. But
+the deletion is a job like others. It waits in the node's `apply` task and then in its `snapshot` task, and each takes
+one job at a time, in order. Where installs of other ranges stand before it, a correct node can be past 300 ms. In seed
+13 on the tree of D-237 the hold took 461 ms by the node's clock. In seed 184 of a sweep with harder moves it took 301.7
+ms by a true clock, and the deletion came 9 ms after its turn. The check named both nodes.
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). The 300 ms stay, and they
+begin at the deletion's *turn*. The turn is the hold's beginning, or the last of these ends in the hold:
+
+| What the node ended | Moves the turn | Why |
+|---|---|---|
+| an install of another range | yes | The `snapshot` task writes it down as the job ends, so it stood before the deletion. |
+| a take of another range's checkpoint that had begun before the hold | yes | The `apply` task was at it when the deletion was asked for. There is one such take at the most. |
+| a take that began in the hold | no | It may stand behind the deletion, and the trace does not say which. |
+| its own deletion of another range | no | A node that is a little late with each of several deletions would never be named. |
+| a snapshot that is stated again, or a job of the same range or of another node | no | None of these stood before it. |
+
+The whole hold may last no longer than an install's (D-237), 2 s by the node's clock. A hold that nothing ends is a gap
+400 ms after its turn, which is the time that the check gives any silent server, or after 2 s in all.
+
+**Why a take counts and a deletion does not.** Without the take the longest correct hold was 286.0 ms from its turn, over
+the same 10,002 seeds as below: seed 1549, on a clock 34.5 % fast, behind three takes of 121 ms together. With it that hold
+is 258.1 ms. The node's own deletions were counted at first. Then a node that is 200, 275 or 300 ms late with each deletion
+was named on 0, 321 and 402 of 500 runs of the membership scenario, where D-166's check had named it on 226, 488 and 497. It
+has several deletions in a row there, and each began the time anew. No correct run needs that excuse: in the scenario
+nothing moves a turn on 1,000 seeds, and the longest hold is 190.7 ms.
+
+**Measured** on the correct system, by the node's clock:
+
+| Sweep | Holds | Longest from its turn | Longest in all |
+|---|---|---|---|
+| sharded, 10,002 seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51951589172)) | 5,689, 265 of them with a later turn | 258.1 ms (seed 1549) | 479.7 ms (seed 4581) |
+| membership, 1,000 seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51951572111)) | 8,684 | 190.7 ms (seed 670) | the same |
+| the directed runs of a collection (same run) | 2,579 | 63.7 ms | the same |
+
+Of seed 1549's time 192 ms are true. Two takes of 41 and 51 ms began in the hold and stood before the deletion, and the
+deletion itself took 79. By a true clock the longest is seed 3942's, 233.7 ms.
+
+**What the check still names.** The breaks of D-166 again, on 500 runs of each sweep that were scheduled uniformly (before:
+[run](https://github.com/pchrysostomou/ananke/actions/runs/51941298425), now:
+[run](https://github.com/pchrysostomou/ananke/actions/runs/51951556240)):
+
+| Broken node | Membership, before and now | Sharded, before and now |
+|---|---|---|
+| deletes 1 s late | 500, 500 | 141, 140 |
+| deletes 300 ms late | 497, 497 | |
+| deletes 275 ms late | 488, 488 | 65, 63 |
+| deletes 200 ms late | 226, 226 | |
+| lets go and holds again | 500, 500 | 119, 119 |
+| states its term in the hold | 463, 463 | 41, 41 |
+| writes the hold down late | 500, 500 | 116, 116 |
+| never ends the hold | 500, 500 | 245, 244 |
+| passes the deletion over for every install | 80, 80 | 15, 13 |
+
+In the membership scenario they are the same seeds. In the sharded sweep the ones no longer named are seeds 13 and 929. Two
+installs of other ranges ended in each of those holds, which is what this entry excuses.
+
+**What holds it.** `a_hold_for_a_deletion_is_measured_from_its_turn_and_in_all` has 23 hand-written traces, each a
+millisecond to either side of its bound. `Report::kept_for_deletions` reads every hold a second time, from its end back
+to its turn, and `two_readings_of_the_holds_for_deletions_agree_over_random_traces` compares the two over 50,000 random
+traces. In these a take that had begun before the hold moved the turn of 3,091 holds, and one that began in it would
+have moved that of 9,936 more. Seven breaks of the check's reading and three of the second one each fail that
+test (runs [51946994803](https://github.com/pchrysostomou/ananke/actions/runs/51946994803), [51947012687](https://github.com/pchrysostomou/ananke/actions/runs/51947012687)).
+Among them are a deletion that moves the turn, and a take that began in the hold and moves it. The check's gaps were
+also compared with a count of the silent milliseconds, over twelve million random traces
+([51946819328](https://github.com/pchrysostomou/ananke/actions/runs/51946819328)). Four million, written as a node
+writes them, showed no difference. Eight million had records written up to 420 ms late, in any order, which no node does.
+390 of these differ, and in each that was looked at a replica's records stand in another order than its node decided them.
+
+**Seeds 13 and 184.** With this change both sweeps are green over their first 200 seeds, and without it each fails on
+its seed, where the timer check names the replica (runs [51947094897](https://github.com/pchrysostomou/ananke/actions/runs/51947094897) and
+[51947113093](https://github.com/pchrysostomou/ananke/actions/runs/51947113093)). Seed 13's hold was 461.4 ms in all, and seed 184's 326.7 ms, by the nodes' clocks.
+
+**Not covered.**
+- **A correct node can still be named, though seldom** (#412). What stands before a deletion is not all in its turn: a
+  take that began in the hold, entries that the `apply` task applies first, the jobs of the `snapshot` task that install
+  nothing (a stream that it opens, a chunk, the sweep of old checkpoints), and the end of a take or of an install into a
+  placeholder, which go on for a while after their record. Their time counts against the deletion. On 10,002 seeds 41.9
+  ms of room were left. If each hold drew its clock anew from all of them, 0.13 holds in 10,002 seeds would be past the
+  bound, where it was 8.1 before. The replica has to owe an election too before the check says a word. An install that
+  was refused or let go does not count either: the `raft` task writes its release down after the job has ended, and the
+  deletion can have its turn by then.
+- **A node that is late for no reason can hide behind its own installs.** If an install of another range ends in the
+  hold, or a take that had begun before it, the deletion has 300 ms from there, whatever the node did until then. So it
+  can come up to 1.7 s later than 300 ms, 2 s in all, by the node's clock, and one such job is enough. A node that
+  passes the deletion over for every install that comes is named on 80 of 500 runs of the membership scenario and on 13
+  of the sharded sweep.
+- The deletion's own part is not measured apart from what stands in front of it.
+
+---
+
+_Next entry: D-248. Add one before implementing anything not covered above._
