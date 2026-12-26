@@ -404,22 +404,55 @@ impl<'a> Plan<'a> {
         self.begin(found)
     }
 
-    /// Hands the leadership of one range from a node that leads more to one that leads fewer and
-    /// votes on the range. `false` if there is no such range.
+    /// Hands the leadership of one range on, so that a node that leads more and one that leads
+    /// fewer come closer to each other. `false` if no hand-over does that.
+    ///
+    /// The emptier node has to vote on the range. It may vote on none that the fuller one leads.
+    /// Then the fuller one hands a range to a third node, which hands one of its own on, and so
+    /// forth until the emptier one has one more. The nodes between lead as many as before. Of all
+    /// such ways between two nodes that are [`APART`] the shortest is taken, and the step asks for
+    /// its first hand-over. Then the shortest way is one hand-over shorter, or the two are even. So
+    /// the policy comes to rest, as evenly as the voters allow.
+    // PROPOSED(D-NNN): the ways of more than one hand-over.
     fn even_leaders(&mut self) -> bool {
-        let found = self
-            .apart(&self.leaders)
-            .into_iter()
-            .find_map(|(from, to)| {
-                self.free()
-                    .find(|(_, range, leader)| *leader == from && range.voters.contains(&to))
-                    .map(|(id, ..)| (id, from, to))
-            });
-        let Some((id, from, to)) = found else {
+        let pairs = self.apart(&self.leaders);
+        if pairs.is_empty() {
             return false;
-        };
-        self.transfer(id, from, to);
-        true
+        }
+        // The hand-over that the way from one node to another begins with: the lowest range that
+        // the first could hand over, and the node that it goes to. First the ways of one.
+        let mut ways = BTreeMap::new();
+        for (id, range, leader) in self.free() {
+            for voter in range.voters.iter().filter(|voter| **voter != leader) {
+                if self.view.nodes.get(voter).is_some_and(|node| node.usable()) {
+                    ways.entry((leader, *voter)).or_insert((id, *voter));
+                }
+            }
+        }
+        let hand_overs = ways.clone();
+        loop {
+            let found = pairs
+                .iter()
+                .find_map(|pair| Some((pair.0, *ways.get(pair)?)));
+            if let Some((from, (range, to))) = found {
+                self.transfer(range, from, to);
+                return true;
+            }
+            // Then those of one more, each time.
+            let mut longer = BTreeMap::new();
+            for (&(from, next), first) in &hand_overs {
+                let onward = ways.range((next, ServerId(0))..);
+                for (&(_, to), _) in onward.take_while(|((by, _), _)| *by == next) {
+                    if to != from && !ways.contains_key(&(from, to)) {
+                        longer.entry((from, to)).or_insert(*first);
+                    }
+                }
+            }
+            if longer.is_empty() {
+                return false;
+            }
+            ways.extend(longer);
+        }
     }
 
     /// The usable nodes in pairs, a fuller one and an emptier one at least [`APART`] from it: the
@@ -1051,6 +1084,73 @@ mod tests {
         assert_eq!(next(&view), []);
     }
 
+    /// Four nodes that lead three, two, two and one of eight ranges. Node 1 leads the most, 0 and 1
+    /// included, and node 4 votes on nothing that node 1 leads. It votes on range 3, which node 2
+    /// leads, and on range 7, which it leads itself.
+    fn two_apart_with_a_node_between() -> View {
+        let leaders = [N1, N2, N2, N3, N3, N4];
+        let mut view = led(4, 6, |id| leaders[id as usize - 2]);
+        change(&mut view, 3, |range| range.voters = [N1, N2, N4].into());
+        change(&mut view, 7, |range| range.voters = [N1, N3, N4].into());
+        view
+    }
+
+    /// The next step with no move of a replica in it, so that only the leaders are evened out.
+    fn next_of_leaders(view: &View) -> Vec<Action> {
+        let settings = Settings {
+            moves: 0,
+            ..Settings::default()
+        };
+        checked(view, &settings)
+    }
+
+    #[test]
+    fn a_leader_goes_through_a_node_between_where_no_range_goes_straight() {
+        let mut view = two_apart_with_a_node_between();
+        assert_eq!(next_of_leaders(&view), [hands(2, N1, N2)]);
+        // It counts as done while it is under way, so the next step asks for the rest of the way.
+        under_way(&mut view, 2, Pending::Transfer { to: N2 });
+        assert_eq!(next_of_leaders(&view), [hands(3, N2, N4)]);
+        change(&mut view, 2, |range| {
+            range.leader = Some(N2);
+            range.pending = None;
+        });
+        assert_eq!(next_of_leaders(&view), [hands(3, N2, N4)]);
+        change(&mut view, 3, |range| range.leader = Some(N4));
+        assert_eq!(next_of_leaders(&view), []);
+    }
+
+    /// Two nodes stand between node 1, which leads ranges 0 to 2, and node 4, which leads range 9
+    /// alone: node 2 and then node 3. The way through node 5 is one hand-over longer.
+    #[test]
+    fn a_leader_goes_the_shortest_way_through_two_nodes() {
+        let leaders = [N1, N2, N2, N3, N3, N5, N5, N4];
+        let mut view = led(5, 8, |id| leaders[id as usize - 2]);
+        for id in [2, 7, 8] {
+            change(&mut view, id, |range| range.voters = [N1, N2, N5].into());
+        }
+        for id in [6, 9] {
+            change(&mut view, id, |range| range.voters = [N1, N3, N4].into());
+        }
+        for (range, from, to) in [(2, N1, N2), (3, N2, N3), (6, N3, N4)] {
+            assert_eq!(next_of_leaders(&view), [hands(range, from, to)]);
+            change(&mut view, range, |range| range.leader = Some(to));
+        }
+        assert_eq!(next_of_leaders(&view), []);
+    }
+
+    /// Nothing helps where the emptier node votes on no range but its own, and a node that nothing
+    /// may go to is no node between.
+    #[test]
+    fn a_leader_stays_where_no_way_leads_to_the_emptier_node() {
+        let mut view = two_apart_with_a_node_between();
+        node(&mut view, N2).silent = true;
+        assert_eq!(next_of_leaders(&view), []);
+        let mut view = two_apart_with_a_node_between();
+        change(&mut view, 3, |range| range.voters = [N1, N2, N3].into());
+        assert_eq!(next_of_leaders(&view), []);
+    }
+
     /// Every order of steps, ends, failures, crashes, lost stores, freezes, additions and removals
     /// that the small clusters below allow. Each step keeps every rule, and each run ends.
     #[test]
@@ -1125,6 +1225,25 @@ mod tests {
                 println!("{what}, {per_node} for one node: {states} states");
             }
         }
+    }
+
+    /// The same for leaders that have to go through a node between, with no replica to move: a
+    /// hand-over that fails, a node that crashes, and a range that is frozen on the way.
+    // PROPOSED(D-NNN)
+    #[test]
+    fn leaders_that_go_through_a_node_between_come_to_rest_whatever_the_order_of_events() {
+        let settings = Settings {
+            moves: 0,
+            ..Settings::default()
+        };
+        let events = Events {
+            failures: 1,
+            crashes: 1,
+            freezes: 1,
+            ..Events::default()
+        };
+        let states = every_order(two_apart_with_a_node_between(), events, &settings);
+        println!("a node between: {states} states");
     }
 
     /// The ten nodes and the thousand ranges of SPEC §4's second exit criterion, with moves that

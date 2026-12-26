@@ -138,12 +138,52 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
     actions
 }
 
-/// Asserts that a view at which the policy rests has nothing left to do. It looks at each move
-/// and each transfer that the rules allow, and none of them may help.
-pub(crate) fn assert_nothing_left(view: &View) {
+/// Asserts that a view at which the policy rests has nothing left to do. It looks at each move, if
+/// the policy may move anything, and at each transfer that the rules allow, and none may help.
+pub(crate) fn assert_nothing_left(view: &View, settings: &Settings) {
     let loads = loads(view);
+    if settings.moves > 0 {
+        assert_no_replica_left(view, &loads);
+    }
+    assert_no_leader_left(view, &loads);
+}
+
+/// Asserts that no way of hand-overs leads from a node to one that leads two ranges fewer. A range
+/// goes from its leader to another of its voters, which may hand one of its own on.
+// PROPOSED(D-NNN)
+fn assert_no_leader_left(view: &View, loads: &BTreeMap<ServerId, (usize, usize)>) {
+    let usable = |id: &ServerId| !view.nodes[id].draining && !view.nodes[id].reseeded;
+    let ranges = view.ranges.iter();
+    let handed: Vec<&RangeView> = ranges
+        .filter(|(id, range)| range.live && id.get() > 1)
+        .map(|(_, range)| range)
+        .collect();
+    for from in view.nodes.keys().filter(|id| usable(id)) {
+        let mut reached = BTreeSet::from([*from]);
+        loop {
+            let on: BTreeSet<ServerId> = handed
+                .iter()
+                .filter(|range| range.leader.is_some_and(|id| reached.contains(&id)))
+                .flat_map(|range| range.voters.iter().copied())
+                .filter(usable)
+                .collect();
+            if on.is_subset(&reached) {
+                break;
+            }
+            reached.extend(on);
+        }
+        for to in &reached {
+            assert!(
+                loads[from].1 < loads[to].1 + APART,
+                "at rest, a leader could go from node {from} to node {to}: {loads:?}"
+            );
+        }
+    }
+}
+
+fn assert_no_replica_left(view: &View, loads: &BTreeMap<ServerId, (usize, usize)>) {
     for (id, range) in &view.ranges {
-        let (Some(leader), true, true) = (range.leader, range.live, id.get() > 1) else {
+        let (Some(_), true, true) = (range.leader, range.live, id.get() > 1) else {
             continue;
         };
         for (to, target) in &view.nodes {
@@ -162,12 +202,6 @@ pub(crate) fn assert_nothing_left(view: &View) {
                 assert!(
                     loads[from].0 < loads[to].0 + APART,
                     "at rest, {id} could go from node {from} to node {to}: {loads:?}"
-                );
-            }
-            if range.voters.contains(to) && !view.nodes[&leader].draining {
-                assert!(
-                    loads[&leader].1 < loads[to].1 + APART,
-                    "at rest, node {leader} could hand {id} to node {to}: {loads:?}"
                 );
             }
         }
@@ -300,7 +334,7 @@ impl Small {
                 .values()
                 .all(|range| range.pending.is_none())
             {
-                assert_nothing_left(&self.view);
+                assert_nothing_left(&self.view, settings);
             }
         } else {
             then(&|state| put_under_way(&mut state.view, &actions));
@@ -693,7 +727,7 @@ impl Run {
         while self.go_on() {
             assert!(self.tick < from + 100_000, "the policy does not rest");
         }
-        assert_nothing_left(&self.view);
+        assert_nothing_left(&self.view, &self.settings);
         self.tick - from
     }
 }
