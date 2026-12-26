@@ -2341,6 +2341,12 @@ impl<E: Environment> Host for ServerHost<E> {
                     // D-098).
                     held: self.env.decision(),
                 });
+                // D-237: and it is traced here. The records at the hold's end are dated back to
+                // this step, and a crash inside the hold leaves neither of them.
+                self.env.trace(TraceEvent::RaftSnapshotHeld {
+                    server: self.id.0,
+                    range: range.get(),
+                });
                 CoreWork::Hold
             }
             // The switch is durable: this is the replica it built.
