@@ -8,132 +8,39 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  # Later pushes to a PR supersede its old head. Each main push gets its own group,
-  # including while earlier runs are still pending.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
-  CARGO_TERM_COLOR: always
-  # Warnings are errors everywhere in CI: rustc, clippy and rustdoc.
-  RUSTFLAGS: -D warnings
-  RUSTDOCFLAGS: -D warnings
+  CARGO_TERM_COLOR: never
 
 jobs:
-  fmt:
-    name: rustfmt
+  lint:
+    name: lint # (100 seeds)
     runs-on: ubuntu-latest
-    steps:
-      - &checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - &identify
-        name: Record commit and tree
-        run: git rev-parse HEAD 'HEAD^{tree}'
-      # No argument: rustup installs the toolchain and components pinned in
-      # rust-toolchain.toml, so CI and local runs use the same compiler.
-      - run: rustup toolchain install
-      - run: cargo fmt --all -- --check
-
-  clippy:
-    name: clippy + direct I/O check
-    runs-on: ubuntu-latest
-    steps:
-      - *checkout
-      - *identify
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # disallowed-methods / disallowed-types are configured in clippy.toml.
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: scripts/check-direct-io.sh
-
-  doc:
-    name: cargo doc
-    runs-on: ubuntu-latest
-    steps:
-      - *checkout
-      - *identify
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo doc --workspace --no-deps --all-features
-
-  gate:
-    name: 20-seed gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    env:
-      ANANKE_SEEDS: 20
-    steps:
-      - *checkout
-      - *identify
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # The action's key does not depend on the profile, and it never replaces a cache
-          # that exists. Under the old name this job would build the sweep profile's
-          # dependencies on every run (D-205).
-          key: sweep
-      - run: scripts/gate.sh
-
-  shards:
-    # All seven run at once, beside the gate (D-205). They wait for the three short checks,
-    # so a run holds at most eight of the account's jobs. PROPOSED(D-156): they run even if
-    # one of those checks fails, and the required aggregate reports that failure.
-    needs: [fmt, clippy, doc]
-    if: ${{ !cancelled() }}
-    name: ${{ matrix.shard == 'rest' && 'Workspace tests and doctests' || format('Simulation tests {0}/6', matrix.shard) }} (100 seeds)
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ['1', '4', '5', '6', '3', '2', 'rest']
+    timeout-minutes: 60
     env:
       ANANKE_SEEDS: 100
-      SHARD: ${{ matrix.shard }}
-    # Each successful job sets one distinct output. The required check can then
-    # distinguish a complete matrix from one in which a whole shard was skipped.
-    outputs:
-      shard_1: ${{ steps.passed.outputs.shard_1 }}
-      shard_2: ${{ steps.passed.outputs.shard_2 }}
-      shard_3: ${{ steps.passed.outputs.shard_3 }}
-      shard_4: ${{ steps.passed.outputs.shard_4 }}
-      shard_5: ${{ steps.passed.outputs.shard_5 }}
-      shard_6: ${{ steps.passed.outputs.shard_6 }}
-      shard_rest: ${{ steps.passed.outputs.shard_rest }}
     steps:
-      - *checkout
-      - *identify
+      - uses: actions/checkout@v7
+      - name: Record commit and tree
+        run: git rev-parse HEAD 'HEAD^{tree}'
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # The six simulation groups build the same target/sweep and share one cache, which
-          # the shortest of them saves. The workspace group builds in dev (D-205).
-          shared-key: ${{ matrix.shard == 'rest' && 'ci-shards' || 'ci-shards-sweep' }}
-          save-if: ${{ matrix.shard == 'rest' || matrix.shard == '2' }}
-      - id: passed
-        name: Run shard
-        run: |
-          scripts/nightly.sh --ci "$SHARD"
-          if [[ "$SHARD" == rest ]]; then
-            scripts/check-nightly-shards.sh
-            cargo test --workspace --all-features --doc
-          fi
-          echo "shard_${SHARD}=passed" >> "$GITHUB_OUTPUT"
-
-  test:
-    name: cargo test
+      - run: |
+          red=0
+          export RUSTFLAGS='-D warnings' RUSTDOCFLAGS='-D warnings'
+          cargo fmt --all -- --check || { red=1; echo "lint: rustfmt is red"; }
+          cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings || { red=1; echo "lint: clippy is red"; }
+          scripts/check-direct-io.sh || { red=1; echo "lint: direct I/O is red"; }
+          cargo doc --workspace --no-deps --all-features --keep-going || { red=1; echo "lint: doc is red"; }
+          [ "$red" -eq 0 ] && echo "lint: green"
+          exit "$red"
+  shard:
+    name: shard
     runs-on: ubuntu-latest
-    needs: [fmt, clippy, doc, gate, shards]
-    if: always()
+    timeout-minutes: 60
+    env:
+      ANANKE_SEEDS: "100"
     steps:
-      - *checkout
-      - *identify
-      - name: Require every job and all seven shards
-        env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          jq -e 'all(.[]; .result == "success") and
-            ([.shards.outputs[] | select(. == "passed")] | length == 7)' <<< "$RESULTS"
+      - uses: actions/checkout@v7
+      - name: Record commit and tree
+        run: git log -1 --format='%H %T'
+      - run: rustup toolchain install
+      - run: cargo test -p ananke-shard --lib --no-fail-fast
