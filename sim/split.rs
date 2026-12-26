@@ -194,6 +194,11 @@ struct Load {
     keys: u64,
     bytes: usize,
     right: (u64, usize),
+    /// Whether the writer forgets a leader that says it has no replica of the range, as a client
+    /// does (SHARD.md §3). It does so in [`Shape::Long`] alone: every other shape's runs stay as
+    /// they were.
+    // D-NNN
+    leaves: bool,
 }
 
 /// (ii)'s load: one left key, short values.
@@ -201,11 +206,13 @@ const VOTE_LOAD: Load = Load {
     keys: 1,
     bytes: 0,
     right: (1, 0),
+    leaves: false,
 };
 /// What the writer writes in [`Shape::Long`]: the right half has 64 KiB.
 // D-NNN
 const LONG_LOAD: Load = Load {
     right: (16, 4 * 1024),
+    leaves: true,
     ..VOTE_LOAD
 };
 /// The snapshot chunk of [`Shape::Long`]: the right half's snapshot is more than 500 of them, and
@@ -830,7 +837,8 @@ type RightOff = Arc<Mutex<bool>>;
 
 /// The writer: puts to the left half's key and the right half's in turn, so both halves
 /// of P go on taking entries and compact past the split. It routes by what a
-/// `RangeMismatch` tells it and follows `NotLeader`, and keeps nothing else.
+/// `RangeMismatch` tells it and follows `NotLeader`, and keeps nothing else. A server that says it
+/// has no replica is asked again, but where [`Load::leaves`] is set.
 async fn writer<E: Environment>(env: E, routes: Routes, load: Load, right_off: RightOff) {
     let Ok(sock) = env.net().bind(client_addr(1)).await else {
         return;
@@ -900,9 +908,16 @@ async fn writer<E: Environment>(env: E, routes: Routes, load: Load, right_off: R
                     }
                     Reply::RangeMismatch { descriptors } => {
                         let encoded = user_key(&key);
-                        if let Some(owner) = descriptors
+                        let named: Vec<_> = descriptors
                             .iter()
                             .filter_map(|bytes| RangeDescriptor::decode(bytes.clone()).ok())
+                            .collect();
+                        // A replica names its own range, and a node without one never does.
+                        if load.leaves && named.iter().all(|d| d.range.get() != range) {
+                            leaders.remove(&range);
+                        }
+                        if let Some(owner) = named
+                            .into_iter()
                             .filter(|d| d.start <= encoded && encoded < d.end)
                             .max_by_key(|d| d.generation)
                         {
