@@ -1922,11 +1922,13 @@ install, from its `RaftSnapshotHeld` to its restatement at the switch or to its
 `RaftSnapshotReleased`, where a hold longer than ten maximum election timeouts is a gap itself,
 however it ends (D-091, D-134, D-237); one whose node holds its core to delete it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to
 its `RangeCollectionReleased`, where its clock goes on without that time, if the node ends the
-hold within three minimum election timeouts of its clock (D-166); and one after its
+hold within three minimum election timeouts of its clock from the deletion's turn (D-166), and
+within ten maximum ones in all. The turn is where the node last ended an install of another
+range in the hold, or a take of one that it had begun before the hold (D-NNN); and one after its
 `RangeRemoved`. A longer hold excuses nothing, nor does one that a crash cuts, and a second one
 before the replica campaigned, voted or heard its leader takes the excuse of the first back. A
 hold to delete a replica that neither record ends is a gap itself too, once it has lasted longer
-than the bound (D-166). A removed replica that waits ten
+than the bound from its turn, or than an install's in all (D-166, D-NNN). A removed replica that waits ten
 maximum election timeouts before asking for a newer descriptor (§7) is the first of
 these. While it does not know of the commit it stands for election as well, and an answer to
 that is no message from a leader. The membership scenario on the node, whose servers delete
@@ -3213,7 +3215,7 @@ shipped (Q38). Check 19's variant as question 2 settles it.
   Before these comes the ordinary move (D-239): on each seed that draws a shape, a voter of
   one user range gives its place to a node that has none, at an instant in the faults' span.
   Such a run goes on until the move's operator has finished. Nodes 4 and 5 hold only what a
-  move brought, a move with no end needs a reason, and check 13 is asked of the whole run.
+  move brought, and a move that has no end when the run is over needs a reason for that.
 - `sim/move.rs` (a), (b) and (c), with `Fault::CrashCollecting` on stream `collect-crash`,
   the replayed split, and the move begun again (§10).
 - `sim/split.rs` (iii), with `Fault::CrashSplitting` on stream `split-crash`, which first
