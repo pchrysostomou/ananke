@@ -254,8 +254,9 @@ pub enum RangeVariant {
     /// at the restatement after the drop: R is owed from node 1's apply of the split and
     /// kept across its restarts, the owner's reading R of D-107. A node that is no bootstrap
     /// node drops every replica at its restart, one that a move put there too. No check but
-    /// check 23's fourth clause sees that (D-211, D-216). A test instrument outside
-    /// §10's count: §10's variant for the clause is
+    /// check 23's fourth clause sees that (D-211, D-216). The start does not read what its
+    /// placeholders had promised either: the node is broken, and check 20 may name it first
+    /// (D-NNN). A test instrument outside §10's count: §10's variant for the clause is
     /// [`RangeVariant::SplitNotAtomicWithDescriptor`], and this one asserts it from Stage C
     /// (PROPOSED D-141).
     // PROPOSED(D-141)
