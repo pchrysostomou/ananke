@@ -68,8 +68,9 @@ pub struct ReplicaSummary {
     /// Whether it leads and was asked to hand over in its term
     /// ([`Raft::handing_over`](ananke_raft::Raft::handing_over)).
     pub handing_over: bool,
-    /// Whether the last descriptor that it has applied is live. One that has applied none yet,
-    /// as a re-seeded replica before its install, is not.
+    /// Whether the last descriptor that it has applied is live. One that has applied none is not.
+    /// The correct node has no such one: a replica is made with its descriptor, by an install and
+    /// by a re-seed too. So a replica is live here until a merge of its range begins.
     pub live: bool,
 }
 

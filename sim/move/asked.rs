@@ -4,7 +4,8 @@
 //! In one run X splits and moves from node 3 to node 4, range 0's leader hands over to a voter
 //! that is behind, node 3 loses its engine and builds another, and nodes restart. The driver
 //! draws each step out over several questions: it cuts links and heals them. So every flag of an
-//! answer is seen on and off on every seed.
+//! answer is seen on and off on every seed, but for "live". Only a merge makes a range that is
+//! not live, so until there is one no node may say it of any replica.
 // D-NNN
 
 mod trace;
@@ -164,8 +165,8 @@ fn busy(seed: u64, every: Duration) -> (Cluster, [RangeDescriptor; 2]) {
         "seed {seed}: range 0's leader {leader} kept it"
     );
 
-    // Node 3 loses its engine. Nobody reaches it for a while once it has started, so its replicas
-    // wait for a snapshot.
+    // Node 3 loses its engine. No server reaches it for a while once it has started. It has
+    // replicas of ranges 0 and 1 then, and at most a placeholder for any other range.
     let from = cluster.sim.trace_len();
     restart_without_its_store(&mut cluster, OUTGOING);
     let lost = cluster.node(OUTGOING).0;
@@ -254,11 +255,17 @@ impl Seen {
 
     /// Whether the comparison had something to compare: every flag on and off, a placeholder, a
     /// replica that had left, and a second start on the engine that the re-seed built.
+    ///
+    /// "Live" is off in no answer. A node has a replica's descriptor before it has its core, on a
+    /// rebuilt engine too, and every descriptor is live until a merge begins. The first merge in
+    /// this run makes a replica that is not live, and then this has to turn red: from there on
+    /// "live" is to be seen off as every other flag is.
     fn all(&self) -> Result<(), String> {
         for (flag, [off, on]) in FLAGS.iter().zip(self.flags) {
-            if off == 0 || on == 0 {
+            let can_be_off = *flag != "live";
+            if on == 0 || (off > 0) != can_be_off {
                 return Err(format!(
-                    "no answer had \"{flag}\" both on and off: {self:?}"
+                    "\"{flag}\" was on {on} times and off {off} times: {self:?}"
                 ));
             }
         }

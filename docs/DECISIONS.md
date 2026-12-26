@@ -47145,7 +47145,7 @@ nothing else of this. The rest only the nodes know, and to ask them must cost no
 | "Leads" is the replica's own role, and not the leader that it last heard of | Every follower knows a leader |
 | "A change is under way" is `Raft::changing()` (D-208, point 6): one that the leader has accepted, a joint configuration, or one that is not committed yet | With the change alone, the time from the joint entry until `C_new` commits would look like rest |
 | "A hand-over is under way" is new, `Raft::handing_over()`: this leader was asked in its term and still leads | Nothing tells a leader that a hand-over came to nothing, so the flag stays on until its term ends. Whoever reads it needs a limit of his own, as Q29 has for a move |
-| A placeholder is not named. A replica that has applied no descriptor is, as not live. So is a learner | A placeholder has no state. That a learner is no voter is meta's word |
+| A placeholder is not named, and a learner is. A replica that had applied no descriptor would be, as not live; the correct node has none | A placeholder has no state. That a learner is no voter is meta's word |
 | A replica whose state is deleted is not named, although its core goes a moment later | The deletion is what counts (D-167) |
 
 A replica that is being made is named once its core is there. Between the split's or the install's write and that
@@ -47173,11 +47173,35 @@ has an older build in it. A one-group server of this build answers that it has n
 
 **The view.** `View::of` puts meta's records and the answers together. The voters are meta's. A node that has a replica
 and is none of them has a leftover. What is under way, and whether the range is live, is the word of the leader with the
-latest term, because a follower can be behind: a re-seeded replica that waits for its install says that it is not live, and
-the range is to be moved off that very node. Where nobody says that he leads, or the one who does is no voter of meta's,
-the leader is not known and the range is left alone. Two words are new. `NodeView::silent` is a node that did not answer.
-The policy does not look at it yet: R4 takes such a node for no place to move to or from. `Pending::HandOver` is a
-hand-over whose target the rebalancer does not know.
+latest term, because a follower can be behind: it still says that a change is under way when the change has ended. Where
+nobody says that he leads, or the one who does is no voter of meta's, the leader is not known and the range is left
+alone. Two words are new. `NodeView::silent` is a node that did not answer. The policy does not look at it yet: R4 takes
+such a node for no place to move to or from. `Pending::HandOver` is a hand-over whose target the rebalancer does not
+know.
+
+**The directed run** (`sim/move/asked.rs`, 20 seeds, no faults but the driver's) asks every node every 100 ms and puts each
+answer beside the trace. Each replica, its term and its flags have to be what the trace says at one instant between the
+question's coming and the answer's going. X splits and moves, range 0's leader hands over to a voter that is behind,
+node 3 loses its engine and starts twice on the one it built, and a leader restarts. All 11 540 answers agree, and so does
+the view that is made of the last ones. Asked every millisecond, 1 153 064 answers agree, with two windows that the design has: a
+removed replica is still named for up to 4.98 ms after `RangeRemoved`, while the engine ends the deletion, and a new one is
+not named for up to 1.66 ms after `RangeCreated`, until its core is there. Whoever asks should know three things more.
+
+- A node that starts answers once it has opened its stores: a question waited up to 459 ms for that, with this run's disk. It
+  waits for no peer. Node 3, cut off from every server as its start ends, answers each question at the instant it comes.
+- A replica that has restarted says "under change" until its leader tells it of a commit. At a start it knows of no commit
+  but its snapshot's.
+- "Live" is off in no answer. A replica has its descriptor before its core, by an install and by a re-seed too, and only a
+  merge makes a descriptor that is not live. The run asserts it, so the first merge in the run turns it red, as it should.
+
+Six breaks turn the run red, each with the words that name it: a node that names whatever it has named, a placeholder
+named, the re-seed's flag lost at a restart, the quarantine left out, "under change" for an accepted change alone, and
+"leads" for whoever knows a leader.
+
+**Not covered.** No run has a replica that is not live: the unit test alone holds that side. A node that names a replica
+between its deletion and its core's going does so for under 5 ms, which a run at 100 ms does not see; a unit test holds it.
+No run has a node of an older build, or more replicas than a frame has room for. The one who asks here is the driver: the
+rebalancer asks from R4 on.
 
 **SHARD.md.** Q31 was "Replica sets from meta; each node's replica, leader and quarantined counts asked of the node and
 answered from memory". It is now "The voters of each range from meta; which replicas each node holds, which of them lead
