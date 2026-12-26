@@ -4,6 +4,7 @@
 
 use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Output, Raft, RaftConfig, Role};
+use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
 
@@ -87,4 +88,59 @@ fn a_commit_never_goes_back() {
         assert_eq!(told(&mut core, index, term), (vec![], vec![]), "{index}");
         assert_eq!(core.commit(), 8, "{index}");
     }
+}
+
+/// A leader's commit index goes to an entry of its own term and to no older one, by its own count
+/// (RAFT.md §1). So a leader that holds the entry takes nothing from the word. The same core took
+/// it as a follower a moment before.
+#[test]
+fn a_leader_takes_nothing_from_the_word() {
+    let mut core = follower();
+    assert_eq!(told(&mut core, 6, 3), (vec![6], vec![6]));
+    for _ in 0..1_000 {
+        for output in core.step(Input::Tick) {
+            let Output::Send { to, message } = output else {
+                continue;
+            };
+            let message = match message {
+                Message::PreVote { term, .. } => Message::PreVoteResponse {
+                    term,
+                    granted: true,
+                },
+                Message::RequestVote { term, .. } => Message::RequestVoteResponse {
+                    term,
+                    granted: true,
+                },
+                _ => continue,
+            };
+            for asked in core.step(Input::Message {
+                from: to,
+                message,
+                now: 1,
+            }) {
+                // The answers to the pre-vote bring the requests for the vote itself.
+                if let Output::Send {
+                    to,
+                    message: Message::RequestVote { term, .. },
+                } = asked
+                {
+                    let granted = Message::RequestVoteResponse {
+                        term,
+                        granted: true,
+                    };
+                    core.step(Input::Message {
+                        from: to,
+                        message: granted,
+                        now: 1,
+                    });
+                }
+            }
+        }
+        if core.role() == Role::Leader {
+            break;
+        }
+    }
+    assert_eq!((core.role(), core.commit()), (Role::Leader, 6));
+    assert_eq!(told(&mut core, 8, 4), (vec![], vec![]));
+    assert_eq!(core.commit(), 6);
 }
