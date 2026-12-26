@@ -1840,8 +1840,9 @@ fn random_schedule(
                 format!("server {leader} is asked to hand over to {any}")
             }
             (16..=17, Some(leader)) if world.shrinks => {
-                // As often as not it hands over just before, and half of that comes to nothing.
-                // Mostly it stays, and as often as not it is alone then.
+                // As often as not it hands over before, and half of that comes to nothing. It takes
+                // no change while it hands over (D-NNN), so half of these changes wait until that
+                // time is up. Mostly it stays, and as often as not it is alone then.
                 let mut others = group.core(leader).membership().members();
                 others.retain(|id| id.0 != leader);
                 let successor = dice.one_of(&others).filter(|_| dice.one_in(2));
@@ -1849,6 +1850,9 @@ fn random_schedule(
                     group.step(leader, Input::Transfer(to));
                     if dice.one_in(2) {
                         group.take(|_, _, message| matches!(message, Message::TimeoutNow { .. }));
+                    }
+                    if dice.one_in(2) {
+                        group.pass(&all, &[], PROMISE);
                     }
                 }
                 let stays = (!dice.one_in(4)).then_some(leader);

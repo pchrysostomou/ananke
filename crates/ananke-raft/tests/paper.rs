@@ -1187,9 +1187,10 @@ fn a_group_of_one_answers_a_read_that_asks_for_a_round_at_once() {
 }
 
 /// The same for any read, once the leader has handed over in its term. Server 2 never hears that
-/// it was asked, and a change leaves the leader alone. As the only voter it has its lease again
-/// (D-215), so the read needs no round, for which there would be nobody to answer.
-// D-211, D-215
+/// it was asked, and a change leaves the leader alone, once the time is up in which a leader that
+/// hands over takes none. As the only voter it has its lease again (D-215), so the read needs no
+/// round, for which there would be nobody to answer.
+// D-211, D-215, D-NNN
 #[test]
 fn a_group_of_one_answers_every_read_at_once_after_a_hand_over() {
     let members = [s(1), s(2), s(3)];
@@ -1199,6 +1200,10 @@ fn a_group_of_one_answers_every_read_at_once_after_a_hand_over() {
     cluster.step(s(1), Input::Transfer(s(2)));
     cluster.settle();
     cluster.heal();
+    for _ in 0..config(Variant::Correct).election_ticks.0 {
+        cluster.tick(s(1), 1);
+        cluster.settle();
+    }
     cluster.step(s(1), Input::Change(vec![s(1)]));
     cluster.settle();
     let core = &cluster.cores[&s(1)];
