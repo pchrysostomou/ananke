@@ -42,22 +42,27 @@ fn node(cluster: &Cluster, server: u64) -> (NodeId, ServerConfig) {
     found.expect("one of the four").clone()
 }
 
+/// `server` crashes, and starts again on an engine that says it lost its state.
+pub(super) fn restart_without_its_store(cluster: &mut Cluster, server: u64) {
+    let (seed, (at, config)) = (cluster.sim.seed(), node(cluster, server));
+    cluster.sim.crash(at);
+    cluster.sim.restart(at);
+    let env = cluster.sim.env(at);
+    env.clone().spawn("node", async move {
+        mark_store_lost(&env, &config.engine.dir, "the run lost this store")
+            .await
+            .expect("the mark is written");
+        if let Err(why) = ananke_shard::server::run(env, config).await {
+            panic!("seed {seed}: node {server} stopped: {why}");
+        }
+    });
+}
+
 /// X moved from node 3 to node 4. If `lost` says so, node 4 lost its engine first.
 fn moved(seed: u64, lost: bool) -> Cluster {
     let mut cluster = ready_cluster(seed, RangeVariants::correct());
     if lost {
-        let (incoming, config) = node(&cluster, INCOMING);
-        cluster.sim.crash(incoming);
-        cluster.sim.restart(incoming);
-        let env = cluster.sim.env(incoming);
-        env.clone().spawn("node", async move {
-            mark_store_lost(&env, &config.engine.dir, "the run lost this store")
-                .await
-                .expect("the mark is written");
-            if let Err(why) = ananke_shard::server::run(env, config).await {
-                panic!("seed {seed}: node 4 stopped: {why}");
-            }
-        });
+        restart_without_its_store(&mut cluster, INCOMING);
         cluster.sim.run_for(Duration::from_secs(1));
     }
     let initial = compact_first_range(&mut cluster);

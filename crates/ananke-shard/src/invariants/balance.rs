@@ -72,7 +72,7 @@ struct Node {
     /// The ranges that it has an initialised replica of.
     replicas: Set<u64>,
     /// The ranges whose latest office it has, and that office has not ended.
-    // D-NNN
+    // D-248
     leads: Set<u64>,
 }
 
@@ -245,14 +245,14 @@ impl Balance {
             && office.server == server
         {
             office.ended = true;
-            // D-NNN
+            // D-248
             self.node(server).leads.remove(&range);
         }
     }
 
     /// Ends every office of `server`.
     fn leaves_office(&mut self, server: u64) {
-        // D-NNN: its own, and no other.
+        // D-248: its own, and no other.
         for range in std::mem::take(&mut self.node(server).leads) {
             if let Some(office) = self.offices.get_mut(&range) {
                 office.ended = true;
@@ -315,7 +315,7 @@ impl Balance {
                         term: *term,
                         ended: false,
                     };
-                    // D-NNN
+                    // D-248
                     if let Some(older) = self.offices.insert(*range, office) {
                         self.node(older.server).leads.remove(range);
                     }
@@ -379,7 +379,7 @@ impl Balance {
 
     /// What is outside the band, if anything is.
     fn unbalanced(&self) -> Option<String> {
-        // D-NNN: of each node how much it has, which it keeps itself. No range is asked.
+        // D-248: of each node how much it has, which it keeps itself. No range is asked.
         let load = |node: &Node| [node.replicas.len() as u64, node.leads.len() as u64];
         let counted = self.nodes.iter().filter(|(_, node)| node.counts());
         let loads: Vec<(u64, [u64; 2])> = counted.map(|(id, node)| (*id, load(node))).collect();

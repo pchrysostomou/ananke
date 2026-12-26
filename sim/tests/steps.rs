@@ -1,5 +1,5 @@
 //! What the checks that read a trace cost for one record, and what they say where a check that
-//! looks at little could miss something (D-NNN).
+//! looks at little could miss something (D-248).
 //!
 //! A check is a fold over the trace of a run. Some of them walked every replica of every range
 //! at a record, so a run with a thousand ranges would have spent its time in them. A count of
@@ -617,6 +617,39 @@ fn a_record_of_a_move_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at
     the_range_checks_cost_the_same(legal::Run::moves);
 }
 
+/// The same of a run in which every other range begins merges with the next one and gives them up.
+// D-NNN
+#[test]
+fn a_record_of_a_merge_given_up_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
+    the_range_checks_cost_the_same(legal::Run::attempts);
+}
+
+/// The same of that run with a merge of each two ranges.
+// D-NNN
+#[test]
+fn a_record_of_a_merge_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
+    the_range_checks_cost_the_same(legal::Run::merges);
+}
+
+/// The same of the folds of a merge alone, where no other check hides what they cost, and each
+/// freeze of that run has its end.
+// D-NNN
+#[test]
+fn a_record_of_a_merge_costs_its_folds_the_same_at_a_thousand_ranges_as_at_ten() {
+    let mut now = Vec::new();
+    for ranges in RANGES {
+        let records = recorded(legal::Run::new(ranges, 8).merges());
+        let mut folds = range_checks::merge::Merges::default();
+        let push = |record: &TraceRecord| folds.push(record);
+        now.push(cost(&records, |record| &record.event, push));
+        assert_eq!((folds.verdict(), folds.change_verdict()), (Ok(()), Ok(())));
+        let ended = folds.freezes().filter(|freeze| freeze.ended.is_some());
+        assert_eq!(ended.count() as u64, ranges / 2 * 3, "{ranges} ranges");
+    }
+    let grown = what_grows(&now, RANGES.map(|ranges| ranges / RANGES[0]), &[]);
+    assert!(grown.is_empty(), "{grown:#?}");
+}
+
 fn the_range_checks_cost_the_same(run: Written) {
     let mut now = Vec::new();
     for ranges in RANGES {
@@ -704,11 +737,13 @@ fn a_record_costs_the_checks_the_same_after_a_thousand_starts_as_after_none() {
 }
 
 /// A commit, an append and a cut cost the same steps in a group with a log of a thousand
-/// entries as in one of ten. The first commit of a new leader is another matter: the majority
-/// is asked of every entry under it, once for each leader.
+/// entries as in one of ten. So does a snapshot that a replica installs under most of its log:
+/// what goes is what the snapshot covers. The first commit of a new leader is another matter: the
+/// majority is asked of every entry under it, once for each leader.
 #[test]
 fn a_record_costs_the_raft_checks_the_same_in_a_long_log_as_in_a_short_one() {
     let mut now = Vec::new();
+    let mut installs = Vec::new();
     for entries in [10, 100, 1000] {
         let records = legal::Run::new(1, entries).records();
         // Where the second leader's term begins.
@@ -718,6 +753,15 @@ fn a_record_costs_the_raft_checks_the_same_in_a_long_log_as_in_a_short_one() {
         let mut checker = Checker::for_membership(3, 10);
         let costs = [first, rest].map(|part| cost_of_raft(part, |record| checker.push(record)));
         assert_eq!(checker.verdict(), Ok(()), "{entries} entries");
+        let given = TraceEvent::RaftSnapshot {
+            server: 3,
+            range: 1,
+            last_index: 5,
+            last_term: 1,
+            taken: false,
+        };
+        let install = cost_of_raft(&[(Some(3), given)], |record| checker.push(record));
+        installs.push(install["RaftSnapshot installed"].0);
         for (part, costs) in costs.iter().enumerate() {
             for (kind, (most, _)) in costs {
                 let leader = part + 1;
@@ -726,6 +770,8 @@ fn a_record_costs_the_raft_checks_the_same_in_a_long_log_as_in_a_short_one() {
         }
         now.push(costs);
     }
+    let few = installs[0];
+    assert_eq!(installs, [few; 3], "an install under a long log");
     let first = [
         "RaftAppend",
         "RaftCommit",
