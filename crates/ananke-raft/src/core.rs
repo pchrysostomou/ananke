@@ -1647,8 +1647,9 @@ impl Raft {
 
     /// Whether this server leads and was asked to hand over in this term (RAFT.md §1): it waits
     /// for the voter that is to lead to have the whole log, or `TimeoutNow` has left. It is off
-    /// once this server leads no more. A hand-over that came to nothing leaves it on for the
-    /// rest of the term, since nothing tells the leader so.
+    /// once this server leads no more, and where the time of a hand-over ended before `TimeoutNow`
+    /// left (D-250). One that came to nothing after that leaves it on for the rest of the term,
+    /// since nothing tells the leader so.
     // D-246
     #[must_use]
     pub fn handing_over(&self) -> bool {

@@ -6251,18 +6251,18 @@ impl Report {
         let before = match Self::created_term_by(records, streams, time, range, server, from, until)
         {
             Some(created) => created,
-            None => match Self::term_by(records, streams, range, server, time, from) {
+            None => match Self::term_by(records, streams, range, server, time, from).unwrap_or(0) {
                 0 => Self::created_term_in(records, range, server, from, until).unwrap_or(0),
                 term => term,
             },
         };
-        let after = Self::term_by(records, streams, range, server, time, until);
-        // D-251: 0 is no term. An install made the replica in the window, by a stream of an earlier
-        // term than the node's promise, and its core says the promise's after the window. Every
-        // other term that a window can begin with is one that it can end with too.
-        if after == 0 {
+        // D-251: a window can end before the trace has said any term. An install made the replica
+        // in it, by a stream of an earlier term than the node's promise, and its core says the
+        // promise's after the window. Every other term that a window can begin with is one that it
+        // can end with too.
+        let Some(after) = Self::term_by(records, streams, range, server, time, until) else {
             return Ok(());
-        }
+        };
         // D-251: what its disk had is no raise, and anything above it is one.
         let promised = Self::promised_term_by(records, range, server, time, from);
         if after != before && after != before.max(promised) {
@@ -6458,7 +6458,7 @@ impl Report {
     }
 
     /// `server`'s term at `at`: its last `RaftTerm` whose `time` is at or before
-    /// `at`, 0 before any. A server's term records come from one task's steps in
+    /// `at`, `None` before any. A server's term records come from one task's steps in
     /// sequence, each decided after the one before was traced, so their decision
     /// times rise with their order just as their durability times do, and the last
     /// such record is the latest either way. From `records`, the
@@ -6470,7 +6470,7 @@ impl Report {
         server: u64,
         time: RecordTime,
         at: Instant,
-    ) -> u64 {
+    ) -> Option<u64> {
         let on = |r: &TraceRecord| r.node.map(|node| u64::from(node.get())) == Some(server);
         // Each source of the replica's term by `at`, with where it stands: `None` for an
         // install's creation, whose term the trace states only at the replica's
@@ -6514,17 +6514,13 @@ impl Report {
         // restatement came before the creation after it, which the latest source would
         // then be ([`Report::installed_term`]; #184's review, N4).
         for &(index, term) in sources.iter().rev() {
-            match term {
-                Some(term) => return term,
-                None => {
-                    if let Some(term) = Self::installed_term(records, streams, index, range, server)
-                    {
-                        return term;
-                    }
-                }
+            let term =
+                term.or_else(|| Self::installed_term(records, streams, index, range, server));
+            if term.is_some() {
+                return term;
             }
         }
-        0
+        None
     }
 
     /// The term an install's creation wrote, as the trace states it (D-112):
