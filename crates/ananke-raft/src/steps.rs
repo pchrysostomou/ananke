@@ -119,6 +119,11 @@ impl<K, V> Map<K, V> {
         Walk(self.0.values())
     }
 
+    /// Every value, in the order of the keys, taken out of the map.
+    pub fn into_values(self) -> Walk<btree_map::IntoValues<K, V>> {
+        Walk(self.0.into_values())
+    }
+
     /// Every value, in the order of the keys, to be changed.
     pub fn values_mut(&mut self) -> Walk<btree_map::ValuesMut<'_, K, V>> {
         Walk(self.0.values_mut())
@@ -198,6 +203,18 @@ impl<K: Ord, V> Map<K, V> {
         Walk(self.0.range_mut(range))
     }
 
+    /// The entry with the lowest key.
+    pub fn first_key_value(&self) -> Option<(&K, &V)> {
+        step(1);
+        self.0.first_key_value()
+    }
+
+    /// The entry with the highest key.
+    pub fn last_key_value(&self) -> Option<(&K, &V)> {
+        step(1);
+        self.0.last_key_value()
+    }
+
     /// Keeps the entries that `keep` says yes to. It asks of every entry there is, and each is
     /// a step: where the entries to go stand together at one end, [`Self::cut_from`] and
     /// [`Self::cut_through`] touch only these.
@@ -226,6 +243,15 @@ impl<K: Ord, V> Map<K, V> {
             step(1);
             first.remove();
         }
+    }
+}
+
+impl<K: Borrow<Q> + Ord, V, Q: Ord + ?Sized> std::ops::Index<&Q> for Map<K, V> {
+    type Output = V;
+
+    fn index(&self, key: &Q) -> &V {
+        step(1);
+        &self.0[key]
     }
 }
 
@@ -339,6 +365,18 @@ impl<K: Ord> Set<K> {
         self.0.remove(key)
     }
 
+    /// The lowest in it.
+    pub fn first(&self) -> Option<&K> {
+        step(1);
+        self.0.first()
+    }
+
+    /// Takes everything out, at a step for each.
+    pub fn clear(&mut self) {
+        step(self.0.len());
+        self.0.clear();
+    }
+
     /// What is in it within `range`, in order. To find the first one is a step too.
     pub fn range<Q: Ord + ?Sized, R: RangeBounds<Q>>(
         &self,
@@ -349,6 +387,24 @@ impl<K: Ord> Set<K> {
     {
         step(1);
         Walk(self.0.range(range))
+    }
+
+    /// Whether nothing is in both. It can look at everything in both, so that many steps it is.
+    pub fn is_disjoint(&self, other: &Self) -> bool {
+        step(self.0.len() + other.0.len());
+        self.0.is_disjoint(&other.0)
+    }
+
+    /// Whether everything in it is in `other` too, at a step for each.
+    pub fn is_subset(&self, other: &Self) -> bool {
+        step(self.0.len());
+        self.0.is_subset(&other.0)
+    }
+
+    /// What is in it and not in `other`, in order. The look at `other` is a step for each.
+    pub fn difference<'a>(&'a self, other: &'a Self) -> Walk<btree_set::Difference<'a, K>> {
+        step(self.0.len());
+        Walk(self.0.difference(&other.0))
     }
 
     /// Keeps what `keep` says yes to. It asks of everything in the set, and each is a step.
@@ -363,6 +419,18 @@ impl<K: Ord> Extend<K> for Set<K> {
         for key in keys {
             self.insert(key);
         }
+    }
+}
+
+impl<'a, K: Ord + Copy + 'a> Extend<&'a K> for Set<K> {
+    fn extend<I: IntoIterator<Item = &'a K>>(&mut self, keys: I) {
+        self.extend(keys.into_iter().copied());
+    }
+}
+
+impl<K: Ord, const N: usize> From<[K; N]> for Set<K> {
+    fn from(keys: [K; N]) -> Self {
+        keys.into_iter().collect()
     }
 }
 

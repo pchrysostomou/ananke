@@ -10,11 +10,12 @@
 
 use std::collections::BTreeMap;
 
-use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
+use ananke_env::{Instant, NodeId, TraceEvent};
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::{Checker, Traced};
 use ananke_raft::steps::taken;
+use ananke_shard::invariants as range_checks;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::raft::Cluster;
@@ -24,6 +25,9 @@ use ananke_sim::{membership, raft, seeds, shard, sweep, verdict};
 mod before;
 #[path = "support/legal.rs"]
 mod legal;
+#[path = "support/range_folds_before/mod.rs"]
+#[allow(dead_code)]
+mod range_before;
 
 /// The most seeds of the correct system that each sweep compares, and of a broken variant.
 const COMPARED: u64 = 200;
@@ -41,6 +45,38 @@ const CHECKS: [&str; 8] = [
     "incoming voters",
 ];
 
+/// `record` in the form that the Raft checks read.
+fn traced(record: &TraceRecord) -> Traced<'_> {
+    Traced::new(record.node.map(|node| u64::from(node.get())), &record.event)
+}
+
+/// [`the_same`], for the checks of the range layer: all 21 after every record, and what each of
+/// them says of the end of the run.
+fn the_same_of_ranges(records: &[TraceRecord]) -> Result<Vec<String>, String> {
+    let mut now = range_checks::Checker::for_moves();
+    let mut then = range_before::Checker::for_moves();
+    let differ = |at: &str, says: &[Result<(), String>], said: &[Result<(), String>]| {
+        let what = format!("the range checks say {says:?} and said {said:?} before");
+        (says != said).then(|| format!("{at}, {what}"))
+    };
+    for (at, record) in records.iter().enumerate() {
+        now.push(record);
+        then.push(record);
+        let says = now.verdicts().map(|(_, verdict)| verdict);
+        let said = then.verdicts().map(|(_, verdict)| verdict);
+        let at = format!("after record {at}, {:?}", record.event);
+        differ(&at, &says, &said).map_or(Ok(()), Err)?;
+    }
+    let says = now.ends().map(|(_, verdict)| verdict);
+    let said = then.ends().map(|(_, verdict)| verdict);
+    differ("at the end", &says, &said).map_or(Ok(()), Err)?;
+    let violated = now
+        .ends()
+        .into_iter()
+        .filter(|(_, verdict)| verdict.is_err());
+    Ok(violated.map(|(fold, _)| format!("{fold:?}")).collect())
+}
+
 /// Feeds the records of one run to the Raft checks as they are and as they were, and compares
 /// all eight after every record. Gives back which of them were violated.
 fn the_same(
@@ -48,10 +84,6 @@ fn the_same(
     servers: u64,
     variants: Variants,
 ) -> Result<Vec<&'static str>, String> {
-    let traced = |record| {
-        let TraceRecord { node, event, .. } = record;
-        Traced::new(node.map(|node| u64::from(node.get())), event)
-    };
     the_same_words(records.iter().map(traced), servers, variants)
         .map(|violated| violated.into_iter().map(|(check, _)| check).collect())
 }
@@ -104,17 +136,30 @@ fn compare(sweep_of: &str, servers: u64, arms: &[Arm], seen: &[&str]) {
     let mut found: BTreeMap<&str, u64> = BTreeMap::new();
     for (arm, (name, most, variants, run)) in arms.iter().enumerate() {
         let outcomes = sweep(seeds().min(*most), |seed| {
-            the_same(&run(seed), servers, *variants)
+            let records = run(seed);
+            let raft = the_same(&records, servers, *variants);
+            // The raft sweep has no ranges, and its runs trace none.
+            let ranges = match sweep_of {
+                "raft" => Ok(Vec::new()),
+                _ => the_same_of_ranges(&records),
+            };
+            raft.and_then(|raft| Ok((raft, ranges?)))
                 .map_err(|why| format!("seed {seed} of {name} on the {sweep_of} sweep: {why}"))
         });
         let results: Vec<_> = outcomes.iter().map(|o| o.clone().map(|_| ())).collect();
         verdict(&results).unwrap_or_else(|why| panic!("{why}"));
         let mut violated: BTreeMap<&str, u64> = BTreeMap::new();
-        for check in outcomes.into_iter().flatten().flatten() {
-            *violated.entry(check).or_default() += 1;
+        let mut of_ranges: BTreeMap<String, u64> = BTreeMap::new();
+        for (raft, ranges) in outcomes.into_iter().flatten() {
+            for check in raft {
+                *violated.entry(check).or_default() += 1;
+            }
+            for check in ranges {
+                *of_ranges.entry(check).or_default() += 1;
+            }
         }
         eprintln!(
-            "steps: {sweep_of} sweep, {name}: {} seeds, {violated:?}",
+            "steps: {sweep_of} sweep, {name}: {} seeds, {violated:?}, ranges {of_ranges:?}",
             results.len()
         );
         if arm == 0 {
@@ -193,48 +238,96 @@ fn arms(
     arms
 }
 
-/// The cores' variants that the Raft checks catch on some seed of the raft sweep.
-const CORES: [Variant; 6] = [
-    Variant::SendBeforePersist,
-    Variant::ApplyBeforeCommit,
-    Variant::CountOlderTermForCommit,
-    Variant::TruncateOnEveryAppend,
-    Variant::SnapshotWithoutCurrentLast,
-    Variant::AdoptionAsBuilt,
-];
+// Each sweep below runs the variants under which some seed of 50 violates a Raft check on it. All
+// 137 variants of the three layers were tried on all four sweeps, and the checks said what they
+// had said on each (D-NNN). `seen` names the checks that a third of the seeds of one of these
+// variants violate, or more.
 
 #[test]
 fn the_raft_checks_say_what_they_said_on_the_raft_sweep() {
     let run = |seed, core, _, _| raft::run(seed, core).records;
-    // Each of these is violated on nearly half of the seeds of one variant or on more.
+    let cores = [
+        Variant::SendBeforePersist,
+        Variant::ApplyBeforeCommit,
+        Variant::CountOlderTermForCommit,
+        Variant::TruncateOnEveryAppend,
+        Variant::SnapshotWithoutCurrentLast,
+        Variant::AdoptionAsBuilt,
+    ];
     let seen = [
         "commit majority",
         "commit by current term",
         "committed entries stay",
         "state machine safety",
     ];
-    compare("raft", raft::SERVERS, &arms(run, &CORES, &[], &[]), &seen);
+    compare("raft", raft::SERVERS, &arms(run, &cores, &[], &[]), &seen);
 }
 
 #[test]
 fn the_raft_checks_say_what_they_said_on_the_node_sweep() {
     let run = |seed, core, node, range| raft::run_on_the_node(seed, core, node, range).records;
+    let cores = [
+        Variant::SendBeforePersist,
+        Variant::ApplyBeforeCommit,
+        Variant::CountOlderTermForCommit,
+        Variant::TruncateOnEveryAppend,
+        Variant::SnapshotWithoutCurrentLast,
+    ];
+    let nodes = [
+        NodeVariant::DeferredFlushedEarly,
+        NodeVariant::StepWhilePersisting,
+        NodeVariant::InstallWithoutRepair,
+        NodeVariant::TakeSkipsTheUserKeys,
+    ];
+    let ranges = [
+        RangeVariant::IdBlockResumed,
+        RangeVariant::RestartDropsRightHalves,
+        RangeVariant::PlaceholderAcknowledges,
+    ];
+    let seen = [
+        "commit majority",
+        "commit by current term",
+        "committed entries stay",
+        "state machine safety",
+    ];
     compare(
         "node",
         raft::SERVERS,
-        &arms(run, &CORES, &[], &[]),
-        &["committed entries stay"],
+        &arms(run, &cores, &nodes, &ranges),
+        &seen,
     );
 }
 
 #[test]
 fn the_raft_checks_say_what_they_said_on_the_sharded_sweep() {
     let run = |seed, core, node, range| shard::run_of(seed, core, node, range).records().to_vec();
+    let cores = [
+        Variant::SendBeforePersist,
+        Variant::ApplyBeforeCommit,
+        Variant::TruncateOnEveryAppend,
+    ];
+    let nodes = [
+        NodeVariant::StepWhilePersisting,
+        NodeVariant::RefuseOneRangeOnly,
+        NodeVariant::ServeBeforeRefusedMark,
+        NodeVariant::TakeSkipsTheUserKeys,
+    ];
+    let ranges = [
+        RangeVariant::IdBlockResumed,
+        RangeVariant::AnyFreshNodeBootstraps,
+        RangeVariant::RestartDropsRightHalves,
+        RangeVariant::PlaceholderAcknowledges,
+    ];
+    let seen = [
+        "commit majority",
+        "committed entries stay",
+        "state machine safety",
+    ];
     compare(
         "sharded",
         raft::SERVERS,
-        &arms(run, &CORES, &[], &[]),
-        &["committed entries stay"],
+        &arms(run, &cores, &nodes, &ranges),
+        &seen,
     );
 }
 
@@ -243,12 +336,32 @@ fn the_raft_checks_say_what_they_said_on_the_membership_sweep() {
     let run = |seed, core, node, range| {
         membership::run_on_node(Cluster::Node, seed, core, node, range).records
     };
-    let cores = [CORES.as_slice(), &[Variant::SingleMajorityInJointConsensus]].concat();
+    let cores = [
+        Variant::SendBeforePersist,
+        Variant::ApplyBeforeCommit,
+        Variant::CountOlderTermForCommit,
+        Variant::TruncateOnEveryAppend,
+        Variant::SingleMajorityInJointConsensus,
+        Variant::LeftOutCountsItself,
+    ];
+    let nodes = [NodeVariant::StepWhilePersisting];
+    let ranges = [
+        RangeVariant::AnyFreshNodeBootstraps,
+        RangeVariant::JointBeforeCaughtUp,
+        RangeVariant::PlaceholderAcknowledges,
+    ];
+    let seen = [
+        "commit majority",
+        "committed entries stay",
+        "state machine safety",
+        "election safety",
+        "incoming voters",
+    ];
     compare(
         "membership",
         raft::SERVERS,
-        &arms(run, &cores, &[], &[]),
-        &["committed entries stay"],
+        &arms(run, &cores, &nodes, &ranges),
+        &seen,
     );
 }
 
@@ -359,21 +472,43 @@ fn the_raft_checks_say_what_they_said_where_a_shortcut_could_go_wrong() {
 }
 
 /// The most and the mean of the steps that a record of each kind takes.
-fn cost(
-    records: &[(Option<u64>, TraceEvent)],
-    mut push: impl FnMut(Traced<'_>),
+fn cost<T>(
+    records: &[T],
+    event: impl Fn(&T) -> &TraceEvent,
+    mut push: impl FnMut(&T),
 ) -> BTreeMap<String, (u64, u64)> {
     let mut costs: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
-    for (node, event) in records {
+    for record in records {
         let from = taken();
-        push(Traced::new(*node, event));
+        push(record);
         let steps = taken() - from;
-        let kind = legal::kind(event);
-        let (most, sum, count) = costs.entry(kind).or_default();
+        let (most, sum, count) = costs.entry(legal::kind(event(record))).or_default();
         (*most, *sum, *count) = (steps.max(*most), *sum + steps, *count + 1);
     }
     let mean = |(kind, (most, sum, count)): (String, (u64, u64, u64))| (kind, (most, sum / count));
     costs.into_iter().map(mean).collect()
+}
+
+/// [`cost`], for the checks of the Raft layer.
+fn cost_of_raft(
+    records: &[(Option<u64>, TraceEvent)],
+    mut push: impl FnMut(Traced<'_>),
+) -> BTreeMap<String, (u64, u64)> {
+    let push = |(node, event): &(Option<u64>, TraceEvent)| push(Traced::new(*node, event));
+    cost(records, |(_, event)| event, push)
+}
+
+/// A legal run in the form that the checks of the range layer read. They are asked nothing
+/// about time here, so all of it happens at once.
+fn recorded(records: Vec<(Option<u64>, TraceEvent)>) -> Vec<TraceRecord> {
+    let at = Instant::from_nanos(1);
+    let record = |(node, event): (Option<u64>, TraceEvent)| TraceRecord {
+        at,
+        decided: at,
+        node: node.map(|node| NodeId::new(u32::try_from(node).expect("small"))),
+        event,
+    };
+    records.into_iter().map(record).collect()
 }
 
 /// The kinds of record whose cost grows with what they say, and not with the run: a crash and a
@@ -387,15 +522,56 @@ fn a_record_costs_the_raft_checks_the_same_at_a_thousand_ranges_as_at_ten() {
     for ranges in [10, 100, 1000] {
         let records = legal::Run::new(ranges, 8).records();
         let mut checker = Checker::for_membership(3, 10);
-        now.push(cost(&records, |record| checker.push(record)));
+        now.push(cost_of_raft(&records, |record| checker.push(record)));
         assert_eq!(checker.verdict(), Ok(()), "{ranges} ranges");
         let mut checker = before::Checker::for_membership(3, 10);
-        let then = cost(&records, |record| checker.push(record));
+        let then = cost_of_raft(&records, |record| checker.push(record));
         for (kind, (most, mean)) in &then {
             let (most_now, mean_now) = now.last().expect("pushed")[kind];
             eprintln!(
                 "steps: {ranges} ranges, {kind}: at most {most_now}, before {most}; on average \
                  {mean_now}, before {mean}"
+            );
+        }
+    }
+    for (kind, few) in &now[0] {
+        if ABOUT_A_NODE.contains(&kind.as_str()) {
+            continue;
+        }
+        for (ranges, many) in [(100, &now[1]), (1000, &now[2])] {
+            assert_eq!(many[kind].0, few.0, "{kind} at {ranges} ranges and at 10");
+        }
+    }
+}
+
+/// The same of the checks of the range layer.
+#[test]
+fn a_record_costs_the_range_checks_the_same_at_a_thousand_ranges_as_at_ten() {
+    let mut now = Vec::new();
+    for ranges in [10, 100, 1000] {
+        let records = recorded(legal::Run::new(ranges, 8).records());
+        let mut checker = range_checks::Checker::new(true);
+        now.push(cost(
+            &records,
+            |record| &record.event,
+            |record| {
+                checker.push(record);
+            },
+        ));
+        assert_eq!(checker.ended(), Ok(()), "{ranges} ranges");
+        let mut checker = range_before::Checker::new(true);
+        let then = cost(
+            &records,
+            |record| &record.event,
+            |record| {
+                checker.push(record);
+            },
+        );
+        for (kind, (most, mean)) in &now[now.len() - 1] {
+            let (before, mean_before) = then[kind];
+            eprintln!(
+                "steps: range layer, {ranges} ranges, {kind}: at most {most}, before {before}; on \
+                 average {mean}, before {mean_before}"
             );
         }
     }
@@ -422,10 +598,10 @@ fn a_record_costs_the_raft_checks_the_same_in_a_long_log_as_in_a_short_one() {
         let at = records.iter().position(|(_, event)| second(event));
         let (first, rest) = records.split_at(at.expect("a second term"));
         let mut checker = Checker::for_membership(3, 10);
-        let costs = [first, rest].map(|part| cost(part, |record| checker.push(record)));
+        let costs = [first, rest].map(|part| cost_of_raft(part, |record| checker.push(record)));
         assert_eq!(checker.verdict(), Ok(()), "{entries} entries");
         let mut checker = before::Checker::for_membership(3, 10);
-        let then = [first, rest].map(|part| cost(part, |record| checker.push(record)));
+        let then = [first, rest].map(|part| cost_of_raft(part, |record| checker.push(record)));
         for (part, (costs, then)) in costs.iter().zip(&then).enumerate() {
             for (kind, (most, _)) in then {
                 eprintln!(
