@@ -614,7 +614,9 @@ impl<E: Environment> ServerHost<E> {
     /// the entry that begins the merge, a refusal, or nothing yet. How R stands comes from R's leader and
     /// not from meta, which may lag. So the first call sends for it, and the request comes back here
     /// with the answer. A copy that comes in between is dropped, since the first is answered. Once
-    /// the request is back it is forgotten, whatever comes of it, so nothing answers it twice.
+    /// the request is back it is forgotten here, whatever comes of it, so nothing answers it twice.
+    /// If it begins an attempt, the replica remembers its number ([`super::super::Replica::proposed`])
+    /// and no later copy comes to this place.
     ///
     /// `begin` is [`super::super::Replica::begin`].
     pub(in crate::server) fn merge_asked(
@@ -732,16 +734,20 @@ impl<E: Environment> ServerHost<E> {
         state.requests.retain(|&(range, client, seq), asked| {
             let waits = now.saturating_sub(asked.since) < lives;
             if !waits {
-                let own = lock(&self.descriptors)
-                    .get(&range)
-                    .map(RangeDescriptor::encode);
-                let reply = Reply::RangeMismatch {
-                    descriptors: own.into_iter().collect(),
-                };
-                self.answer_later(range, asked.from, client, seq, reply);
+                self.answer_later(range, asked.from, client, seq, self.how_it_stands(range));
             }
             waits
         });
+    }
+
+    /// What an operator hears whose request begins nothing: `range` as this node's table has it.
+    pub(in crate::server) fn how_it_stands(&self, range: RangeId) -> Reply {
+        let own = lock(&self.descriptors)
+            .get(&range)
+            .map(RangeDescriptor::encode);
+        Reply::RangeMismatch {
+            descriptors: own.into_iter().collect(),
+        }
     }
 
     /// Makes the coordinator of the attempt `begun` of `range`, which `core` leads, where there is none.

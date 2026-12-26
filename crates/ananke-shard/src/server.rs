@@ -500,6 +500,9 @@ struct Replica {
     /// ([`once::may_stand`]; #327). A write that was proposed twice has both places here, as long as
     /// the first can still commit ([`once::Places`]). The record goes with the replica to
     /// [`ServerHost::left_records`] when the node gives the range up. A restart loses it.
+    ///
+    /// An operator's request for a merge is here with the place of the `MergeBegin` that it became,
+    /// which names the attempt. A copy of it begins no other one (D-NNN).
     // D-249
     proposed: Proposed,
     /// The index and the term of the last `MergeBegin` that this replica proposed. Until it has
@@ -2288,13 +2291,19 @@ impl<E: Environment> Host for ServerHost<E> {
             // An operator's request for a merge (SHARD.md §6, Q25). The entry that begins it stands
             // under the request's own number, so the operator hears what came of it when it applies.
             // A server that does not lead has its core answer, as for a split.
+            //
+            // A number begins one attempt at most, as a write's number writes once at most (D-249).
+            // The operator can have changed its mind since, and a late copy would freeze R again. So
+            // a copy begins nothing here, whether or not this server still leads. Once the entry
+            // has applied, the copy hears how L stands.
             // D-NNN
             Command::RequestMerge { right } => {
-                let own = state.proposed.get(&(request.client, request.seq));
-                if let Some((index, term)) = own.map(Places::last)
-                    && core.term_at(index) == Some(term)
-                    && core.applied() < index
-                {
+                let places = state.proposed.get(&(request.client, request.seq));
+                if let Some(places) = places.filter(|own| self.record_stands(range, core, own)) {
+                    if core.applied() >= places.last().0 {
+                        let reply = self.how_it_stands(range);
+                        self.answer_later(range, from, request.client, request.seq, reply);
+                    }
                     return None;
                 }
                 let entry = if core.role() == Role::Leader {

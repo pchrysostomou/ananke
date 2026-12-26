@@ -1,10 +1,10 @@
 //! The coordinator and what its task sends and hears, on one host and without a network.
 
 use ananke_env::sim::{Sim, SimEnv};
-use ananke_raft::Input;
 use ananke_raft::client::Response;
 use ananke_raft::core::RaftConfig;
 use ananke_raft::types::Configuration;
+use ananke_raft::{Input, Message};
 
 use super::super::super::Replica;
 use super::super::super::tests::{asked_of, client_addr, led_host};
@@ -667,12 +667,13 @@ fn a_late_answer_to_an_older_attempt_says_nothing_about_a_newer_one() {
     }
 }
 
-/// **The operator's request comes again.** A copy of it and a second request, all at once, begin one attempt,
-/// and no other as long as that one stands. It ends early here, since R has changed. Then the copy begins a
-/// second attempt with R as it stands now, as a new request does: the node keeps nothing of a request
-/// whose attempt has begun.
+/// **A number begins one attempt.** The operator's request, a copy of it and a second request come all at
+/// once and begin one attempt, and no other as long as that one stands. It ends early here, since R has
+/// changed. From then on a copy of the first request asks nobody, begins nothing and hears how L stands.
+/// That stays so once the log has dropped the entry that began the attempt, and once the node leads L no
+/// more. A request under a new number begins a second attempt, with R as it stands now.
 #[test]
-fn a_request_that_comes_again_begins_an_attempt_only_where_none_stands() {
+fn a_number_begins_one_attempt_however_late_a_copy_of_the_request_comes() {
     let mut led = led(WAIT);
     let request = Command::RequestMerge { right: RIGHT.get() };
     let ask = |led: &Led, seq| asked_of(&led.host, &led.core, led.left.range, seq, request.clone());
@@ -700,6 +701,7 @@ fn a_request_that_comes_again_begins_an_attempt_only_where_none_stands() {
     let (_, bytes) = led.host.answers.remove_first(|_| true).expect("an answer");
     let answer = RangedResponse::decode(bytes).expect("it decodes").response;
     assert_eq!((answer.seq, answer.reply), (2, standing(&led)));
+    assert_eq!(ask(&led, 1), (false, None), "its entry will answer it");
     let begun = led.core.last_index();
     led.core.step(Input::Applied(begun));
     led.merges(begun);
@@ -724,7 +726,18 @@ fn a_request_that_comes_again_begins_an_attempt_only_where_none_stands() {
     led.becomes(RangeState::Live);
     led.tick();
     assert_eq!(led.attempts(), []);
-    assert_eq!(ask(&led, 1), (false, None), "it is searched for anew");
+    let begins_nothing = |led: &Led, copy: &str| {
+        assert_eq!(ask(led, 1), (false, Some(standing(led))), "{copy}");
+        assert!(lock(&led.host.merges.state).requests.is_empty(), "{copy}");
+    };
+    begins_nothing(&led, "a copy after the attempt's end");
+    led.core.step(Input::SnapshotTaken {
+        index: led.core.applied(),
+        term: led.core.term(),
+    });
+    assert!(led.core.first_index() > begun, "the entry has left the log");
+    begins_nothing(&led, "a copy after the log has dropped the entry");
+    assert_eq!(ask(&led, 4), (false, None), "it is searched for anew");
     let again = found(&led, &right, 200).pop().expect("R's leader is found");
     assert!(led.steps(again));
     let begin = MergeBegin {
@@ -737,6 +750,22 @@ fn a_request_that_comes_again_begins_an_attempt_only_where_none_stands() {
     let begin = ananke_raft::types::Payload::Command(Entry::Begin(begin).command().encode());
     assert_eq!(format!("{:?}", entry.payload), format!("{begin:?}"));
     assert!(led.core.last_index() > begun + 1);
+    let (last, term) = (led.core.last_index(), led.core.term());
+    led.core.step(Input::Message {
+        from: ServerId(2),
+        message: Message::AppendEntries {
+            term: term + 1,
+            prev_index: last,
+            prev_term: term,
+            entries: Vec::new(),
+            commit: last,
+            sent: 0,
+            settled: false,
+        },
+        now: 0,
+    });
+    assert_eq!(led.core.role(), Role::Follower);
+    begins_nothing(&led, "a copy after the node has lost its office");
 }
 
 /// A leader that has applied no entry of its own term yet.
