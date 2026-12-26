@@ -7798,6 +7798,102 @@ mod tests {
         assert_eq!(*lock(&seen), [true, false, false]);
     }
 
+    /// A placeholder's vote is on the disk before its answer leaves, whoever makes the replica
+    /// meanwhile waits for it and reads it, and the next start finds it (SHARD.md §5, Q22).
+    // D-NNN
+    #[test]
+    fn a_placeholders_vote_is_written_before_its_answer_and_before_a_maker_reads_it() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const R9: RangeId = RangeId(9);
+        let asks = |term, transfer| Message::RequestVote {
+            term,
+            last_index: 11,
+            last_term: 1,
+            transfer,
+        };
+        // What the maker read, and the steps that were taken, in their order.
+        let steps: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone().spawn("test", {
+            let (env, steps) = (env.clone(), steps.clone());
+            async move {
+                let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                let anchor = lock(&host.stores)[&RangeId(2)].clone();
+                host.votes = Some(votes::Votes::new(
+                    &env,
+                    anchor,
+                    crate::collection::Marks::default(),
+                    &host.raft,
+                ));
+                // Until then the node may not have heard a leader that is there.
+                env.clock().sleep(Duration::from_secs(1)).await;
+                let answer = host.unheld(R9, ServerId(2), asks(2, false));
+                let sends = |outputs: &[Output]| {
+                    let sent = |output: &&Output| matches!(output, Output::Send { .. });
+                    outputs.iter().filter(sent).count()
+                };
+                assert_eq!((sends(&answer.early), sends(&answer.later)), (0, 1));
+                // The write is under way: the placeholder answers nobody.
+                let second = host.candidate_asks(R9, ServerId(3), &asks(3, false));
+                assert!(second.early.is_empty() && second.persist.is_none());
+                assert!(second.later.is_empty());
+                env.spawn("maker", {
+                    let (env, steps) = (env.clone(), steps.clone());
+                    let switching = host.switching.clone();
+                    async move {
+                        let span = Bytes::from_static(b"m")..Bytes::from_static(b"z");
+                        let hold = switching.enter_to_make(&env, R9, span).await;
+                        let hard = switching.hard_state(R9, (1, None), RangeVariants::correct());
+                        lock(&steps).push(format!("the maker starts with {hard:?}"));
+                        drop(hold);
+                    }
+                });
+                env.clock().sleep(Duration::from_millis(50)).await;
+                lock(&steps).push("the write begins".to_owned());
+                answer.persist.expect("a write").await.expect("written");
+                lock(&steps).push("the answer may leave".to_owned());
+                env.clock().sleep(Duration::from_millis(50)).await;
+                // A replica is on the node: the host looked before it was, and asks under the hold.
+                let descriptor = lock(&host.descriptors)[&RangeId(2)].clone();
+                lock(&host.descriptors).insert(R9, descriptor);
+                let late = host.candidate_asks(R9, ServerId(3), &asks(3, false));
+                assert!(late.early.is_empty() && late.persist.is_none() && late.later.is_empty());
+                lock(&steps).push("a replica is there".to_owned());
+            }
+        });
+        sim.run_for(Duration::from_secs(3));
+        assert_eq!(
+            *lock(&steps),
+            [
+                "the write begins",
+                "the answer may leave",
+                "the maker starts with (2, Some(ServerId(2)))",
+                "a replica is there",
+            ]
+        );
+        sim.crash(node);
+        sim.restart(node);
+        let env = sim.env(node);
+        let found: Arc<Mutex<Vec<(RangeId, Promise)>>> = Arc::default();
+        env.clone().spawn("the next start", {
+            let found = found.clone();
+            async move {
+                let config = EngineConfig::new(PathBuf::from("/n1"));
+                let (store, _) = RaftStore::open_dir(env, config, KeyPrefix::group(2))
+                    .await
+                    .expect("the store opens");
+                let (_, promises) = discover_ranges(store.engine(), &[]).await.expect("a scan");
+                *lock(&found) = promises;
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        let vote = Some(ServerId(2));
+        assert_eq!(*lock(&found), [(R9, Promise { term: 2, vote })]);
+    }
+
     /// An install that finds a replica on its store keeps the word that the store's loss is
     /// settled, in the repair that the switch writes and in the core that it restores. The
     /// replica that a placeholder's install creates has none, though the same node's engine
