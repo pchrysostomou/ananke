@@ -45,9 +45,10 @@
 // D-211
 // D-216: how often clause 4 had something to judge.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ananke_env::sim::TraceRecord;
 use ananke_env::{RangeRemovedCause, RemovalKept, TraceEvent};
-use ananke_raft::steps::{Map, Set};
 
 /// A node and a range.
 type Replica = (u64, u64);
@@ -77,23 +78,23 @@ impl Promised {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Returning {
     /// The highest generation at which each node left each range.
-    left: Map<Replica, u64>,
+    left: BTreeMap<Replica, u64>,
     /// What the replicas that a removal ended had promised.
-    promised: Map<Replica, Promised>,
+    promised: BTreeMap<Replica, Promised>,
     /// What each node's replica of a range stated last of its term, and of its vote in it. The
     /// node's next one goes on from it, so nothing but a refusal of the store ends it.
-    stated: Map<Replica, Promised>,
+    stated: BTreeMap<Replica, Promised>,
     /// The replicas made since a removal that have not stated a term yet.
-    awaited: Set<Replica>,
+    awaited: BTreeSet<Replica>,
     /// The leaders' answers to each collector's read, by the asker, the range and the read's
     /// number: the generations answered, and whether a round confirmed one of that generation.
-    answers: Map<(u64, u64, u64), Map<Option<u64>, bool>>,
+    answers: BTreeMap<(u64, u64, u64), BTreeMap<Option<u64>, bool>>,
     /// The replicas that each node holds, by their range, with the generation that each stated
     /// last.
-    held: Map<u64, Map<u64, u64>>,
+    held: BTreeMap<u64, BTreeMap<u64, u64>>,
     /// The nodes that crashed and have closed no start since.
     // D-216
-    crashed: Set<u64>,
+    crashed: BTreeSet<u64>,
     /// How many starts after a crash clause 4 judged.
     // D-216
     pub(super) starts: usize,
@@ -277,7 +278,7 @@ impl Returning {
     /// `node` closed a start with replicas of `ranges`, and says that it left those of
     /// `departed`: clauses 3 and 4.
     fn started(&mut self, node: u64, ranges: &[u64], departed: &[(u64, u64)]) {
-        let marks: Map<u64, u64> = departed.iter().copied().collect();
+        let marks: BTreeMap<u64, u64> = departed.iter().copied().collect();
         let known: Vec<(u64, u64)> = self
             .left
             .range((node, 0)..=(node, u64::MAX))

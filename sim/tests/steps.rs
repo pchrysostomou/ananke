@@ -194,48 +194,96 @@ fn arms(
     arms
 }
 
-/// The cores' variants that the Raft checks catch on some seed of the raft sweep.
-const CORES: [Variant; 6] = [
-    Variant::SendBeforePersist,
-    Variant::ApplyBeforeCommit,
-    Variant::CountOlderTermForCommit,
-    Variant::TruncateOnEveryAppend,
-    Variant::SnapshotWithoutCurrentLast,
-    Variant::AdoptionAsBuilt,
-];
+// Each sweep below runs the variants under which some seed of 50 violates a Raft check on it. All
+// 137 variants of the three layers were tried on all four sweeps, and the checks said what they
+// had said on each (D-NNN). `seen` names the checks that a third of the seeds of one of these
+// variants violate, or more.
 
 #[test]
 fn the_raft_checks_say_what_they_said_on_the_raft_sweep() {
     let run = |seed, core, _, _| raft::run(seed, core).records;
-    // Each of these is violated on nearly half of the seeds of one variant or on more.
+    let cores = [
+        Variant::SendBeforePersist,
+        Variant::ApplyBeforeCommit,
+        Variant::CountOlderTermForCommit,
+        Variant::TruncateOnEveryAppend,
+        Variant::SnapshotWithoutCurrentLast,
+        Variant::AdoptionAsBuilt,
+    ];
     let seen = [
         "commit majority",
         "commit by current term",
         "committed entries stay",
         "state machine safety",
     ];
-    compare("raft", raft::SERVERS, &arms(run, &CORES, &[], &[]), &seen);
+    compare("raft", raft::SERVERS, &arms(run, &cores, &[], &[]), &seen);
 }
 
 #[test]
 fn the_raft_checks_say_what_they_said_on_the_node_sweep() {
     let run = |seed, core, node, range| raft::run_on_the_node(seed, core, node, range).records;
+    let cores = [
+        Variant::SendBeforePersist,
+        Variant::ApplyBeforeCommit,
+        Variant::CountOlderTermForCommit,
+        Variant::TruncateOnEveryAppend,
+        Variant::SnapshotWithoutCurrentLast,
+    ];
+    let nodes = [
+        NodeVariant::DeferredFlushedEarly,
+        NodeVariant::StepWhilePersisting,
+        NodeVariant::InstallWithoutRepair,
+        NodeVariant::TakeSkipsTheUserKeys,
+    ];
+    let ranges = [
+        RangeVariant::IdBlockResumed,
+        RangeVariant::RestartDropsRightHalves,
+        RangeVariant::PlaceholderAcknowledges,
+    ];
+    let seen = [
+        "commit majority",
+        "commit by current term",
+        "committed entries stay",
+        "state machine safety",
+    ];
     compare(
         "node",
         raft::SERVERS,
-        &arms(run, &CORES, &[], &[]),
-        &["committed entries stay"],
+        &arms(run, &cores, &nodes, &ranges),
+        &seen,
     );
 }
 
 #[test]
 fn the_raft_checks_say_what_they_said_on_the_sharded_sweep() {
     let run = |seed, core, node, range| shard::run_of(seed, core, node, range).records().to_vec();
+    let cores = [
+        Variant::SendBeforePersist,
+        Variant::ApplyBeforeCommit,
+        Variant::TruncateOnEveryAppend,
+    ];
+    let nodes = [
+        NodeVariant::StepWhilePersisting,
+        NodeVariant::RefuseOneRangeOnly,
+        NodeVariant::ServeBeforeRefusedMark,
+        NodeVariant::TakeSkipsTheUserKeys,
+    ];
+    let ranges = [
+        RangeVariant::IdBlockResumed,
+        RangeVariant::AnyFreshNodeBootstraps,
+        RangeVariant::RestartDropsRightHalves,
+        RangeVariant::PlaceholderAcknowledges,
+    ];
+    let seen = [
+        "commit majority",
+        "committed entries stay",
+        "state machine safety",
+    ];
     compare(
         "sharded",
         raft::SERVERS,
-        &arms(run, &CORES, &[], &[]),
-        &["committed entries stay"],
+        &arms(run, &cores, &nodes, &ranges),
+        &seen,
     );
 }
 
@@ -244,12 +292,32 @@ fn the_raft_checks_say_what_they_said_on_the_membership_sweep() {
     let run = |seed, core, node, range| {
         membership::run_on_node(Cluster::Node, seed, core, node, range).records
     };
-    let cores = [CORES.as_slice(), &[Variant::SingleMajorityInJointConsensus]].concat();
+    let cores = [
+        Variant::SendBeforePersist,
+        Variant::ApplyBeforeCommit,
+        Variant::CountOlderTermForCommit,
+        Variant::TruncateOnEveryAppend,
+        Variant::SingleMajorityInJointConsensus,
+        Variant::LeftOutCountsItself,
+    ];
+    let nodes = [NodeVariant::StepWhilePersisting];
+    let ranges = [
+        RangeVariant::AnyFreshNodeBootstraps,
+        RangeVariant::JointBeforeCaughtUp,
+        RangeVariant::PlaceholderAcknowledges,
+    ];
+    let seen = [
+        "commit majority",
+        "committed entries stay",
+        "state machine safety",
+        "election safety",
+        "incoming voters",
+    ];
     compare(
         "membership",
         raft::SERVERS,
-        &arms(run, &cores, &[], &[]),
-        &["committed entries stay"],
+        &arms(run, &cores, &nodes, &ranges),
+        &seen,
     );
 }
 

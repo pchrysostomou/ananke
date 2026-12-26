@@ -1,8 +1,9 @@
 //! SHARD.md §8's check 21, a removal is durable.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
-use ananke_raft::steps::{Map, Set};
 
 use super::Descriptors;
 
@@ -26,9 +27,9 @@ type Replica = (u64, u64);
 #[derive(Clone, Debug, Default)]
 pub(super) struct RemovalDurability {
     /// The incarnations each node removed of each range, and has not made again.
-    removed: Map<Replica, Set<u64>>,
+    removed: BTreeMap<Replica, BTreeSet<u64>>,
     /// The ranges a node removed its replica of, with nothing said of another one since.
-    absent: Set<Replica>,
+    absent: BTreeSet<Replica>,
     /// How many removals were traced.
     pub(super) removals: usize,
     /// How many recoveries were judged: those of a range that the node had removed before.

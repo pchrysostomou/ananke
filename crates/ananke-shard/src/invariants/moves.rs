@@ -8,11 +8,11 @@
 //! excuse the operator, or blame it. Who can vote is read off the nodes' records of a refused store,
 //! of a replica in quarantine and of one removed, as the other checks about time read it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, NodeId, RebalancePhase, TraceEvent};
-use ananke_raft::steps::{Map, Set};
 
 use crate::movement::PATIENCE;
 
@@ -34,7 +34,7 @@ struct Open {
     to: u64,
     began: Instant,
     /// The range's voters as it began.
-    voters: Set<u64>,
+    voters: BTreeSet<u64>,
     /// From when its time runs. `None` while the operator may be unable to reach a leader.
     since: Option<Instant>,
     /// Whether the operator's node has crashed since. What runs there now may not know of the move.
@@ -45,22 +45,22 @@ struct Open {
 #[derive(Clone, Debug, Default)]
 pub(super) struct MoveBound {
     /// Each range's voters, from its descriptor of the highest generation, which is with them.
-    voters: Map<u64, (u64, Set<u64>)>,
-    crashed: Set<u64>,
-    paused: Set<u64>,
-    blocked: Set<(u64, u64)>,
-    limited: Set<(u64, u64)>,
-    held: Set<(u64, u64)>,
+    voters: BTreeMap<u64, (u64, BTreeSet<u64>)>,
+    crashed: BTreeSet<u64>,
+    paused: BTreeSet<u64>,
+    blocked: BTreeSet<(u64, u64)>,
+    limited: BTreeSet<(u64, u64)>,
+    held: BTreeSet<(u64, u64)>,
     /// The groups of a partition of the whole network, while one lasts.
-    groups: Vec<Set<u64>>,
+    groups: Vec<BTreeSet<u64>>,
     /// The nodes whose store was refused. A re-seed builds such a node's engine anew.
-    refused: Set<u64>,
+    refused: BTreeSet<u64>,
     /// The replicas in quarantine, by range and node.
-    quarantined: Set<(u64, u64)>,
+    quarantined: BTreeSet<(u64, u64)>,
     /// The replicas that their nodes made since their store was last refused, and did not remove.
-    made: Set<(u64, u64)>,
+    made: BTreeSet<(u64, u64)>,
     /// The replicas that their nodes removed and do not hold again.
-    removed: Set<(u64, u64)>,
+    removed: BTreeSet<(u64, u64)>,
     open: Vec<Open>,
     /// The longest that a move took of its bound, and how many ended.
     pub(super) ended: (Duration, usize),
@@ -301,20 +301,20 @@ impl MoveBound {
     /// nobody, and the operator has to say that the move came to nothing (#317).
     fn reaches(&self, open: &Open) -> bool {
         let able = |node: &u64| self.votes(open.range, *node);
-        let voters: Set<u64> = open.voters.iter().copied().filter(able).collect();
+        let voters: BTreeSet<u64> = open.voters.iter().copied().filter(able).collect();
         let stay = voters.iter().filter(|node| **node != open.from).count();
-        let whole = |core: &Set<u64>| {
+        let whole = |core: &BTreeSet<u64>| {
             let mut faults = (self.blocked.iter()).chain(&self.limited).chain(&self.held);
             !faults.any(|(from, to)| core.contains(from) && core.contains(to))
                 && (self.groups.iter())
                     .all(|group| core.is_subset(group) || core.is_disjoint(group))
         };
-        let with_the_new = |core: &Set<u64>| {
+        let with_the_new = |core: &BTreeSet<u64>| {
             let mut more = core.clone();
             more.insert(open.to);
             usize::from(able(&open.to) && whole(&more))
         };
-        let pair = |a: u64, b: u64| whole(&Set::from([a, b]));
+        let pair = |a: u64, b: u64| whole(&BTreeSet::from([a, b]));
         let follows = |node: &u64| *node != open.from && pair(*node, open.to);
         let may_lead = able(&open.to) && voters.iter().any(follows);
         let mut core = voters.clone();

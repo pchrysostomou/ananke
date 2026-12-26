@@ -1,16 +1,17 @@
 //! The re-add window of SHARD.md §8. An answer can arrive before the first
 //! message to the new replica, so the window is opened at the leader.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ananke_env::sim::TraceRecord;
 use ananke_env::{RangeRemovedCause, TraceEvent};
-use ananke_raft::steps::{Map, Set};
 
 type Replica = (u64, u64); // (range, node)
 
 #[derive(Clone, Debug)]
 struct Leader {
     term: u64,
-    admitted: Set<u64>,
+    admitted: BTreeSet<u64>,
 }
 
 /// A retired incarnation reached a leader which had opened fresh progress.
@@ -33,11 +34,11 @@ pub struct DelayedAnswer {
 /// The named re-add assertion, and the first delayed answer to pin in a sweep.
 #[derive(Clone, Debug, Default)]
 pub struct ReaddWindow {
-    retired: Map<Replica, Set<u64>>,
+    retired: BTreeMap<Replica, BTreeSet<u64>>,
     collections: u64,
     drawn_collections: u64,
-    configurations: Map<Replica, Set<u64>>,
-    leaders: Map<Replica, Leader>,
+    configurations: BTreeMap<Replica, BTreeSet<u64>>,
+    leaders: BTreeMap<Replica, Leader>,
     first_delayed: Option<DelayedAnswer>,
     violation: Option<String>,
 }

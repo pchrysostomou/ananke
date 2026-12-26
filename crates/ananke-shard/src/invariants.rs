@@ -166,6 +166,7 @@ use removal::RemovalEvidence;
 mod returning;
 use returning::Returning;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeInclusive;
 use std::time::Duration;
@@ -173,7 +174,6 @@ use std::time::Duration;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{ApplyEffect, ClientOp, Instant, RangeCause, RangeState, TraceEvent};
 use ananke_raft::apply::user_key;
-use ananke_raft::steps::{Map, Set};
 use ananke_raft::store::RAFT_TENANT;
 use bytes::Bytes;
 
@@ -212,14 +212,14 @@ impl Held {
 /// Check 7's map: per range, the descriptor in force from each index it changed at.
 #[derive(Clone, Debug, Default)]
 pub struct Descriptors {
-    by_range: Map<u64, Map<u64, Held>>,
+    by_range: BTreeMap<u64, BTreeMap<u64, Held>>,
     /// The first value traced for each (range, generation): what a lookup by
     /// generation takes (SHARD.md §8, check 7).
     // D-098
-    by_generation: Map<(u64, u64), Held>,
+    by_generation: BTreeMap<(u64, u64), Held>,
     /// Voters actually stated by a descriptor record, including one first seen on
     /// recovery. A creation alone is not evidence that a later removal committed.
-    stated_voters: Map<(u64, u64), Vec<u64>>,
+    stated_voters: BTreeMap<(u64, u64), Vec<u64>>,
     /// Each replica's applied index as its node last traced it, by (node, range):
     /// a `RaftApply`'s index, a `RaftRecovered`'s `applied`, a creation's floor. A
     /// `RangeDescriptor` at or below it states a value the replica holds at an index
@@ -227,20 +227,20 @@ pub struct Descriptors {
     /// it is the apply's own change, traced before the apply's `RaftApply` (§8's fixed
     /// order).
     // D-107
-    applied: Map<(u64, u64), u64>,
+    applied: BTreeMap<(u64, u64), u64>,
     /// The nodes that closed their restatement (`RangesRestated`) since their last
     /// crash: a statement on any other node is a restatement, which only names it.
     // D-107
-    restated: Set<u64>,
+    restated: BTreeSet<u64>,
     /// Every statement a value is held to, per range: a restatement and an install,
     /// each at its index. Judged when it is traced and again at every later value of
     /// its range, so a value traced after it at or below its index is held to it too.
     // D-107
-    statements: Map<u64, Vec<Statement>>,
+    statements: BTreeMap<u64, Vec<Statement>>,
     /// What each replica last stated of itself, by (node, range): its applied index and its
     /// descriptor. It ends with the replica, and where a creation gives the replica a value.
     // D-224
-    own: Map<(u64, u64), (u64, Held)>,
+    own: BTreeMap<(u64, u64), (u64, Held)>,
     /// How many statements were folded.
     stated: usize,
     violation: Option<String>,
@@ -346,7 +346,7 @@ impl Descriptors {
             let latest = self
                 .by_range
                 .get(range)
-                .and_then(Map::last_key_value)
+                .and_then(BTreeMap::last_key_value)
                 .map(|(_, value)| value.generation);
             statements
                 .iter()
@@ -631,7 +631,7 @@ enum Passed {
 #[derive(Clone, Debug, Default)]
 struct Account {
     /// The splits it traced an apply of.
-    applied: Set<u64>,
+    applied: BTreeSet<u64>,
     /// The indexes it was seen to stand at, rising: where an install put it, with the instant
     /// of the switch, and where its node's starts stated it, with none, once one of them
     /// closed. A split that made no right half beside a part of it stands with the installs
@@ -677,16 +677,16 @@ struct Restatement {
     server: u64,
     /// What the node stated of each replica since it last closed a start, in order. The
     /// statements of the starts that a crash cut come first.
-    stated: Map<u64, Vec<Stated>>,
+    stated: BTreeMap<u64, Vec<Stated>>,
     /// The ranges the node held at its close.
-    held: Set<u64>,
+    held: BTreeSet<u64>,
     /// The ranges it owed and did not hold.
-    lost: Set<u64>,
+    lost: BTreeSet<u64>,
     /// The ranges it had removed and not held since.
-    removed: Set<u64>,
+    removed: BTreeSet<u64>,
     /// The ranges it was known to have left by then, each at the highest generation.
     // D-211
-    left: Map<u64, u64>,
+    left: BTreeMap<u64, u64>,
 }
 
 /// Whether a node that left a right half at generation `left` did so later than at `birth`, the
@@ -718,7 +718,7 @@ impl Restatement {
         index: u64,
         right: u64,
         voters: &[u64],
-        parts: &Set<u64>,
+        parts: &BTreeSet<u64>,
         birth: Option<u64>,
     ) -> Result<Option<Excused>, String> {
         if !voters.contains(&self.server) {
@@ -949,53 +949,53 @@ pub struct Excused {
 #[derive(Clone, Debug, Default)]
 pub struct OneOwnerPerKey {
     /// Per node, the span of every initialised replica it holds.
-    spans: Map<u64, Map<u64, (Bytes, Bytes)>>,
+    spans: BTreeMap<u64, BTreeMap<u64, (Bytes, Bytes)>>,
     /// Per (node, range) in [`OneOwnerPerKey::spans`], what first put it there since the
     /// node's last crash, which the created-twice clause's words name.
     // D-116
-    held_since: Map<(u64, u64), Since>,
+    held_since: BTreeMap<(u64, u64), Since>,
     /// The nodes that closed their restatement since their last crash.
-    restated: Set<u64>,
+    restated: BTreeSet<u64>,
     /// The server each node is, from the `RaftRecovered` its restatement traces.
-    servers: Map<u64, u64>,
+    servers: BTreeMap<u64, u64>,
     /// Every split that took effect, by (parent, index): the right half and the
     /// voters of the parent's configuration there, from the first replica to trace
     /// it — its descriptor of the parent at the split, or R's first creation.
-    splits: Map<(u64, u64), (u64, Vec<u64>)>,
+    splits: BTreeMap<(u64, u64), (u64, Vec<u64>)>,
     /// Per node, the split its last `RangeSplit` named — (parent, index, right) —
     /// until the node's descriptor of the parent at that index, which follows it in
     /// §8's fixed order, says who its voters were.
-    splitting: Map<u64, (u64, u64, u64)>,
+    splitting: BTreeMap<u64, (u64, u64, u64)>,
     /// The replicas each node has, which its next restatement owes: (node, range). A node has
     /// one from its creation, from a statement of it, or from a traced apply of the split
     /// that makes it, through its crashes, until it removes it or its store is refused. The
     /// right half's clause asks only for right halves, and only of their splits' voters: an
     /// apply on any other node makes none.
     // D-218
-    owed: Set<(u64, u64)>,
+    owed: BTreeSet<(u64, u64)>,
     /// The replicas a node removed and has not held since: (node, range).
     // D-218
-    released: Set<(u64, u64)>,
+    released: BTreeSet<(u64, u64)>,
     /// What the trace says of how far each replica has come, per (node, range).
     // D-218
-    accounts: Map<(u64, u64), Account>,
+    accounts: BTreeMap<(u64, u64), Account>,
     /// Per node, what it stated of each range since it last closed a start, in order: in its
     /// open start, and before that in those a crash cut.
     // D-218
-    stating: Map<u64, Map<u64, Vec<Stated>>>,
+    stating: BTreeMap<u64, BTreeMap<u64, Vec<Stated>>>,
     /// Every restatement closed so far, in order.
     // D-218
     closed: Vec<Restatement>,
     /// The highest generation at which each node is known to have left each range, by (node,
     /// range): what its collections say that it keeps, and what its starts find.
     // D-211
-    left: Map<(u64, u64), u64>,
+    left: BTreeMap<(u64, u64), u64>,
     /// The generation each replica stated last, by (node, range).
     // D-211
-    generations: Map<(u64, u64), u64>,
+    generations: BTreeMap<(u64, u64), u64>,
     /// The generation each right half was created at.
     // D-211
-    births: Map<u64, u64>,
+    births: BTreeMap<u64, u64>,
     /// Installs read off a restatement, a crash having cut their switch before its
     /// read-back, counted over the fold (PROPOSED D-141).
     // PROPOSED(D-141)
@@ -1008,15 +1008,15 @@ pub struct OneOwnerPerKey {
     /// whose read-back (`RaftSnapshot { taken: false }`) it has not traced yet: the
     /// switch's instant.
     // PROPOSED(D-141)
-    switching: Map<(u64, u64), Instant>,
+    switching: BTreeMap<(u64, u64), Instant>,
     /// Per (node, range), the range's last install on the node since the node's last start, for
     /// the install clause.
     // D-220
-    last_install: Map<(u64, u64), LastInstall>,
+    last_install: BTreeMap<(u64, u64), LastInstall>,
     /// Per (node, range), a switch a crash cut before its read-back: its index is the
     /// applied index the node's next restatement states the range at.
     // PROPOSED(D-141)
-    switched_unread: Map<(u64, u64), Instant>,
+    switched_unread: BTreeMap<(u64, u64), Instant>,
     /// Installs read off a restatement — (node, range, the switch's instant) — whose
     /// installed voters are opened when the restatement closes, the node's spans then
     /// complete.
@@ -1080,8 +1080,8 @@ impl OneOwnerPerKey {
 
     /// The ranges that `range` has split into, however often, by the splits known.
     // D-214
-    fn parts_of(&self, range: u64) -> Set<u64> {
-        let mut parts = Set::new();
+    fn parts_of(&self, range: u64) -> BTreeSet<u64> {
+        let mut parts = BTreeSet::new();
         let mut split = vec![range];
         while let Some(range) = split.pop() {
             for (_, (right, _)) in self.splits.range((range, 0)..=(range, u64::MAX)) {
@@ -1210,13 +1210,13 @@ impl OneOwnerPerKey {
     /// state is gone, and what the trace said of that replica with it.
     // D-218
     fn close(&mut self, node: u64) {
-        let of = |replicas: &Set<(u64, u64)>| -> Set<u64> {
+        let of = |replicas: &BTreeSet<(u64, u64)>| -> BTreeSet<u64> {
             replicas
                 .range((node, 0)..=(node, u64::MAX))
                 .map(|(_, range)| *range)
                 .collect()
         };
-        let held: Set<u64> = self
+        let held: BTreeSet<u64> = self
             .spans
             .get(&node)
             .map(|held| held.keys().copied().collect())
@@ -1367,7 +1367,7 @@ impl OneOwnerPerKey {
         let Some(held) = self.spans.get(&node) else {
             return;
         };
-        let installed: Set<u64> = spans
+        let installed: BTreeSet<u64> = spans
             .iter()
             .filter_map(|(start, _)| raft_group_of(start))
             .collect();
@@ -2026,9 +2026,9 @@ impl ServingWithinSpan {
 #[derive(Clone, Debug, Default)]
 pub struct GenerationsRise {
     /// Each (range, index) whose first applied write has been folded.
-    seen: Map<(u64, u64), ()>,
+    seen: BTreeMap<(u64, u64), ()>,
     /// Per key, the write that came last.
-    last: Map<Bytes, Written>,
+    last: BTreeMap<Bytes, Written>,
     /// The writes that wait or have waited, for the map did not show them to be right, in trace
     /// order.
     // D-224
@@ -2238,14 +2238,14 @@ impl GenerationsRise {
 #[derive(Clone, Debug, Default)]
 pub struct IdsUnique {
     /// The grant at each index of range 0 by its first apply: node, run, first, last.
-    granted: Map<u64, (u64, u64, u64, u64)>,
+    granted: BTreeMap<u64, (u64, u64, u64, u64)>,
     /// Every non-empty block granted by the first apply of its index: its first id to
     /// its last, the node it went to and the run its refill carried, for each block that
     /// starts there. The blocks are disjoint while the clause holds, one to a first id; a
     /// block granted over another's ids is kept beside it, since it was granted all the
     /// same.
     // PROPOSED(D-137): each block kept with its run.
-    blocks: Map<u64, Vec<(u64, u64, u64)>>,
+    blocks: BTreeMap<u64, Vec<(u64, u64, u64)>>,
     violation: Option<String>,
 }
 
@@ -2316,7 +2316,7 @@ impl IdsUnique {
     // D-106: the grants folded after the clause's violation.
     // PROPOSED(D-137): each block kept with its run.
     #[must_use]
-    pub fn blocks(&self) -> &Map<u64, Vec<(u64, u64, u64)>> {
+    pub fn blocks(&self) -> &BTreeMap<u64, Vec<(u64, u64, u64)>> {
         &self.blocks
     }
 
@@ -2388,23 +2388,23 @@ pub struct SplitLineage {
     /// its node's last `RangesRestated` stated it; `None` where no start of that node had
     /// stated one.
     // PROPOSED(D-137): the run that led the term.
-    leaders: Map<(u64, u64), (u64, Option<u64>)>,
+    leaders: BTreeMap<(u64, u64), (u64, Option<u64>)>,
     /// Each node's run, as its last `RangesRestated` stated it, until its `NodeCrashed`.
     // PROPOSED(D-137): the run stated at the node's start.
-    runs: Map<u64, u64>,
+    runs: BTreeMap<u64, u64>,
     /// The ids that are taken: of each right half that a split named, of each range made at the
     /// bootstrap, and of each that was installed or split where check 7's map had a value of it.
-    named: Set<u64>,
+    named: BTreeSet<u64>,
     /// What nodes had of ranges that check 7's map had no value of at that index.
     // D-224
-    early: Map<u64, Vec<Early>>,
+    early: BTreeMap<u64, Vec<Early>>,
     /// The first `RangeSplit` of each (parent, index): the right half and the key.
-    splits: Map<(u64, u64), (u64, Bytes)>,
+    splits: BTreeMap<(u64, u64), (u64, Bytes)>,
     /// Splits whose values await the first `RaftApply` of (parent, index), which
     /// carries the split entry's term: (parent, index) to the right half.
-    pending: Map<(u64, u64), u64>,
+    pending: BTreeMap<(u64, u64), u64>,
     /// The right halves' creations seen: right to (parent, floor index, floor term).
-    creations: Map<u64, (Option<u64>, u64, u64)>,
+    creations: BTreeMap<u64, (Option<u64>, u64, u64)>,
     /// The changes that wait for one before them, in trace order.
     // D-224
     waiting: Vec<Change>,
@@ -2902,14 +2902,14 @@ pub struct MetaNeverGoesBack {
     /// whose state starts again at the bootstrap's index 0 (D-098) — is compared with
     /// the later index as an earlier one, and does not replace what it named
     /// (D-109).
-    named: Map<Bytes, (Bytes, u64, u64)>,
+    named: BTreeMap<Bytes, (Bytes, u64, u64)>,
     /// The descriptors meta named before check 7 traced any value of their (range,
     /// generation), each equal to a statement a replica had traced before the meta apply:
     /// waiting for that first value, and judged against it on the record that puts it
     /// (D-192). A crash between a durable apply and its trace leaves the restatement as
     /// the only record of a descriptor its holder may send (SHARD.md §1, §5).
     // D-192
-    waiting: Map<(u64, u64), Vec<Waiting>>,
+    waiting: BTreeMap<(u64, u64), Vec<Waiting>>,
     /// How many named descriptors have waited, and how many of those the first value of
     /// their generation found equal.
     // D-192
@@ -3192,12 +3192,12 @@ impl MetaNeverGoesBack {
 #[derive(Clone, Debug, Default)]
 pub struct ClientRefreshes {
     /// Each operation's key, by (client, invoked).
-    keys: Map<(u64, u64), Bytes>,
+    keys: BTreeMap<(u64, u64), Bytes>,
     /// Each send's operation, by (client, seq).
-    sends: Map<(u64, u64), u64>,
+    sends: BTreeMap<(u64, u64), u64>,
     /// The highest generation a mismatch named for an operation's key, by (client,
     /// invoked).
-    demanded: Map<(u64, u64), u64>,
+    demanded: BTreeMap<(u64, u64), u64>,
     violation: Option<String>,
 }
 
@@ -3315,10 +3315,10 @@ pub struct PlaceholderGrantsNothing {
     /// The replicas each node holds: (node, range), from its `RangeCreated` of the range
     /// or a `RangesRestated` naming it, to its `RangeRemoved` of it or its node's
     /// `RaftRefused`.
-    held: Set<(u64, u64)>,
+    held: BTreeSet<(u64, u64)>,
     /// The placeholders each node has made: (node, range), from its
     /// `RangeReplicaCreated` to the range's creation there.
-    placeholders: Set<(u64, u64)>,
+    placeholders: BTreeSet<(u64, u64)>,
     violation: Option<String>,
 }
 
@@ -3437,19 +3437,19 @@ impl PlaceholderGrantsNothing {
 #[derive(Clone, Debug, Default)]
 pub struct Tiling {
     /// The keyspace, as disjoint and non-adjacent intervals keyed by start.
-    keyspace: Map<Bytes, Bytes>,
+    keyspace: BTreeMap<Bytes, Bytes>,
     /// The ranges whose bootstrap creation has added its span to the keyspace.
-    bootstrapped: Set<u64>,
+    bootstrapped: BTreeSet<u64>,
     /// Each range's latest value as last folded: its index in check 7's map and its span.
-    latest: Map<u64, Tile>,
+    latest: BTreeMap<u64, Tile>,
     /// The ranges a `RangeMerged` has named as `right`, each dropped at the first.
-    merged: Set<u64>,
+    merged: BTreeSet<u64>,
     /// The ranges dropped, each with the index a value of it must lie above to bring it
     /// back: the `Subsume` index the `RangeMerged` names, or the highest index check 7's
     /// map held for it at the drop where that is higher. A value at or below it is one
     /// traced late for an index below the merge, which is not the range's descriptor now
     /// and moves no latest span, as in a split's parent.
-    dropped: Map<u64, u64>,
+    dropped: BTreeMap<u64, u64>,
     /// The first part of the keyspace no latest span holds, as the spans stand.
     gap: Option<(Bytes, Bytes)>,
     /// The gaps that wait, in trace order.
@@ -3532,7 +3532,7 @@ impl Tiling {
                     let highest = descriptors
                         .by_range
                         .get(right)
-                        .and_then(Map::last_key_value)
+                        .and_then(BTreeMap::last_key_value)
                         .map_or(0, |(index, _)| *index);
                     self.dropped.insert(*right, highest.max(*right_index));
                     self.gap = self.first_gap();
@@ -3794,7 +3794,7 @@ struct ElectedLeader {
 /// applied index. The apply record supplies independent evidence from the apply task.
 #[derive(Clone, Debug, Default)]
 struct ChangeAfterFirstApply {
-    leaders: Map<(u64, u64), ElectedLeader>,
+    leaders: BTreeMap<(u64, u64), ElectedLeader>,
     violation: Option<String>,
 }
 
