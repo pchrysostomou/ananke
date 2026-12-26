@@ -1630,6 +1630,29 @@ pub enum TraceEvent {
         /// Which of the three this record is.
         phase: RebalancePhase,
     },
+    /// A node's rebalancer took or lost its office, which is the lead of range 0 (SHARD.md §7,
+    /// Q29). The rebalancer traces it when it learns of it. So a node that has lost range 0 and
+    /// has not heard of the later term yet has traced no end.
+    // D-NNN
+    RebalancerOffice {
+        /// The term in which the node leads range 0, or led it.
+        term: u64,
+        /// Whether the office began here. `false` is its end.
+        began: bool,
+    },
+    /// The rebalancer decided on a hand-over and asks the range's leader for it (SHARD.md §7,
+    /// Q42). It says nothing of whether the leader hands over.
+    // D-NNN
+    LeaderTransferDecided {
+        /// The range.
+        range: u64,
+        /// The node that leads it.
+        from: u64,
+        /// The voter that is to lead it.
+        to: u64,
+        /// The term of range 0 in which the one who decided leads.
+        term: u64,
+    },
     /// A replica of range 0 applied an operator's `AddNode` (SHARD.md §8).
     // PROPOSED(D-069): defined and exported here; emitted by the stage that
     // builds what it reports.

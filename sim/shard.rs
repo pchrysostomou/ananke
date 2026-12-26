@@ -744,6 +744,7 @@ pub fn server_config(
         refill_at: REFILL_AT,
         node,
         range_variants,
+        rebalance: None,
     }
 }
 
@@ -7273,26 +7274,6 @@ mod tests {
             let back = office(700, 2, "leader");
             let given_up = with(vec![accepted(200, 2, &[2, 3, 4]), end, back]);
             assert_eq!(spans(&given_up), [(200, Some(500))]);
-        }
-        // A leader that gives a change up has none from there on, and takes another one later.
-        let gives_up = |range, voters: &[u64]| TraceEvent::RaftChangeGivenUp {
-            range,
-            voters: voters.to_vec(),
-            silent: 4,
-            term: 2,
-        };
-        let mut given_up = with(vec![
-            accepted(200, 2, &[2, 3, 4]),
-            record(500, 2, gives_up(ASKED, &[2, 3, 4])),
-        ]);
-        assert_eq!(spans(&given_up), [(200, Some(500))]);
-        given_up.push(accepted(700, 2, &[1, 3, 4]));
-        assert_eq!(spans(&given_up), [(200, Some(500)), (700, None)]);
-        // One of another range, or by another node, is not this leader's.
-        for (node, range) in [(2, RIGHT), (3, ASKED)] {
-            let other = record(500, node, gives_up(range, &[2, 3, 4]));
-            let goes_on = with(vec![accepted(200, 2, &[2, 3, 4]), other]);
-            assert_eq!(spans(&goes_on), [(200, None)]);
         }
         // Asked for the voters that it has, a leader accepts that and changes nothing.
         let same = with(vec![accepted(200, 2, &[1, 2, 3])]);

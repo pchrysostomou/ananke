@@ -59,26 +59,12 @@
 //! the same fold reporting the same violation in the same words. The two are
 //! [`no_vote_after_a_loss`] and [`settled_once`], which are asked of a whole run and never
 //! at a slice.
-//!
-//! # What a record costs
-//!
-//! A record about one replica costs a check as much in a run of a thousand ranges as in a run
-//! of one: the check looks at that range's replicas and at no other's, and at no entry of a
-//! log that it has looked at before for the same reason. The state is kept in the counting
-//! maps of [`crate::steps`], and `sim/tests/steps.rs` holds the count at 10, 100 and 1,000
-//! ranges (D-248). Three kinds of record cost more, by what they say:
-//!
-//! - `NodeCrashed` and `RaftRefused` speak of every replica of a node. They walk every replica
-//!   there is.
-//! - `RaftLeader` asks about every entry that its group has committed.
-//! - `RaftRecovered` accounts for every entry that the restart applied unseen.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::{ApplyEffect, TraceEvent};
 
 use crate::message::Message;
-use crate::steps::{Map, Set};
 use crate::types::{Index, Term};
 
 /// The group a check's state is keyed by (SHARD.md §8): the `range` every
@@ -121,7 +107,7 @@ impl<'a> From<&'a TraceEvent> for Traced<'a> {
 }
 
 /// One server's log as the trace shows it: index to (term, payload hash).
-type Log = Map<Index, (Term, u64)>;
+type Log = BTreeMap<Index, (Term, u64)>;
 
 /// A configuration in force on one replica: the voters, and the new voters while it
 /// is joint.
@@ -135,17 +121,9 @@ type Config = (Vec<u64>, Option<Vec<u64>>);
 /// no log below it.
 #[derive(Default)]
 struct Logs {
-    // D-248: one group's replicas stand together in both maps, so what asks about a group
-    // reads its own part ([`replicas_of`]).
-    logs: Map<(Group, u64), Log>,
+    logs: BTreeMap<(Group, u64), Log>,
     /// Per replica, the last snapshot's (last index, last term).
-    floor: Map<(Group, u64), (Index, Term)>,
-}
-
-/// The keys of a group's replicas, in a map keyed by (group, server).
-// D-248
-fn replicas_of(group: Group) -> std::ops::RangeInclusive<(Group, u64)> {
-    (group, 0)..=(group, u64::MAX)
+    floor: BTreeMap<(Group, u64), (Index, Term)>,
 }
 
 impl Logs {
@@ -175,7 +153,7 @@ impl Logs {
                 self.logs
                     .entry((*range, *server))
                     .or_default()
-                    .cut_from(from_index);
+                    .retain(|&index, _| index < *from_index);
             }
             TraceEvent::RaftSnapshot {
                 server,
@@ -235,8 +213,8 @@ impl Logs {
         // legitimately differ; the applied entries may not, which state machine
         // safety checks. Two *groups* share nothing at an index, so the comparison
         // is within the group.
-        for (&(_, other), &(index, term)) in self.floor.range(replicas_of(group)) {
-            if index == last_index && term != last_term {
+        for (&(other_group, other), &(index, term)) in &self.floor {
+            if other_group == group && index == last_index && term != last_term {
                 return Err(format!(
                     "log matching: server {server}'s snapshot at index {last_index} of group {group} has term {last_term} but server {other}'s snapshot there has term {term}"
                 ));
@@ -248,7 +226,7 @@ impl Logs {
             self.logs
                 .entry((group, server))
                 .or_default()
-                .cut_through(&last_index);
+                .retain(|&index, _| index > last_index);
         } else if last_index >= floor.0 {
             *floor = (last_index, last_term);
         }
@@ -297,9 +275,12 @@ impl Logs {
 
     /// Every server the trace shows a log or a snapshot of `group` for.
     fn servers(&self, group: Group) -> BTreeSet<u64> {
-        let logs = self.logs.range(replicas_of(group)).map(|(on, _)| on);
-        let floors = self.floor.range(replicas_of(group)).map(|(on, _)| on);
-        logs.chain(floors).map(|&(_, server)| server).collect()
+        self.logs
+            .keys()
+            .chain(self.floor.keys())
+            .filter(|(g, _)| *g == group)
+            .map(|&(_, server)| server)
+            .collect()
     }
 }
 
@@ -358,8 +339,8 @@ struct AppliedEntry {
 /// that group.
 #[derive(Default)]
 struct Applied {
-    by_index: Map<(Group, Index), AppliedEntry>,
-    last: Map<(Group, u64), Index>,
+    by_index: BTreeMap<(Group, Index), AppliedEntry>,
+    last: BTreeMap<(Group, u64), Index>,
 }
 
 impl Applied {
@@ -440,7 +421,7 @@ struct Loss {
     /// still there, once the later ones count at all.
     stores: Vec<Held>,
     /// Per leader, its term and the first entry that it appended after the loss.
-    since: Map<u64, (Term, Index)>,
+    since: BTreeMap<u64, (Term, Index)>,
     /// The lowest term in which a leader has committed such an entry. The later stores count
     /// for the leaders of that term and of every later one. For the leader of an older term
     /// a vote of the lost store in between is as dangerous as before.
@@ -468,7 +449,7 @@ struct Verdicts {
 }
 
 /// Per term, how far a log reached with entries of that term.
-type Reach = Map<Term, Index>;
+type Reach = BTreeMap<Term, Index>;
 
 /// What one node's replicas of one group took into their logs, by the term of the entries. The
 /// node can have several, one after the other: each is a store of its own, with its own
@@ -498,13 +479,13 @@ struct Took {
     /// it has heard a later one ([`Self::heard`]).
     gone: Vec<(Option<u64>, Reach)>,
     /// The terms whose leader has heard last from this node that it has no store.
-    no_store: Set<Term>,
+    no_store: BTreeSet<Term>,
     /// The same two by the answers that were delivered to the leader, whatever it says that it
     /// heard ([`Self::answered`]): per term, how many of `gone` stand before a store that has
     /// answered, and the terms in which the last answer said that there is no store.
     // D-237
-    before_an_answer: Map<Term, usize>,
-    last_answer_from_none: Set<Term>,
+    before_an_answer: BTreeMap<Term, usize>,
+    last_answer_from_none: BTreeSet<Term>,
 }
 
 impl Took {
@@ -725,7 +706,7 @@ struct Accepted {
     term: Term,
     voters: Vec<u64>,
     /// Per learner, the target of the last short round that the leader ended since.
-    rounds: Map<u64, Index>,
+    rounds: BTreeMap<u64, Index>,
 }
 
 /// Check 13's fold (SHARD.md §8). A leader names a new voter in a joint entry once an answer of
@@ -782,13 +763,13 @@ struct IncomingVoters {
     has_deliveries: bool,
     /// Per leader.
     // D-216
-    changes: Map<(Group, u64), Accepted>,
+    changes: BTreeMap<(Group, u64), Accepted>,
     /// Per leader, the term it leads in and the servers whose silence ended a change of it.
     // D-245: a change whose new server is silent is given up.
-    dropped: Map<(Group, u64), (Term, Set<u64>)>,
+    dropped: BTreeMap<(Group, u64), (Term, BTreeSet<u64>)>,
     /// Per replica.
     // D-216
-    took: Map<(Group, u64), Took>,
+    took: BTreeMap<(Group, u64), Took>,
     // D-216
     judged: IncomingJudged,
 }
@@ -886,7 +867,7 @@ impl IncomingVoters {
         let change = Accepted {
             term,
             voters: voters.to_vec(),
-            rounds: Map::new(),
+            rounds: BTreeMap::new(),
         };
         self.changes.insert((group, leader), change);
         for (_, took) in self.took.range_mut((group, 0)..=(group, u64::MAX)) {
@@ -924,7 +905,7 @@ impl IncomingVoters {
         &self,
         (group, leader): (Group, Option<u64>),
         follower: u64,
-        leaders: &Map<(Group, u64), Term>,
+        leaders: &BTreeMap<(Group, u64), Term>,
     ) -> Result<(), String> {
         let Some(key) = leader.map(|leader| (group, leader)) else {
             return Ok(());
@@ -964,7 +945,7 @@ impl IncomingVoters {
     fn push(
         &mut self,
         traced: Traced<'_>,
-        leaders: &Map<(Group, u64), Term>,
+        leaders: &BTreeMap<(Group, u64), Term>,
         logs: &Logs,
     ) -> Result<(), String> {
         self.follow(traced);
@@ -1130,7 +1111,7 @@ pub struct Checker {
     initial: Vec<u64>,
     /// Each group's first configuration, from the first `RangeCreated` of it that
     /// names voters (SHARD.md §8, check 3; PROPOSED D-125).
-    born_with: Map<Group, Vec<u64>>,
+    born_with: BTreeMap<Group, Vec<u64>>,
     /// Whether the commit-majority check runs; [`all`] does not ask for it.
     checks_majority: bool,
     /// The logs as the trace shows them, replayed once for every check that reads
@@ -1142,38 +1123,33 @@ pub struct Checker {
     logs_stopped: bool,
     /// Who leads each group, as `RaftTerm` and `RaftLeader` say: shared by the
     /// three checks that ask whether a commit is a leader's.
-    is_leader: Map<(Group, u64), Term>,
+    is_leader: BTreeMap<(Group, u64), Term>,
     /// Election safety: the leader of each (group, term).
-    leaders: Map<(Group, Term), u64>,
+    leaders: BTreeMap<(Group, Term), u64>,
     /// Leader completeness: each group's committed entries as (term, hash, the term
     /// it was committed in), by the first leader whose commit index reached it.
-    committed: Map<(Group, Index), (Term, u64, Term)>,
-    /// Leader completeness: through which index every entry that a replica's log shows is in
-    /// `committed`, for the replicas that have committed as a leader. The next commit goes on
-    /// from there.
-    // D-248
-    put_down: Map<(Group, u64), Index>,
+    committed: BTreeMap<(Group, Index), (Term, u64, Term)>,
     /// Committed entries stay: the highest commit index each replica has reached.
-    commit: Map<(Group, u64), Index>,
+    commit: BTreeMap<(Group, u64), Index>,
     /// State machine safety: what has been applied, and where.
     applied: Applied,
     /// Commit on a majority: how far each leader's commits have been checked, and
     /// the configuration in force on each replica.
-    checked: Map<(Group, u64), Index>,
-    configs: Map<(Group, u64), Config>,
+    checked: BTreeMap<(Group, u64), Index>,
+    configs: BTreeMap<(Group, u64), Config>,
     /// Commit on a majority: whether a re-seeded store stands in for the lost one at once,
     /// as the check took it before D-212 ([`Self::counting_servers`]).
     counts_servers: bool,
     /// Commit on a majority: the replicas that lost a store.
     // D-212
-    lost: Map<(Group, u64), Loss>,
+    lost: BTreeMap<(Group, u64), Loss>,
     /// Commit on a majority: the servers that a refusal has taken a store from.
     // D-212
-    refused: Set<u64>,
+    refused: BTreeSet<u64>,
     /// Commit on a majority: the replicas that gave a vote. One whose log is empty may have
     /// given one too.
     // D-212
-    voted: Set<(Group, u64)>,
+    voted: BTreeSet<(Group, u64)>,
     /// Where each check stands.
     verdicts: Verdicts,
 }
@@ -1271,23 +1247,22 @@ impl Checker {
     fn without_majority() -> Self {
         Self {
             initial: Vec::new(),
-            born_with: Map::new(),
+            born_with: BTreeMap::new(),
             checks_majority: false,
             logs: Logs::default(),
             incoming: None,
             logs_stopped: false,
-            is_leader: Map::new(),
-            leaders: Map::new(),
-            committed: Map::new(),
-            put_down: Map::new(),
-            commit: Map::new(),
+            is_leader: BTreeMap::new(),
+            leaders: BTreeMap::new(),
+            committed: BTreeMap::new(),
+            commit: BTreeMap::new(),
             applied: Applied::default(),
-            checked: Map::new(),
-            configs: Map::new(),
+            checked: BTreeMap::new(),
+            configs: BTreeMap::new(),
             counts_servers: false,
-            lost: Map::new(),
-            refused: Set::new(),
-            voted: Set::new(),
+            lost: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            voted: BTreeSet::new(),
             verdicts: Verdicts::default(),
         }
     }
@@ -1370,18 +1345,7 @@ impl Checker {
     ///
     /// See each check.
     pub fn verdict(&self) -> Result<(), String> {
-        let first = self.verdicts().into_iter().flatten().next();
-        first.map_or(Ok(()), |why| Err(why.to_owned()))
-    }
-
-    /// The first violation of each check by itself, and `None` for one that holds, in the order
-    /// in which [`Self::verdict`] asks them: election safety, log matching, leader completeness,
-    /// commit by the current term, committed entries stay, state machine safety, commit on a
-    /// majority, incoming voters.
-    // D-248
-    #[must_use]
-    pub fn verdicts(&self) -> [Option<&str>; 8] {
-        [
+        let first = [
             &self.verdicts.election_safety,
             &self.verdicts.log_matching,
             &self.verdicts.leader_completeness,
@@ -1391,7 +1355,10 @@ impl Checker {
             &self.verdicts.commit_majority,
             &self.verdicts.incoming_voters,
         ]
-        .map(Option::as_deref)
+        .into_iter()
+        .flatten()
+        .next();
+        first.map_or(Ok(()), |why| Err(why.clone()))
     }
 
     /// Check 13's own verdict (SHARD.md §8), which [`Self::verdict`] gives last, behind any
@@ -1605,34 +1572,12 @@ impl Checker {
                 term,
                 index,
             } if self.is_leader.get(&(*range, *server)) == Some(term) => {
-                // An entry that is in the set stays there as it is, so to put it down again
-                // changes nothing. What this replica's log showed at its last commit is in.
-                let down = self.put_down.entry((*range, *server)).or_default();
-                if let Some(log) = self.logs.log(*range, *server)
-                    && *down < *index
-                {
-                    for (i, (entry_term, hash)) in log.range(*down + 1..=*index) {
+                if let Some(log) = self.logs.log(*range, *server) {
+                    for (i, (entry_term, hash)) in log.range(..=index) {
                         self.committed
                             .entry((*range, *i))
                             .or_insert((*entry_term, *hash, *term));
                     }
-                    *down = *index;
-                }
-            }
-            // An entry that comes at an index that was put down may be another one, or stand
-            // where the log showed none: a log that was cut and grew again, or a store that
-            // was made anew with a lower floor.
-            // D-248
-            TraceEvent::RaftAppend {
-                server,
-                range,
-                index,
-                ..
-            } => {
-                if let Some(down) = self.put_down.get_mut(&(*range, *server))
-                    && *down >= *index
-                {
-                    *down = index.saturating_sub(1);
                 }
             }
             _ => {}
@@ -1845,7 +1790,7 @@ impl Checker {
             // gave no vote and held nothing, so its loss asks for nothing.
             // D-212
             TraceEvent::RaftRefused { server, .. } => {
-                let there: Set<Group> = self
+                let there: BTreeSet<Group> = self
                     .logs
                     .logs
                     .keys()

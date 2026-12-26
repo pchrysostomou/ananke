@@ -22,11 +22,11 @@
 //! fails.
 // D-242
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Instant, NodeId, TraceEvent};
-use ananke_raft::steps::{Map, Set};
 
 /// What a window follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,10 +70,7 @@ struct Node {
     /// Whether it lost its store. The engine that it has since, a re-seed built.
     reseeded: bool,
     /// The ranges that it has an initialised replica of.
-    replicas: Set<u64>,
-    /// The ranges whose latest office it has, and that office has not ended.
-    // D-248
-    leads: Set<u64>,
+    replicas: BTreeSet<u64>,
 }
 
 impl Node {
@@ -95,12 +92,12 @@ struct Office {
 pub struct Balance {
     bound: Duration,
     after: Vec<After>,
-    nodes: Map<u64, Node>,
-    offices: Map<u64, Office>,
+    nodes: BTreeMap<u64, Node>,
+    offices: BTreeMap<u64, Office>,
     /// The latest change of the cluster and when it was, if a window follows it.
     change: Option<(After, Instant)>,
     /// The faults that last.
-    faults: Set<Fault>,
+    faults: BTreeSet<Fault>,
     /// When the last fault ended.
     calm: Instant,
     /// Whether the last of `windows` is open.
@@ -134,9 +131,9 @@ impl Balance {
             bound,
             after: after.into_iter().collect(),
             nodes: bootstrap.collect(),
-            offices: Map::default(),
+            offices: BTreeMap::new(),
             change: None,
-            faults: Set::default(),
+            faults: BTreeSet::new(),
             calm: Instant::from_nanos(0),
             open: false,
             windows: Vec::new(),
@@ -245,18 +242,16 @@ impl Balance {
             && office.server == server
         {
             office.ended = true;
-            // D-248
-            self.node(server).leads.remove(&range);
+            self.stale = true;
         }
     }
 
     /// Ends every office of `server`.
     fn leaves_office(&mut self, server: u64) {
-        // D-248: its own, and no other.
-        for range in std::mem::take(&mut self.node(server).leads) {
-            if let Some(office) = self.offices.get_mut(&range) {
-                office.ended = true;
-            }
+        self.stale = true;
+        let offices = self.offices.values_mut();
+        for office in offices.filter(|office| office.server == server) {
+            office.ended = true;
         }
     }
 
@@ -315,11 +310,8 @@ impl Balance {
                         term: *term,
                         ended: false,
                     };
-                    // D-248
-                    if let Some(older) = self.offices.insert(*range, office) {
-                        self.node(older.server).leads.remove(range);
-                    }
-                    self.node(*server).leads.insert(*range);
+                    self.offices.insert(*range, office);
+                    self.stale = true;
                 }
             }
             TraceEvent::RaftTerm {
@@ -379,10 +371,16 @@ impl Balance {
 
     /// What is outside the band, if anything is.
     fn unbalanced(&self) -> Option<String> {
-        // D-248: of each node how much it has, which it keeps itself. No range is asked.
-        let load = |node: &Node| [node.replicas.len() as u64, node.leads.len() as u64];
+        let mut leads: BTreeMap<u64, u64> = BTreeMap::new();
+        for office in self.offices.values().filter(|office| !office.ended) {
+            *leads.entry(office.server).or_default() += 1;
+        }
+        let load = |id: &u64, node: &Node| {
+            let leads = leads.get(id).copied().unwrap_or_default();
+            [node.replicas.len() as u64, leads]
+        };
         let counted = self.nodes.iter().filter(|(_, node)| node.counts());
-        let loads: Vec<(u64, [u64; 2])> = counted.map(|(id, node)| (*id, load(node))).collect();
+        let loads: Vec<(u64, [u64; 2])> = counted.map(|(id, node)| (*id, load(id, node))).collect();
         let nodes = loads.len() as u64;
         for (which, what) in ["replicas", "leaders"].into_iter().enumerate() {
             let total = loads.iter().map(|(_, load)| load[which]).sum();
@@ -402,7 +400,7 @@ impl Balance {
         }
         let mut removed = self.nodes.iter().filter(|(_, node)| node.removed);
         removed.find_map(|(id, node)| {
-            let [replicas, leaders] = load(node);
+            let [replicas, leaders] = load(id, node);
             (replicas + leaders > 0).then(|| {
                 format!("node {id} was removed and has {replicas} replicas and {leaders} leaders")
             })
