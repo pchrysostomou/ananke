@@ -5,7 +5,7 @@
 # CASE is a JSON object:
 #   name    a short name
 #   test    the arguments of `cargo test`, split at spaces, for example
-#           "--profile sweep -p ananke-sim --lib lin:: -- --nocapture"
+#           "--release -p ananke-sim --lib lin:: -- --nocapture"
 #   expect  "fail": cargo test must fail; "pass": it must pass
 #   fails   tests that must be in libtest's list of failures, a list of full names
 #   says    texts the output must hold, a list
@@ -67,8 +67,7 @@ main() {
     work=$(mktemp -d)
 
     # With no seeds a test can pass and have run nothing. Ten thousand run in the nightly
-    # alone (CLAUDE.md). A count that sim/lib.rs cannot parse would stop every test that
-    # reads it (D-198).
+    # alone (CLAUDE.md). A count that sim/lib.rs cannot parse would run the default.
     local seeds
     seeds=$(jq -r 'if has("seeds") then .seeds else "default" end' <<<"$CASE")
     case $seeds in
