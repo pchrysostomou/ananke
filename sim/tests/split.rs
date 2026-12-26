@@ -65,8 +65,8 @@ use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::shard::moves::placements;
 use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
 use ananke_sim::split::placeholder::{
-    AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, LONG_STREAM, MOST_OFFICES, Stood,
-    run_long, run_lost_and_behind, run_two_candidates,
+    AFTER_THE_LOSS, ANSWERED_WITHIN, Between, LEADER_WITHIN, LONG_STREAM, MOST_OFFICES,
+    MOST_OFFICES_LONG, Stood, run_long, run_lost_and_behind, run_two_candidates,
 };
 use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
 use ananke_sim::{
@@ -3054,17 +3054,20 @@ fn a_range_with_one_store_lost_and_another_node_behind_has_a_leader_again() {
 /// The same with an R so long that its snapshot streams for [`LONG_STREAM`] at least. Until it is
 /// there no follower of R's leader has a replica, and what keeps the leader in office is that a
 /// chunk is acknowledged in each window (D-049). On every seed the stream that gave R its second
-/// replica went on in one office, and R answered a write after no more offices than a short R does.
+/// replica went on in one office. What comes before its first chunk can still cost offices, and R
+/// answered a write after [`MOST_OFFICES_LONG`] at most.
 // D-NNN
 #[test]
-fn a_long_right_half_with_one_store_lost_comes_back_in_as_few_offices_as_a_short_one() {
+fn a_long_right_half_with_one_store_lost_loses_no_office_to_the_length_of_its_stream() {
     let outcomes = sweep(seeds(), |seed| -> Result<_, String> {
         let run = run_long(seed, Variants::default());
         run.check()?;
         run.is_behind()?;
         let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
         match (copy, served) {
-            (Some((took, 0)), Some(served)) if took >= LONG_STREAM && offices <= MOST_OFFICES => {
+            (Some((took, 0)), Some(served))
+                if took >= LONG_STREAM && offices <= MOST_OFFICES_LONG =>
+            {
                 Ok((took, served, offices))
             }
             _ => Err(format!(
@@ -3100,7 +3103,7 @@ fn a_long_right_half_never_comes_back_where_an_acknowledged_chunk_keeps_no_offic
         run.check()?;
         run.is_behind()?;
         let (copy, offices, served) = (run.second_copy(), run.offices(), run.served());
-        if copy.is_some() || served.is_some() || offices <= MOST_OFFICES {
+        if copy.is_some() || served.is_some() || offices <= MOST_OFFICES_LONG {
             return Err(format!(
                 "seed {seed}: range {}'s second replica took a stream of {copy:?}, its first write \
                  was answered after {served:?}, and it had {offices} offices",

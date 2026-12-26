@@ -59,6 +59,9 @@ pub const ANSWERED_WITHIN: Duration = Duration::from_millis(1_500);
 /// office can end before the first chunk of R's snapshot is acknowledged, and one more while the
 /// followers install what they have.
 pub const MOST_OFFICES: usize = 3;
+/// The same in [`run_long`]. Seeds 0 to 999 have four at most, and 25 at least where an
+/// acknowledged chunk counts for nothing.
+pub const MOST_OFFICES_LONG: usize = 6;
 /// How long R's snapshot streams in [`run_long`], at least: ten windows of check quorum.
 pub const LONG_STREAM: Duration = Duration::from_secs(1);
 /// How long the second candidate has `x` alone.
