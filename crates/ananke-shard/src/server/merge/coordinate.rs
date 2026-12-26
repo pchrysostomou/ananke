@@ -606,6 +606,9 @@ impl<E: Environment> ServerHost<E> {
     }
 
     /// Makes the coordinator of the attempt `begun` of `range`, which `core` leads, where there is none.
+    ///
+    /// Its wait counts from this tick, whether this leader began the attempt or found it. The rules
+    /// count the wait of one who began it from the first ask, and that is due in this tick too.
     fn take_up(&self, state: &mut State, range: RangeId, begun: Index, core: &Raft) {
         if state.attempts.contains_key(&(range, begun)) {
             return;
@@ -616,9 +619,7 @@ impl<E: Environment> ServerHost<E> {
         let RangeState::Merging { right, .. } = left.state else {
             return;
         };
-        let begin = self.replica(range).and_then(|replica| lock(&replica).begin);
-        let found = begin != Some((begun, core.term()));
-        if let Some(coordinator) = Coordinator::of(&left, found, state.now, Rules::ALL) {
+        if let Some(coordinator) = Coordinator::of(&left, true, state.now, Rules::ALL) {
             let attempt = Attempt {
                 term: core.term(),
                 coordinator,
@@ -664,7 +665,6 @@ impl<E: Environment> ServerHost<E> {
         for act in acts {
             let proposal = match &act {
                 Act::Freeze(subsume) => {
-                    attempt.coordinator.asked(now);
                     want = Some(Want::Freeze(subsume.clone()));
                     None
                 }

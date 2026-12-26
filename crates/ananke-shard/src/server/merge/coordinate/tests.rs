@@ -9,6 +9,7 @@ use ananke_raft::types::Configuration;
 use super::super::super::tests::{asked_of, client_addr, led_host};
 use super::*;
 use crate::merge::{AbortRecord, MergeAbort};
+use crate::node::Host;
 use crate::variant::NodeVariants;
 
 const WAIT: u64 = 20;
@@ -396,7 +397,6 @@ fn an_attempt_is_given_up_after_its_wait_and_then_the_right_range_is_freed() {
     let mut led = led(WAIT);
     led.merges(9);
     let replica = led.host.replica(led.left.range).expect("L is here");
-    lock(&replica).begin = Some((9, led.core.term()));
     led.tick();
     let (to, _, seq) = led.one(0, &Entry::Subsume(led.subsume(9)).command());
     led.answers(to, seq, DONE);
