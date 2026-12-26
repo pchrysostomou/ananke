@@ -136,9 +136,10 @@ pub const LIVENESS_TIMEOUTS: u32 = 10;
 pub const TIMER_TIMEOUTS: u32 = 2;
 /// How long the timer check excuses a replica whose core its node holds to delete it, in
 /// minimum election timeouts by the node's own clock. A leader checks its quorum once in such
-/// a window. A replica that is held for longer than this many of them has no excuse at all.
-/// D-166 says how the number was measured.
-// D-166
+/// a window. The deletion can wait behind other jobs of the node, so the hold is measured from its
+/// turn, and the whole of it against [`INSTALL_HOLD_TIMEOUTS`] (D-NNN). A replica that is held for
+/// longer than either has no excuse at all. D-166 says how the number was measured.
+// D-166, D-NNN
 pub const COLLECTION_HOLD_WINDOWS: u32 = 3;
 /// How long a node may hold a replica's core for a live install of its range, in maximum election
 /// timeouts by the node's own clock. A longer hold is a gap in the timer check, however it ends.
@@ -6620,10 +6621,13 @@ impl Report {
     /// (PROPOSED D-134). A replica whose core the node holds to delete it is not exempt, and its
     /// silence is measured without the hold. That begins at its `RangeCollectionHeld` and ends at
     /// the deletion or, where the node lets the core go with nothing deleted, at its
-    /// `RangeCollectionReleased`. One of the two has to end it within
-    /// [`COLLECTION_HOLD_WINDOWS`] minimum election timeouts, and it has to be the only one in
-    /// that silence. Any other hold counts as silence. A hold of that kind that neither of the
-    /// two ends is a gap itself too, once it has lasted longer than the bound (D-166). The first
+    /// `RangeCollectionReleased`. The deletion's turn is where the node last ended a job of
+    /// another range in the hold, or the hold's beginning. One of the two has to end the hold
+    /// within [`COLLECTION_HOLD_WINDOWS`] minimum election timeouts of the turn, the whole hold
+    /// may be no longer than an install's (D-NNN), and it has to be the only one in that silence.
+    /// Any other hold counts as silence. A hold of that kind that neither of the two ends is a gap
+    /// itself too, once it is past the bound from its turn, or past an install's in all (D-166,
+    /// D-NNN). The first
     /// gap [`Report::replay_timers`] finds under every reset arm, in a range whose unimpaired
     /// replicas form a majority (SHARD.md §8), is the violation.
     ///
@@ -6682,11 +6686,15 @@ impl Report {
         self.by_its_clock(server, election_max() * TIMER_TIMEOUTS)
     }
 
-    /// The longest hold for a deletion that excuses a replica of `server` in the timer check:
-    /// [`COLLECTION_HOLD_WINDOWS`] minimum election timeouts by its own clock.
-    // D-166
-    fn collection_hold_bound(&self, server: u64) -> Duration {
-        self.by_its_clock(server, ELECTION_MIN * COLLECTION_HOLD_WINDOWS)
+    /// The longest hold for a deletion that excuses a replica of `server` in the timer check, by
+    /// its own clock: [`COLLECTION_HOLD_WINDOWS`] minimum election timeouts from its turn on, and
+    /// no more than an install's own hold in all.
+    // D-166, D-NNN
+    fn collection_hold_bound(&self, server: u64) -> HoldLength {
+        HoldLength {
+            whole: self.install_hold_bound(server),
+            from_its_turn: self.by_its_clock(server, ELECTION_MIN * COLLECTION_HOLD_WINDOWS),
+        }
     }
 
     /// The longest hold for a live install that `server` may take: [`INSTALL_HOLD_TIMEOUTS`]
@@ -7393,7 +7401,7 @@ impl Report {
             let kept = endless
                 .iter()
                 .filter(|(_, hold)| hold.from <= at && hold.until.is_none_or(|until| until >= at))
-                .map(|&(replica, hold)| (replica, Some(hold.from)));
+                .map(|&(replica, hold)| (replica, Some(hold)));
             for ((range, server), hold) in running.chain(kept) {
                 if hold.is_none()
                     && (leaders.contains(&(range, server))
@@ -7410,15 +7418,25 @@ impl Report {
                     continue;
                 }
                 let since = hold
+                    .map(|hold| hold.from)
                     .or_else(|| clocks.last_reset.get(&(range, server)).copied())
                     .unwrap_or(at);
                 // D-166: the one place that leaves a hold for a deletion out. Asked only past the
                 // bound, since the silence is no longer without it.
                 let bound = bound_for(server);
-                if at.duration_since(since) > bound
-                    && (hold.is_some() || self.silence(&holds, (range, server), since, at) > bound)
-                    && reported.get(&((range, server), hold.is_some())) != Some(&since)
-                {
+                // D-NNN: a hold that nothing ends has the bound from its turn on, and may be no
+                // longer in all than a hold that excuses.
+                let past = match hold {
+                    Some(hold) => {
+                        at.duration_since(hold.turn) > bound
+                            || at.duration_since(since) > self.install_hold_bound(server)
+                    }
+                    None => {
+                        at.duration_since(since) > bound
+                            && self.silence(&holds, (range, server), since, at) > bound
+                    }
+                };
+                if past && reported.get(&((range, server), hold.is_some())) != Some(&since) {
                     reported.insert(((range, server), hold.is_some()), since);
                     flagged.insert((range, server));
                     let found = TimerGap {
@@ -7581,9 +7599,10 @@ pub struct TimerResets {
     /// The hold that a node takes to delete its own replica, from its `RangeCollectionHeld` to its
     /// `RangeRemoved` or, where nothing was deleted, to its `RangeCollectionReleased`. It resets no
     /// clock. A silence is measured without it, if it is the only one in that silence and ends
-    /// within [`COLLECTION_HOLD_WINDOWS`]. A hold that nothing ends is a gap itself once it is past
-    /// the bound of the check.
-    // D-166
+    /// within [`COLLECTION_HOLD_WINDOWS`] of its turn and within [`INSTALL_HOLD_TIMEOUTS`] in all.
+    /// A hold that nothing ends is a gap itself once it is past the bound of the check from its
+    /// turn, or past that whole length.
+    // D-166, D-NNN
     pub collection_hold: bool,
     /// The hold of an install is left out from the record of its start
     /// ([`TraceEvent::RaftSnapshotHeld`]), and not only from the records at its end that are dated
@@ -7853,6 +7872,82 @@ pub fn holds_of_a_sweep(sweep: &str, holds: &[(InstallHold, u64)]) -> String {
     )
 }
 
+/// One hold of a replica's core for its deletion ([`deletion_holds`]). Both lengths are by
+/// its node's clock, as the bounds of the timer check are.
+// D-NNN
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeletionHold {
+    /// The server whose node held the core.
+    pub server: u64,
+    /// The range of the replica.
+    pub range: u64,
+    /// Where the node took the hold.
+    pub from: Instant,
+    /// How far the node's clock is off, in parts per million.
+    pub clock: i64,
+    /// How long the hold lasted, or how long it had when a crash or the run's end cut it.
+    pub whole: Duration,
+    /// The same from the deletion's turn on.
+    pub from_its_turn: Duration,
+    /// Whether the deletion or a release ended it.
+    pub ended: bool,
+}
+
+/// Every hold of a core for its deletion, by replica, as the timer check reads it, in the run that
+/// `header` names.
+// D-NNN
+#[must_use]
+pub fn deletion_holds(records: &[TraceRecord], header: &RunHeader) -> Vec<DeletionHold> {
+    let ended = records.last().map_or(Instant::default(), |last| last.at);
+    let mut found = Vec::new();
+    for ((range, server), holds) in CollectionHolds::of(records).0 {
+        let (_, clock) = header.clock_of(node_of_server(server)).unwrap_or((0, 0));
+        let by_its_clock = |span: Duration| span.mul_f64((1_000_000 + clock) as f64 / 1e6);
+        found.extend(holds.into_iter().map(|hold| {
+            let until = hold.until.unwrap_or(ended);
+            let lasted = hold.lasts.unwrap_or(HoldLength {
+                whole: until.duration_since(hold.from),
+                from_its_turn: until.duration_since(hold.turn),
+            });
+            DeletionHold {
+                server,
+                range,
+                from: hold.from,
+                clock,
+                whole: by_its_clock(lasted.whole),
+                from_its_turn: by_its_clock(lasted.from_its_turn),
+                ended: hold.lasts.is_some(),
+            }
+        }));
+    }
+    found
+}
+
+/// What a sweep prints of the holds that its nodes took for a deletion, each with its seed: the
+/// longest whole and the longest from its turn, each beside its bound.
+// D-NNN
+#[must_use]
+pub fn deletions_of_a_sweep(sweep: &str, holds: &[(DeletionHold, u64)]) -> String {
+    let longest = |length: fn(&DeletionHold) -> Duration| {
+        let longest = holds.iter().max_by_key(|(hold, _)| length(hold));
+        longest.map(|(hold, seed)| (length(hold), *seed, hold.clock))
+    };
+    format!(
+        "{sweep}: {} holds of a core for a deletion, {} of them behind another job; by the node's clock, the \
+         longest from its turn (length, seed, clock in ppm) {:?}, against {:?}, and the longest \
+         in all {:?}, against {:?}",
+        holds.len(),
+        holds
+            .iter()
+            .filter(|(hold, _)| hold.from_its_turn < hold.whole)
+            .count(),
+        longest(|hold| hold.from_its_turn),
+        ELECTION_MIN * COLLECTION_HOLD_WINDOWS,
+        longest(|hold| hold.whole),
+        election_max() * INSTALL_HOLD_TIMEOUTS,
+    )
+}
+
 impl InstallHold {
     /// How long the hold lasted.
     #[must_use]
@@ -7926,13 +8021,52 @@ struct TimerClocks {
 struct CollectionHold {
     /// When the node took it.
     from: Instant,
+    /// When the deletion's turn came, as far as the trace shows it: where the node's `snapshot`
+    /// task last ended a job of another range in the hold ([`ends_a_snapshot_job`]), and `from` if
+    /// it ended none.
+    // D-NNN
+    turn: Instant,
     /// When it was over, and `None` if it was not before the trace ends.
     until: Option<Instant>,
     /// How long it lasted, up to where its end was traced, and `None` if nothing ended it. The
     /// deletion ends it, or the release where nothing was deleted. A crash does not. It cuts the
     /// hold, and the trace does not say what the node would have done. So does the next hold of the
     /// replica. A held core cannot be held again, so the node had let it go and had not said so.
-    lasts: Option<Duration>,
+    lasts: Option<HoldLength>,
+}
+
+/// How long a hold for a deletion lasted, or how long one may last, whole and from its turn on.
+// D-NNN
+#[derive(Clone, Copy, Debug)]
+struct HoldLength {
+    whole: Duration,
+    from_its_turn: Duration,
+}
+
+/// The replica, as (range, server), of which the record ends a job of its node's `snapshot` task,
+/// if it is written as such a job ends and at no other time. That is an install's completion, of a
+/// replica or of a placeholder, and the switch that deletes a replica. The task takes one job at a
+/// time and in order, so what ends in a hold for a deletion of another range stood before that
+/// deletion.
+///
+/// A completion is dated back to where its install was decided. A start and a replica that an
+/// install rebuilt restate their snapshot too, and trace that as it happens.
+// D-NNN
+fn ends_a_snapshot_job(record: &TraceRecord) -> Option<(u64, u64)> {
+    match &record.event {
+        TraceEvent::RaftSnapshot {
+            server,
+            range,
+            taken: false,
+            ..
+        } if record.decided < record.at => Some((*range, *server)),
+        TraceEvent::RangeRemoved {
+            range,
+            cause: ananke_env::RangeRemovedCause::Collected,
+            ..
+        } => record.node.map(|node| (*range, u64::from(node.get()))),
+        _ => None,
+    }
 }
 
 /// The holds of a trace, in its order, by replica as (range, server).
@@ -7947,6 +8081,9 @@ impl CollectionHolds {
     fn of(records: &[TraceRecord]) -> Self {
         let mut holds = Self::default();
         for record in records {
+            if let Some(done) = ends_a_snapshot_job(record) {
+                holds.turn(done, record.at);
+            }
             let on = record.node.map(|node| u64::from(node.get()));
             match (&record.event, on) {
                 (TraceEvent::RangeCollectionHeld { server, range }, _) => {
@@ -7954,6 +8091,7 @@ impl CollectionHolds {
                     holds.over(replica, record, false);
                     holds.0.entry(replica).or_default().push(CollectionHold {
                         from: record.decided,
+                        turn: record.decided,
                         until: None,
                         lasts: None,
                     });
@@ -7982,7 +8120,25 @@ impl CollectionHolds {
         let last = self.0.get_mut(&replica).and_then(|holds| holds.last_mut());
         if let Some(hold) = last.filter(|hold| hold.until.is_none()) {
             hold.until = Some(by.decided);
-            hold.lasts = ends.then(|| by.at.duration_since(hold.from));
+            hold.lasts = ends.then(|| HoldLength {
+                whole: by.at.duration_since(hold.from),
+                from_its_turn: by.at.duration_since(hold.turn),
+            });
+        }
+    }
+
+    /// The node's `snapshot` task ended a job of the replica `done` at `at`. So the turn of every
+    /// other replica that is in a hold there did not come before that.
+    // D-NNN
+    fn turn(&mut self, done: (u64, u64), at: Instant) {
+        let others = self
+            .0
+            .iter_mut()
+            .filter(|(r, _)| r.1 == done.1 && r.0 != done.0);
+        for hold in others.filter_map(|(_, holds)| holds.last_mut()) {
+            if hold.until.is_none() {
+                hold.turn = at;
+            }
         }
     }
 
@@ -7996,15 +8152,16 @@ impl CollectionHolds {
     }
 
     /// The part of the replica's silence from `since` to `at` that the timer check does not count.
-    /// That is a hold, if the silence has only that one in it and it ended within `bound`. So a node
-    /// cannot put the check off by a hold that ends late, by a crash in it, nor by holding the
-    /// replica again and again: each silence is longer by one short hold at the most.
+    /// That is a hold, if the silence has only that one in it and it ended within `bound`, whole and
+    /// from its turn on. So a node cannot put the check off by a hold that ends late, by a crash in
+    /// it, nor by holding the replica again and again: each silence is longer by one such hold at
+    /// the most.
     fn left_out(
         &self,
         replica: (u64, u64),
         since: Instant,
         at: Instant,
-        bound: Duration,
+        bound: HoldLength,
     ) -> Duration {
         let holds = self.0.get(&replica).into_iter().flatten();
         let mut inside =
@@ -8013,7 +8170,9 @@ impl CollectionHolds {
             return Duration::ZERO;
         };
         match (hold.until, hold.lasts) {
-            (Some(until), Some(lasts)) if lasts <= bound => {
+            (Some(until), Some(lasts))
+                if lasts.whole <= bound.whole && lasts.from_its_turn <= bound.from_its_turn =>
+            {
                 until.min(at).duration_since(hold.from.max(since))
             }
             _ => Duration::ZERO,
@@ -15306,6 +15465,135 @@ mod tests {
         };
         assert_eq!(heard(790), []);
         assert_eq!(heard(791), [(ms(190), ms(791), false)]);
+    }
+
+    /// A hold is measured from the deletion's turn: from where the node's `snapshot` task last ended
+    /// a job of another range in the hold. The whole hold may be no longer than an install's.
+    ///
+    /// The replica heard a leader last at 0 ms and is held at 250 ms. An install that ends at 400 ms
+    /// lets the hold go on to 700 ms, and a second one that ends at 600 ms, or the deletion of a
+    /// third range there, to 900 ms. One millisecond more, and the replica is silent since 0 ms.
+    /// Nothing else moves the turn: no install that ended before the hold, none of another node,
+    /// none of the replica's own range, and no snapshot that is stated again as it happens. Where
+    /// each job before the deletion was short and the whole hold is longer than 2 s, it excuses
+    /// nothing.
+    ///
+    /// A hold that nothing ends is a gap 400 ms after its turn, or after 2 s in all. It makes no
+    /// difference whether the run ends in it or a crash cuts it.
+    // D-NNN
+    #[test]
+    fn a_hold_for_a_deletion_is_measured_from_its_turn_and_in_all() {
+        let (server, range) = (1, SINGLE_GROUP);
+        let on = |millis: u64, node: u64, event: TraceEvent| {
+            record(ms(millis), ms(millis), Some(node), event)
+        };
+        let completed = |server: u64, range: u64| TraceEvent::RaftSnapshot {
+            server,
+            range,
+            last_index: 9,
+            last_term: 1,
+            taken: false,
+        };
+        // An install's completion is dated back to where the install was decided.
+        let install = |millis: u64, server: u64, range: u64| {
+            record(ms(millis), ms(100), Some(server), completed(server, range))
+        };
+        let held = || {
+            on(
+                250,
+                server,
+                TraceEvent::RangeCollectionHeld { server, range },
+            )
+        };
+        let gaps = |jobs: &[TraceRecord], rest: Vec<TraceRecord>, of_the_hold: bool| -> Vec<_> {
+            let mut records = vec![on(0, server, term(1, 1, "follower", None)), held()];
+            records.extend(jobs.iter().cloned());
+            records.extend(rest);
+            records.sort_by_key(|record| record.at);
+            let mut report = report(records, Vec::new());
+            report.schedule.drifts.fill(0);
+            let found = report.timer_gaps(TimerResets::ALL).into_iter();
+            let found = found.filter(|gap| gap.held == of_the_hold);
+            found.map(|gap| (gap.since, gap.at)).collect()
+        };
+        // The hold ends at `until`, a millisecond after the last look at the replica.
+        let deleted = |jobs: &[TraceRecord], until: u64| {
+            let end = on(until, server, range_removed(range));
+            gaps(jobs, vec![silence(ms(until - 1)), end], false)
+        };
+
+        let one = [install(400, server, 7)];
+        assert_eq!(deleted(&one, 700), []);
+        assert_eq!(deleted(&one, 701), [(ms(0), ms(700))]);
+        // The replay reads an install where it was decided, and a deletion where it happened.
+        for (last, seen) in [
+            (install(600, server, 8), 900),
+            (on(600, server, range_removed(9)), 600),
+        ] {
+            let two = [install(400, server, 7), last];
+            assert_eq!(deleted(&two, 900), []);
+            assert_eq!(deleted(&two, 901), [(ms(0), ms(seen))]);
+        }
+
+        let nothing_before_it: [(&str, &[TraceRecord]); 4] = [
+            ("nothing", &[]),
+            (
+                "an install that ended before the hold",
+                &[install(240, server, 7)],
+            ),
+            ("an install of another node", &[install(400, 2, 7)]),
+            (
+                "a snapshot that is stated again",
+                &[on(400, server, completed(server, 7))],
+            ),
+        ];
+        for (what, jobs) in nothing_before_it {
+            assert_eq!(deleted(jobs, 550), [], "{what}");
+            assert_eq!(deleted(jobs, 551), [(ms(0), ms(550))], "{what}");
+        }
+
+        let every: Vec<_> = (1..=7)
+            .map(|n| install(250 + 250 * n, server, 7 + n))
+            .collect();
+        assert_eq!(deleted(&every, 2250), []);
+        assert_eq!(deleted(&every, 2251), [(ms(0), ms(2250))]);
+
+        // What nothing ends, asked for the hold alone: the run's end, and a crash.
+        let crash = TraceEvent::NodeCrashed {
+            node: ananke_env::NodeId::new(1),
+        };
+        let own = [install(400, server, range)];
+        for (what, jobs, last) in [
+            ("nothing before it", &[][..], 650),
+            ("one install", &one[..], 800),
+            ("an install of its own range", &own[..], 650),
+            ("installs without an end", &every[..], 2250),
+        ] {
+            for (how, end) in [
+                ("the run's end", silence as fn(Instant) -> _),
+                ("a crash", |at| {
+                    record(
+                        at,
+                        at,
+                        Some(1),
+                        TraceEvent::NodeCrashed {
+                            node: ananke_env::NodeId::new(1),
+                        },
+                    )
+                }),
+            ] {
+                assert_eq!(gaps(jobs, vec![end(ms(last))], true), [], "{what}, {how}");
+                let past = [(ms(250), ms(last + 1))];
+                assert_eq!(
+                    gaps(jobs, vec![end(ms(last + 1))], true),
+                    past,
+                    "{what}, {how}"
+                );
+            }
+        }
+        // A crash before the turn ends the wait too: what the node does after it is no turn.
+        let cut = [on(500, server, crash), install(640, server, 7)];
+        assert_eq!(gaps(&cut, vec![silence(ms(3000))], true), []);
     }
 
     /// Only a hold that is alone in a silence excuses its replica. A node that let its core go and
