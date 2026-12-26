@@ -1376,6 +1376,28 @@ fn a_frame_every_millisecond(
     (sim, a, b)
 }
 
+/// A frame whose copy is kept arrives in its usual time, and a second time when the copy is
+/// released.
+// D-NNN
+#[test]
+fn a_frame_whose_copy_is_kept_arrives_twice() {
+    let got = log();
+    let (mut sim, a, b) = a_frame_every_millisecond(SimConfig::new(3), 4, &got);
+    sim.run_until(at_ms(2) + Duration::from_micros(500));
+    assert_eq!(sim.copy_frames(b, a), 0, "nothing goes that way");
+    assert_eq!(sim.copy_frames(a, b), 1, "the frame of 2 ms");
+    sim.run_until(at_ms(10));
+    assert_eq!(sim.copy_frames(a, b), 0, "nothing is under way");
+    assert_eq!(sim.release_frames(a, b), 1);
+    assert_eq!(sim.release_frames(a, b), 0, "it is released once");
+    sim.run_until(at_ms(20));
+    let usual = |sent: u8| (sent, at_ms_ns(u64::from(sent) + 1, 8));
+    assert_eq!(
+        *got.lock().unwrap(),
+        [usual(0), usual(1), usual(2), usual(3), (2, at_ms(10))]
+    );
+}
+
 /// A frame that is held stays under way until it is released, and what is sent after it passes
 /// it.
 // D-215

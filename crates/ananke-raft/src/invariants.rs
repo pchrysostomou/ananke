@@ -1128,10 +1128,6 @@ impl Checker {
     /// The caller knows how long an answer can wait between its delivery and the leader's step.
     /// It gives the answer once that time has passed, and before the joint entry that it has to
     /// count for. Where the leader steps with the delivery, that is at once.
-    ///
-    /// The rule knows a store by its number. So the trace has to say which store each server runs
-    /// on, as a start does (`RaftRecovered`) and a creation (`RangeCreated`). An answer whose
-    /// number no store in the trace has counts as one of a store that came after them all.
     // D-237
     pub fn delivered(&mut self, to: u64, answer: Answer) {
         let leads = self.is_leader.get(&(answer.group, to)) == Some(&answer.term);
