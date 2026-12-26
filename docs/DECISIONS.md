@@ -46878,6 +46878,11 @@ the base with its later commits print 149 rates under the same names ([here](htt
 [there](https://github.com/pchrysostomou/ananke/actions/runs/51944503378)). The largest fall is from 46 to 31 of 1,000, which is 1.7 standard errors, and among 149 rates
 chance gives that. No broken server that was caught there is missed here.
 
+**The rules on a record's end came last,** after these figures were taken: the second place, the entry that is not
+committed yet, and the age of a range that was given up. They move no run. 18,800 runs of the 78 sweeps are the same
+with and without them, record for record ([without](https://github.com/pchrysostomou/ananke/actions/runs/51956122314),
+[with](https://github.com/pchrysostomou/ananke/actions/runs/51956134887)). So the figures stand.
+
 **What stays open.**
 - *A server that restarts* at any time between its proposal and the copy, also before the split, has lost its record,
   and those of the ranges that it gave up. It refuses the copy, and W takes effect twice (10 events, which a test of
