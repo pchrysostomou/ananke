@@ -827,13 +827,20 @@ know that, and it grants none for one minimum election timeout, as any server th
 **The uninitialised replica (Q22).** A node can receive R's messages before it holds R:
 its replica of P lags behind `s`, or R is being moved to it (§7). The node creates a
 placeholder for R with no descriptor, no span and no Raft state, and traces
-`RangeReplicaCreated`. A placeholder grants no vote or pre-vote, acknowledges nothing,
-and takes only a snapshot that the overlap rule allows, and the node's mark of R where it
+`RangeReplicaCreated`. A placeholder votes only where the node's engine has never held R
+(below), acknowledges nothing, and takes only a snapshot that the overlap rule allows, and the node's mark of R where it
 has one (both below); it becomes a replica at its node's apply of `s` or at such an
-install. It cannot vote twice, because it never votes.
-This departs from D-033, under which a server with no configuration grants votes "by the
-usual rules" (RAFT.md:163-168), for placeholders only, and has its own DECISIONS.md
-entry (Q22).
+install.
+
+It votes by the usual rules of a server with an empty log (RAFT.md:163-168), where no
+re-seed built the node's engine, the node has no mark of R, and no replica of R is on the
+node or being made there. Everywhere else it is silent. The term and the vote are on the
+disk, under R's own prefix, before the answer leaves, and the replica that takes the
+placeholder's place starts from them. So the node votes once in a term, over a restart and
+over the making of its replica too. A pre-vote is granted for a later term, unless the node
+has heard a leader of R within a minimum election timeout or has not run for that long
+(D-215). The node traces what it has promised as `RangePromised`. Until D-NNN a placeholder
+voted for nobody, and one lost store could leave R without a leader for good (#220).
 
 A placeholder must still ask for its snapshot, and silence does not ask. A leader adds a
 learner at `next = last + 1` (core.rs:1930-1937), where the no-op of its change then stands
@@ -1465,6 +1472,7 @@ New events:
 | `RangeDescriptor` | a replica's descriptor changes at an apply; an install onto an initialised replica changes it (with `applied` the snapshot's last index); or it is restated at its node's start | `range`, `index`, `applied`, `start`, `end`, `generation`, `voters`, `state` |
 | `RangesRestated` | a node has restated every replica it holds | `ranges`; `run`, the run nonce this start drew (§5; D-137); and `departed`, each range the node has a mark of, with the mark's generation (§5, D-211) |
 | `RangeReplicaCreated` | a node made a placeholder for a range it does not hold (§5) | `range` |
+| `RangePromised` | what the node of a placeholder that may vote has promised: when the placeholder is made, and after each vote's write (§5) | `range`, `term`, `vote` |
 | `FrameUnrouted` | a node dropped a Raft message because it has no address of the server that it is for: once for each range, server and kind of message while the range's configuration stays the same (D-223) | `range`, `to`, and `answer`: whether it answers a message of that server |
 | `RangeSplit` | a replica applied a split that took effect | `range`, `right`, `key`, `index` |
 | `RangeSubsumed` | a replica of R applied a `Subsume` that took effect | `range`, `into`, `begun`, `index`, `generation`, `voters` |
@@ -1731,16 +1739,28 @@ only when its consequence lands.
     overlap with a range that was stated clear of it. Either is over once the spans are
     right and what was stated is traced, and is a violation where the whole run ends
     before that (D-224). Incremental: an interval map.
-20. **A placeholder grants nothing** (a rule fold, Q22). Fold `RangeReplicaCreated`,
-    `RangeCreated`, `RangesRestated`, `RangeRemoved`, `RaftRefused` and `RaftVote`. A
-    `RaftVote` with `granted`, vote or pre-vote, of range R on node `n` when `n` has traced
-    neither a `RangeCreated` of R nor a `RangesRestated` naming R since its last
-    `RangeRemoved` of R or its last `RaftRefused`, whichever came later, is a violation.
-    The restatement counts because a creation can be durable and never traced: a node that
-    crashed with a split's batch durable restates the right half at its next start
-    (D-113). The refusal ends what the node held because the node's loss is every
+20. **A placeholder votes once** (a rule fold, Q22). Fold `RangeReplicaCreated`,
+    `RangePromised`, `RangeCreated`, `RangesRestated`, `RangeRemoved`, `RaftRefused`,
+    `RaftRecovered`, `RaftTerm` and `RaftVote`. Node `n` holds a replica of R from a
+    `RangeCreated` of R or a `RangesRestated` naming it, to its `RangeRemoved` of R or its
+    `RaftRefused`. The restatement counts because a creation can be durable and never
+    traced: a node that crashed with a split's batch durable restates the right half at its
+    next start (D-113). The refusal ends what the node held because the node's loss is every
     replica's (Q15): what it holds after is what its re-seed restates or an install
-    creates (D-136). Cheap, exact.
+    creates (D-136). A `RaftVote` with `granted`, vote or pre-vote, of R on `n` while `n`
+    holds no replica of R is its placeholder's. These are violations (D-NNN):
+    - such a grant where `n` has traced a `RaftRefused`, or has ever held a replica of R;
+    - such a vote that is not the last promise of `n`'s last `RangePromised` of R, such a
+      pre-vote that is for no later term than that, and either one where `n` has traced no
+      `RangePromised` of R since its last start;
+    - a `RangePromised` of an earlier term than the one before it on `n`, or of the same term
+      with another vote. A start that has lost a promise shows here;
+    - where the last promise is of a term above 0 and `n` then makes a replica of R: a
+      `RaftTerm`, `RaftRecovered` or vote of that replica below the promise's term, a vote in
+      that term for another node, its own among them, and a first term that a message told it
+      before it had said one of its own.
+
+    Cheap, exact.
 21. **A removal is durable** (a rule fold). Fold `RangeRemoved`, `RangeCreated`,
     `RangeDescriptor` restatements and `RaftRecovered` per node. After `n`'s `RangeRemoved`
     of X, a `RaftRecovered` of X on `n` at the incarnation removed is a violation: the
@@ -2280,7 +2300,7 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
 | `TrustStaleDescriptor` | §3: a server checks a key against its own descriptor at receipt and at serving; the variant takes the range a request names as proof that the key is in it and checks neither, keeping the apply check. This is the owner's "client that trusts a stale descriptor", placed where trust can do harm: a client's cache is advisory by design and a stale one costs a round trip unless a server honours it (Q38) | check 9 at the first read served for a key outside the serving range's span; linearizability: a read through P after a split returns what R's writes have replaced | the sharded sweep's workload: a split while one client's cache still names the parent and another client writes the right half through R |
 | `ClientIgnoresMismatch` | §3: a client merges the descriptors a `RangeMismatch` carries into its cache before it sends again; the variant resends to the range and generation it had (Q38) | check 17 at the first resend; the liveness bound of §8 on uniform seeds | any split with load: the sharded sweep |
 | `SnapshotOverlapsReplica` | §5: a snapshot installs on a node only where it overlaps no other initialised replica; the variant installs every one | check 8 at the install's `RangeCreated { cause: snapshot }` | `sim/split.rs` (i) |
-| `UninitialisedReplicaVotes` | §5: a placeholder grants no vote or pre-vote (Q22); the variant grants them from a placeholder, with nothing durable | check 20 at the first grant | `sim/split.rs` (ii) |
+| `UninitialisedReplicaVotes` | §5: a placeholder votes where its engine has never held the range, and keeps its vote (Q22); the variant grants every request, with nothing durable | check 20 at the first grant | `sim/split.rs` (ii) |
 | `PlaceholderAcknowledges` | §5: a placeholder acknowledges no append (Q22); the variant answers an AppendEntries at its `next` as matched, with nothing in any log | commit by majority, check 3: a commit counted node 4, which traced no `RaftAppend` of the entry; and check 13 at the joint entry: node 4's log never reached the target of the round that its answer ended | `sim/move.rs` (a) |
 | `SplitCreatesRightOnNonVoter` | §5: R's state is written only on a voter of P's configuration at `s`, and a learner gets a range delete; the variant writes R on every replica that applies `s` | check 8's clause that a node that is not a voter of P's configuration at `s` traces no `RangeCreated { cause: split }` of R | `sim/move.rs`, the replayed split (D-228); the sharded sweep's move just after a split |
 | `IdBlockResumed` | §5 and Q17: a node adopts only a block of range ids granted to its current run, so no id is taken twice; the variant's node adopts, at its start, the block its lease record names, whatever run it was granted to, and takes ids from that block's first | check 18 at the first apply of a split whose `right` a `RangeCreated` or `RangeSplit` named before it, or whose `right` lies in a block of another run of the node that led it (D-137) | the sharded sweep's crash and restart of a node that has taken an id from its block, followed by a split led from that node |
@@ -3120,8 +3140,8 @@ commit, where a Phase 2 scenario runs under ranges 0, 1 and 2 and their initial 
   uniform seeds; any split with load in the sharded sweep; *rate*.
 - `SnapshotOverlapsReplica` — breaks §5's overlap rule (Q27); caught by check 8 at the
   install's `RangeCreated { cause: snapshot }`; `sim/split.rs` (i); *every seed*.
-- `UninitialisedReplicaVotes` — breaks Q22's rule that a placeholder grants no vote or
-  pre-vote; caught by check 20; `sim/split.rs` (ii); *every seed*.
+- `UninitialisedReplicaVotes` — breaks Q22's rule that a placeholder keeps the vote it gives,
+  and gives none where its engine has held the range; caught by check 20; `sim/split.rs` (ii); *every seed*.
 - `IdBlockResumed` — breaks §5's rule that a node adopts only a block granted to its
   current run (Q17); caught by check 18's range-id clause; the sharded sweep's crash and
   restart of a node that took an id, then a split led from it; *rate*. Its "wrong if" is a

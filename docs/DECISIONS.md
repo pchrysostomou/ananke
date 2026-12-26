@@ -46803,6 +46803,17 @@ An append from a term before the promise's is refused with the promise's term, a
 raises no promise. A pre-vote is granted for a later term, unless the node has heard a leader within a minimum election timeout or has
 not run for that long (D-215).
 
+### What the trace says, and what check 20 asks
+
+Check 20 was "a placeholder grants nothing", and every grant was a violation. A correct node's trace now says what its placeholder
+has promised (`RangePromised`): when the placeholder is made, which after a restart is what the disk had, and after each vote's
+write, before the vote. Check 20 is "a placeholder votes once" (SHARD.md §8). It names a grant where the node has lost a store or
+has held the range, a grant with no such promise behind it, a promise that goes back, and a replica that does not go on from it.
+
+`UninitialisedReplicaVotes` keeps nothing, so it says nothing, and the check names its first grant as before, a pre-vote or a vote.
+Each of its grants is still named alone. A vote that a restart has lost is named when the node makes the placeholder again, so no
+second candidate has to ask.
+
 ### Where it is not what was asked
 
 The ruling's text also has a placeholder silent where *a part of the range* is on the node: a range that R has split into, which
