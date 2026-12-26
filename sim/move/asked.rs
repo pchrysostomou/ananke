@@ -107,7 +107,7 @@ fn record_of(cluster: &mut Cluster, key: &'static [u8]) -> RangeDescriptor {
 fn restart(cluster: &mut Cluster, server: u64) {
     let (at, config) = cluster.node(server);
     cluster.sim.crash(at);
-    cluster.sim.run_for(EVERY);
+    cluster.sim.run_for(Duration::from_millis(100));
     cluster.sim.restart(at);
     start(&cluster.sim, at, config);
     cluster.sim.run_for(Duration::from_secs(1));
@@ -297,7 +297,7 @@ fn compared(cluster: &Cluster, meta: &[RangeDescriptor]) -> Result<Seen, String>
     let mut seen = Seen::default();
     let mut wrong = Vec::new();
     let mut last = BTreeMap::new();
-    for told in answers(&records, admin_addr(ASKER), EVERY)? {
+    for told in answers(&records, admin_addr(ASKER), HELD)? {
         match words.judge(&told) {
             Ok(at) => seen.count(&told, &words, at),
             Err(why) => wrong.push(why),

@@ -128,6 +128,8 @@ enum Fact<'a> {
 pub(super) struct Replica {
     /// Whether the node holds it.
     held: bool,
+    /// Since when the node has it: its making, or the node's start.
+    made: Option<Instant>,
     /// Whether the node has a placeholder for its range, and no replica.
     pub(super) placeholder: bool,
     /// When it left the node.
@@ -172,10 +174,15 @@ impl Replica {
             }
             TraceEvent::RangeReplicaCreated { .. } => self.placeholder = true,
             TraceEvent::RangeCreated {
-                cause, floor_term, ..
+                cause,
+                floor_term,
+                voters,
+                ..
             } => {
                 self.live = true;
                 self.placeholder = false;
+                self.made = Some(at);
+                self.voters.clone_from(voters);
                 if *cause == RangeCause::Split {
                     self.held = true;
                     self.term = *floor_term;
@@ -189,6 +196,7 @@ impl Replica {
                 ..
             } => {
                 self.held = true;
+                self.made = self.made.or(Some(at));
                 self.placeholder = false;
                 self.term = *term;
                 self.commit = *applied;
@@ -262,7 +270,10 @@ impl Replica {
                 let wrong: Vec<String> = term.into_iter().chain(flags).collect();
                 format!("says of range {range} {}", wrong.join("; "))
             }
-            (Some(_), None) => format!("does not name range {range}, which it holds"),
+            (Some(_), None) => format!(
+                "does not name range {range}, which it has had for {:?}",
+                self.made.map(|made| at.duration_since(made))
+            ),
             (None, _) if self.placeholder => {
                 format!("names range {range}, for which it has a placeholder alone")
             }
