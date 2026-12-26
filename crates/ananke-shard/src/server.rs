@@ -1411,6 +1411,22 @@ impl<E: Environment> ServerHost<E> {
         }
     }
 
+    /// The last of the entries `open`, each a split's as a stream of `range` named it, that `core`
+    /// holds in that term and the store has not applied. An install would take that entry away, and
+    /// with it this node's replica of the right half.
+    // D-NNN
+    fn split_to_apply(
+        &self,
+        range: RangeId,
+        core: &Raft,
+        open: &[(Index, Term)],
+    ) -> Option<(Index, Term)> {
+        let applied = lock(&self.stores).get(&range)?.applied();
+        let holds =
+            |&(index, term): &(Index, Term)| index > applied && core.term_at(index) == Some(term);
+        open.iter().rev().copied().find(holds)
+    }
+
     /// The repair a live install carries in its switch: this replica's own identity,
     /// which the switch must not lose (RAFT.md:225-233, D-066).
     ///
@@ -2108,9 +2124,12 @@ impl<E: Environment> Host for ServerHost<E> {
                         Some(Input::SnapshotFailed { to, retake })
                     }
                     SnapAnswer::Acked { to, .. } => Some(Input::SnapshotAcked { to }),
-                    SnapAnswer::Ready { .. }
-                    | SnapAnswer::Switched { .. }
-                    | SnapAnswer::Abandoned { .. } => None,
+                    // D-NNN: no hold was taken, and the core hears why.
+                    SnapAnswer::Ready { range, open, .. } => {
+                        let split = self.split_to_apply(range, core, &open);
+                        split.map(|(index, term)| Input::Committed { index, term })
+                    }
+                    SnapAnswer::Switched { .. } | SnapAnswer::Abandoned { .. } => None,
                 };
             }
             Local::Request {
@@ -2532,7 +2551,22 @@ impl<E: Environment> Host for ServerHost<E> {
             // A stream completed. The range is held from here to the switch, and the
             // repair the switch carries is built now, from this core, while nothing
             // can step it (RAFT.md:225-233, D-066).
-            SnapAnswer::Ready { range, from, at } => {
+            // An entry that the stream names as a split's, and that this replica holds and has not
+            // applied, goes before the install. The names and the log are compared here, in the step
+            // that would take the hold: under the hold the log gets no entry more.
+            // D-NNN
+            SnapAnswer::Ready {
+                range, from, open, ..
+            } if self.split_to_apply(*range, core, open).is_some() => {
+                self.snaps.push(SnapJob::SplitFirst {
+                    range: *range,
+                    from: *from,
+                });
+                CoreWork::Step
+            }
+            SnapAnswer::Ready {
+                range, from, at, ..
+            } => {
                 self.snaps.push(SnapJob::Finish {
                     range: *range,
                     from: *from,
@@ -7840,6 +7874,7 @@ mod tests {
                         range: R2,
                         from: ServerId(2),
                         at: snapshot,
+                        open: Vec::new(),
                     }));
                     // This request must stay queued until the install releases the core.
                     local.push(Local::Request {

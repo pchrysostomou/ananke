@@ -150,6 +150,16 @@ pub enum SnapJob {
         // D-098
         held: Decision,
     },
+    /// The `raft` task's other answer to a stream that completed: the replica holds the entry of a
+    /// split that the stream names, and applies it first. The range is not held, the assembly goes,
+    /// and the sender starts over.
+    // D-NNN
+    SplitFirst {
+        /// The range that was to be installed.
+        range: RangeId,
+        /// The sender whose stream completed.
+        from: ServerId,
+    },
     /// A take of `range` completed: its versions are swept, and only its own
     /// (D-075).
     Taken {
@@ -225,6 +235,9 @@ pub enum SnapAnswer {
         from: ServerId,
         /// The snapshot.
         at: Identity,
+        /// The index and the term of each entry that the stream named as an open split's.
+        // D-NNN
+        open: Vec<(Index, Term)>,
     },
     /// The install switched: the range's replica is replaced by the one it built.
     Switched {
@@ -1462,6 +1475,7 @@ impl<E: Environment> Task<E> {
                 self.finish(range, from, *repair, held).await;
                 self.installed_since(began);
             }
+            SnapJob::SplitFirst { range, from } => self.split_first(range, from).await,
             SnapJob::Taken { range, version } => self.sweep(range, version).await,
             SnapJob::Host { range, spans } => self.plan.host(range, spans),
         }
@@ -2150,8 +2164,10 @@ impl<E: Environment> Task<E> {
                     self.install_placeholder(range, asker, *install).await;
                     return self.installed_since(began);
                 }
-                self.receiving.entry((range, from)).or_default().pending =
-                    Some((install, asker.sender));
+                let inbound = self.receiving.entry((range, from)).or_default();
+                inbound.pending = Some((install, asker.sender));
+                let open = inbound.open.iter().map(|split| (split.index, split.term));
+                let open = open.collect();
                 // The `raft` task holds the range and builds the repair from its core;
                 // the switch waits for it. Nothing here may write to this range's store
                 // until that hold is taken (D-066).
@@ -2160,6 +2176,7 @@ impl<E: Environment> Task<E> {
                         range,
                         from,
                         at,
+                        open,
                     }));
             }
         }
@@ -3186,6 +3203,25 @@ impl<E: Environment> Task<E> {
                 range,
                 decided,
             }));
+    }
+
+    /// Lets the assembly of `range` from `from` go, complete as it is: the replica here applies a
+    /// split of its own log first ([`SnapJob::SplitFirst`]). The assembly begins again in the slot
+    /// that it has, so its last chunk, sent again, is not answered as installed.
+    // D-NNN
+    async fn split_first(&mut self, range: RangeId, from: ServerId) {
+        self.plan.not_begun(range, from);
+        let inbound = self.receiving.remove(&(range, from));
+        let Some((install, sender)) = inbound.and_then(|inbound| inbound.pending) else {
+            return;
+        };
+        let Some(term) = lock(&self.stores).get(&range).map(|store| store.term()) else {
+            return;
+        };
+        let asker = Asker { id: from, sender };
+        let echoed = install.at.echoed();
+        self.start_over(range, asker, StartOver::SplitFirst, term, echoed)
+            .await;
     }
 
     /// Lets a held range go without a switch: the hold taken at `decided`.
