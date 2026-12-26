@@ -47797,6 +47797,9 @@ last of them, under the same bound. No commit waits for any of this.
   The leader took such a server for one that is gone, and would have fed it the same snapshot again.
 - A stream that was given up holds nothing back, nor does the next one to the same server until something has come from it. A server
   that is gone would otherwise hold the log at its bound for ever, since the leader begins a new stream at once.
+- A stream that fails because the leader has no usable checkpoint asks for a new one at once, also while another stream goes on. The
+  log is still not dropped past the snapshot of that other stream. With `SharedSnapshotDir` a take empties the directory that a stream
+  at the same index reads. The stream fails and asks for one more take, and on seed 680 a leader takes several times in a row by this.
 
 **Not chosen.** Way 1 of the issue, to keep taking snapshots and only keep the entries: it writes checkpoints that nobody uses.
 Way 3, to count a learner's rounds and give up: it names the problem and does not repair it.
@@ -47841,6 +47844,8 @@ whether the other one was still behind or was not elected, and takes writes agai
 - A second request for the same server does not lengthen the time. One for another server begins a hand-over of its own.
 - A split that is refused for this takes no range id.
 - The trace has two new events, `RaftHandOver` when it begins and `RaftHandOverEnded` when the leader was not replaced.
+- What a node says of its replicas (D-246) follows this. A leader whose time ended before `TimeoutNow` left says no longer that it
+  hands over. The run that lays these answers beside the trace reads the two events, and asks its leader several times now.
 
 **Figures.** 1,000 seeds of each of five sweeps ([run](https://github.com/pchrysostomou/ananke/actions/runs/51938457784)):
 
