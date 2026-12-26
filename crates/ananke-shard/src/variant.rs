@@ -27,9 +27,8 @@
 //! thousand seeds. [`NodeVariant::SweepReadsTheRecordFirst`] is another (D-217).
 //! [`NodeVariant::UnheldLocalDropped`] has a deterministic check too,
 //! and `sim/split.rs`'s late copy and directed clients catch it on every seed (D-195).
-//! D-180's two, [`NodeVariant::PlaceholderRefusalDropped`] and
-//! [`NodeVariant::UnanswerableStreamTakesASlot`], have one each as well, and
-//! `sim/ranges/placeholder.rs`'s directed runs catch both on every seed.
+//! D-180's [`NodeVariant::PlaceholderRefusalDropped`] has one as well, and
+//! `sim/ranges/placeholder.rs`'s directed runs catch it on every seed.
 //! The `snapshot` task's own are [`NodeVariant::SNAPSHOT`], each a way
 //! to get a snapshot keyed by range and follower wrong; they are caught the same way,
 //! by deterministic checks in [`mod@crate::snapshot`].
@@ -143,9 +142,9 @@ pub enum NodeVariant {
     /// A freed receive slot reserved for the waiter at the head of the queue, instead
     /// of granted to a waiter when its next chunk arrives. The reservation is held for
     /// a (range, sender) that may never send again — its leader changed while it
-    /// waited, which is the case §11 raft 14 exists for — and nothing here has a clock
-    /// to reclaim it, so the node's slots fill with reservations for departed senders
-    /// and it re-seeds nothing more (SHARD.md §12; Q14).
+    /// waited, which is the case §11 raft 14 exists for. No stream has such a slot, so
+    /// none stands still in it (D-238), and the node's slots fill with reservations for
+    /// departed senders and it re-seeds nothing more (SHARD.md §12; Q14).
     SlotReservedForWaiter,
     /// Every core of the node seeded from the node's own stream, `env.rng()`, rather
     /// than from `n{id}/r{range}/protocol` (D-057, `Environment::range_rng`). The
@@ -550,16 +549,6 @@ pub enum NodeVariant {
     /// every seed, by `sim/ranges/placeholder.rs`'s five-node cut and its lost voter.
     // D-180
     PlaceholderRefusalDropped,
-    /// A stream whose sender this node holds no route to takes a slot under the receive
-    /// cap, as it did before D-180. No answer to it ever leaves, so its sender starts it
-    /// again and again and it never ends here, and the slot is held for as long as that
-    /// sender leads. Under D-180 every placeholder without a route draws such a stream, so
-    /// two of them starve the routable streams to a node with a cap of two. Caught by a
-    /// deterministic check in this crate
-    /// (`streams_without_a_route_leave_both_receive_slots_to_one_with`) and, on every seed,
-    /// by `sim/ranges/placeholder.rs`'s three streams.
-    // D-180
-    UnanswerableStreamTakesASlot,
     /// The clean-up of a range's old snapshot versions as it was before D-217. It reads the
     /// range's snapshot record first and lists the directories after, and it empties every
     /// version that the record, a stream and an overlap refusal's wait do not name.
@@ -626,6 +615,12 @@ pub enum NodeVariant {
     /// run is the run of the node before D-226.
     // D-226: a stream is known by its take as well.
     StreamOfNoTake,
+    /// A receive slot stays with its stream however long that has got no further: the node
+    /// before D-238. A leader that is gone keeps its slot, if its range's next leader asks for
+    /// none, and so does a stream whose range has left the node. A node whose slots are all
+    /// taken so gets no snapshot of any other range until it starts anew.
+    // D-238: a slot whose stream stands still goes to one that asks.
+    StuckSlotIsKept,
 }
 
 impl NodeVariant {
@@ -689,11 +684,11 @@ impl NodeVariant {
         NodeVariant::SilentWhileInstalling,
         NodeVariant::UnheldLocalDropped,
         NodeVariant::PlaceholderRefusalDropped,
-        NodeVariant::UnanswerableStreamTakesASlot,
         NodeVariant::SweepReadsTheRecordFirst,
         NodeVariant::UnfinishedReseedOpened,
         NodeVariant::JobsRunInsideTheSwitch,
         NodeVariant::StreamOfNoTake,
+        NodeVariant::StuckSlotIsKept,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -934,15 +929,17 @@ impl NodeVariant {
             NodeVariant::UnheldLocalDropped => 1 << 56,
             // D-180: a placeholder's rejection dropped where it has no route.
             NodeVariant::PlaceholderRefusalDropped => 1 << 57,
-            // D-180: a slot taken by a stream the node has no route to answer.
-            NodeVariant::UnanswerableStreamTakesASlot => 1 << 58,
+            // D-238: a slot stays with a stream that stands still. The bit was
+            // `UnanswerableStreamTakesASlot`'s, whose rule went with D-230: every stream can be
+            // answered now.
+            NodeVariant::StuckSlotIsKept => 1 << 58,
             // D-212: a re-seed that ends with no marker and is opened without one.
             NodeVariant::UnfinishedReseedOpened => 1 << 59,
             // D-217: a clean-up of old versions that reads the record before the listing.
             NodeVariant::SweepReadsTheRecordFirst => 1 << 60,
             // D-220: the jobs of a range run inside its install's switch.
             NodeVariant::JobsRunInsideTheSwitch => 1 << 61,
-            // D-226: a stream is known by its take as well. One bit is left.
+            // D-226: a stream is known by its take as well. Bit 49 is left.
             NodeVariant::StreamOfNoTake => 1 << 62,
         }
     }
@@ -1009,11 +1006,11 @@ impl NodeVariant {
             NodeVariant::SilentWhileInstalling => "SilentWhileInstalling",
             NodeVariant::UnheldLocalDropped => "UnheldLocalDropped",
             NodeVariant::PlaceholderRefusalDropped => "PlaceholderRefusalDropped",
-            NodeVariant::UnanswerableStreamTakesASlot => "UnanswerableStreamTakesASlot",
             NodeVariant::SweepReadsTheRecordFirst => "SweepReadsTheRecordFirst",
             NodeVariant::UnfinishedReseedOpened => "UnfinishedReseedOpened",
             NodeVariant::JobsRunInsideTheSwitch => "JobsRunInsideTheSwitch",
             NodeVariant::StreamOfNoTake => "StreamOfNoTake",
+            NodeVariant::StuckSlotIsKept => "StuckSlotIsKept",
         }
     }
 }
@@ -1139,6 +1136,7 @@ mod tests {
         // D-212
         // D-220
         // D-226
+        // D-230: D-180's second one went with its rule.
         assert_eq!(NodeVariant::BUGS.len(), 63);
         for variant in NodeVariant::SNAPSHOT
             .iter()
