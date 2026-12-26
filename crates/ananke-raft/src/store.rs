@@ -30,9 +30,9 @@
 //! | `0 / g / 2 / config` | `index: u64 \| configuration` |
 //! | `0 / g / 3 / snapshot` | the last snapshot's index, term, configuration, checkpoint directory |
 //!
-//! Purposes 4 and up are unassigned, so a later session table (#21, Q11) or a
-//! range descriptor takes one inside the group's interval and moves no key
-//! (PROPOSED D-060). User data is tenant 2 ([`crate::apply::USER_TENANT`]);
+//! Purposes 4 and 5 are the range layer's: the range's descriptor (D-096) and its open splits
+//! (D-NNN). Purposes 6 and up are unassigned, so a later session table (#21, Q11) takes one
+//! inside the group's interval and moves no key (PROPOSED D-060). User data is tenant 2 ([`crate::apply::USER_TENANT`]);
 //! tenant 1 is the system tenant, which nothing in Stage A writes.
 //!
 //! Which layout a directory holds is recorded in a file beside the store marker,

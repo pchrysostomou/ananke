@@ -85,6 +85,7 @@ use crate::node::{
     NodeConfig as TaskConfig, apply,
 };
 use crate::once::{self, Places};
+use crate::open_splits::{self, OpenSplit};
 use crate::outbox::Outbox;
 use crate::promise::Promise;
 use crate::range::RangeId;
@@ -3263,6 +3264,7 @@ impl<E: Environment> ServerApplier<E> {
         &self,
         range: RangeId,
         index: Index,
+        term: Term,
         key: &Bytes,
         right: u64,
         store: &Arc<RaftStore<E>>,
@@ -3400,8 +3402,29 @@ impl<E: Environment> ServerApplier<E> {
             && !self
                 .node_variants
                 .contains(NodeVariant::SplitLeavesQuarantineBehind);
+        // The split is open here until this node knows that R has committed an entry of its own.
+        // It knows that already where it has left R, and where it holds R past the split's entry
+        // or a range that R has split into since.
+        // D-NNN
+        let past = |right: &Arc<RaftStore<E>>| right.applied() > index;
+        let is_open = !right_was_left
+            && !(right_is_here && lock(&self.stores).get(&right_id).is_none_or(past));
+        let names = !self
+            .range_variants
+            .contains(RangeVariant::OpenSplitsUnnamed);
+        let open = (names && is_open).then(|| {
+            let split = OpenSplit {
+                right: right_id,
+                index,
+                term,
+            };
+            self.switching.open.with(range, split)
+        });
         let mut batch = WriteBatch::new();
         batch.put(prefix.descriptor_key(), left.encode());
+        if let Some(open) = &open {
+            open_splits::record_into(&prefix, open, &mut batch);
+        }
         if right_is_here {
             // P's half alone. The state and the keys of what is here are its own (D-214).
             store.apply(index, batch).await?;
@@ -3451,6 +3474,9 @@ impl<E: Environment> ServerApplier<E> {
             {
                 return Ok(None);
             }
+        }
+        if let Some(open) = open {
+            self.switching.open.set(range, open);
         }
         self.env.trace(TraceEvent::RangeSplit {
             range: range.get(),
@@ -4100,7 +4126,8 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         }
                     }
                 } else if let Some((key, right)) = split {
-                    match self.split(range, entry.index, &key, right, &store).await {
+                    let Entry { index, term, .. } = *entry;
+                    match self.split(range, index, term, &key, right, &store).await {
                         Ok(Some((effect, outcome))) => {
                             meta_effect = Some(effect);
                             outcome
@@ -4303,6 +4330,18 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         index: entry.index,
                     }
                 });
+                // An entry of the range's own past the split that made it: a majority of its
+                // voters have it, so the split is not open here any more.
+                // D-NNN
+                let closed =
+                    open_splits::close(&self.switching, &self.stores, range, entry.index).await;
+                if let Err(error) = closed {
+                    self.env.trace(TraceEvent::RaftServerFailed {
+                        server: self.id.0,
+                        reason: error.to_string(),
+                    });
+                    return;
+                }
             }
         })
     }
@@ -5390,6 +5429,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // named at bootstrap, before its install — has no entry.
     // D-097
     let descriptors: Arc<Mutex<BTreeMap<RangeId, RangeDescriptor>>> = Arc::default();
+    // The splits that the ranges here have on record as open (SHARD.md §5).
+    // D-NNN
+    let mut open: Vec<(RangeId, Vec<OpenSplit>)> = Vec::new();
     // The initialised replicas this start restated, for `RangesRestated` (§8).
     let mut restated: Vec<u64> = Vec::new();
     for (range, store, recovered) in opened {
@@ -5402,6 +5444,14 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             .await?
         {
             lock(&descriptors).insert(id_of, RangeDescriptor::decode(bytes)?);
+        }
+        if !range_variants.contains(RangeVariant::OpenSplitsUnnamed)
+            && let Some(bytes) = store
+                .engine()
+                .get(&open_splits::record_key(store.prefix()))
+                .await?
+        {
+            open.push((id_of, open_splits::decode(bytes)?));
         }
         // Q13, D-057: each core seeded from `n{id}/r{range}/protocol`, so two ranges
         // on one node draw different election timeouts — and so that range r's
@@ -5539,6 +5589,16 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
     for (range, promise) in promises {
         switching.promised(range, promise);
+    }
+    // What closed a split was written without a sync, so a record can say more than the node
+    // knows: its replica of the right half has the entry, or it has left the right half.
+    // D-NNN
+    for (range, mut splits) in open {
+        splits.retain(|split| {
+            let past = |right: &Arc<RaftStore<E>>| right.applied() > split.index;
+            marks.of(split.right).is_none() && !lock(&stores).get(&split.right).is_some_and(past)
+        });
+        switching.open.set(range, splits);
     }
     let votes = (!range_variants.contains(RangeVariant::PlaceholderNeverVotes))
         .then(|| votes::Votes::new(&env, anchor.clone(), marks.clone(), unread, &raft));
@@ -6429,7 +6489,14 @@ pub(crate) async fn split_tried<E: Environment>(
         return Ok(false);
     }
     let applied = applier
-        .split(parent, index, &Bytes::from_static(key), right.get(), store)
+        .split(
+            parent,
+            index,
+            1,
+            &Bytes::from_static(key),
+            right.get(),
+            store,
+        )
         .await?;
     Ok(matches!(applied, Some((ApplyEffect::Took, _))))
 }
@@ -6773,6 +6840,7 @@ mod tests {
                     .split(
                         parent.range,
                         9,
+                        1,
                         &Bytes::from_static(b"k5"),
                         right.get(),
                         &store,
@@ -9984,7 +10052,7 @@ mod tests {
                     configured: Arc::new(configured),
                 };
                 let answered = applier
-                    .split(p, 9, &Bytes::from_static(b"k5"), r.get(), &store)
+                    .split(p, 9, 1, &Bytes::from_static(b"k5"), r.get(), &store)
                     .await
                     .expect("the split's apply");
                 let held = |range: RangeId| {
@@ -10346,7 +10414,7 @@ mod tests {
                     configured: Arc::new(replays.then_some((p, parent)).into_iter().collect()),
                 };
                 let answered = applier
-                    .split(p, 9, &Bytes::from_static(b"k5"), r.get(), &store)
+                    .split(p, 9, 1, &Bytes::from_static(b"k5"), r.get(), &store)
                     .await
                     .expect("the split's apply");
                 let engine = store.engine();

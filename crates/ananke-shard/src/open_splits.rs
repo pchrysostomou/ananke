@@ -20,11 +20,13 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use ananke_raft::store::{KeyPrefix, PURPOSE_OPEN_SPLITS};
+use ananke_env::Environment;
+use ananke_raft::store::{KeyPrefix, PURPOSE_OPEN_SPLITS, RaftStore};
 use ananke_raft::{Index, Term};
 use ananke_storage::WriteBatch;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+use crate::install::SwitchOrSplit;
 use crate::range::RangeId;
 use crate::server::lock;
 
@@ -150,6 +152,45 @@ impl OpenSplits {
                 })
         })
     }
+}
+
+/// Closes the split that made `right` where this node has it open: the node knows now that `right`
+/// has committed the entry `committed`, which is past the split's own.
+///
+/// The write is not synced. A record that a crash brings back says that the split is open, and the
+/// start closes it again by what the node holds of `right`. The parent is held for the write, for an
+/// install of it writes the record too, and a deletion of it takes the record away. The caller can
+/// hold `right`, so nobody is waited for here: where another holds the parent the split stays open,
+/// until the next entry of `right` comes this way or the node starts again.
+///
+/// # Errors
+///
+/// The engine's, from the write.
+pub(crate) async fn close<E: Environment>(
+    switching: &Arc<SwitchOrSplit>,
+    stores: &Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>,
+    right: RangeId,
+    committed: Index,
+) -> io::Result<()> {
+    let Some((parent, _)) = switching.open.closes(right, committed) else {
+        return Ok(());
+    };
+    let Some(_hold) = switching.try_enter(parent) else {
+        return Ok(());
+    };
+    // Asked again under the hold: an install of the parent can have replaced the list, and a
+    // deletion can have ended it, before the hold was free.
+    let Some((_, stay)) = switching.open.closes(right, committed) else {
+        return Ok(());
+    };
+    let Some(store) = lock(stores).get(&parent).cloned() else {
+        return Ok(());
+    };
+    let mut batch = WriteBatch::new();
+    record_into(store.prefix(), &stay, &mut batch);
+    store.engine().write(batch, false).await?;
+    switching.open.set(parent, stay);
+    Ok(())
 }
 
 #[cfg(test)]

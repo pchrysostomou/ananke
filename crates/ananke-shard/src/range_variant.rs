@@ -489,6 +489,13 @@ pub enum RangeVariant {
     /// count, for the runs that were found on it.
     // D-254: a replica that stands in the way of a new one is asked about at once.
     ReplicaInTheWayWaits,
+    /// A node keeps no record of a split whose right half has committed nothing yet, and nobody
+    /// names one, as before D-NNN. A snapshot of the parent from after the split, or the word to
+    /// delete the parent's replica, then takes the split's entry from a node that has not applied
+    /// it, and the right half can end on one node alone. An instrument outside §10's count, for the
+    /// runs that were found on it.
+    // D-NNN: a split is named until its right half has committed an entry of its own.
+    OpenSplitsUnnamed,
 }
 
 impl RangeVariant {
@@ -538,6 +545,7 @@ impl RangeVariant {
         RangeVariant::ReplicaForgetsPromise,
         RangeVariant::VoteRequestNotKept,
         RangeVariant::ReplicaInTheWayWaits,
+        RangeVariant::OpenSplitsUnnamed,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -624,6 +632,8 @@ impl RangeVariant {
             RangeVariant::PlaceholderVoteNotDurable => 1 << 41,
             RangeVariant::ReplicaForgetsPromise => 1 << 42,
             RangeVariant::VoteRequestNotKept => 1 << 43,
+            // D-NNN
+            RangeVariant::OpenSplitsUnnamed => 1 << 44,
             // D-254
             RangeVariant::ReplicaInTheWayWaits => 1 << 46,
         }
@@ -678,7 +688,8 @@ impl RangeVariant {
             | RangeVariant::PlaceholderVoteNotDurable
             | RangeVariant::ReplicaForgetsPromise
             | RangeVariant::VoteRequestNotKept
-            | RangeVariant::ReplicaInTheWayWaits => false,
+            | RangeVariant::ReplicaInTheWayWaits
+            | RangeVariant::OpenSplitsUnnamed => false,
         }
     }
 
@@ -730,6 +741,7 @@ impl RangeVariant {
             RangeVariant::ReplicaForgetsPromise => "ReplicaForgetsPromise",
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
             RangeVariant::ReplicaInTheWayWaits => "ReplicaInTheWayWaits",
+            RangeVariant::OpenSplitsUnnamed => "OpenSplitsUnnamed",
         }
     }
 }
@@ -933,6 +945,7 @@ mod tests {
                 "ReplicaForgetsPromise",
                 "VoteRequestNotKept",
                 "ReplicaInTheWayWaits",
+                "OpenSplitsUnnamed",
             ],
             "the range layer's instruments outside §10's count"
         );

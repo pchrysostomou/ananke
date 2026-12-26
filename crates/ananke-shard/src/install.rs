@@ -76,6 +76,7 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
+use crate::open_splits::{self, OpenSplit, OpenSplits};
 use crate::promise::Promise;
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
@@ -849,6 +850,9 @@ fn switched_spans(
 #[derive(Debug, Default)]
 pub struct SwitchOrSplit {
     state: std::sync::Mutex<Holds>,
+    /// The open splits of every range here. Whoever writes a range's record holds the range.
+    // D-NNN
+    pub(crate) open: OpenSplits,
 }
 
 /// The ranges a [`SwitchOrSplit`] holds, and of those the switched ones the host lets go of
@@ -1576,6 +1580,11 @@ impl<E: Environment> Task<E> {
             let _ = self.empty(&dir).await;
         }
         self.sweep_versions(range, &BTreeSet::new()).await;
+        // The range's record went with its keys. And what the range came out of has that split
+        // open no more: an entry of the range's own put this node out of it.
+        // D-NNN
+        self.switching.open.set(range, Vec::new());
+        open_splits::close(&self.switching, &self.stores, range, Index::MAX).await?;
         Ok(true)
     }
 
