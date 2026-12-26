@@ -194,3 +194,23 @@ fn a_node_that_keeps_both_ranges_has_two_owners() {
     both.extend(starts_with(1, &[WIDE, (3, b"k", b"z", 2)]));
     is_named("at a start", &both, "overlaps its replica of range 2");
 }
+
+/// Before the batch the node marks range 3 as left for good. A crash right behind the mark leaves
+/// it with both ranges, and it applies the merge again. One behind the batch leaves it with the
+/// mark and without range 3.
+#[test]
+fn a_mark_of_the_right_range_is_written_before_the_merge() {
+    let for_good = [(3, u64::MAX)];
+    let mut marked = split_everywhere();
+    marked.extend(starts_with(1, &[(2, b"a", b"k", 2), (3, b"k", b"z", 2)]));
+    marked.pop();
+    marked.push(restated_leaving(1, &[2, 3], &for_good));
+    marked.extend(merges(1));
+    passes("behind the mark", &marked);
+
+    let mut taken = split_everywhere();
+    taken.extend(starts_with(1, &[WIDE]));
+    taken.pop();
+    taken.push(restated_leaving(1, &[2], &for_good));
+    passes("behind the batch", &taken);
+}
