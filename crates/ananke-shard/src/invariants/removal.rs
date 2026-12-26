@@ -8,8 +8,11 @@
 //! from its `RaftChangeAccepted` to the leader's next `RaftConfig` or `RaftTerm` of the range.
 //! A `RaftConfig` puts in force the joint entry the change became, or the configuration that
 //! ends it, and speaks for itself from there. A `RaftTerm` is a role taken or left, which
-//! clears a change in flight and states no configuration. Nothing else ends a change: a leader
-//! that comes to give one up must trace that it did. A replica's creation and its removal begin
+//! clears a change in flight and states no configuration. A leader that gives a change up
+//! traces that it did (`RaftChangeGivenUp`, D-245), and that ends it too, if it is the change
+//! that the leader has open: to give up another one is a violation. From there only the
+//! configuration in force is asked. A joint entry that the leader still brings in for the
+//! change is check 13's to name. Nothing else ends a change. A replica's creation and its removal begin
 //! its records afresh, and until its first `RaftConfig` the creation's voters are its
 //! configuration: a split's right half traces no other.
 //!
@@ -127,6 +130,21 @@ impl RemovalEvidence {
                 if let Some(node) = node {
                     let names = self.names.entry((node, *range)).or_default();
                     names.open.extend(voters);
+                }
+            }
+            // D-245: a change whose new server is silent is given up.
+            TraceEvent::RaftChangeGivenUp { range, voters, .. } => {
+                if let Some(node) = node {
+                    let names = self.names.entry((node, *range)).or_default();
+                    let open = std::mem::take(&mut names.open);
+                    if !voters.iter().all(|voter| open.contains(voter)) {
+                        self.violation.get_or_insert_with(|| {
+                            format!(
+                                "removal proof: node {node} gave up a change of range {range} to \
+                                 {voters:?} that it had not open"
+                            )
+                        });
+                    }
                 }
             }
             TraceEvent::RangeCreated {
