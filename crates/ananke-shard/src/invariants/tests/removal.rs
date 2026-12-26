@@ -174,6 +174,45 @@ fn a_leader_answers_no_node_its_open_change_names() {
     answering("its own joint entry follows", &entered, IN_FORCE);
 }
 
+/// A leader that gives its change up holds nothing of it from there. Its configuration in force
+/// is asked as before, and it can give up no change but the one that it has open.
+// D-NNN: a change whose new server is silent is given up.
+#[test]
+fn a_change_that_the_leader_gives_up_is_closed_and_no_other_one_is() {
+    let given_up = |voters: &[u64]| {
+        record(
+            1,
+            TraceEvent::RaftChangeGivenUp {
+                range: 6,
+                voters: voters.to_vec(),
+                silent: 4,
+                term: 5,
+            },
+        )
+    };
+    let without = || configured(1, 6, &[1, 2, 3], &[]);
+    let adds_it = || accepted(1, 6, &[1, 2, 4]);
+    let ended = [without(), adds_it(), given_up(&[1, 2, 4])];
+    answering("it gave the change up", &ended, NOTHING);
+    let again = [without(), adds_it(), given_up(&[1, 2, 4]), adds_it()];
+    answering("it accepted the same one again", &again, IN_FLIGHT);
+    let named = [
+        configured(1, 6, &[1, 2, 4], &[]),
+        accepted(1, 6, &[1, 2, 5]),
+        given_up(&[1, 2, 5]),
+    ];
+    answering("its configuration names node 4", &named, IN_FORCE);
+
+    for records in [
+        vec![without(), given_up(&[1, 2, 4])],
+        vec![without(), adds_it(), given_up(&[1, 2, 5])],
+        vec![without(), adds_it(), without(), given_up(&[1, 2, 4])],
+    ] {
+        let said = check_14(&records).expect_err("no such change is open");
+        assert!(said.contains("that it had not open"), "{said}");
+    }
+}
+
 /// A role taken or left clears a leader's change in flight, and no `RaftConfig` follows: the
 /// leader that stepped down and was elected again holds nothing that names node 4.
 #[test]
