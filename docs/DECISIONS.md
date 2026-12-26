@@ -46969,7 +46969,10 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
   one acknowledges more than the second one's leader has. `last - progress.matched` in `crates/ananke-raft/src/core.rs`
   went below zero, and the run ended in a panic before check 18 could read it. Such a follower is not behind, so the
   difference stops at zero now. No correct node gives an id twice, and none goes through this. The seed is caught by
-  check 18 like the others (RUN129), and `an_answer_that_says_more_than_the_log_holds_stops_no_leader` holds the core.
+  check 18 like the others ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962088176); its page is red
+  for a third case that never ran, since its patch did not apply), and
+  `an_answer_that_says_more_than_the_log_holds_stops_no_leader` holds the core: with the difference as it was it is red
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962187785)).
 
 **Check 22.** A leader may take a change of voters only after it has applied the first entry of its own term. The first lines of
 `Raft::on_change` alone decide that. By reading, none of Stage D's twelve broken servers changes them, what the leader
