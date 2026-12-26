@@ -48573,12 +48573,14 @@ install behind it in the `snapshot` task, and `m` for R's core. The node would s
 **Decided**
 
 1. *The `raft` task gets the core first.* Where it hands L's committed entries over, it looks for a `Merge`. What stands
-   before `m` goes on. `m` and all later jobs of L are *parked*, in their order. R's core is asked for through R's own
-   queue of inputs, as a collection asks for it, so the question waits behind a persist, an install and a removal of R,
-   and nothing else waits. When it is stepped, the core is held and L's jobs go on, `m` first. Nobody waits for a core
-   with a hold in hand (`server/parked.rs`).
-2. *Every way out ends the parking:* the node has no R; R's core goes to a collection that came first; L's core goes; an
-   install of L reaches `m` or passes it.
+   before `m` goes to the `apply` task at once, and a marker behind it (`ApplyWork::AsksForRight`). `m` and all later
+   jobs of L are *parked*, in their order. When the `apply` task comes to the marker, all of L before `m` has applied,
+   and it asks for R's core. So a split of L that stands before `m` has made R by then, and the core stands still for `m`
+   alone. The question goes through R's own queue of inputs, as a collection asks, so it waits behind a persist, an
+   install and a removal of R, and nothing else waits. When it is stepped, the core is held and L's jobs go on, `m`
+   first. Nobody waits for a core with a hold in hand (`server/parked.rs`).
+2. *Every way out ends the parking,* whether the marker is still queued or the question is out: the node has no R; R's
+   core goes to a collection that came first; L's core goes; an install of L reaches `m` or passes it.
 3. *A hold of a core has its reason* (`HeldFor`: an install, a removal, a merge), and ends for that reason alone. One
    flag served an install and a removal before.
 4. *Two holds of ranges are taken from left to right.* A split does so already; `SwitchOrSplit::left_first` asserts it.
@@ -48590,21 +48592,32 @@ install behind it in the `snapshot` task, and `m` for R's core. The node would s
    in hand. What the `snapshot` task alone keeps (streams, staging directories, versions) it lets go in `Task::forget`,
    and then says the word that ends the hold of the core. A collection does this in place, as before, and a merge pushes
    `SnapJob::TakenIn` and does not wait for it. The mark, the batch and its record's cause are the caller's.
-8. *A range that has ended for good leaves no staging directory.* Its mark stands at *never* (`collection::NEVER`). It
-   has no next stream, and only the next stream from the same server empties what an earlier one staged. So
-   `Task::forget` empties every such directory in which something may lie, and so does `SweepRetired` at a start, for a
-   crash between the batch and the job. That job is pushed before the tasks are spawned, so it is over before a chunk
-   can come. Every other range keeps the rule of today: done for every range with a mark, this moved 213 of 17,400 runs
+8. *A range that has ended for good comes back in no form, and its staging directories are emptied.* Its mark stands at
+   *never* (`collection::NEVER`). Its leader can still send a stream from a node where `m` has not applied; this node
+   drops it, for its mark says never. `ServerHost::unheld`, the one place that makes a placeholder, asks the mark first:
+   the range gets none, and no answer. A chunk that found a placeholder all the same is refused without a file. So no
+   next stream comes, and only that would empty what an earlier one staged. `Task::forget` therefore empties every such
+   directory in which something may lie, and so does `SweepRetired` at a start, for a crash between the batch and the
+   job. A start pushes that job before it spawns the task that takes it. The `net` task runs before that and may have
+   queued a chunk. It can be staged only for a placeholder, and nothing of a range that has ended is installed. Every
+   other range keeps the rule of today: done for every range with a mark, this moved 213 of 17,400 runs
    ([run](https://github.com/pchrysostomou/ananke/actions/runs/51977060372)).
 9. *The entry applies, but for its body.* `Merge` applies as nothing where its attempt has ended, and as an abort where
    a check fails that all replicas of L make alike. The abort names the R of L's own state. Where all checks pass the
-   node stops with an error that says so, until the body is written. Either way there is one `RaftServerFailed`, and no
-   `RaftApply` of `m`: the `raft` task traces it where R's core is held, and the `apply` task where the node has no R.
+   node stops with an error that says so, until the body is written. There is one `RaftServerFailed` then, and no
+   `RaftApply` of `m`. Where R's core is held, the `raft` task traces the error and ends with it. Where the node has no R
+   the trace says why and nothing ends: L stands still at `m − 1`. The body puts a wait there.
+10. *What stands behind a `Merge` that failed does not apply.* Each such entry would only say again that the one before
+   it is missing. The `apply` task keeps the index of the failed `m` of each range (`failed_merges`) and takes no entry
+   and no merge of L until an install of L has it. A take, a compaction record and a collection of L still run: they
+   apply nothing, and somebody waits for each of the three. A dropped collection would hold L's core for ever.
 
 **Not chosen**
 
 - The `apply` task asks for the core and waits: the standstill above.
 - A new record for the merge's hold: the checks read the two of a removal, and they mean the same.
+- The question at once, when `m` is parked: the node may have no R yet, where a split of L before `m` makes it, and R's
+  clients would wait for all that L still has to apply.
 - The word for the core at the end of the `apply` job: the `raft` task could then make a placeholder of the range while
   its streams are still here.
 
@@ -48617,24 +48630,33 @@ install behind it in the `snapshot` task, and `m` for R's core. The node would s
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51977017476)), without an end where R is gone, and with an
   `apply` task that waits, which stands still only where R writes (both in
   [one run](https://github.com/pchrysostomou/ananke/actions/runs/51979345324)). The ways out alone:
-  `a_merge_waits_for_the_core_on_its_right_and_every_way_out_ends_the_waiting`.
+  `a_merge_waits_for_the_core_on_its_right_and_every_way_out_ends_the_waiting`, each with the marker queued and with the
+  question out. When the core is asked for: `a_split_right_before_a_merge_makes_the_range_whose_core_is_held` and
+  `two_merges_of_one_batch_have_the_core_one_after_the_other`.
 - 3: `a_hold_ends_for_its_own_reason_alone`. 4: `the_second_hold_is_of_a_range_to_the_right_of_the_first`.
 - 6: `an_install_whose_range_changed_before_its_switch_is_given_up`, red without either half
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51975457891)).
 - 7: `a_range_that_a_merge_took_in_is_let_go_whole_before_the_word_for_its_core`, which also sends a chunk of R between
-  the two halves: it stages nothing and gets no answer. Red where the word comes first and where the directories stay
+  the two halves: it stages nothing and gets no answer. No table has R then, its applied index included, and after the
+  word no chunk of R falls due and none that comes is staged. Red where the word comes first and where the directories stay
   (the same run).
-- 8: `a_start_empties_the_checkpoint_that_a_cut_collection_left`, with a collection's mark and with one at never. Red
-  where the directories stay (the same run), and where the sweep takes every range for one that has ended
+- 8: `a_range_that_has_ended_for_good_gets_no_placeholder`, the end of the test of 7, and
+  `a_start_empties_the_checkpoint_that_a_cut_collection_left`, with a collection's mark and with one at never. Red where
+  the directories stay (the same run), and where the sweep takes every range for one that has ended
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51981416649)).
 - 9: `a_merge_that_fails_a_check_ends_its_attempt_as_an_abort_does`,
   `a_merge_that_passes_every_check_is_an_error_and_writes_nothing`, `a_merge_that_would_take_r_in_stops_the_node`. Red
   where the word says no error and where the abort names the R of the entry (the same run as for 7).
+- 10: the last of these, with two entries behind `m`, on a node with R and on one without; and
+  `a_range_that_stands_still_at_a_merge_goes_on_past_a_snapshot_that_has_it`.
 
 **Costs.** An L without a merge pays one look at the first byte of each command that is handed over
 (`Command::encodes_merge`). Only a `Merge` is decoded there. The 17,400 runs of 87 families, 200 seeds each, are record
 for record those of the tree before this ([before](https://github.com/pchrysostomou/ananke/actions/runs/51975971847),
 [after](https://github.com/pchrysostomou/ananke/actions/runs/51979367154)).
+ R's
+core is held while `m` applies, and for an install of L that has L then. The node sets no bound. The timer check does:
+three election windows from the hold's turn, ten timeouts in all (D-247).
 
 **What changed beside it.** `ranges_held_for_install` counts installs alone; it counted removals too. Only tests of
 node.rs read it, for installs. `StepWhileInstalling` and `InstallHoldsEveryRange` touch installs alone. No sweep catches
@@ -48644,12 +48666,18 @@ the two: tests of node.rs do, without a simulation, and they stand unchanged.
 
 - No simulated cluster has a `Merge` in a log, since a server refuses it from a client until the entry has its body. So
   the orders run in the crate, where the test is L's leader.
-- L's core goes while L is parked only under `GcBeforeRemovalCommitted`: a collection takes no core that has a committed
-  entry unapplied, and a parked `Merge` is one. The host's test alone has this way out.
+- L's core goes while L is parked only under `GcBeforeRemovalCommitted`, for a collection takes no core that has a
+  committed entry unapplied, or after an install of L below `m`, which sets the core's commit index back. The host's test
+  alone has this way out.
+- Where L is collected so and comes back below `m`, a question from before can find the same `m` parked anew. R's core is
+  then held early and let go as usual. This is read and not run.
+- The records do not say which hold they are of. So a merge's hold that is too long passes the timer check, up to the ten
+  timeouts, if an install of a third range ends in it.
 - Nothing calls `leave_the_tables` from the `apply` task yet, nor pushes `TakenIn`. The body will, and gives that task the
   node's placeholders.
-- An install into a placeholder can make R between the answer "no R here" and `m`'s apply. L then waits for a snapshot,
-  which is safe. The body has to say so.
+- R can be made between the answer "no R here" and `m`'s apply by an install into a placeholder. So `held: false` says
+  that no core is held, and not that the node has no R. The body takes nothing in then, whatever the tables say of R,
+  and L waits for a snapshot.
 
 ---
 
