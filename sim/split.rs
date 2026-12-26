@@ -312,6 +312,7 @@ pub fn server_config_with(
         refill_at: REFILL_AT,
         node,
         range_variants,
+        rebalance: None,
     }
 }
 

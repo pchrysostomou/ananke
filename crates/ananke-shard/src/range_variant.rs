@@ -18,7 +18,7 @@
 //! classified as well as given a bit:
 //!
 //! - **One of §10's twenty-eight**, the variants SHARD.md tables, each breaking one
-//!   rule with a reference, built by the stage §12 assigns it. Twenty are built:
+//!   rule with a reference, built by the stage §12 assigns it. Twenty-one are built:
 //!   [`RangeVariant::TrustStaleDescriptor`], [`RangeVariant::ApplyIgnoresSpan`] and
 //!   [`RangeVariant::ClientIgnoresMismatch`] (routing, D-097),
 //!   [`RangeVariant::ReadCheckAtReceiptOnly`] (routing, D-131),
@@ -29,6 +29,7 @@
 //!   [`RangeVariant::SnapshotOverlapsReplica`] (the overlap rule, D-110),
 //!   [`RangeVariant::RemoveBeforeCaughtUp`] (moves, D-168),
 //!   [`RangeVariant::MoveNeverRetried`] (the same, D-234),
+//!   [`RangeVariant::RebalancerIgnoresLeaders`] (the rebalancer, D-256),
 //!   [`RangeVariant::JointBeforeCaughtUp`] (a move's learner, D-169),
 //!   [`RangeVariant::CollectionAnswersNamedAsker`] (collection, D-166),
 //!   [`RangeVariant::RemovalNotDurable`] (the same, D-167),
@@ -458,6 +459,12 @@ pub enum RangeVariant {
     /// copy of a write that this node has proposed is refused after a split (#327).
     // D-249
     SpanBeforeRecord,
+    /// The rebalancer evens out replicas and leaves the leaders where splits, elections and
+    /// moves put them (SHARD.md §10): the policy with
+    /// [`Settings::leaders`](crate::rebalance::Settings::leaders) off. It breaks SPEC §4's
+    /// balance of the leader count, and the balance check of §8 catches it.
+    // D-256
+    RebalancerIgnoresLeaders,
     /// A node drops an answer that it has no route for, as before D-230, but for a placeholder's
     /// rejection (D-180). So a voter that has not heard of a new one grants it a vote that never
     /// arrives, and with range 0 silent nobody is elected (issue #320). It drops the chunks of a
@@ -531,6 +538,7 @@ impl RangeVariant {
         RangeVariant::PlaceholderVoteNotDurable,
         RangeVariant::ReplicaForgetsPromise,
         RangeVariant::VoteRequestNotKept,
+        RangeVariant::RebalancerIgnoresLeaders,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -609,6 +617,8 @@ impl RangeVariant {
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 23,
             // D-234
             RangeVariant::MoveNeverRetried => 1 << 36,
+            // D-256
+            RangeVariant::RebalancerIgnoresLeaders => 1 << 37,
             // D-249
             RangeVariant::ClientTakesAnyRefusal => 1 << 38,
             RangeVariant::SpanBeforeRecord => 1 << 39,
@@ -645,7 +655,8 @@ impl RangeVariant {
             | RangeVariant::GcBeforeRemovalCommitted
             | RangeVariant::SplitNotAtomicWithDescriptor
             | RangeVariant::SplitCreatesRightOnNonVoter
-            | RangeVariant::MoveNeverRetried => true,
+            | RangeVariant::MoveNeverRetried
+            | RangeVariant::RebalancerIgnoresLeaders => true,
             RangeVariant::AnyFreshNodeBootstraps
             | RangeVariant::IncarnationPerRangeStream
             | RangeVariant::RefillNotResent
@@ -714,6 +725,7 @@ impl RangeVariant {
             RangeVariant::MoveNeverRetried => "MoveNeverRetried",
             RangeVariant::ClientTakesAnyRefusal => "ClientTakesAnyRefusal",
             RangeVariant::SpanBeforeRecord => "SpanBeforeRecord",
+            RangeVariant::RebalancerIgnoresLeaders => "RebalancerIgnoresLeaders",
             RangeVariant::UnroutedAnswerDropped => "UnroutedAnswerDropped",
             RangeVariant::PlaceholderNeverVotes => "PlaceholderNeverVotes",
             RangeVariant::PlaceholderVoteNotDurable => "PlaceholderVoteNotDurable",
@@ -857,9 +869,10 @@ mod tests {
         // leader's answer to a collector, D-211's three, for what that answer rests on
         // and for how the node comes back, D-167's one for the deletion itself, D-181's one
         // for a split's batch, D-228's one for a split on a learner, D-229's one for a
-        // deletion on an entry that has not committed, and D-234's one for a move that came to
-        // nothing, all of them §10's; and the two instruments
-        // PROPOSED D-108 moved here from the node's set, D-113's one for D-092's refill,
+        // deletion on an entry that has not committed, D-234's one for a move that came to
+        // nothing, and D-256's one for a rebalancer without leaders, all of them §10's; and
+        // the two instruments PROPOSED D-108 moved here from the node's set, D-113's one for D-092's
+        // refill,
         // PROPOSED D-137's one for its retry, PROPOSED D-140's one for check 19, PROPOSED
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
@@ -867,7 +880,7 @@ mod tests {
         // task and its commands as they were, D-223's three for a voter's address,
         // D-230's one for an answer without a route, and D-251's four for a placeholder's
         // vote, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 43);
+        assert_eq!(RangeVariant::BUGS.len(), 44);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -880,7 +893,7 @@ mod tests {
             .filter(|variant| variant.in_section_10())
             .count();
         assert!(counted <= SECTION_10.len());
-        assert_eq!(counted, 20, "§10's twenty built so far");
+        assert_eq!(counted, 21, "§10's twenty-one built so far");
         // The instruments outside the count, by name: the two the node's set held
         // until D-108, each a rule of the range layer's broken (§2's bootstrap writer,
         // a replica's incarnation at its creation), D-113's (D-092's refill), D-137's

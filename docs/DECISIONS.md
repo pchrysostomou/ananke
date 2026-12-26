@@ -48709,4 +48709,129 @@ No other older entry changes.
 
 ---
 
-_Next entry: D-256. Add one before implementing anything not covered above._
+## D-256 — The node that leads range 0 has the leaders spread out evenly over the nodes (SHARD.md §7, Q29, Q42; Stage E, R4; decided under the owner's delegation)
+
+**Question.** D-241 has a policy that says which leader goes where, and D-246 a question that each node answers from
+memory. Nothing uses them: a leader stays where a split, an election or an operator put it. Which node runs the
+policy, what does it ask before it acts, and what does it do when a hand-over comes to nothing or a node does not
+answer?
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). A server has a new
+setting, `rebalance`. With it the node runs a task, the rebalancer, which works while the node's replica of range 0
+leads. That lead is its *office*. Without the setting nothing is started, asked or traced. No program of the tree sets
+it yet, only the simulation.
+
+**A round** begins every 500 ms by the node's clock. The task reads the register of nodes from its own replica of
+range 0 and the ranges from its own replica of range 1, both as they are applied there and perhaps old. It asks every
+registered node which replicas it holds, and waits until all have answered, but never longer than the shortest
+election timeout (100 ms in the simulation). From this it makes the policy's view, and asks one leader at most to hand
+over. The request names the generation of meta's record, but no server compares it for a hand-over: the leader looks
+only whether it leads and whether the chosen node votes.
+
+**What it never does.** It writes nothing, and reads nothing through a Raft log. It moves no replica: it gives the
+policy no slot for a move. It hands over neither range 0 nor range 1 (Q9), nor a range that is merging or frozen
+(D-208).
+
+| Point | Why |
+|---|---|
+| The task runs on every node that has the setting, and works where range 0 leads | Any bootstrap node can come to lead it |
+| The host writes the term of the office into a cell at every tick. The task reads it before each question, after the answers, and before the request to a leader | A node that has lost range 0 asks for nothing more once it knows. The cell is one tick old at most while the node's loop keeps its ticks, as in these runs. A loop that waits for its disk writes nothing for as long, and the task goes on in the old office |
+| What the task remembers ends with the office | The next one hears from the nodes themselves where a hand-over is under way |
+| `wait`: the first round begins 500 ms after the node's start | A cluster that starts elects its leaders one after the other. A rebalancer that acts meanwhile moves leaders that are still settling, and moves them twice |
+| A node that has not answered in time is *silent* for this round. No leader goes to it and none is taken from it | It can be down, or wait for its snapshots, and what it leads is not known. An answer with no value (D-246) counts as silence |
+| The policy still empties a silent node that is to go. This waits for the moves, since a drain is made of them | An operator takes a dead node out in this way (Q8) |
+| A hand-over counts as under way for two of the shortest election timeouts after it was asked for, or after the task first saw the leader's word of it | The word stays on until the leader's term ends, and nothing tells the leader that nobody took over (D-246) |
+| Its range is then left alone for five rounds. After that the word of that term counts for nothing | A round asks for one hand-over, and the policy takes the lowest range first. One that never works would take every round |
+| The answer to the request is not waited for, a refusal neither | The next round's answers say who leads, and the limit ends the rest |
+| Two events: `RebalancerOffice` as the task learns that its office began or ended, `LeaderTransferDecided` before each request | The checks count and time what was decided, not only what came of it |
+
+**Two at once.** A node that has lost range 0 and does not know it runs a second rebalancer for a while. That costs
+attempts and never safety: a node that does not lead the range refuses the request, and the one that does looks again
+before it hands over (Q29).
+
+**A hand-over that comes to nothing costs more than the attempt.** A leader that has sent `TimeoutNow` has no lease
+for the rest of its term (D-215), so every read of the range needs a round of messages until the range has a new term.
+The task asks for the same range again only if its turn comes while the nodes are still uneven. With 1 % of the
+messages lost, 3 of 20 runs of Calm ended with such a leader, and with 5 % 4 of 20 (51977586471).
+
+**The simulated cluster** (`sim/balance.rs`). Three nodes have 58 user ranges and the two system ranges, each with a
+replica on every node, so the sixty leaders are twenty for each node, and the balance check allows 19 to 21. Rounds
+begin every 100 ms. The driver has all user ranges handed over to one node while the rebalancers wait. Then nobody but
+them hands anything over. Six shapes say what else happens. On 1,000 seeds of each (51965745125) a range had a new
+leader for the last time so long after the driver's last act, in milliseconds:
+
+| Shape | What happens | Median | Longest |
+|---|---|---|---|
+| Calm | nothing | 3 878 | 3 996 |
+| Crash | range 0's leader crashes after ten hand-overs and starts again two seconds later | 2 363 | 2 469 |
+| Cut | it is cut off instead, and does not know at first that another node leads range 0 | 1 836 | 3 306 |
+| HandedOver | it hands range 0 over while its rebalancer waits for an answer | 2 763 | 2 788 |
+| Silent | a node is away for five seconds from the start on: crashed on the even seeds, cut off on the odd | 2 157 | 2 488 |
+| Heir | the node that is to lead a range crashes just as the range's leader is asked | 2 361 | 2 488 |
+
+In Calm that is the pace of the rounds: 38 or 39 hand-overs for 38 to 40 leaders above the share, one in 100 ms, and
+none came to nothing. **The bound is 6 s**, half as long again as the longest. In Heir the range is decided on again
+after 721 to 945 ms, and **the bound is 1.4 s**, again about half more. Five to seven other ranges come in between,
+and at least five are asserted. That number has no margin, because it is the rule's own: each of the five rounds
+counts only once the leader has answered, and always finds another range.
+
+The longest of Cut is seed 834. After the heal node 1 stood still for longer than an election timeout and lost the
+quorum of ten of its ranges at once, so half of the work was done again. No second rebalancer had a part in it. Why
+the node stood still was not looked for.
+
+**What each run asserts:** every check of the range layer and of Raft; the balance check of D-242, in a window that
+opens one bound after the last fault and has to be there; no hand-over from then on; each hand-over in the office that
+it names, or one tick after it; no system range; nothing to or from a node that is away. Where no node goes away,
+there are no more hand-overs than leaders above the share and those that came to nothing. Where one does, its leaders
+are elected elsewhere, and what was above the share at first says nothing.
+
+**Five nodes** (`sim/balance/five.rs`, 20 seeds, 51965285487). Nodes 4 and 5 are registered later, and four user
+ranges take all five nodes for voters. Each of the two then leads one range on every seed, after three or four
+hand-overs, the last within 0.35 s. The balance check cannot hold so few: six leaders on five nodes are 1.2 each, and
+no whole number is within 10 % of that. The run asserts what the policy calls rest, a difference of one at most.
+
+**The breaks**, 20 seeds of each shape (51964782156):
+
+| Break | What names it |
+|---|---|
+| The office is not looked at once the round has begun | HandedOver, 20 of 20: a decision in an office that has ended |
+| No limit for a hand-over | Heir, 20 of 20: the range never comes again |
+| The range is not left alone after the limit | Heir, 19 of 20: three others in between, not five |
+| A silent node is a place to go to | Silent, Heir, Crash and Cut, 20 of 20 each: a node that is away is named |
+| Ranges 0 and 1 are handed over too | the same four, 20 of 20 each, and Calm on 7 |
+| `RebalancerIgnoresLeaders` (§10), a test of the tree | the balance check, 20 of 20: a node with too few or too many leaders |
+
+All five turn the same tests red with the bounds and the run on five nodes in the tree (51969358898).
+
+**The night.** Each shape takes a tenth of a tier's seeds, and at the gate all twenty, as the other directed runs do. So
+the night has the thousand on which the bounds were measured. Each of the eight tests ran alone on a thousand seeds
+beside the reference test, on two machines (51969403339), and they cost 3.5 to 543.5 CPU seconds of a night.
+
+**As found is the base.** With nobody configured, 15 600 runs of 78 families, 200 seeds each, have the base's trace
+record for record (51967025226, 51967915103). A seed of Calm has 94 132 records and took 0.40 s (51964114142).
+
+**Open.**
+
+- The moves (R5), the way off for quarantined replicas (R6) and the drain (R7) come on this task. They need what D-245
+  repaired for #317: a change of voters whose new server is silent is given up. Until then the leaders of a node that
+  is to go stay on it.
+- The policy counts leaders and not their load: a range with many writes weighs as much as an idle one. No client
+  writes in these runs, so what a hand-over costs a write is not measured here.
+- No run has a merge beside the task. The policy leaves a merging or frozen range alone, by its unit tests and the
+  leader's word.
+- The runs have 60 ranges on three nodes and a tick of 10 ms. §4's thousand ranges on ten nodes come with the moves.
+- A leader whose hand-over came to nothing has no lease until its range has a new term. Nothing gives it back sooner,
+  and the task does not look for it.
+- What the task remembers of a hand-over ends with the leader's term. A range whose new leader loses it again at once
+  is asked for again in every round, as the lowest one. That is one change of leader in a round at most, but nothing
+  ends it.
+- No run had two rebalancers that both decided. Twenty runs with a slow disk under the old office did not come to it
+  (51977586471).
+
+**SHARD.md.** §7 has the round, the two times and what silence means; §8 the two events; Q29 what the task remembers;
+§10 says what `sim/balance.rs` has so far.
+
+---
+
+_Next entry: D-257. Add one before implementing anything not covered above._
