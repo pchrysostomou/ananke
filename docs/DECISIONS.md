@@ -48322,11 +48322,13 @@ seconds at 10,000 seeds, by D-206's recipe on three machines
   given. On its seed 129, which draws (d), range 2 splits twice, at entries 61 and 139 of its log, and both right halves
   get the id 19 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51960508466)). Then a follower of the first
   one acknowledges more than the second one's leader has. `last - progress.matched` in `crates/ananke-raft/src/core.rs`
-  went below zero, and the run ended in a panic before check 18 could read it. Such a follower is not behind, so the
-  difference stops at zero now. No correct node gives an id twice, and none goes through this. The seed is caught by
+  went below zero, and the run ended in a panic before check 18 could read it. Here the difference was first made to
+  stop at zero. D-251 goes further, and the server has its rule alone: the leader leaves such an answer out, so the
+  difference cannot go below zero, and the line in the core is as it was. What follows was measured with the
+  difference that stops at zero. No correct node gives an id twice, and none goes through this. The seed is caught by
   check 18 like the others ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962088176); its page is red
   for a third case that never ran, since its patch did not apply), and
-  `an_answer_that_says_more_than_the_log_holds_stops_no_leader` holds the core: with the difference as it was it is red
+  `an_answer_that_says_more_than_the_log_holds_stops_no_leader` holds the core: with neither of the two it is red
   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962187785)). A follower that acknowledges all that it
   has, and not only what it was sent, comes to that line too. With one, the old line panics on six seeds of the first
   1,000 of the membership sweep. The new one lets the run go on, and the check on a commit's majority names eleven,

@@ -482,11 +482,11 @@ fn a_lagging_follower_blocks_compaction_until_it_is_designated() {
     assert_eq!(leader.snapshot(), (5, 2));
 }
 
-/// A follower that acknowledges more than the leader's log holds stops no leader. No correct
-/// cluster has one. Two groups that go by one range id bring it about, as `IdBlockResumed` makes
-/// them, and so does a follower that acknowledges more than it was sent. The checks name both
-/// faults, and they can only if the run goes on.
-// D-253
+/// A follower that acknowledges more than the leader's log holds stops no leader, and its answer
+/// commits nothing. No correct cluster has one. Two groups that go by one range id bring it about,
+/// as `IdBlockResumed` makes them, and so does a follower that acknowledges more than it was sent.
+/// The checks name both faults, and they can only if the run goes on.
+// D-251, D-253
 #[test]
 fn an_answer_that_says_more_than_the_log_holds_stops_no_leader() {
     let config = RaftConfig::default();
@@ -513,7 +513,7 @@ fn an_answer_that_says_more_than_the_log_holds_stops_no_leader() {
         message: answer,
         now: 0,
     });
-    assert_eq!(leader.commit(), last + 1, "no more than the log has");
+    assert_eq!(leader.commit(), last, "nothing commits by it");
     let _ = leader.step(Input::Tick);
     assert_eq!(leader.role(), Role::Leader);
 }

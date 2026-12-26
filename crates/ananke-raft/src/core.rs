@@ -1647,8 +1647,9 @@ impl Raft {
 
     /// Whether this server leads and was asked to hand over in this term (RAFT.md §1): it waits
     /// for the voter that is to lead to have the whole log, or `TimeoutNow` has left. It is off
-    /// once this server leads no more. A hand-over that came to nothing leaves it on for the
-    /// rest of the term, since nothing tells the leader so.
+    /// once this server leads no more, and where the time of a hand-over ended before `TimeoutNow`
+    /// left (D-250). One that came to nothing after that leaves it on for the rest of the term,
+    /// since nothing tells the leader so.
     // D-246
     #[must_use]
     pub fn handing_over(&self) -> bool {
@@ -2372,11 +2373,8 @@ impl Raft {
                 let mut designated = false;
                 for progress in self.progress.values_mut() {
                     progress.quiet_ticks += 1;
-                    // D-253: a follower that says it has more than this log holds is not behind. No
-                    // correct one says so. Two groups under one range id do (check 18), and so does
-                    // one that acknowledges more than it was sent (a commit without a majority).
                     if !progress.needs_snapshot
-                        && last.saturating_sub(progress.matched) > threshold
+                        && last - progress.matched > threshold
                         && progress.quiet_ticks >= quiet
                     {
                         progress.needs_snapshot = true;
