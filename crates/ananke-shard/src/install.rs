@@ -5924,8 +5924,8 @@ pub(crate) mod tests {
             );
 
             task.chunk(R2, asker(FOLLOWER), chunk(TAKE + 1)).await;
-            assert_eq!(answered(&env, &follower).await, None, "a chunk in between");
-            assert_eq!(staged(env.clone()).await, 1, "it staged nothing");
+            assert_eq!(staged(env.clone()).await, 1, "a chunk in between");
+            assert_eq!(answered(&env, &follower).await, None, "and no answer");
             assert!(local.remove_first(|_| true).is_none(), "and no word yet");
 
             let heard = Queue::new();
@@ -5960,13 +5960,9 @@ pub(crate) mod tests {
                     lock(&task.placeholders).insert(R2);
                 }
                 task.chunk(R2, asker(FOLLOWER), chunk(TAKE + 2)).await;
-                assert_eq!(
-                    answered(&env, &follower).await,
-                    None,
-                    "a chunk after the word"
-                );
-                assert_eq!(staged(env.clone()).await, 0, "it staged nothing");
-                assert!(task.receiving.is_empty(), "and began no stream");
+                assert_eq!(staged(env.clone()).await, 0, "a chunk after the word");
+                assert!(task.receiving.is_empty(), "it began no stream");
+                assert_eq!(answered(&env, &follower).await, None, "and no answer");
             }
         });
     }
