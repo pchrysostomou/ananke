@@ -8,7 +8,7 @@
 //! **A vote is a sync of that log too.** The other two replicas of P apply the split first, and one
 //! of them may ask node 4 for its vote in R before node 4 has R. Node 4 holds a placeholder of R
 //! then, which writes its vote before it answers (D-NNN). It says so in `RangePromised` at the
-//! instant of that sync, and [`of_the_apply`] tells the two apart by it. Without that the crash
+//! instant of that sync, and `of_the_apply` tells the two apart by it. Without that the crash
 //! came before the apply on 32 of seeds 0 to 199, and node 4 came back with P unsplit.
 //!
 //! **Three clients.** The first writes a key of each half before the split. Once node 4 is back it
@@ -617,7 +617,7 @@ fn run_client(
 }
 
 /// Crashes node 4 at the first sync of its log after its commit of the split that the operator
-/// asks P's leader for, a vote's sync apart ([`of_the_apply`]), and starts it again. The number of
+/// asks P's leader for, a vote's sync apart (`of_the_apply`), and starts it again. The number of
 /// the operator's request.
 fn crash_at_the_sync(cluster: &mut Cluster, seed: u64) -> u64 {
     let Fault::CrashSplitting { first, down } = Fault::drawn(seed);

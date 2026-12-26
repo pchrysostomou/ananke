@@ -8119,8 +8119,7 @@ pub(crate) mod tests {
                     switching.promise(R9).term
                 ));
                 assert!(!switching.holds(R9), "the maker lets R9 go");
-                let steps = lock(&steps).clone();
-                steps
+                lock(&steps).clone()
             });
             assert_eq!(
                 steps,
