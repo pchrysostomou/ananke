@@ -11609,13 +11609,21 @@ fn caught_first(system: &str, run: &HeldMove, check: u8, caught: &str) -> Result
     }
 }
 
+/// What `fold` says of the run, where it names one.
+// D-NNN
+fn said_by(records: &[TraceRecord], fold: Fold) -> Option<String> {
+    invariants::folded_for_moves(records).verdict_of(fold).err()
+}
+
 /// The node that a move put X on restarts, and its start states X (`sim/move.rs`). The correct
 /// node passes every check. Under `RestartDropsRightHalves` the start leaves X out, and check
-/// 23's fourth clause says so on every seed. It is the only check that does: node 4 is a
-/// voter of no split's parent, so the right half's clause asks nothing of it, and what follows
-/// is a replica put there again. The range layer's folds are compared one by one too, on
+/// 23's fourth clause says so on every seed. The right half's clause asks nothing of node 4,
+/// which is a voter of no split's parent. What follows is a replica put there again. Before it comes
+/// a placeholder, which says what it has promised for X beside the replica that the node still
+/// holds, so check 20 names the node too. The range layer's folds are compared one by one, on
 /// [`range_folds_compared`]'s seeds.
 // D-216
+// D-NNN: check 20's fifth clause.
 #[test]
 fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
     let seeds = seeds();
@@ -11623,6 +11631,10 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
     let left_out = format!(
         "return after removal: node 4 had a replica of range {FIRST_RANGE} at generation 2, and \
          its start neither holds it nor says that the node left the range then or since"
+    );
+    let beside_it = format!(
+        " for range {FIRST_RANGE}, and it holds a replica of the range (SHARD.md §5, §8, check 20; \
+         Q22)"
     );
     // D-237: how long the nodes hold a core for an install.
     let holds = std::sync::Mutex::new(Vec::new());
@@ -11663,13 +11675,18 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
         let drops = RangeVariants::of(&[RangeVariant::RestartDropsRightHalves]);
         let run = r#move::restart_receiver(seed, drops);
         let system = "RestartDropsRightHalves";
-        folds(
-            &run,
-            system,
-            &[(Fold::ReturnAfterRemoval, left_out.as_str())],
-        )?;
+        let beside = match said_by(&run.records, Fold::PlaceholderGrants) {
+            Some(words) if words.ends_with(&beside_it) => words,
+            other => return Err(format!("seed {seed}: {system}: check 20 said {other:?}")),
+        };
+        let named = [
+            (Fold::PlaceholderGrants, beside.as_str()),
+            (Fold::ReturnAfterRemoval, left_out.as_str()),
+        ];
+        folds(&run, system, &named)?;
+        // A run's one verdict asks check 20 before check 23.
         let (stated, said) = (run.stated()?, run.check());
-        if !stated.is_empty() || said != Err(format!("seed {seed}: {left_out}")) {
+        if !stated.is_empty() || said != Err(format!("seed {seed}: {beside}")) {
             return Err(format!(
                 "seed {seed}: {system}: node 4's start stated {stated:?}, and the run's checks \
                  said {said:?}"
@@ -11691,7 +11708,7 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
     }
     println!(
         "move, the receiver's restart: {seeds} seeds, RestartDropsRightHalves caught by check \
-         23's fourth clause alone on every one; the correct node: {judged}"
+         23's fourth clause and by check 20's fifth on every one; the correct node: {judged}"
     );
     let holds = holds.into_inner().unwrap();
     println!(
