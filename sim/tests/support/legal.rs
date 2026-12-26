@@ -245,13 +245,23 @@ impl Run {
         );
     }
 
+    /// The run that `node` is in once the ranges have leaders, as its last start named it.
+    fn run_of(&self, node: u64) -> u64 {
+        let run = if node == 3 && self.starts > 0 {
+            self.starts + 2
+        } else {
+            1
+        };
+        run * 10 + node
+    }
+
     /// `leader` commits the split of `range` at `index` in `term`, and all three apply it.
     fn split(&mut self, range: u64, term: u64, leader: u64, index: u64) {
         let right = right_of(range);
         for node in NODES {
             let leased = TraceEvent::RangeIdsLeased {
                 node: leader,
-                run: 10 + leader,
+                run: self.run_of(leader),
                 first: right,
                 last: right + BLOCK - 1,
                 index: range,
