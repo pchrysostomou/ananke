@@ -2116,4 +2116,78 @@ mod tests {
             assert!(!fills || record.node != Some(NodeId::new(3)), "{record:?}");
         }
     }
+
+    /// Walk 62 213 with any checkpoint let in, on which a ten-thousand-seed night ended in a panic.
+    /// A leader counts how far its log is past its last snapshot, and here a leader's log ends
+    /// before that snapshot. Since D-254 the count stops at zero, so the walk goes on and is judged.
+    ///
+    /// The fault is the node's, and check 23 names it: node 2 makes a replica from a checkpoint
+    /// from before its removal. Leader completeness is lost with it, at index 50. Leader 6 of term
+    /// 15 has a snapshot through 74 by then. A later leader cuts 6's log at 50, and 6 leads term 24
+    /// with a log through 65.
+    // D-254
+    #[test]
+    fn a_leader_whose_log_ends_before_its_last_snapshot_ends_no_walk() {
+        const WALK: u64 = 62_213;
+        let any_checkpoint = Rules {
+            generation: false,
+            ..Rules::CORRECT
+        };
+        // The walk ended in a panic inside this call.
+        let whole = walk(WALK, any_checkpoint);
+        let lost = "leader completeness: index 50 of group 2 (term 8) was committed in term 8 but \
+                    server 5, leader of term 19, does not hold it";
+        assert_eq!(whole.broken.as_deref(), Some(lost));
+        let back = "return after removal: node 2 made a replica of range 2 at generation 2 \
+                    (cause: snapshot), and it had left the range at generation 3";
+        assert_eq!(whole.returned_wrongly.as_deref(), Some(back));
+
+        let trace = played(WALK, any_checkpoint, false).trace;
+        let taken = next(&trace, "snapshot through 74", 0, |node, event| {
+            matches!(
+                event,
+                TraceEvent::RaftSnapshot {
+                    last_index: 74,
+                    taken: true,
+                    ..
+                } if node == 6
+            )
+        });
+        let cut = next(
+            &trace,
+            "cut at 50",
+            taken,
+            |node, event| matches!(event, TraceEvent::RaftTruncate { from_index: 50, .. } if node == 6),
+        );
+        let leads = next(
+            &trace,
+            "leader 6 after the cut",
+            cut,
+            |node, event| matches!(event, TraceEvent::RaftLeader { .. } if node == 6),
+        );
+        assert!(
+            matches!(
+                trace[leads].event,
+                TraceEvent::RaftLeader {
+                    term: 24,
+                    last_index: 65,
+                    ..
+                }
+            ),
+            "leader 6 begins with another log: {:?}",
+            trace[leads]
+        );
+        // The snapshot through 74 is still its last one, in the same life of the same replica.
+        let another = trace[taken + 1..leads].iter().find(|record| {
+            record.node == Some(NodeId::new(6))
+                && matches!(
+                    record.event,
+                    TraceEvent::RaftSnapshot { .. }
+                        | TraceEvent::RaftRecovered { .. }
+                        | TraceEvent::RangeCreated { .. }
+                        | TraceEvent::RangeRemoved { .. }
+                )
+        });
+        assert!(another.is_none(), "{another:?}");
+    }
 }
