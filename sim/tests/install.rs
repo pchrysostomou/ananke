@@ -112,8 +112,7 @@ fn the_correct_node_installs_on_every_seed() {
     let judged = std::sync::Mutex::new(Judged::default());
     let results = sweep(SEEDS, |seed| {
         let report = correct(seed);
-        let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&report.records);
         report.check()
     });
     println!("install: {}", judged.into_inner().unwrap());
@@ -275,8 +274,7 @@ fn a_joiner_reseeded_gets_its_replicas_back_quarantined_and_grants_nothing() {
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = install::run_joiner_reseed(seed);
-        let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&report.records);
         (judge(seed, &report), report.answered_after_refusal())
     });
     println!(

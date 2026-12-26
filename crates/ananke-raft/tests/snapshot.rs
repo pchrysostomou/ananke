@@ -31,8 +31,8 @@ use ananke_raft::store::{
     mark_store_lost, marker_path, refuse_lost_store,
 };
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
-use ananke_storage::sst::{SstReader, SstWriter};
-use ananke_storage::{Engine, EngineConfig, ikey, manifest};
+use ananke_storage::manifest;
+use ananke_storage::{Engine, EngineConfig};
 use bytes::Bytes;
 
 fn s(n: u64) -> ServerId {
@@ -551,7 +551,6 @@ fn a_quarantined_server_grants_nothing_campaigns_never_and_promises_nothing() {
             entries: vec![entry(2, 6, "x")],
             commit: 5,
             sent: 987_654,
-            settled: false,
         },
         now: 0,
     });
@@ -591,7 +590,6 @@ fn an_append_reaching_below_the_prefix_is_answered_for_its_suffix() {
             entries: vec![entry(1, 5, "e5"), entry(1, 6, "e6")],
             commit: 6,
             sent: 0,
-            settled: false,
         },
         now: 0,
     });
@@ -623,7 +621,6 @@ fn an_append_reaching_below_the_prefix_is_answered_for_its_suffix() {
             entries: vec![entry(1, 9, "e9"), entry(1, 10, "e10"), entry(1, 11, "e11")],
             commit: 11,
             sent: 0,
-            settled: false,
         },
         now: 0,
     });
@@ -678,7 +675,6 @@ fn an_append_must_agree_with_the_last_included_term() {
                 entries,
                 commit: 10,
                 sent: 123,
-                settled: false,
             },
             now: 0,
         });
@@ -762,7 +758,6 @@ async fn build_leader(env: &SimEnv) -> (Arc<RaftStore<SimEnv>>, PathBuf) {
             append: entries,
             config: Some((6, grown)),
             compact_to: None,
-            settled: false,
         })
         .await
         .unwrap();
@@ -795,7 +790,6 @@ async fn stream(
             term,
             last_index,
             last_term,
-            take,
             file,
             offset,
             total,
@@ -811,7 +805,6 @@ async fn stream(
                 term,
                 last_index,
                 last_term,
-                take,
                 file.clone(),
                 offset,
                 total,
@@ -835,7 +828,6 @@ async fn stream(
                             term,
                             last_index,
                             last_term,
-                            take,
                             file,
                             offset,
                             total,
@@ -902,7 +894,6 @@ fn an_install_carries_the_receivers_identity_and_is_adopted_at_open() {
                 tail: vec![entry(1, 6, "tail6"), entry(1, 7, "tail7")],
                 quarantined: true,
                 incarnation: 9,
-                settled: true,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             assert!(adopt_staged(&env, Path::new("/follower")).await.unwrap());
@@ -935,10 +926,6 @@ fn an_install_carries_the_receivers_identity_and_is_adopted_at_open() {
             );
             assert!(record.dir.is_empty(), "an installed snapshot has no dir");
             assert!(recovered.quarantined, "the quarantine survives the switch");
-            assert!(
-                recovered.settled,
-                "and so does the word that its loss is settled (D-212)"
-            );
             // The open above is itself the config-key check (RAFT.md §3, D-029):
             // the leader's checkpoint carried a `<prefix> / 2 / config` naming its
             // entry 6, which this store's log does not hold — had the repair not
@@ -963,81 +950,6 @@ fn an_install_carries_the_receivers_identity_and_is_adopted_at_open() {
                     "the leader's state at the snapshot"
                 );
             }
-        })
-    });
-}
-
-/// A streamed table that is intact and is not the one its manifest lists is refused when the
-/// stream ends, before the install begins and while the old store is whole (D-233). Here it
-/// is the checkpoint's own table, written again without its last write.
-#[test]
-fn a_streamed_table_that_is_not_the_one_listed_is_refused_before_the_install() {
-    let mut sim = Sim::new(SimConfig::new(77));
-    let node = sim.add_node();
-    on_node(&mut sim, node, |env| {
-        Box::pin(async move {
-            let (_leader, dir) = build_leader(&env).await;
-            record_fresh_format(&env, "/follower").await;
-            let path = manifest::sst_path(&dir, 1);
-            let file = env.fs().open(&path, OpenOptions::new().read(true)).await;
-            let table = Arc::new(SstReader::open(file.unwrap()).await.unwrap());
-            let mut walk = table.iter();
-            let mut writer = SstWriter::new();
-            for _ in 1..table.entries() {
-                let (key, value) = walk.next().await.unwrap().expect("a write");
-                let (user, seq) = ikey::decode(&key).unwrap();
-                writer.add(&user, seq, &value);
-            }
-            assert!(writer.entries() > 0, "the table has a write left");
-            let emptied = OpenOptions::new().write(true).truncate(true);
-            let file = env.fs().open(&path, emptied).await.unwrap();
-            file.write_at(0, writer.finish()).await.unwrap();
-            file.sync().await.unwrap();
-
-            let mut assembler = Assembler::new(
-                env.clone(),
-                Path::new("/follower"),
-                Variant::Correct,
-                prefix(),
-            );
-            let mut sender = Sender::open(&env, &dir, ServerId(2), 5, 1, 4)
-                .await
-                .unwrap();
-            let refused = loop {
-                let Message::InstallSnapshot {
-                    term,
-                    last_index,
-                    last_term,
-                    take,
-                    file,
-                    offset,
-                    total,
-                    done,
-                    data,
-                } = sender.chunk(&env, 64).await.unwrap()
-                else {
-                    panic!("a chunk")
-                };
-                let from = ServerId(1);
-                let feed = assembler
-                    .on_chunk(
-                        from, term, last_index, last_term, take, file, offset, total, done, data,
-                    )
-                    .await;
-                match feed {
-                    Ok(Feed::Ack { file, offset }) => {
-                        assert!(!done, "the last chunk ends the stream");
-                        assert!(!sender.on_more(&file, offset), "nothing was lost");
-                    }
-                    Ok(_) => panic!("the table was taken for the one listed"),
-                    Err(error) => break error,
-                }
-            };
-            assert_eq!(refused.to_string(), "size differs from the manifest");
-            assert!(
-                !adopt_staged(&env, Path::new("/follower")).await.unwrap(),
-                "nothing was installed"
-            );
         })
     });
 }
@@ -1101,7 +1013,6 @@ async fn build_follower(env: &SimEnv) {
                 .collect(),
             config: None,
             compact_to: None,
-            settled: false,
         })
         .await
         .unwrap();
@@ -1178,7 +1089,6 @@ fn a_crash_inside_the_adoption_leaves_a_store_and_the_next_start_adopts() {
                     // The receiver's own, as an install into a live store carries
                     // (D-042).
                     incarnation: 1,
-                    settled: false,
                 };
                 assembler.finish(&staged, &repair).await.unwrap();
             })
@@ -1292,7 +1202,6 @@ fn a_damaged_staging_current_is_refused_and_not_swept() {
                 // The receiver's own, as an install into a live store carries
                 // (D-042).
                 incarnation: 1,
-                settled: false,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             let staging = staging_dir(Path::new("/follower"));
@@ -1402,7 +1311,6 @@ fn an_abandoned_staging_keeps_its_current_so_no_start_opens_the_old_store() {
                 // The receiver's own, as an install into a live store carries
                 // (D-042).
                 incarnation: 1,
-                settled: false,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             let staging = staging_dir(Path::new("/follower"));
@@ -1581,7 +1489,6 @@ fn an_identity_change_restarts_the_staging() {
                     4,
                     5,
                     1,
-                    0,
                     file.clone(),
                     offset,
                     total,
@@ -1599,7 +1506,6 @@ fn an_identity_change_restarts_the_staging() {
                     9,
                     5,
                     1,
-                    0,
                     file.clone(),
                     64,
                     total,
@@ -1611,7 +1517,7 @@ fn an_identity_change_restarts_the_staging() {
             assert!(matches!(fed, Feed::Restart), "resuming across identities");
             // The same new identity starting at offset 0 begins a fresh stream.
             let fed = assembler
-                .on_chunk(ServerId(1), 9, 5, 1, 0, file, 0, total, false, data)
+                .on_chunk(ServerId(1), 9, 5, 1, file, 0, total, false, data)
                 .await
                 .unwrap();
             assert!(matches!(fed, Feed::Ack { .. }));
@@ -1708,7 +1614,6 @@ async fn stream_to_end(
             term,
             last_index,
             last_term,
-            take,
             file,
             offset,
             total,
@@ -1724,7 +1629,6 @@ async fn stream_to_end(
                 term,
                 last_index,
                 last_term,
-                take,
                 file,
                 offset,
                 total,
@@ -1782,7 +1686,7 @@ fn a_stream_survives_a_newer_take_and_the_shared_directory_does_not() {
                 panic!("a chunk")
             };
             let fed = assembler
-                .on_chunk(ServerId(1), 4, 5, 1, 0, file, offset, total, false, data)
+                .on_chunk(ServerId(1), 4, 5, 1, file, offset, total, false, data)
                 .await
                 .unwrap();
             let Feed::Ack { file, offset } = fed else {
@@ -1827,7 +1731,7 @@ fn a_stream_survives_a_newer_take_and_the_shared_directory_does_not() {
                 panic!("a chunk")
             };
             let fed = assembler
-                .on_chunk(ServerId(1), 4, 5, 1, 0, file, offset, total, false, data)
+                .on_chunk(ServerId(1), 4, 5, 1, file, offset, total, false, data)
                 .await
                 .unwrap();
             let Feed::Ack { file, offset } = fed else {
@@ -2128,7 +2032,6 @@ fn an_install_clears_the_lost_mark() {
                 tail: Vec::new(),
                 quarantined: true,
                 incarnation: 9,
-                settled: false,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             let (adopted, term, vote) = open_follower(&env)
@@ -2141,12 +2044,6 @@ fn an_install_clears_the_lost_mark() {
                 .await
                 .expect("the adopted store is whole");
             open_follower(&env).await.expect("and stays whole");
-            // The repair held no word that the loss is settled, so the store has none.
-            let (_store, recovered) =
-                RaftStore::open_dir(env.clone(), engine_config("/follower"), prefix())
-                    .await
-                    .unwrap();
-            assert!(recovered.quarantined && !recovered.settled, "D-212");
         })
     });
 }

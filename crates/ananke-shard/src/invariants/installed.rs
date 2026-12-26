@@ -3,10 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{ApplyEffect, Instant, TraceEvent};
-use ananke_raft::apply::user_key_of;
+use ananke_env::{Instant, TraceEvent};
 use ananke_raft::store::KeyPrefix;
-use bytes::Bytes;
 
 use super::raft_group_of;
 
@@ -52,21 +50,6 @@ pub struct Installed {
     pub at: Instant,
 }
 
-/// What a node read in the part of its range's span that an install gave up.
-#[derive(Clone, Debug)]
-struct Left {
-    /// When the engine numbered the install's switch.
-    numbered: Instant,
-    /// When the node read the keys.
-    at: Instant,
-    /// Those that the switch left.
-    older: Vec<Bytes>,
-    /// Those written since the numbering.
-    newer: Vec<Bytes>,
-    /// The install, in the violation's words.
-    install: String,
-}
-
 /// How often check 24 had something to compare. Every take of a run is counted once, and so is
 /// every install that began, unless it is the violation.
 // D-216
@@ -84,8 +67,6 @@ pub struct InstallCounts {
     pub moved_on: usize,
     /// Installs that a crash or the run's end cut before what they hold could be told.
     pub cut: usize,
-    /// Keys in the spans that installs gave up which another range's entry had put there.
-    pub of_others: usize,
 }
 
 impl std::ops::AddAssign for InstallCounts {
@@ -96,7 +77,6 @@ impl std::ops::AddAssign for InstallCounts {
         self.untaken += other.untaken;
         self.moved_on += other.moved_on;
         self.cut += other.cut;
-        self.of_others += other.of_others;
     }
 }
 
@@ -106,15 +86,8 @@ impl std::fmt::Display for InstallCounts {
             f,
             "check 24 compared {} installs with their takes, of {} takes read back; it did not \
              compare {} installs whose take was not read back, {} whose replica had applied more \
-             and {} cut short, and {} takes were not read back in time; {} keys beside the \
-             installs were of other ranges' entries",
-            self.compared,
-            self.takes,
-            self.untaken,
-            self.moved_on,
-            self.cut,
-            self.takes_unread,
-            self.of_others
+             and {} cut short, and {} takes were not read back in time",
+            self.compared, self.takes, self.untaken, self.moved_on, self.cut, self.takes_unread
         )
     }
 }
@@ -140,40 +113,11 @@ impl std::fmt::Display for InstallCounts {
 ///   its switch on, and the replica's applied index follows some time later. An install is
 ///   under way from its `SpanInstalled` to its own state.
 /// - An install's replica is applied at the snapshot's index or later. Below it, the install
-///   is a violation. An install whose replica has applied more may differ. Until D-220 the old
-///   core's last entries could apply beside an install (D-126), and under
-///   `JobsRunInsideTheSwitch` they still do.
+///   is a violation. A replica that has applied more may hold other keys: the old core's last
+///   entries can apply beside an install (D-126).
 /// - The engine shows an entry's write before the applied index has moved. Both happen at one
 ///   instant, and the entry's `RaftApply` with them. So an install that differs is a violation
 ///   once that instant is over and its replica has applied no later entry in it.
-///
-/// **The part that an install gave up.** The switch replaces the whole span that the range had,
-/// and the snapshot's can be less. The node names each key that it reads in the rest
-/// (`RaftSnapshotLeft`), and says by the number of its write whether the switch left it. A key
-/// that the switch left is a violation, with a take in the trace or without one, whichever entry
-/// has named it since.
-///
-/// A key written since is a violation if a job of the range wrote it there while the switch was
-/// made. But another range's entry can have, and on the correct node too. A replica that its log
-/// brings back after a lost store has no descriptor at first, so its entries are held to no span
-/// (#248, window 2). It can be of the range that this one was split off, and then writes in this
-/// one's span. The trace says which ranges' entries named the key: the `RaftApply`s on that node,
-/// up to the end of the instant of the read. They do not say which of them wrote it. A read is
-/// logged too, and a compare-and-set whose compare fails is applied and writes nothing. So the
-/// key is a violation where an entry of the range itself named it later than the numbering,
-/// whoever named it since. It is one as well where no other range's entry named it since the
-/// numbering. Otherwise it is no part of the install, and is counted.
-///
-/// An entry of the range at the instant of the numbering counts as one from before it, whose
-/// write the switch deleted.
-///
-/// Two things stay unseen here. A later write that no entry of the range names, with another
-/// range's entry on the same key behind it, passes for that entry's. And the engine serves the
-/// newest write of a key alone, so what the switch left of one is hidden once another range
-/// writes it.
-///
-/// The installed span has no such exception. What an older range's entry writes over a key there
-/// makes the replica wrong.
 ///
 /// **What it does not compare** is counted ([`InstallCounts`]). An install has no take to be
 /// compared with if the node that took the snapshot crashed before it read the take back.
@@ -196,11 +140,6 @@ pub(super) struct InstalledStates {
     /// The installs that differ from their take and the violation's words for each, until the
     /// instant of their read is over.
     differing: BTreeMap<Replica, (Installed, String)>,
-    /// When each range's last entry that named a user key was applied, by the node and the key.
-    named: BTreeMap<(u64, Bytes), BTreeMap<u64, Instant>>,
-    /// What stands in the part that a replica's install gave up, until the instant of the read
-    /// is over.
-    left: BTreeMap<Replica, Left>,
     /// The installs that hold what their take held.
     compared: Vec<Installed>,
     counts: InstallCounts,
@@ -278,37 +217,7 @@ impl InstalledStates {
                 };
                 self.installed(install, held, *applied);
             }
-            TraceEvent::RaftSnapshotLeft {
-                range,
-                last_index,
-                last_term,
-                older,
-                newer,
-                ..
-            } => {
-                let left = Left {
-                    numbered: record.decided,
-                    at: record.at,
-                    older: older.clone(),
-                    newer: newer.clone(),
-                    install: format!(
-                        "installed state: node {node} installed range {range}'s snapshot at \
-                         index {last_index} of term {last_term}"
-                    ),
-                };
-                self.left.insert((node, *range), left);
-            }
-            TraceEvent::RaftApply {
-                range,
-                index,
-                key,
-                effect,
-                ..
-            } => {
-                if let (Some(key), ApplyEffect::Applied) = (key, effect) {
-                    let named = self.named.entry((node, key.clone())).or_default();
-                    named.insert(*range, record.at);
-                }
+            TraceEvent::RaftApply { range, index, .. } => {
                 let replica = (node, *range);
                 if self
                     .differing
@@ -328,7 +237,6 @@ impl InstalledStates {
                 self.taking.retain(|(of, _), _| *of != node);
                 self.installing.retain(|(of, _)| *of != node);
                 self.differing.retain(|(of, _), _| *of != node);
-                self.left.retain(|(of, _), _| *of != node);
                 let after = self.counts();
                 self.counts.takes_unread += before.takes_unread - after.takes_unread;
                 self.counts.cut += before.cut - after.cut;
@@ -339,45 +247,12 @@ impl InstalledStates {
 
     /// The installs that differ and were read before `now` are violations: no later entry
     /// was applied at the instant of the read. They were all read at one instant, since the
-    /// next one settles them. So is a key that an install left in the span that it gave up.
+    /// next one settles them.
     fn settle(&mut self, now: Instant) {
-        if self.left.values().any(|left| left.at < now) {
-            for ((node, range), left) in std::mem::take(&mut self.left) {
-                self.gave_up(node, range, &left);
-            }
-        }
         if self.differing.values().any(|(install, _)| install.at < now) {
             for (_, words) in std::mem::take(&mut self.differing).into_values() {
                 self.violation.get_or_insert(words);
             }
-        }
-    }
-
-    /// What `node` read in the part of `range`'s span that its install gave up. A key there is
-    /// another range's if it was written since the engine numbered the switch, an entry of another
-    /// range named it no earlier than that, and none of `range` named it later.
-    fn gave_up(&mut self, node: u64, range: u64, left: &Left) {
-        let of_another = |found: &&Bytes| {
-            let key = user_key_of(found).map(Bytes::copy_from_slice);
-            let Some(named) = key.and_then(|key| self.named.get(&(node, key))) else {
-                return false;
-            };
-            let own = named.get(&range).is_some_and(|at| *at > left.numbered);
-            let mut others = named.iter().filter(|(of, _)| **of != range);
-            !own && others.any(|(_, at)| *at >= left.numbered)
-        };
-        let (others, own): (Vec<_>, Vec<_>) = left.newer.iter().partition(of_another);
-        self.counts.of_others += others.len();
-        let keys: Vec<&Bytes> = left.older.iter().chain(own).collect();
-        if let Some(first) = keys.first() {
-            let first = user_key_of(first).unwrap_or(first).escape_ascii();
-            self.violation.get_or_insert(format!(
-                "{} and left {} keys in the span that it gave up, {} of them from before the \
-                 switch, the first \"{first}\"",
-                left.install,
-                keys.len(),
-                left.older.len()
-            ));
         }
     }
 

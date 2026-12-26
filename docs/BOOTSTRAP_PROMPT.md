@@ -101,176 +101,38 @@ ananke/
 
 _Update this section at the end of every session._
 
-**2026-12-24, Stage D, the promise behind a lease (D-215).** A leader that hands over
-has no lease for the rest of its term, unless it is the only voter, and the mark on a
-vote request is for the one election that the leader asked for (#361). A server that
-starts keeps the longest promise it can have made for one minimum election timeout
-(#362), and no answer in a later term lifts a promise. An append of its core's own term or
-of a later one waits for the ticks of a late loop, so they do not count against its
-promise (#367). A leader takes nothing from an answer to an append of an earlier term
-(#374). `sim/lease.rs` builds the six
-shapes that show what a system without these rules does, and the sweeps of the correct
-system ask on every seed whether promises are kept. The decision moves the sweeps'
-schedules, from a read at a leader that has handed over or from a start, and on a few
-seeds from a loop that was late. A pin that runs its seed as it was found has its
-servers as they were, with `raft_as_found`. The pins that run the system as it stands
-are repaired by the batch's one audit.
-
-**2026-12-23, Stage D, a fence behind a lost store (D-212).** A server that lost its
-store lost the votes it gave, and one of them could elect a leader that lacks a
-committed entry (#348). So a rebuilt store marks its answers. Its leader appends a
-no-op, the fence, and counts it for nothing until the others have committed that.
-Then the leader tells it so, and no later leader needs a fence for that store. It
-still never votes. A change of the voters that brings such a server in waits until it
-has been told. A re-seed marks its directory whole at its end, and a start opens a
-re-seed's directory only with that mark (#99). The commit check asks which stores hold an
-entry, and two new checks ask that a refused server votes no more and that a store is
-told once. `sim/cores.rs` runs the real cores on random schedules. Every run that
-loses a store moves. A pin found before this turns the variants on with
-`raft_as_found` and `node_as_found`. The pins that moved are repaired by the batch's
-one audit.
-
-**2026-12-23, Stage D, the server that a change leaves out, and the leader that an
-answer deposes (D-213, D-219).** A server that its latest configuration leaves out
-stands for election until it knows that the range can do without it (#349). It has to
-know two entries of its log to be committed: the one of that configuration, and one of
-the last term in its log. A server that may not stand forgets a leader that it no longer
-hears, so it no longer keeps back a vote that an election needs (#368).
-`sim/left_out.rs` asks it on random worlds of bare cores: a world has a leader exactly
-where the majority rule calls it live. It also builds the dead end of #349 on both
-clusters. The timer check and the majority rule follow the core, and the count of dead
-ends is gone, since there are none. A leader that an answer in a newer term deposes
-waits an election timeout before it stands (#353), so a lead that was handed over stays
-there. D-213 moves the runs that change a range's voters, and D-219 three in ten of the
-raft, node and sharded sweeps. `raft_as_found` gives a pin that runs its seed as it was
-found the cores of that time. The other pins that moved are repaired by the batch's one
-audit.
-
-**2026-12-23, Stage D, the node's `meta` task (D-209, D-210).** A node leaves a
-server that says nothing for one resend period, for its updates of the meta range
-and for its refill of range ids apart (#355). A late answer that names that
-server, or an outcome, keeps it for one period more. One failed attempt moves the
-target once (#260), and no voter is passed over but the one that the last resend
-asked. A refill or a meta update that has applied is proposed again when a copy of
-it comes, because the network can lose its one answer. A node's second refill no
-longer ends on the grant of its first. Both decisions move the sweeps' schedules.
-A pin found before them turns the three variants on with `ranges_as_found`, the
-one place where the batch's other parts add theirs. The pins that moved are
-repaired by the batch's one audit.
-
 **2026-12-23, Stage D, checks for runs with moves and removals (D-216, D-217).**
-Check 13 asks two questions. The strict one is the one that it had: the new voter's
-own log holds the round's target as the joint entry is traced. A scenario leaves it
-out by name if a correct run fails it. One does so far, the walks of
-`sim/returning.rs` in which a leader was made to stand still: 6 of 91,964 fail it. What a
-scenario no longer sees without it is what #386 is about. The new one asks what the
-voter's log took from its leader since the leader accepted the change. A cut under a
-later term, or the replica's removal, does not fail it, and an answer from before the
-change does not pass it. What a store took that is gone since counts until the leader
-has heard a later one, or last that there is none.
+Check 13 asks what a new voter's log took from its leader since the leader accepted
+the change. A cut under a later term, or the replica's removal, no longer fails it,
+and an answer from before the change no longer passes it. What a store took that is
+gone since counts until the leader has heard a later one, or last that there is none.
 Check 21 goes by the incarnation: a start with the one its node removed is a deletion
 that did not last, and a start with another one is a new replica. A start must state
-every replica its node has, which is check 23's to ask (D-211), and an install must
-hold what its take held, which is check 24. Every test that runs the correct node over
-seeds, and has it pass these checks, prints how often they had something to judge,
-but for those that D-216 names.
+every replica its node has, which is a fifth clause of check 8, and an install must hold
+what its take held, which is check 24. Every test that runs the correct node over
+seeds, and has it pass these checks, prints how often they had something to judge.
 The node's clean-up of old snapshot versions now lists the directories before it
 reads the record, and it empties only what is older than the take it runs behind, or
 than an install after that take.
 That moves some of the sweeps' schedules. A pin found before it runs as it was
 found with `node_as_found`, and the pins that moved are repaired by the batch's
-one audit. An entry of an old core could still apply under an install's switch
-(#225), and check 24 fails a run where that changes what the install leaves. D-220
-keeps every job of the range out of the switch.
-**2026-12-23, Stage D, a node crashes at its collection (D-167, #313).** The
-engine traces a collection's `RangeRemoved` itself, at the switch that makes the
-deletion durable, and no longer the node after the engine has cleaned up. So a
-crash leaves a removal with no record only inside that switch. The mark that the
-next start states says so then, and checks 8 and 23 read it there. Shape (c) of
-the directed moves is `sim/move/collecting.rs`: node 3 crashes within 5 ms of its
-removal, once cut off through the move and once connected. `RemovalNotDurable`,
-bit 21, does not sync the deletion, and check 21 catches it on about half of the
-runs. Two shapes of `sim/collection.rs` crash a node inside the switch. A node
-holds the span of a replica while it collects it, so that a split's apply never
-finds one that the trace says is gone. The record alone moved: 35,300 whole traces
-are the base's without it. No sweep draws a crash at a collection yet.
-**2026-12-23, Stage D, an install and the jobs of its range (D-220, #225).** The
-engine numbers an install when it is asked for it and switches tens of
-milliseconds later. What the node's `apply` task wrote between lay over the
-snapshot: a delete that the replaced replica had left there took a key that the
-snapshot has again (seed 2047 of the node sweep). Only a split, a change of voters
-and a registration were kept out of the switch. The task now holds an entry's range
-from before it asks whether the entry is applied already until the apply has ended,
-and so for a take and a record. After a wait it asks again. The host's table has the
-installed descriptor from the switch on, and check 8 names a right half whose split
-comes in the trace after the switch that removed its keys. That closes the four
-routes of #225, but for what a crash cuts out of the trace. The node, the membership
-and the sharded sweep print how often either side waited. In 1,000 seeds of each none
-did, and in 10,000 of the sharded sweep five jobs did, 117 ms on average. The table
-alone moves runs: 96 of 1,000 of the sharded sweep and 20 of 1,000 of the split
-scenario, each at the answer to a request for a range that the node does not hold. A
-pin found before the decision turns `JobsRunInsideTheSwitch` on with `node_as_found`.
+one audit. An entry of an old core can still apply under an install's switch
+(#225), and check 24 fails a run where that changes what the install leaves.
 
-**2026-12-23, Stage D, a range that comes back to a node (D-211).** Before a
-node deletes its replica of a range it keeps three numbers outside the engine:
-the generation of the answer that told it that it is out, and its replica's last
-term and vote. It makes no replica of the range from an older state, and the new
-one goes on in that term. The numbers stay when the range comes back. A leader
-gives such an answer only after a round, and never by its lease. Without this a
-node that was fed an old checkpoint after its removal was a voter of the old
-configuration again, and helped to elect a leader without a committed entry
-(#346). Check 23 holds each node to what it kept, and three variants leave the
-parts out. Where a split that the log brings again makes no right half for that
-reason, the exception of #220 takes the voter for one that cannot vote. Beside the
-directed runs, the node's membership sweep gives a range back where a change of its
-voters was lost and is asked again. The sharded sweep draws no move yet.
-
-**2026-12-23, Stage D, a split that finds its right half there (D-214, #248).** A
-node that lost its store gets a configured range back by its log, and that range's
-right half can reach it first. The split's apply then made the right half a second
-time, or removed its keys. It now looks there first for the right half, or for a
-range that it has split into since, and leaves what it finds. An install into a
-placeholder asks the overlap rule once more right before its switch, and the two
-wait for each other. Check 8 takes a voter that applied a split beside a part of
-its right half for an installed voter, and the exception of #220 takes it for one
-that cannot vote. The node and the sharded sweep print how often a split finds
-something there. In 1,000 seeds of each it never did, and none of 4,100 whole
-traces moved. The 20 pins that run as D-195 found them turn
-`SplitIgnoresHeldRightHalf` on with `ranges_as_found`. The other 26 pins of
-`sim/tests/node.rs` and `sim/tests/shard.rs` run with the rule. Two holes on such
-a node stay open. The parent's replay writes its old values over the right half's
-newer ones (#248, window 2). And an earlier split of the parent, or a change of its
-voters below the split, gives the parent a descriptor over the right half's keys. A
-later snapshot of the parent then removes them.
-
-**2026-12-23, Stage D, a node deletes the replica of a range that dropped it (D-166,
-#312).** A node that hears no leader of a range for ten election timeouts asks the voters
-that meta names whether the range dropped it. Only the leader answers, once a round has a
-majority. It refuses a node that its configuration in force or its change in flight names,
-and a change takes back the questions that wait. A descriptor that leaves the node out is
-proof at a later generation than the replica's own, or where it is the very same one.
-Check 14 holds each answer to what the leader held, and `CollectionAnswersNamedAsker` is
-its variant. SHARD.md §10 has twenty-eight variants with it and D-211's three. A node
-traces where it holds a core to delete it and where it lets it go, and the election timer
-check exempts that hold, if something ends it. The timer check and the majority rule read every server of a run
-now. Both are asked of runs in which nodes delete replicas: the membership sweep on the
-node, with 8,694 removals in 1,000 seeds, and the directed runs of `sim/collection.rs`.
-
-**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187, D-218).**
-The election timer check asks only a replica that may campaign under its own
+**2026-12-23, Stage D, the checks a move needs (D-174, D-186, D-187).** The
+election timer check asks only a replica that may campaign under its own
 configuration in force, and none whose node removed it. The sharded and node
 sweeps print how many it skipped for either reason. The majority rule reads each
 server under its own configuration and asks what an election asks. It reads what
-configuration placed by range and node. Check 8 no longer asks a node for a
-right half it removed, and asks again for one that a move put back. It asks each
-start as it stood, of every split, also of one that is traced later, and it
-keeps what a start had stated when a crash cut it. The membership sweep on the
-node asks the first two of replicas that their nodes removed (D-166). The sharded
-sweep changes no range's voters and removes no replica until it draws moves, so
-there they answer as they did, and check 8's waits are the same. Check 21 failed a
-start that states a replica whose creation a crash cut, and D-216 has settled that.
-#320 has to be settled before that sweep draws moves: the majority rule counts two
-voters that have no address of each other as a majority.
+configuration placed by range and node. The sweeps print how many ranges it
+excused at the dead end of #349. Check 8 no longer asks a node for a right half
+it removed, and asks again for one that a move put back. It asks each start as it
+stood, of every split, also of one that is traced later, and it keeps what a start
+had stated when a crash cut it. No sweep on main that asks these checks changes a
+range's voters or removes a replica yet, so there they answer as they did, and
+check 8's waits are the same. The sharded sweep will have non-voters once it draws
+moves, and removals with #312. Check 21 still fails a start that states a replica
+whose creation a crash cut, and has to be settled first.
 
 **2026-12-23, Stage D, the acknowledging placeholder (D-170).**
 `PlaceholderAcknowledges` answers an append it has nowhere to put as matched.
@@ -290,7 +152,7 @@ snapshot from node 4, and the hold's write stays unanswered. The Raft checks
 are compared over the move's runs as the range layer's are, in pieces against
 whole. Check 13 can fail a correct run in which a leader that was replaced ends
 its round late. No run here reaches that. It has to be settled before moves join
-the sharded sweep. D-216 has a scenario leave out the question that such a run fails.
+the sharded sweep (D-216 settles it).
 
 **2026-12-23, Stage D, the replication factor through a move (D-168).**
 `sim/move.rs` holds its first directed move, shape (a). A stayer crashes the
@@ -378,8 +240,7 @@ A four-node test loses the first change in a leader crash and completes a
 second after the heal. Returning to the former voter waits for collection.
 
 **2026-12-19, Stage D, collection checks (D-162).** Check 14 requires a
-descriptor excluding a collected node, of a higher generation or its own, and
-its leader's answer (D-166), or the preceding
+higher-generation descriptor excluding a collected node, or the preceding
 merge for a merged replica. Check 21 checks for a deleted replica returning
 after restart. Both are included in the incremental and whole-trace verdicts.
 
@@ -470,8 +331,7 @@ Move completion, collection and the policy that drains replicas follow.
   1 000 passes with both coverage assertions (182 and 24 seeds), and the node sweep at 1 000 passes.
   **Issues the merge closes:** a820ee1 (#239) says "Closes #225", so #225 closes when the merge
   reaches `main`, though D-133 §5's routes stay open. Reopen it then, or move its open routes to an
-  issue of their own (D-133 §7, question 6). (It was reopened on 2026-11-16, and D-220 has closed
-  those routes since.) 1d10694 (#238) says "Closes #167", deliberately: #167
+  issue of their own (D-133 §7, question 6). 1d10694 (#238) says "Closes #167", deliberately: #167
   closes once the correct node is green at ten thousand, and the merge waits for that nightly.
   **Found and not fixed, blocking the ten thousand:** seed 1137 of the sharded sweep's own schedule
   fails the correct system on the meta convergence bound. Range 51, a right half, has one able
@@ -595,7 +455,7 @@ Move completion, collection and the policy that drains replicas follow.
   open and asked of the owner (D-126 §7, §8): a late job's entries at or below the snapshot,
   landing in that window, are applied again over the installed state, and one in flight across the
   restatement is refused and fails the range; the recommendation is #225's exclusion widened to
-  every apply of the range (built since: D-220). A second review (2026-11-15) found the keep in `finish` rested on
+  every apply of the range. A second review (2026-11-15) found the keep in `finish` rested on
   D-132's second re-check, which `InstallReplacesCopiedSpan` skips, so under that variant it kept
   an index the switch had overwritten (N1): `finish` now keeps only where the store stood below
   the snapshot at the numbering, every store on the correct node, held by a directed test; and the
@@ -616,8 +476,7 @@ Move completion, collection and the policy that drains replicas follow.
   1 to 3 for every apply but a split's and of its route 4 (check 8's install clause), so the branch now
   says "Refs #225"; a820ee1's own message still says "Closes #225" (D-133 §7, question 6). D-133 §5 names
   each audit route as this tree leaves it, §6 gives the 10 000-seed sweep and seeds 10 000 to 19 999,
-  and §7 asks whether the hold is widened to every job of the range, as the audit proposes. It is
-  since D-220, which closes route 2 and the audit's routes too.
+  and §7 asks whether the hold is widened to every job of the range, as the audit proposes.
 - Branch `phase-3-stage-c-check19-tiling` (2026-11-15), off 8760c49 (#236), **PROPOSED D-140**, #162's
   S7, on the owner's ruling of 2026-11-14 on D-093 (option A): check 19, the ranges tile the keyspace, as a
   fold of the range layer's checker (`invariants::Tiling`), asked last by its verdict; the keyspace is the
@@ -746,7 +605,7 @@ Move completion, collection and the policy that drains replicas follow.
   13283 of S11's sweep reaches, past the nightly's range, with and without this fix; the switch
   removes the right half's keys and the store goes back from 168 to the snapshot's 167. #215's
   related window is unchanged and also #225's: a directed run removes the right half's key, and no
-  sweep has reached this order. (D-133 has closed the first since, and D-220 the second.)
+  sweep has reached this order.
 - Branch `phase-3-stage-c-right-half-quarantine` (2026-11-09), off 91a1946, the merge of the eight
   open Stage C PRs, **D-130**, the owner's ruling on #175 and Closes #223: a replica of a right half
   that a split's apply makes on a quarantined replica of its parent takes the quarantine, durable

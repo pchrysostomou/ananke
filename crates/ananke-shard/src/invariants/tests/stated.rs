@@ -1,13 +1,11 @@
-//! Check 23's fourth clause, a start states every replica its node has, on traces written by
-//! hand, and on every short history of one replica (D-216).
+//! Check 8's start's clause on traces written by hand, and on every short history of one
+//! replica (D-216).
 //!
-//! Node 4 is the node throughout and range 6 the range, unless a case is about another one. A
-//! removal is one by a merge, of which nothing is kept. What a collection keeps is in
-//! `returning.rs`.
+//! Node 4 is the node throughout and range 6 the range, unless a case is about another one.
 
 use std::collections::VecDeque;
 
-use crate::invariants::returning::Returning;
+use crate::invariants::stated::StartStates;
 
 use super::*;
 
@@ -19,22 +17,12 @@ fn states(node: u64, range: u64) -> TraceRecord {
     stated(node, range, 12, b"a", b"m", 1)
 }
 
-/// `node` removed its replica of `range`, which a merge ended.
-fn merged(node: u64, range: u64) -> TraceRecord {
-    let mut removal = removed(node, range);
-    let TraceEvent::RangeRemoved { cause, .. } = &mut removal.event else {
-        unreachable!()
-    };
-    *cause = ananke_env::RangeRemovedCause::Merged;
-    removal
-}
-
 /// The clause's verdict on `records`. It is the same with each record of node 8 put in at each
 /// place, and with node 4's removal of range 8, and so are its counts. No case below is about
 /// that node or that range.
 fn starts_state(records: &[TraceRecord]) -> Result<(), String> {
     let told = |records: &[TraceRecord]| {
-        let verdict = folded(records).verdict_of(Fold::ReturnAfterRemoval);
+        let verdict = folded(records).verdict_of(Fold::StartStates);
         let judged = judged(records);
         (verdict, judged.starts, judged.replicas)
     };
@@ -42,11 +30,11 @@ fn starts_state(records: &[TraceRecord]) -> Result<(), String> {
     let others = [
         creates(8, 6),
         states(8, 6),
-        merged(8, 6),
+        removed(8, 6),
         crashed(8),
         refused(8),
         restated(8, &[]),
-        merged(4, 8),
+        removed(4, 8),
     ];
     for other in others {
         for beside in with_another(records, &other) {
@@ -64,6 +52,7 @@ fn a_start_that_leaves_out_a_replica_its_node_had_is_caught() {
         (
             "its creation was traced",
             vec![creates(4, 6), crashed(4), restated(4, &[])],
+            (vec![], vec![6]),
         ),
         (
             "an earlier start stated it",
@@ -74,24 +63,28 @@ fn a_start_that_leaves_out_a_replica_its_node_had_is_caught() {
                 crashed(4),
                 restated(4, &[]),
             ],
+            (vec![], vec![6]),
         ),
         (
             "a start that a crash cut had stated it",
             vec![crashed(4), states(4, 6), crashed(4), restated(4, &[])],
+            (vec![], vec![6]),
         ),
         (
             "the node has another one too, which it states",
             vec![creates(4, 2), creates(4, 6), crashed(4), restated(4, &[2])],
+            (vec![2], vec![6]),
         ),
         (
             "it was put back after a removal",
             vec![
                 creates(4, 6),
-                merged(4, 6),
+                removed(4, 6),
                 creates(4, 6),
                 crashed(4),
                 restated(4, &[]),
             ],
+            (vec![], vec![6]),
         ),
         (
             "it was put there after the store was lost",
@@ -104,36 +97,42 @@ fn a_start_that_leaves_out_a_replica_its_node_had_is_caught() {
                 crashed(4),
                 restated(4, &[]),
             ],
+            (vec![], vec![6]),
         ),
         (
             "another range was removed",
             vec![
                 creates(4, 2),
                 creates(4, 6),
-                merged(4, 2),
+                removed(4, 2),
                 crashed(4),
                 restated(4, &[]),
             ],
+            (vec![], vec![6]),
         ),
         (
             "another node removed its own",
             vec![
                 creates(4, 6),
                 creates(3, 6),
-                merged(3, 6),
+                removed(3, 6),
                 crashed(4),
                 restated(4, &[]),
             ],
+            (vec![], vec![6]),
         ),
         (
             "another node lost its store",
             vec![creates(4, 6), refused(3), crashed(4), restated(4, &[])],
+            (vec![], vec![6]),
         ),
     ];
-    let words = "return after removal: node 4 had a replica of range 6 at generation 1, and its \
-                 start neither holds it nor says that the node left the range then or since";
-    for (name, records) in fails {
-        assert_eq!(starts_state(&records), Err(words.to_owned()), "{name}");
+    for (name, records, (named, missing)) in fails {
+        let words = format!(
+            "one owner per key: node 4's start stated its replicas of ranges {named:?} and not \
+             of {missing:?}, which its records had shown and nothing had taken away"
+        );
+        assert_eq!(starts_state(&records), Err(words), "{name}");
     }
     let passes = [
         (
@@ -147,7 +146,7 @@ fn a_start_that_leaves_out_a_replica_its_node_had_is_caught() {
         ),
         (
             "it was removed",
-            vec![creates(4, 6), merged(4, 6), crashed(4), restated(4, &[])],
+            vec![creates(4, 6), removed(4, 6), crashed(4), restated(4, &[])],
         ),
         (
             "the store was lost",
@@ -174,26 +173,26 @@ fn a_start_that_leaves_out_a_replica_its_node_had_is_caught() {
     }
 }
 
-/// The clause stops a run, as the rest of check 23 does, and no other fold sees such a loss.
-/// Where a fold before it in the verdict's order trips beside it, that one is named.
+/// The clause is asked at a run's end and stops no run: the checker's verdict does not name
+/// it, and the whole run's does, after every fold that stops one.
 #[test]
-fn the_starts_clause_stops_a_run_and_no_other_fold_sees_the_loss() {
+fn the_starts_clause_is_asked_at_a_runs_end_and_stops_no_run() {
     let mut records = vec![creates(4, 6), crashed(4), restated(4, &[])];
     let checker = folded(&records);
-    let why = checker.verdict_of(Fold::ReturnAfterRemoval).unwrap_err();
-    assert!(why.starts_with(Fold::ReturnAfterRemoval.words()), "{why}");
-    assert_eq!(checker.verdict(), Err(why.clone()));
+    let why = checker.verdict_of(Fold::StartStates).unwrap_err();
+    assert!(why.starts_with(Fold::StartStates.words()), "{why}");
+    assert_eq!(checker.verdict(), Ok(()));
     assert_eq!(checker.ended(), Err(why.clone()));
     assert_eq!(all(&records), Err(why));
     for (fold, verdict) in checker.verdicts() {
-        if fold != Fold::ReturnAfterRemoval {
+        if fold != Fold::StartStates {
             assert_eq!(verdict, Ok(()), "{fold}");
         }
     }
-    // Two spans of one node overlap beside it: that clause comes first, and is named.
+    // Two spans of one node overlap beside it: that clause stops the run, and is named.
     records.extend([creates(4, 2), creates(4, 7)]);
     let checker = folded(&records);
-    assert!(checker.verdict_of(Fold::ReturnAfterRemoval).is_err());
+    assert!(checker.verdict_of(Fold::StartStates).is_err());
     let overlap = checker.verdict_of(Fold::Overlap).unwrap_err();
     assert_eq!(checker.ended(), Err(overlap));
 }
@@ -257,7 +256,7 @@ impl Node {
             }
             Step::Remove => {
                 (self.holds, self.shown) = (false, false);
-                records.push(merged(4, 6));
+                records.push(removed(4, 6));
             }
             Step::Crash => self.up = false,
             Step::Start { whole } => {
@@ -296,7 +295,7 @@ fn the_starts_clause_fails_exactly_where_a_start_leaves_out_a_replica_it_was_sho
         holds: false,
         shown: false,
     };
-    let mut open = VecDeque::from([(start, Returning::default(), Vec::new())]);
+    let mut open = VecDeque::from([(start, StartStates::default(), Vec::new())]);
     let (mut histories, mut failed, mut unseen) = (0, 0, 0);
     while let Some((node, fold, before)) = open.pop_front() {
         for step in node.steps() {

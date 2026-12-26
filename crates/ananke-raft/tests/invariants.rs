@@ -121,7 +121,6 @@ fn removed(range: u64) -> TraceEvent {
         generation: 1,
         incarnation: 2,
         cause: RangeRemovedCause::Collected,
-        kept: None,
     }
 }
 
@@ -129,26 +128,6 @@ fn refused(server: u64) -> TraceEvent {
     TraceEvent::RaftRefused {
         server,
         reason: "a table the manifest names is gone".to_owned(),
-    }
-}
-
-/// `server`'s answer to `candidate`, which asked for its vote in `term`, or, for `pre`,
-/// for its pre-vote.
-fn voted(
-    server: u64,
-    range: u64,
-    term: u64,
-    candidate: u64,
-    granted: bool,
-    pre: bool,
-) -> TraceEvent {
-    TraceEvent::RaftVote {
-        server,
-        range,
-        term,
-        candidate,
-        granted,
-        pre,
     }
 }
 
@@ -427,392 +406,6 @@ fn a_group_created_only_with_no_voters_takes_the_initial_configuration() {
         invariants::commit_majority(&on_one, SERVERS).unwrap_err(),
         "commit majority: leader 1 committed index 1 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3]"
     );
-}
-
-// --- A store that a re-seed built counts later than the store its server lost ---
-
-/// The start of #348's trace. Every log ends at index 1. Server 1 leads term 1 and appends its
-/// entry 2. Server 2 is elected in term 2 with server 3's vote, and commits its own entry 2
-/// with it. Then server 3 loses its store.
-// D-212
-fn a_voter_lost_after_its_vote() -> Vec<TraceEvent> {
-    vec![
-        role(1, B, 1, "leader"),
-        leader(1, B, 1),
-        append(1, B, 1, 1, 0xa1),
-        append(2, B, 1, 1, 0xa1),
-        append(3, B, 1, 1, 0xa1),
-        commit(1, B, 1, 1),
-        append(1, B, 2, 1, 0xa2),
-        role(2, B, 2, "leader"),
-        leader(2, B, 2),
-        append(2, B, 2, 2, 0xb2),
-        append(3, B, 2, 2, 0xb2),
-        commit(2, B, 2, 2),
-        refused(3),
-    ]
-}
-
-/// The store that server 1 gives server 3 back in term 1: its prefix as a snapshot, then
-/// server 1's own entry 2.
-// D-212
-fn reseeded_by_server_1() -> Vec<TraceEvent> {
-    vec![
-        TraceEvent::RaftSnapshot {
-            server: 3,
-            range: B,
-            last_index: 1,
-            last_term: 1,
-            taken: false,
-        },
-        append(3, B, 2, 1, 0xa2),
-    ]
-}
-
-/// The verdict of every check, with the commit check as it was before D-212.
-// D-212
-fn counting_servers(events: &[TraceEvent]) -> Result<(), String> {
-    let mut checker = invariants::Checker::new(SERVERS).counting_servers();
-    checker.extend(events);
-    checker.verdict()
-}
-
-/// A deposed leader commits through the voter that it re-seeded. Its entry is durable on two
-/// servers of three. It is short of a majority all the same: the store that voted for the
-/// next leader is gone, and the one that answers was built later. The check that counts
-/// servers sees nothing wrong.
-// D-212
-#[test]
-fn a_reseeded_follower_counts_for_nothing_before_an_entry_of_after_its_loss_is_committed() {
-    let mut events = a_voter_lost_after_its_vote();
-    events.extend(reseeded_by_server_1());
-    invariants::commit_majority(&events, SERVERS).unwrap();
-    events.push(commit(1, B, 1, 2));
-    assert_eq!(
-        invariants::commit_majority(&events, SERVERS).unwrap_err(),
-        "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
-    );
-    counting_servers(&events).unwrap();
-}
-
-/// The same where the voter had compacted the new leader's entry before its store went, and
-/// where the new leader has. What a store compacted was committed, but not by the leader that
-/// commits here, so the entries are compared and not taken as the same one.
-// D-212
-#[test]
-fn a_replicas_own_snapshot_does_not_vouch_for_another_leaders_entry() {
-    let taken = |server| TraceEvent::RaftSnapshot {
-        server,
-        range: B,
-        last_index: 2,
-        last_term: 2,
-        taken: true,
-    };
-    for by in [2, 3] {
-        let mut events = a_voter_lost_after_its_vote();
-        let lost = events.pop();
-        events.push(taken(by));
-        events.extend(lost);
-        events.extend(reseeded_by_server_1());
-        events.push(commit(1, B, 1, 2));
-        assert_eq!(
-            invariants::commit_majority(&events, SERVERS).unwrap_err(),
-            "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost",
-            "compacted by server {by}"
-        );
-        counting_servers(&events).unwrap();
-    }
-}
-
-/// The follower counts once its leader has committed, without it, an entry made after the
-/// loss. It does not count for that entry itself.
-// D-212
-#[test]
-fn a_reseeded_follower_counts_once_an_entry_of_after_its_loss_is_committed_without_it() {
-    let before = [
-        role(1, B, 1, "leader"),
-        leader(1, B, 1),
-        append(1, B, 1, 1, 0xa1),
-        append(2, B, 1, 1, 0xa1),
-        append(3, B, 1, 1, 0xa1),
-        commit(1, B, 1, 1),
-        refused(3),
-        // Made after the loss.
-        append(1, B, 2, 1, 0xf2),
-    ];
-    let reseeded = [
-        TraceEvent::RaftSnapshot {
-            server: 3,
-            range: B,
-            last_index: 1,
-            last_term: 1,
-            taken: false,
-        },
-        append(3, B, 2, 1, 0xf2),
-        commit(1, B, 1, 2),
-    ];
-    // On servers 1 and 3 it is not enough.
-    let mut short = before.to_vec();
-    short.extend(reseeded.iter().cloned());
-    assert_eq!(
-        invariants::commit_majority(&short, SERVERS).unwrap_err(),
-        "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
-    );
-    // On servers 1 and 2 it is, and from there on server 3 counts.
-    let mut events = before.to_vec();
-    events.push(append(2, B, 2, 1, 0xf2));
-    events.extend(reseeded);
-    events.extend([
-        append(1, B, 3, 1, 0xa3),
-        append(3, B, 3, 1, 0xa3),
-        commit(1, B, 1, 3),
-    ]);
-    invariants::commit_majority(&events, SERVERS).unwrap();
-}
-
-/// An entry that the leader appended before the loss clears nobody, though it is of the
-/// leader's own term and is committed after the loss: a candidate that has the lost store's
-/// vote may hold it. Entry 2 is such a one, and servers 1 and 2 commit it. Entry 3 is younger
-/// than the loss, and only servers 1 and 3 hold it.
-// D-212
-#[test]
-fn an_entry_of_before_the_loss_clears_nobody() {
-    let mut events = vec![
-        role(1, B, 1, "leader"),
-        leader(1, B, 1),
-        append(1, B, 1, 1, 0xa1),
-        append(2, B, 1, 1, 0xa1),
-        append(3, B, 1, 1, 0xa1),
-        commit(1, B, 1, 1),
-        append(1, B, 2, 1, 0xa2),
-        refused(3),
-        append(1, B, 3, 1, 0xf3),
-        append(2, B, 2, 1, 0xa2),
-        commit(1, B, 1, 2),
-        TraceEvent::RaftSnapshot {
-            server: 3,
-            range: B,
-            last_index: 2,
-            last_term: 1,
-            taken: false,
-        },
-        append(3, B, 3, 1, 0xf3),
-    ];
-    invariants::commit_majority(&events, SERVERS).unwrap();
-    events.push(commit(1, B, 1, 3));
-    assert_eq!(
-        invariants::commit_majority(&events, SERVERS).unwrap_err(),
-        "commit majority: leader 1 committed index 3 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
-    );
-}
-
-/// A leader that takes office again starts a new count of what is younger than the loss. In
-/// term 1 its first entry after the loss is entry 4. Server 2 leads term 2 and takes entries 2
-/// to 4 back from it. In term 3 the first is entry 3, and with that one committed server 3
-/// counts for entry 4. A check that remembered the entry of term 1 would call this sound run a
-/// violation.
-// D-212
-#[test]
-fn a_leader_in_office_again_clears_the_loss_with_the_first_entry_of_its_new_term() {
-    let events = [
-        role(1, B, 1, "leader"),
-        leader(1, B, 1),
-        append(1, B, 1, 1, 0xa1),
-        append(2, B, 1, 1, 0xa1),
-        append(3, B, 1, 1, 0xa1),
-        commit(1, B, 1, 1),
-        append(1, B, 2, 1, 0xa2),
-        append(1, B, 3, 1, 0xa3),
-        refused(3),
-        append(1, B, 4, 1, 0xf4),
-        role(2, B, 2, "leader"),
-        leader(2, B, 2),
-        append(2, B, 2, 2, 0xb2),
-        role(1, B, 2, "follower"),
-        truncate(1, B, 2),
-        append(1, B, 2, 2, 0xb2),
-        role(1, B, 3, "leader"),
-        leader(1, B, 3),
-        append(1, B, 3, 3, 0xc3),
-        role(2, B, 3, "follower"),
-        append(2, B, 3, 3, 0xc3),
-        commit(1, B, 3, 3),
-        append(1, B, 4, 3, 0xc4),
-        TraceEvent::RaftSnapshot {
-            server: 3,
-            range: B,
-            last_index: 3,
-            last_term: 3,
-            taken: false,
-        },
-        append(3, B, 4, 3, 0xc4),
-        commit(1, B, 3, 4),
-    ];
-    check(&events).unwrap();
-    invariants::commit_majority(&events, SERVERS).unwrap();
-}
-
-/// What the lost store held stays counted. Its answer was on the way when the store went, and
-/// the leader commits after the node has made the replica anew, with nothing in it. A check
-/// that asked what each log holds at the commit would call this sound run a violation.
-// D-212
-#[test]
-fn what_a_lost_store_had_acknowledged_stays_counted() {
-    let events = [
-        (1, role(1, B, 1, "leader")),
-        (1, leader(1, B, 1)),
-        (1, append(1, B, 1, 1, 0xa1)),
-        (3, append(3, B, 1, 1, 0xa1)),
-        (1, commit(1, B, 1, 1)),
-        (1, append(1, B, 2, 1, 0xa2)),
-        (3, append(3, B, 2, 1, 0xa2)),
-        (3, refused(3)),
-        (3, created(B, &[1, 2, 3], 0, 0)),
-        (1, commit(1, B, 1, 2)),
-    ];
-    commit_majority_on(&events).unwrap();
-}
-
-/// The commit check over records that name their node.
-// D-212
-fn commit_majority_on(events: &[(u64, TraceEvent)]) -> Result<(), String> {
-    invariants::commit_majority(
-        events
-            .iter()
-            .map(|(node, event)| Traced::new(Some(*node), event)),
-        SERVERS,
-    )
-}
-
-/// A follower that counts again loses its rebuilt store too, with an answer on the way. What
-/// that store held stays counted: no store after the first ever voted.
-// D-212
-#[test]
-fn what_a_rebuilt_store_had_acknowledged_stays_counted_at_its_own_loss() {
-    let empty = || (3, created(B, &[1, 2, 3], 0, 0));
-    let mut events = vec![
-        (1, role(1, B, 1, "leader")),
-        (1, leader(1, B, 1)),
-        (1, append(1, B, 1, 1, 0xa1)),
-        (2, append(2, B, 1, 1, 0xa1)),
-        (1, commit(1, B, 1, 1)),
-        (3, append(3, B, 1, 1, 0xa1)),
-        (3, refused(3)),
-        empty(),
-        (1, append(1, B, 2, 1, 0xf2)),
-        (2, append(2, B, 2, 1, 0xf2)),
-        (1, commit(1, B, 1, 2)),
-        (3, append(3, B, 1, 1, 0xa1)),
-        (3, append(3, B, 2, 1, 0xf2)),
-        (1, append(1, B, 3, 1, 0xa3)),
-        (3, append(3, B, 3, 1, 0xa3)),
-        (3, refused(3)),
-        empty(),
-        (1, commit(1, B, 1, 3)),
-    ];
-    commit_majority_on(&events).unwrap();
-    // Entry 4 it had acknowledged in none of its lives.
-    events.extend([(1, append(1, B, 4, 1, 0xa4)), (1, commit(1, B, 1, 4))]);
-    assert_eq!(
-        commit_majority_on(&events).unwrap_err(),
-        "commit majority: leader 1 committed index 4 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3]"
-    );
-}
-
-/// An entry of after the loss clears the follower for the leaders of its term and of later
-/// ones. For an older leader that is still in office it does not: the lost store may have
-/// voted in between. Written by hand in a way that no run is, to keep it short: server 4 goes
-/// back to term 1. With servers that keep their terms it takes seven of them and three lost
-/// stores.
-// D-212
-#[test]
-fn a_later_leaders_entry_does_not_clear_a_follower_for_an_older_leader() {
-    let mut events = vec![created(B, &[1, 2, 3, 4, 5], 0, 0)];
-    events.extend(a_voter_lost_after_its_vote());
-    // Server 2's commit of index 2 is on two servers of five here, so it is left out.
-    events.retain(|event| !matches!(event, TraceEvent::RaftCommit { server: 2, .. }));
-    events.extend([
-        // Server 2 commits an entry of after the loss with servers 4 and 5.
-        append(2, B, 3, 2, 0xb3),
-        append(4, B, 1, 1, 0xa1),
-        append(4, B, 2, 2, 0xb2),
-        append(4, B, 3, 2, 0xb3),
-        append(5, B, 1, 1, 0xa1),
-        append(5, B, 2, 2, 0xb2),
-        append(5, B, 3, 2, 0xb3),
-        commit(2, B, 2, 3),
-    ]);
-    invariants::commit_majority(&events, SERVERS).unwrap();
-    events.extend(reseeded_by_server_1());
-    events.extend([
-        truncate(4, B, 2),
-        append(4, B, 2, 1, 0xa2),
-        commit(1, B, 1, 2),
-    ]);
-    assert_eq!(
-        invariants::commit_majority(&events, SERVERS).unwrap_err(),
-        "commit majority: leader 1 committed index 2 of group 3 (term 1) in term 1 with it durable on [1, 4] of voters [1, 2, 3, 4, 5], and on [3] only in a store built after its first was lost"
-    );
-}
-
-/// A server that lost its store before it held anything of the group lost no vote of it. Its
-/// replica of the group came later, on the engine that the re-seed built, and is quarantined
-/// from its start. It counts at once, and it still does after that engine is lost too. A
-/// check that remembers the server and not the replica calls this sound run a violation.
-// D-212
-#[test]
-fn a_replica_that_came_after_its_servers_loss_counts_at_once() {
-    let mut events = vec![
-        // Server 3 holds group A and not B when its store goes.
-        (3, append(3, A, 1, 1, 0xaa)),
-        (3, refused(3)),
-        (1, role(1, B, 1, "leader")),
-        (1, leader(1, B, 1)),
-        (1, append(1, B, 1, 1, 0xa1)),
-        (3, created(B, &[1, 2, 3], 0, 0)),
-        (3, append(3, B, 1, 1, 0xa1)),
-        (1, commit(1, B, 1, 1)),
-    ];
-    commit_majority_on(&events).unwrap();
-    events.extend([
-        (1, append(1, B, 2, 1, 0xa2)),
-        (3, append(3, B, 2, 1, 0xa2)),
-        (3, refused(3)),
-        (3, created(B, &[1, 2, 3], 0, 0)),
-        (1, commit(1, B, 1, 2)),
-        (1, append(1, B, 3, 1, 0xa3)),
-        (3, append(3, B, 1, 1, 0xa1)),
-        (3, append(3, B, 2, 1, 0xa2)),
-        (3, append(3, B, 3, 1, 0xa3)),
-        (1, commit(1, B, 1, 3)),
-    ]);
-    commit_majority_on(&events).unwrap();
-}
-
-/// And a store that was lost with an empty log had still voted. Server 3 votes for server 2 in
-/// term 2 before it holds anything of the group, loses its store, and is given its log by the
-/// leader of term 1. A check that looks for a lost log finds none and lets the commit pass.
-// D-212
-#[test]
-fn a_store_that_was_lost_with_an_empty_log_may_have_voted() {
-    let mut events = vec![
-        role(1, B, 1, "leader"),
-        leader(1, B, 1),
-        append(1, B, 1, 1, 0xa1),
-        voted(3, B, 2, 2, true, false),
-        refused(3),
-        append(3, B, 1, 1, 0xa1),
-        commit(1, B, 1, 1),
-    ];
-    assert_eq!(
-        invariants::commit_majority(&events, SERVERS).unwrap_err(),
-        "commit majority: leader 1 committed index 1 of group 3 (term 1) in term 1 with it durable on [1] of voters [1, 2, 3], and on [3] only in a store built after its first was lost"
-    );
-    // A pre-vote is no vote, and one that was refused is none either.
-    for (granted, pre) in [(true, true), (false, false)] {
-        events[3] = voted(3, B, 2, 2, granted, pre);
-        invariants::commit_majority(&events, SERVERS).unwrap();
-    }
 }
 
 /// Seed 48's historical shape (#235). Servers 3, 4 and 5 are a majority of the
@@ -1142,46 +735,6 @@ fn incoming_verdict(events: &[(u64, TraceEvent)]) -> Result<(), String> {
     whole
 }
 
-/// What check 13 says with both its questions, and what it says with the strict one left out.
-/// What the second names, the first names in the same words.
-// D-216
-fn with_and_without_the_strict_question(events: &[(u64, TraceEvent)]) -> [Result<(), String>; 2] {
-    let both = incoming_verdict(events);
-    let mut checker =
-        invariants::Checker::for_membership(SERVERS, 10).learners_can_lose_their_logs();
-    checker.extend(events.iter().map(|(node, e)| Traced::new(Some(*node), e)));
-    let without = checker.verdict();
-    assert_eq!(checker.incoming_voters(), without);
-    if without.is_err() {
-        assert_eq!(both, without);
-    }
-    [both, without]
-}
-
-/// What check 13 says of a joint entry that takes on a learner after a round to index 7.
-// D-216
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Says {
-    /// Both questions pass it.
-    Passes,
-    /// The strict question alone names it: a store of the learner took the target, and the
-    /// learner's own log does not hold it now.
-    Lost,
-    /// It is named with the strict question left out too: no store that counts took the target.
-    Short,
-}
-
-fn says([both, without]: [Result<(), String>; 2]) -> Says {
-    let lost = "when the learner's own log no longer held its round target 7";
-    let short = "before the learner's log reached its round target 7";
-    match (both, without) {
-        (Ok(()), Ok(())) => Says::Passes,
-        (Err(why), Ok(())) if why.ends_with(lost) => Says::Lost,
-        (Err(why), Err(_)) if why.ends_with(short) => Says::Short,
-        other => panic!("{other:?}"),
-    }
-}
-
 #[test]
 fn each_incoming_voter_needs_a_short_round_in_this_group_and_leader_term() {
     let initial = [
@@ -1509,13 +1062,13 @@ fn of_other_replicas() -> Vec<(u64, TraceEvent)> {
 /// index 7. Node 4 traced `before` when the leader accepted the change, and `since` when the
 /// round ended. The leader's own word of another store is its record there ([`heard`]). The
 /// verdict is the same with each record of another replica put in at each place.
-fn joined(before: &[TraceEvent], since: &[TraceEvent]) -> Says {
+fn joined(before: &[TraceEvent], since: &[TraceEvent]) -> Result<(), String> {
     let verdict = |middle: &[(u64, TraceEvent)]| {
         let mut events = vec![(1, leader(1, A, 2))];
         events.extend_from_slice(middle);
         events.push((1, learner_round(A, 4, 1, true)));
         events.push((1, joint(1, A, &[1, 2, 4])));
-        with_and_without_the_strict_question(&events)
+        incoming_verdict(&events)
     };
     let mut middle: Vec<_> = before.iter().map(|event| (4, event.clone())).collect();
     middle.push((1, accepted(A, &[1, 2, 4], 2)));
@@ -1535,14 +1088,13 @@ fn joined(before: &[TraceEvent], since: &[TraceEvent]) -> Says {
             );
         }
     }
-    says(alone)
+    alone
 }
 
 /// #354, seed 822 of the run that found it. Node 3 leads range A in term 1, cut off from
 /// nodes 1 and 2. Learner 4 holds node 3's entries through the round's target and answers.
 /// Then it hears node 1's term 2 and cuts its log, as Raft asks. Node 3 hears the answer
-/// last, ends the round and appends its joint entry. Every server was correct. The strict
-/// question names the entry all the same, so a scenario that can come to this leaves it out.
+/// last, ends the round and appends its joint entry. Every server was correct.
 // D-216
 #[test]
 fn a_cut_under_a_later_term_says_nothing_against_the_leader_that_heard_the_answer() {
@@ -1557,10 +1109,7 @@ fn a_cut_under_a_later_term_says_nothing_against_the_leader_that_heard_the_answe
         (3, learner_round(A, 4, 9, true)),
         (3, joint(3, A, &[1, 3, 4])),
     ];
-    assert_eq!(
-        says(with_and_without_the_strict_question(&events)),
-        Says::Lost
-    );
+    incoming_verdict(&events).unwrap();
 
     // The check says that it compared the log of a learner that had gone on.
     let mut checker = invariants::Checker::for_membership(SERVERS, 10);
@@ -1593,55 +1142,62 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
     let born = |floor| created(A, &[1, 2, 3], floor, 2);
     let restated = |at| [recovered(4, A, at), term(at)];
     let installed = |last_index, last_term| installed(4, A, last_index, last_term);
-    for (what, expected, learner) in [
+    let judged = |what: &str, passes: bool, verdict: Result<(), String>| {
+        let short = "before the learner's log reached its round target 7";
+        match verdict {
+            Ok(()) => assert!(passes, "{what}: passed"),
+            Err(why) => assert!(!passes && why.ends_with(short), "{what}: {why}"),
+        }
+    };
+    for (what, passes, learner) in [
         (
             "it went on to a later term, whose leader cut its log",
-            Says::Lost,
+            true,
             vec![term(2), entry(7), term(3), cut(7)],
         ),
         (
             "only its log under a later term reached the target",
-            Says::Short,
+            false,
             vec![term(2), entry(6), term(3), entry(7)],
         ),
         (
             "the leader's own term cut its log",
-            Says::Short,
+            false,
             vec![term(2), entry(7), cut(7)],
         ),
         (
             "the leader's own term cut its log, and it went on after that",
-            Says::Short,
+            false,
             vec![term(2), entry(7), cut(7), term(3)],
         ),
         (
             "it is still at an earlier term, and its log holds the target",
-            Says::Passes,
+            true,
             vec![term(1), entry(7)],
         ),
         (
             "its log reaches the target with entries of another leader",
-            Says::Short,
+            false,
             vec![term(2), older(7)],
         ),
         (
             "it is at an earlier term, and its log reaches the target with that term's entries",
-            Says::Short,
+            false,
             vec![term(1), older(7)],
         ),
         (
             "it went from an earlier term to a later one, and never answered this leader",
-            Says::Short,
+            false,
             vec![term(1), older(7), term(3)],
         ),
         (
             "its start said the later term and nothing after it, and then that term cut its log",
-            Says::Lost,
+            true,
             vec![term(2), entry(7), crashed(4), recovered(4, A, 3), cut(7)],
         ),
         (
             "a crash cut the later term and its cut from the trace",
-            Says::Lost,
+            true,
             [
                 vec![term(2), entry(7), crashed(4), cut(7)],
                 restated(3).to_vec(),
@@ -1650,7 +1206,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "a second crash cut the restatement of that",
-            Says::Lost,
+            true,
             [
                 vec![term(2), entry(7), crashed(4), cut(7), crashed(4), cut(7)],
                 restated(3).to_vec(),
@@ -1659,7 +1215,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "its log reached the target only on the disk that restated the later term",
-            Says::Short,
+            false,
             [
                 vec![term(2), entry(6), crashed(4), entry(7)],
                 restated(3).to_vec(),
@@ -1668,7 +1224,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "it lost the target at a crash and is still at the leader's term",
-            Says::Short,
+            false,
             [
                 vec![term(2), entry(7), crashed(4), cut(7)],
                 restated(2).to_vec(),
@@ -1677,7 +1233,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "its node lost the store that had answered, and has another",
-            Says::Lost,
+            true,
             [
                 vec![term(2), entry(7), crashed(4), refused(4), born(0)],
                 restated(2).to_vec(),
@@ -1686,7 +1242,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "both stores left the leader's term, the first with the longer log",
-            Says::Lost,
+            true,
             [
                 vec![term(2), entry(7), crashed(4), refused(4), born(0)],
                 restated(2).to_vec(),
@@ -1696,7 +1252,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "the lost store never reached the target, and its successor did later",
-            Says::Short,
+            false,
             [
                 vec![term(2), entry(6), crashed(4), refused(4), born(0)],
                 restated(3).to_vec(),
@@ -1706,7 +1262,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "the lost store reached the target in an earlier term",
-            Says::Short,
+            false,
             [
                 vec![term(1), older(7), crashed(4), refused(4), born(0)],
                 restated(2).to_vec(),
@@ -1715,7 +1271,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "its node refused its store at a start with no crash before it",
-            Says::Lost,
+            true,
             [
                 vec![term(2), entry(7), refused(4), born(0)],
                 restated(2).to_vec(),
@@ -1724,7 +1280,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "a second crash cut the restatement, and the start after it refused the store",
-            Says::Lost,
+            true,
             [
                 vec![term(2), entry(7), crashed(4), cut(7), crashed(4)],
                 vec![refused(4), born(0)],
@@ -1734,42 +1290,42 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "only its log under a later term reached the target, and then its store was refused",
-            Says::Short,
+            false,
             vec![term(2), entry(6), term(3), entry(7), crashed(4), refused(4)],
         ),
         (
             "a snapshot took its log to the target, and it went on to a later term",
-            Says::Passes,
+            true,
             vec![term(2), installed(7, 2), term(3)],
         ),
         (
             "a snapshot below the target left the rest of its log",
-            Says::Passes,
+            true,
             vec![term(2), entry(7), installed(6, 2)],
         ),
         (
             "the snapshot that took its log to the target ends in another leader's entry",
-            Says::Short,
+            false,
             vec![term(2), installed(7, 1)],
         ),
         (
             "a snapshot made its store at the target",
-            Says::Passes,
+            true,
             [vec![born(7)], restated(2).to_vec()].concat(),
         ),
         (
             "it took entries after the target",
-            Says::Passes,
+            true,
             vec![term(2), entry(7), entry(8)],
         ),
         (
             "it was cut behind the target",
-            Says::Passes,
+            true,
             vec![term(2), entry(7), entry(8), cut(8)],
         ),
         (
             "it was removed after its answer and made again past the target, in a later term",
-            Says::Passes,
+            true,
             [
                 vec![term(2), entry(7), removed(A), born(9)],
                 restated(3).to_vec(),
@@ -1778,7 +1334,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "it was removed after its answer and made again short of the target",
-            Says::Lost,
+            true,
             [
                 vec![term(2), entry(7), removed(A), born(0)],
                 restated(3).to_vec(),
@@ -1787,7 +1343,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "it was removed after its answer, and a crash cut its next creation from the trace",
-            Says::Passes,
+            true,
             [
                 vec![term(2), entry(7), removed(A), crashed(4)],
                 restated(2).to_vec(),
@@ -1796,7 +1352,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "it was removed short of the target and made again past it, in a later term",
-            Says::Short,
+            false,
             [
                 vec![term(2), entry(6), removed(A), born(7)],
                 restated(3).to_vec(),
@@ -1805,12 +1361,12 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "only its log under a later term reached the target, and then it was removed",
-            Says::Short,
+            false,
             vec![term(2), entry(6), term(3), entry(7), removed(A)],
         ),
         (
             "a crash cut the removal from the trace",
-            Says::Lost,
+            true,
             [
                 vec![term(2), entry(7), crashed(4), born(0)],
                 restated(3).to_vec(),
@@ -1819,7 +1375,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "crashes cut the removal and the creation after it, and it is at the same term again",
-            Says::Lost,
+            true,
             vec![
                 at_incarnation(1, born(0)),
                 term(2),
@@ -1832,7 +1388,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "crashes cut both, and a start had stated the first of the two replicas",
-            Says::Lost,
+            true,
             vec![
                 at_incarnation(1, recovered(4, A, 2)),
                 term(2),
@@ -1845,7 +1401,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "it lost the target at a crash under the leader's term, and went on to a later one",
-            Says::Short,
+            false,
             [
                 vec![term(2), entry(7), crashed(4), cut(7)],
                 restated(2).to_vec(),
@@ -1855,7 +1411,7 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "its store is the same one after a crash, and has lost the target",
-            Says::Short,
+            false,
             vec![
                 at_incarnation(1, born(0)),
                 term(2),
@@ -1867,14 +1423,14 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
             ],
         ),
     ] {
-        assert_eq!(joined(&[], &learner), expected, "{what}");
+        judged(what, passes, joined(&[], &learner));
     }
     // What it did before the leader accepted the change, and what it did since.
     let lost = [crashed(4), refused(4), born(0)];
-    for (what, expected, before, since) in [
+    for (what, passes, before, since) in [
         (
             "it was removed before the change, and the store that is there holds nothing (D-196)",
-            Says::Short,
+            false,
             [
                 vec![term(2), entry(7), removed(A), born(0)],
                 restated(2).to_vec(),
@@ -1884,55 +1440,55 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
         ),
         (
             "its store was refused before the change",
-            Says::Short,
+            false,
             [vec![term(2), entry(7)], lost.to_vec(), restated(2).to_vec()].concat(),
             vec![],
         ),
         (
             "it was removed since, and had taken nothing in since the change began",
-            Says::Short,
+            false,
             vec![term(2), entry(7)],
             [vec![removed(A), born(0)], restated(2).to_vec()].concat(),
         ),
         (
             "the target is an entry from before the change",
-            Says::Short,
+            false,
             vec![term(2), entry(7)],
             vec![],
         ),
         (
             "it had gone on to a later term before the change",
-            Says::Short,
+            false,
             vec![term(2), entry(7), term(3)],
             vec![],
         ),
         (
             "it was down as the change began, and what it held then was another store's",
-            Says::Short,
+            false,
             vec![term(2), entry(7), crashed(4)],
             [vec![born(0)], restated(2).to_vec()].concat(),
         ),
         (
             "the replayed log keeps the floor of a store that was lost",
-            Says::Short,
+            false,
             vec![term(2), installed(7, 2), crashed(4), refused(4)],
             vec![cut(1), at_incarnation(3, recovered(4, A, 2)), term(2)],
         ),
         (
             "it held the leader's log below the target, and took the rest since",
-            Says::Passes,
+            true,
             vec![term(2), entry(6)],
             vec![entry(7)],
         ),
         (
             "it started again since, and its disk holds the target",
-            Says::Passes,
+            true,
             vec![term(2), entry(7), crashed(4)],
             [vec![cut(8), entry(7)], restated(2).to_vec()].concat(),
         ),
         (
             "another store took the target since",
-            Says::Passes,
+            true,
             [
                 vec![term(2), entry(6), removed(A), born(0)],
                 restated(2).to_vec(),
@@ -1941,13 +1497,13 @@ fn check_13_reads_the_log_the_learner_had_in_the_leaders_term() {
             vec![entry(7)],
         ),
     ] {
-        assert_eq!(joined(&before, &since), expected, "{what}");
+        judged(what, passes, joined(&before, &since));
     }
 }
 
 /// What a store held counts until the leader hears a later one. Learner 4 has up to three
-/// stores, one after the other, at the incarnations 1 to 3 or at 9 and then 2, and it answers with 0
-/// while it has none. Such an answer can come late, and it takes nothing from a store that the leader hears
+/// stores, one after the other, at the incarnations 1 to 3, and it answers with 0 while it has
+/// none. Such an answer can come late, and it takes nothing from a store that the leader hears
 /// after it. Each trace is what the stores did since the leader of term 2 accepted the change,
 /// with what the leader heard of them, until it ended its round at 7.
 // D-216
@@ -1972,52 +1528,50 @@ fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
         ]
     };
     let gone_on = || vec![role(4, A, 3, "follower"), truncate(4, A, 7)];
-    for (what, expected, since) in [
+    for (what, passes, since) in [
         (
             "the store that held the target is lost, and the leader has not heard of it",
-            Says::Lost,
+            true,
             vec![store(1), to(7), lost(), store(2)],
         ),
         (
             "the leader has heard the next store, which is empty",
-            Says::Short,
+            false,
             vec![store(1), to(7), lost(), store(2), hears(2)],
         ),
         (
             "the leader has heard that there is no store",
-            Says::Short,
+            false,
             vec![store(1), to(7), lost(), hears(0)],
         ),
         (
             "it has heard so last, and there is another store by now, which is empty",
-            Says::Short,
+            false,
             vec![store(1), to(7), lost(), hears(0), store(2)],
         ),
         (
             "another store by now, which took the target",
-            Says::Passes,
+            true,
             vec![store(1), to(7), lost(), hears(0), store(2), to(7)],
         ),
         (
             "the answer that there is no store comes late, behind that of the store that is there",
-            Says::Passes,
+            true,
             vec![store(1), to(7), hears(0)],
         ),
-        // The trace is the same if the store was removed, a crash cut its removal from the trace, and
-        // the node came back without it. Then the answer is not late, and the check cannot tell.
         (
             "it comes late, and the node of the store is down",
-            Says::Passes,
+            true,
             vec![store(1), to(7), vec![crashed(4)], hears(0)],
         ),
         (
             "it comes late, and the store that the leader hears after it is lost by then",
-            Says::Passes,
+            true,
             vec![store(1), to(7), lost(), hears(0), hears(1)],
         ),
         (
             "it comes between the answers of two stores, and the later one was empty",
-            Says::Short,
+            false,
             vec![
                 store(1),
                 to(7),
@@ -2030,22 +1584,22 @@ fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
         ),
         (
             "the next store's answer comes behind it, and that store is empty",
-            Says::Short,
+            false,
             vec![store(1), to(7), lost(), hears(0), store(2), hears(2)],
         ),
         (
             "the next store held the target when the leader heard it",
-            Says::Passes,
+            true,
             vec![store(1), to(7), lost(), store(2), to(7), hears(2)],
         ),
         (
             "the next store took the target after that",
-            Says::Passes,
+            true,
             vec![store(1), to(7), lost(), store(2), hears(2), to(7)],
         ),
         (
             "the next store took the target after that, and went on to a later term",
-            Says::Lost,
+            true,
             vec![
                 store(1),
                 to(7),
@@ -2058,28 +1612,12 @@ fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
         ),
         (
             "an answer of the first store comes behind the next one's",
-            Says::Short,
+            false,
             vec![store(1), to(7), lost(), store(2), hears(2), hears(1)],
-        ),
-        // A number is a random draw, so which store came later is not in it.
-        (
-            "the later store has the lower number, and it is empty",
-            Says::Short,
-            vec![store(9), to(7), lost(), store(2), hears(2)],
-        ),
-        (
-            "the later store has the lower number, and an answer of the first one comes behind it",
-            Says::Short,
-            vec![store(9), to(7), lost(), store(2), hears(2), hears(9)],
-        ),
-        (
-            "the later store has the lower number, and took the target",
-            Says::Passes,
-            vec![store(9), to(7), lost(), store(2), to(7), hears(2)],
         ),
         (
             "the store that the leader has heard held the target, and is lost since",
-            Says::Lost,
+            true,
             vec![
                 store(1),
                 lost(),
@@ -2093,7 +1631,7 @@ fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
         (
             "the store that the leader has heard is lost since, and only the one before it held \
              the target",
-            Says::Short,
+            false,
             vec![
                 store(1),
                 to(7),
@@ -2106,7 +1644,7 @@ fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
         ),
         (
             "an answer of the first store says nothing against the second",
-            Says::Lost,
+            true,
             vec![
                 store(1),
                 lost(),
@@ -2119,7 +1657,7 @@ fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
         ),
         (
             "an answer of the first store comes while the node of the second is down",
-            Says::Passes,
+            true,
             vec![
                 store(1),
                 lost(),
@@ -2132,28 +1670,32 @@ fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
         (
             "the node refused another store before it had named it, and the first one's answer \
              comes late",
-            Says::Lost,
+            true,
             vec![store(1), to(7), lost(), lost(), store(2), hears(1)],
         ),
         (
             "a crash cut the loss of the first store from the trace, and the leader has heard the \
              next one",
-            Says::Short,
+            false,
             vec![store(1), to(7), stated(2), hears(2)],
         ),
         (
             "a crash cut the loss of the first store from the trace, and its answer comes late",
-            Says::Lost,
+            true,
             vec![store(1), to(7), stated(2), hears(1)],
         ),
     ] {
-        assert_eq!(joined(&[], &since.concat()), expected, "{what}");
+        let short = "before the learner's log reached its round target 7";
+        match joined(&[], &since.concat()) {
+            Ok(()) => assert!(passes, "{what}: passed"),
+            Err(why) => assert!(!passes && why.ends_with(short), "{what}: {why}"),
+        }
     }
 
     // The leader's record of a learner begins anew with each change. What it heard before that,
     // with no change under way or during an earlier one, says nothing of the stores since.
     let since = [store(1), to(7), lost()].concat();
-    assert_eq!(joined(&hears(0), &since), Says::Passes);
+    assert_eq!(joined(&hears(0), &since), Ok(()));
     let mut events = vec![
         (1, leader(1, A, 2)),
         (1, accepted(A, &[1, 3, 4], 2)),
@@ -2179,10 +1721,9 @@ fn check_13_counts_what_a_store_held_until_the_leader_hears_a_later_one() {
             events.push((other, heard(other, range, 4, word)));
             events.push((1, learner_round(A, 4, 1, true)));
             events.push((1, joint(1, A, &[1, 2, 4])));
-            // Its next store holds nothing, so the strict question names it.
             assert_eq!(
-                says(with_and_without_the_strict_question(&events)),
-                Says::Lost,
+                incoming_verdict(&events),
+                Ok(()),
                 "server {other}, range {range}, word {word}"
             );
         }
@@ -2246,9 +1787,6 @@ struct Learner {
     store: u64,
     /// How many entries that store's snapshot stands for.
     floor: usize,
-    /// How far the floor goes that the trace shows: that of the last store which had one, until a
-    /// creation says another.
-    shown: usize,
     term: u64,
     log: Entries,
     /// How many of the entries at the front of the log the store took before the change was
@@ -2434,11 +1972,6 @@ impl Learner {
                     },
                     store: self.store + 1,
                     floor: log.len(),
-                    shown: if log.is_empty() && !matches!(word, Word::Creation) {
-                        self.shown
-                    } else {
-                        log.len()
-                    },
                     term: at,
                     log,
                     old: 0,
@@ -2478,10 +2011,6 @@ impl Learner {
 /// at a start, since the leader accepted the change, and the leader has heard no later store.
 /// If it has heard last that there is none, that store has to be the one that is there. Every
 /// other learner fails. So does each one whose leader has accepted no change.
-///
-/// The strict question fails more of them: those whose log has no entry at the target, as the
-/// trace shows it at the end. The trace keeps the log of a store that has ended until it shows
-/// the next one, and its floor until it shows another.
 // D-216
 #[test]
 fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
@@ -2504,7 +2033,6 @@ fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
             let learner = Learner {
                 store: 1,
                 floor: 0,
-                shown: 0,
                 term,
                 log: vec![],
                 old: 0,
@@ -2524,22 +2052,17 @@ fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
         })
         .into();
     let (mut histories, mut failed, mut cut_after, mut grown_after) = (0, 0, 0, 0);
-    let (mut before_alone, mut heard_since, mut strict_alone) = (0, 0, 0);
+    let (mut before_alone, mut heard_since) = (0, 0);
     while let Some((learner, events, taken, (had, known))) = open.pop() {
         let passes = learner.accepted && learner.has_answered();
-        let events_of_all = [events.as_slice(), round.as_slice()].concat();
-        let [both, without] = with_and_without_the_strict_question(&events_of_all);
-        assert_eq!(without.is_ok(), passes, "{taken:?}: {without:?}");
-        let there = learner.log.len().max(learner.shown) >= 2;
-        assert_eq!(both.is_ok(), passes && there, "{taken:?}: {both:?}");
+        let verdict = incoming_verdict(&[events.as_slice(), round.as_slice()].concat());
+        assert_eq!(verdict.is_ok(), passes, "{taken:?}: {verdict:?}");
 
         let long = learner.ended.is_none() && learner.log.len() >= 2;
         histories += 1;
         failed += usize::from(!passes);
         // Where the log that the learner has now would have answered otherwise.
         cut_after += usize::from(passes && !long);
-        // Where the strict question alone names the entry.
-        strict_alone += usize::from(passes && !there);
         grown_after += usize::from(!passes && long);
         // Where the target was reached only before the change (D-196).
         before_alone += usize::from(!passes && had);
@@ -2579,134 +2102,8 @@ fn check_13_agrees_with_the_learners_own_history_on_every_short_one() {
             cut_after,
             grown_after,
             before_alone,
-            heard_since,
-            strict_alone
+            heard_since
         ),
-        (292_884, 247_998, 14_751, 84_161, 4_288, 1_230, 8_042)
-    );
-}
-
-// --- A server that lost its store votes no more ---
-
-/// What a server gave before it lost its store stands, and what it refuses afterwards is
-/// right. Another server's votes are its own affair, and so is a term that another one leads
-/// with an old vote of the lost store.
-// D-212
-#[test]
-fn votes_from_before_the_loss_and_refusals_after_it_are_no_violation() {
-    invariants::no_vote_after_a_loss(&[
-        voted(3, A, 1, 2, true, true),
-        voted(3, A, 1, 2, true, false),
-        refused(3),
-        leader(2, A, 1),
-        voted(3, A, 2, 1, false, true),
-        voted(3, A, 2, 1, false, false),
-        voted(1, A, 2, 2, true, true),
-        voted(1, A, 2, 2, true, false),
-        leader(2, A, 2),
-        role(3, A, 2, "follower"),
-    ])
-    .unwrap();
-}
-
-/// A vote after the loss is a violation, and so is a pre-vote, in every group on the server:
-/// one store holds them all. The verdict is on the first of them.
-// D-212
-#[test]
-fn a_vote_or_a_pre_vote_after_the_loss_is_a_violation_in_any_group() {
-    for (range, pre, what) in [
-        (A, false, "vote"),
-        (B, false, "vote"),
-        (B, true, "pre-vote"),
-    ] {
-        assert_eq!(
-            invariants::no_vote_after_a_loss(&[
-                voted(3, A, 4, 2, true, false),
-                refused(3),
-                refused(1),
-                voted(3, range, 5, 2, true, pre),
-                voted(1, range, 6, 2, true, false),
-            ])
-            .unwrap_err(),
-            format!(
-                "a lost store: server 3 lost its store and then gave server 2 its {what} in term 5 of group {range}"
-            )
-        );
-    }
-}
-
-/// And so is a term that the server leads after its loss, with the votes of the others.
-// D-212
-#[test]
-fn a_server_that_leads_after_its_loss_is_a_violation() {
-    assert_eq!(
-        invariants::no_vote_after_a_loss(&[
-            leader(3, A, 1),
-            refused(3),
-            voted(1, A, 2, 3, true, false),
-            voted(2, A, 2, 3, true, false),
-            leader(3, A, 2),
-        ])
-        .unwrap_err(),
-        "a lost store: server 3 lost its store and then led term 2 of group 2"
-    );
-}
-
-// --- A re-seeded store is told once that its loss is settled ---
-
-fn told(server: u64, range: u64, term: u64) -> TraceEvent {
-    TraceEvent::RaftReseedSettled {
-        server,
-        range,
-        term,
-    }
-}
-
-/// Each store of a server is told on its own, and in each group. The server's next loss ends
-/// what its stores were told, and a removal ends it for one replica.
-// D-212
-#[test]
-fn every_rebuilt_store_is_told_once_in_every_group() {
-    let events = [
-        (3, refused(3)),
-        (3, told(3, A, 1)),
-        (3, told(3, B, 1)),
-        (2, refused(2)),
-        (2, told(2, A, 1)),
-        (3, refused(3)),
-        (3, told(3, A, 2)),
-        (3, told(3, B, 1)),
-        (3, removed(B)),
-        (3, told(3, B, 4)),
-    ];
-    invariants::settled_once(
-        events
-            .iter()
-            .map(|(node, event)| Traced::new(Some(*node), event)),
-    )
-    .unwrap();
-}
-
-/// A second word for one store says that the first was lost. Another server's loss, and a
-/// removal on another node, end nothing here.
-// D-212
-#[test]
-fn a_store_that_is_told_a_second_time_is_a_violation() {
-    let events = [
-        (3, refused(3)),
-        (3, told(3, A, 1)),
-        (2, refused(2)),
-        (2, removed(A)),
-        (3, told(3, A, 4)),
-    ];
-    assert_eq!(
-        invariants::settled_once(
-            events
-                .iter()
-                .map(|(node, event)| Traced::new(Some(*node), event))
-        )
-        .unwrap_err(),
-        "a lost store: server 3 was told in term 1 that the loss of group 2 is settled, and \
-         again in term 4 on the same store"
+        (292_884, 247_998, 14_751, 84_161, 4_288, 1_230)
     );
 }

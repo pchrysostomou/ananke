@@ -26,9 +26,7 @@
 //! entry at or after the internal key of the user key at the snapshot, and answers
 //! with it if it is a write of that user key. [`SstReader::verify`] reads and checks
 //! every block; recovery runs it on every table the manifest lists, so bit rot is
-//! found at open rather than at the read that happens to hit it. It returns what the
-//! table holds ([`Contents`]), which recovery compares with the table's entry in the
-//! manifest: an intact table can still be another one (D-233). [`SstIter`] walks a
+//! found at open rather than at the read that happens to hit it. [`SstIter`] walks a
 //! table block by block, for scans and for compaction.
 
 use std::collections::VecDeque;
@@ -323,26 +321,9 @@ impl SstWriter {
     }
 }
 
-/// What a table holds, as [`SstReader::verify`] read it out of the table itself: the
-/// part of the table's entry in the manifest that the file can confirm or contradict
-/// ([`SstMeta::differs_from`](crate::manifest::SstMeta::differs_from)).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Contents {
-    /// The file's size.
-    pub bytes: u64,
-    /// Writes in it.
-    pub entries: u64,
-    /// The smallest and the largest user key, if it holds a write.
-    pub key_range: Option<(Bytes, Bytes)>,
-    /// The lowest and the highest sequence number, if it holds a write.
-    pub seq_range: Option<(Seq, Seq)>,
-}
-
 /// An open table: the index and bloom filter in memory, data blocks read on demand.
 pub struct SstReader<F: File> {
     file: F,
-    /// The file's size when it was opened, which is where the footer was found.
-    size: u64,
     index: Vec<IndexEntry>,
     bloom: Bloom,
     entries: u64,
@@ -403,7 +384,6 @@ impl<F: File> SstReader<F> {
         let index = Self::decode_index(&index, bloom_offset)?;
         Ok(Self {
             file,
-            size,
             index,
             bloom,
             entries,
@@ -472,18 +452,14 @@ impl<F: File> SstReader<F> {
         &self.bloom
     }
 
-    /// Reads and checks every data block, and returns what the table holds. It checks
-    /// the table against itself: whether this is the table that a manifest lists under
-    /// its number is for the caller to ask of what it returns
-    /// ([`SstMeta::differs_from`](crate::manifest::SstMeta::differs_from), D-233).
+    /// Reads and checks every data block.
     ///
     /// # Errors
     ///
     /// `InvalidData` at the first block that is torn, fails its crc, or does not
-    /// decode to internal keys in increasing order.
-    pub async fn verify(&self) -> io::Result<Contents> {
+    /// decode to keys in increasing order.
+    pub async fn verify(&self) -> io::Result<()> {
         let mut previous: Option<Vec<u8>> = None;
-        let mut seq_range: Option<(Seq, Seq)> = None;
         let mut count = 0;
         for entry in &self.index {
             let block = Self::read_sealed(&self.file, entry.offset, entry.len).await?;
@@ -506,10 +482,6 @@ impl<F: File> SstReader<F> {
                 {
                     return Err(invalid("keys out of order"));
                 }
-                let seq =
-                    ikey::seq_of(&key).ok_or_else(|| invalid("a key is not an internal key"))?;
-                let (lowest, highest) = seq_range.unwrap_or((seq, seq));
-                seq_range = Some((lowest.min(seq), highest.max(seq)));
                 if block_first.is_none() {
                     block_first = Some(key.clone());
                 }
@@ -523,19 +495,7 @@ impl<F: File> SstReader<F> {
         if count != self.entries {
             return Err(invalid("entry count does not match the footer"));
         }
-        // The index's first key is the first block's, which the walk has just checked.
-        let key_range = match (self.index.first(), &previous) {
-            (Some(first), Some(last)) => {
-                Some((ikey::decode(&first.first_key)?.0, ikey::decode(last)?.0))
-            }
-            _ => None,
-        };
-        Ok(Contents {
-            bytes: self.size,
-            entries: count,
-            key_range,
-            seq_range,
-        })
+        Ok(())
     }
 
     /// The newest write of `user` numbered at or below `snapshot` in this table, if

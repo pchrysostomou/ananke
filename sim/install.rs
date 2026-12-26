@@ -957,8 +957,8 @@ impl JoinerReseed {
             .count()
     }
 
-    /// The run's checks: no node stopped, checks 1 to 4, the commit majority, the range layer's
-    /// folds, check 15 among them (D-168), and no vote after a loss.
+    /// The run's checks: no node stopped, checks 1 to 4 and the range layer's folds, check 15
+    /// among them (D-168).
     ///
     /// # Errors
     ///
@@ -971,13 +971,9 @@ impl JoinerReseed {
         }) {
             return Err(format!("seed {seed}: server {server} stopped: {reason}"));
         }
-        // D-212: the commit majority too, because the joiner loses its store.
-        crate::raft_checks(&self.records, NODES_AT_ONCE, Variants::default())
+        ananke_raft::invariants::all(crate::traced(&self.records))
             .map_err(|violation| format!("seed {seed}: {violation}"))?;
         ananke_shard::invariants::all_for_moves(&self.records)
-            .map_err(|violation| format!("seed {seed}: {violation}"))?;
-        // D-212
-        ananke_raft::invariants::no_vote_after_a_loss(crate::traced(&self.records))
             .map_err(|violation| format!("seed {seed}: {violation}"))
     }
 }

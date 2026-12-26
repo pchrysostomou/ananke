@@ -5,12 +5,12 @@ use ananke_env::sim::TraceRecord;
 use super::Descriptors;
 use super::durable::RemovalDurability;
 use super::installed::{InstallCounts, InstalledStates};
-use super::returning::Returning;
+use super::stated::StartStates;
 
-/// How often check 21, check 23's fourth clause and check 24 had something to judge, over a
+/// How often check 21, check 8's start's clause and check 24 had something to judge, over a
 /// run or over the runs of a sweep added up. A check with nothing to look at passes and its
 /// verdict does not say so. So every test that runs the correct node over seeds, and has it
-/// pass these checks, prints this. D-216 names those that do not.
+/// pass these checks, prints this.
 // D-216
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Judged {
@@ -18,9 +18,9 @@ pub struct Judged {
     pub removals: usize,
     /// Check 21: the recoveries of a range whose replica the node had removed before.
     pub returns: usize,
-    /// Check 23's fourth clause: the starts that followed a crash.
+    /// Check 8's start's clause: the starts that followed a crash.
     pub starts: usize,
-    /// Check 23's fourth clause: the replicas that those starts had to name.
+    /// Check 8's start's clause: the replicas that those starts had to name.
     pub replicas: usize,
     /// Check 24: the takes and the installs.
     pub installs: InstallCounts,
@@ -40,7 +40,7 @@ impl std::fmt::Display for Judged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "check 21 judged {} recoveries after {} removals; check 23's fourth clause judged \
+            "check 21 judged {} recoveries after {} removals; check 8's start's clause judged \
              {} starts after a crash, which had {} replicas to name; {}",
             self.returns, self.removals, self.starts, self.replicas, self.installs
         )
@@ -54,19 +54,19 @@ impl std::fmt::Display for Judged {
 pub fn judged(records: &[TraceRecord]) -> Judged {
     let mut descriptors = Descriptors::default();
     let mut durability = RemovalDurability::default();
-    let mut returning = Returning::default();
+    let mut starts = StartStates::default();
     let mut installed = InstalledStates::default();
     for record in records {
         descriptors.push(record);
         durability.push(record, &descriptors);
-        returning.push(record);
+        starts.push(record);
         installed.push(record);
     }
     Judged {
         removals: durability.removals,
         returns: durability.returns,
-        starts: returning.starts,
-        replicas: returning.replicas,
+        starts: starts.starts,
+        replicas: starts.replicas,
         installs: installed.counts(),
     }
 }

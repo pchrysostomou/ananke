@@ -7,8 +7,7 @@
 //! before. No sweep of the correct node comes to that, because the answer and the next leader's
 //! first append have to cross within one message's delay. So nothing here is drawn but the
 //! elections and the order of the tasks. Every message takes [`DELAY`], the disk takes no time,
-//! and the run asks each leader at the moment that makes the two cross. The server itself keeps
-//! quiet meanwhile, because the crossing begins when it has just asked for votes.
+//! and the run asks each leader at the moment that makes the two cross.
 // D-216
 
 use std::time::Duration;
@@ -60,7 +59,6 @@ fn run(seed: u64) -> (u64, u64, Vec<TraceRecord>) {
     let node = |id: u64| usize::try_from(id - 1).expect("small");
     let cut_off = cluster.nodes[node(old)].0;
     let others = [next, next % NODES + 1].map(|id| cluster.nodes[node(id)].0);
-    until_it_has_asked_for_votes(&mut cluster);
 
     // The old leader hears the request after one delay and hands over at once. The next one
     // campaigns after two. The old one is cut off before the vote request reaches it, after
@@ -85,38 +83,6 @@ fn run(seed: u64) -> (u64, u64, Vec<TraceRecord>) {
     cluster.sim.heal();
     cluster.sim.run_for(Duration::from_secs(1));
     (old, next, cluster.sim.trace())
-}
-
-/// Runs until the server that is no voter any more has asked for votes, and has its answers.
-///
-/// It does not know that it is out. So it asks again whenever an election timeout has passed.
-/// Between the next leader's election and the end of the old leader's round, an answer would tell
-/// it the later term. The old leader would hear that term, and step down before it names the
-/// server. It asks again after the shortest election timeout at the earliest, which is 100 ms,
-/// and what the run times from here on takes less than 30. The steps are ticks, so every node's
-/// next tick stays as far off as it was when the run was timed.
-// D-216
-fn until_it_has_asked_for_votes(cluster: &mut Cluster) {
-    let from = cluster.sim.trace_len();
-    let deadline = cluster.sim.now() + raft::election_max() * 2;
-    let asked = |record: &TraceRecord| {
-        matches!(
-            record.event,
-            TraceEvent::RaftTerm {
-                server: TAKEN_ON,
-                range: FIRST_RANGE,
-                role: "pre-candidate",
-                ..
-            }
-        )
-    };
-    while !cluster.sim.trace_from(from).iter().any(asked) {
-        let seed = cluster.sim.seed();
-        assert!(cluster.sim.now() < deadline, "seed {seed}: it never asked");
-        cluster.sim.run_for(raft::TICK);
-    }
-    // The requests take one delay, and the answers another.
-    cluster.sim.run_for(raft::TICK);
 }
 
 /// Check 13 compares the log that the new voter had before it went on, and it passes the run, as

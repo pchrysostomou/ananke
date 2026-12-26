@@ -1,6 +1,6 @@
 //! `sim/split.rs` under the sweep (SHARD.md §10, §12): directed shapes about a split, on
 //! four nodes, nodes 1 to 3 the bootstrap nodes and node 4 a node that joins and holds
-//! nothing: (i), *overlap*, (ii), *vote*, and (iii), *crash*.
+//! nothing. Shapes (i), *overlap*, and (ii), *vote*, are built here; (iii) is Stage D's.
 //!
 //! Shape (i), at every tier (D-110): the correct system passes every seed, and on
 //! every seed the shape is built, its premise holds, and while the limit held a chunk of
@@ -33,23 +33,9 @@
 //! beside it the write takes effect on every seed at its own entry and again at each copy
 //! past the window. The copy after R merges back into P, which only the record stops, is
 //! Stage E's.
-//!
-//! Shape (iii), at every tier (D-179): node 4 crashes at the sync that makes its apply of a split
-//! durable, on every seed, comes back with both halves, and a client with the route from before
-//! the split and one with the new routes are served by both. Under
-//! `SplitNotAtomicWithDescriptor` (D-181) it comes back with P as it was before the split, and a
-//! write that the old route takes is lost.
-//!
-//! `sim/split/restated.rs`, at every tier (D-232): P's leader crashes with the split on its disk
-//! and before it has traced it, with both followers down. On every seed it comes back, votes in
-//! the right half and tells the meta range of the left one, and checks 20 and 16 take that for
-//! what it is.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
 // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
-// D-179: shape (iii).
-// D-181: shape (iii) under `SplitNotAtomicWithDescriptor`.
-// D-232: a leader that comes back with a split no node has traced.
 
 use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
@@ -59,11 +45,7 @@ use ananke_shard::client::RangedRequest;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::split::crash::{Recovered, SplitCrash, crash_splitting};
-use ananke_sim::split::restated::{self, Order, Restated, crash_before_the_trace};
-use ananke_sim::{
-    lin, r#move, raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace,
-};
+use ananke_sim::{raft, seeds, split, sweep, tally, variant_violation, verdict, write_trace};
 
 /// The right half's votes and pre-votes `x` granted before `x` created the right half:
 /// none on the correct system, which keeps a placeholder there and grants nothing.
@@ -101,45 +83,12 @@ fn created_after_heal(report: &split::Report) -> Option<u64> {
     )
 }
 
-/// The right half has its first leader before a minimum election timeout has passed since its
-/// second replica was made. One replica asks for pre-votes from the start (Q21), and the
-/// others grant them: they begin in a term above 0, but they have never run, so they have no
-/// promise to keep as a server that starts has (D-215).
-///
-/// # Errors
-///
-/// How long it took, or that a replica or the leader is missing.
-// D-215
-fn the_right_half_elects_at_once(report: &split::Report) -> Result<(), String> {
-    let (_, right) = report.split.ok_or("no split")?;
-    let mut made = report.records.iter().filter(
-        |record| matches!(&record.event, TraceEvent::RangeCreated { range, .. } if *range == right),
-    );
-    let elected = report.records.iter().find(
-        |record| matches!(&record.event, TraceEvent::RaftLeader { range, .. } if *range == right),
-    );
-    let took = made
-        .nth(1)
-        .zip(elected)
-        .map(|(second, elected)| elected.at.duration_since(second.at));
-    if took.is_some_and(|took| took < raft::ELECTION_MIN) {
-        return Ok(());
-    }
-    Err(format!(
-        "seed {}: the right half has its first leader {took:?} after its second replica was made, \
-         where a replica that keeps no promise votes at once (SHARD.md §5, Q21)",
-        report.seed
-    ))
-}
-
 /// Shape (ii) on the correct system, every seed of the tier: the run passes its checks,
 /// the shape is built and a vote request of the right half reached `x` before `x`
 /// created it, and `x` granted none of them. `x`'s right half comes once the crashed
 /// node is back and the right half elects without `x`, from that leader's stream to `x`'s
 /// placeholder: measured before it was asserted, on the first seeds, 2.1 to 2.6 s after
-/// the heal, past the ten maximum election timeouts the crashed node is down for. Before
-/// that the other two elect its first leader at once: over a thousand seeds this took 22 ms at
-/// the median and 35 ms at most, from when the second of them was made (D-215).
+/// the heal, past the ten maximum election timeouts the crashed node is down for.
 #[test]
 fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
     let seeds = seeds();
@@ -147,8 +96,7 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run(seed, RangeVariants::correct());
-        let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&report.records);
         let outcome = report.check().and_then(|()| report.shape()).and_then(|()| {
             match grants_by_x_before_its_creation(&report) {
                 0 => Ok(()),
@@ -160,7 +108,6 @@ fn every_seed_of_the_vote_shape_passes_on_the_correct_node() {
                 )),
             }
         });
-        let outcome = outcome.and_then(|()| the_right_half_elects_at_once(&report));
         if outcome.is_err() {
             write_trace(&format!("split-vote-{seed}"), &report.jsonl());
         }
@@ -355,8 +302,7 @@ fn every_seed_of_the_overlap_shape_passes_on_the_correct_node() {
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run_overlap(seed, RangeVariants::correct());
-        let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&report.records);
         let mut measured = OverlapMeasured::default();
         let outcome = report
             .check()
@@ -668,8 +614,7 @@ fn a_checkpoint_refused_for_overlap_from_before_its_ranges_split_is_retaken_on_e
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run_overlap_resplit(seed, NodeVariants::correct());
-        let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&report.records);
         let mut measured = ResplitMeasured::default();
         let outcome = report
             .check()
@@ -798,8 +743,7 @@ fn a_replica_cut_off_from_its_first_start_is_installed_and_not_created_twice() {
         if let Some(why) = &report.unbuilt {
             return Err(format!("seed {seed}: not built: {why}"));
         }
-        let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&report.records);
         report.check()?;
         let x = report.x;
         let on_x = |record: &&TraceRecord| record.node.is_some_and(|n| u64::from(n.get()) == x);
@@ -1018,8 +962,7 @@ fn a_late_copy_of_a_write_refused_at_apply_is_refused_at_receipt_and_takes_effec
     let judged = std::sync::Mutex::new(Judged::default());
     let outcomes = sweep(seeds, |seed| {
         let report = split::run_late_copy(seed, RangeVariants::correct());
-        let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&report.records);
         let outcome = report
             .built()
             .and_then(|()| report.refused_at_apply())
@@ -1937,8 +1880,7 @@ fn a_copy_of_the_write_at_the_leader_while_node_4_refuses_the_write_takes_effect
     let outcomes = sweep(seeds, |seed| -> Result<CopySeed, String> {
         let correct =
             split::run_unheld_copy(seed, (RangeVariants::correct(), NodeVariants::correct()));
-        let had = invariants::judged(&correct.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&correct.records);
         let returned = once_past_the_copy(&correct);
         if returned.is_err() {
             write_trace(&format!("split-unheld-copy-{seed}"), &correct.jsonl());
@@ -2138,8 +2080,7 @@ fn a_replica_that_answered_the_write_not_leader_proposes_its_late_copy_and_the_w
     // Whether the write took effect twice under each of the two client variants.
     let outcomes = sweep(seeds, |seed| -> Result<[bool; 2], String> {
         let correct = run(seed, &[], NodeVariants::correct());
-        let had = invariants::judged(&correct.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&correct.records);
         let once = once_by_the_late_copy(&correct, true).and_then(|()| {
             let writer = &correct.stats[0];
             if (writer.waited_out, writer.returned_waiting) != (1, 0) {
@@ -2342,8 +2283,7 @@ fn a_follower_proposes_the_late_copy_of_a_write_its_leader_applied_until_session
             (RangeVariants::correct(), NodeVariants::correct()),
             split::NODES,
         );
-        let had = invariants::judged(&ours.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&ours.records);
         let ours_twice =
             twice_after_it_returned(&ours, "D-195's client", &[split::NODES, split::FOLLOWER])
                 .and_then(|()| ours.writes_keep_their_seq());
@@ -2439,8 +2379,7 @@ fn a_lookup_a_node_with_no_replica_of_the_system_range_refuses_goes_on_to_the_ne
             split::ClientCase::LookupPastNoReplica,
             split::ClientNet::Lossless,
         );
-        let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&report.records);
         let outcome = report.built().and_then(|()| {
             for n in [split::UNHELD_WRITER, split::UNHELD_READER] {
                 let operation = report.operation(n);
@@ -2557,8 +2496,7 @@ fn a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looke
             split::ClientCase::EveryServerRefuses,
             split::ClientNet::Lossless,
         );
-        let had = invariants::judged(&report.records);
-        *tally(&judged) += had;
+        *tally(&judged) += invariants::judged(&report.records);
         let outcome = report.built().and_then(|()| {
             let write = report.operation(split::UNHELD_WRITER);
             let mut sent: Vec<u64> = write.sends.iter().map(|send| send.0).collect();
@@ -2620,230 +2558,4 @@ fn a_write_every_server_refuses_with_no_replica_is_abandoned_and_its_range_looke
         outcomes.iter().filter(|outcome| outcome.is_ok()).count()
     );
     verdict(&outcomes).unwrap_or_else(|why| panic!("K4's exhaustion: {why}"));
-}
-
-/// What is asked of a run of shape (iii) whose node 4 came back with both halves: every check, the
-/// write by the old route proposed by the right half alone and read by the new one, both halves'
-/// values from before the crash and after it, and that node 4 itself serves the two.
-fn split_in_one(run: &SplitCrash, right: u64) -> Result<(), String> {
-    run.check()?;
-    run.both_halves_serve()?;
-    run.node_4_serves()?;
-    let took = run.took_the_stale_write();
-    if run.lost()? || took.is_empty() || took.iter().any(|(range, _)| *range != right) {
-        return Err(format!(
-            "seed {}: the write by the old route was proposed at {took:?} and the right half is \
-             range {right}",
-            run.seed
-        ));
-    }
-    Ok(())
-}
-
-/// Shape (iii) on the correct node, at every tier (SHARD.md §10, §12): on every seed node 4
-/// crashes within [`split::crash::LOOK`] of the sync of its apply of the split, and comes back
-/// with both halves, each with its own span. A client with the route from before the split, sent
-/// to node 4, is told of both and writes through the right half. Node 4 is given the lead of both
-/// halves, and a client with the new routes reads that write and what was written before the
-/// split, and writes to both.
-// D-179
-#[test]
-fn a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves() {
-    let count = seeds();
-    let outcomes = sweep(count, |seed| -> Result<_, String> {
-        let run = crash_splitting(seed, RangeVariants::correct());
-        let window = run.window()?;
-        let back = run.recovered()?;
-        if back != Recovered::BothHalves {
-            return Err(format!("seed {seed}: node 4 came back with {back:?}"));
-        }
-        split_in_one(&run, window.right)?;
-        Ok((window.waited, window.lived, window.again))
-    });
-    let windows = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
-    let windows = windows.unwrap_or_else(|why| panic!("{why}"));
-    println!(
-        "split (iii): {count} crashes at the apply of a split, at most {:?} after the sync, which \
-         came at most {:?} after the commit; {} with a second sync before the crash",
-        windows.iter().map(|window| window.1).max(),
-        windows.iter().map(|window| window.0).max(),
-        windows.iter().filter(|window| window.2).count()
-    );
-}
-
-/// Whether check 20 holds node 3's vote in the right half by its restatement and by nothing else:
-/// with every `RangesRestated` out of the trace the vote is one of a node that holds no replica.
-fn votes_by_its_restatement(run: &Restated, order: &Order) -> Result<(), String> {
-    let mut unstated = invariants::PlaceholderGrantsNothing::default();
-    for record in &run.records {
-        if !matches!(record.event, TraceEvent::RangesRestated { .. }) {
-            unstated.push(record);
-        }
-    }
-    let said = unstated.verdict().err().unwrap_or_default();
-    let vote = format!("node {} granted range {}'s", restated::LEADER, order.right);
-    if said.contains(&vote) && said.contains("from a node that holds no replica of it") {
-        return Ok(());
-    }
-    let seed = run.seed;
-    Err(format!(
-        "seed {seed}: check 20 without a restatement says {said:?}"
-    ))
-}
-
-/// Whether check 16 lets what the meta range names of P wait for the first apply of the split
-/// that a node traces, and no longer, and lets it wait for node 3's statement alone: with that
-/// out of the trace it fails at the record where the meta range names P. How many it let wait.
-// D-192
-fn waits_for_the_first_apply(run: &Restated, order: &Order) -> Result<usize, String> {
-    let (seed, records) = (run.seed, &run.records[..]);
-    let split = |record: &TraceRecord| {
-        matches!(record.event, TraceEvent::RangeDescriptor { range: split::PARENT, generation, .. }
-            if generation == order.generation)
-    };
-    let landed = records[order.traced..].iter().position(split);
-    let landed = order.traced + landed.ok_or_else(|| format!("seed {seed}: P was not split"))?;
-    let mut checker = invariants::folded(&records[..=order.named]);
-    let mut counts = vec![(checker.meta().waiting(), checker.meta().agreed())];
-    checker.extend(&records[order.named + 1..landed]);
-    counts.push((checker.meta().waiting(), checker.meta().agreed()));
-    checker.extend(&records[landed..=landed]);
-    counts.push((checker.meta().waiting(), checker.meta().agreed()));
-    let waited = checker.meta().waited();
-    if waited == 0 || counts != [(1, 0), (waited, 0), (0, waited)] {
-        return Err(format!(
-            "seed {seed}: check 16 let {waited} descriptors wait, and stood at {counts:?} where the \
-             meta range named P, before the first apply of the split, and after it"
-        ));
-    }
-    let mut unstated = invariants::folded(&records[..order.crashed]);
-    for record in &records[order.crashed..=order.named] {
-        if !split(record) {
-            unstated.push(record);
-        }
-    }
-    let said = unstated.verdict_of(Fold::MetaNeverGoesBack);
-    let said = said.err().unwrap_or_default();
-    let names = format!(
-        "names range {} at generation {}",
-        split::PARENT,
-        order.generation
-    );
-    if said.contains(&names) && said.contains("which check 7 had not traced before it") {
-        return Ok(waited);
-    }
-    Err(format!(
-        "seed {seed}: check 16 without node 3's statement says {said:?}"
-    ))
-}
-
-/// P's leader crashes once the split is on its disk and before it has traced it, with both
-/// followers down (`sim/split/restated.rs`). On every seed it says at its next start that it
-/// holds both halves, before any node has traced the split; the meta range applies what it says of
-/// P before that too; and it votes in the right half, though it never traced how it came by it.
-/// Every check passes to the run's end. Check 20 holds the vote, and check 16 lets the meta
-/// range's descriptor wait, by the statement alone: without it each fails there. Before this,
-/// check 20 had one seed of the sharded sweep for it (9699), and check 16 had none.
-// D-232
-#[test]
-fn a_leader_back_with_a_split_no_node_has_traced_votes_in_it_and_tells_the_meta_range() {
-    let count = seeds();
-    let outcomes = sweep(count, |seed| -> Result<usize, String> {
-        let run = crash_before_the_trace(seed);
-        run.check()?;
-        let order = run.order()?;
-        votes_by_its_restatement(&run, &order)?;
-        waits_for_the_first_apply(&run, &order)
-    });
-    let waited = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
-    let waited = waited.unwrap_or_else(|why| panic!("{why}"));
-    println!(
-        "a restated split: {count} seeds; the meta range named the left half before its first \
-         trace {} times, {} of the seeds more than once",
-        waited.iter().sum::<usize>(),
-        waited.iter().filter(|times| **times > 1).count()
-    );
-}
-
-/// Shape (iii) where a split's apply is two batches. The crash falls after the first, the applied
-/// index. If the second is not on the disk by then, node 4 comes back with P past the split and
-/// with its old span, and with no right half. At that start check 7 says that P's descriptor is
-/// not the one of the other replicas, and check 8 that the right half is missing. Node 4 leads P
-/// then, and takes the write by the old route, which the right half's reader does not find: the
-/// clients' history has no order on that key. Raft's state machine safety, check 4, trips on the
-/// same write, which node 4 applies and the other replicas of P refuse. If the second batch is
-/// there, the run is the correct one's.
-///
-/// Whether it is there is the disk's draw. Over seeds 0 to 999 it was missing on 990, all of the
-/// first twenty and 98 of the first hundred among them. So nine seeds in ten are asked for, at
-/// every tier (D-061).
-// D-181
-#[test]
-fn a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write() {
-    let two = RangeVariants::of(&[RangeVariant::SplitNotAtomicWithDescriptor]);
-    let count = seeds();
-    let outcomes = sweep(count, |seed| -> Result<bool, String> {
-        let run = crash_splitting(seed, two);
-        let window = run.window()?;
-        if run.recovered()? == Recovered::BothHalves {
-            return split_in_one(&run, window.right).map(|()| false);
-        }
-        let start = invariants::folded_for_moves(&run.records[..=run.back_at(&window)?]);
-        let (split, right) = (window.split, window.right);
-        for (fold, words) in [
-            (
-                Fold::DescriptorAgreement,
-                format!("replica of range 2 was restated at index {split}"),
-            ),
-            (
-                Fold::RightHalf,
-                format!("no replica of the right half {right}"),
-            ),
-        ] {
-            let said = start.verdict_of(fold).err().unwrap_or_default();
-            if !said.contains(&words) || !said.contains("ode Some(4)") && !said.contains("node 4") {
-                return Err(format!(
-                    "seed {seed}: at node 4's start {fold:?} says {said:?}"
-                ));
-            }
-        }
-        let mut raft = r#move::raft_checker();
-        raft.extend(ananke_sim::traced(&run.records));
-        let said = raft.verdict().err().unwrap_or_default();
-        // In the order in which the two replicas applied it.
-        let differ = [
-            "was applied to effect applied on one server and out_of_span on server",
-            "was applied to effect out_of_span on one server and applied on server 4",
-        ];
-        let told = differ.iter().any(|words| said.contains(words));
-        if !said.starts_with("state machine safety: ") || !told {
-            return Err(format!(
-                "seed {seed}: of the stale write Raft's checks say {said:?}"
-            ));
-        }
-        let took = run.took_the_stale_write();
-        let order = lin::check(&run.history());
-        let on_the_key = order.as_ref().is_err_and(|why| {
-            !why.exhausted && why.key.as_ref() == split::crash::STALE_KEY.as_bytes()
-        });
-        if took != [(split::PARENT, split::crash::VICTIM)] || !run.lost()? || !on_the_key {
-            return Err(format!(
-                "seed {seed}: the write by the old route was proposed at {took:?}, and the \
-                 history says {order:?}"
-            ));
-        }
-        Ok(true)
-    });
-    let caught = outcomes.into_iter().collect::<Result<Vec<_>, _>>();
-    let caught = caught.unwrap_or_else(|why| panic!("{why}"));
-    let caught = caught.into_iter().filter(|caught| *caught).count();
-    println!(
-        "split (iii): under SplitNotAtomicWithDescriptor node 4 came back with P as it was before \
-         the split, and a write was lost, on {caught}/{count} seeds"
-    );
-    let at_least = count * 9 / 10;
-    assert!(
-        caught as u64 >= at_least,
-        "{caught} of {count} crashes fell between the two batches, and {at_least} should (D-181)"
-    );
 }

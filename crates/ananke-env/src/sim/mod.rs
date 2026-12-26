@@ -113,7 +113,6 @@ pub struct FsFaults {
     /// complete at the instant it was issued and draws nothing. With a range, an
     /// operation in flight when the node crashes never reaches the disk, and the
     /// time between a write and its sync is a real window for a crash to land in.
-    /// [`Sim::set_disk_delay`] gives one node another range while a run goes on.
     pub latency_max: Duration,
 }
 
@@ -241,7 +240,7 @@ impl TraceRecord {
 pub struct RunHeader {
     pub(crate) config: SimConfig,
     pub(crate) policy: Policy,
-    pub(crate) clocks: Vec<(NodeId, clock::NodeClock)>,
+    pub(crate) clocks: Vec<(NodeId, i64, i64)>,
     pub(crate) addrs: Vec<(std::net::SocketAddr, NodeId)>,
 }
 
@@ -253,30 +252,10 @@ impl RunHeader {
             clocks: st
                 .nodes
                 .iter()
-                .map(|(id, n)| (*id, n.clock.clone()))
+                .map(|(id, n)| (*id, n.skew_nanos, n.drift_ppm))
                 .collect(),
             addrs: st.fabric.known.iter().map(|(a, n)| (*a, *n)).collect(),
         }
-    }
-
-    /// How the run was scheduled (D-016).
-    // D-166: a check of a run reads its policy and its clocks from its header.
-    #[must_use]
-    pub fn policy(&self) -> Policy {
-        self.policy
-    }
-
-    /// The clock the run gave `node`: its offset in nanoseconds and its rate error in parts
-    /// per million. `None` for a node the run never added. The rate is the clock's for the
-    /// whole run. The offset is its own until it starts again ([`Sim::start_clock`]):
-    /// [`node_time`](Self::node_time) knows the starts, and this does not say them.
-    // D-166, D-215
-    #[must_use]
-    pub fn clock_of(&self, node: NodeId) -> Option<(i64, i64)> {
-        self.clocks
-            .iter()
-            .find(|(id, _)| *id == node)
-            .map(|(_, clock)| (clock.skew_nanos, clock.drift_ppm))
     }
 
     /// What `node`'s clock read when global virtual time was `global`, by the skew and
@@ -288,8 +267,8 @@ impl RunHeader {
     pub fn node_time(&self, node: NodeId, global: Instant) -> Option<Instant> {
         self.clocks
             .iter()
-            .find(|(id, _)| *id == node)
-            .map(|(_, clock)| clock.reads(global))
+            .find(|(id, _, _)| *id == node)
+            .map(|&(_, skew_nanos, drift_ppm)| state::clock_reads(skew_nanos, drift_ppm, global))
     }
 }
 
@@ -402,11 +381,8 @@ impl Sim {
         st.nodes.insert(
             id,
             state::Node {
-                clock: clock::NodeClock {
-                    skew_nanos,
-                    drift_ppm,
-                    starts: Vec::new(),
-                },
+                skew_nanos,
+                drift_ppm,
                 protocol,
                 sched,
                 ranges: BTreeMap::new(),
@@ -598,117 +574,6 @@ impl Sim {
         }
     }
 
-    /// Keeps every frame that is under way from `from` to `to` where it is, until
-    /// [`release_frames`](Self::release_frames), and says how many there are: a network may
-    /// hold a message for any time, while a later one passes it. What `from` sends from now on
-    /// takes its usual time, and so does a frame that still waits in its sending socket's
-    /// queue. A frame that is held outlives the process that sent it, as any frame under way
-    /// does. This draws nothing. Recorded as `FramesHeld`, if any frame is.
-    // D-215: an answer to an append of an earlier office.
-    pub fn hold_frames(&mut self, from: NodeId, to: NodeId) -> usize {
-        let mut st = self.shared.lock();
-        let now = st.now;
-        let frames = st.fabric.hold(from, to, now);
-        if frames > 0 {
-            st.record(Some(from), TraceEvent::FramesHeld { from, to, frames });
-        }
-        frames
-    }
-
-    /// Lets the frames that [`hold_frames`](Self::hold_frames) keeps between the two nodes
-    /// arrive now, in the order in which they were due, and says how many there are. A blocked
-    /// link or a receiver without a socket loses them, as it does any other frame. Recorded as
-    /// `FramesReleased`, if any frame was held.
-    // D-215: an answer to an append of an earlier office.
-    pub fn release_frames(&mut self, from: NodeId, to: NodeId) -> usize {
-        let mut st = self.shared.lock();
-        let frames = st.release_frames(from, to);
-        if frames > 0 {
-            st.record(Some(from), TraceEvent::FramesReleased { from, to, frames });
-        }
-        frames
-    }
-
-    /// Starts `node`'s clock again from zero, as a process's clock starts with it (D-013): what
-    /// its peers have from the last process is then a time that this one has yet to read.
-    /// Without this call the clock runs on over a crash and a restart. The wall clock runs on
-    /// in any case. Call it between the crash and the first task of the new process. This draws
-    /// nothing. Recorded as `ClockStarted`.
-    ///
-    /// # Panics
-    ///
-    /// If `node` was not added to this simulation, or if a task of it is alive, whose timers
-    /// are set by the clock as it runs.
-    // D-215: an answer to an append of an earlier office.
-    pub fn start_clock(&mut self, node: NodeId) {
-        let mut st = self.shared.lock();
-        let alive = st.tasks.values().any(|task| task.node == node);
-        assert!(
-            !alive,
-            "node {node} runs, and its timers are set by its clock"
-        );
-        let now = st.now;
-        let Some(of) = st.nodes.get_mut(&node) else {
-            panic!("unknown node {node}");
-        };
-        of.clock.starts.push(now);
-        st.record(Some(node), TraceEvent::ClockStarted { node });
-    }
-
-    /// Stops `node`'s process, as a stopped machine or a process that gets no processor does:
-    /// none of its tasks runs until [`resume`](Self::resume), or until a
-    /// [`crash`](Self::crash) ends the process.
-    ///
-    /// Everything outside the process goes on. The node's clock runs, so its timers fall due.
-    /// What its peers send is delivered and waits at its sockets, and what it sent before is
-    /// delivered to them. A disk operation that is under way reaches the disk when the process
-    /// runs again, or never if the node crashes first.
-    ///
-    /// A pause draws nothing, so the draws of a run do not move with it. Recorded as
-    /// `NodePaused`. A node that stands still already is left as it is.
-    ///
-    /// # Panics
-    ///
-    /// If `node` was not added to this simulation.
-    // D-215: a server whose process stood still.
-    pub fn pause(&mut self, node: NodeId) {
-        let mut st = self.shared.lock();
-        assert!(st.nodes.contains_key(&node), "unknown node {node}");
-        if st.pause(node) {
-            st.record(Some(node), TraceEvent::NodePaused { node });
-        }
-    }
-
-    /// Lets `node`'s process run again after a [`pause`](Self::pause). Every task whose timer
-    /// fell due or whose message came meanwhile is runnable now, and the scheduling policy
-    /// says which of them runs first, as it does for any others. Recorded as `NodeResumed`. A
-    /// node that does not stand still is left as it is.
-    // D-215: a server whose process stood still.
-    pub fn resume(&mut self, node: NodeId) {
-        let mut st = self.shared.lock();
-        if st.resume(node) {
-            st.record(Some(node), TraceEvent::NodeResumed { node });
-        }
-    }
-
-    /// Makes every filesystem operation that `node` issues from now on take between `min` and
-    /// `max`, in place of [`FsFaults::latency_min`] and [`FsFaults::latency_max`]: a disk that
-    /// is slow for a while. It holds until the next call for the node, also over a crash. The
-    /// delay is drawn as the configuration's is, and a `max` of zero draws nothing. An
-    /// operation that is under way keeps the time it has. Recorded as `DiskDelaySet`.
-    ///
-    /// # Panics
-    ///
-    /// If `node` was not added to this simulation, or if `min` is more than `max`.
-    // D-215: a server that waits for a slow write.
-    pub fn set_disk_delay(&mut self, node: NodeId, min: Duration, max: Duration) {
-        assert!(min <= max, "the least delay must not exceed the most");
-        let mut st = self.shared.lock();
-        assert!(st.nodes.contains_key(&node), "unknown node {node}");
-        st.node_fs(node).delay = Some((min, max));
-        st.record(Some(node), TraceEvent::DiskDelaySet { node, min, max });
-    }
-
     /// Marks `node` as starting again after a crash: records `NodeRestarted`. Spawning
     /// the node's tasks on `sim.env(node)` afterwards is the restart itself; what the
     /// tasks find on disk is what survived the crash.
@@ -720,7 +585,6 @@ impl Sim {
 
     /// Kills every task on `node`, unbinds its sockets, and applies the §1.3 crash
     /// model to its disk. Call [`restart`](Self::restart) and spawn again to bring it back.
-    /// A [`pause`](Self::pause) of the node ends with the process.
     pub fn crash(&mut self, node: NodeId) {
         let futures: Vec<BoxFuture> = {
             let mut st = self.shared.lock();
@@ -734,7 +598,6 @@ impl Sim {
                 .into_iter()
                 .filter_map(|id| st.remove_task(id))
                 .collect();
-            st.resume(node);
             st.fabric.remove_node_sockets(node);
             st.apply_crash_faults(node);
             st.record(Some(node), TraceEvent::NodeCrashed { node });

@@ -264,10 +264,6 @@ pub fn say(line: impl Into<String>) {
 /// Locks a tally that the inputs of one [`sweep`] share. Every lock they share is taken
 /// here (D-198).
 ///
-/// The lock is held to the end of the statement that takes it. So what is added is computed in
-/// a statement before that one: in `*tally(&sum) += fold(trace)` the lock comes first, and the
-/// other workers wait for the fold.
-///
 /// An input that panics while it holds the tally poisons it. Taking the poison as an
 /// error would fail every input that reaches the tally later. Which ones those are
 /// depends on the workers, and [`sweep`] would name them and resume the lowest one's

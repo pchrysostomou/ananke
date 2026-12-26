@@ -26,14 +26,12 @@
 //! Recovery reads `CURRENT` and the manifest it names, opens and fully verifies
 //! every table listed, dropping one it cannot read and reporting the writes lost
 //! with it, removes orphans, and replays the log from one past the manifest's
-//! `flushed_seq`. A table that is intact and is not the one the manifest describes
-//! under its number, by its size, its number of writes, its first and last key and its
-//! range of sequence numbers, is dropped in the same way (D-233). If `CURRENT` or that
-//! manifest cannot be read the open fails, unless `allow_manifest_fallback` is set: then
-//! the newest older manifest whose every table is intact is used and `CURRENT` rewritten to
-//! say so. A log whose first record is past the manifest's head is missing its head: the
-//! open fails unless `allow_head_gap` is set, and then the log is discarded and the tables
-//! are the state. Either way what comes back is a state that existed.
+//! `flushed_seq`. If `CURRENT` or that manifest cannot be read the open fails,
+//! unless `allow_manifest_fallback` is set: then the newest older manifest whose
+//! every table is intact is used and `CURRENT` rewritten to say so. A log whose
+//! first record is past the manifest's head is missing its head: the open fails
+//! unless `allow_head_gap` is set, and then the log is discarded and the tables are
+//! the state. Either way what comes back is a state that existed.
 //!
 //! A span's keys can be replaced in a running engine (D-054): [`Engine::checkpoint_span`]
 //! writes the newest live write of every key of a span as a store of its own, and
@@ -55,8 +53,6 @@
 //! keys out, puts the source's in, and carries the receiver's own writes, the repair,
 //! as a table of its own at the number after the install's, all in the one manifest
 //! switch; and [`Engine::delete_ranges`] is the install of nothing over the set.
-//! [`Engine::delete_ranges_traced`] is that delete with an event of its caller's, which the
-//! engine traces at the switch (D-167).
 //!
 //! The [`Variant`]s for the crash sweep: [`Variant::Correct`];
 //! [`Variant::NoWalBeforeMemtable`], which applies and acknowledges a write before
@@ -73,12 +69,9 @@
 //! numbers; [`Variant::InstallSwitchPerSpan`], whose install of several spans
 //! switches them one at a time; [`Variant::RepairAfterSwitch`], whose install puts
 //! the repair in with a switch after its own; [`Variant::RepairBeforeSwitch`], whose
-//! install puts the repair in with a switch before its own;
+//! install puts the repair in with a switch before its own; and
 //! [`Variant::CheckpointVersionPerSpan`], whose checkpoint of several spans copies
-//! each at its own version; and [`Variant::OpenIgnoresEntry`], which takes any intact
-//! table for the one the manifest lists. The last one is caught by the crate's own tests
-//! and by no storage sweep: no run of those was seen to put one table in another's place.
-//! A broken server's snapshot stream does, and the tests of such servers run it beside them.
+//! each at its own version.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -173,11 +166,6 @@ pub enum Variant {
     /// spans' copies is in the later span's copy and not in the earlier's.
     // PROPOSED(D-068): the checkpoint of several spans, at one version.
     CheckpointVersionPerSpan,
-    /// An open checks each table against itself and never against its entry in the
-    /// manifest. An intact table that is not the one listed under its number goes into
-    /// service, and the keys that the entry promises are gone without a word.
-    // D-233: a table is compared with its entry in the manifest.
-    OpenIgnoresEntry,
 }
 
 /// How to open an [`Engine`].
@@ -620,8 +608,6 @@ struct Flusher {
 pub(crate) struct Shared<E: Environment> {
     pub(crate) env: E,
     pub(crate) config: EngineConfig,
-    /// What the open found in the directory ([`Engine::found`]).
-    found: Vec<PathBuf>,
     wal: Wal<E>,
     pub(crate) tables: Mutex<Tables<E>>,
     flusher: Mutex<Flusher>,
@@ -726,8 +712,7 @@ pub enum Rejected {
     Unreadable,
     /// A table it lists is not on disk.
     TableMissing(u64),
-    /// A table it lists does not open, fails its checks or is not the table that the
-    /// manifest describes.
+    /// A table it lists does not open or fails its checks.
     TableDamaged(u64),
 }
 
@@ -750,8 +735,7 @@ pub struct EngineRecovery {
     /// Every table the manifest lists, dropped ones included: what the file on disk
     /// says, whether or not the trace saw it written.
     pub tables: Vec<SstMeta>,
-    /// Tables the manifest lists that could not be read, or in whose place another
-    /// table was found (D-233); their writes are lost.
+    /// Tables the manifest lists that could not be read; their writes are lost.
     pub dropped: Vec<SstMeta>,
     /// Files no manifest referred to, removed.
     pub orphans: usize,
@@ -763,12 +747,12 @@ pub struct EngineRecovery {
 
 impl EngineRecovery {
     /// Whether the recovery lost writes in the middle of the state (D-022): a
-    /// table the manifest listed that could not be read or was not the one it
-    /// describes, a fallback onto an older manifest, a discarded log head, a log
-    /// stopped short at a bad checksum or a gap, or a corrupt record skipped in a
-    /// segment the tables cover. Each is a hole with acknowledged writes on both
-    /// sides of it, as against a torn record at the end of the log, which was in
-    /// flight at the crash and never acknowledged.
+    /// table the manifest listed that could not be read, a fallback onto an
+    /// older manifest, a discarded log head, a log stopped short at a bad
+    /// checksum or a gap, or a corrupt record skipped in a segment the tables
+    /// cover. Each is a hole with acknowledged writes on both sides of it, as
+    /// against a torn record at the end of the log, which was in flight at the
+    /// crash and never acknowledged.
     ///
     /// This is the engine's own name for what `ananke-raft`'s `LostState`
     /// refuses a Raft store for, so the two can never disagree, and what
@@ -913,17 +897,13 @@ async fn read_manifest<E: Environment>(
         .and_then(|bytes| Manifest::decode(&bytes).ok()))
 }
 
-/// Opens and checks whole every table `manifest` lists, and compares it with its entry
-/// there: the readers of those that are on disk, intact and the ones listed, and the
-/// rest, reported as dropped with what was wrong when `report` is set.
-///
-/// Every manifest whose tables a store takes into service or installs from goes through
-/// here: the one in force, one a fallback considers and a span's source.
+/// Opens and checks whole every table `manifest` lists: the readers of those that
+/// are on disk and intact, and the rest with what was wrong, reported as dropped
+/// when `report` is set.
 async fn open_tables<E: Environment>(
     env: &E,
     dir: &Path,
     manifest: &Manifest,
-    variant: Variant,
     report: bool,
 ) -> io::Result<(Vec<(SstMeta, Arc<SstReader<FileOf<E>>>)>, Vec<SstMeta>)> {
     let fs = env.fs();
@@ -942,10 +922,7 @@ async fn open_tables<E: Environment>(
                 Err(_) => Err("unreadable"),
                 Ok(reader) => match reader.verify().await {
                     Err(_) => Err("corrupt"),
-                    // The bug: an intact table is taken for the one listed.
-                    Ok(_) if variant == Variant::OpenIgnoresEntry => Ok(reader),
-                    // D-233: intact, and in service only if it is the one listed.
-                    Ok(found) => meta.differs_from(&found).map_or(Ok(reader), Err),
+                    Ok(()) => Ok(reader),
                 },
             },
         };
@@ -1045,8 +1022,7 @@ impl<E: Environment> Engine<E> {
             match named {
                 Some(m) => {
                     manifest = m;
-                    (ssts, dropped) =
-                        open_tables(&env, &dir, &manifest, config.variant, true).await?;
+                    (ssts, dropped) = open_tables(&env, &dir, &manifest, true).await?;
                 }
                 None => {
                     let refused = match current {
@@ -1070,9 +1046,8 @@ impl<E: Environment> Engine<E> {
                             rejected.push((number, Rejected::Unreadable));
                             continue;
                         };
-                        // Every table it lists on disk, intact and the one listed.
-                        let (opened, missing) =
-                            open_tables(&env, &dir, &candidate, config.variant, false).await?;
+                        // Every table it lists on disk and intact.
+                        let (opened, missing) = open_tables(&env, &dir, &candidate, false).await?;
                         if let Some(meta) = missing.first() {
                             let on_disk = sst_files.contains(&meta.number);
                             rejected.push((
@@ -1163,7 +1138,6 @@ impl<E: Environment> Engine<E> {
         let shared = Arc::new(Shared {
             env: env.clone(),
             config,
-            found: names,
             wal,
             tables: Mutex::new(Tables {
                 active: Arc::new(Memtable::new(1)),
@@ -1322,23 +1296,6 @@ impl<E: Environment> Engine<E> {
         range: Range<&[u8]>,
         snapshot: &Snapshot<E>,
     ) -> io::Result<Vec<(Bytes, Bytes)>> {
-        let found = self.scan_numbered(range, snapshot).await?;
-        let unnumbered = |(key, _, value)| (key, value);
-        Ok(found.into_iter().map(unnumbered).collect())
-    }
-
-    /// [`scan`](Self::scan), with the number of the write that each value is of. What an install
-    /// put into a span has the install's number, and its repair the one after it.
-    ///
-    /// # Errors
-    ///
-    /// A table read's error.
-    // D-216
-    pub async fn scan_numbered(
-        &self,
-        range: Range<&[u8]>,
-        snapshot: &Snapshot<E>,
-    ) -> io::Result<Vec<(Bytes, Seq, Bytes)>> {
         let mut merge = self.shared.merge_all();
         merge.seek(&ikey::lower_bound(range.start)).await?;
         let mut out = Vec::new();
@@ -1353,7 +1310,7 @@ impl<E: Environment> Engine<E> {
             }
             last_user = Some(user.clone());
             if let Value::Live(bytes) = value {
-                out.push((user, seq, bytes));
+                out.push((user, bytes));
             }
         }
         Ok(out)
@@ -1624,14 +1581,13 @@ impl<E: Environment> Engine<E> {
     }
 
     /// Reads the store in `dir` to install over a span: `CURRENT`, the manifest it
-    /// names and every table that lists, each opened, checked whole and compared with
-    /// its entry there. Nothing is written, here or in `dir`.
+    /// names and every table that lists, each opened and checked whole. Nothing is
+    /// written, here or in `dir`.
     ///
     /// # Errors
     ///
     /// `InvalidData` carrying [`InstallRefused::SourceDamaged`] when `CURRENT`, its
-    /// manifest or a table is missing or damaged, or a table is not the one the manifest
-    /// describes; else the filesystem's.
+    /// manifest or a table is missing or damaged; else the filesystem's.
     // PROPOSED(D-054): the live install of a span, in one manifest switch.
     pub async fn open_span_source(&self, dir: &Path) -> io::Result<SpanSource<E>> {
         let env = &self.shared.env;
@@ -1651,11 +1607,10 @@ impl<E: Environment> Engine<E> {
                 dir.display()
             )));
         };
-        let (tables, missing) =
-            open_tables(env, dir, &manifest, self.shared.config.variant, false).await?;
+        let (tables, missing) = open_tables(env, dir, &manifest, false).await?;
         if let Some(meta) = missing.first() {
             return Err(damaged(format!(
-                "{}'s table {} is missing, damaged or not the one its manifest describes",
+                "{}'s table {} is missing or damaged",
                 dir.display(),
                 meta.number
             )));
@@ -1809,7 +1764,7 @@ impl<E: Environment> Engine<E> {
         source: SpanSource<E>,
         repair: WriteBatch,
     ) -> SpanInstall {
-        self.begin_install(spans, source, repair.ops, false, None)
+        self.begin_install(spans, source, repair.ops, false)
     }
 
     /// Deletes every key in `range` with one manifest switch, and no tombstone: an
@@ -1828,25 +1783,7 @@ impl<E: Environment> Engine<E> {
     /// [`install_spans`](Self::install_spans)'s rule for the spans (D-068).
     // PROPOSED(D-068): the range delete over several spans, in one manifest switch.
     pub fn delete_ranges(&self, spans: Vec<Range<Bytes>>) -> SpanInstall {
-        self.begin_install(spans, SpanSource::empty(), Vec::new(), true, None)
-    }
-
-    /// [`delete_ranges`](Self::delete_ranges), with an event of the caller's that says the
-    /// spans are gone. The engine traces `event` once, right after the `CurrentSwitched` that
-    /// puts the delete in force. In a simulated run no other record of the node comes between
-    /// the two. The tables and the log segments that the switch let go are deleted after it,
-    /// which takes time, and a crash can fall in that time. So a caller that traced the event
-    /// itself, once the delete resolves, would leave a delete in force that its trace does not
-    /// say.
-    ///
-    /// A delete that is refused, or whose manifest or switch fails, traces no `event`. After a
-    /// switch that failed it is not known whether the delete is in force, as
-    /// [`install_span`](Self::install_span) says. Nor is it after a crash between the rename of
-    /// `CURRENT` and the end of the directory's sync. The rename can then be on the disk, and
-    /// no `event` is traced.
-    // D-167
-    pub fn delete_ranges_traced(&self, spans: Vec<Range<Bytes>>, event: TraceEvent) -> SpanInstall {
-        self.begin_install(spans, SpanSource::empty(), Vec::new(), true, Some(event))
+        self.begin_install(spans, SpanSource::empty(), Vec::new(), true)
     }
 
     /// An install or a range delete, numbered now; see
@@ -1857,7 +1794,6 @@ impl<E: Environment> Engine<E> {
         source: SpanSource<E>,
         repair: Vec<(Bytes, Value)>,
         delete: bool,
-        at_the_switch: Option<TraceEvent>,
     ) -> SpanInstall {
         let refused = |why: InstallRefused| SpanInstall {
             seq: None,
@@ -1929,7 +1865,6 @@ impl<E: Environment> Engine<E> {
             source,
             repair,
             delete,
-            at_the_switch,
         };
         // PROPOSED(D-054): the install runs in a task of its own, so a caller that
         // drops its future or leaves it unpolled cannot stop it half-way, with a
@@ -1991,16 +1926,6 @@ impl<E: Environment> Engine<E> {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.shared.config.dir
-    }
-
-    /// The names that the open found in the engine's directory, before it wrote or removed
-    /// anything: the engine's own files, and what its caller keeps beside them. The open lists
-    /// the directory in any case, so a caller that asks what a crash left there needs no
-    /// listing of its own.
-    // D-226: an assembly begins with an empty directory.
-    #[must_use]
-    pub fn found(&self) -> &[PathBuf] {
-        &self.shared.found
     }
 
     /// The log's segments on disk, oldest first.
@@ -2312,7 +2237,6 @@ impl<E: Environment> Shared<E> {
             source,
             repair,
             delete,
-            at_the_switch,
         } = plan;
         let _turn = self.turnstile.acquire().await;
         if self.quiesced.load(Ordering::SeqCst) {
@@ -2405,8 +2329,9 @@ impl<E: Environment> Shared<E> {
             }
             return Ok(self
                 .finish_install(
-                    (seq, repair_seq),
-                    at_the_switch,
+                    seq,
+                    repair_seq,
+                    top,
                     &removed,
                     skip_memtables,
                     (rewrites, added, keys),
@@ -2524,13 +2449,7 @@ impl<E: Environment> Shared<E> {
             }
         }
         Ok(self
-            .finish_install(
-                (seq, repair_seq),
-                at_the_switch,
-                &removed,
-                skip_memtables,
-                counts,
-            )
+            .finish_install(seq, repair_seq, top, &removed, skip_memtables, counts)
             .await)
     }
 
@@ -2666,26 +2585,19 @@ impl<E: Environment> Shared<E> {
         })
     }
 
-    /// After an install's switch: its caller's event traced, if it has one, then the
-    /// tables it took out deleted, and the log segments at or below its last record; an
-    /// error in either traced and the install resolved as made.
-    ///
-    /// The event comes first, before anything here waits, so it stands right after the
-    /// switch's `CurrentSwitched` ([`Engine::delete_ranges_traced`]).
+    /// After an install's switch: the tables it took out deleted, and the log
+    /// segments at or below `top`, its last record; an error in either traced and
+    /// the install resolved as made.
     // PROPOSED(D-054): an error after the switch does not undo the install.
-    // D-167: the caller's event.
     async fn finish_install(
         &self,
-        (seq, repair_seq): (Seq, Option<Seq>),
-        at_the_switch: Option<TraceEvent>,
+        seq: Seq,
+        repair_seq: Option<Seq>,
+        top: Seq,
         removed: &[u64],
         skip_memtables: bool,
         (rewritten, added, keys): (usize, usize, u64),
     ) -> InstallInfo {
-        if let Some(event) = at_the_switch {
-            self.env.trace(event);
-        }
-        let top = repair_seq.unwrap_or(seq);
         let manifest = lock(&self.tables).manifest.number;
         // PROPOSED(D-054): the switch is durable, so the install is in force and
         // resolves as made whatever the deletions do; what they leave is removed as
@@ -2801,9 +2713,6 @@ struct InstallPlan<E: Environment> {
     repair: Vec<(Bytes, Value)>,
     /// Whether it is a range delete.
     delete: bool,
-    /// The caller's event, traced once the switch is in force.
-    // D-167
-    at_the_switch: Option<TraceEvent>,
 }
 
 /// Whether `key` lies in one of `spans`.

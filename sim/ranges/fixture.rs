@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_env::sim::{Sim, SimConfig};
 use ananke_env::{Clock, Environment, Network, NodeId, RebalancePhase, Socket};
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
@@ -16,7 +16,7 @@ use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::Variants;
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
-use ananke_shard::movement::{MoveDriver, MoveStart, PATIENCE};
+use ananke_shard::movement::{MoveDriver, MoveStart};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
@@ -30,7 +30,7 @@ use crate::raft::{self, server_addr};
 pub(crate) struct Cluster {
     pub(crate) sim: Sim,
     pub(crate) nodes: Vec<(NodeId, ServerConfig)>,
-    pub(crate) operator: NodeId,
+    operator: NodeId,
     seq: u64,
 }
 
@@ -77,29 +77,6 @@ impl Cluster {
             operator,
             seq: 0,
         }
-    }
-
-    /// Server `id`'s node, and the configuration it starts on.
-    pub(crate) fn node(&self, id: u64) -> (NodeId, ServerConfig) {
-        self.nodes[usize::try_from(id - 1).expect("small")].clone()
-    }
-
-    /// Cuts `node` off from every other server, and from no operator.
-    // D-167
-    pub(crate) fn isolate(&mut self, node: NodeId) {
-        let others: Vec<NodeId> = self
-            .nodes
-            .iter()
-            .map(|(other, _)| *other)
-            .filter(|other| *other != node)
-            .collect();
-        self.sim.partition(&[node], &others);
-    }
-
-    /// The operator's node, for a client that a run has beside the operator's requests.
-    // D-220
-    pub(crate) fn operator(&self) -> SimEnv {
-        self.sim.env(self.operator)
     }
 
     /// Puts `count` values at `key` in the first user range, one after another.
@@ -202,12 +179,6 @@ pub(crate) fn add(node: u64, address: impl ToString) -> Command {
 pub(crate) enum MoveResult {
     Finished(RebalancePhase),
     Ineligible,
-    /// The destination still holds a replica.
-    // D-234
-    Occupied,
-    /// The range's leader has another descriptor.
-    // D-234
-    Changed,
 }
 
 /// Runs the operator's move on a socket of its own, and hands back where its result will
@@ -255,14 +226,13 @@ async fn drive_move<E: Environment>(
     )
     .await?
     .with_variants(variants);
+    let bound = Duration::from_secs(2);
     let mut attempt = match driver
-        .begin(initial, ServerId(from), ServerId(to), PATIENCE)
+        .begin(initial, ServerId(from), ServerId(to), bound)
         .await?
     {
         MoveStart::Started(attempt) => attempt,
         MoveStart::Ineligible => return Ok(MoveResult::Ineligible),
-        MoveStart::Occupied => return Ok(MoveResult::Occupied),
-        MoveStart::Changed => return Ok(MoveResult::Changed),
         MoveStart::Unavailable => {
             return Err(io::Error::other(
                 "the operator could not reach the range or destination",
