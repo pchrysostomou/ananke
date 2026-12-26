@@ -110,6 +110,15 @@ fn run_scheduled_before_d_249(
     )
 }
 
+/// The run of `seed` as it was before D-254: any file begins a snapshot's stream at its receiver,
+/// and nothing else is changed. It is for the pins that were settled on the runs that D-249 and
+/// D-250 left: D-254 moves about half of the sweep's runs, and each of these pins holds the run it
+/// was settled on and asserts there what it asserted before.
+// D-254
+fn run_before_d_254(seed: u64, variants: impl Into<Variants>) -> raft::Report {
+    raft::run(seed, variants.into().with(Variant::StreamBeginsAnywhere))
+}
+
 /// The cores' set of a run with rule 1 of D-231 off as well: the leader lets a read that a
 /// rejection has confirmed wait for the next success. It goes with [`run_before_d_249`], for the
 /// decisions came in that order.
@@ -1087,18 +1096,22 @@ fn assert_no_stream_wedge(report: &raft::Report) {
 /// alone refuses server 1 at 8.878 s and server 3 at 12.732 s and resets and re-seeds both, and the pair
 /// refuses server 1 alone. No run leaves a stale progress or an uncounted follower, so D-042's
 /// half is with seed 5909's pair, above, and no longer here.
+///
+/// D-254 moved the pair's run, which refuses server 2 as well now, so the four run as they were
+/// before it ([`run_before_d_254`]).
 // D-221: the refusals and D-042's half where D-215 has moved them.
 // D-231: the same on server 2, and no index taken twice.
 // D-249, D-250: every run refuses a store, and none leaves a stale progress.
+// D-254: the four runs as they were before it.
 #[test]
 fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge() {
-    let paired = raft::run(
+    let paired = run_before_d_254(
         132,
         Variants::of(&[Variant::IgnoreIncarnation, Variant::SharedSnapshotDir]),
     );
-    let stream = raft::run(132, Variant::SharedSnapshotDir);
-    let incarnation = raft::run(132, Variant::IgnoreIncarnation);
-    let correct = raft::run(132, Variant::Correct);
+    let stream = run_before_d_254(132, Variant::SharedSnapshotDir);
+    let incarnation = run_before_d_254(132, Variant::IgnoreIncarnation);
+    let correct = run_before_d_254(132, Variant::Correct);
     for report in [&paired, &stream, &incarnation, &correct] {
         assert_eq!(
             report.check().err(),
@@ -1263,12 +1276,16 @@ fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge
 /// neither. It takes again because its stream failed: a take at an index empties the directory that
 /// the stream reads. D-250's rule holds back the takes that a leader makes of its own accord, and
 /// these its streams ask for.
+///
+/// "As things stand" is the server before D-254 now ([`run_before_d_254`]). With D-254's rule the
+/// pair takes 117 again under the stream and 134 no more.
 // D-221: D-042's half under IgnoreIncarnation alone, on server 1.
 // D-231: D-042's half on server 3, under the pair as well.
 // D-249, D-250: two re-takes under a stream that installs nothing, and no wedge.
+// D-254: the same two on the runs before it.
 #[test]
 fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
-    // D-249, D-250: as things stand the stream half is back. Under a shared directory leader 1 takes
+    // D-249, D-250: before D-254 the stream half is back. Under a shared directory leader 1 takes
     // index 117 again and then index 134, each while it streams that index to server 2, which
     // installs neither. Nobody is stale or uncounted on any of the four runs, so there is no wedge.
     for variants in [
@@ -1277,7 +1294,7 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
         Variants::from(Variant::IgnoreIncarnation),
         Variants::from(Variant::Correct),
     ] {
-        let report = raft::run(680, variants);
+        let report = run_before_d_254(680, variants);
         let ignores = variants.contains(Variant::IgnoreIncarnation);
         let shares = variants.contains(Variant::SharedSnapshotDir);
         let under = report.retakes_under_streams();
@@ -1967,7 +1984,10 @@ fn seed_2023_which_the_nightly_failed_on_a_trace_timestamp_no_longer_straddles_a
 /// 5203's no longer does. The three runs that step a leader down with a follower uncounted are
 /// seeds 3863, 4713 and 6691 now, all under `SharedSnapshotDir`, whose leader keeps D-042's
 /// rule: the follower has refused its store.
-// D-249, D-250: the runs as they are now.
+///
+/// D-254 moved some of them again: seed 6691 steps no leader down with a follower uncounted under
+/// it. The eleven run as they were before it ([`run_before_d_254`]).
+// D-249, D-250, D-254: the runs between the first two and the third.
 #[test]
 fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches() {
     type Pair = (u64, Variant, (u64, u64, u64, &'static str), &'static str);
@@ -2061,7 +2081,7 @@ fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catche
     const UNCOUNTED_STEP_DOWN: [u64; 3] = [3863, 4713, 6691];
     let outcomes = sweep(pairs.len() as u64, |i| {
         let (seed, variant, _, original) = pairs[usize::try_from(i).expect("small")];
-        let report = raft::run(seed, variant);
+        let report = run_before_d_254(seed, variant);
         assert_straddle_gone(&report, original, KEPT.contains(&seed));
         let uncounted = report.has(
             |e| matches!(e, TraceEvent::RaftQuorumLost { uncounted, .. } if !uncounted.is_empty()),
@@ -2127,7 +2147,10 @@ fn the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catche
 /// D-249 and D-250 moved the runs once more. Five of the nightlies' isolations still come, on
 /// seeds 6691, 5051, 5879, 5918 and 6717, and the server keeps its term through each. Five runs
 /// are caught now, each over its own variant's bug, and none over a record's time.
-// D-249, D-250: the runs as they are now.
+///
+/// D-254 moved some of them again: under it seed 2305 is still caught by state machine safety, with
+/// other numbers. All of them run as they were before it ([`run_before_d_254`]).
+// D-249, D-250, D-254: the runs between the first two and the third.
 #[test]
 // PROPOSED(D-051): a removed catch is asserted against the isolation or the flag it
 // names.
@@ -2288,7 +2311,7 @@ fn the_nightlies_removed_catches_meet_the_sweeps_assertions() {
     const KEPT: [u64; 5] = [6691, 5051, 5879, 5918, 6717];
     let runs = sweep(REMOVED.len() as u64, |i| {
         let (seed, variant, was) = REMOVED[usize::try_from(i).expect("small")];
-        let report = raft::run(seed, variant);
+        let report = run_before_d_254(seed, variant);
         if was.starts_with("pre-vote: ") {
             assert_straddle_gone(&report, was, KEPT.contains(&seed));
         }
@@ -3324,9 +3347,11 @@ fn a_server_that_applies_before_commit_compacts_past_its_commit_index() {
 /// over a bound would go quiet at the next schedule move and say nothing about it.
 ///
 /// Seed 324 held it until D-231, with 1,025 entries. It holds 440 now.
+///
+/// Seed 320 holds it since D-249 and D-250, on the server before D-254 ([`run_before_d_254`]).
 // PROPOSED(D-078): Stage B's exit measures the largest in-memory log of any
 // follower replica.
-// D-221: seed 324 on the server as it stands. D-231: seed 1596.
+// D-221: seed 324 on the server as it stands. D-231: seed 1596. D-249, D-250: seed 320.
 const FOLLOWER_LOG_SEED: u64 = 320;
 /// The seed that stood there until D-249 and D-250, on the runs before them.
 const FOLLOWER_LOG_SEED_BEFORE_D_249: u64 = 1596;
@@ -3366,14 +3391,21 @@ type Run = fn(u64, Variant) -> raft::Report;
 /// D-249 and D-250 moved seed 1596: its longest log is 240 entries now. The bound is asserted
 /// on seed 320 as things stand, whose server 2 holds 876 entries against the 768, the widest
 /// margin of the five of seeds 0..1000 that pass it. Before them one of the thousand did.
+///
+/// D-254 moved seed 320, whose longest log is 720 entries now, so the seed runs as it was before
+/// that rule ([`run_before_d_254`]).
 // PROPOSED(D-078): Stage B's exit measures the largest in-memory log of any
 // follower replica.
-// D-249, D-250: seed 320 as things stand, and seed 1596 as it was.
+// D-249, D-250: seed 320, and seed 1596 as it was. D-254: seed 320 as it was before the rule.
 #[test]
 fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
     let bound = raft::FOLLOWER_LOG_BOUND;
 
-    for seed in [FOLLOWER_LOG_SEED_AS_FOUND, FOLLOWER_LOG_SEED_BEFORE_D_249] {
+    for seed in [
+        FOLLOWER_LOG_SEED_AS_FOUND,
+        FOLLOWER_LOG_SEED_BEFORE_D_249,
+        FOLLOWER_LOG_SEED,
+    ] {
         let now = raft::run(seed, Variant::FollowerNeverCompacts);
         assert_eq!(
             now.check().err(),
@@ -3382,7 +3414,7 @@ fn a_replica_that_never_compacts_outgrows_the_follower_log_bound() {
         );
     }
     let runs: [(u64, Run); 3] = [
-        (FOLLOWER_LOG_SEED, raft::run),
+        (FOLLOWER_LOG_SEED, run_before_d_254),
         (FOLLOWER_LOG_SEED_BEFORE_D_249, run_before_d_249),
         (FOLLOWER_LOG_SEED_AS_FOUND, raft::run_as_found),
     ];
@@ -3614,9 +3646,12 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
 /// D-249 and D-250 moved seed 0, and the shape is there with server 1, whose match was 365, under
 /// leader 3 of term 13. The variant is caught by this fold on 74 of seeds 0..1000, and on 76
 /// before.
+///
+/// D-254 moved seed 0, where the second rise is at another match, so the seed runs as it was
+/// before that rule ([`run_before_d_254`]).
 // D-221: seed 21 as it was found.
 // D-231: seed 0 on the server as it stands.
-// D-249, D-250: seed 0 with server 1.
+// D-249, D-250: seed 0 with server 1. D-254: seed 0 as it was before the rule.
 #[test]
 fn seed_21_a_refused_followers_zero_opens_no_window() {
     let now = raft::run(21, Variant::RefusalNotDurable);
@@ -3633,7 +3668,7 @@ fn seed_21_a_refused_followers_zero_opens_no_window() {
         293,
     );
     a_refused_followers_zero_opens_no_window(
-        &raft::run(0, Variant::RefusalNotDurable),
+        &run_before_d_254(0, Variant::RefusalNotDurable),
         (3, 13),
         1,
         365,
