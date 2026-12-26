@@ -545,44 +545,38 @@ fn an_answer_that_says_more_than_the_log_holds_stops_no_leader() {
 // D-254: a leader's distance from its last snapshot does not go below zero.
 #[test]
 fn a_leader_whose_log_ends_before_its_last_snapshot_goes_on_leading() {
+    /// Steps server 1, delivers what it says to server 2 and back, and returns what it asks of
+    /// its snapshot task.
+    fn step(leader: &mut Raft, follower: &mut Raft, input: Input) -> Vec<SnapshotAction> {
+        let outputs = leader.step(input);
+        let sent = sends(&outputs).into_iter();
+        let sent = sent.map(|(to, message)| (s(1), to, message)).collect();
+        let mut actions = Vec::new();
+        settle(leader, follower, sent, &mut actions);
+        actions.extend(outputs.into_iter().filter_map(|output| match output {
+            Output::Snapshot(action) => Some(action),
+            _ => None,
+        }));
+        actions
+    }
     let config = RaftConfig {
         snapshot_threshold: 2,
         ..RaftConfig::default()
     };
     let mut leader = Raft::new(s(1), members(&[1, 2, 3]), config.clone(), 23);
     let mut follower = Raft::new(s(2), members(&[1, 2, 3]), config.clone(), 29);
-    let mut step = |leader: &mut Raft, input: Input| {
-        let outputs = leader.step(input);
-        let sent = sends(&outputs).into_iter();
-        let sent = sent.map(|(to, message)| (s(1), to, message)).collect();
-        let mut actions = Vec::new();
-        settle(leader, &mut follower, sent, &mut actions);
-        actions.extend(outputs.into_iter().filter_map(|output| match output {
-            Output::Snapshot(action) => Some(action),
-            _ => None,
-        }));
-        actions
-    };
-    let lead = |leader: &mut Raft,
-                step: &mut dyn FnMut(&mut Raft, Input) -> Vec<SnapshotAction>| {
-        for _ in 0..400 {
-            step(leader, Input::Tick);
-            if leader.role() == Role::Leader {
-                return;
-            }
-        }
-        panic!("no election");
-    };
-    lead(&mut leader, &mut step);
+    elect(&mut leader, &mut follower);
     for n in 0..5 {
-        step(&mut leader, Input::Propose(Bytes::from(format!("c{n}"))));
+        let write = Input::Propose(Bytes::from(format!("c{n}")));
+        step(&mut leader, &mut follower, write);
     }
     // A snapshot of the first five of six applied entries. Server 3 has none of them, so the log
     // stays whole behind it.
     let term = leader.term();
     assert_eq!((leader.commit(), leader.last_index()), (6, 6));
-    step(&mut leader, Input::Applied(6));
-    step(&mut leader, Input::SnapshotTaken { index: 5, term });
+    step(&mut leader, &mut follower, Input::Applied(6));
+    let taken = Input::SnapshotTaken { index: 5, term };
+    step(&mut leader, &mut follower, taken);
     assert_eq!(leader.snapshot(), (0, 0), "nothing is compacted");
     // Server 3 leads the next term without them.
     let append = Message::AppendEntries {
@@ -600,11 +594,11 @@ fn a_leader_whose_log_ends_before_its_last_snapshot_goes_on_leading() {
         now: 0,
     });
     assert_eq!((leader.role(), leader.last_index()), (Role::Follower, 2));
-    lead(&mut leader, &mut step);
+    elect(&mut leader, &mut follower);
     assert!(leader.last_index() < 5, "its log ends before its snapshot");
     // Long enough for a leader to look at the distance: two minimum election timeouts.
     for _ in 0..3 * config.election_ticks.0 {
-        let asked = step(&mut leader, Input::Tick);
+        let asked = step(&mut leader, &mut follower, Input::Tick);
         assert!(!asked.contains(&SnapshotAction::Take), "it takes another");
     }
     assert_eq!(leader.role(), Role::Leader);

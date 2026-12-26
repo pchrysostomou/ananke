@@ -402,8 +402,19 @@ staging over (D-030, D-226). The take belongs to it because two takes at one ind
 term can hold different files, and one name can stand for two contents. Each answer names
 the take of its chunk. The leader takes nothing from an answer to another take, but for
 `Installed`, which is true whichever take brought the state. A file of 2^40 bytes or more
-is not streamed, since no chunk can name its size (D-226). The
-one-group receiver holds one stream and abandons it for a chunk of another identity; the
+is not streamed, since no chunk can name its size (D-226).
+
+The files of a stream go in one order: the format record first, and the others by name. At
+the one-group receiver a stream begins with the first byte of the format record and with
+nothing else. Any other chunk that finds no stream of its identity stages nothing, and the
+receiver asks to start over. Between two files the receiver takes the first byte of a file
+that comes after the last one that it has, in that order. It answers every other chunk with
+where the stream stands. So the place that an answer names is always one from which the
+leader's next chunk is taken, and chunks that come late cannot keep a stream from its end
+(D-254). A last chunk that comes too early leaves a stream with a file missing, which is
+refused and started over, and that is one of the three asks above.
+
+The one-group receiver holds one stream and abandons it for a chunk of another identity; the
 node holds one assembly per (range, sender), under a per-node cap on what is assembled at
 once, so a chunk that is not an assembly's own never disturbs it and the streams over the
 cap wait rather than restarting one another. A slot the cap frees is granted to a stream
@@ -1321,6 +1332,7 @@ no known-buggy variant: its crash test,
 | `StreamOfNoTake` | §1: a snapshot stream is known by its take as well (D-226); the variant's chunks and answers name no take, both servers as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: a follower that holds a part of an older take installs a store without its user keys, or asks for a file that is gone for ever. The sweeps do not see it: 0 of 10,000 seeds of the one-group sweep met the endless stream, and seed 21 does where servers stand still for up to 400 ms | two takes at one index and term with a flush or a compaction between them, and a follower that holds a part of the first |
 | `TakesWhileItStreams` | §1: a leader takes no snapshot while it streams the last one, nor compacts past it, up to four thresholds (D-250); the variant does both, the core as built before | tests of the cores, `crates/ananke-raft/tests/snapshot.rs`: the entry that a fed server needs next is not in the leader's log. The sweeps see it as time alone: on 3 of 50,000 seeds of the membership scenario the servers that join were fed one snapshot after another until its driver stopped | a server whose install lasts longer than the leader needs for `snapshot_threshold` entries |
 | `WritesDuringAHandOver` | §1: a leader takes no new write while it hands over (D-250); the variant takes them, the core as built before | tests of the cores, `crates/ananke-raft/tests/hand_over.rs`: the leader appends a write after the operator's request. It breaks no safety and no liveness check of the sweeps | a write between the leader's last append to the server that is to take over and that server's vote request |
+| `StreamBeginsAnywhere` | §1: a stream begins with its format record, and its files come in one order (D-254); at the variant's receiver any file begins a stream, and between two files it takes any that it lacks, the server as built before | tests of the snapshot path, `crates/ananke-raft/tests/retaken.rs`: the leader and the receiver answer each other with one place for ever. The liveness check of the raft sweep caught it on one seed of 10,000 | a chunk that holds a whole file and was sent before the stream was started over, and comes after it |
 
 The checks about time in §2 are bounds, not properties: a client write within ten
 maximum election timeouts of the last heal, and an election within two of a server's

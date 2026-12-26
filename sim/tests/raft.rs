@@ -79,9 +79,10 @@ fn the_seed_42_trace_is_written_for_the_studio() {
 
 /// The run of `seed` as it was before D-249 and D-250: the client takes any refusal for an answer
 /// and carries no record of what it sent, and a leader takes a snapshot while it streams one and
-/// takes writes while it hands over. It is for the pins that were settled on those runs, after the
+/// takes writes while it hands over. Any file begins a snapshot's stream at its receiver as well,
+/// for D-254 came later still. It is for the pins that were settled on those runs, after the
 /// other decisions of [`raft::run_as_found`], which takes those out as well.
-// D-249, D-250
+// D-249, D-250, D-254
 fn run_before_d_249(seed: u64, variants: impl Into<Variants>) -> raft::Report {
     run_scheduled_before_d_249(seed, raft::Schedule::draw(seed), variants)
 }
@@ -100,7 +101,8 @@ fn run_scheduled_before_d_249(
         variants
             .into()
             .with(Variant::TakesWhileItStreams)
-            .with(Variant::WritesDuringAHandOver),
+            .with(Variant::WritesDuringAHandOver)
+            .with(Variant::StreamBeginsAnywhere),
         NodeVariants::correct(),
         RangeVariants::correct()
             .with(RangeVariant::ClientTakesAnyRefusal)

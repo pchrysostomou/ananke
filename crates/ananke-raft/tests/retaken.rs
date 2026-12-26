@@ -50,8 +50,9 @@ const TERM: Term = 4;
 const CHUNK: usize = 1024;
 /// More rounds than any stream here has chunks. One that goes on longer never ends.
 const ROUNDS: usize = 400;
-/// The bytes of a chunk that holds every file here whole, as a server's own chunks mostly do.
-const WHOLE: usize = 64 * 1024;
+/// The bytes of a chunk in the tests of late chunks: a part of a table, and more than any file
+/// here has, as a server's own chunks mostly are.
+const SIZES: [usize; 2] = [256, 64 * 1024];
 /// How often a leader starts a stream over before it takes its snapshot anew, and how often it
 /// sends a chunk that nobody answers again before it gives the stream up. Both are the
 /// `snapshot` task's own numbers.
@@ -620,7 +621,7 @@ impl Leader {
 fn every_late_chunk(variants: Variants) -> Cases {
     cases("a late chunk", move |env, cases| async move {
         let [_, dir] = takes_around_a_compaction(&env, Path::new("/leader"), 3).await;
-        for bytes in [2 * CHUNK, WHOLE] {
+        for bytes in SIZES {
             let all = chunks_of(&env, &dir, variants, bytes).await;
             println!(
                 "chunks of {bytes}: {} of {:?}",
@@ -684,9 +685,10 @@ enum Carried {
 const BAD: usize = 60;
 /// The draws over a bad wire.
 const DRAWS: usize = 1_000;
-/// More messages than any draw of the correct receiver takes to its end once the wire is sound:
-/// see the test for what was measured.
-const SOUND: usize = 200;
+/// More messages than any draw of the correct receiver takes to its end once the wire is sound.
+const SOUND: usize = 2_000;
+/// A draw that goes on for so many never ends.
+const ENDLESS: usize = 4_000;
 
 /// One draw, and what came of it.
 struct Drawn {
@@ -721,7 +723,7 @@ async fn damage(env: &SimEnv, dir: &Path) {
 /// `takes` the first is damaged and the second is not. A draw begins with one or the other, and
 /// each take that follows is sound.
 async fn draw(env: &SimEnv, takes: &[PathBuf; 2], variants: Variants, at: usize) -> Drawn {
-    let bytes = [2 * CHUNK, WHOLE][usize::from(env.rng().below(2) == 0)];
+    let bytes = SIZES[usize::from(env.rng().below(2) == 0)];
     let damaged = env.rng().below(4) == 0;
     // Drawn before anything runs, so that both receivers are asked the same.
     let steps: Vec<u64> = (0..BAD).map(|_| env.rng().next_u64()).collect();
@@ -739,7 +741,7 @@ async fn draw(env: &SimEnv, takes: &[PathBuf; 2], variants: Variants, at: usize)
     let end = loop {
         let step = steps.next();
         after += usize::from(step.is_none());
-        if after > ROUNDS {
+        if after > ENDLESS {
             break End::Never;
         }
         // Of a hundred: 55 bring a message, 10 bring it and leave a copy, 15 lose it, 15 are the
