@@ -4572,10 +4572,13 @@ fn seed_300_a_right_half_made_on_a_quarantined_right_half_takes_the_quarantine_t
     a_chain_of_splits_carries_a_quarantine_down(516, as_it_stands(), 2, chain);
 }
 
+/// One link of a chain of splits: the parent, the right half that the split makes, and its index.
+type Link = (u64, u64, u64);
+
 /// Each node with three of its quarantined right halves ([`right_halves_made_quarantined`]), the
 /// second split off the first and the third off the second.
 // D-252
-fn chains_of_quarantined_right_halves(report: &shard::Report) -> Vec<(u64, [(u64, u64, u64); 3])> {
+fn chains_of_quarantined_right_halves(report: &shard::Report) -> Vec<(u64, [Link; 3])> {
     let made = right_halves_made_quarantined(report);
     let after = |node: u64, right: u64| {
         made.iter()
@@ -4600,7 +4603,7 @@ fn a_chain_of_splits_carries_a_quarantine_down(
     seed: u64,
     (cores, range): Sets,
     node: u64,
-    chain: [(u64, u64, u64); 3],
+    chain: [Link; 3],
 ) {
     let made_on = |record: &TraceRecord, parent: u64, right: u64, split: u64| {
         node_of(record) == Some(node)
