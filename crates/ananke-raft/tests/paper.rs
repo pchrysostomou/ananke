@@ -1896,6 +1896,52 @@ fn leadership_transfer_makes_the_target_leader_without_a_pre_vote() {
     );
 }
 
+/// A leader says that it hands over from the moment it is asked until its term ends. It says so
+/// while the server that is to lead lacks an entry. Once `TimeoutNow` has left it goes on saying
+/// so, since nothing tells it that nobody took over. In a later term it says so no more.
+// D-246
+#[test]
+fn a_leader_says_that_it_hands_over_until_its_term_ends() {
+    let members = [s(1), s(2), s(3)];
+    let mut cluster = Cluster::new(&members, &config(Variant::Correct), &[]);
+    cluster.elect(s(1));
+    let term = cluster.term(s(1));
+    let says = |cluster: &Cluster| cluster.cores[&s(1)].handing_over();
+    let asked = |cluster: &Cluster| {
+        let to_two = |e: &TraceEvent| matches!(e, TraceEvent::RaftTransfer { to: 2, .. });
+        cluster.events.iter().any(to_two)
+    };
+    cluster.isolate(s(2), &members);
+    cluster.propose(s(1), "x");
+    cluster.settle();
+    assert!(!says(&cluster), "nobody has asked it");
+    cluster.step(s(1), Input::Transfer(s(2)));
+    cluster.settle();
+    assert!(!asked(&cluster), "server 2 lacks the entry");
+    assert!(says(&cluster), "it waits for server 2");
+
+    // Server 2 gets the entry, and `TimeoutNow` is lost on its way.
+    cluster.heal();
+    let beat = cluster.cores[&s(1)].config().heartbeat_ticks;
+    for _ in 0..3 {
+        cluster.tick(s(1), beat);
+        while !cluster.inbox.is_empty() {
+            cluster.deliver_where(|_, _, message| !matches!(message, Message::TimeoutNow { .. }));
+        }
+    }
+    assert!(asked(&cluster), "server 2 has the entry");
+    assert_eq!(cluster.role(s(1)), Role::Leader);
+    assert_eq!(cluster.term(s(1)), term);
+    assert!(says(&cluster), "nothing tells it that nobody took over");
+
+    cluster.elect(s(2));
+    assert_eq!(cluster.role(s(1)), Role::Follower);
+    assert!(!says(&cluster), "it leads no more");
+    cluster.elect(s(1));
+    assert!(cluster.term(s(1)) > term);
+    assert!(!says(&cluster), "nobody has asked it in this term");
+}
+
 // A leader refuses a read it can never confirm (RAFT.md §1, the owner's ruling in D-129).
 // Each answer below is written by hand, as the check-quorum tests above write theirs,
 // because each differs from the next in the one field the rule reads.
