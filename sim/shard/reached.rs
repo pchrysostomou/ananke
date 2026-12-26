@@ -199,7 +199,7 @@ impl Reached {
 
     /// How a change of `range`'s voters stood at its leader `node` as a refusal of a split came to
     /// its asker, which was at `at` on the asker's clock. `clock` reads a time of the trace there.
-    fn phase_at(
+    pub(super) fn phase_at(
         &self,
         range: u64,
         node: u64,
@@ -221,4 +221,223 @@ fn in_force(
 ) -> Option<&(Vec<u64>, Vec<u64>)> {
     let own = stated.get(&which)?;
     own.range(..=index).next_back().map(|(_, held)| held)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(ms: u64, node: u64, event: TraceEvent) -> TraceRecord {
+        let at = Instant::from_nanos(ms * 1_000_000);
+        TraceRecord {
+            at,
+            decided: at,
+            node: Some(node_id(node)),
+            event,
+        }
+    }
+
+    /// `node` is given range 2, whose voters are 1, 2 and 3 there, at index 5.
+    fn created(ms: u64, node: u64, cause: RangeCause) -> TraceRecord {
+        let event = TraceEvent::RangeCreated {
+            range: 2,
+            start: user_key(&key(0)),
+            end: user_key(&key(16)),
+            generation: 1,
+            voters: vec![1, 2, 3],
+            cause,
+            parent: None,
+            floor_index: 5,
+            floor_term: 1,
+            incarnation: ms,
+        };
+        record(ms, node, event)
+    }
+
+    /// `server` has the configuration of `index` in force. One with `new` voters is joint.
+    fn config(ms: u64, server: u64, index: u64, old: &[u64], new: &[u64]) -> TraceRecord {
+        let event = TraceEvent::RaftConfig {
+            server,
+            range: 2,
+            index,
+            old: old.to_vec(),
+            new: new.to_vec(),
+            joint: !new.is_empty(),
+            learners: Vec::new(),
+        };
+        record(ms, server, event)
+    }
+
+    fn removed(ms: u64, node: u64, cause: RangeRemovedCause) -> TraceRecord {
+        let event = TraceEvent::RangeRemoved {
+            range: 2,
+            generation: 2,
+            incarnation: 1,
+            cause,
+            kept: None,
+        };
+        record(ms, node, event)
+    }
+
+    fn accepted(ms: u64, leader: u64, voters: &[u64]) -> TraceRecord {
+        let event = TraceEvent::RaftChangeAccepted {
+            range: 2,
+            voters: voters.to_vec(),
+            applied: 5,
+            term: 1,
+        };
+        record(ms, leader, event)
+    }
+
+    fn crashed(ms: u64, node: u64) -> TraceRecord {
+        let event = TraceEvent::NodeCrashed {
+            node: node_id(node),
+        };
+        record(ms, node, event)
+    }
+
+    fn moving(ms: u64, phase: RebalancePhase) -> TraceRecord {
+        let event = TraceEvent::RebalanceMove {
+            range: 2,
+            from: 3,
+            to: 4,
+            phase,
+        };
+        record(ms, 9, event)
+    }
+
+    /// Node 4 holds the range and is no voter of it by the last configuration at or below the
+    /// split. One that is above the split says nothing of it, and neither does an entry that the
+    /// log has lost since.
+    #[test]
+    fn a_split_applied_by_a_node_that_is_no_voter_there_is_counted() {
+        let split = |node| {
+            let event = TraceEvent::RangeSplit {
+                range: 2,
+                right: 7,
+                key: user_key(&key(8)),
+                index: 7,
+            };
+            record(100, node, event)
+        };
+        let by = |node, configs: &[TraceRecord]| {
+            let first = [created(0, node, RangeCause::Snapshot)];
+            let records = [&first[..], configs, &[split(node)]].concat();
+            Reached::of(&records).on_non_voters
+        };
+        assert_eq!(by(4, &[]), vec![(2, 7, 4)]);
+        assert_eq!(by(1, &[]), Vec::new());
+        assert_eq!(by(4, &[config(9, 4, 6, &[1, 2, 4], &[])]), Vec::new());
+        let above = config(9, 4, 8, &[1, 2, 3], &[1, 2, 4]);
+        assert_eq!(by(4, std::slice::from_ref(&above)), vec![(2, 7, 4)]);
+        let lost = config(9, 4, 6, &[1, 2, 4], &[]);
+        let back = config(10, 4, 5, &[1, 2, 3], &[]);
+        assert_eq!(by(4, &[lost, back]), vec![(2, 7, 4)]);
+    }
+
+    /// Only a crash of the leader that has accepted the change, before its joint entry, counts.
+    #[test]
+    fn a_leader_that_crashes_while_its_learner_catches_up_is_counted() {
+        let with = |middle: &[TraceRecord]| {
+            let first = [created(0, 1, RangeCause::Bootstrap)];
+            Reached::of(&[&first[..], middle].concat()).leaders_lost
+        };
+        let change = accepted(10, 1, &[1, 2, 4]);
+        let ended = [
+            change.clone(),
+            crashed(30, 1),
+            moving(40, RebalancePhase::Abandoned),
+            moving(50, RebalancePhase::Began),
+        ];
+        let mut lost = LeaderLost {
+            range: 2,
+            leader: 1,
+            after: Duration::from_millis(20),
+            then: Some(RebalancePhase::Abandoned),
+            again: true,
+        };
+        assert_eq!(with(&ended), vec![lost.clone()]);
+        (lost.then, lost.again) = (None, false);
+        assert_eq!(with(&ended[..2]), vec![lost]);
+        let office = TraceEvent::RaftTerm {
+            server: 1,
+            range: 2,
+            term: 2,
+            role: "follower",
+        };
+        for none in [
+            vec![accepted(10, 1, &[3, 2, 1]), crashed(30, 1)],
+            vec![change.clone(), crashed(30, 2)],
+            vec![
+                change.clone(),
+                config(20, 1, 6, &[1, 2, 3], &[1, 2, 4]),
+                crashed(30, 1),
+            ],
+            vec![change, record(20, 1, office), crashed(30, 1)],
+        ] {
+            assert_eq!(with(&none), Vec::new());
+        }
+    }
+
+    /// A refused split is counted by how the change stood at the leader that refused it.
+    #[test]
+    fn a_refused_split_is_counted_by_how_the_change_stood() {
+        let reached = Reached::of(&[
+            created(0, 1, RangeCause::Bootstrap),
+            accepted(10, 1, &[1, 2, 4]),
+            config(20, 1, 6, &[1, 2, 3], &[1, 2, 4]),
+            config(30, 1, 7, &[1, 2, 4], &[]),
+        ]);
+        let at = |ms, node| {
+            let at = Instant::from_nanos(ms * 1_000_000);
+            reached.phase_at(2, node, at, |at| at)
+        };
+        let stood = [5, 15, 25, 35].map(|ms| at(ms, 1));
+        let all = [Phase::Unknown, Phase::CatchingUp, Phase::Joint, Phase::Left];
+        assert_eq!(stood, all);
+        assert_eq!(at(15, 2), Phase::Unknown);
+        assert_eq!(reached.catch_ups, vec![Duration::from_millis(10)]);
+        assert_eq!(reached.joints, vec![Duration::from_millis(10)]);
+    }
+
+    /// A split that applies as nothing counts where the configuration at or below it is joint.
+    #[test]
+    fn a_split_applied_as_nothing_under_a_joint_configuration_is_counted() {
+        let refused = |configs: &[TraceRecord]| {
+            let event = TraceEvent::RaftApply {
+                server: 1,
+                range: 2,
+                index: 8,
+                entry_term: 1,
+                hash: 0,
+                key: None,
+                effect: ApplyEffect::Refused,
+            };
+            let first = [created(0, 1, RangeCause::Bootstrap)];
+            let records = [&first[..], configs, &[record(100, 1, event)]].concat();
+            Reached::of(&records).refused_under_joint
+        };
+        let joint = |index| config(10 + index, 1, index, &[1, 2, 3], &[1, 2, 4]);
+        assert_eq!(refused(&[]), Vec::new());
+        assert_eq!(refused(&[joint(6)]), vec![(2, 8, 1)]);
+        assert_eq!(refused(&[joint(9)]), Vec::new());
+        let over = config(20, 1, 7, &[1, 2, 4], &[]);
+        assert_eq!(refused(&[joint(6), over]), Vec::new());
+    }
+
+    /// A replica that a snapshot makes on a node that had removed one of the same range.
+    #[test]
+    fn a_node_that_is_given_a_range_again_is_counted() {
+        let given = |records: &[TraceRecord]| Reached::of(records).readds;
+        let (gone, back) = (
+            removed(10, 3, RangeRemovedCause::Collected),
+            created(20, 3, RangeCause::Snapshot),
+        );
+        assert_eq!(given(&[gone.clone(), back.clone()]), vec![(2, 3)]);
+        assert_eq!(given(&[back.clone(), gone.clone()]), Vec::new());
+        let other = created(20, 4, RangeCause::Snapshot);
+        assert_eq!(given(&[gone, other]), Vec::new());
+        let merged = removed(10, 3, RangeRemovedCause::Merged);
+        assert_eq!(given(&[merged, back]), Vec::new());
+    }
 }
