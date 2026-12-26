@@ -33,6 +33,8 @@ use crate::raft::Unheld;
 /// The admin number that drawn move `i` binds, `MOVE_ADMIN + i`: past every action's number, and
 /// short of the restart arm's.
 const MOVE_ADMIN: u64 = 50;
+/// The admin number that the split before drawn move `i` binds, `MOVE_SPLIT + i`.
+const MOVE_SPLIT: u64 = 60;
 /// The operators' client ids in requests, one for each drawn move.
 const OPERATOR: u64 = 94 << 32;
 /// How long an operator waits for an answer.
@@ -46,12 +48,14 @@ const BEGINNING: Duration = Duration::from_millis(600);
 const BEGINNINGS: usize = 2;
 
 /// Of so many seeds that move something, [`BACK`] draw a [`Kind::Back`], [`LOST`] a
-/// [`Kind::LeaderLost`] and the rest a plain move.
+/// [`Kind::LeaderLost`], [`SPLIT`] a [`Kind::AfterSplit`] and the rest a plain move.
 const PARTS: u64 = 16;
 /// See [`PARTS`].
 const BACK: u64 = 3;
 /// See [`PARTS`].
 const LOST: u64 = 2;
+/// See [`PARTS`].
+const SPLIT: u64 = 3;
 /// How long a [`Fault::CrashFeeding`] waits for its move's operator to send the change. Nothing
 /// crashes after that.
 pub(super) const SENT_WITHIN: Duration = Duration::from_millis(500);
@@ -72,6 +76,11 @@ pub enum Kind {
     /// crashes while the node that comes catches up. The change is lost with it (D-032), and the
     /// operator begins the move again once its patience is over (D-234).
     LeaderLost,
+    /// The operator splits the range that has the drawn key, at the key that the draw picks, and
+    /// begins [`Kind::Replace`] on the left half at once. Its leader's log still has the split
+    /// then, so the node that comes can be given a checkpoint from before it and apply it as no
+    /// voter (D-228). A range with too few keys to split moves as it is.
+    AfterSplit(u64),
 }
 
 /// One drawn move, as numbers that the operator reads when it fires.
@@ -121,6 +130,8 @@ pub(super) fn draw(seed: u64, schedule: &mut Schedule) {
     } else if part < BACK + LOST {
         drawn.kind = Kind::LeaderLost;
         drawn.at = crash_feeding(&mut moves, schedule);
+    } else if part < BACK + LOST + SPLIT {
+        drawn.kind = Kind::AfterSplit(moves.below(1 << 16));
     }
     schedule.moves.push(drawn);
 }
@@ -241,13 +252,15 @@ impl Fate {
     }
 }
 
-/// The operator of drawn move `i`. It stops at `until`, the end of the driver's time on its clock.
+/// The operator of drawn move `i`. It stops at `until`, the end of the driver's time on its clock,
+/// on which the last fault heals at `heal`.
 pub(super) async fn operate<E: Environment>(
     env: E,
     i: u64,
     drawn: Move,
     variants: RangeVariants,
     until: Instant,
+    heal: Instant,
     stats: Driver,
 ) {
     let mut fate = Fate::of(drawn, false);
@@ -262,6 +275,19 @@ pub(super) async fn operate<E: Environment>(
             return;
         }
     };
+    if let Kind::AfterSplit(pick) = drawn.kind {
+        // A socket that fails here fails for the move as well, which says so.
+        let _ = split_first(
+            &env,
+            i,
+            &mut driver,
+            pick,
+            (until, heal),
+            &mut looked,
+            &stats,
+        )
+        .await;
+    }
     let mut back = None;
     loop {
         fate.last = carry_out(
@@ -283,6 +309,58 @@ pub(super) async fn operate<E: Environment>(
         fate = Fate::of(drawn, true);
     }
     lock(&stats).operating -= 1;
+}
+
+/// Splits the range that has the key `looked`, at the key that `pick` names among those that leave
+/// [`MIN_KEYS`] on each side, and leaves a key of the left half in `looked`. The driver's asker asks
+/// for it, so every check of a split's asker holds it too.
+// PROPOSED(D-243)
+async fn split_first<E: Environment>(
+    env: &E,
+    i: u64,
+    driver: &mut MoveDriver<E>,
+    pick: u64,
+    (until, heal): (Instant, Instant),
+    looked: &mut u64,
+    stats: &Driver,
+) -> io::Result<()> {
+    let descriptor = loop {
+        if env.clock().now() + BEGINNING + MOVE_BOUND > until {
+            return Ok(());
+        }
+        if let Some(descriptor) = driver.range_for_key(key(*looked)).await? {
+            break descriptor;
+        }
+        env.clock().sleep(LOOKS).await;
+    };
+    let held: Vec<u64> = (0..KEYS)
+        .filter(|&i| descriptor.contains(&user_key(&key(i))))
+        .collect();
+    let least = usize::try_from(MIN_KEYS).expect("small");
+    if held.len() < 2 * least {
+        return Ok(());
+    }
+    let cuts = &held[least..=held.len() - least];
+    let cut = cuts[usize::try_from(pick).expect("small") % cuts.len()];
+    *looked = held[0];
+    {
+        let mut stats = lock(stats);
+        stats.splits_asked += 1;
+        stats.outstanding += 1;
+    }
+    split_admin(
+        env.clone(),
+        MOVE_SPLIT + i,
+        descriptor.voters[0].0,
+        descriptor.range.get(),
+        descriptor.generation,
+        key(cut),
+        stats.clone(),
+        Duration::ZERO,
+        heal,
+    )
+    .await;
+    Ok(())
 }
 
 /// The connection of drawn move `i`'s operator.

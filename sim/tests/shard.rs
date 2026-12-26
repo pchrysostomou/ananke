@@ -703,7 +703,12 @@ fn print_reached(seen: &[Seen]) {
     });
     // What each harder move is drawn for, and on how many of its seeds the run came to that.
     type Of<T> = fn(&Seen) -> T;
-    let drawn: [(&str, Of<bool>, Of<usize>); 2] = [
+    let drawn: [(&str, Of<bool>, Of<usize>); 3] = [
+        (
+            "a move just after its range split",
+            |s| matches!(s.kind, Some(Kind::AfterSplit(_))),
+            |s| s.reached.0.on_non_voters.len(),
+        ),
         (
             "a move back to the node that the range left",
             |s| matches!(s.kind, Some(Kind::Back(_))),

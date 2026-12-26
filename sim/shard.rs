@@ -2274,6 +2274,7 @@ fn run_watched(
                         schedule.moves[i],
                         range_variants,
                         until,
+                        heal,
                         driver.clone(),
                     ),
                 );
@@ -6697,6 +6698,7 @@ mod tests {
             let (kind, at) = match moved.kind {
                 moves::Kind::Replace => ("plain", was.at),
                 moves::Kind::Back(_) => ("back", was.at / 3),
+                moves::Kind::AfterSplit(_) => ("split", was.at),
                 // The arm goes in as the other ones do, and its move fires as it begins.
                 moves::Kind::LeaderLost => {
                     let arm = |fault: &Fault| matches!(fault, Fault::CrashFeeding { .. });
@@ -6715,7 +6717,7 @@ mod tests {
             *kinds.entry(kind).or_default() += 1;
         }
         let all: usize = kinds.values().sum();
-        assert_eq!(kinds.len(), 3, "{kinds:?}");
+        assert_eq!(kinds.len(), 4, "{kinds:?}");
         assert!(2 * kinds["plain"] > all, "{kinds:?}");
     }
 
