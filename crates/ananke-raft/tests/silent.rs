@@ -191,11 +191,11 @@ impl Led {
         self.check(what);
     }
 
-    /// Check 13 over all that server 1 has traced.
+    /// Check 13 over all that server 1 has traced. The other checks ask for the other servers.
     fn check(&self, what: &str) {
         let mut checker = Checker::for_membership(3, 10);
         checker.extend(self.events.iter().map(|event| Traced::new(Some(1), event)));
-        assert_eq!(checker.verdict(), Ok(()), "{what}");
+        assert_eq!(checker.incoming_voters(), Ok(()), "{what}");
     }
 
     /// What server 1 sent to `to` since the last look.
