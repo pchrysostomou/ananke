@@ -329,9 +329,24 @@ struct Coord {
     refused: bool,
     merge: bool,
     abort: bool,
-    /// A [`Question`] on its way: what R's leader has seen.
+    /// A [`Question`] on its way: what the leader of R has seen, which node that was, and in which office. It
+    /// is in that node's memory. The coordinator knows nothing of it.
     frozen: Option<bool>,
     changing: Option<bool>,
+    by: u8,
+    office: u8,
+}
+
+impl Coord {
+    /// Whether R's leader has begun to look.
+    fn looked(&self) -> bool {
+        self.frozen.is_some() || self.changing.is_some()
+    }
+
+    fn forget_looks(&mut self) {
+        self.frozen = None;
+        self.changing = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -348,6 +363,8 @@ struct Group {
     fork: [Entry; FORK],
     fork_len: u8,
     leader: u8,
+    /// How many leaders the range had before this one. It stands for the term.
+    office: u8,
     /// The index of the leader's first entry.
     first: u8,
     /// The voters that the leader is catching up for, or zero.
@@ -430,8 +447,10 @@ enum Harm {
     DifferentVoters,
     /// A node merged without all the writes that R committed below `f`.
     LostWrites,
-    /// R's generation is not below the merged range's.
+    /// R's generation is not below the merged range's when they merge.
     GenerationNotAbove,
+    /// Or R comes up to it afterwards, by an entry that was still in its log.
+    GenerationCaughtUp,
     /// R was unfrozen before an abort of the attempt had taken effect.
     UnfrozenBeforeAbort,
     /// R and the merged range both own R's keys.
@@ -456,10 +475,11 @@ enum Harm {
     WrongInMeta,
 }
 
-const HARMS: [Harm; 16] = [
+const HARMS: [Harm; 17] = [
     Harm::DifferentVoters,
     Harm::LostWrites,
     Harm::GenerationNotAbove,
+    Harm::GenerationCaughtUp,
     Harm::UnfrozenBeforeAbort,
     Harm::TwoOwners,
     Harm::TwoOnOneNode,
@@ -533,7 +553,7 @@ struct World {
     /// For each piece of the keys, the range that meta names and its generation.
     meta: [(u8, u8); SEGMENTS],
     left: Budget,
-    harms: u16,
+    harms: u32,
 }
 
 /// One step, by the names of the ranges and nodes that take part.
@@ -563,6 +583,8 @@ enum Step {
     /// The node is back. The mask says which of its replicas need a snapshot; all ones: all of them,
     /// since its store is lost.
     Up(usize, u8),
+    /// Under [`Setting::restless`] alone.
+    Stir,
     // Trouble.
     Request(usize, usize),
     CopyBegin(usize),
@@ -592,6 +614,8 @@ struct Setting {
     dead: u8,
     /// Whether a tail that an election cut can come back.
     forks: bool,
+    /// For the test of the search: something goes to and fro by itself and never rests.
+    restless: bool,
 }
 
 /// A range as a setting begins: which one, its span, its generation, its voters and its leader.
@@ -628,6 +652,7 @@ impl World {
                 fork: [Entry::Office; FORK],
                 fork_len: 0,
                 leader: NONE,
+                office: 0,
                 first: 0,
                 change: 0,
                 coord: Coord::default(),
@@ -733,7 +758,15 @@ impl World {
             .collect()
     }
 
-    /// The range's leader is gone, with all that it kept in memory.
+    /// The range's leader has lost its office, and what goes with that:
+    ///
+    /// - The change that it was catching up for. The core keeps it for one term (`Change` in
+    ///   `ananke_raft::core`, D-032), and a later leader starts with none.
+    /// - Its coordinator, which a node drops with the office ([`Coordinator`]).
+    /// - Without [`Rule::AskAgain`], that it has asked: its ticks count from when it took office.
+    ///
+    /// A [`Question`] that came to it does not go. It stays in the node's memory, and only
+    /// [`Rule::LooksInOneTerm`] says what becomes of it.
     fn unseat(&mut self, range: usize) {
         let group = &mut self.groups[range];
         // Nobody else knows of a server that only this leader was catching up.
@@ -748,12 +781,24 @@ impl World {
         group.change = 0;
         group.coord = Coord::default();
         group.asked = false;
+    }
+
+    /// The range that a question of L's coordinator is about, where one is on its way.
+    fn asked_range(&self, left: usize) -> Option<usize> {
+        let group = &self.groups[left];
+        match group.at[usize::from(group.coord.begun)].desc.state {
+            State::Merging { right, .. } if group.coord.looked() => Some(usize::from(right)),
+            _ => None,
+        }
+    }
+
+    /// The node has no memory any more of its replica of this range, and so of no question about it.
+    fn forgets(&mut self, node: usize, range: usize) {
         for left in 0..RANGES {
-            let asks = matches!(self.groups[left].now().desc.state,
-                State::Merging { right, .. } if usize::from(right) == range);
-            if asks {
-                self.groups[left].coord.frozen = None;
-                self.groups[left].coord.changing = None;
+            if self.asked_range(left) == Some(range)
+                && usize::from(self.groups[left].coord.by) == node
+            {
+                self.groups[left].coord.forget_looks();
             }
         }
     }
@@ -762,6 +807,7 @@ impl World {
     fn drop_replica(&mut self, node: usize, range: usize, mark: u8) {
         self.replicas[node][range] = ABSENT;
         self.marks[node][range] = mark;
+        self.forgets(node, range);
         if usize::from(self.groups[range].leader) == node {
             self.unseat(range);
         }
@@ -958,7 +1004,7 @@ impl World {
                 if group.ended {
                     let owner = self.owner(before.desc.start);
                     if owner.is_some_and(|owner| owner.generation <= after.desc.generation) {
-                        self.harm(Harm::GenerationNotAbove);
+                        self.harm(Harm::GenerationCaughtUp);
                     }
                 }
             }
@@ -1107,6 +1153,11 @@ impl World {
         for node in nodes(!self.up & !self.dead) {
             self.returns(node, out);
         }
+        if model.setting.restless {
+            let mut world = *self;
+            world.meta[0].1 ^= 1;
+            out.push((Step::Stir, world));
+        }
     }
 
     fn elections(&self, range: usize, model: &Model, out: &mut Vec<(Step, World)>) {
@@ -1146,6 +1197,7 @@ impl World {
                 world.groups[range] = next;
                 let group = &mut world.groups[range];
                 group.leader = node as u8;
+                group.office += 1;
                 group.push(Entry::Office);
                 group.first = group.len;
                 world.settle(range);
@@ -1276,7 +1328,9 @@ impl World {
                 let asked = &self.groups[other];
                 let (old, new) = asked.config(asked.len);
                 let names = (old | new | asked.change) & bit(node) != 0;
-                if (names && rules.hold(Rule::ProofLeavesNodeOut)) || !self.own_term(other) {
+                // The first proof, by the node's own range, always leaves the node out (D-166).
+                let refuses = other == range || rules.hold(Rule::ProofLeavesNodeOut);
+                if (names && refuses) || !self.own_term(other) {
                     continue;
                 }
                 let proof = if other == range {
@@ -1572,12 +1626,33 @@ impl World {
         out: &mut Vec<(Step, World)>,
     ) {
         let rules = model.rules;
-        let Some((_, state)) = self.led(right) else {
+        let Some((node, state)) = self.led(right) else {
+            return;
+        };
+        // A node goes on with a question that came to it, or takes one that it knows nothing of.
+        let term = Some(self.groups[right].office.into());
+        let new = Question::new(
+            range as u64,
+            coord.begun.into(),
+            self.groups[right].office.into(),
+        );
+        let old = Question {
+            term: coord.office.into(),
+            frozen: coord.frozen,
+            changing: coord.changing,
+            ..new
+        };
+        let goes_on =
+            coord.looked() && usize::from(coord.by) == node && old.next(term, rules).is_some();
+        let mut question = if goes_on { old } else { new };
+        let Some(look) = question.next(term, rules) else {
             return;
         };
         let mut world = *self;
         world.groups[range].coord = Coord {
             asked: true,
+            by: node as u8,
+            office: small(question.term),
             ..*coord
         };
         let next = &mut world.groups[range].coord;
@@ -1593,13 +1668,7 @@ impl World {
             } if (usize::from(into), begun) == (range, coord.begun) => index,
             _ => 0,
         };
-        let mut question = Question {
-            frozen: coord.frozen,
-            changing: coord.changing,
-            ..Question::new(range as u64, coord.begun.into())
-        };
-        let look = question.next(rules);
-        let first = coord.frozen.is_none() && coord.changing.is_none();
+        let first = question.frozen.is_none() && question.changing.is_none();
         let useful = match look {
             LookAt::Freeze => frozen_at != 0,
             LookAt::Change => !self.groups[right].changing(),
@@ -1630,9 +1699,11 @@ impl World {
                 abort_proposed: false,
             };
             let left = self.state_on(leader, range).desc.real();
-            coordinator.heard(&question.answer(shown.real()), &left, rules);
-            next.frozen = None;
-            next.changing = None;
+            let Some(status) = question.answer(shown.real(), term, rules) else {
+                return;
+            };
+            coordinator.heard(&status, &left, rules);
+            next.forget_looks();
             next.index = coordinator.index.map_or(coord.index, small);
             next.goes_on = coordinator.frozen.is_some();
             next.refused = coordinator.refused;
@@ -1829,6 +1900,7 @@ impl World {
             if usize::from(world.groups[range].leader) == node {
                 world.unseat(range);
             }
+            world.forgets(node, range);
         }
         world
     }
@@ -1937,7 +2009,8 @@ impl World {
         }
     }
 
-    /// What is wrong in a state from which nothing moves any more.
+    /// What is wrong in a state from which nothing moves any more. A placeholder that is left over is passed
+    /// over: it has no start key to ask by, and nothing of the merge's ends it.
     fn at_rest(&mut self) {
         for range in 0..RANGES {
             let group = self.groups[range];
@@ -1977,10 +2050,11 @@ impl World {
         }
     }
 
-    /// Every byte in which two states can differ. `at` is not among them: the logs give it.
+    /// Every byte in which two states can differ. `at` is not among them: the logs give it. Nor is the count
+    /// of the offices: of a question it matters only whether its office is still on, since none comes back.
     fn code(&self, out: &mut Vec<u8>) {
         out.clear();
-        for group in &self.groups {
+        for (range, group) in self.groups.iter().enumerate() {
             if !group.born {
                 out.push(0);
                 continue;
@@ -2005,6 +2079,11 @@ impl World {
                 coord.begun,
                 coord.index,
                 look(coord.frozen) << 4 | look(coord.changing),
+                self.asked_range(range).map_or(0, |right| {
+                    let right = &self.groups[right];
+                    let on = right.leader != NONE && right.office == coord.office;
+                    (1 + coord.by) << 1 | u8::from(on)
+                }),
             ]);
             for entry in &group.log[..usize::from(group.len)] {
                 entry.code(out);
@@ -2178,7 +2257,7 @@ impl Model {
         seen.add(&code);
         came.push((u32::MAX, Step::Tell(0)));
         open.push_back((0, self.setting.start));
-        let bad = |harms: u16| wanted.map_or(harms != 0, |harm| harms & 1 << harm as u8 != 0);
+        let bad = |harms: u32| wanted.map_or(harms != 0, |harm| harms & 1 << harm as u8 != 0);
         // The shortest way needs the oldest state first. The newest first keeps fewer of them.
         while let Some((number, mut world)) = if wanted.is_some() {
             open.pop_front()

@@ -285,22 +285,44 @@ fn a_range_that_merges_or_is_frozen_takes_no_split_and_no_change() {
 
 #[test]
 fn a_look_that_was_not_taken_counts_against_going_on() {
-    let mut question = Question::new(7, 40);
-    let answer = question.answer(frozen());
-    assert!(!answer.frozen && answer.changing);
-    assert_eq!(question.next(ALL), LookAt::Freeze);
+    let answer = |question: Question, right: RangeDescriptor| {
+        let status = question.answer(right, Some(3), ALL);
+        status.expect("the term is the one in which it began")
+    };
+    let mut question = Question::new(7, 40, 3);
+    let status = answer(question, frozen());
+    assert!(!status.frozen && status.changing);
+    assert_eq!(question.next(Some(3), ALL), Some(LookAt::Freeze));
     question.saw_freeze(&frozen());
-    assert_eq!(question.next(ALL), LookAt::Change);
+    assert_eq!(question.next(Some(3), ALL), Some(LookAt::Change));
     question.saw_change(true);
-    assert_eq!(question.next(ALL), LookAt::Descriptor);
-    let answer = question.answer(frozen());
-    assert!(answer.frozen && answer.changing);
+    assert_eq!(question.next(Some(3), ALL), Some(LookAt::Descriptor));
+    let status = answer(question, frozen());
+    assert!(status.frozen && status.changing);
     // R is live, or frozen for another attempt.
     question.saw_freeze(&right());
-    assert!(!question.answer(right()).frozen);
-    let mut later = Question::new(7, 41);
+    assert!(!answer(question, right()).frozen);
+    let mut later = Question::new(7, 41, 3);
     later.saw_freeze(&frozen());
-    assert!(!later.answer(frozen()).frozen);
+    assert!(!answer(later, frozen()).frozen);
+}
+
+#[test]
+fn a_question_ends_with_the_term_in_which_it_began() {
+    let mut question = Question::new(7, 40, 3);
+    for _ in 0..3 {
+        // The node leads R in a later term, or no more.
+        for term in [Some(4), None] {
+            assert_eq!(question.next(term, ALL), None);
+            assert_eq!(question.answer(frozen(), term, ALL), None);
+        }
+        assert!(question.next(Some(3), ALL).is_some());
+        match question.frozen {
+            None => question.saw_freeze(&frozen()),
+            Some(_) => question.saw_change(false),
+        }
+    }
+    assert_eq!(question.answer(frozen(), Some(3), ALL), Some(answer()));
 }
 
 /// The answer of R's leader that lets the merge go on.
@@ -446,8 +468,38 @@ fn a_coordinator_unfreezes_r_on_the_record_of_its_own_attempt() {
         begun: 41,
         ..record()
     };
-    assert!(next(&[other]).is_empty());
+    // Another range's attempt can have the same number. L has its record if it took that range in, and R
+    // too then.
+    let anothers = AbortRecord {
+        left: 9,
+        ..record()
+    };
+    assert!(next(&[other, anothers]).is_empty());
     assert!(next(&[]).is_empty());
+}
+
+/// Only L's own replica can still need R, and not another one of the node that has applied as little.
+#[test]
+fn a_collector_keeps_r_for_the_l_of_its_own_node_alone() {
+    let whole = RangeDescriptor {
+        end: key("z"),
+        generation: 7,
+        ..left()
+    };
+    let held = |descriptor: RangeDescriptor| Held {
+        descriptor,
+        initialised: true,
+        applied: 3,
+    };
+    let another = RangeDescriptor {
+        range: RangeId(9),
+        start: key("z"),
+        end: key("zz"),
+        ..left()
+    };
+    let gone = |held: &[Held]| second_proof(ServerId(8), &frozen(), &whole, held, ALL);
+    assert!(gone(&[held(another.clone())]));
+    assert!(!gone(&[held(another), held(left())]));
 }
 
 #[test]

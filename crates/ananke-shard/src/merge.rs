@@ -242,6 +242,10 @@ pub enum Rule {
     /// That read is linearizable. Left out, a leader of R answers that has applied no entry of its
     /// own term, and a joint entry which it does not hold can still commit.
     ConfirmedRead,
+    /// R's leader takes all three looks in one term of its office. Left out, a node that lost the office
+    /// goes on with what it saw before once it leads again. A joint entry that it did not have then can
+    /// have committed since, and R's voters change after the merge.
+    LooksInOneTerm,
     /// `Subsume` goes out once `h` has applied on the coordinator's node. Left out: once
     /// `MergeBegin` is proposed. R is frozen for good, for an attempt that never was.
     SubsumeAfterBegin,
@@ -359,6 +363,10 @@ pub enum Refusal {
 /// The entry that begins a merge, where L's leader may propose it. `right` and `right_changing` are
 /// what R's leader answered, and not what meta says, which may lag. `bound` is the coordinator's wait,
 /// in ticks.
+///
+/// It does not ask for a split in flight, which SHARD.md §6 excludes too. That needs no refusal here: a split
+/// that takes effect first moves L's end or raises R's generation, so [`begin`] or [`subsume`] applies as
+/// nothing.
 ///
 /// # Errors
 ///
@@ -629,38 +637,53 @@ pub enum LookAt {
 /// of [`Question::next`]. Once R is frozen no change is accepted. So a leader that finds R frozen and then
 /// no change in flight has none left that could end, but for one that ended between the freeze and the
 /// look. The descriptor shows that one, since it is read last.
+///
+/// All of this is true of one log. A node that loses R's office and leads R again can have a joint entry
+/// that it did not have before. So a question belongs to the term in which it began, and ends with it.
+/// Then it gives no answer, and the coordinator, which has heard none, asks again ([`Act::Freeze`]). That
+/// is a new question, which knows nothing of what the old one saw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Question {
     /// L's id.
     pub into: u64,
     /// `h`.
     pub begun: u64,
+    /// The term in which this node leads R and began to look.
+    pub term: u64,
     frozen: Option<bool>,
     changing: Option<bool>,
 }
 
 impl Question {
-    /// The question about the attempt `begun` of the range `into`.
+    /// The question about the attempt `begun` of the range `into`, which came to R's leader in `term`.
     #[must_use]
-    pub const fn new(into: u64, begun: u64) -> Self {
+    pub const fn new(into: u64, begun: u64, term: u64) -> Self {
         Self {
             into,
             begun,
+            term,
             frozen: None,
             changing: None,
         }
     }
 
-    /// What to look at next.
+    /// Whether it goes on, where this node leads R in `term` now, or leads R no more.
+    fn goes_on(&self, term: Option<u64>, rules: Rules) -> bool {
+        !rules.hold(Rule::LooksInOneTerm) || term == Some(self.term)
+    }
+
+    /// What to look at next. `term` is the one in which this node leads R now, or nothing where it leads R
+    /// no more. Nothing means that the question has ended.
     #[must_use]
-    pub const fn next(&self, rules: Rules) -> LookAt {
-        match (self.frozen, self.changing) {
-            (Some(_), Some(_)) => LookAt::Descriptor,
-            (None, Some(_)) => LookAt::Freeze,
-            (Some(_), None) => LookAt::Change,
-            (None, None) if rules.hold(Rule::FreezeFirst) => LookAt::Freeze,
-            (None, None) => LookAt::Change,
-        }
+    pub fn next(&self, term: Option<u64>, rules: Rules) -> Option<LookAt> {
+        self.goes_on(term, rules)
+            .then_some(match (self.frozen, self.changing) {
+                (Some(_), Some(_)) => LookAt::Descriptor,
+                (None, Some(_)) => LookAt::Freeze,
+                (Some(_), None) => LookAt::Change,
+                (None, None) if rules.hold(Rule::FreezeFirst) => LookAt::Freeze,
+                (None, None) => LookAt::Change,
+            })
     }
 
     /// R's applied descriptor on the leader's node was `right`.
@@ -676,14 +699,16 @@ impl Question {
         self.changing = Some(changing);
     }
 
-    /// The answer, with R's descriptor as it stands. A look that was not taken counts against going on.
+    /// The answer, with R's descriptor as it stands, or nothing where the question has ended. `term` is the
+    /// one in which that read was confirmed, or nothing where this node leads R no more. A look that was
+    /// not taken counts against going on.
     #[must_use]
-    pub fn answer(self, right: RangeDescriptor) -> Status {
-        Status {
+    pub fn answer(self, right: RangeDescriptor, term: Option<u64>, rules: Rules) -> Option<Status> {
+        self.goes_on(term, rules).then(|| Status {
             frozen: self.frozen.unwrap_or(false),
             changing: self.changing.unwrap_or(true),
             right,
-        }
+        })
     }
 }
 
@@ -733,9 +758,13 @@ pub struct View<'a> {
     pub bound: Option<u64>,
 }
 
-/// One attempt in the hands of L's leader. It lives in memory alone, and for one term. A node keeps one
+/// One attempt in the hands of L's leader. It lives in memory alone, and for one term. A node makes one
 /// for every range that it leads and whose applied descriptor is `Merging`: it asks for it at each tick
 /// and not at an event, since a leader can take office before `MergeBegin` has applied on it.
+///
+/// It keeps it until the attempt has ended and [`Coordinator::next`] has given the `Unfreeze` that follows an
+/// abort. L is no longer `Merging` then. With the office it drops it, and makes a new one if it leads L
+/// again. One that it kept could wait for good for a `Merge` of its own that was cut from the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Coordinator {
     begun: u64,
@@ -787,7 +816,8 @@ impl Coordinator {
         self.begun
     }
 
-    /// A first ask went to R's leader at `now`, answered or not.
+    /// The first ask was due at `now`: answered or not, and also where no leader of R is known to send it to.
+    /// One who waits for a leader first never starts the bound, and L stays `Merging`.
     pub fn asked(&mut self, now: u64) {
         self.since.get_or_insert(now);
     }
@@ -996,8 +1026,9 @@ pub fn second_proof(
 
 /// Whether a leader may send the snapshot that it took at `take`, where `merged` is the index of the last
 /// merge that it has applied. The merge's batch keeps that index in the range's table, and a snapshot of the
-/// range takes it along, so each later leader has it too (D-208, point 6). A replica fed an older one replays that merge and has no R for it.
-/// One that is on its way already still comes in, but only to a voter that had R.
+/// range takes it along, so each later leader has it too (D-208, point 6). A replica fed an older one
+/// replays that merge and has no R for it. One that is on its way already still comes in. It can come to a
+/// server of a change that was given up, which never had R: [`may_join`] holds that one back.
 #[must_use]
 pub fn may_send(take: u64, merged: Option<u64>, rules: Rules) -> bool {
     !rules.hold(Rule::FreshTake) || merged.is_none_or(|merged| take >= merged)
