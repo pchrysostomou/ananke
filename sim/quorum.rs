@@ -1983,6 +1983,45 @@ impl Report {
         Duration::from_nanos(u64::try_from(nanos).expect("positive"))
     }
 
+    /// The followers that the leader named as uncounted when it lost its office in the hold
+    /// ([`Hold::quorum_lost`]), without those whose fence it had not committed. It names such a
+    /// one whatever its rule for a refused follower's rejections is, since before that commit
+    /// nothing that the follower says counts (D-212).
+    // D-231
+    #[must_use]
+    pub fn uncounted_past_a_fence(&self) -> Vec<u64> {
+        let (Some(cast), Some(hold)) = (self.cast, self.hold()) else {
+            return Vec::new();
+        };
+        let Some((lost, uncounted)) = hold.quorum_lost else {
+            return Vec::new();
+        };
+        let own = (cast.leader, hold.term);
+        let mut open: BTreeMap<u64, u64> = BTreeMap::new();
+        for r in self.records.iter().filter(|r| r.decided <= lost) {
+            match r.event {
+                TraceEvent::RaftFenced {
+                    server,
+                    term,
+                    follower,
+                    index,
+                    ..
+                } if (server, term) == own => {
+                    open.insert(follower, index);
+                }
+                TraceEvent::RaftCommit {
+                    server,
+                    term,
+                    index,
+                    ..
+                } if (server, term) == own => open.retain(|_, fence| *fence > index),
+                _ => {}
+            }
+        }
+        let past = |follower: &u64| !open.contains_key(follower);
+        uncounted.into_iter().filter(past).collect()
+    }
+
     /// What happened in the hold.
     #[must_use]
     pub fn hold(&self) -> Option<Hold> {
@@ -2701,6 +2740,88 @@ mod tests {
         let mut records = own.clone();
         records.insert(place.expect("records after the cut"), copy);
         assert_eq!(judged(&mut report, records), Ok(()));
+    }
+
+    /// Before a follower's fence is committed the leader names it as uncounted under every rule of
+    /// check quorum, so it is taken away, and only then. Each case is what the leader did in the
+    /// hold before it lost its office in term 2, and whether the follower is still named after.
+    // D-231
+    #[test]
+    fn only_a_follower_whose_fence_is_open_is_taken_from_the_uncounted() {
+        let mut report = run_on(0, Variant::Correct, Half::Open, Disk::Instant);
+        let cast = report.cast.expect("the setup reaches the cut");
+        let (cut, _) = report.cut.expect("a cast has a cut");
+        let (server, range, refused) = (cast.leader, SINGLE_GROUP, cast.refused);
+        let fence = |term, follower, index| TraceEvent::RaftFenced {
+            server,
+            range,
+            term,
+            follower,
+            index,
+        };
+        let commit = |term, index| TraceEvent::RaftCommit {
+            server,
+            range,
+            term,
+            index,
+        };
+        let cases = [
+            ("no fence", vec![], true),
+            ("an open fence", vec![fence(2, refused, 7)], false),
+            (
+                "a commit short of the fence",
+                vec![fence(2, refused, 7), commit(2, 6)],
+                false,
+            ),
+            (
+                "a committed fence",
+                vec![fence(2, refused, 7), commit(2, 7)],
+                true,
+            ),
+            (
+                "a second fence, open",
+                vec![fence(2, refused, 7), commit(2, 7), fence(2, refused, 9)],
+                false,
+            ),
+            (
+                "another follower's fence",
+                vec![fence(2, cast.other, 7)],
+                true,
+            ),
+            ("a fence of term 1", vec![fence(1, refused, 7)], true),
+        ];
+        for (what, in_the_hold, named) in cases {
+            let record = |at: Instant, event| TraceRecord {
+                at,
+                decided: at,
+                node: None,
+                event,
+            };
+            let leads = TraceEvent::RaftLeader {
+                server,
+                range,
+                term: 2,
+                last_index: 5,
+            };
+            let loses = TraceEvent::RaftQuorumLost {
+                server,
+                range,
+                term: 2,
+                uncounted: vec![refused],
+            };
+            let nano = Duration::from_nanos(1);
+            report.records = std::iter::once(record(Instant::ZERO, leads))
+                .chain(
+                    in_the_hold
+                        .into_iter()
+                        .map(|event| record(cut + nano, event)),
+                )
+                .chain([record(cut + nano * 2, loses)])
+                .collect();
+            let left = report.uncounted_past_a_fence();
+            assert_eq!(left == [refused], named, "{what}: {left:?}");
+            assert_eq!(left.is_empty(), !named, "{what}: {left:?}");
+        }
     }
 
     // D-222

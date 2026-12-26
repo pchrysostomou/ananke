@@ -10,7 +10,7 @@ use ananke_env::{
     Clock, Either, Environment, Instant, Network, RebalancePhase, Socket, TraceEvent, race,
 };
 use ananke_raft::ServerId;
-use ananke_raft::apply::{Command, Outcome};
+use ananke_raft::apply::{Command, Outcome, user_key};
 use ananke_raft::client::{Reply, Request};
 use bytes::Bytes;
 
@@ -19,13 +19,36 @@ use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::NodeRecord;
-use crate::system::ROOT_RANGE;
+use crate::system::{META_RANGE, ROOT_RANGE};
+
+/// How long the operators of the directed runs let a move go on. At their first look after it that
+/// still finds the old voters they say that it came to nothing. SHARD.md §8's bound on a move is
+/// this and the time that a range may take to have a leader again
+/// ([`MOVE_BOUND`](crate::invariants::MOVE_BOUND)).
+// D-234
+pub const PATIENCE: Duration = Duration::from_secs(2);
 
 /// The result of checking eligibility and sending the change.
+///
+/// A refusal says what the operator can do about it: [`Occupied`](Self::Occupied) and
+/// [`Unavailable`](Self::Unavailable) are worth asking again, [`Changed`](Self::Changed) with a
+/// descriptor that was read anew, and [`Ineligible`](Self::Ineligible) not at all.
+// D-234: `Occupied` and `Changed`.
 #[derive(Debug)]
 pub enum MoveStart {
-    /// The source, destination, or descriptor was ineligible.
+    /// The move is none that this range can make, or the destination is draining. Waiting changes
+    /// neither.
     Ineligible,
+    /// The destination still holds a replica of the range, which the range does not name. Waiting
+    /// helps: the node deletes such a replica by itself once the range's leader has told it that it
+    /// is out (SHARD.md §7, step 5).
+    // D-234
+    Occupied,
+    /// The range's leader has another descriptor than the one given. Waiting does not help, and
+    /// reading the descriptor again does. An earlier move that the operator gave up may have
+    /// completed since, and then the new one says so.
+    // D-234
+    Changed,
     /// Discovery or the authoritative read did not return usable evidence.
     Unavailable,
     /// One change was sent. Keep the attempt until its terminal observation.
@@ -105,8 +128,10 @@ impl<E: Environment> MoveDriver<E> {
     }
 
     /// The driver with the range layer's known bugs `variants`, for a test: it reads
-    /// [`RangeVariant::RemoveBeforeCaughtUp`], the rebalancer's own.
+    /// [`RangeVariant::RemoveBeforeCaughtUp`] and [`RangeVariant::MoveNeverRetried`], the
+    /// rebalancer's own.
     // D-168
+    // D-234: the second.
     #[must_use]
     pub fn with_variants(mut self, variants: RangeVariants) -> Self {
         self.variants = variants;
@@ -180,6 +205,57 @@ impl<E: Environment> MoveDriver<E> {
         Ok(None)
     }
 
+    /// Registers `id` at `address` in range 0 (SHARD.md §2, Q8), which a move onto a node outside
+    /// the bootstrap needs: the leader puts the address from there into the configuration that
+    /// takes the node in. Says whether range 0 answered with that very record. No answer leaves it
+    /// open, and to ask again does no harm.
+    ///
+    /// # Errors
+    ///
+    /// A socket error, a malformed record, or an exhausted request sequence.
+    // D-239
+    pub async fn register_node(&mut self, id: ServerId, address: SocketAddr) -> io::Result<bool> {
+        let roots = self.roots.values().copied().collect();
+        let command = Command::AddNode {
+            node: id.0,
+            address: Bytes::from(address.to_string()),
+        };
+        let Some((_, Some(value))) = self
+            .read(&roots, ROOT_RANGE, FIRST_GENERATION, command)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let held = NodeRecord::decode(&value)?;
+        Ok(held.address == address && !held.draining)
+    }
+
+    /// The descriptor that the meta range has of the range which holds `key`, a key as a client
+    /// writes it. Meta can lag, so [`begin`](Self::begin) asks the range's leader whether it still
+    /// holds. `None` where nobody answered, or where the answer's span does not have the key.
+    ///
+    /// # Errors
+    ///
+    /// A socket error, a malformed descriptor, or an exhausted request sequence.
+    // D-239
+    pub async fn range_for_key(&mut self, key: Bytes) -> io::Result<Option<RangeDescriptor>> {
+        let roots = self.roots.values().copied().collect();
+        let encoded = user_key(&key);
+        let Some((_, Some(value))) = self
+            .read(
+                &roots,
+                META_RANGE,
+                FIRST_GENERATION,
+                Command::Lookup { key },
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let descriptor = RangeDescriptor::decode(value)?;
+        Ok(descriptor.contains(&encoded).then_some(descriptor))
+    }
+
     async fn lookup(&mut self, id: ServerId) -> io::Result<Option<NodeRecord>> {
         let roots = self.roots.values().copied().collect();
         let reply = self
@@ -216,6 +292,9 @@ impl<E: Environment> MoveDriver<E> {
     /// destination's own inventory. Send one replacement to the confirming leader.
     /// The caller supplies the observation bound for this workload (Q39).
     ///
+    /// This is also how a move that came to nothing is begun again. There is no other way in: a
+    /// destination that holds a replica is refused, whoever put it there.
+    ///
     /// # Errors
     ///
     /// A socket error, malformed stored record, or exhausted request sequence.
@@ -237,19 +316,17 @@ impl<E: Environment> MoveDriver<E> {
         if target.draining {
             return Ok(MoveStart::Ineligible);
         }
-        match self
+        let probed = self
             .read(
                 &BTreeSet::from([target.address]),
                 range,
                 generation,
                 Command::ProbeReplica,
             )
-            .await?
-        {
-            Some((_, None)) => {}
-            Some((_, Some(_))) => return Ok(MoveStart::Ineligible),
-            None => return Ok(MoveStart::Unavailable),
-        }
+            .await?;
+        let Some((_, held)) = probed else {
+            return Ok(MoveStart::Unavailable);
+        };
         let mut endpoints = BTreeSet::new();
         for id in &initial.voters {
             if let Some(addr) = self.roots.get(id) {
@@ -265,7 +342,12 @@ impl<E: Environment> MoveDriver<E> {
             return Ok(MoveStart::Unavailable);
         };
         if descriptor != *initial {
-            return Ok(MoveStart::Ineligible);
+            return Ok(MoveStart::Changed);
+        }
+        // D-234: only now does the replica say that waiting helps. Before the leader's word it can
+        // be a voter's, of a move that completed after all.
+        if held.is_some() {
+            return Ok(MoveStart::Occupied);
         }
         let deadline = self.deadline(bound)?;
         // D-168: the variant asks for the removal alone, and `poll` for the addition.
@@ -337,7 +419,9 @@ impl<E: Environment> MoveDriver<E> {
                 attempt.awaiting_add = false;
             } else if observed.generation >= attempt.generation
                 && self.env.clock().now() >= attempt.deadline
+                && !self.variants.contains(RangeVariant::MoveNeverRetried)
             {
+                // D-234: the variant waits on, and says nothing.
                 attempt.record(&self.env, RebalancePhase::Abandoned);
             }
         }
