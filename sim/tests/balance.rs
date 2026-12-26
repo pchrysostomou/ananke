@@ -17,6 +17,13 @@ const BOUND: Duration = Duration::from_secs(6);
 /// How long a run goes on after that.
 const REST: Duration = Duration::from_secs(1);
 
+/// How many seeds each shape runs: a tenth of the tier, and at the gate all twenty. A run is one
+/// schedule that its seed moves by milliseconds, and the night's thousand are those that the
+/// bounds were measured on.
+fn share() -> u64 {
+    (seeds() / 10).max(seeds().min(20))
+}
+
 /// The figures of one run, for a measurement.
 fn figures(report: &Report) -> String {
     format!(
@@ -36,7 +43,7 @@ fn figures(report: &Report) -> String {
 
 /// Every run of `shape` holds.
 fn holds(shape: Shape) {
-    let runs = sweep(seeds(), |seed| {
+    let runs = sweep(share(), |seed| {
         let report = run(seed, shape, RangeVariants::correct(), BOUND + REST);
         println!("{}", figures(&report));
         report.check(BOUND)
@@ -79,7 +86,7 @@ fn a_hand_over_that_comes_to_nothing_holds_up_nobody() {
 #[test]
 fn a_rebalancer_that_ignores_leaders_leaves_them_on_one_node() {
     let variants = RangeVariants::of(&[RangeVariant::RebalancerIgnoresLeaders]);
-    let runs = sweep(seeds(), |seed| {
+    let runs = sweep(share(), |seed| {
         let report = run(seed, Shape::Calm, variants, BOUND + REST);
         let said = report.check(BOUND).err();
         println!("V {said:?}");

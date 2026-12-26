@@ -47563,6 +47563,12 @@ no whole number is within 10 % of that. The run asserts what the policy calls re
 | Ranges 0 and 1 are handed over too | the same four, 20 of 20 each, and Calm on 7 |
 | `RebalancerIgnoresLeaders` (§10), a test of the tree | the balance check, 20 of 20: a node with too few or too many leaders |
 
+All five turn the same tests red with the bounds and the run on five nodes in the tree (51969358898).
+
+**The night.** Each shape takes a tenth of a tier's seeds, and at the gate all twenty, as the other directed runs do. So
+the night has the thousand on which the bounds were measured. Each of the eight tests ran alone on a thousand seeds
+beside the reference test, on two machines (51969403339), and they cost 3.5 to 543.5 CPU seconds of a night.
+
 **As found is the base.** With nobody configured, 15 600 runs of 78 families, 200 seeds each, have the base's trace
 record for record (51967025226, 51967915103). A seed of Calm has 94 132 records and took 0.40 s (51964114142).
 
