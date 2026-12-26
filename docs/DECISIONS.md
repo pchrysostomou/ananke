@@ -46788,6 +46788,21 @@ without the fence, it finds an order that does:
 
 The run is [51930886555](https://github.com/pchrysostomou/ananke/actions/runs/51930886555).
 
+### Who may write the term and the vote, and when
+
+1. A placeholder's vote, the split's apply that makes the replica, and an install that makes it write the same key. A replica's own
+   writes come after its creation, and its removal keeps the hold below to its end.
+2. All three write under the one hold that a node has for each range (`SwitchOrSplit`, D-214). So two of them never overlap.
+3. A vote takes the hold in the step that decides it, if it is free, and lets go once the vote is synced, traced and in the node's
+   table of promises. A placeholder that finds the hold taken gives no answer, because the task that votes may not wait.
+4. A maker waits for the hold, reads the promise, writes the replica's state with it, and lets go once the range is in the table of
+   the node's replicas. A vote looks at that table after it has the hold. So no vote's write lands after the maker's.
+5. The answer leaves after the sync. A node that dies before it has told nobody.
+
+An append from a term before the promise's is refused with the promise's term, as at any server, so its leader steps down. An append
+raises no promise. A pre-vote is granted for a later term, unless the node has heard a leader within a minimum election timeout or has
+not run for that long (D-215).
+
 ### Where it is not what was asked
 
 The ruling's text also has a placeholder silent where *a part of the range* is on the node: a range that R has split into, which
