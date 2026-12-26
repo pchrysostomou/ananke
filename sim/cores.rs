@@ -301,9 +301,7 @@ impl Group {
                     self.trace(id, event);
                 }
                 Output::Snapshot(SnapshotAction::Take | SnapshotAction::Record) => {}
-                Output::Snapshot(
-                    SnapshotAction::Install { .. } | SnapshotAction::Stop { .. },
-                ) => {
+                Output::Snapshot(SnapshotAction::Install { .. } | SnapshotAction::Stop { .. }) => {
                     panic!("no log here is compacted, so none is streamed")
                 }
                 Output::ReadReady {
