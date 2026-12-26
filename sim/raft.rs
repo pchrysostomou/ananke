@@ -2434,6 +2434,10 @@ pub struct ClientStats {
     /// server was open: they sent nothing more and waited, as the ones above did (#327).
     // D-249
     pub refused_with_a_send_open: u64,
+    /// Refusals by a range that is frozen for a merge, after which the client waited (SHARD.md
+    /// §6). None in a run without merges.
+    // D-NNN
+    pub refused_frozen: u64,
 }
 
 impl ClientStats {
@@ -2451,6 +2455,7 @@ impl ClientStats {
         self.waited_out += other.waited_out;
         self.returned_waiting += other.returned_waiting;
         self.refused_with_a_send_open += other.refused_with_a_send_open;
+        self.refused_frozen += other.refused_frozen;
     }
 }
 
@@ -10931,9 +10936,19 @@ async fn wait_out<E: Environment>(
 /// a write keeps its number and moves on whatever its earlier sends were answered, and
 /// never waits at such a refusal.
 ///
+/// **A refusal from a range that is frozen for a merge** (SHARD.md §6). Where the operation may
+/// go on after a replica's refusal, it waits first for as long as [`Cache::frozen`] says, one
+/// minimum election timeout, asks meta where the key is, and goes to the next voter of the range
+/// that the cache names then. Its number moves on or stays as after any refusal of a replica.
+/// It ends at its deadline and never after it. A write has a patience of [`WRITE_TIMEOUT`], less
+/// than one election timeout, so it is never sent again: it is abandoned at its deadline as
+/// pending, though the refusal was definite. The client's next operation on the range asks meta
+/// first. A get, with [`OP_TIMEOUT`], is sent up to three times.
+///
 /// A [`Scripted`] operation's first send goes to the server it names, where it names
 /// one, in place of the hint or the draw.
 // D-195
+// D-NNN: the frozen range.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn client_with<E: Environment>(
     cluster: Cluster,
@@ -11282,6 +11297,18 @@ pub(crate) async fn client_with<E: Environment>(
                         for descriptor in &decoded {
                             cache.learn(descriptor);
                         }
+                        // D-NNN: a range that is frozen for a merge still holds the key. The
+                        // operation waits before it asks meta and goes again, and ends at its
+                        // deadline if that comes first.
+                        let frozen = cache.frozen(RangeId(range), &decoded, ELECTION_MIN);
+                        if let Some(wait) = frozen {
+                            stats.lock().unwrap().refused_frozen += 1;
+                            env.clock().sleep_until(deadline.min(now + wait)).await;
+                            if env.clock().now() >= deadline {
+                                break;
+                            }
+                        }
+                        let bounded = refusers.met() || frozen.is_some();
                         (range, generation) = route_on(
                             cluster,
                             &env,
@@ -11293,17 +11320,18 @@ pub(crate) async fn client_with<E: Environment>(
                             &key,
                             &stats,
                             keys.fallback,
-                            refusers.met().then_some(deadline),
+                            bounded.then_some(deadline),
                         )
                         .await;
+                        if frozen.is_some() && env.clock().now() >= deadline {
+                            break;
+                        }
                         target = match cache.hint(RangeId(range)) {
                             Some(leader) if !refusers.has_refused(leader.0, range) => leader.0,
-                            _ if refusers.met() => {
-                                match refusers.next(&cache, range, servers, target) {
-                                    Some(next) => next,
-                                    None => break,
-                                }
-                            }
+                            _ if bounded => match refusers.next(&cache, range, servers, target) {
+                                Some(next) => next,
+                                None => break,
+                            },
                             _ => target % servers + 1,
                         };
                     }
@@ -21582,6 +21610,168 @@ mod refusers {
             assert_eq!((counted.completed, counted.abandoned), (1, 1));
             assert_eq!(writes_keep_their_seq(&records), Ok(()));
         }
+    }
+
+    /// The range asked for as a replica has it that is frozen for the merge into range 3.
+    fn frozen() -> RangeDescriptor {
+        RangeDescriptor {
+            generation: 2,
+            state: ananke_env::RangeState::Subsumed {
+                into: 3,
+                into_start: Bytes::from_static(b"a"),
+                begun: 7,
+                index: 9,
+            },
+            ..descriptor(ASKED, &[1, 2, 3])
+        }
+    }
+
+    /// **A frozen range** (SHARD.md §6): the client waits for one election timeout, asks meta
+    /// and goes to another voter, and no operation outlives its patience. The voters are servers
+    /// 1 to 3, and server 4 leads the meta range and answers nothing but lookups.
+    /// - A put, which has 60 ms: its refusal is definite, and it ends at its deadline with no
+    ///   further send, since an election timeout is longer.
+    /// - A get, which has 250 ms: it is refused at servers 2 and 3, and served at server 1.
+    /// - A get sent first to the leader that the client had heard of: the range has been taken
+    ///   in since, and meta names the range that took it in.
+    /// - A get that is refused, and nobody answers its lookup: it is sent nowhere else.
+    /// - A put that server 1 answered with a hint before the frozen server 2 refused it: another
+    ///   server had it too, so it waits out its deadline as after any refusal (D-249).
+    // D-NNN
+    #[test]
+    fn a_client_waits_for_a_frozen_range_and_asks_meta_before_it_goes_again() {
+        const INTO: u64 = 3;
+        fn refused() -> Reply {
+            Reply::RangeMismatch {
+                descriptors: vec![frozen().encode()],
+            }
+        }
+        fn named(descriptor: &RangeDescriptor) -> Reply {
+            Reply::Outcome(Outcome::Value(Some(descriptor.encode())))
+        }
+        fn frozen_at_first(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            let reply = match (server, nth) {
+                (4, _) => named(&descriptor(ASKED, &[1, 2, 3])),
+                (_, 0) => refused(),
+                _ => Reply::Outcome(Outcome::Value(None)),
+            };
+            vec![(0, reply)]
+        }
+        fn taken_in_meanwhile(server: u64, _: usize) -> Vec<(u64, Reply)> {
+            let reply = match server {
+                4 => named(&RangeDescriptor {
+                    range: RangeId(INTO),
+                    generation: 3,
+                    ..descriptor(ASKED, &[1, 2, 3])
+                }),
+                2 => refused(),
+                _ => Reply::Outcome(Outcome::Value(None)),
+            };
+            vec![(0, reply)]
+        }
+        fn nobody_answers_the_lookup(server: u64, nth: usize) -> Vec<(u64, Reply)> {
+            if (server, nth) == (2, 0) {
+                vec![(0, refused())]
+            } else {
+                Vec::new()
+            }
+        }
+        fn a_hint_to_a_frozen_leader(server: u64, _: usize) -> Vec<(u64, Reply)> {
+            let reply = match server {
+                1 => Reply::NotLeader {
+                    leader: Some(ServerId(2)),
+                },
+                2 => refused(),
+                4 => named(&descriptor(ASKED, &[1, 2, 3])),
+                _ => Reply::Outcome(Outcome::Value(None)),
+            };
+            vec![(0, reply)]
+        }
+        let run = |answers: Answers, hint: Option<u64>, script: Script| {
+            let meta = ananke_shard::system::META_RANGE;
+            let mut cache = holding_the_range(hint);
+            cache.learn(&RangeDescriptor {
+                range: meta,
+                start: Bytes::new(),
+                end: Bytes::from_static(b"\x01"),
+                ..descriptor(ASKED, &[4])
+            });
+            assert!(
+                cache
+                    .lookup(&user_key(KEY))
+                    .is_some_and(|at| at.range.get() == ASKED)
+            );
+            cache.set_hint(meta, ServerId(4));
+            let (records, counted) = client_from(7, cache, answers, script);
+            let ran = operations(&records);
+            let sent: Vec<Instant> = records
+                .iter()
+                .filter(|record| matches!(record.event, TraceEvent::ClientSend { .. }))
+                .map(|record| record.at)
+                .collect();
+            (records, counted, ran, sent)
+        };
+        let first_to = |first| Scripted {
+            op: get(),
+            first: Some(first),
+        };
+        // A message takes a millisecond: a refusal is there after two, and a lookup takes two.
+        let (round, wait) = (Duration::from_millis(2), ELECTION_MIN);
+
+        let (records, counted, ran, sent) =
+            run(frozen_at_first, None, vec![put_first_to(1), first_to(2)]);
+        assert_eq!(
+            sends(&records),
+            [(0, ASKED, 1), (2, ASKED, 2), (3, ASKED, 3), (4, ASKED, 1)],
+            "the put once, and the get at each voter in turn, each time under a number of its own"
+        );
+        assert_eq!(
+            ran[1].0.duration_since(ran[0].0),
+            WRITE_TIMEOUT + OP_GAP + round,
+            "the put ends at its deadline, and the get's first route asks meta"
+        );
+        for pair in sent[1..].windows(2) {
+            assert_eq!(pair[1].duration_since(pair[0]), round + wait + round);
+        }
+        assert_eq!(
+            (counted.refused_frozen, counted.lookups, counted.waited_out),
+            (3, 3, 0),
+            "{counted:?}"
+        );
+        assert_eq!((counted.completed, counted.abandoned), (1, 1));
+
+        let (records, counted, _, sent) =
+            run(taken_in_meanwhile, Some(2), vec![Scripted::op(get())]);
+        assert_eq!(sends(&records), [(0, ASKED, 2), (1, INTO, 3)]);
+        assert_eq!(sent[1].duration_since(sent[0]), round + wait + round);
+        assert_eq!((counted.completed, counted.lookups), (1, 1));
+
+        let (records, _, ran, _) = run(
+            nobody_answers_the_lookup,
+            None,
+            vec![first_to(2), first_to(1)],
+        );
+        assert_eq!(ran[0].1, [2], "{:?}", sends(&records));
+        assert_eq!(ran[1].0.duration_since(ran[0].0), OP_TIMEOUT + OP_GAP);
+
+        let (records, counted, ran, _) = run(
+            a_hint_to_a_frozen_leader,
+            None,
+            vec![put_first_to(1), first_to(3)],
+        );
+        assert_eq!(sends(&records)[..2], [(0, ASKED, 1), (0, ASKED, 2)]);
+        assert_eq!(ran[0].1, [1, 2], "the put sends nothing after the refusal");
+        assert_eq!(ran[1].0.duration_since(ran[0].0), WRITE_TIMEOUT + OP_GAP);
+        assert_eq!(
+            (
+                counted.refused_frozen,
+                counted.refused_with_a_send_open,
+                counted.waited_out
+            ),
+            (0, 1, 1),
+            "{counted:?}"
+        );
+        assert_eq!(writes_keep_their_seq(&records), Ok(()));
     }
 
     /// **K4's deadline** (SHARD.md §3; D-195, K4): once a node with no replica has refused an

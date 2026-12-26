@@ -380,6 +380,17 @@ the range answers with what it holds, and the client moves to another replica (D
 `NotLeader` hints reach the new ones, and `RangeMismatch` with the new voters corrects
 the cache.
 
+**A frozen range holds the key and serves nothing** (§6), so its refusal names the range
+itself, and a client that only routed again would come straight back. The client waits for
+one election timeout, asks meta where the key is, and goes on to another voter of the range
+that it knows then. It does the same after each such refusal, until the range serves again
+or meta names another. It goes to another voter because a replica refuses by its own
+descriptor whether it leads or not: one that is cut off from the others stays frozen when
+the freeze has ended. The rule for a write's number is the one above, and a freeze changes
+nothing in it. An operation ends at its deadline and is sent nowhere after it. A write that
+is still waiting then is abandoned as pending, though the refusal was definite, and the
+client's next operation on the range asks meta first.
+
 ## 4. Multi-raft: one ticker, batched frames, and what breaks at 1 000 and 10 000 ranges
 
 Phase 3 builds batching per peer and proves it at 1 000 ranges. 10 000 ranges is an
