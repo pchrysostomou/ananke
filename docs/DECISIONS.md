@@ -36380,6 +36380,10 @@ runs, leads or may stand.
 replicas were deleted 2.04 s to 2.17 s after their range had left them. The timeouts stay as they
 are.
 
+**Amended by D-NNN.** The 300 ms that excuse a replica begin at the deletion's turn: after the
+installs of other ranges that the node ended in the hold, and after the take that it had begun
+before the hold. The whole hold may be no longer than an install's (D-237).
+
 ---
 
 ## D-214 — A split's apply leaves what its node already holds of the right half, and an install into a placeholder asks the overlap rule once more before its switch (SHARD.md §5, §8; #248, window 1; amends D-107, D-109, D-116, D-138, D-141 and D-142; decided under the owner's delegation)
