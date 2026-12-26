@@ -33,6 +33,13 @@
 //!   later, traced after the node's latest `RangesRestated` and the replica's creation, to a
 //!   read of the run that `RangesRestated` states ([`RemovalEvidence::answer`]).
 //!
+//! **(c) Per removal by a merge.** A `RangeRemoved` as merged, of a replica of R, comes right
+//! behind the `RangeMerged` of its node that names R. And the merge took R as the freeze of its
+//! attempt left it (SHARD.md §6): the removal is at the generation that R had at the freeze, the
+//! node's replica had applied the freeze, and what the node had said last of R is frozen into that
+//! range, for that attempt, at that index. A replica that an install made shows no state until its
+//! next descriptor, and is not asked for one.
+//!
 //! **What it does not see.** It does not hold an answer's descriptor to check 7's value at that
 //! generation: check 7 can have that value from a restatement alone (D-192), and then a correct
 //! run would fail. A read's number names the run that asked and not the poll. And when a
@@ -40,12 +47,13 @@
 //! whether it has heard one since it asked passes here: the re-add window's assertion is the
 //! one that can see what that does ([`super::ReaddWindow`]).
 // D-166
+// D-NNN: (c), past the record that has to stand before it.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included};
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{RangeRemovedCause, TraceEvent};
+use ananke_env::{RangeCause, RangeRemovedCause, RangeState, TraceEvent};
+use ananke_raft::steps::{Map, Set};
 
 use super::Descriptors;
 
@@ -60,9 +68,9 @@ const READS_OF_A_RUN: u64 = 1 << 32;
 #[derive(Clone, Debug, Default)]
 struct Names {
     /// The voters of its configuration in force, of both sides while it is joint.
-    in_force: BTreeSet<u64>,
+    in_force: Set<u64>,
     /// The voters of every change it accepted, as a leader, that is still open.
-    open: BTreeSet<u64>,
+    open: Set<u64>,
 }
 
 impl Names {
@@ -70,25 +78,44 @@ impl Names {
     fn of<'a>(voters: impl IntoIterator<Item = &'a u64>) -> Self {
         Self {
             in_force: voters.into_iter().copied().collect(),
-            open: BTreeSet::new(),
+            open: Set::new(),
         }
     }
+}
+
+/// What a node's `RangeMerged` says of the replica that it takes.
+// D-NNN
+#[derive(Clone, Copy, Debug)]
+struct Taken {
+    right: u64,
+    into: u64,
+    /// The merge attempt's index in the log of `into`.
+    begun: u64,
+    /// The index of the freeze in the log of `right`, and the generation that it had there.
+    frozen_at: u64,
+    generation: u64,
+    /// How far the node's replica of `right` had applied its log.
+    applied: u64,
 }
 
 /// Check 14's fold: this module's documentation says what it holds.
 #[derive(Clone, Debug, Default)]
 pub(super) struct RemovalEvidence {
-    names: BTreeMap<Replica, Names>,
+    names: Map<Replica, Names>,
     /// The generation of each replica's own descriptor, as its node last stated it, where that
     /// descriptor leaves the node out.
-    own: BTreeMap<Replica, u64>,
+    own: Map<Replica, u64>,
     /// The run each node last stated.
-    runs: BTreeMap<u64, u64>,
+    runs: Map<u64, u64>,
     /// The latest generation at which each node was answered that its range leaves it out, in
     /// its present run and about the replica it holds now.
-    answered: BTreeMap<Replica, u64>,
-    /// The right range of the merge that is each node's last record, where it is one.
-    merged_right: BTreeMap<u64, u64>,
+    answered: Map<Replica, u64>,
+    /// The merge that is each node's last record, where it is one.
+    merged_right: Map<u64, Taken>,
+    /// The state of each replica's range, as its node last stated it. None is here for a replica
+    /// that an install has made and that has shown no descriptor since.
+    // D-NNN
+    states: Map<Replica, RangeState>,
     violation: Option<String>,
 }
 
@@ -103,9 +130,25 @@ impl RemovalEvidence {
             node.and_then(|id| self.merged_right.remove(&id))
         };
         match &record.event {
-            TraceEvent::RangeMerged { right, .. } => {
+            TraceEvent::RangeMerged {
+                range,
+                right,
+                begun,
+                right_index,
+                right_generation,
+                right_applied,
+                ..
+            } => {
                 if let Some(node) = node {
-                    self.merged_right.insert(node, *right);
+                    let taken = Taken {
+                        right: *right,
+                        into: *range,
+                        begun: *begun,
+                        frozen_at: *right_index,
+                        generation: *right_generation,
+                        applied: *right_applied,
+                    };
+                    self.merged_right.insert(node, taken);
                 }
             }
             TraceEvent::RaftConfig {
@@ -131,6 +174,7 @@ impl RemovalEvidence {
             }
             TraceEvent::RangeCreated {
                 range,
+                cause,
                 generation,
                 voters,
                 ..
@@ -138,6 +182,12 @@ impl RemovalEvidence {
                 if let Some(node) = node {
                     let replica = (node, *range);
                     self.names.insert(replica, Names::of(voters));
+                    // D-NNN
+                    if *cause == RangeCause::Snapshot {
+                        self.states.remove(&replica);
+                    } else {
+                        self.states.insert(replica, RangeState::Live);
+                    }
                     self.state(replica, *generation, voters);
                     self.answered.remove(&replica);
                 }
@@ -146,9 +196,11 @@ impl RemovalEvidence {
                 range,
                 generation,
                 voters,
+                state,
                 ..
             } => {
                 if let Some(node) = node {
+                    self.states.insert((node, *range), state.clone());
                     self.state((node, *range), *generation, voters);
                 }
             }
@@ -183,8 +235,13 @@ impl RemovalEvidence {
                     Some(node) => {
                         let replica = (node, *range);
                         self.names.remove(&replica);
-                        let merged = preceding_merge == Some(*range);
+                        let merged = preceding_merge.filter(|taken| taken.right == *range);
+                        let state = self.states.remove(&replica);
                         self.removal(replica, *generation, *cause, merged, descriptors)
+                            .or_else(|| {
+                                let taken = merged.filter(|_| *cause == RangeRemovedCause::Merged);
+                                Self::as_the_freeze_left(node, *generation, taken?, state)
+                            })
                     }
                 };
                 self.violation = self.violation.take().or(fault);
@@ -245,13 +302,13 @@ impl RemovalEvidence {
     }
 
     /// Clause (b), of the removal of `replica` at `generation`: what it lacks of its evidence.
-    /// `merged` says whether the merge of its range is its node's last record.
+    /// `merged` is the merge of its range where that is its node's last record.
     fn removal(
         &self,
         replica: Replica,
         generation: u64,
         cause: RangeRemovedCause,
-        merged: bool,
+        merged: Option<Taken>,
         descriptors: &Descriptors,
     ) -> Option<String> {
         let (node, range) = replica;
@@ -264,7 +321,7 @@ impl RemovalEvidence {
                         .range(later)
                         .any(|(_, voters)| !voters.contains(&node))
             }
-            RangeRemovedCause::Merged => merged,
+            RangeRemovedCause::Merged => merged.is_some(),
             _ => false,
         };
         if !evidence {
@@ -281,6 +338,35 @@ impl RemovalEvidence {
             ));
         }
         None
+    }
+
+    /// Clause (c), of the removal at `generation` by the merge `taken`, on `node`, of a replica
+    /// whose range the node had stated in `state` last: how it is not what the freeze left.
+    // D-NNN
+    fn as_the_freeze_left(
+        node: u64,
+        generation: u64,
+        taken: Taken,
+        state: Option<RangeState>,
+    ) -> Option<String> {
+        let frozen = state.as_ref().is_none_or(|state| {
+            matches!(state, RangeState::Subsumed { into, begun, index, .. }
+                if (*into, *begun, *index) == (taken.into, taken.begun, taken.frozen_at))
+        });
+        let how = if generation != taken.generation {
+            format!("at generation {generation}, and not {}", taken.generation)
+        } else if taken.applied < taken.frozen_at {
+            format!("applied up to {}", taken.applied)
+        } else if !frozen {
+            format!("last stated as {state:?}")
+        } else {
+            return None;
+        };
+        Some(format!(
+            "removal proof: node {node} removed range {} as merged into range {}, by the attempt \
+             begun at {} that froze it at {}, and its replica was {how}",
+            taken.right, taken.into, taken.begun, taken.frozen_at
+        ))
     }
 
     /// The first violation, if one was folded.
