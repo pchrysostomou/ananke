@@ -306,6 +306,13 @@ pub enum Variant {
     /// nothing (#377).
     // D-231: a late answer of a lost store ends no round.
     LostStoreEndsTheOpenRound,
+    /// A leader takes its next snapshot while it still streams the last one, and cuts its log
+    /// past the one that it streams: the core as built before D-NNN. Where a stream and its
+    /// install last longer than the leader needs for `snapshot_threshold` entries, the
+    /// follower's next entry is gone each time, and it is fed one snapshot after another
+    /// (#382).
+    // D-NNN: a leader does not outrun the snapshot that it streams.
+    TakesWhileItStreams,
 }
 
 impl Variant {
@@ -351,6 +358,7 @@ impl Variant {
         Variant::ConfirmedReadWaitsForSuccess,
         Variant::JointEntryBesideAnOpenFence,
         Variant::LostStoreEndsTheOpenRound,
+        Variant::TakesWhileItStreams,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -397,6 +405,7 @@ impl Variant {
             Variant::ConfirmedReadWaitsForSuccess => 1 << 34,
             Variant::JointEntryBesideAnOpenFence => 1 << 35,
             Variant::LostStoreEndsTheOpenRound => 1 << 36,
+            Variant::TakesWhileItStreams => 1 << 38,
         }
     }
 }
@@ -535,6 +544,11 @@ impl fmt::Debug for Variants {
     }
 }
 
+/// How many times `snapshot_threshold` entries a leader's log may hold behind a snapshot that it
+/// is streaming before it takes the next one, and cuts its log to it, all the same.
+// D-NNN: a leader does not outrun the snapshot that it streams.
+pub const STREAM_ROOM: u64 = 4;
+
 /// The core's parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RaftConfig {
@@ -562,7 +576,8 @@ pub struct RaftConfig {
     // D-215: what the margin is spent on.
     pub lease_margin_nanos: u64,
     /// A leader takes a snapshot when its log holds more than this many entries
-    /// past the last snapshot it took (RAFT.md §1).
+    /// past the last snapshot it took (RAFT.md §1). While it streams that snapshot to a
+    /// server, it waits for [`STREAM_ROOM`] times as many.
     pub snapshot_threshold: u64,
     /// How many bytes of a checkpoint's file one InstallSnapshot chunk carries;
     /// must stay under `ananke_env::MAX_FRAME_LEN` with the frame's own fields.
@@ -1064,6 +1079,14 @@ struct Progress {
     /// The snapshot task is streaming a snapshot to this follower: no entries go
     /// until it answers.
     installing: bool,
+    /// The last index of the snapshot that the stream is of, while `installing`.
+    // D-NNN: a leader does not outrun the snapshot that it streams.
+    streamed: Index,
+    /// The snapshot task gave up its last stream to this follower, and nothing has come from
+    /// the follower since. The next stream may well be to a server that is gone, so the log
+    /// does not wait for it ([`Raft::waits_for_a_stream`]).
+    // D-NNN: a leader does not outrun the snapshot that it streams.
+    given_up: bool,
     /// The follower is designated snapshot-fed (RAFT.md §1, "a learner being
     /// replaced by the snapshot"): it no longer blocks compaction. Set for a
     /// follower far behind and unresponsive, or one that rejected an append at
@@ -2205,11 +2228,14 @@ impl Raft {
                 // stalls applies for its duration (D-030, D-036); a
                 // follower that needs the snapshot sooner gets one on demand
                 // through `replicate`.
+                let taken = self.taken.map_or(0, |(i, _)| i);
                 if self.leader_ticks >= 2 * self.config.election_ticks.0
                     && !self.take_pending
-                    && self.applied > self.taken.map_or(0, |(i, _)| i)
-                    && self.last_index() - self.taken.map_or(0, |(i, _)| i)
-                        > self.config.snapshot_threshold
+                    && self.applied > taken
+                    && self.last_index() - taken > self.config.snapshot_threshold
+                    // D-NNN: the server that is being fed the last one needs the entries
+                    // behind it next.
+                    && !self.waits_for_a_stream(|streamed| streamed == taken)
                 {
                     self.take_pending = true;
                     self.outputs.push(Output::Snapshot(SnapshotAction::Take));
@@ -2463,6 +2489,8 @@ impl Raft {
                         stream_acked: false,
                         guard: Guard::default(),
                         installing: false,
+                        streamed: 0,
+                        given_up: false,
                         needs_snapshot: false,
                         quiet_ticks: 0,
                         incarnation: None,
@@ -2780,11 +2808,20 @@ impl Raft {
         // the old one is forgotten before the install's match is recorded.
         // D-042: store incarnations.
         self.note_incarnation(to, incarnation);
+        let as_built = self.config.variants.contains(Variant::TakesWhileItStreams);
         let Some(progress) = self.progress.get_mut(&to) else {
             return;
         };
         progress.installing = false;
+        progress.given_up = false;
         progress.needs_snapshot = false;
+        // D-NNN: the install's answer is an answer. The follower's log ends where the snapshot
+        // does, so it can be far behind by now, and it may have been silent while it installed.
+        // Without this the next tick would take it for one that is gone and feed it the same
+        // snapshot again.
+        if !as_built {
+            progress.quiet_ticks = 0;
+        }
         // The install's answer is the acknowledgement of the stream's final chunk
         // (RAFT.md §1): re-seed progress for this window's check quorum, as a
         // chunk's is. A checkpoint that fits in one chunk has no other.
@@ -2823,6 +2860,7 @@ impl Raft {
         }
         if let Some(progress) = self.progress.get_mut(&to) {
             progress.installing = false;
+            progress.given_up = true;
         }
     }
 
@@ -2840,7 +2878,30 @@ impl Raft {
         }
         if let Some(progress) = self.progress.get_mut(&to) {
             progress.stream_acked = true;
+            progress.given_up = false;
         }
+    }
+
+    /// Whether this leader's log waits for a stream that is under way, of a snapshot whose last
+    /// index is one that `of` names. The server at its other end needs the entries behind that
+    /// snapshot next. With them it goes on by appends, and without them it is fed the next
+    /// snapshot, for which the same can happen again.
+    ///
+    /// The log waits up to a bound: while it holds at most [`STREAM_ROOM`] times
+    /// `snapshot_threshold` entries behind the snapshot. No commit waits for anything here, so a
+    /// leader whose clients write faster than one server installs goes on as if there were no
+    /// stream. It waits for no stream to a server that is gone either: once a stream was given
+    /// up, the next one to that server counts from the server's first answer on.
+    // D-NNN: a leader does not outrun the snapshot that it streams.
+    fn waits_for_a_stream(&self, of: impl Fn(Index) -> bool) -> bool {
+        let room = self.config.snapshot_threshold.saturating_mul(STREAM_ROOM);
+        !self.config.variants.contains(Variant::TakesWhileItStreams)
+            && self.progress.values().any(|progress| {
+                progress.installing
+                    && !progress.given_up
+                    && of(progress.streamed)
+                    && self.last_index().saturating_sub(progress.streamed) <= room
+            })
     }
 
     /// Compacts the log to the last snapshot recorded: the prefix at or below it
@@ -2848,7 +2909,9 @@ impl Raft {
     ///
     /// A leader waits until every follower's match is past the snapshot or the
     /// follower is designated snapshot-fed (RAFT.md §1, D-037), since the entries
-    /// it drops are the ones it would otherwise send. A follower has no follower
+    /// it drops are the ones it would otherwise send. For the same reason it does not cut
+    /// past a snapshot that it is streaming, up to a bound ([`Raft::waits_for_a_stream`]): a
+    /// take can have been under way when the stream began. A follower has no follower
     /// to wait for and compacts at once, to the record it just wrote at its own
     /// applied index (D-065).
     // PROPOSED(D-078): a follower compacts its log to its own applied index.
@@ -2864,7 +2927,7 @@ impl Raft {
                 .progress
                 .values()
                 .any(|p| p.matched < index && !p.needs_snapshot && !p.installing);
-            if blocked {
+            if blocked || self.waits_for_a_stream(|streamed| streamed < index) {
                 return;
             }
         } else if index > self.last_index() {
@@ -2983,6 +3046,8 @@ impl Raft {
                         stream_acked: false,
                         guard: Guard::default(),
                         installing: false,
+                        streamed: 0,
+                        given_up: false,
                         needs_snapshot: false,
                         quiet_ticks: 0,
                         incarnation: None,
@@ -3274,6 +3339,7 @@ impl Raft {
                     Some((index, snap_term)) => {
                         if let Some(progress) = self.progress.get_mut(&to) {
                             progress.installing = true;
+                            progress.streamed = index;
                         }
                         self.outputs.push(Output::Snapshot(SnapshotAction::Install {
                             to,
@@ -3924,6 +3990,7 @@ impl Raft {
             progress.active = true;
         }
         progress.quiet_ticks = 0;
+        progress.given_up = false;
         // D-129: a leader refuses a read it can never confirm.
         progress.echoed_zero = echo == 0;
         if echo != 0 {
