@@ -47010,9 +47010,10 @@ too, and on 32 of seeds 0 to 199 it came first, so node 4 crashed before its app
 The bound on how soon meta names every range (D-113 §6) excused a right half that nobody can lead, because of #220 and until it is
 mended. Now it excuses such a range only where the votes of its placeholders do not make a majority either
 (`RightHalf::still_excused`): two voters lost their stores, or one did and the other had left the range, or no voter has it. #220's own
-shape is asked like any range. Over 1,000 seeds of the sharded sweep the exception now takes no range, and no range ends with nobody who
-can lead it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51956390988)). Before the rule it took 8 ranges there, and 21
-ranges on 17 seeds ended so.
+shape is asked like any range. Over 1,000 seeds of the sharded sweep the exception takes no
+range, and none ends with nobody who can lead it. Without the rule 21 ranges on 17 of the same seeds do
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51957242894)). The bound itself holds on all of them either way, so what shows
+the narrower exception is a unit test.
 
 ### Where it is not what was asked
 
