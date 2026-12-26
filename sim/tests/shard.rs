@@ -87,6 +87,10 @@ struct Seen {
     keyspace_from_heal: Option<Duration>,
     /// How long each asker D-092's assertion asks of took (D-113 §8).
     retries_asked: Vec<Duration>,
+    /// Of those, each whose range's voters changed in its time, by the trace: how long it took, how
+    /// much of that the change had, and how often it was refused for it.
+    // D-237
+    retries_beside_a_change: Vec<(Duration, Duration, usize)>,
     /// What each of those askers was answered: `done`, or the refusal it stopped on; whether its
     /// split had applied by then, and whether its key was outside its range by then
     /// (PROPOSED D-137).
@@ -387,6 +391,16 @@ fn seen_of(seed: u64) -> Seen {
             .retries_asked()
             .iter()
             .map(|retried| retried.took(report.last_fault_healed))
+            .collect(),
+        retries_beside_a_change: report
+            .retries_asked()
+            .iter()
+            .map(|retried| {
+                let took = retried.took(report.last_fault_healed);
+                let changing = report.split_fate(retried).changing;
+                (took, changing, retried.changing.len())
+            })
+            .filter(|(_, changing, refused)| !changing.is_zero() || *refused > 0)
             .collect(),
         install_holds: report.checked.install_holds(),
         install_unstarted: report.checked.install_holds_have_their_start().err(),
@@ -856,6 +870,38 @@ fn every_seed_passes_on_the_correct_sharded_sweep() {
         changing.len(),
         changing.iter().max().unwrap_or(&0),
     );
+    // D-237: the change's time is let go, and this says on which seeds that was needed.
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
+    let beside: Vec<(u64, Duration, Duration, usize)> = (0u64..)
+        .zip(&seen)
+        .flat_map(|(seed, s)| {
+            let of = s.retries_beside_a_change.iter();
+            of.map(move |&(took, changing, refused)| (seed, took, changing, refused))
+        })
+        .collect();
+    let needed: Vec<_> = beside
+        .iter()
+        .filter(|(_, took, ..)| *took > bound)
+        .collect();
+    println!(
+        "shard: D-092's asker: {} askers that the check asks of had a change of their range's voters \
+         under way after the heal, for {:?} at most; {} of them pass only since that time is let go; \
+         the longest without it took {:?} of {bound:?}; each as (seed, took, the change's part, \
+         refusals): {beside:?}; needed: {needed:?}",
+        beside.len(),
+        beside.iter().map(|(_, _, changing, _)| *changing).max(),
+        needed.len(),
+        beside
+            .iter()
+            .map(|(_, took, changing, _)| took.saturating_sub(*changing))
+            .max(),
+    );
+    let asking: Vec<u64> = (0u64..)
+        .zip(&seen)
+        .filter(|(_, s)| s.driver.outstanding > 0)
+        .map(|(seed, _)| seed)
+        .collect();
+    assert!(asking.is_empty(), "over before an admin was: {asking:?}");
     // D-143: an asker refused asks until its window closes, unless an answer ends it first.
     let short: Vec<&String> = seen.iter().flat_map(|s| &s.retries_short).collect();
     assert!(
@@ -2185,6 +2231,7 @@ fn as_first_written(retried: &shard::Retried) -> shard::SplitFate {
     shard::SplitFate {
         applied: Some(retried.ended),
         outside: Some(retried.ended),
+        changing: Duration::ZERO,
     }
 }
 
@@ -5259,6 +5306,7 @@ fn seed_1248_a_retry_answered_done_is_read_on_the_askers_clock() {
     let across = shard::SplitFate {
         applied: Some(global),
         outside: Some(global),
+        changing: Duration::ZERO,
     };
     assert!(
         retried
