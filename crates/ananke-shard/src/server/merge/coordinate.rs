@@ -39,7 +39,7 @@ use crate::merge::{
     Subsume, Unfreeze, View,
 };
 use crate::range::RangeId;
-use crate::range_variant::RangeVariants;
+use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::{self, PeerLookup};
 use crate::round::Cores;
 use crate::system::META_RANGE;
@@ -698,6 +698,9 @@ impl<E: Environment> ServerHost<E> {
             leads(*range, thaw.term) && own(*range).is_some_and(|own| own.state == thaw.freeze)
         });
         self.give_up_requests(state);
+        if self.range_variants.contains(RangeVariant::MergesByHand) {
+            return;
+        }
         for range in cores.ranges().filter(|range| !range.is_system()) {
             if let (Some(core), Some(own)) = (led(range), own(range)) {
                 match own.state {

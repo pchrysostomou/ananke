@@ -13,6 +13,7 @@ use std::time::Duration;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{NodeId, RangeState, TraceEvent};
 use ananke_raft::apply::Command;
+use ananke_shard::server::ServerConfig;
 
 use super::{AGAIN, LANDS, LEFT, Pair, RIGHT, Report, SLICE};
 use crate::raft;
@@ -83,10 +84,11 @@ fn takes(at: At, event: &TraceEvent, begun: u64) -> bool {
 }
 
 impl Pair {
-    /// Three nodes that merge, each with [`WAIT`], and three clients at work.
+    /// Three nodes as they ship, each with [`WAIT`], and three clients at work.
     #[must_use]
     pub fn merging(seed: u64) -> Self {
-        Self::with_clients(Self::with_wait(seed, super::FAULTS, WAIT))
+        let waits = |config: &mut ServerConfig| config.merge_wait = Some(WAIT);
+        Self::with_clients(Self::on(seed, super::FAULTS, waits))
     }
 
     /// Runs until `found` finds something in a record from `from` on.

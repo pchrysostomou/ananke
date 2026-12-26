@@ -465,6 +465,27 @@ fn every_tick_looks_for_attempts() {
     assert_eq!(led.attempts(), [], "the office is over");
 }
 
+/// A node whose merges are carried out by hand does nothing for one, however long it waits. It makes no
+/// coordinator for the attempt of a range that it leads, and about a frozen range that it leads it asks
+/// nobody.
+#[test]
+fn a_node_whose_merges_go_by_hand_carries_none_on() {
+    let mut led = led(WAIT);
+    led.host.range_variants = RangeVariants::of(&[RangeVariant::MergesByHand]);
+    let waits = |led: &Led| {
+        for _ in 0..3 * WAIT {
+            led.tick();
+        }
+        assert!(led.sent(0).is_empty() && led.proposal().is_none());
+    };
+    led.merges(9);
+    waits(&led);
+    assert_eq!(led.attempts(), []);
+    frozen_at(&mut led);
+    waits(&led);
+    assert!(lock(&led.host.merges.state).thaws.is_empty());
+}
+
 /// An attempt from its freeze to its end. R is frozen, then its leader says how it stands, then each
 /// replica is asked. Nothing is proposed before the wait is over, then the abort, once. R is freed
 /// only after L's table has the abort, and the coordinator ends when R's leader has answered.

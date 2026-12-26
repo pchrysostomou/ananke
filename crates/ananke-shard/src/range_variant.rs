@@ -103,6 +103,7 @@
 // D-181: `SplitNotAtomicWithDescriptor`, §10's variant for a split's one batch.
 // D-249: a client and a server as they were before a late copy of a write was looked into.
 // D-234: `MoveNeverRetried`, §10's variant for a move that came to nothing.
+// D-NNN: `MergesByHand`, by which a run carries a merge out itself. It is no fault.
 
 use std::fmt;
 
@@ -463,6 +464,14 @@ pub enum RangeVariant {
     /// stream that it cannot answer too, as D-180 had it. An instrument outside §10's count.
     // D-230
     UnroutedAnswerDropped,
+    /// **No fault, but a run by hand.** The node carries no attempt of a merge on: it makes no
+    /// coordinator for a range that it leads, and the leader of a frozen range does not ask what became
+    /// of the attempt (SHARD.md §6). It applies the entries of a merge as every node does. Whoever
+    /// drives the run brings each of them. It exists for the freeze's own tests, `sim/merge.rs`, which
+    /// hold a range frozen for a time that they choose and bring entries late: a coordinator would act
+    /// in between. No other run may use it, and a test there says so.
+    // D-NNN
+    MergesByHand,
 }
 
 impl RangeVariant {
@@ -507,6 +516,7 @@ impl RangeVariant {
         RangeVariant::MoveNeverRetried,
         RangeVariant::ClientTakesAnyRefusal,
         RangeVariant::SpanBeforeRecord,
+        RangeVariant::MergesByHand,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -588,6 +598,8 @@ impl RangeVariant {
             // D-249
             RangeVariant::ClientTakesAnyRefusal => 1 << 38,
             RangeVariant::SpanBeforeRecord => 1 << 39,
+            // D-NNN
+            RangeVariant::MergesByHand => 1 << 45,
         }
     }
 
@@ -635,7 +647,8 @@ impl RangeVariant {
             | RangeVariant::LeaderTrustsItsFile
             | RangeVariant::UnroutedAnswerDropped
             | RangeVariant::ClientTakesAnyRefusal
-            | RangeVariant::SpanBeforeRecord => false,
+            | RangeVariant::SpanBeforeRecord
+            | RangeVariant::MergesByHand => false,
         }
     }
 
@@ -682,6 +695,7 @@ impl RangeVariant {
             RangeVariant::ClientTakesAnyRefusal => "ClientTakesAnyRefusal",
             RangeVariant::SpanBeforeRecord => "SpanBeforeRecord",
             RangeVariant::UnroutedAnswerDropped => "UnroutedAnswerDropped",
+            RangeVariant::MergesByHand => "MergesByHand",
         }
     }
 }
@@ -828,8 +842,9 @@ mod tests {
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
         // task and its commands as they were, D-223's three for a voter's address, and
-        // D-230's one for an answer without a route, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 39);
+        // D-230's one for an answer without a route, none of them §10's. Neither is D-NNN's one, by
+        // which a run carries a merge out by hand.
+        assert_eq!(RangeVariant::BUGS.len(), 40);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -850,7 +865,8 @@ mod tests {
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
         // client as built and K3 as first ruled, D-214's split as built, D-210's and
         // D-209's, which keep the `meta` task and its commands as they were, D-223's
-        // three for a voter's address, and D-230's one for an answer without a route.
+        // three for a voter's address, D-230's one for an answer without a route, and D-NNN's
+        // for a merge by hand, which breaks no rule.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -877,7 +893,8 @@ mod tests {
                 "LeaderTrustsItsFile",
                 "UnroutedAnswerDropped",
                 "ClientTakesAnyRefusal",
-                "SpanBeforeRecord"
+                "SpanBeforeRecord",
+                "MergesByHand"
             ],
             "the range layer's instruments outside §10's count"
         );

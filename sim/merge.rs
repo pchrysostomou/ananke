@@ -8,13 +8,13 @@
 //! repeats and delays messages, so the driver proposes an entry again until then. It also sends
 //! entries again that have taken effect, and asks for changes of voters that a merge forbids.
 //!
-//! The nodes have coordinators of their own, which freeze the range of an attempt that they find, and
-//! free it once the attempt was given up. Here their wait is longer than any run, so only the driver
-//! gives an attempt up. Where they carry it out alone, see [`coordinated`].
+//! These nodes carry no attempt on by themselves ([`RangeVariant::MergesByHand`]). A coordinator would
+//! freeze the range again where it has not heard of the freeze yet, and free it when it likes, so the
+//! driver could not choose how long the range stays frozen. Where the nodes as they ship carry the
+//! merge out, see [`coordinated`].
 // D-NNN
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
@@ -26,8 +26,8 @@ use ananke_shard::descriptor::RangeDescriptor;
 use ananke_shard::invariants::merge::proposals::{Proposals, proposals};
 use ananke_shard::invariants::merge::{AfterHeal, Merges, merges};
 use ananke_shard::range::RangeId;
-use ananke_shard::range_variant::RangeVariants;
-use ananke_shard::server::{merge_client, merge_tick_client};
+use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_shard::server::{ServerConfig, merge_client, merge_tick_client};
 use ananke_shard::system::META_RANGE;
 use bytes::Bytes;
 
@@ -56,9 +56,8 @@ const AGAIN: Duration = Duration::from_millis(100);
 const STEP: Duration = Duration::from_secs(5);
 /// Longer than a message's longest way, and so the time in which a copy has reached its server.
 const LANDS: Duration = Duration::from_millis(20);
-/// How many ticks a coordinator waits where the driver gives the attempts up: hours, and a run takes
-/// seconds.
-const BY_HAND: NonZeroU64 = NonZeroU64::new(1 << 20).unwrap();
+/// The setting of the nodes whose merges the driver carries out. No other run has it.
+const BY_HAND: RangeVariants = RangeVariants::of(&[RangeVariant::MergesByHand]);
 /// How often the driver looks at the trace.
 const SLICE: Duration = Duration::from_millis(1);
 
@@ -68,9 +67,6 @@ pub struct Pair {
     stats: SharedStats,
     /// The entries that the driver has proposed, each with its range.
     proposed: Vec<(u64, Command)>,
-    /// Where the trace stood when the driver last began an attempt. A node's own coordinator can have
-    /// brought an entry of it before the driver does.
-    from: usize,
 }
 
 impl Pair {
@@ -90,15 +86,15 @@ impl Pair {
     }
 
     /// The nodes without a client, on a network that loses and repeats a message with chance
-    /// `faults` each.
+    /// `faults` each. They leave a merge to the driver.
     #[must_use]
     pub fn quiet(seed: u64, faults: f64) -> Self {
-        Self::with_wait(seed, faults, BY_HAND)
+        Self::on(seed, faults, |config| config.range_variants = BY_HAND)
     }
 
-    /// The same, where a coordinator waits for `wait` ticks. A node without one would begin no merge that
-    /// an operator asks for, and give up at once an attempt that it finds.
-    fn with_wait(seed: u64, faults: f64, wait: NonZeroU64) -> Self {
+    /// The nodes on that network, each with the configuration of the ranges' sweep and what `sets`
+    /// changes in it.
+    fn on(seed: u64, faults: f64, sets: impl Fn(&mut ServerConfig)) -> Self {
         let mut config = SimConfig::new(seed);
         config.net.p_drop = faults;
         config.net.p_duplicate = faults;
@@ -108,14 +104,13 @@ impl Pair {
         config.fs.latency_max = Duration::from_millis(2);
         let nodes = (1..=NODES).map(|node| {
             let mut config = fixture::config(node);
-            config.merge_wait = Some(wait);
+            sets(&mut config);
             config
         });
         Self {
             cluster: Cluster::with_sim(config, nodes, fixture::start),
             stats: SharedStats::default(),
             proposed: Vec::new(),
-            from: 0,
         }
     }
 
@@ -171,7 +166,6 @@ impl Pair {
     /// `MergeBegin` in [`LEFT`]'s log. Returns its index, which names the attempt.
     pub fn begin(&mut self) -> u64 {
         let command = self.begin_entry();
-        self.from = self.cluster.sim.trace_len();
         self.takes_effect(LEFT, &command, |event| match event {
             TraceEvent::RangeDescriptor {
                 range: LEFT,
@@ -315,14 +309,14 @@ impl Pair {
     }
 
     /// Proposes `command` to `range`'s leader, and again after every [`AGAIN`], until `shown` has
-    /// found its effect in a record of every node since the attempt began. Returns what it found.
+    /// found its effect in a record of every node. Returns what it found.
     fn takes_effect<T>(
         &mut self,
         range: u64,
         command: &Command,
         shown: impl Fn(&TraceEvent) -> Option<T>,
     ) -> T {
-        let from = self.from;
+        let from = self.cluster.sim.trace_len();
         let limit = self.cluster.sim.now() + STEP;
         while self.cluster.sim.now() < limit {
             self.send(range, command.clone());
@@ -685,5 +679,61 @@ pub fn doubled_write(seed: u64) -> Doubled {
         effects: run.effects_of(WRITER),
         run,
         copied,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use ananke_env::{File, FileSystem, OpenOptions, RealEnv};
+
+    use super::*;
+
+    /// The sources of the simulator that hold one of `words`, by their paths.
+    fn sources_with(words: [&str; 2]) -> Vec<String> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        RealEnv::run(|env| async move {
+            let fs = env.fs();
+            let (mut found, mut open) = (Vec::new(), vec![root.to_path_buf()]);
+            while let Some(path) = open.pop() {
+                if path.extension().is_some_and(|kind| kind == "rs") {
+                    let file = fs.open(&path, OpenOptions::new().read(true)).await;
+                    let file = file.expect("a source");
+                    let size = usize::try_from(file.size().await.expect("a size")).expect("small");
+                    let text = file.read_at(0, size).await.expect("its text");
+                    let text = std::str::from_utf8(&text).expect("text");
+                    if words.iter().any(|word| text.contains(word)) {
+                        let under = path.strip_prefix(root).expect("under the root");
+                        found.push(under.to_string_lossy().into_owned());
+                    }
+                } else if let Ok(names) = fs.read_dir(&path).await {
+                    open.extend(names.iter().map(|name| path.join(name)));
+                }
+            }
+            found.sort();
+            found
+        })
+    }
+
+    /// **Only the runs by hand have nodes that carry no merge on.** A coordinator's runs are on the range
+    /// layer as it ships, and so is the ranges' sweep, whose nodes both take. No other source of the
+    /// simulator names the setting, and none makes a set of every variant there is.
+    #[test]
+    fn no_other_run_leaves_a_merge_to_its_driver() {
+        let sets = |pair: Pair| {
+            let nodes = pair.cluster.nodes.iter();
+            nodes
+                .map(|(_, config)| config.range_variants)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(BY_HAND.to_string(), "MergesByHand");
+        assert_eq!(sets(Pair::new(0)), [BY_HAND; 3]);
+        assert_eq!(sets(Pair::merging(0)), [RangeVariants::correct(); 3]);
+        assert!(fixture::config(1).range_variants.is_correct());
+        assert_eq!(
+            sources_with(["MergesByHand", "RangeVariant::BUGS"]),
+            ["merge.rs"]
+        );
     }
 }
