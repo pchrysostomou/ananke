@@ -52,7 +52,7 @@ use crate::range_variant::RangeVariant;
 use crate::rebalance::{Action, Pending, Settings, View, step};
 use crate::registry::NodeRecord;
 use crate::summary::NodeSummary;
-use crate::system::{self, ROOT_RANGE};
+use crate::system::{self, META_RANGE, ROOT_RANGE};
 
 /// How many rounds a range is left alone after a hand-over of it that came to nothing.
 const PASSED_OVER: u32 = 5;
@@ -195,14 +195,15 @@ fn term_of(
 struct Tables {
     /// Range 0's register.
     nodes: BTreeMap<ServerId, NodeRecord>,
-    /// The ranges, as the meta range has them, and range 0, which it does not have.
+    /// The user ranges, as the meta range has them, and ranges 0 and 1, which it does not have
+    /// (§1): those are as this node's own replicas of them are.
     ranges: Vec<RangeDescriptor>,
 }
 
 impl Tables {
     async fn read<E: Environment>(
         engine: &Engine<E>,
-        root: Option<RangeDescriptor>,
+        own: Vec<RangeDescriptor>,
     ) -> io::Result<Self> {
         let version = engine.snapshot();
         let span = system::node_span();
@@ -233,8 +234,8 @@ impl Tables {
                 ranges.insert(described.range, described);
             }
         }
-        if let Some(root) = root {
-            ranges.entry(ROOT_RANGE).or_insert(root);
+        for described in own {
+            ranges.entry(described.range).or_insert(described);
         }
         Ok(Self {
             nodes,
@@ -353,12 +354,18 @@ impl<E: Environment> Rebalancer<E> {
     /// One round in the office of `term`. `None` if the node has stopped.
     async fn round(&mut self, term: Term) -> Option<()> {
         let store = lock(&self.stores).get(&ROOT_RANGE).cloned();
-        let root = lock(&self.descriptors).get(&ROOT_RANGE).cloned();
+        let own = {
+            let held = lock(&self.descriptors);
+            [ROOT_RANGE, META_RANGE]
+                .iter()
+                .filter_map(|range| held.get(range).cloned())
+                .collect()
+        };
         let Some(store) = store else {
             return Some(());
         };
         // An error of the engine is the node's end, and the task that writes to it says so.
-        let Ok(tables) = Tables::read(store.engine(), root).await else {
+        let Ok(tables) = Tables::read(store.engine(), own).await else {
             return Some(());
         };
         let Some(answers) = self.ask(term, &tables.nodes).await? else {
