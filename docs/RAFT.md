@@ -391,10 +391,10 @@ peer's. A last chunk resent because its answer was lost is answered installed an
 installs once: the receiver remembers the identity each assembly completed until the
 node ends that assembly, which it does only once it has answered the sender. The slot
 an admitted assembly holds is given up when that range's own Raft supersedes its
-sender — a chunk of that range from a leader at a higher term takes it — and on a
-leader change the node observes for a range, the node ends the assembly the old leader
-held, since a chunk of one range is no evidence about who leads another (Q14; D-075,
-proposed). On the node a chunk the receiver holds is never left unanswered, since its
+sender — a chunk of that range from a leader at a higher term takes it — and a slot
+that has come to hold no more of a snapshot than it ever did, for twice as long as a
+leader goes on with a chunk that nobody answers, goes to the next stream that asks and
+finds every slot taken (Q14; D-075, D-238). On the node a chunk the receiver holds is never left unanswered, since its
 sender cannot tell silence from loss and counts it against the resend bound: a chunk of
 a stream whose install is pending is answered `Waiting`, and a chunk that arrives while
 the `snapshot` task makes an install, which it answers nothing during, is answered
@@ -746,9 +746,14 @@ ends no incarnation — a live install replaces the range's replica in place and
 manifest switch, and that range's core takes no input and no tick across it (D-066;
 PROPOSED D-083). A held core has no election timer to fire, so the bound is not asked of
 that replica across the hold either, fenced at both ends by named events — it opens on the
-install's decision and closes on the restored replica's restatement — and of that replica
-alone, the node's other ranges keeping their timers and being measured (PROPOSED D-091,
-seeds 272 and 516). A node also holds a replica of its own that it is about to delete
+install's decision, where the node traces `RaftSnapshotHeld`, and closes on the restored
+replica's restatement or, where nothing was switched, on its `RaftSnapshotReleased` — and of
+that replica alone, the node's other ranges keeping their timers and being measured (PROPOSED
+D-091, seeds 272 and 516; D-134). A crash inside the hold is no gap. The hold itself is asked for
+its length instead: one that lasts longer than ten maximum election timeouts of its node's
+clock fails the check, whether the switch, a release, a crash or the end of the run ends it.
+Holds of one replica that follow each other, each released and the next one taken less than
+a minimum election timeout later, count as one (D-237). A node also holds a replica of its own that it is about to delete
 (SHARD.md §7, step 5), and the bound is not asked of that one from its
 `RangeCollectionHeld` on, if the node ends the hold within three minimum election timeouts of
 its clock. Where nothing was deleted, its `RangeCollectionReleased` ends the hold, and its
