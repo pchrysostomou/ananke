@@ -1264,11 +1264,17 @@ fn cut_off(seeds: u64, arm: Arm) {
     });
     asked.print(&format!("node 5 cut off from range 0, {arm:?}"));
     let of = |figure: fn(&Traffic) -> usize| spread(&traffic, |t| figure(t) as u64);
+    let silences: Vec<u64> = traffic
+        .iter()
+        .filter_map(|t| t.gave_up_after)
+        .map(|after| u64::try_from(after.as_micros()).expect("small"))
+        .collect();
     println!(
         "ranges: node 5 cut off from range 0, {arm:?}, on {seeds} seeds, least and most a seed: \
          appends {:?}, rejections {:?}, received {:?}, streams {:?}, chunks {:?} and {:?} of \
          their answers sent back; of the replica it held, appends {:?}, acknowledgements {:?} \
-         and answers sent back {:?}; lookups {:?}",
+         and answers sent back {:?}; lookups {:?}; the change given up on {} seeds, after {:?} \
+         us of silence",
         of(|t| t.appends),
         of(|t| t.rejections),
         of(|t| t.received),
@@ -1279,6 +1285,8 @@ fn cut_off(seeds: u64, arm: Arm) {
         of(|t| t.held_answers),
         of(|t| t.held_returned),
         of(|t| t.lookups),
+        silences.len(),
+        spread(&silences, |silence| *silence),
     );
 }
 
@@ -1329,12 +1337,25 @@ fn a_placeholder_whose_leader_another_range_names_is_fed_without_range_zero() {
 
 /// `UnroutedAnswerDropped` and `PlaceholderRefusalDropped`, the node before D-180, in the same
 /// cut: the leader's appends reach it, it sends its leader nothing, and no stream is opened.
-/// Check 25 catches it too. On every seed.
+/// Check 25 catches it too. The leader hears nothing of the node for ten maximum election timeouts
+/// and gives up the change that was to add it (D-245). It sends the node nothing more of the range,
+/// so the node is not fed after the cut either. On every seed.
 // D-180
 // D-230
+// D-245
 #[test]
 fn a_node_that_drops_a_placeholders_rejection_leaves_its_leader_deaf() {
     cut_off(share(), Arm::Dropped);
+}
+
+/// The same node with a leader that never gives a change up, `SilentServerHoldsTheChange`, the
+/// leader before D-245. It hears nothing for the whole cut, opens no stream there and waits, and
+/// it feeds the node after the cut, once range 0 has answered the node. So what the test before
+/// this one sees is the leader's doing: the node could have been fed. On every seed.
+// D-245
+#[test]
+fn a_leader_that_never_gives_a_change_up_feeds_a_node_that_was_silent_for_long() {
+    cut_off(share(), Arm::Awaited);
 }
 
 /// Prints what the leader of a voter lost in an outage of range 0 did with its clients'
@@ -1814,6 +1835,18 @@ fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
     beside(share(), Case::NonVoterPart, correct, Beside::check);
 }
 
+/// The node before D-214. Its split's apply does not look for the right half, and takes no hold of
+/// it. A placeholder did not vote then. Where it does, that hold is what keeps a vote that is on
+/// its way to the disk apart from the apply that makes the replica, so this variant alone loses
+/// such votes too, on nodes that the runs below are not about, and check 20 says so.
+// D-251
+fn before_d_214() -> RangeVariants {
+    RangeVariants::of(&[
+        RangeVariant::SplitIgnoresHeldRightHalf,
+        RangeVariant::PlaceholderNeverVotes,
+    ])
+}
+
 /// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent. The
 /// split makes the right half a second time, under the core that the install gave it. The node
 /// refuses every entry that the right half commits from there on, or it cannot open the store
@@ -1824,9 +1857,8 @@ fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
 // D-214
 #[test]
 fn a_split_that_ignores_a_right_half_makes_one_over_it() {
-    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
     for case in [Case::Voter, Case::Restarted, Case::Twice, Case::Part] {
-        beside(share(), case, ignores, Beside::caught);
+        beside(share(), case, before_d_214(), Beside::caught);
     }
 }
 
@@ -1836,9 +1868,8 @@ fn a_split_that_ignores_a_right_half_makes_one_over_it() {
 // D-214
 #[test]
 fn a_split_that_ignores_a_right_half_removes_its_keys() {
-    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
     for case in [Case::NonVoter, Case::NonVoterPart] {
-        beside(share(), case, ignores, Beside::caught);
+        beside(share(), case, before_d_214(), Beside::caught);
     }
 }
 
