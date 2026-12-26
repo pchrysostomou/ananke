@@ -2,7 +2,8 @@
 //!
 //! [`step`] takes a [`View`] of the cluster and says which moves and which leader transfers
 //! begin now. It keeps nothing between two calls, reads no clock and draws nothing, so one
-//! view has one answer. The task that builds the view and carries the answer out is a later
+//! view has one answer. [`View::of`] makes a view of meta's records and of what the nodes
+//! answer. The task that asks for these and carries the policy's answer out is a later
 //! slice's, and nothing calls this module yet.
 //!
 //! A step counts what is under way as done. It fills the free move slots in this order: ranges
@@ -13,9 +14,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ananke_raft::ServerId;
+use ananke_env::RangeState;
+use ananke_raft::{ServerId, Term};
 
+use crate::descriptor::RangeDescriptor;
 use crate::range::RangeId;
+use crate::registry::NodeRecord;
+use crate::summary::NodeSummary;
 
 #[cfg(test)]
 pub(crate) mod model;
@@ -36,6 +41,11 @@ pub struct NodeView {
     /// that a move brought there would be too. So every replica leaves the node and none goes
     /// there.
     pub reseeded: bool,
+    /// Whether it did not say what it holds. What it leads, what is left on it and whether its
+    /// store was rebuilt are not known then. [`step`] does not look at this yet: the slice that
+    /// asks the nodes will take such a node for no place to move to or from.
+    // D-NNN
+    pub silent: bool,
 }
 
 impl NodeView {
@@ -63,6 +73,11 @@ pub enum Pending {
     /// Its leader has a change in flight whose two ends the rebalancer does not know. It counts
     /// against the cap as a move does.
     Change,
+    /// Its leader was asked to hand over, and the rebalancer does not know to whom. The leader
+    /// counts where it is. It can stay so for as long as the leader's term lasts, if the
+    /// hand-over came to nothing.
+    // D-NNN
+    HandOver,
 }
 
 /// What the rebalancer knows of a range.
@@ -90,6 +105,80 @@ pub struct View {
     /// Every range, ranges 0 and 1 included. They count towards their nodes' loads, and they
     /// are never moved and never handed over (Q9).
     pub ranges: BTreeMap<RangeId, RangeView>,
+}
+
+impl View {
+    /// The view that meta's records and the nodes' own answers give: `nodes` is range 0's
+    /// register, `ranges` the descriptors that the meta range has, and `answers` what each node
+    /// that answered said it holds.
+    ///
+    /// - A registered node with no answer is [silent](NodeView::silent). An answer of a node that
+    ///   is not registered counts for nothing.
+    /// - The voters are meta's. A node that has a replica of the range and is none of them has a
+    ///   leftover: a learner, or a replica that is not deleted yet.
+    /// - The leader is the voter that says it leads, in the latest term if there are two. Where
+    ///   that is no voter of meta's, meta is behind the last change, and the range has no known
+    ///   leader until it has caught up.
+    /// - What is under way, and whether the range is live, is the leader's word alone. A follower
+    ///   can be behind, and a change whose range has no leader makes no progress.
+    /// - A range that meta does not have, as the right half of a split has none at first, is not in
+    ///   the view.
+    ///
+    /// All of it can be old. What is asked of a leader on the strength of it names the generation
+    /// that it was decided at, and the leader looks again (D-163).
+    // D-NNN
+    #[must_use]
+    pub fn of(
+        nodes: &BTreeMap<ServerId, NodeRecord>,
+        ranges: &[RangeDescriptor],
+        answers: &BTreeMap<ServerId, NodeSummary>,
+    ) -> Self {
+        let mut view = Self::default();
+        for (node, record) in nodes {
+            let answer = answers.get(node);
+            let known = NodeView {
+                draining: record.draining,
+                reseeded: answer.is_some_and(|answer| answer.reseeded),
+                silent: answer.is_none(),
+            };
+            view.nodes.insert(*node, known);
+        }
+        for described in ranges {
+            let range = RangeView {
+                voters: described.voters.iter().copied().collect(),
+                leftovers: BTreeSet::new(),
+                leader: None,
+                live: described.state == RangeState::Live,
+                pending: None,
+            };
+            view.ranges.insert(described.range, range);
+        }
+        // The term of the leader that each range has so far.
+        let mut led: BTreeMap<RangeId, Term> = BTreeMap::new();
+        for (node, answer) in answers.iter().filter(|(node, _)| nodes.contains_key(node)) {
+            for replica in &answer.replicas {
+                let Some(range) = view.ranges.get_mut(&replica.range) else {
+                    continue;
+                };
+                if !range.voters.contains(node) {
+                    range.leftovers.insert(*node);
+                }
+                let before = led.get(&replica.range).copied();
+                if !replica.leads || before.is_some_and(|term| term >= replica.term) {
+                    continue;
+                }
+                led.insert(replica.range, replica.term);
+                range.leader = range.voters.contains(node).then_some(*node);
+                range.live = replica.live;
+                range.pending = if replica.changing {
+                    Some(Pending::Change)
+                } else {
+                    replica.handing_over.then_some(Pending::HandOver)
+                };
+            }
+        }
+        view
+    }
 }
 
 /// The policy's parameters (Q42). [`Settings::default`] has the values that Phase 3 starts with.
@@ -381,6 +470,7 @@ mod tests {
         Events, FAULTY, IDEAL, Run, as_splits_leave_it, checked, every_order, loads,
     };
     use super::*;
+    use crate::summary::ReplicaSummary;
 
     const N1: ServerId = ServerId(1);
     const N2: ServerId = ServerId(2);
@@ -415,6 +505,156 @@ mod tests {
             change(&mut view, id, |range| range.leader = Some(leader(id)));
         }
         view
+    }
+
+    /// The view of a cluster of five nodes of which one is to go, one gave no answer and one had
+    /// its store rebuilt, beside the view written out by hand.
+    // D-NNN
+    #[test]
+    fn the_view_is_what_meta_and_the_nodes_answers_say() {
+        let record = |id: ServerId| NodeRecord {
+            address: ([127, 0, 0, 1], 7000 + u16::try_from(id.0).unwrap()).into(),
+            draining: id == N4,
+        };
+        let nodes = [N1, N2, N3, N4, N5].map(|id| (id, record(id))).into();
+        let described = |range, voters: &[ServerId]| RangeDescriptor {
+            range: RangeId(range),
+            start: bytes::Bytes::new(),
+            end: bytes::Bytes::new(),
+            generation: 3,
+            voters: voters.to_vec(),
+            state: RangeState::Live,
+        };
+        let on_123 = [N1, N2, N3];
+        let meta = [
+            described(2, &on_123),
+            described(3, &on_123),
+            described(4, &on_123),
+            described(5, &on_123),
+            described(6, &[N1, N2, N5]),
+            described(7, &on_123),
+        ];
+        let follows = |range, term| ReplicaSummary {
+            range: RangeId(range),
+            term,
+            leads: false,
+            quarantined: false,
+            changing: false,
+            handing_over: false,
+            live: true,
+        };
+        let leads = |range, term| ReplicaSummary {
+            leads: true,
+            ..follows(range, term)
+        };
+        let changing = |said| ReplicaSummary {
+            changing: true,
+            ..said
+        };
+        let answer = |reseeded, replicas: &[ReplicaSummary]| NodeSummary {
+            reseeded,
+            replicas: replicas.to_vec(),
+        };
+        // Range 2: node 1 does not know yet that node 2 leads it in a later term. Its word that
+        // the range is changing goes with it. Range 3 changes, and node 4 has the learner. Range 4
+        // is frozen as its leader has it. Range 5 is led by a node that meta does not name.
+        // Range 6 is handing over. Of range 7 nobody says that he leads it. A follower that is
+        // behind says that it changes. Meta does not have range 8. Node 6 is not registered.
+        let answers = [
+            (
+                N1,
+                answer(
+                    false,
+                    &[
+                        changing(leads(2, 4)),
+                        changing(leads(3, 2)),
+                        follows(4, 6),
+                        ReplicaSummary {
+                            handing_over: true,
+                            ..leads(6, 2)
+                        },
+                        changing(follows(7, 9)),
+                        leads(8, 1),
+                    ],
+                ),
+            ),
+            (
+                N2,
+                answer(
+                    false,
+                    &[
+                        leads(2, 5),
+                        follows(3, 2),
+                        ReplicaSummary {
+                            live: false,
+                            ..leads(4, 6)
+                        },
+                    ],
+                ),
+            ),
+            (N4, answer(false, &[follows(3, 2), leads(5, 7)])),
+            (
+                N5,
+                answer(
+                    true,
+                    &[ReplicaSummary {
+                        quarantined: true,
+                        live: false,
+                        ..follows(6, 2)
+                    }],
+                ),
+            ),
+            (N6, answer(false, &[leads(2, 99), follows(3, 2)])),
+        ]
+        .into();
+        let node = |draining, reseeded, silent| NodeView {
+            draining,
+            reseeded,
+            silent,
+        };
+        let range = |voters: &[ServerId], leftovers: &[ServerId], leader| RangeView {
+            voters: voters.iter().copied().collect(),
+            leftovers: leftovers.iter().copied().collect(),
+            leader,
+            live: true,
+            pending: None,
+        };
+        let pending = |pending, range| RangeView {
+            pending: Some(pending),
+            ..range
+        };
+        let expected = View {
+            nodes: [
+                (N1, node(false, false, false)),
+                (N2, node(false, false, false)),
+                (N3, node(false, false, true)),
+                (N4, node(true, false, false)),
+                (N5, node(false, true, false)),
+            ]
+            .into(),
+            ranges: [
+                (RangeId(2), range(&on_123, &[], Some(N2))),
+                (
+                    RangeId(3),
+                    pending(Pending::Change, range(&on_123, &[N4], Some(N1))),
+                ),
+                (
+                    RangeId(4),
+                    RangeView {
+                        live: false,
+                        ..range(&on_123, &[], Some(N2))
+                    },
+                ),
+                (RangeId(5), range(&on_123, &[N4], None)),
+                (
+                    RangeId(6),
+                    pending(Pending::HandOver, range(&[N1, N2, N5], &[], Some(N1))),
+                ),
+                (RangeId(7), range(&on_123, &[], None)),
+            ]
+            .into(),
+        };
+        assert_eq!(View::of(&nodes, &meta, &answers), expected);
     }
 
     fn next(view: &View) -> Vec<Action> {
