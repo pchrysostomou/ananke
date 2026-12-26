@@ -16,9 +16,12 @@
 //!   above the share, and those that came to nothing;
 //! - a hand-over is decided only by the node that leads range 0, in the term that it names, or
 //!   within one tick after it has stood down, because the task hears of it at the next tick;
+//! - a range whose new leader crashed is decided on again soon, after some others;
 //! - ranges 0 and 1 are never handed over, and a node that is away is neither taken from nor given
 //!   to once a round's wait has passed.
 // D-NNN
+
+pub mod five;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -54,6 +57,11 @@ pub const MIDDLE: usize = 10;
 pub const AWAY: Duration = Duration::from_secs(2);
 /// How long the silent node is silent: the other two are even before it ends.
 pub const SILENT: Duration = Duration::from_secs(5);
+/// In [`Shape::Heir`]: within which time the range is decided on again, and how many other ranges
+/// come before it at least.
+pub const AGAIN: Duration = AWAY;
+/// See [`AGAIN`].
+pub const BETWEEN: usize = 5;
 /// How often the driver looks while it waits for a hand-over: less than a message takes.
 const LOOK: Duration = Duration::from_micros(100);
 
@@ -158,6 +166,15 @@ struct Driver {
 }
 
 impl Driver {
+    fn new(cluster: Cluster) -> Self {
+        Self {
+            cluster,
+            read: 0,
+            leaders: BTreeMap::new(),
+            decided: Vec::new(),
+        }
+    }
+
     fn now(&self) -> Instant {
         self.cluster.sim.now()
     }
@@ -201,12 +218,12 @@ impl Driver {
         }
     }
 
-    /// Has every user range handed over to `full`, before the rebalancers begin.
-    fn gather(&mut self, full: u64, began: Instant) {
+    /// Has each of `ranges` handed over to `full`, before the rebalancers begin.
+    fn gather(&mut self, ranges: std::ops::Range<u64>, full: u64, began: Instant) {
         let mut asked: BTreeMap<u64, Instant> = BTreeMap::new();
         loop {
             self.look();
-            let ranges = FIRST_RANGE..FIRST_RANGE + USER_RANGES;
+            let ranges = ranges.clone();
             let elsewhere: Vec<u64> = ranges.filter(|id| self.leader(*id) != full).collect();
             if elsewhere.is_empty() {
                 return;
@@ -252,13 +269,13 @@ impl Driver {
     }
 
     /// Range 0 passes from `root` to `next` in the middle of a round of `root`'s rebalancer. The
-    /// answer of `third` is under way until `root` has stood down for a while.
-    fn hand_over_in_a_round(&mut self, root: u64, next: u64, third: u64) {
+    /// answer of `late` is under way until `root` has stood down for a while.
+    fn hand_over_in_a_round(&mut self, root: u64, next: u64, late: u64) {
         // The round after this one begins at most `EVERY` after its decision.
         let decision = self.until_decided(MIDDLE);
         let early = Duration::from_millis(20);
         self.cluster.sim.run_for(EVERY - early);
-        let (from, to) = (self.at(third), self.at(root));
+        let (from, to) = (self.at(late), self.at(root));
         let asks = decision.at + EVERY + Duration::from_millis(3);
         let until = decision.at + EVERY + Duration::from_millis(50);
         let mut asked = false;
@@ -316,12 +333,7 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         config
     });
     let began = Instant::ZERO + WAIT;
-    let mut driver = Driver {
-        cluster: Cluster::with_sim(simulation, configs, start),
-        read: 0,
-        leaders: BTreeMap::new(),
-        decided: Vec::new(),
-    };
+    let mut driver = Driver::new(Cluster::with_sim(simulation, configs, start));
     driver.look();
     let root = driver.leader(ROOT_RANGE);
     let others: Vec<u64> = (1..=NODES).filter(|node| *node != root).collect();
@@ -333,15 +345,16 @@ pub fn run(seed: u64, shape: Shape, variants: RangeVariants, afterwards: Duratio
         Shape::Silent if seed % 8 < 4 => root,
         _ => other,
     };
-    driver.gather(full, began);
+    driver.gather(FIRST_RANGE..FIRST_RANGE + USER_RANGES, full, began);
 
     let mut away = None;
     let crashes = !matches!(shape, Shape::Cut) && !(shape == Shape::Silent && seed % 2 == 1);
     match shape {
         Shape::Calm => {}
         Shape::HandedOver => {
-            let third = others.iter().copied().find(|node| *node != other);
-            driver.hand_over_in_a_round(root, other, third.expect("three nodes"));
+            // Not to the full node: that would be one leader more that has to go.
+            let next = others.iter().copied().find(|node| *node != full);
+            driver.hand_over_in_a_round(root, next.expect("three nodes"), full);
         }
         Shape::Silent => {
             let quiet = others.iter().copied().find(|node| *node != full);
@@ -436,7 +449,9 @@ impl Report {
     #[must_use]
     pub fn again(&self) -> Option<(Duration, usize)> {
         let decisions = self.decisions();
-        let first = decisions.get(MIDDLE - 1)?;
+        let first = decisions
+            .get(MIDDLE - 1)
+            .filter(|_| self.shape == Shape::Heir)?;
         let later = &decisions[MIDDLE..];
         let next = later.iter().position(|next| next.range == first.range)?;
         Some((later[next].at.duration_since(first.at), next))
@@ -453,6 +468,11 @@ impl Report {
         self.offices().map_err(said)?;
         self.nobody_away().map_err(said)?;
         self.rest(bound).map_err(said)?;
+        match self.shape {
+            Shape::HandedOver => self.lost_in_a_round().map_err(said)?,
+            Shape::Heir => self.passed_over().map_err(said)?,
+            _ => {}
+        }
         if self.away.is_none() {
             let (had, nothing) = (self.above_the_share(), self.came_to_nothing());
             let decided = self.decisions().len();
@@ -476,6 +496,39 @@ impl Report {
         let late = self.decisions().into_iter().find(|late| late.at >= opened);
         late.map_or(Ok(()), |late| {
             Err(format!("no rest after {opened:?}: {late:?}"))
+        })
+    }
+
+    /// In [`Shape::HandedOver`]: the round in which range 0 passed on waited for the answer that was
+    /// held, and its task saw then that the office was gone.
+    fn lost_in_a_round(&self) -> Result<(), String> {
+        let ended = |record: &&TraceRecord| {
+            let own = record
+                .node
+                .is_some_and(|node| u64::from(node.get()) == self.root);
+            own && matches!(
+                record.event,
+                TraceEvent::RebalancerOffice { began: false, .. }
+            )
+        };
+        let ended = self.records.iter().find(ended).map(|record| record.at);
+        let in_a_round = ended.is_some_and(|at| (self.calm..self.calm + TICK).contains(&at));
+        let why = || {
+            format!(
+                "the office ended at {ended:?}, the answer came from {:?}",
+                self.calm
+            )
+        };
+        in_a_round.then_some(()).ok_or_else(why)
+    }
+
+    /// In [`Shape::Heir`]: the range whose new leader crashed is decided on again while that node
+    /// is still away, and other ranges come in between.
+    fn passed_over(&self) -> Result<(), String> {
+        let again = self.again();
+        let held = again.is_some_and(|(after, others)| after < AGAIN && others >= BETWEEN);
+        held.then_some(()).ok_or_else(|| {
+            format!("the hand-over that came to nothing: the range came again after {again:?}")
         })
     }
 

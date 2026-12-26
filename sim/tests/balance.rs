@@ -5,8 +5,8 @@
 
 use std::time::Duration;
 
-use ananke_shard::range_variant::RangeVariants;
-use ananke_sim::balance::{Report, Shape, run};
+use ananke_shard::range_variant::{RangeVariant, RangeVariants};
+use ananke_sim::balance::{Report, Shape, five, run};
 use ananke_sim::{seeds, sweep, verdict};
 
 /// How long after the rebalancers began, or after the last fault, the leaders are even.
@@ -69,4 +69,45 @@ fn a_silent_node_gets_its_share_once_it_is_back() {
 #[test]
 fn a_hand_over_that_comes_to_nothing_holds_up_nobody() {
     holds(Shape::Heir);
+}
+
+/// SHARD.md §10's `RebalancerIgnoresLeaders`: its task decides nothing, and the balance check says
+/// so of the node that has them all.
+#[test]
+fn a_rebalancer_that_ignores_leaders_leaves_them_on_one_node() {
+    let variants = RangeVariants::of(&[RangeVariant::RebalancerIgnoresLeaders]);
+    let runs = sweep(seeds(), |seed| {
+        let report = run(seed, Shape::Calm, variants, BOUND + REST);
+        let said = report.check(BOUND).err();
+        println!("V {said:?}");
+        let named = said.as_ref().is_some_and(|said| said.contains("leaders"));
+        let still = report.decisions().is_empty();
+        let why = || {
+            format!(
+                "seed {seed}: {} decided, {said:?}",
+                report.decisions().len()
+            )
+        };
+        (named && still).then_some(()).ok_or_else(why)
+    });
+    verdict(&runs).expect("the balance check names the policy that ignores leaders");
+}
+
+/// How many seeds the run on five nodes has. It has no faults, and no more is asked of it than that
+/// a node which was registered later gets leaders too.
+const FIVE_SEEDS: u64 = 20;
+
+/// Two nodes that are no bootstrap nodes vote on every user range, and each gets a leader.
+#[test]
+fn a_leader_goes_to_a_node_that_was_no_bootstrap_node() {
+    let runs = sweep(FIVE_SEEDS, |seed| {
+        let report = five::run(seed, BOUND + REST);
+        println!(
+            "F {seed} leads {:?} decided {:?}",
+            report.leads(),
+            report.decided()
+        );
+        report.check(BOUND)
+    });
+    verdict(&runs).expect("leaders go to nodes that were registered later");
 }
