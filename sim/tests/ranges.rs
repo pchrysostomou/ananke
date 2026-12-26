@@ -1814,6 +1814,18 @@ fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
     beside(share(), Case::NonVoterPart, correct, Beside::check);
 }
 
+/// The node before D-214. Its split's apply does not look for the right half, and takes no hold of
+/// it. A placeholder did not vote then. Where it does, that hold is what keeps a vote that is on
+/// its way to the disk apart from the apply that makes the replica, so this variant alone loses
+/// such votes too, on nodes that the runs below are not about, and check 20 says so.
+// D-NNN
+fn before_d_214() -> RangeVariants {
+    RangeVariants::of(&[
+        RangeVariant::SplitIgnoresHeldRightHalf,
+        RangeVariant::PlaceholderNeverVotes,
+    ])
+}
+
 /// The pair, `SplitIgnoresHeldRightHalf`, the apply before D-214, on a voter of the parent. The
 /// split makes the right half a second time, under the core that the install gave it. The node
 /// refuses every entry that the right half commits from there on, or it cannot open the store
@@ -1824,9 +1836,8 @@ fn a_split_its_node_had_no_vote_in_leaves_the_right_half_its_keys() {
 // D-214
 #[test]
 fn a_split_that_ignores_a_right_half_makes_one_over_it() {
-    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
     for case in [Case::Voter, Case::Restarted, Case::Twice, Case::Part] {
-        beside(share(), case, ignores, Beside::caught);
+        beside(share(), case, before_d_214(), Beside::caught);
     }
 }
 
@@ -1836,9 +1847,8 @@ fn a_split_that_ignores_a_right_half_makes_one_over_it() {
 // D-214
 #[test]
 fn a_split_that_ignores_a_right_half_removes_its_keys() {
-    let ignores = RangeVariants::of(&[RangeVariant::SplitIgnoresHeldRightHalf]);
     for case in [Case::NonVoter, Case::NonVoterPart] {
-        beside(share(), case, ignores, Beside::caught);
+        beside(share(), case, before_d_214(), Beside::caught);
     }
 }
 
