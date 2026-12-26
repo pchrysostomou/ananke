@@ -2031,6 +2031,30 @@ fn zz_a_second_proposal_of_a_write_does_not_make_the_server_forget_the_first() {
     });
 }
 
+/// Server 1 hears no leader for long enough, and servers 2 and 3 vote for it.
+fn zz_leads(core: &mut Raft) {
+    for _ in 0..500 {
+        if core.role() != Role::Follower {
+            break;
+        }
+        core.step(Input::Tick);
+    }
+    let (term, granted) = (core.term() + 1, true);
+    for message in [
+        Message::PreVoteResponse { term, granted },
+        Message::RequestVoteResponse { term, granted },
+    ] {
+        for from in [2, 3] {
+            core.step(Input::Message {
+                from: ServerId(from),
+                message: message.clone(),
+                now: term,
+            });
+        }
+    }
+    assert_eq!((core.role(), core.term()), (Role::Leader, term));
+}
+
 /// Server 2 leads the next term, and its one entry takes index 2 and all after it in the log.
 fn zz_replaced(core: &mut Raft, commit: Index) {
     let term = core.term() + 1;
@@ -2074,14 +2098,14 @@ fn zz_places_grow_by_one_for_each_term_led_while_the_commit_stands() {
             let shown = zz_places(&host);
             assert_eq!(shown.matches('(').count(), led, "{shown}");
             zz_replaced(&mut core, 1);
-            core = elected(core, &[2, 3]);
+            zz_leads(&mut core);
             assert_eq!((core.role(), core.commit()), (Role::Leader, 1));
         }
         println!("50 terms led, 50 places: {}", &zz_places(&host)[..90]);
         // The commit passes index 2 alone: every place above it stays.
         zz_replaced(&mut core, 2);
         assert_eq!(core.commit(), 2);
-        core = elected(core, &[2, 3]);
+        zz_leads(&mut core);
         let proposal = host.local_input(put_again(1), &core).expect("proposed");
         core.step(proposal);
         host.local_stepped(X, &core, env.decision());
@@ -2105,7 +2129,7 @@ fn zz_a_write_whose_entries_are_gone_for_good_meets_silence_at_a_leader_with_its
             println!("proposed at {place:?}");
             zz_replaced(&mut core, 1);
             if place.1 == 1 {
-                core = elected(core, &[2, 3]);
+                zz_leads(&mut core);
             }
         }
         let store = give_up(&host, &core).expect("X's store");
@@ -2125,8 +2149,8 @@ fn zz_a_write_whose_entries_are_gone_for_good_meets_silence_at_a_leader_with_its
             before: None,
             decided: env.decision(),
         });
-        let (core, _) = host.local_insert(&switched).expect("the install creates X");
-        let core = elected(*core, &[2, 3]);
+        let (mut core, _) = host.local_insert(&switched).expect("the install creates X");
+        zz_leads(&mut core);
         assert_eq!((core.role(), core.commit(), core.term_at(4)), (Role::Leader, 4, Some(4)));
         println!("the record: {}", zz_places(&host));
         assert!(host.local_input(put_again(1), &core).is_none(), "not proposed");
