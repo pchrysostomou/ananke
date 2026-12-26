@@ -54,3 +54,12 @@ pub use trace::{
     MessageId, MetaDescriptor, MismatchAt, RangeCause, RangeRemovedCause, RangeState,
     RebalancePhase, RecoveredAs, RemovalKept, StartOver, TraceEvent, WalStop, WalStopReason,
 };
+
+std::thread_local! {
+    /// Probe only.
+    pub static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// Probe only.
+pub static HEARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Probe only.
+pub static STREAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
