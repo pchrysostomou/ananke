@@ -265,10 +265,12 @@ Three rules keep it from that (D-NNN, issue #327):
 
 1. *The server's.* A replica looks for a write among those that it has proposed before it
    looks at its span. A copy of a write that it proposed gets the original's one answer or
-   none, and no refusal, until the log shows that another leader's entry took the place of
-   the write's. This holds also when a compaction has dropped the entry, and when the node
-   has given the range up: it keeps the records of the last 64 ranges that it gave up, and
-   a later replica of the range takes its record back.
+   none, and no refusal, as long as the original's entry can take effect. That ends when
+   another entry is committed in its place. One that is not committed ends nothing, since
+   a server that still has the original can lead later. The rule holds also when a
+   compaction has dropped the entry, when the replica has proposed the write a second
+   time, and when the node has given the range up: it keeps the records of the 64 ranges
+   that it gave up last, and a later replica of the range takes its record back.
 2. *The client's.* A refusal or a `NotLeader` counts only from the server that the last
    send went to, and only for the range that this send named. An outcome counts from any
    server.
@@ -283,9 +285,9 @@ with the original's (§9), and the leader keeps its record of the original (Q10)
 send to another server is open, the client sends nothing more, waits out the write's
 deadline for its outcome from any server, and abandons it as pending if none comes. To go
 on at the other half under the old number would write twice as well, since that range has
-no record of what this one did. What is left open is a proposer that has restarted: its
-record was in memory, so it refuses a copy of a write that took effect, and the client
-writes again (issue #21).
+no record of what this one did. What is left open is a proposer that has lost its record,
+by a restart or because the record was full. It refuses a copy of a write that took
+effect, and the client writes again (issue #21).
 
 A refusal from a node with no replica of the range is likewise definite for that delivery
 alone. At each such refusal, and nowhere else, the client asks whether the write goes on
@@ -1990,8 +1992,8 @@ its `seq`, on that range only (D-195); the history pairs a resend with the origi
 way: each `ClientSend` names the `seq` of its operation's `ClientInvoke` as `invoked`, so
 the proposals made under every `seq` of one operation close that one operation, which
 returns once. A replica's refusal of a late duplicate cannot lead to a second effect under
-a fresh `seq`, but for a proposer that has restarted: §3's three rules keep the client
-from it (D-NNN, issue #327). A late copy of a send can still apply the operation twice
+a fresh `seq`, but for a proposer that has lost its record: §3's three rules keep the
+client from it (D-NNN, issue #327). A late copy of a send can still apply the operation twice
 under the same `seq`, at a server that leads the range by then and has no record of the
 operation: a replica that answered the send `NotLeader`, a node that had no replica when
 it answered, or the replica that proposed the operation and has lost its record. The
@@ -3677,8 +3679,8 @@ resend under a fresh number could apply the write twice. D-195 recorded that res
 left it open (issue #327). §3's three rules close it: the proposer reads its record before
 its span and does not refuse the copy, a refusal counts only from the last send's target,
 and the write takes a fresh number only if every send went to the server that refused it
-(D-NNN). A proposer that restarted has no record, and is the one case left. A second one
-waits for client sessions (D-195, issue #21): the network's late copy of a send, proposed
+(D-NNN). A proposer that has lost its record is the one case left. A second one waits for
+client sessions (D-195, issue #21): the network's late copy of a send, proposed
 again by the server that send went to, which leads the range by then and has no record of
 the write. It can be a replica that answered the send `NotLeader`; a node that had no
 replica when it answered and holds the range since, as a voter does that had not applied a

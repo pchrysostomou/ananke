@@ -46764,7 +46764,7 @@ equivalence test lists the check against `RebalancerIgnoresLeaders`, which was m
 
 ---
 
-## D-NNN — A write takes effect once around a split: a server looks at its record of a write before it refuses the key, and a client believes only the server that it asked (SHARD.md §3, §9, §12, Q10; closes the hole of #327 but for a restart; amends D-147 and D-195; decided under the owner's delegation)
+## D-NNN — A write takes effect once around a split: a server looks at its record of a write before it refuses the key, and a client believes only the server that it asked (SHARD.md §3, §9, §12, Q10; closes the hole of #327 but for a lost record; amends D-147 and D-195; decided under the owner's delegation)
 
 **What went wrong.** A client gives each of its writes a number, and sends a write again under that number while it has
 no answer. Take one write, W. The server that leads W's range puts W in the range's log and keeps a record of it in
@@ -46791,14 +46791,20 @@ is a function of `ananke_shard::once`, and the server and the simulator's client
 there too, so rule 3 already forbids a new number. Rule 2 spares a write its end as unknown. Without rules 2 and 3
 together, W takes effect twice in 11 events.
 
-**How long the record lasts.**
-- *The log drops its old entries.* The record stays, and a copy gets no answer. Before, the server put W in the log again.
-- *Another leader's entry takes W's place in the log.* The record ends. A server that has applied a split knows that all
-  entries before the split are settled. So W's entry is gone, or it stands after the split, where it does nothing.
-- *The server gives its range up.* It keeps the records of the last 64 such ranges and answers no copy of their writes. If
-  it gets the range again, the range gets its record back.
+**How long the record lasts.** As long as W's entry can take effect.
+- *The log drops its old entries.* The record stays, and a copy gets no answer. Before, the server put W in the log
+  again.
+- *Another leader's entry takes W's place in the log.* Once that entry is committed, W's is gone for good, and the
+  record ends. Until then W's can come back: another server still has it, comes to lead and commits it. A test of the
+  real cores shows that while a range is being moved. A server that has applied a split knows that all entries before
+  the split are committed. So it can refuse the copy: W's entry is gone, or it stands after the split, where it does
+  nothing.
+- *The server puts W in the log again*, since another entry has its place. It remembers both places, as long as the
+  first can still be committed. That takes five voters, or three and two moves.
+- *The server gives its range up.* It keeps the records of the 64 such ranges that it gave up last, and answers no copy
+  of their writes. If it gets the range again, the range gets its record back.
 - *A split.* The record stays with the left half. A copy names that range, so it never comes to the right half.
-- *A restart.* The record is lost. As before, a record holds 4,096 writes at most.
+- *A restart.* The record is lost. As before, a record holds 4,096 writes at most, and drops the oldest.
 
 **Why the client gives up and does not go on under the old number.** Rule 3 can leave a client with no number that it may
 use. It then waits for an answer to W until its time is up, and gives W up as unknown. It could send W to the right half
@@ -46819,11 +46825,15 @@ for the server and `ClientTakesAnyRefusal` for the client. With both on, 78 swee
 record. D-147 has three tests of late copies. They keep asking what they always asked, of the older server, and each has a
 twin on the server as it stands, where the copy gets no answer.
 
-**Nine breaks**, one at a time, each red in the tests that are named for it
-([eight](https://github.com/pchrysostomou/ananke/actions/runs/51939894757),
-[the ninth](https://github.com/pchrysostomou/ananke/actions/runs/51941656999)): the order of rule 1; its answer when the
-log has dropped W, in the model and in a run; the record that a range gets back; the records of ranges given up; a leader
-that forgets W; rule 2; rule 3; and the wait of the next paragraph.
+**Fifteen breaks**, one at a time, each red in the tests that are named for it. Nine are of the rules
+([eight](https://github.com/pchrysostomou/ananke/actions/runs/51939894757), [the
+ninth](https://github.com/pchrysostomou/ananke/actions/runs/51941656999)): the order of rule 1; its answer when the log
+has dropped W, in the model and in a run; the record that a range gets back; the records of ranges given up; a leader
+that forgets W; rule 2; rule 3; and the wait of the next paragraph. Six are of the record's end
+([here](https://github.com/pchrysostomou/ananke/actions/runs/51955957487)): a record that ends when an entry that is
+not committed has W's place; the records of given-up ranges dropped by the range's number and not by age; a second
+proposal that takes the first one's place; one that never forgets a place; a write forgotten with its last place alone;
+and a rule that knows puts, and no deletes and swaps.
 
 **The other half of #327.** A node's `meta` task tells the range that keeps the map of ranges what the node has changed,
 and asks again when no answer comes. The issue found that each new change and each answer began its wait anew, so a lost
@@ -46869,17 +46879,22 @@ the base with its later commits print 149 rates under the same names ([here](htt
 chance gives that. No broken server that was caught there is missed here.
 
 **What stays open.**
-- *A server that restarts* between the split and the copy has lost its record. It refuses the copy, and W takes effect
-  twice (10 events, which a test of the model holds). A record of the clients' writes that is part of the range's own
-  state, and goes with it, would close this (#21). It would also close every second effect under one number, which needs
-  no split.
+- *A server that restarts* at any time between its proposal and the copy, also before the split, has lost its record,
+  and those of the ranges that it gave up. It refuses the copy, and W takes effect twice (10 events, which a test of
+  the model holds). So does a server whose record was full (4,096 writes) and has dropped W. A record of the clients'
+  writes that is part of the range's own state, and goes with it, would close this (#21). It would also close every
+  second effect under one number, which needs no split.
 - *Two clients of the simulator* still send a write that was refused under its old number: `right_writer` in
   `sim/reseed.rs`, and the client of `sim/ranges.rs`. Neither can hide a fault. The first writes keys that nobody else
   writes, one value each, and no history holds them. The second runs on ranges that never split.
-- *The model* has no time, no merge and no second split.
+- *The model* has no time, no merge, no second split and no full record. Its three voters never change, a range that
+  was given up does not come back, and no snapshot replaces a log. So an entry that was replaced never commits there.
+  The tests of the server have those orders: `an_entry_that_is_gone_from_its_proposers_log_can_commit_after_a_move`,
+  `a_record_outlives_a_replica_whose_log_has_not_come_to_the_write` and
+  `a_second_proposal_of_a_write_does_not_make_the_server_forget_the_first`. No run over the simulated network has them.
 
 **SHARD.md.** §3 has the three rules and what they leave open. §9 and Q10 say that the hole of #327 is closed but for a
-restart. §12 lists the order in which a server reads.
+lost record. §12 lists the order in which a server reads.
 
 ---
 

@@ -1562,12 +1562,13 @@ fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_
 /// **A replica's record of the writes that it proposed outlives it, and a later replica of the
 /// range has it back** (`ServerHost::left_records`; #327).
 ///
-/// Server 1 leads X and proposes two puts to `k5`, numbers 1 and 2. The second is replaced in its
-/// log by the next leader's entry. Then the range drops server 1, which collects its replica, and
-/// takes it in again later, once X has been split at `k5`: an install makes the new replica.
-/// Copies of both puts come where the server has no replica of X, and to the new replica, whose
-/// span no longer has the key. Number 1 may have taken effect, so its copies meet silence. Number
-/// 2 is gone for good, and number 3 never came here: they are refused.
+/// Server 1 leads X and proposes three puts to `k5`, numbers 1 to 3. The next leader's entries take
+/// the places of the second and the third in its log, and the commit goes over the second alone.
+/// Then the range drops server 1, which collects its replica, and takes it in again later, once X
+/// has been split at `k5`: an install makes the new replica. Copies of the puts come where the
+/// server has no replica of X, and to the new replica, whose span no longer has the key. Number 1
+/// has been committed, and number 3 can be yet, by a server that still has it: their copies meet
+/// silence. Number 2 is gone for good, and number 4 never came here: they are refused.
 ///
 /// The pair is `SpanBeforeRecord`, the server before that. It refuses every copy, and the client
 /// takes the first refusal for the answer to a write that has taken effect.
@@ -1576,7 +1577,7 @@ fn a_request_held_through_a_collection_and_one_after_it_hear_that_no_replica_is_
 fn a_record_of_a_write_outlives_its_replica_and_comes_back_to_a_new_one() {
     let before = RangeVariants::of(&[RangeVariant::SpanBeforeRecord]);
     let cases: [(RangeVariants, &'static [u64]); 2] =
-        [(RangeVariants::correct(), &[2, 3]), (before, &[1, 2, 3])];
+        [(RangeVariants::correct(), &[2, 4]), (before, &[1, 2, 3, 4])];
     for (variants, refuses) in cases {
         on_a_node(move |env| async move {
             let held = described(1, &[1, 2, 3]);
@@ -1595,7 +1596,7 @@ fn a_record_of_a_write_outlives_its_replica_and_comes_back_to_a_new_one() {
             };
 
             let mut core = leading(&[1, 2, 3]);
-            for (seq, index) in [(1, 2), (2, 3)] {
+            for (seq, index) in [(1, 2), (2, 3), (3, 4)] {
                 let proposal = host.local_input(copy(seq), &core).expect("it is proposed");
                 core.step(proposal);
                 host.local_stepped(X, &core, env.decision());
@@ -1603,29 +1604,28 @@ fn a_record_of_a_write_outlives_its_replica_and_comes_back_to_a_new_one() {
                 assert!(host.local_input(copy(seq), &core).is_none(), "a copy");
             }
             acknowledged(&mut core, 2, 2, 1);
-            assert_eq!(
-                core.commit(),
-                2,
-                "number 1 is committed, and number 2 is not"
-            );
+            assert_eq!(core.commit(), 2, "number 1 is committed, and no other is");
+            let entry = |index| Entry {
+                term: 2,
+                index,
+                payload: Payload::Noop,
+            };
             core.step(Input::Message {
                 from: ServerId(2),
                 message: Message::AppendEntries {
                     term: 2,
                     prev_index: 2,
                     prev_term: 1,
-                    entries: vec![Entry {
-                        term: 2,
-                        index: 3,
-                        payload: Payload::Noop,
-                    }],
-                    commit: 2,
+                    entries: vec![entry(3), entry(4)],
+                    commit: 3,
                     sent: 2,
                     settled: false,
                 },
                 now: 2,
             });
-            assert_eq!(core.term_at(3), Some(2), "the next leader's entry");
+            let theirs = [core.term_at(3), core.term_at(4)];
+            assert_eq!(theirs, [Some(2); 2], "the next leader's entries");
+            assert_eq!(core.commit(), 3, "and the first of them is committed");
             assert!(queued(&host).is_empty(), "nothing is answered yet");
 
             // The collection's switch has taken the store and the descriptor away.
@@ -1637,7 +1637,7 @@ fn a_record_of_a_write_outlives_its_replica_and_comes_back_to_a_new_one() {
             };
             assert!(matches!(host.local_core(&gone, &core), CoreWork::Remove));
             assert!(host.replica(X).is_none());
-            for seq in 1..=3 {
+            for seq in 1..=4 {
                 host.unheld_local(copy(seq));
             }
             let nothing_here: Vec<_> = refuses
@@ -1668,7 +1668,7 @@ fn a_record_of_a_write_outlives_its_replica_and_comes_back_to_a_new_one() {
                 decided: env.decision(),
             });
             let (core, _) = host.local_insert(&switched).expect("the install creates X");
-            for seq in 1..=3 {
+            for seq in 1..=4 {
                 assert!(host.local_input(copy(seq), &core).is_none());
             }
             let out_of_span: Vec<_> = refuses
@@ -1678,6 +1678,193 @@ fn a_record_of_a_write_outlives_its_replica_and_comes_back_to_a_new_one() {
             assert_eq!(queued(&host), out_of_span, "{variants}: at the new replica");
         });
     }
+}
+
+/// A copy of the client's put to `k5` with number `seq`.
+fn put_again(seq: u64) -> Local {
+    let put = Command::Put {
+        key: Bytes::from_static(b"k5"),
+        value: Bytes::from(format!("v{seq}")),
+    };
+    request(CLIENT, CLIENT, seq, put)
+}
+
+/// Gives X up on `host` as the end of a collection does, with `core` as the replica's. What it
+/// returns is X's store.
+fn give_up(host: &ServerHost<SimEnv>, core: &Raft) -> Option<Arc<RaftStore<SimEnv>>> {
+    let store = lock(&host.stores).remove(&X);
+    lock(&host.descriptors).remove(&X);
+    let gone = Local::CollectionFinished {
+        range: X,
+        result: Ok(true),
+    };
+    assert!(matches!(host.local_core(&gone, core), CoreWork::Remove));
+    store
+}
+
+/// Server 1 leads X and has proposed put number 1 at index 2, which is committed.
+fn one_put_committed(env: &SimEnv, host: &ServerHost<SimEnv>) -> Raft {
+    let mut core = leading(&[1, 2, 3]);
+    let proposal = host.local_input(put_again(1), &core).expect("proposed");
+    core.step(proposal);
+    host.local_stepped(X, &core, env.decision());
+    acknowledged(&mut core, 2, 2, 1);
+    assert_eq!(core.commit(), 2, "the put is committed");
+    core
+}
+
+/// A node keeps the records of the ranges that it gave up last, whatever their ids. Here it has
+/// given up as many as it keeps, all with higher ids than X, and then X. The record that goes is the
+/// one of the range that it gave up first.
+// D-NNN
+#[test]
+fn the_range_that_is_given_up_last_keeps_its_record() {
+    on_a_node(|env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let (host, _) = server_one(&env, &held, &Queue::new()).await;
+        let core = one_put_committed(&env, &host);
+        let higher = |by: usize| RangeId(X.0 + by as u64);
+        for by in 1..=RECORDS_KEPT {
+            let record = [((CLIENT, 99), Places::of((2, 1)))].into();
+            lock(&host.left_records).keep(higher(by), record);
+        }
+        give_up(&host, &core);
+        host.unheld_local(put_again(1));
+        assert_eq!(
+            queued(&host),
+            [],
+            "a copy of a committed put is not refused"
+        );
+        let kept = |range| lock(&host.left_records).has(range, (CLIENT, 99));
+        assert!(!kept(higher(1)) && kept(higher(2)) && kept(higher(RECORDS_KEPT)));
+    });
+}
+
+/// A replica that is behind its range knows nothing of an entry that its log has not come to. Here
+/// the put is committed, and server 1 gives X up. It gets X back by a snapshot from before the put,
+/// and gives it up again before the put is in its log. A copy still gets no refusal.
+// D-NNN
+#[test]
+fn a_record_outlives_a_replica_whose_log_has_not_come_to_the_write() {
+    on_a_node(|env| async move {
+        let held = described(1, &[1, 2, 3]);
+        let (host, _) = server_one(&env, &held, &Queue::new()).await;
+        let core = one_put_committed(&env, &host);
+        let store = give_up(&host, &core).expect("X's store");
+        host.unheld_local(put_again(1));
+        assert_eq!(queued(&host), [], "with no replica");
+        store.restate_after_install(1, None, 2, 1, 1);
+        lock(&host.stores).insert(X, store);
+        lock(&host.placeholders).insert(X);
+        let switched = Local::Snapshot(SnapAnswer::Switched {
+            range: X,
+            at: Identity {
+                term: 1,
+                last_index: 1,
+                last_term: 1,
+                take: 0,
+            },
+            config: Box::new(plain(&[1, 2, 3])),
+            descriptor: Some(Box::new(held.clone())),
+            before: None,
+            decided: env.decision(),
+        });
+        let (core, _) = host.local_insert(&switched).expect("the install creates X");
+        assert_eq!((core.first_index(), core.last_index()), (2, 1));
+        give_up(&host, &core);
+        host.unheld_local(put_again(1));
+        assert_eq!(queued(&host), [], "after the replica that was behind");
+    });
+}
+
+/// A server that proposes a write twice remembers both entries, since the first can commit after
+/// all. That takes a server that kept it while two others elected leaders without it. With five
+/// voters:
+///
+/// 1. Server 1 leads term 1 and proposes the put at index 2. It reaches server 3 alone.
+/// 2. Server 2 leads term 2 with 4 and 5, and its own entry takes index 2 in server 1's log.
+/// 3. Server 1 leads term 3 with 4 and 5. A copy comes, and it proposes the put again, at index 4.
+/// 4. Server 3 leads term 4 with 4 and 5. It has the first entry, which commits, and then a split.
+///
+/// Server 1 has applied the split when another copy comes. The put took effect at index 2, where
+/// its second entry never was.
+// D-NNN
+#[test]
+fn a_second_proposal_of_a_write_does_not_make_the_server_forget_the_first() {
+    on_a_node(|env| async move {
+        let five = [1, 2, 3, 4, 5];
+        let held = described(1, &five);
+        let (host, _) = server_one(&env, &held, &Queue::new()).await;
+        let mut core = elected(Raft::new(ServerId(1), plain(&five), config(), 7), &[2, 3]);
+        acknowledged(&mut core, 2, 1, 1);
+        acknowledged(&mut core, 3, 1, 1);
+        core.step(Input::Applied(1));
+        // What the leader of `term` sends to server 1, all of it after index 1.
+        let hears = |core: &mut Raft, from, term, entries: &[(Index, Term)], commit| {
+            let entry = |&(index, term): &(Index, Term)| Entry {
+                term,
+                index,
+                payload: Payload::Noop,
+            };
+            core.step(Input::Message {
+                from: ServerId(from),
+                message: Message::AppendEntries {
+                    term,
+                    prev_index: 1,
+                    prev_term: 1,
+                    entries: entries.iter().map(entry).collect(),
+                    commit,
+                    sent: term,
+                    settled: false,
+                },
+                now: term,
+            });
+        };
+        let proposes = |core: &mut Raft, place: (Index, Term)| {
+            let proposal = host.local_input(put_again(1), core).expect("proposed");
+            core.step(proposal);
+            host.local_stepped(X, core, env.decision());
+            assert_eq!((core.last_index(), core.term()), place);
+        };
+        proposes(&mut core, (2, 1));
+        hears(&mut core, 2, 2, &[(2, 2)], 1);
+        assert_eq!((core.role(), core.term_at(2)), (Role::Follower, Some(2)));
+        for _ in 0..500 {
+            if core.role() != Role::Follower {
+                break;
+            }
+            core.step(Input::Tick);
+        }
+        let granted = true;
+        for message in [
+            Message::PreVoteResponse { term: 3, granted },
+            Message::RequestVoteResponse { term: 3, granted },
+        ] {
+            for from in [4, 5] {
+                core.step(Input::Message {
+                    from: ServerId(from),
+                    message: message.clone(),
+                    now: 3,
+                });
+            }
+        }
+        assert_eq!((core.role(), core.term()), (Role::Leader, 3));
+        proposes(&mut core, (4, 3));
+
+        hears(&mut core, 3, 4, &[(2, 1), (3, 4), (4, 4)], 4);
+        assert_eq!((core.term_at(2), core.commit()), (Some(1), 4));
+        let narrowed = RangeDescriptor {
+            end: user_key(b"k5"),
+            ..described(2, &five)
+        };
+        lock(&host.descriptors).insert(X, narrowed);
+        assert!(host.local_input(put_again(1), &core).is_none());
+        assert_eq!(
+            queued(&host),
+            [],
+            "a copy of a committed put is not refused"
+        );
+    });
 }
 
 /// The `snapshot` task of server 1, which shares the tables of `host` and its one range.
