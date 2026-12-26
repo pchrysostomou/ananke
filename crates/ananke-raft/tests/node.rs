@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::on_node;
 
-use ananke_env::sim::{Sim, SimConfig};
+use ananke_env::sim::{Sim, SimConfig, TraceRecord};
 use ananke_env::{Clock, Environment, FileSystem, Instant, Network, NodeId, Socket, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request, Response};
@@ -249,6 +249,83 @@ fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
         )),
         "the state is traced"
     );
+}
+
+/// A server of one group hosts no range, so it has none that could merge. It refuses each
+/// command of a merge at receipt, as it does every other command about a range, and puts none
+/// of them in its log: a leader that did not would apply it as nothing and answer `Done`.
+// D-240
+#[test]
+fn a_one_group_leader_refuses_every_command_of_a_merge_and_appends_none() {
+    let mut sim = Sim::new(SimConfig::new(3));
+    let server = sim.add_node();
+    spawn_server(&sim, server, node_config(1, &[1]));
+    let client = sim.add_node();
+    sim.run_for(Duration::from_millis(500));
+    let commands = [
+        Command::MergeBegin {
+            right: 3,
+            right_generation: 1,
+            boundary: Bytes::from_static(b"k"),
+            voters: vec![1],
+        },
+        Command::Subsume {
+            into: 2,
+            into_start: Bytes::from_static(b"a"),
+            begun: 4,
+            right_generation: 1,
+            voters: vec![1],
+        },
+        Command::Merge {
+            right: Bytes::from_static(b"d"),
+            begun: 4,
+            right_index: 5,
+        },
+        Command::MergeAbort { right: 3, begun: 4 },
+        Command::Unfreeze {
+            from: 2,
+            begun: 4,
+            index: 5,
+        },
+        Command::RequestMerge { right: 3 },
+        Command::MergeStatus { left: 2, begun: 4 },
+        // Last, so that the server is known to lead and to propose.
+        Command::Put {
+            key: Bytes::from_static(b"k"),
+            value: Bytes::from_static(b"v"),
+        },
+    ];
+    let replies = on_node(&mut sim, client, |env| {
+        Box::pin(async move {
+            let sock = env.net().bind(addr(9)).await.unwrap();
+            let mut replies = Vec::new();
+            for (seq, command) in (0..).zip(commands) {
+                let request = Request {
+                    client: 1,
+                    seq,
+                    command,
+                };
+                sock.send(addr(1), request.encode()).await.unwrap();
+                let (_, bytes) = sock.recv().await.unwrap();
+                let response = Response::decode(bytes).unwrap();
+                assert_eq!((response.client, response.seq), (1, seq));
+                replies.push(response.reply);
+            }
+            replies
+        })
+    });
+    let refused = Reply::RangeMismatch {
+        descriptors: Vec::new(),
+    };
+    let mut expected = vec![refused; 7];
+    expected.push(Reply::Outcome(Outcome::Done));
+    assert_eq!(replies, expected);
+    let proposed = sim
+        .trace()
+        .iter()
+        .filter(|record| matches!(record.event, TraceEvent::RaftProposed { .. }))
+        .count();
+    assert_eq!(proposed, 1, "only the put is an entry");
 }
 
 #[test]
@@ -917,17 +994,30 @@ fn a_refusal_is_durable_and_the_refused_engine_does_no_work() {
 
 /// Writes `count` commands through `leader`, one after another, numbered from `first`.
 fn puts(sim: &mut Sim, client: NodeId, leader: u64, first: u64, count: u64) {
+    let put = |seq: u64| Command::Put {
+        key: Bytes::from(format!("k{}", seq % 8)),
+        value: Bytes::from_static(b"v"),
+    };
+    commands(sim, client, leader, first, (first..first + count).map(put));
+}
+
+/// Has `leader` do these commands, one after another, numbered from `first`.
+fn commands(
+    sim: &mut Sim,
+    client: NodeId,
+    leader: u64,
+    first: u64,
+    commands: impl IntoIterator<Item = Command>,
+) {
+    let commands: Vec<Command> = commands.into_iter().collect();
     on_node(sim, client, |env| {
         Box::pin(async move {
             let sock = env.net().bind(addr(9)).await.unwrap();
-            for seq in first..first + count {
+            for (seq, command) in (first..).zip(commands) {
                 let request = Request {
                     client: 1,
                     seq,
-                    command: Command::Put {
-                        key: Bytes::from(format!("k{}", seq % 8)),
-                        value: Bytes::from_static(b"v"),
-                    },
+                    command,
                 };
                 sock.send(addr(leader), request.encode()).await.unwrap();
                 loop {
@@ -1247,4 +1337,144 @@ fn a_real_leader_takes_no_place_from_an_answer_to_another_takes_stream() {
             );
         }
     }
+}
+
+/// Has server 3, which has nothing, refuse the first append that it gets, say so once more after
+/// 120 ms, and be silent from then on. Returns when it spoke last.
+fn speaks_twice(sim: &mut Sim, node: NodeId) -> Instant {
+    on_node(sim, node, |env| {
+        Box::pin(async move {
+            let sock = env.net().bind(addr(3)).await.unwrap();
+            let message = loop {
+                let (_, bytes) = sock.recv().await.unwrap();
+                if let Ok(Frame {
+                    message:
+                        Message::AppendEntries {
+                            term,
+                            prev_index,
+                            sent,
+                            ..
+                        },
+                    ..
+                }) = Frame::decode(bytes)
+                {
+                    break Message::AppendEntriesResponse {
+                        term,
+                        success: false,
+                        prev_index,
+                        match_index: 0,
+                        hint: 1,
+                        echo: sent,
+                        local: 1,
+                        incarnation: 1,
+                        refused: false,
+                        reseeded: false,
+                    };
+                }
+            };
+            let from = ServerId(3);
+            let frame = Frame { from, message }.encode();
+            sock.send(addr(1), frame.clone()).await.unwrap();
+            env.clock().sleep(Duration::from_millis(120)).await;
+            sock.send(addr(1), frame).await.unwrap();
+            env.clock().now()
+        })
+    })
+}
+
+/// A real leader whose core gives a change up ends the stream to the silent server where it
+/// stands. No further chunk goes out, and the checkpoint that only this stream still read is
+/// deleted then, not at the next take. The leader that waits on is the same run up to that
+/// moment. It sends the chunk again, which shows that the stream was under way.
+// D-NNN: a change whose new server is silent is given up.
+#[test]
+fn a_real_leader_stops_the_stream_of_a_change_that_it_gives_up() {
+    /// The chunks that went to server 3: when, and of which checkpoint (its index and take).
+    type Chunks = Vec<(Instant, (u64, u32))>;
+    let run = |variants: Variants| {
+        let mut config = SimConfig::new(317);
+        config.net.p_drop = 0.0;
+        config.net.p_duplicate = 0.0;
+        let mut sim = Sim::new(config);
+        let [one, three, client] = [(); 3].map(|()| sim.add_node());
+        let mut config = node_config(1, &[1, 3]);
+        config.initial_voters = vec![ServerId(1)];
+        config.raft.snapshot_threshold = 4;
+        config.raft.variants = variants;
+        spawn_server(&sim, one, config);
+        sim.run_for(Duration::from_millis(500));
+        puts(&mut sim, client, 1, 1, 40);
+        let voters = vec![1, 3];
+        commands(&mut sim, client, 1, 41, [Command::Change { voters }]);
+        let spoke = speaks_twice(&mut sim, three);
+        // Writes until 100 ms before the end, so that the leader has taken newer checkpoints
+        // than the one that the last stream reads, and takes none after it.
+        let mut seq = 42;
+        while sim.now() < spoke + Duration::from_millis(1_900) {
+            puts(&mut sim, client, 1, seq, 1);
+            seq += 1;
+        }
+        let written = sim.now();
+        sim.run_for(Duration::from_secs(2));
+        let records = sim.trace();
+        let chunks: Chunks = records
+            .iter()
+            .filter_map(|r| match sent_by(1, &r.event) {
+                Some(Message::InstallSnapshot {
+                    last_index, take, ..
+                }) => Some((r.at, (last_index, take))),
+                _ => None,
+            })
+            .collect();
+        (records, chunks, spoke, written)
+    };
+    let (records, chunks, spoke, written) = run(Variants::correct());
+    let (held_records, held, ..) = run(Variant::SilentServerHoldsTheChange.into());
+
+    let gives_up = |e: &TraceEvent| matches!(e, TraceEvent::RaftChangeGivenUp { silent: 3, .. });
+    let ended = records
+        .iter()
+        .find(|r| gives_up(&r.event))
+        .expect("the change is given up")
+        .at;
+    // The leader takes the word between two of its ticks, so the 200th behind it comes after 1.99
+    // to 2 s, and the word was some milliseconds on its way.
+    let silence = ended.duration_since(spoke);
+    assert!(
+        (1_990..=2_020).contains(&silence.as_millis()),
+        "ten timeouts of silence: {silence:?}"
+    );
+    assert!(written < ended, "the last write came before it");
+    assert!(!held_records.iter().any(|r| gives_up(&r.event)));
+
+    let late = chunks.iter().filter(|(at, _)| *at > ended).count();
+    assert_eq!(late, 0, "chunks behind the end of the change");
+    let before = chunks.len();
+    assert_eq!(chunks[..], held[..before], "one run up to there");
+    let resend = Duration::from_millis(50);
+    let (last, of) = chunks[before - 1];
+    assert!(ended <= last + resend, "a chunk is out");
+    let (next, next_of) = held[before];
+    assert!(
+        next_of == of && next <= last + resend + Duration::from_millis(1),
+        "the leader that waits on sends it again: {last:?}, {next:?}"
+    );
+
+    let deleted = |records: &[TraceRecord]| {
+        let of_the_stream = |r: &TraceRecord| {
+            matches!(r.event, TraceEvent::RaftSnapshotDeleted { last_index, take, .. }
+                if (last_index, take) == (of.0, u64::from(of.1)))
+        };
+        let at = records.iter().find(|r| of_the_stream(r));
+        at.map(|r| r.at)
+    };
+    let gone = deleted(&records).expect("nothing reads the stream's checkpoint any more");
+    assert!(
+        ended <= gone && gone <= ended + resend,
+        "{ended:?}, {gone:?}"
+    );
+    assert!(
+        deleted(&held_records).is_none_or(|at| at > ended + resend),
+        "the leader that waits on still reads it"
+    );
 }
