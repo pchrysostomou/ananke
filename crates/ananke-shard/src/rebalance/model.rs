@@ -81,6 +81,17 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
     let changing =
         |range: &&RangeView| matches!(range.pending, Some(Pending::Move { .. } | Pending::Change));
     let in_flight = view.ranges.values().filter(changing).count();
+    // The moves that each node takes part in: it leads the range or gets the replica.
+    let mut busy: BTreeMap<ServerId, usize> = BTreeMap::new();
+    for range in view.ranges.values().filter(changing) {
+        let to = match range.pending {
+            Some(Pending::Move { to, .. }) => Some(to),
+            _ => None,
+        };
+        for node in range.leader.into_iter().chain(to).collect::<BTreeSet<_>>() {
+            *busy.entry(node).or_default() += 1;
+        }
+    }
     let mut touched = BTreeSet::new();
     let mut begun = 0;
     let mut transfers = 0;
@@ -101,6 +112,14 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
                 assert!(!target.draining, "node {to} is to go");
                 assert_ne!(range.leader, Some(from), "{id}'s leader is moved");
                 assert_ne!(range.leader, None, "{id} has no leader to ask");
+                for node in range.leader.into_iter().chain([to]) {
+                    let has = busy.entry(node).or_default();
+                    *has += 1;
+                    assert!(
+                        *has <= settings.per_node,
+                        "node {node} takes part in {has} moves with {id}'s"
+                    );
+                }
             }
             Action::Transfer { from, to, .. } => {
                 transfers += 1;
@@ -424,6 +443,8 @@ pub(crate) struct Run {
     down: Option<(ServerId, u64)>,
     /// How many moves the policy began, and how many transfers it asked for.
     pub(crate) begun: (usize, usize),
+    /// Trial: every action with its tick.
+    pub(crate) log: Vec<(u64, Action)>,
     /// The latest term in which each range had a leader.
     terms: BTreeMap<RangeId, u64>,
     /// What the nodes traced, and one record more a tick.
@@ -444,6 +465,7 @@ impl Run {
             deletions: BTreeMap::new(),
             down: None,
             begun: (0, 0),
+            log: Vec::new(),
             terms: BTreeMap::new(),
             trace: Vec::new(),
         };
@@ -618,6 +640,7 @@ impl Run {
         let actions = checked(&self.view, &self.settings);
         put_under_way(&mut self.view, &actions);
         for action in &actions {
+            self.log.push((now, *action));
             let (id, takes) = match *action {
                 Action::Move { range, .. } => {
                     self.begun.0 += 1;
