@@ -7,7 +7,9 @@ use ananke_raft::store::PURPOSE_ABORTS;
 use super::super::tests::{asked_of, led_host};
 use super::super::*;
 use super::{abort_key, state_entry};
-use crate::merge::{AbortRecord, Entry as Merging, MergeAbort, MergeBegin, Subsume, Unfreeze};
+use crate::merge::{
+    AbortRecord, Entry as Merging, MergeAbort, MergeBegin, Standing, Status, Subsume, Unfreeze,
+};
 
 /// The range that the entries are applied to.
 const HERE: RangeId = RangeId(4);
@@ -730,4 +732,103 @@ fn a_merge_does_not_begin_while_a_change_is_under_way() {
         begun: 4,
     };
     assert_eq!(asked_of(&host, &core, live.range, 2, abort), (true, None));
+}
+
+/// `MergeStatus` for the attempt `begun` of the other range.
+fn status_of(begun: Index) -> Command {
+    Command::MergeStatus { left: OTHER, begun }
+}
+
+/// A range that is asked how it stands in an attempt answers with what its table says and with what
+/// its core had under way. The `apply` task writes an abort's record to the table before it traces
+/// the abort. In between the asker hears nothing.
+#[test]
+fn a_range_tells_how_an_attempt_stands_once_the_trace_has_it() {
+    let (mut sim, host, mut core, live) = led_host();
+    let range = live.range;
+    let own = RangeDescriptor {
+        state: frozen(FIRST),
+        ..live
+    };
+    lock(&host.descriptors).insert(range, own.clone());
+    core.step(Input::Change(vec![ServerId(1), ServerId(2)]));
+    assert!(core.changing());
+    let look = |begun| host.first_looks(range, &status_of(begun), &core);
+    let questions = [BEGUN, BEGUN + 1].map(|begun| look(begun).expect("a question"));
+    let host = Arc::new(host);
+    let said = Arc::new(Mutex::new(Vec::new()));
+    host.env.clone().spawn("ask", {
+        let (host, own, said) = (host.clone(), own.clone(), said.clone());
+        async move {
+            let store = lock(&host.stores).get(&range).cloned().expect("a store");
+            let mut writes = WriteBatch::new();
+            writes.put(store.prefix().descriptor_key(), own.encode());
+            writes.put(abort_key(store.prefix(), OTHER, BEGUN), own.start.clone());
+            let before = store.apply(FIRST - 1, WriteBatch::new()).await;
+            before.expect("the entry before");
+            store.apply(FIRST, writes).await.expect("the batch");
+            for noted in [FIRST - 1, FIRST] {
+                let applied = Applied {
+                    index: noted,
+                    term: 1,
+                    config: Configuration::default(),
+                };
+                lock(&host.applied).insert(range, applied);
+                for question in questions {
+                    let standing = host.standing(range, question, &store).await;
+                    lock(&said).push(standing.expect("the table is read"));
+                }
+            }
+        }
+    });
+    sim.run_for(Duration::from_millis(100));
+    let answer = |named| {
+        Some(Standing {
+            status: Status {
+                frozen: named,
+                changing: true,
+                right: own.clone(),
+            },
+            given_up: named,
+        })
+    };
+    assert_eq!(*lock(&said), [None, None, answer(true), answer(false)]);
+}
+
+/// A server that does not lead takes the question back and names the leader, as for a read of the
+/// descriptor. Whoever asked would wait otherwise.
+#[test]
+fn a_question_that_the_core_refuses_is_answered() {
+    let mut replica = Replica::new();
+    let from: SocketAddr = "10.0.0.9:7000".parse().expect("an address");
+    let request = Request {
+        client: 2,
+        seq: 5,
+        command: status_of(BEGUN),
+    };
+    replica.register_read(from, request, None);
+    assert_eq!(replica.refuse(false), Some((from, 2, 5)));
+    assert!(replica.reads.is_empty());
+}
+
+#[test]
+fn an_answer_about_an_attempt_survives_the_wire() {
+    for facts in 0..8_u8 {
+        let standing = Standing {
+            status: Status {
+                frozen: facts & 1 != 0,
+                changing: facts & 2 != 0,
+                right: here(frozen(FIRST)),
+            },
+            given_up: facts & 4 != 0,
+        };
+        let bytes = standing.encode();
+        assert_eq!(bytes[0], facts);
+        assert_eq!(Standing::decode(bytes).expect("an answer"), standing);
+    }
+    let mut unknown = vec![8];
+    unknown.extend_from_slice(&here(RangeState::Live).encode());
+    for bytes in [Bytes::new(), unknown.into(), Bytes::from_static(&[1, 2])] {
+        assert!(Standing::decode(bytes).is_err());
+    }
 }

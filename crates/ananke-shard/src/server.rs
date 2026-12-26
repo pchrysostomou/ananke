@@ -79,6 +79,7 @@ use crate::frame::decode;
 use crate::ids::{self, IdBlocks};
 use crate::inbox::{Inbox, Received};
 use crate::install::{self, SnapAnswer, SnapJob};
+use crate::merge::Question;
 use crate::meta;
 use crate::node::{
     Applier, ApplyJob, ApplyWork, Boxed, BoxedPersist, CoreWork, Host, Node,
@@ -469,6 +470,10 @@ struct WaitingRead {
     /// range takes these reads back ([`ServerHost::register_change`]).
     // D-166
     asker: Option<ServerId>,
+    /// The first two looks of a question about a merge's attempt ([`ServerHost::first_looks`]).
+    /// The read of the range's state is the third.
+    // D-NNN
+    question: Option<Question>,
 }
 
 /// One replica's bookkeeping: everything the host keeps about a range.
@@ -546,6 +551,7 @@ impl Replica {
                 from,
                 request,
                 asker,
+                question: None,
             },
         );
         self.in_flight = Some(InFlight::Read { id });
@@ -583,7 +589,10 @@ impl Replica {
             InFlight::Read { id } => {
                 if !leave_the_read
                     && let Some(WaitingRead { from, request, .. }) = self.reads.remove(&id)
-                    && request.command == Command::DescribeRange
+                    && matches!(
+                        request.command,
+                        Command::DescribeRange | Command::MergeStatus { .. }
+                    )
                 {
                     return Some((from, request.client, request.seq));
                 }
@@ -2256,12 +2265,12 @@ impl<E: Environment> Host for ServerHost<E> {
                 None
             }
             // The rest of a merge's commands (SHARD.md §6), but for the four entries that change a
-            // range's state, which are proposed as any command. Nothing applies `Merge` or acts on
-            // an operator's request yet, and the read is not registered, since nothing would ever
-            // answer it. The asker is refused at receipt, with the range as this replica has it.
+            // range's state, which are proposed as any command, and the read `MergeStatus`. Nothing
+            // applies `Merge` or acts on an operator's request yet. The asker is refused at
+            // receipt, with the range as this replica has it.
             // D-240
             // D-NNN
-            command if command.is_merge() && merge::state_entry(command).is_none() => {
+            Command::Merge { .. } | Command::RequestMerge { .. } => {
                 drop(state);
                 let own: Vec<RangeDescriptor> = lock(&self.descriptors)
                     .get(&range)
@@ -2288,7 +2297,11 @@ impl<E: Environment> Host for ServerHost<E> {
                 // never names the id again (`core::on_read`), so the id is carried
                 // to the step as the work in flight — where the registration is
                 // taken back rather than left behind (D-076).
+                let question = self.first_looks(range, &request.command, core);
                 let id = state.register_read(from, request, asker);
+                if let Some(read) = state.reads.get_mut(&id) {
+                    read.question = question;
+                }
                 // Where the map is at its largest, so where a registration left
                 // behind by an earlier refusal shows.
                 let (outstanding, high_water) = state.reads_held();
@@ -2832,6 +2845,11 @@ impl<E: Environment> Host for ServerHost<E> {
                 self.answer_read(range, id, Reply::Outcome(Outcome::Value(bytes)))
                     .await;
                 return Ok(());
+            }
+            // How the range stands in a merge's attempt (SHARD.md §6).
+            // D-NNN
+            if matches!(command, Command::MergeStatus { .. }) {
+                return self.answer_status(range, id, &store).await;
             }
             // A lookup (SHARD.md §1, §3; D-098): asked of the root, the meta
             // range's descriptor; asked of the meta range, the descriptor of the range
@@ -10767,8 +10785,8 @@ mod tests {
         }
     }
 
-    /// Nothing applies `Merge` yet or acts on an operator's request, so a leader proposes neither
-    /// and keeps no read that asks after an attempt. The asker is told at receipt that the command
+    /// Nothing applies `Merge` yet or acts on an operator's request, so a leader proposes
+    /// neither. The asker is told at receipt that the command
     /// did not take effect, with the range as the replica has it. Without the refusal the leader
     /// would append the entry, apply it as nothing and answer that it was done.
     // D-240
@@ -10782,7 +10800,6 @@ mod tests {
                 right_index: 5,
             },
             Command::RequestMerge { right: 3 },
-            Command::MergeStatus { left: 1, begun: 4 },
         ];
         for (seq, command) in (0..).zip(commands) {
             let what = format!("{command:?}");

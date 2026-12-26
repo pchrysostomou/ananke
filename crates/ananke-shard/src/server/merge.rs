@@ -1,5 +1,5 @@
 //! What a node does for a merge (SHARD.md §6): the proposal and the apply of the four entries that
-//! change a range's state and nothing else.
+//! change a range's state and nothing else, and the read that tells how an attempt stands.
 //!
 //! A merge takes a range L and the range R to its right into one. `MergeBegin` in L's log begins an
 //! attempt, and `Subsume` in R's log freezes R. `MergeAbort` in L's log gives the attempt up and
@@ -13,6 +13,7 @@
 use std::io;
 
 use ananke_env::{ApplyEffect, Environment, TraceEvent};
+use ananke_raft::client::Reply;
 use ananke_raft::store::{KeyPrefix, PURPOSE_ABORTS, RaftStore};
 use ananke_raft::types::{Configuration, Index, Term};
 use ananke_raft::{Command, Outcome, Raft};
@@ -21,7 +22,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{ServerApplier, ServerHost, lock, state_descriptor};
 use crate::descriptor::RangeDescriptor;
-use crate::merge::{self, AbortRecord, Entry, Rules};
+use crate::merge::{self, AbortRecord, Entry, LookAt, Question, Rules, Standing};
 use crate::once::{self, Places};
 use crate::range::RangeId;
 
@@ -174,6 +175,89 @@ impl<E: Environment> ServerHost<E> {
             Some(own) => merge::may_change(own, pending),
             None => !pending,
         }
+    }
+}
+
+impl<E: Environment> ServerHost<E> {
+    /// The looks that a leader takes when it is asked how its range stands in a merge's attempt
+    /// (`MergeStatus`): whether the range is frozen for it, then whether its core has a change of
+    /// the voters under way ([`Question`]). The read that is registered next is the third look. It
+    /// is confirmed after both, so it sees what a change did that ended before them.
+    pub(super) fn first_looks(
+        &self,
+        range: RangeId,
+        command: &Command,
+        core: &Raft,
+    ) -> Option<Question> {
+        let Command::MergeStatus { left, begun } = command else {
+            return None;
+        };
+        let mut question = Question::new(*left, *begun, core.term());
+        while let Some(look) = question.next(Some(core.term()), Rules::ALL) {
+            match look {
+                LookAt::Freeze => question.saw_freeze(lock(&self.descriptors).get(&range)?),
+                LookAt::Change => question.saw_change(core.changing()),
+                LookAt::Descriptor => break,
+            }
+        }
+        Some(question)
+    }
+
+    /// The third look and the answer, for the read `id` that the core has confirmed. The core drops
+    /// every read when it leaves its office. So the read was confirmed in the term of the first
+    /// looks, and all three are of one term.
+    ///
+    /// The descriptor and the abort's record are read at one version of the table. The `apply` task
+    /// writes both to the table before it traces the entry. So the answer may tell of an entry that
+    /// is not in the trace yet, and a node that fails right then would never trace it: R would be
+    /// freed on an abort that nobody saw. The task notes its applied index after it has traced. As
+    /// long as that is behind the version, this read gets no answer, as if the network had lost it,
+    /// and whoever asked asks again.
+    pub(super) async fn answer_status(
+        &self,
+        range: RangeId,
+        id: u64,
+        store: &RaftStore<E>,
+    ) -> io::Result<()> {
+        let Some(replica) = self.replica(range) else {
+            return Ok(());
+        };
+        let question = lock(&replica).reads.get(&id).and_then(|read| read.question);
+        let Some(question) = question else {
+            lock(&replica).reads.remove(&id);
+            return Ok(());
+        };
+        let Some(standing) = self.standing(range, question, store).await? else {
+            lock(&replica).reads.remove(&id);
+            return Ok(());
+        };
+        let standing = Outcome::Value(Some(standing.encode()));
+        self.answer_read(range, id, Reply::Outcome(standing)).await;
+        Ok(())
+    }
+
+    /// What this node can say of `question`, whose first looks are taken, or nothing yet.
+    pub(super) async fn standing(
+        &self,
+        range: RangeId,
+        question: Question,
+        store: &RaftStore<E>,
+    ) -> io::Result<Option<Standing>> {
+        let (engine, prefix) = (store.engine(), store.prefix());
+        let version = engine.snapshot();
+        let own = engine.get_at(&prefix.descriptor_key(), &version).await?;
+        let record = abort_key(prefix, question.into, question.begun);
+        let given_up = engine.get_at(&record, &version).await?.is_some();
+        let applied = store.applied_at(&version).await?;
+        drop(version);
+        let traced = lock(&self.applied)
+            .get(&range)
+            .is_some_and(|own| own.index >= applied);
+        let own = own.map(RangeDescriptor::decode).transpose()?;
+        Ok(own
+            .filter(|_| traced)
+            .and_then(|own| question.answer(own, Some(question.term), Rules::ALL))
+            .map(|status| Standing { status, given_up }))
     }
 }
 
