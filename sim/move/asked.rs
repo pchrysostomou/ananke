@@ -14,7 +14,7 @@ use std::pin::pin;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ananke_env::{Clock, Either, Environment, Network, RebalancePhase, Socket, race};
+use ananke_env::{Clock, Either, Environment, Network, RebalancePhase, Socket, TraceEvent, race};
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
@@ -164,9 +164,25 @@ fn busy(seed: u64, every: Duration) -> (Cluster, [RangeDescriptor; 2]) {
         "seed {seed}: range 0's leader {leader} kept it"
     );
 
-    // Node 3 loses its engine. Nobody reaches it at first, so its replicas wait for a snapshot.
-    cluster.isolate(cluster.node(OUTGOING).0);
+    // Node 3 loses its engine. Nobody reaches it for a while once it has started, so its replicas
+    // wait for a snapshot.
+    let from = cluster.sim.trace_len();
     restart_without_its_store(&mut cluster, OUTGOING);
+    let lost = cluster.node(OUTGOING).0;
+    let started = |cluster: &Cluster| {
+        let records = cluster.sim.trace_from(from);
+        records.iter().any(|record| {
+            record.node == Some(lost) && matches!(record.event, TraceEvent::RangesRestated { .. })
+        })
+    };
+    for _ in 0..1_000 {
+        if started(&cluster) {
+            break;
+        }
+        cluster.sim.run_for(Duration::from_millis(1));
+    }
+    assert!(started(&cluster), "seed {seed}: node 3 did not start again");
+    cluster.isolate(lost);
     cluster.sim.run_for(HELD);
     cluster.sim.heal();
     cluster.sim.run_for(Duration::from_secs(2));
@@ -220,7 +236,7 @@ impl Seen {
             u64::from(last.any(|(_, word)| is(word)))
         };
         self.placeholders += any(|word| word.placeholder);
-        self.left += any(|word| word.left.is_some());
+        self.left += any(trace::Replica::gone);
     }
 
     fn add(&mut self, other: &Self) {

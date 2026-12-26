@@ -22,6 +22,14 @@ use ananke_shard::summary::{NodeSummary, ReplicaSummary};
 use super::super::{INCOMING, id};
 use crate::raft::server_addr;
 
+/// How long after the event that makes a replica the node may still not name it: it is named once
+/// its core is there. Asked every millisecond on 20 seeds, a node lacked it for up to 1.66 ms.
+const MAKES: Duration = Duration::from_micros(2_400);
+/// How long after the event of its removal the node may still name a replica, as it was: the event
+/// is traced at the deletion's switch, and the node's tables are changed when the engine has
+/// ended it. Asked every millisecond on 20 seeds, a node named it for up to 4.98 ms.
+const LEAVES: Duration = Duration::from_millis(7);
+
 /// One answer of a node.
 pub(super) struct Told {
     /// The node.
@@ -128,12 +136,12 @@ enum Fact<'a> {
 pub(super) struct Replica {
     /// Whether the node holds it.
     held: bool,
-    /// Since when the node has it: its making, or the node's start.
+    /// When it was made, by a split or an install.
     made: Option<Instant>,
     /// Whether the node has a placeholder for its range, and no replica.
     pub(super) placeholder: bool,
     /// When it left the node.
-    pub(super) left: Option<Instant>,
+    left: Option<Instant>,
     term: u64,
     leads: bool,
     quarantined: bool,
@@ -145,6 +153,9 @@ pub(super) struct Replica {
     configured_at: u64,
     voters: Vec<u64>,
     commit: u64,
+    /// The last index of the snapshot that it has. A start takes no more than that as committed,
+    /// so a replica can say that a change is under way until its leader has told it of a commit.
+    snapshot: u64,
     handing_over: bool,
     /// Whether a request to hand over has come and is not answered yet.
     asked: bool,
@@ -167,10 +178,8 @@ impl Replica {
         match event {
             TraceEvent::NodeCrashed { .. } => *self = Self::default(),
             TraceEvent::RangeRemoved { .. } => {
-                *self = Self {
-                    left: Some(at),
-                    ..Self::default()
-                };
+                self.held = false;
+                self.left = Some(at);
             }
             TraceEvent::RangeReplicaCreated { .. } => self.placeholder = true,
             TraceEvent::RangeCreated {
@@ -189,17 +198,11 @@ impl Replica {
                 }
             }
             TraceEvent::RangeDescriptor { state, .. } => self.live = *state == RangeState::Live,
-            TraceEvent::RaftRecovered {
-                term,
-                applied,
-                state,
-                ..
-            } => {
+            TraceEvent::RaftRecovered { term, state, .. } => {
                 self.held = true;
-                self.made = self.made.or(Some(at));
                 self.placeholder = false;
                 self.term = *term;
-                self.commit = *applied;
+                self.commit = self.snapshot;
                 self.quarantined = *state != RecoveredAs::Neither;
                 self.leads = false;
                 self.accepted = false;
@@ -221,14 +224,24 @@ impl Replica {
                 self.configured_at = *index;
             }
             TraceEvent::RaftCommit { index, .. } => self.commit = *index,
+            TraceEvent::RaftSnapshot { last_index, .. } => self.snapshot = *last_index,
             TraceEvent::RaftTransfer { .. } => self.handing_over = true,
             _ => {}
         }
     }
 
+    /// Whether it has left the node.
+    pub(super) fn gone(&self) -> bool {
+        !self.held && self.left.is_some()
+    }
+
     /// What the node should say of it: nothing where it holds none.
     fn word(&self, range: u64) -> Option<ReplicaSummary> {
-        self.held.then_some(ReplicaSummary {
+        self.held.then(|| self.named(range))
+    }
+
+    fn named(&self, range: u64) -> ReplicaSummary {
+        ReplicaSummary {
             range: RangeId(range),
             term: self.term,
             leads: self.leads,
@@ -236,12 +249,21 @@ impl Replica {
             changing: self.accepted || self.joint || self.configured_at > self.commit,
             handing_over: self.handing_over,
             live: self.live,
-        })
+        }
     }
 
-    /// Whether `said` is what the node should say of it. While a request to hand over is in the
-    /// node, either word is right.
-    fn agrees(&self, range: u64, said: Option<ReplicaSummary>) -> bool {
+    /// Whether `said` is what the node should say of it at `at`. While a request to hand over is in
+    /// the node, either word is right. So it is for [`MAKES`] and for [`LEAVES`].
+    fn agrees(&self, range: u64, said: Option<ReplicaSummary>, at: Instant) -> bool {
+        let just = |since: Option<Instant>, within| {
+            since.is_some_and(|since| at.duration_since(since) <= within)
+        };
+        if self.held && said.is_none() {
+            return just(self.made, MAKES);
+        }
+        if self.gone() && said == Some(self.named(range)) {
+            return just(self.left, LEAVES);
+        }
         let word = self.word(range);
         let took = word.map(|word| ReplicaSummary {
             handing_over: true,
@@ -311,6 +333,7 @@ fn range_of(event: &TraceEvent) -> Option<u64> {
         | TraceEvent::RaftChangeAccepted { range, .. }
         | TraceEvent::RaftConfig { range, .. }
         | TraceEvent::RaftCommit { range, .. }
+        | TraceEvent::RaftSnapshot { range, .. }
         | TraceEvent::RaftTransfer { range, .. } => Some(*range),
         _ => None,
     }
@@ -486,7 +509,7 @@ impl Words {
         let mut wrong = Vec::new();
         for (range, words) in self.at(told.node, at) {
             let said = said.remove(&range);
-            if !words.iter().any(|(_, word)| word.agrees(range, said)) {
+            if !words.iter().any(|(_, word)| word.agrees(range, said, at)) {
                 let (_, last) = words.last().expect("not empty");
                 wrong.push(last.differs(range, said, at));
             }
