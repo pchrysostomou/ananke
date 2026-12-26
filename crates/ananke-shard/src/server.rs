@@ -2003,7 +2003,7 @@ impl<E: Environment> Host for ServerHost<E> {
             let refused = {
                 let held = lock(&self.descriptors);
                 held.get(&range)
-                    .filter(|own| !(own.contains(key) && own.state != RangeState::Subsumed))
+                    .filter(|own| !own.contains(key) || own.state.is_subsumed())
                     .map(|own| descriptors_for(&held, Some(own), key))
             };
             if let Some(descriptors) = refused {
@@ -2103,6 +2103,27 @@ impl<E: Environment> Host for ServerHost<E> {
                     request.seq,
                     MismatchAt::Receipt,
                     &descriptors,
+                );
+                None
+            }
+            // A merge's command (SHARD.md §6): nothing here applies one yet, so none is
+            // proposed, and its read is not registered, since nothing would ever answer it.
+            // The asker is refused at receipt, with the range as this replica has it.
+            // D-240
+            command if command.is_merge() => {
+                drop(state);
+                let own: Vec<RangeDescriptor> = lock(&self.descriptors)
+                    .get(&range)
+                    .cloned()
+                    .into_iter()
+                    .collect();
+                self.mismatch(
+                    range,
+                    from,
+                    request.client,
+                    request.seq,
+                    MismatchAt::Receipt,
+                    &own,
                 );
                 None
             }
@@ -2340,6 +2361,12 @@ impl<E: Environment> Host for ServerHost<E> {
                     // The install is decided here, where the hold is taken (D-047;
                     // D-098).
                     held: self.env.decision(),
+                });
+                // D-237: and it is traced here. The records at the hold's end are dated back to
+                // this step, and a crash inside the hold leaves neither of them.
+                self.env.trace(TraceEvent::RaftSnapshotHeld {
+                    server: self.id.0,
+                    range: range.get(),
                 });
                 CoreWork::Hold
             }
@@ -2709,7 +2736,7 @@ impl<E: Environment> Host for ServerHost<E> {
             drop(version);
             let encoded = user_key(&key);
             if let Some(own) = descriptor
-                && !(own.contains(&encoded) && own.state != RangeState::Subsumed)
+                && (!own.contains(&encoded) || own.state.is_subsumed())
             {
                 let descriptors = descriptors_for(&lock(&self.descriptors), Some(&own), &encoded);
                 let waiting = self
@@ -3246,7 +3273,7 @@ impl<E: Environment> ServerApplier<E> {
             end: left.end.clone(),
             generation: left.generation,
             voters: left.voters.iter().map(|voter| voter.0).collect(),
-            state: left.state,
+            state: left.state.clone(),
         });
         // The `snapshot` task's span of P follows P's descriptor, on every replica
         // that applies the split, voter or not: a take of P from here covers
@@ -3648,81 +3675,188 @@ impl<E: Environment> ServerApplier<E> {
 impl<E: Environment> Applier for ServerApplier<E> {
     fn run(&self, job: ApplyJob) -> Boxed<'_, ()> {
         Box::pin(async move {
-            let ApplyJob { range, work } = job;
-            let store = lock(&self.stores).get(&range).cloned();
-            let (store, entries) = match (store, work) {
-                (_, ApplyWork::Collect(order)) => {
-                    self.snaps.push(SnapJob::Collect(order));
-                    return;
-                }
-                (None, _) => return,
-                (Some(store), ApplyWork::Entries(entries)) => (store, entries),
-                // A take and a follower's compaction record run **here**, between two
-                // applies, which is what makes the record exact and what makes D-036's
-                // consequence hold: one range's take stalls every range's applies on
-                // the node, because there is one `apply` task and it takes one job at
-                // a time (Q14).
-                // PROPOSED(D-083): the take and the record are the `apply` task's.
-                (Some(store), ApplyWork::Take) => return self.take(range, &store, true).await,
-                (Some(store), ApplyWork::Record) => return self.take(range, &store, false).await,
+            let (kind, of) = match &job.work {
+                ApplyWork::Collect(_) => ("collect", job.range),
+                ApplyWork::Entries(_) => ("entries", job.range),
+                ApplyWork::Take => ("take", job.range),
+                ApplyWork::Record => ("record", job.range),
             };
-            for entry in entries {
-                // Held to the end of this pass, so an install of the range switches before
-                // the entry or after it, and the question below has one answer until the
-                // entry is applied (D-220). An entry that passed it and reached the store after
-                // an install had moved it was refused ("applying N after N") and failed the
-                // range (D-126 section 7, #225).
-                let Some(_inside) = self.hold(range, &store).await else {
-                    return;
+            let began = self.env.decision().when();
+            let work = async move {
+                let ApplyJob { range, work } = job;
+                let store = lock(&self.stores).get(&range).cloned();
+                let (store, entries) = match (store, work) {
+                    (_, ApplyWork::Collect(order)) => {
+                        self.snaps.push(SnapJob::Collect(order));
+                        return;
+                    }
+                    (None, _) => return,
+                    (Some(store), ApplyWork::Entries(entries)) => (store, entries),
+                    // A take and a follower's compaction record run **here**, between two
+                    // applies, which is what makes the record exact and what makes D-036's
+                    // consequence hold: one range's take stalls every range's applies on
+                    // the node, because there is one `apply` task and it takes one job at
+                    // a time (Q14).
+                    // PROPOSED(D-083): the take and the record are the `apply` task's.
+                    (Some(store), ApplyWork::Take) => return self.take(range, &store, true).await,
+                    (Some(store), ApplyWork::Record) => {
+                        return self.take(range, &store, false).await;
+                    }
                 };
-                // The store's own applied index wins when it is ahead: a live install
-                // moved it inside a manifest switch, without an apply (D-083).
-                let applied = lock(&self.applied)
-                    .get(&range)
-                    .map_or(0, |state| state.index)
-                    .max(store.applied());
-                if entry.index <= applied {
-                    continue;
-                }
-                if entry.index != applied + 1 {
-                    self.env.trace(TraceEvent::RaftServerFailed {
-                        server: self.id.0,
-                        reason: format!(
-                            "range {}: apply of {} after {applied}",
-                            range.get(),
-                            entry.index
+                for entry in entries {
+                    // Held to the end of this pass, so an install of the range switches before
+                    // the entry or after it, and the question below has one answer until the
+                    // entry is applied (D-220). An entry that passed it and reached the store after
+                    // an install had moved it was refused ("applying N after N") and failed the
+                    // range (D-126 section 7, #225).
+                    let Some(_inside) = self.hold(range, &store).await else {
+                        return;
+                    };
+                    // The store's own applied index wins when it is ahead: a live install
+                    // moved it inside a manifest switch, without an apply (D-083).
+                    let applied = lock(&self.applied)
+                        .get(&range)
+                        .map_or(0, |state| state.index)
+                        .max(store.applied());
+                    if entry.index <= applied {
+                        continue;
+                    }
+                    if entry.index != applied + 1 {
+                        self.env.trace(TraceEvent::RaftServerFailed {
+                            server: self.id.0,
+                            reason: format!(
+                                "range {}: apply of {} after {applied}",
+                                range.get(),
+                                entry.index
+                            ),
+                        });
+                        return;
+                    }
+                    // D-047: the apply is decided when the task takes the entry; it is
+                    // traced once its batch, with the applied index, is durable.
+                    let took = self.env.decision();
+                    let command = match &entry.payload {
+                        Payload::Command(bytes) => Command::decode(bytes.clone()).ok(),
+                        Payload::Noop | Payload::Config(_) => None,
+                    };
+                    // §3, at apply: a keyed command outside the span of the descriptor in
+                    // force before its index — the store's, which the last structural apply
+                    // below it wrote — or on a subsumed range, applies as nothing: the
+                    // batch advances the applied index and writes no user key, and every
+                    // replica refuses it alike (check 4 compares the effect). This is what
+                    // makes a split take effect for proposals in flight and a
+                    // `RangeMismatch` at apply definite. `ApplyIgnoresSpan` applies it
+                    // whatever its key (§10). Every replica holds its descriptor
+                    // (`initial_state`, a split's batch, an install); one without is
+                    // checked against nothing, and check 9 then sees what it applied.
+                    // D-097: the apply check.
+                    // D-105: `ApplyIgnoresSpan` read from the range layer's set.
+                    let refused: Option<RangeDescriptor> = match command
+                        .as_ref()
+                        .and_then(Command::key)
+                    {
+                        Some(key)
+                            if !self.range_variants.contains(RangeVariant::ApplyIgnoresSpan) =>
+                        {
+                            let held = match store
+                                .engine()
+                                .get(&KeyPrefix::group(range.get()).descriptor_key())
+                                .await
+                            {
+                                Ok(held) => held,
+                                Err(error) => {
+                                    self.env.trace(TraceEvent::RaftServerFailed {
+                                        server: self.id.0,
+                                        reason: error.to_string(),
+                                    });
+                                    return;
+                                }
+                            };
+                            let encoded = user_key(key);
+                            held.and_then(|bytes| RangeDescriptor::decode(bytes).ok())
+                                .filter(|own| !own.contains(&encoded) || own.state.is_subsumed())
+                        }
+                        _ => None,
+                    };
+                    let applied_command = if refused.is_some() {
+                        None
+                    } else {
+                        command.as_ref()
+                    };
+                    // The meta range's state machine (SHARD.md §1; D-098): a
+                    // `MetaUpdate` applied by an entry of range 1 merges its descriptors
+                    // into the records as a maximum by generation and writes the
+                    // difference with the entry's index; `MetaApplied` is traced with what
+                    // each descriptor won, and the effect is `took` when anything was and
+                    // `none` when the update changed nothing, as a resend does. An update
+                    // in any other range's log applies as nothing, refused: it is the meta
+                    // range's alone, and receipt refuses it before it is proposed.
+                    let mut meta_effect: Option<ApplyEffect> = None;
+                    let meta_update: Option<Vec<RangeDescriptor>> = match applied_command {
+                        Some(Command::MetaUpdate { descriptors }) => Some(
+                            descriptors
+                                .iter()
+                                .filter_map(|bytes| RangeDescriptor::decode(bytes.clone()).ok())
+                                .collect(),
                         ),
-                    });
-                    return;
-                }
-                // D-047: the apply is decided when the task takes the entry; it is
-                // traced once its batch, with the applied index, is durable.
-                let took = self.env.decision();
-                let command = match &entry.payload {
-                    Payload::Command(bytes) => Command::decode(bytes.clone()).ok(),
-                    Payload::Noop | Payload::Config(_) => None,
-                };
-                // §3, at apply: a keyed command outside the span of the descriptor in
-                // force before its index — the store's, which the last structural apply
-                // below it wrote — or on a subsumed range, applies as nothing: the
-                // batch advances the applied index and writes no user key, and every
-                // replica refuses it alike (check 4 compares the effect). This is what
-                // makes a split take effect for proposals in flight and a
-                // `RangeMismatch` at apply definite. `ApplyIgnoresSpan` applies it
-                // whatever its key (§10). Every replica holds its descriptor
-                // (`initial_state`, a split's batch, an install); one without is
-                // checked against nothing, and check 9 then sees what it applied.
-                // D-097: the apply check.
-                // D-105: `ApplyIgnoresSpan` read from the range layer's set.
-                let refused: Option<RangeDescriptor> = match command.as_ref().and_then(Command::key)
-                {
-                    Some(key) if !self.range_variants.contains(RangeVariant::ApplyIgnoresSpan) => {
-                        let held = match store
-                            .engine()
-                            .get(&KeyPrefix::group(range.get()).descriptor_key())
+                        _ => None,
+                    };
+                    // A refill of a node's block of range ids (SHARD.md §5, Q17;
+                    // D-099): applied by an entry of range 0, it grants the block at the
+                    // counter to the asking node's run, writes its lease record and the
+                    // counter with the entry's index, traces `RangeIdsLeased`, and answers
+                    // the asker the record. In any other range's log a refill applies as
+                    // nothing, refused: range 0 alone grants ids, and receipt refuses it
+                    // before it is proposed.
+                    let refill: Option<(u64, u64)> = match applied_command {
+                        Some(Command::Refill { node, run }) => Some((*node, *run)),
+                        _ => None,
+                    };
+                    // A split (SHARD.md §5; D-100): re-checked and applied by
+                    // `split`, which writes both halves and hands the right half's core to
+                    // the `raft` task; refused, it applies as nothing and the asker is
+                    // told why.
+                    let split: Option<(Bytes, u64)> = match applied_command {
+                        Some(Command::Split { key, right }) => Some((key.clone(), *right)),
+                        _ => None,
+                    };
+                    let registration = match applied_command {
+                        Some(Command::AddNode { node, address }) => {
+                            Some((ServerId(*node), address, false))
+                        }
+                        Some(Command::RemoveNode { node, address }) => {
+                            Some((ServerId(*node), address, true))
+                        }
+                        _ => None,
+                    };
+                    let config = match &entry.payload {
+                        Payload::Config(config) if !range.is_system() => Some(config),
+                        _ => None,
+                    };
+                    // The holds of a change of voters and of a registration as they stood before
+                    // the one above, under the variant that has not got it.
+                    let late = self
+                        .node_variants
+                        .contains(NodeVariant::JobsRunInsideTheSwitch);
+                    let _configuration_hold = if late && config.is_some() {
+                        let hold = self.switching.enter(&self.env, range).await;
+                        if store.applied() >= entry.index {
+                            continue;
+                        }
+                        Some(hold)
+                    } else {
+                        None
+                    };
+                    let mut descriptor_changed = false;
+                    let outcome = if let Some(config) = config {
+                        match self
+                            .apply_configuration(range, entry.index, config, &store)
                             .await
                         {
-                            Ok(held) => held,
+                            Ok(changed) => {
+                                descriptor_changed = changed;
+                                Outcome::Done
+                            }
                             Err(error) => {
                                 self.env.trace(TraceEvent::RaftServerFailed {
                                     server: self.id.0,
@@ -3730,346 +3864,275 @@ impl<E: Environment> Applier for ServerApplier<E> {
                                 });
                                 return;
                             }
+                        }
+                    } else if let Some((node, address, draining)) = registration {
+                        // The record is read from the state before this entry. A root
+                        // snapshot switch and this read/write must see one another in order.
+                        let _hold = if late {
+                            Some(self.switching.enter(&self.env, range).await)
+                        } else {
+                            None
                         };
-                        let encoded = user_key(key);
-                        held.and_then(|bytes| RangeDescriptor::decode(bytes).ok())
-                            .filter(|own| {
-                                !(own.contains(&encoded) && own.state != RangeState::Subsumed)
-                            })
-                    }
-                    _ => None,
-                };
-                let applied_command = if refused.is_some() {
-                    None
-                } else {
-                    command.as_ref()
-                };
-                // The meta range's state machine (SHARD.md §1; D-098): a
-                // `MetaUpdate` applied by an entry of range 1 merges its descriptors
-                // into the records as a maximum by generation and writes the
-                // difference with the entry's index; `MetaApplied` is traced with what
-                // each descriptor won, and the effect is `took` when anything was and
-                // `none` when the update changed nothing, as a resend does. An update
-                // in any other range's log applies as nothing, refused: it is the meta
-                // range's alone, and receipt refuses it before it is proposed.
-                let mut meta_effect: Option<ApplyEffect> = None;
-                let meta_update: Option<Vec<RangeDescriptor>> = match applied_command {
-                    Some(Command::MetaUpdate { descriptors }) => Some(
-                        descriptors
-                            .iter()
-                            .filter_map(|bytes| RangeDescriptor::decode(bytes.clone()).ok())
-                            .collect(),
-                    ),
-                    _ => None,
-                };
-                // A refill of a node's block of range ids (SHARD.md §5, Q17;
-                // D-099): applied by an entry of range 0, it grants the block at the
-                // counter to the asking node's run, writes its lease record and the
-                // counter with the entry's index, traces `RangeIdsLeased`, and answers
-                // the asker the record. In any other range's log a refill applies as
-                // nothing, refused: range 0 alone grants ids, and receipt refuses it
-                // before it is proposed.
-                let refill: Option<(u64, u64)> = match applied_command {
-                    Some(Command::Refill { node, run }) => Some((*node, *run)),
-                    _ => None,
-                };
-                // A split (SHARD.md §5; D-100): re-checked and applied by
-                // `split`, which writes both halves and hands the right half's core to
-                // the `raft` task; refused, it applies as nothing and the asker is
-                // told why.
-                let split: Option<(Bytes, u64)> = match applied_command {
-                    Some(Command::Split { key, right }) => Some((key.clone(), *right)),
-                    _ => None,
-                };
-                let registration = match applied_command {
-                    Some(Command::AddNode { node, address }) => {
-                        Some((ServerId(*node), address, false))
-                    }
-                    Some(Command::RemoveNode { node, address }) => {
-                        Some((ServerId(*node), address, true))
-                    }
-                    _ => None,
-                };
-                let config = match &entry.payload {
-                    Payload::Config(config) if !range.is_system() => Some(config),
-                    _ => None,
-                };
-                // The holds of a change of voters and of a registration as they stood before
-                // the one above, under the variant that has not got it.
-                let late = self
-                    .node_variants
-                    .contains(NodeVariant::JobsRunInsideTheSwitch);
-                let _configuration_hold = if late && config.is_some() {
-                    let hold = self.switching.enter(&self.env, range).await;
-                    if store.applied() >= entry.index {
-                        continue;
-                    }
-                    Some(hold)
-                } else {
-                    None
-                };
-                let mut descriptor_changed = false;
-                let outcome = if let Some(config) = config {
-                    match self
-                        .apply_configuration(range, entry.index, config, &store)
-                        .await
-                    {
-                        Ok(changed) => {
-                            descriptor_changed = changed;
-                            Outcome::Done
+                        if store.applied() >= entry.index {
+                            continue;
                         }
-                        Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
-                        }
-                    }
-                } else if let Some((node, address, draining)) = registration {
-                    // The record is read from the state before this entry. A root
-                    // snapshot switch and this read/write must see one another in order.
-                    let _hold = if late {
-                        Some(self.switching.enter(&self.env, range).await)
-                    } else {
-                        None
-                    };
-                    if store.applied() >= entry.index {
-                        continue;
-                    }
-                    let result = if range == ROOT_RANGE {
-                        crate::registry::apply(&store, entry.index, node, address, draining).await
-                    } else {
-                        store
-                            .apply(entry.index, WriteBatch::new())
-                            .await
-                            .map(|()| (ApplyEffect::Refused, None))
-                    };
-                    match result {
-                        Ok((effect, value)) => {
-                            meta_effect = Some(effect);
-                            if effect == ApplyEffect::Took {
-                                let event = if draining {
-                                    TraceEvent::NodeRemoved { node: node.0 }
-                                } else {
-                                    TraceEvent::NodeAdded { node: node.0 }
-                                };
-                                self.env.trace(event);
-                            }
-                            Outcome::Value(value)
-                        }
-                        Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
-                        }
-                    }
-                } else if let Some((key, right)) = split {
-                    match self.split(range, entry.index, &key, right, &store).await {
-                        Ok(Some((effect, outcome))) => {
-                            meta_effect = Some(effect);
-                            outcome
-                        }
-                        // The entry is P's own install's, which moved the store past it
-                        // while a non-voter's removal waited for the engine, or while the
-                        // apply waited out P's switch: skipped, as one the store is past at
-                        // the head of the loop (PROPOSED D-107, D-133). Under the two variants
-                        // that do not hold P from there (D-220).
-                        Ok(None) => continue,
-                        Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
-                        }
-                    }
-                } else if let Some((node, run)) = refill {
-                    let result = if range == ROOT_RANGE {
-                        match ids::grant(store.engine(), ServerId(node), run, self.id_block).await {
-                            Ok((batch, record)) => {
-                                store.apply(entry.index, batch).await.map(|()| {
-                                    self.env.trace(TraceEvent::RangeIdsLeased {
-                                        node,
-                                        run,
-                                        first: record.first,
-                                        last: record.last,
-                                        index: entry.index,
-                                    });
-                                    (ApplyEffect::Took, Outcome::Value(Some(record.encode())))
-                                })
-                            }
-                            Err(error) => Err(error),
-                        }
-                    } else {
-                        apply_command(&store, entry.index, None)
-                            .await
-                            .map(|_| (ApplyEffect::Refused, Outcome::Done))
-                    };
-                    match result {
-                        Ok((effect, outcome)) => {
-                            meta_effect = Some(effect);
-                            outcome
-                        }
-                        Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
-                        }
-                    }
-                } else if let Some(descriptors) = &meta_update {
-                    let result = if range == META_RANGE {
-                        // D-105: `MetaOverwritesByArrival` read from the
-                        // range layer's set.
-                        let as_arrived = self
-                            .range_variants
-                            .contains(RangeVariant::MetaOverwritesByArrival);
-                        match meta::apply_update(store.engine(), descriptors, as_arrived).await {
-                            Ok((batch, applied)) => {
-                                let took_effect = applied.iter().any(|d| !d.won.is_empty());
-                                store.apply(entry.index, batch).await.map(|()| {
-                                    self.env.trace(TraceEvent::MetaApplied {
-                                        index: entry.index,
-                                        descriptors: applied,
-                                    });
-                                    if took_effect {
-                                        ApplyEffect::Took
+                        let result = if range == ROOT_RANGE {
+                            crate::registry::apply(&store, entry.index, node, address, draining)
+                                .await
+                        } else {
+                            store
+                                .apply(entry.index, WriteBatch::new())
+                                .await
+                                .map(|()| (ApplyEffect::Refused, None))
+                        };
+                        match result {
+                            Ok((effect, value)) => {
+                                meta_effect = Some(effect);
+                                if effect == ApplyEffect::Took {
+                                    let event = if draining {
+                                        TraceEvent::NodeRemoved { node: node.0 }
                                     } else {
-                                        ApplyEffect::None
-                                    }
-                                })
+                                        TraceEvent::NodeAdded { node: node.0 }
+                                    };
+                                    self.env.trace(event);
+                                }
+                                Outcome::Value(value)
                             }
-                            Err(error) => Err(error),
+                            Err(error) => {
+                                self.env.trace(TraceEvent::RaftServerFailed {
+                                    server: self.id.0,
+                                    reason: error.to_string(),
+                                });
+                                return;
+                            }
+                        }
+                    } else if let Some((key, right)) = split {
+                        match self.split(range, entry.index, &key, right, &store).await {
+                            Ok(Some((effect, outcome))) => {
+                                meta_effect = Some(effect);
+                                outcome
+                            }
+                            // The entry is P's own install's, which moved the store past it
+                            // while a non-voter's removal waited for the engine, or while the
+                            // apply waited out P's switch: skipped, as one the store is past at
+                            // the head of the loop (PROPOSED D-107, D-133). Under the two variants
+                            // that do not hold P from there (D-220).
+                            Ok(None) => continue,
+                            Err(error) => {
+                                self.env.trace(TraceEvent::RaftServerFailed {
+                                    server: self.id.0,
+                                    reason: error.to_string(),
+                                });
+                                return;
+                            }
+                        }
+                    } else if let Some((node, run)) = refill {
+                        let result = if range == ROOT_RANGE {
+                            match ids::grant(store.engine(), ServerId(node), run, self.id_block)
+                                .await
+                            {
+                                Ok((batch, record)) => {
+                                    store.apply(entry.index, batch).await.map(|()| {
+                                        self.env.trace(TraceEvent::RangeIdsLeased {
+                                            node,
+                                            run,
+                                            first: record.first,
+                                            last: record.last,
+                                            index: entry.index,
+                                        });
+                                        (ApplyEffect::Took, Outcome::Value(Some(record.encode())))
+                                    })
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            apply_command(&store, entry.index, None)
+                                .await
+                                .map(|_| (ApplyEffect::Refused, Outcome::Done))
+                        };
+                        match result {
+                            Ok((effect, outcome)) => {
+                                meta_effect = Some(effect);
+                                outcome
+                            }
+                            Err(error) => {
+                                self.env.trace(TraceEvent::RaftServerFailed {
+                                    server: self.id.0,
+                                    reason: error.to_string(),
+                                });
+                                return;
+                            }
+                        }
+                    } else if let Some(descriptors) = &meta_update {
+                        let result = if range == META_RANGE {
+                            // D-105: `MetaOverwritesByArrival` read from the
+                            // range layer's set.
+                            let as_arrived = self
+                                .range_variants
+                                .contains(RangeVariant::MetaOverwritesByArrival);
+                            match meta::apply_update(store.engine(), descriptors, as_arrived).await
+                            {
+                                Ok((batch, applied)) => {
+                                    let took_effect = applied.iter().any(|d| !d.won.is_empty());
+                                    store.apply(entry.index, batch).await.map(|()| {
+                                        self.env.trace(TraceEvent::MetaApplied {
+                                            index: entry.index,
+                                            descriptors: applied,
+                                        });
+                                        if took_effect {
+                                            ApplyEffect::Took
+                                        } else {
+                                            ApplyEffect::None
+                                        }
+                                    })
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            apply_command(&store, entry.index, None)
+                                .await
+                                .map(|_| ApplyEffect::Refused)
+                        };
+                        match result {
+                            Ok(effect) => {
+                                meta_effect = Some(effect);
+                                Outcome::Done
+                            }
+                            Err(error) => {
+                                self.env.trace(TraceEvent::RaftServerFailed {
+                                    server: self.id.0,
+                                    reason: error.to_string(),
+                                });
+                                return;
+                            }
                         }
                     } else {
-                        apply_command(&store, entry.index, None)
-                            .await
-                            .map(|_| ApplyEffect::Refused)
+                        match apply_command(&store, entry.index, applied_command).await {
+                            Ok(outcome) => outcome,
+                            Err(error) => {
+                                self.env.trace(TraceEvent::RaftServerFailed {
+                                    server: self.id.0,
+                                    reason: error.to_string(),
+                                });
+                                return;
+                            }
+                        }
                     };
-                    match result {
-                        Ok(effect) => {
-                            meta_effect = Some(effect);
-                            Outcome::Done
-                        }
-                        Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
-                        }
-                    }
-                } else {
-                    match apply_command(&store, entry.index, applied_command).await {
-                        Ok(outcome) => outcome,
-                        Err(error) => {
-                            self.env.trace(TraceEvent::RaftServerFailed {
-                                server: self.id.0,
-                                reason: error.to_string(),
-                            });
-                            return;
+                    {
+                        let mut applied = lock(&self.applied);
+                        let state = applied.entry(range).or_insert_with(|| Applied {
+                            index: 0,
+                            term: 0,
+                            config: Configuration::of(&[]),
+                        });
+                        state.index = entry.index;
+                        state.term = entry.term;
+                        if let Payload::Config(config) = &entry.payload {
+                            state.config = config.clone();
                         }
                     }
-                };
-                {
-                    let mut applied = lock(&self.applied);
-                    let state = applied.entry(range).or_insert_with(|| Applied {
-                        index: 0,
-                        term: 0,
-                        config: Configuration::of(&[]),
-                    });
-                    state.index = entry.index;
-                    state.term = entry.term;
-                    if let Payload::Config(config) = &entry.payload {
-                        state.config = config.clone();
-                    }
-                }
-                // PROPOSED(D-069): `key` and `effect` (SHARD.md §8).
-                // D-097: `out_of_span` for a keyed command the apply check
-                // refused.
-                let (key, effect) = match command.as_ref().and_then(Command::key) {
-                    Some(key) if refused.is_some() => (Some(key.clone()), ApplyEffect::OutOfSpan),
-                    Some(key) => (Some(key.clone()), ApplyEffect::Applied),
-                    None => (None, meta_effect.unwrap_or(ApplyEffect::None)),
-                };
-                self.env.trace_decided(
-                    took,
-                    TraceEvent::RaftApply {
-                        server: self.id.0,
-                        range: range.get(),
-                        index: entry.index,
-                        entry_term: entry.term,
-                        hash: entry.payload.hash(),
-                        key: key.clone(),
-                        effect,
-                    },
-                );
-                let waiting = lock(&self.replicas)
-                    .get(&range)
-                    .cloned()
-                    .and_then(|replica| lock(&replica).pending.remove(&entry.index));
-                if let Some(waiting) = waiting
-                    && waiting.term == entry.term
-                {
-                    // A write refused at apply is answered `RangeMismatch`, with the
-                    // refusing replica's descriptor and every other this node holds
-                    // that serves the key; the leader keeps its record of the request
-                    // (`Replica::proposed`), so a late copy of it is still deduplicated
-                    // (SHARD.md §3, Q10; D-026).
-                    // D-097
-                    let reply = match (&refused, key.as_ref()) {
-                        (Some(own), Some(key)) => {
-                            let descriptors = descriptors_for(
-                                &lock(&self.descriptors),
-                                Some(own),
-                                &user_key(key),
-                            );
-                            self.env.trace(TraceEvent::RangeMismatchSent {
-                                range: range.get(),
+                    // PROPOSED(D-069): `key` and `effect` (SHARD.md §8).
+                    // D-097: `out_of_span` for a keyed command the apply check
+                    // refused.
+                    let (key, effect) = match command.as_ref().and_then(Command::key) {
+                        Some(key) if refused.is_some() => {
+                            (Some(key.clone()), ApplyEffect::OutOfSpan)
+                        }
+                        Some(key) => (Some(key.clone()), ApplyEffect::Applied),
+                        None => (None, meta_effect.unwrap_or(ApplyEffect::None)),
+                    };
+                    self.env.trace_decided(
+                        took,
+                        TraceEvent::RaftApply {
+                            server: self.id.0,
+                            range: range.get(),
+                            index: entry.index,
+                            entry_term: entry.term,
+                            hash: entry.payload.hash(),
+                            key: key.clone(),
+                            effect,
+                        },
+                    );
+                    let waiting = lock(&self.replicas)
+                        .get(&range)
+                        .cloned()
+                        .and_then(|replica| lock(&replica).pending.remove(&entry.index));
+                    if let Some(waiting) = waiting
+                        && waiting.term == entry.term
+                    {
+                        // A write refused at apply is answered `RangeMismatch`, with the
+                        // refusing replica's descriptor and every other this node holds
+                        // that serves the key; the leader keeps its record of the request
+                        // (`Replica::proposed`), so a late copy of it is still deduplicated
+                        // (SHARD.md §3, Q10; D-026).
+                        // D-097
+                        let reply = match (&refused, key.as_ref()) {
+                            (Some(own), Some(key)) => {
+                                let descriptors = descriptors_for(
+                                    &lock(&self.descriptors),
+                                    Some(own),
+                                    &user_key(key),
+                                );
+                                self.env.trace(TraceEvent::RangeMismatchSent {
+                                    range: range.get(),
+                                    client: waiting.client,
+                                    seq: waiting.seq,
+                                    at: MismatchAt::Apply,
+                                    descriptors: descriptors
+                                        .iter()
+                                        .map(|descriptor| {
+                                            (descriptor.range.get(), descriptor.generation)
+                                        })
+                                        .collect(),
+                                });
+                                Reply::RangeMismatch {
+                                    descriptors: descriptors
+                                        .iter()
+                                        .map(RangeDescriptor::encode)
+                                        .collect(),
+                                }
+                            }
+                            _ => Reply::Outcome(outcome),
+                        };
+                        let response = RangedResponse {
+                            range,
+                            response: Response {
                                 client: waiting.client,
                                 seq: waiting.seq,
-                                at: MismatchAt::Apply,
-                                descriptors: descriptors
-                                    .iter()
-                                    .map(|descriptor| {
-                                        (descriptor.range.get(), descriptor.generation)
-                                    })
-                                    .collect(),
-                            });
-                            Reply::RangeMismatch {
-                                descriptors: descriptors
-                                    .iter()
-                                    .map(RangeDescriptor::encode)
-                                    .collect(),
-                            }
+                                reply,
+                            },
+                        };
+                        let _ = self.sock.send(waiting.from, response.encode()).await;
+                    }
+                    self.local.push(if descriptor_changed {
+                        Local::ConfigurationApplied {
+                            range,
+                            index: entry.index,
                         }
-                        _ => Reply::Outcome(outcome),
-                    };
-                    let response = RangedResponse {
-                        range,
-                        response: Response {
-                            client: waiting.client,
-                            seq: waiting.seq,
-                            reply,
-                        },
-                    };
-                    let _ = self.sock.send(waiting.from, response.encode()).await;
+                    } else {
+                        Local::Applied {
+                            range,
+                            index: entry.index,
+                        }
+                    });
                 }
-                self.local.push(if descriptor_changed {
-                    Local::ConfigurationApplied {
-                        range,
-                        index: entry.index,
-                    }
-                } else {
-                    Local::Applied {
-                        range,
-                        index: entry.index,
-                    }
-                });
+            };
+            work.await;
+            let ended = self.env.decision().when();
+            let took = ended.duration_since(began).as_micros();
+            if kind == "collect" || took >= 5_000 {
+                ananke_env::Decision::say(format!(
+                    "APPLY\t{:?}\t{}\t{}\t{kind}\t-\t{}\t{}\t{took}",
+                    std::thread::current().id(),
+                    self.id.0,
+                    of.get(),
+                    began
+                        .duration_since(ananke_env::Instant::default())
+                        .as_nanos(),
+                    ended
+                        .duration_since(ananke_env::Instant::default())
+                        .as_nanos(),
+                ));
             }
         })
     }
@@ -4088,9 +4151,7 @@ fn descriptors_for(
     out.extend(
         held.values()
             .filter(|descriptor| Some(descriptor.range) != own.map(|own| own.range))
-            .filter(|descriptor| {
-                descriptor.contains(key) && descriptor.state != RangeState::Subsumed
-            })
+            .filter(|descriptor| descriptor.contains(key) && !descriptor.state.is_subsumed())
             .cloned(),
     );
     out
@@ -6050,7 +6111,7 @@ fn state_descriptor<E: Environment>(env: &E, descriptor: &RangeDescriptor, appli
         end: descriptor.end.clone(),
         generation: descriptor.generation,
         voters: descriptor.voters.iter().map(|voter| voter.0).collect(),
-        state: descriptor.state,
+        state: descriptor.state.clone(),
     });
 }
 
@@ -10334,6 +10395,183 @@ mod tests {
                 ([true, false, false, false, false], None),
                 "{command:?}: under the variant every copy is dropped"
             );
+        }
+    }
+
+    /// A host that holds one replica, of a live range `[k0, kz)`, and the core that leads it.
+    // D-240
+    fn led_host() -> (
+        ananke_env::sim::Sim,
+        ServerHost<ananke_env::sim::SimEnv>,
+        Raft,
+        RangeDescriptor,
+    ) {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let host = Arc::new(Mutex::new(None));
+        env.clone().spawn("host", {
+            let (env, host) = (env.clone(), host.clone());
+            async move {
+                let built = install_host(&env, 0, NodeVariants::correct()).await;
+                *lock(&host) = Some(built);
+            }
+        });
+        sim.run_for(Duration::from_millis(10));
+        let host = lock(&host).take().expect("the host is built");
+        let own = RangeDescriptor {
+            range: RangeId(2),
+            start: user_key(b"k0"),
+            end: user_key(b"kz"),
+            generation: FIRST_GENERATION,
+            voters: vec![ServerId(1)],
+            state: RangeState::Live,
+        };
+        lock(&host.replicas).insert(own.range, Arc::new(Mutex::new(Replica::new())));
+        lock(&host.descriptors).insert(own.range, own.clone());
+        let mut core = Raft::new(
+            ServerId(1),
+            Configuration::of(&[ServerId(1)]),
+            RaftConfig {
+                range: own.range.get(),
+                ..RaftConfig::default()
+            },
+            7,
+        );
+        core.step(Input::Campaign);
+        assert_eq!(core.role(), Role::Leader, "a voter of one elects itself");
+        core.step(Input::Applied(core.commit()));
+        (sim, host, core, own)
+    }
+
+    /// Asks the host for `command` on its range, and gives back whether the core got anything,
+    /// and the reply that was made at receipt, if one was.
+    // D-240
+    fn asked_of(
+        host: &ServerHost<ananke_env::sim::SimEnv>,
+        core: &Raft,
+        range: RangeId,
+        seq: u64,
+        command: Command,
+    ) -> (bool, Option<Reply>) {
+        let asked = Local::Request {
+            range,
+            from: client_addr(),
+            request: Request {
+                client: 1,
+                seq,
+                command,
+            },
+        };
+        let handed = host.local_input(asked, core).is_some();
+        let reply = host.answers.remove_first(|_| true).map(|(to, bytes)| {
+            assert_eq!(to, client_addr());
+            let answer = RangedResponse::decode(bytes).expect("the answer decodes");
+            assert_eq!(
+                (answer.range, answer.response.client, answer.response.seq),
+                (range, 1, seq)
+            );
+            answer.response.reply
+        });
+        assert!(host.answers.is_empty(), "a request is answered once");
+        (handed, reply)
+    }
+
+    /// A frozen range refuses a key of its own at receipt, and its descriptor is offered to
+    /// nobody whom another range refuses. A merging one goes on serving, and is offered.
+    // D-240
+    #[test]
+    fn a_frozen_range_refuses_its_keys_at_receipt_and_a_merging_one_serves_them() {
+        let (_sim, host, core, live) = led_host();
+        let merging = RangeState::Merging {
+            right: 3,
+            right_generation: FIRST_GENERATION,
+            begun: 4,
+        };
+        let frozen = RangeState::Subsumed {
+            into: 1,
+            into_start: user_key(b"a"),
+            begun: 4,
+            index: 5,
+        };
+        let key = Bytes::from_static(b"k3");
+        for (seq, (state, serves)) in
+            (0..).zip([(RangeState::Live, true), (merging, true), (frozen, false)])
+        {
+            let own = RangeDescriptor {
+                state,
+                ..live.clone()
+            };
+            lock(&host.descriptors).insert(own.range, own.clone());
+            let put = Command::Put {
+                key: key.clone(),
+                value: Bytes::from_static(b"v"),
+            };
+            let refused = Reply::RangeMismatch {
+                descriptors: vec![own.encode()],
+            };
+            assert_eq!(
+                asked_of(&host, &core, own.range, seq, put),
+                (serves, (!serves).then_some(refused)),
+                "{own:?}"
+            );
+            let offered = descriptors_for(&lock(&host.descriptors), None, &user_key(&key));
+            assert_eq!(offered, if serves { vec![own] } else { Vec::new() });
+        }
+    }
+
+    /// Nothing applies a merge's command yet, so a leader proposes none and keeps no read that
+    /// asks after one. The asker is told at receipt that the command did not take effect, with
+    /// the range as the replica has it. Without the refusal the leader would append the entry,
+    /// apply it as nothing and answer that it was done.
+    // D-240
+    #[test]
+    fn a_leader_refuses_every_command_of_a_merge_at_receipt() {
+        let (_sim, host, core, own) = led_host();
+        let commands = [
+            Command::MergeBegin {
+                right: 3,
+                right_generation: FIRST_GENERATION,
+                boundary: own.end.clone(),
+                voters: vec![1],
+            },
+            Command::Subsume {
+                into: 1,
+                into_start: user_key(b"a"),
+                begun: 4,
+                right_generation: FIRST_GENERATION,
+                voters: vec![1],
+            },
+            Command::Merge {
+                right: own.encode(),
+                begun: 4,
+                right_index: 5,
+            },
+            Command::MergeAbort { right: 3, begun: 4 },
+            Command::Unfreeze {
+                from: 1,
+                begun: 4,
+                index: 5,
+            },
+            Command::RequestMerge { right: 3 },
+            Command::MergeStatus { left: 1, begun: 4 },
+        ];
+        for (seq, command) in (0..).zip(commands) {
+            let what = format!("{command:?}");
+            let refused = Reply::RangeMismatch {
+                descriptors: vec![own.encode()],
+            };
+            assert_eq!(
+                asked_of(&host, &core, own.range, seq, command),
+                (false, Some(refused)),
+                "{what}"
+            );
+            let replica = host.replica(own.range).expect("the replica");
+            let state = lock(&replica);
+            assert!(state.in_flight.is_none(), "{what} is in flight");
+            assert!(state.reads.is_empty(), "{what} is a read that waits");
         }
     }
 

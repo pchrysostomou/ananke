@@ -54,6 +54,7 @@ use ananke_raft::core::{Variant, Variants};
 use ananke_shard::invariants::{self, Judged};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::far_behind::{self, Order};
+use ananke_sim::raft;
 use ananke_sim::reseed::{self, Report};
 use ananke_sim::reseed_cut_short::{self, Crash};
 use ananke_sim::{seeds, sweep, tally, verdict};
@@ -135,10 +136,14 @@ fn the_reseed_shape_holds_on_every_seed() {
     tier("the correct system", run);
     // D-216: how often the checks that can have nothing to judge had something.
     let judged = std::sync::Mutex::new(Judged::default());
+    // D-237: how long the nodes hold a core for an install.
+    let install_holds = std::sync::Mutex::new(Vec::new());
     let results = sweep(run, |seed| {
         let report = correct(seed);
         let had = invariants::judged(&report.records);
         *tally(&judged) += had;
+        let of_the_run = raft::install_holds(&report.records);
+        tally(&install_holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
         let held: usize = report.read().waited_for_a_slot.values().sum();
         (report.check(), held)
     });
@@ -156,6 +161,8 @@ fn the_reseed_shape_holds_on_every_seed() {
     #[allow(clippy::cast_precision_loss)]
     let rate = exercised as f64 * 100.0 / run as f64;
     println!("reseed shape: {}", judged.into_inner().unwrap());
+    let install_holds = install_holds.into_inner().unwrap();
+    println!("{}", raft::holds_of_a_sweep("reseed shape", &install_holds));
     println!(
         "reseed shape: the cap of {} held a stream back on {exercised} of {run} seeds          ({rate:.1} %); held-back chunks median {}, most {}",
         reseed::RECEIVE_CAP,
