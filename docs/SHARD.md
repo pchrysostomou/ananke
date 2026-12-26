@@ -775,6 +775,7 @@ apply is (RAFT.md §3); a crash after it restarts both replicas from their keys.
 | proposals remembered (node.rs:952-957, 2031) | P's; entries above `s` for right-half keys apply as nothing (§3) | none |
 | pending reads | right-half keys refused at serving | none |
 | store incarnation (D-042), quarantine (D-035) | P's replica's | an incarnation drawn fresh; no quarantine, P's replica's not being copied (Q26), except that a replica of R made on a quarantined replica of P takes its quarantine (D-130) |
+| abort records of merges (§6) | those whose L starts below `key` | those whose L starts at `key` or above, in the split's batch (D-243) |
 | meta record | P's until the leader's update | none until then; P's record still names R's span at generation g, so meta has no gap (§1) |
 
 The quarantine is not copied (Q26), except where P's replica is quarantined (D-130). A
@@ -1038,7 +1039,9 @@ R's leader how R stands, by the read `MergeStatus { left: L, begun: h }`. It goe
 that answer and not by the answer to its `Subsume`, since a copy of `Subsume` applies as
 nothing where the first took effect. R's leader looks first at whether R is frozen for
 this attempt and whether its core has a change in flight. After that it reads R's
-descriptor as it stands, by a linearizable read, and answers with all three.
+descriptor as it stands, by a linearizable read, and answers with all three. It takes
+all three looks in one term of its office. One that lost its office in between begins
+again.
 
 A configuration entry takes effect when it is appended, not applied (RAFT.md §1), and a
 change's catch-up lives in the leader's core, where no apply can see it (D-032). So a
@@ -1150,9 +1153,11 @@ returns to `Live`, the batch writes an abort record under L's tenant-0 keys, and
 node traces `RangeMergeAborted`. The record names the attempt by L's id and `h`. It
 needs both: `h` is an index of L's log, and an heir of L has attempts of its own in a
 log of its own. The record is kept while L lives. It follows L's start key when L is
-merged into another range, and when the range that holds it splits. How it does is
-settled with the merge's model (D-208). Otherwise the attempt has already ended and it
-applies as nothing. The same holds for a `Merge` whose shared checks fail.
+merged into another range, and when the range that holds it splits. So it holds that key.
+The batch of a merge writes the records of the range that ends under the keys of the one
+that takes it in, and the batch of a split writes each record into the half that holds
+its key (D-243). If L is not `Merging` with `begun: h`, the attempt has already ended and
+`MergeAbort` applies as nothing. The same holds for a `Merge` whose shared checks fail.
 
 **When a coordinator may propose.** It proposes `Merge` or `MergeAbort` only once it has
 applied an entry of its own term, as a leader accepts a `Change` (D-158). And one that has
@@ -1256,6 +1261,24 @@ DECISIONS.md:1099-1104). The rebalancer's state is volatile; a new one starts by
 reading descriptors, and treats a move it did not start as in flight until it is done
 or until the move bound passes, when it traces the move abandoned (Q29).
 
+**A round (D-NNN).** A node runs the rebalancer's task only if it is configured with it. The
+host tells the task at every tick whether the node's replica of range 0 leads, and in which
+term. The task looks at that before each thing that it sends, so a node that was deposed
+asks for nothing more from the tick on in which it learns of it. Every 500 ms, a setting, the
+task reads the register of nodes and the ranges from its own replicas of ranges 0 and 1. It
+asks every registered node what the node holds (Q31), and waits for the answers, but no longer
+than the minimum election timeout. A node that has not answered by then is silent for this
+round: no leader is handed to it, and none is taken from it. Then the task asks for the one
+leader transfer that the policy below names. It begins no moves yet. The first round comes
+some time after the node's start, 500 ms if nothing else is set, so that the task does not
+move leaders that a starting cluster is still electing.
+
+Nothing tells a leader, or the rebalancer, that a leader transfer came to nothing (D-246). So
+the task counts one as under way for two minimum election timeouts after it asked, or after it
+first saw the leader's word of it. It then leaves the range alone for five rounds, so that a
+transfer that never works does not take the place of the others, and after that the leader's
+word of that term counts for nothing.
+
 **What it optimises (SPEC §4: "range count and leader count").** For each node in range
 0's node records (Q8), the replicas it holds and the ranges it leads. The goal is SPEC's
 "within 10%": each node's replica count and leader count, separately, within 10 % of
@@ -1290,16 +1313,17 @@ touches no range that is 0 or 1 (Q9), is not `Live`, has something in flight, or
 known leader. Ranges 0 and 1 count towards their nodes' loads.
 
 The rebalancer touches no range that is merging or frozen: it moves no replica of it and
-asks for no transfer of its leadership. It goes on with the other ranges meanwhile. How it
-learns of such a range is open, since meta never gets that state and a node answers with
-counts (Q31, D-208). Before `MergeBegin` it may still move a replica of either range. The
+asks for no transfer of its leadership. It goes on with the other ranges meanwhile. Meta
+never gets that state. The node that leads the range says it: a node answers for each of its
+replicas whether the descriptor that it has applied is live (Q31, D-246). Before `MergeBegin` it may still move a replica of either range. The
 merge is then refused and the operator asks again, which costs an attempt and never safety
 (D-208).
 
 At most four moves are in flight across the cluster and one per range (Q30). The
-rebalancer learns replica sets from meta, which lags by one update, and each node's
-replica, leader and quarantined counts by asking the node, answered from its memory, not
-from a Raft write; a move's completion it reads from the moved range's leader (Q31).
+rebalancer learns the voters of each range from meta, which lags by one update. It asks
+each node which replicas the node holds, which of them lead, which are quarantined, and
+where a change of voters or a hand-over is under way. The node answers from its memory, not
+from a Raft write (D-246). A move's completion it reads from the moved range's leader (Q31).
 
 **A move, made safe by joint consensus (SPEC §4: "Uses joint consensus per move").**
 Moving range X's replica from node `s` to node `d` is one change: the rebalancer sends
@@ -1379,15 +1403,22 @@ where a single failure stops it; that is §10's `RemoveBeforeCaughtUp`. The step
 6. The rebalancer learns completion by reading X's descriptor from X's leader. `Change`
    is answered `Done` on accept and its completion shows only as configuration entries
    (node.rs:848-856, 902-915; D-029). A leadership change before the joint entry
-   abandons the change (D-032); a rebalancer that still finds the old voters at the old
+   abandons the change (D-032), and so does the leader itself once the new server has
+   answered nothing for ten maximum election timeouts (D-245); a rebalancer that still finds the old voters at the old
    generation after a bound traces the move `abandoned` and may begin it again. `abandoned`
    says only that the operator stopped waiting. The change can still be under way in a leader
-   that goes on leading, and can complete later (#317). To begin again is an ordinary begin.
+   that goes on leading, and can complete later, for as long as the new server answers. Until
+   it has completed or is given up, the leader refuses every other change of X's voters and
+   every split of X. To begin again is an ordinary begin. A replica that the new server was
+   given is refused its question until then, and collected by step 5 after it. An operator that hears no
+   leader of X within its patience reads X's descriptor again from meta and asks the voters that it
+   names too: an earlier move that it gave up may have completed, and the leader may be on a node
+   that it does not know (D-245).
    `d` may hold a replica of X from the first attempt. Then the move is refused until `d` has
    deleted it by step 5, and the operator is told that waiting helps. If X's leader has
    another descriptor by then, the operator is told to read it again (D-234). And a
-   request for the voters already under way or in force is answered `Done` and proposes
-   nothing (DECISIONS.md:1099-1104).
+   request for the voters of the change under way or, with none under way, the voters in force
+   is answered `Done` and proposes nothing (D-029).
 
 The rebalancer traces each decision as `RebalanceMove { range, from, to, phase }`, with
 phases `begun`, `done` and `abandoned` (§8).
@@ -1476,6 +1507,8 @@ New events:
 | `RangeCollectionAnswered` | a leader answered a replica that asks whether X has dropped it (§7, step 5; D-166) | `range`, `asker`, `seq`, `index`, `applied`, `generation`, `voters`, and `lease`: whether a lease confirmed the answer and no round (D-211) |
 | `RangeCollectionRefused` | a leader refused such a question or took back one that waited at it, or a replica got one that does not carry its asker's client (§7, step 5; D-166). A replica that does not lead refuses it as any read, and traces nothing | `range`, `asker`, and `cause`: `named`, `in-change`, `voided` or `mismatch` |
 | `RangeDescriptorRead` | a leader answered a `DescribeRange` of an operator or a move's driver (Q31), which it refuses for no change | `range`, `index`, `lease`, `applied`, `generation`, `voters` |
+| `RebalancerOffice` | the rebalancer learned that its node leads range 0, or leads it no more (§7, Q29; D-NNN). A node that was deposed and has not heard of it has traced no end | `term`, range 0's, and `began` |
+| `LeaderTransferDecided` | the rebalancer decided on a leader transfer and is about to ask the range's leader for it (§7, Q42; D-NNN). It does not say that the leader hands over | `range`, `from`, `to`, and `term`, range 0's |
 | `RangeCollectionHeld` | a node holds the core of its own replica, which it is about to delete on such an answer (§7, step 5; D-166) | `range` |
 | `RangeCollectionReleased` | the node let that hold go with nothing deleted, because something had changed since the answer or because the mark or the deletion failed (D-166). A deletion's `RangeRemoved` ends it otherwise, or the stop of the node: at a crash, or on an error, such as a deletion that quiesces the engine | `range` |
 | `RaftSnapshotHeld` | a node holds the core of its own replica for a live install of the range, traced in the step that takes the hold (§11, D-066; D-237) | `server`, `range` |
@@ -1629,12 +1662,18 @@ only when its consequence lands.
     that lacks R, a learner or not, is caught by the last clause if it merges at all.
     Cheap, exact.
 12. **A freeze ends only by its merge or an abort that took effect.** Fold
-    `RangeSubsumed`, `RangeMerged`, `RangeMergeAborted` and `RangeUnfrozen`, in record
-    order, by first apply across replicas. Per attempt `h` of L on R, and per subsume of
-    it at `f`: a `RangeUnfrozen { range: R, begun: h, subsumed: f }` not preceded by
-    a `RangeMergeAborted { range: L, begun: h }` is a violation; a `RangeMerged` of `h`
-    and a `RangeUnfrozen` of `h` at `f` are a violation whichever comes first; so are a
-    `RangeMerged` and a `RangeMergeAborted` of one `h`. The first clause sees an unfreeze
+    `RangeSubsumed`, `RangeMerged`, `RangeMergeAborted`, `RangeUnfrozen` and
+    `RangeDescriptor`, in record order, by first apply across replicas. An attempt is
+    known by L and `h`, a freeze by R and `f`. A `RangeUnfrozen { range: R, from: L,
+    begun: h, subsumed: f }` is a violation unless one of two records stands before it: a
+    `RangeMergeAborted { range: L, right: R, begun: h }`, or a start's statement of L that
+    only an abort of `h` leaves. That one is at an applied index above `h`, is `Live`, and
+    is otherwise the descriptor that L last had while it was `Merging` with `h`; a merge
+    raises the generation and moves the end. A crash between the abort's batch and its
+    record leaves no other trace of it. A merge and an unfreeze of one freeze or of one
+    attempt are a violation whichever comes first; so are a merge and an abort of one
+    attempt. Where a crash cut the record of a freeze, a merge or an unfreeze, the next
+    descriptor that shows it counts (D-244). The first clause sees an unfreeze
     whose apply lands before any abort of its attempt took effect; the proposal itself is
     not traced, so an unfreeze proposed early whose apply happens to follow the abort is
     seen only if the merge wins. Cheap.
@@ -1753,10 +1792,12 @@ only when its consequence lands.
     here, nor by check 14 or the re-add window below. Checks 8 and 23 read it from the next
     start (D-167). Cheap, exact.
 22. **Changes are accepted only on a live range, by a leader that has applied its term's
-    first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with check 7's map,
-    `RaftLeader`, and each leader's `RaftApply`s. A `RaftChangeAccepted` whose range's
-    descriptor at its `applied` is `Merging` or `Subsumed`, or whose leader has traced no
-    `RaftApply` of an entry of its own term, is a violation. Cheap, exact.
+    first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with every descriptor that
+    the trace has shown, those that a start states included, `RaftLeader`, and each
+    leader's `RaftApply`s. Two things are violations: a `RaftChangeAccepted` where the
+    range is `Merging` or `Subsumed` at the later of its `applied` and the last index at
+    which the accepting node has shown its own replica (D-244), and one whose leader has
+    traced no `RaftApply` of an entry of its own term. Cheap, exact.
 23. **A range comes back to a node no older than it left** (a rule fold, D-211). Fold
     `RangeCollectionAnswered`, `RangeRemoved`, `RangesRestated`, `RangeCreated`,
     `RangeDescriptor`, `RaftRefused`, and each replica's `RaftTerm`, `RaftVote` and
@@ -1876,8 +1917,9 @@ of them up and able to vote, and with `d` where `d` may lead them. A replica in
 quarantine, on a refused store or removed by its node is not able to vote. Nor is a voter
 that holds no replica yet, with a placeholder or without one, and this bound alone asks
 that of a voter (#220, D-239). An operator that begins a move of a range has said how its
-last one there ended (D-234); a subsumed range is merged or unfrozen within a bound (each
-bound measured on the correct system before it is asserted, Q39).
+last one there ended (D-234); a subsumed range is merged or unfrozen within a bound, asked
+of each freeze by itself and counted from the later of its first record and the last heal
+(each bound measured on the correct system before it is asserted, Q39).
 
 In the balance scenario, the balance check judges in windows (D-242). One follows the add
 and one the removal. A window opens one bound after the later of its change and the end of
@@ -1922,11 +1964,13 @@ install, from its `RaftSnapshotHeld` to its restatement at the switch or to its
 `RaftSnapshotReleased`, where a hold longer than ten maximum election timeouts is a gap itself,
 however it ends (D-091, D-134, D-237); one whose node holds its core to delete it, from its `RangeCollectionHeld` to its `RangeRemoved` or, where nothing was deleted, to
 its `RangeCollectionReleased`, where its clock goes on without that time, if the node ends the
-hold within three minimum election timeouts of its clock (D-166); and one after its
+hold within three minimum election timeouts of its clock from the deletion's turn (D-166), and
+within ten maximum ones in all. The turn is where the node last ended an install of another
+range in the hold, or a take of one that it had begun before the hold (D-247); and one after its
 `RangeRemoved`. A longer hold excuses nothing, nor does one that a crash cuts, and a second one
 before the replica campaigned, voted or heard its leader takes the excuse of the first back. A
 hold to delete a replica that neither record ends is a gap itself too, once it has lasted longer
-than the bound (D-166). A removed replica that waits ten
+than the bound from its turn, or than an install's in all (D-166, D-247). A removed replica that waits ten
 maximum election timeouts before asking for a newer descriptor (§7) is the first of
 these. While it does not know of the commit it stands for election as well, and an answer to
 that is no message from a leader. The membership scenario on the node, whose servers delete
@@ -2270,7 +2314,8 @@ seed shares are sized so premerge stays near fifteen minutes (Q39):
   once, at a tier chosen by measured cost within D-040's budget (Q30). It records
   without payloads or polls, raises its record cap, and runs the balance check of §8,
   checks 7 to 25, linearizability and the re-add window assertion (D-208), but not the
-  timer check (Q39).
+  timer check (Q39). So far it has sixty ranges on three nodes, whose leaders alone are
+  spread out, and a small run on five (D-NNN).
 
 | Variant | The rule it breaks | What catches it | Needs |
 |---|---|---|---|
@@ -3848,7 +3893,10 @@ the loss is settled (RAFT.md §1, D-212).
 **Q29. Where the rebalancer runs.** _Tunable._ The rebalancer runs on the node whose
 replica of range 0 leads, for as long as it leads; a new leader's rebalancer reads
 descriptors and treats moves it did not start as in flight until done or until the move
-bound passes (traced abandoned). Reason: SPEC's "leaseholder-elected node" names a lease
+bound passes (traced abandoned). What it remembers ends with the lead. A leader transfer that
+it did not ask for counts as under way for two minimum election timeouts after it first saw
+it, and its range is then left alone for five rounds (D-NNN). Reason: SPEC's
+"leaseholder-elected node" names a lease
 the tree does not define, and two rebalancers at once cost liveness, not safety, since
 one change is in flight per group (D-029, DECISIONS.md:1099-1104).
 
@@ -3862,11 +3910,12 @@ most four moves across the cluster and one per range at once; tier chosen by mea
 cost within D-040's budget. Reason: SPEC.md:308 gives the number and nothing else, and a
 bound the correct system has not been measured against checks nothing (D-039).
 
-**Q31. What the rebalancer reads.** _Tunable._ Replica sets from meta; each node's
-replica, leader and quarantined counts asked of the node and answered from memory; a
-move's completion read from the moved range's leader. Reason: SPEC is silent; meta lags
-by one update at most, and counts answered from memory put no write on any Raft group
-(§7).
+**Q31. What the rebalancer reads.** _Tunable._ The voters of each range from meta; which
+replicas each node holds, which of them lead and which are quarantined, asked of the node and
+answered from memory; a move's completion read from the moved range's leader. Reason: SPEC is
+silent; meta lags by one update at most, and an answer from memory puts no write on any Raft
+group (§7). A node answers with the ranges' ids and not with counts, since the policy has to
+name a range that a node leads (D-246).
 
 **Q32. The replication factor.** _Tunable._ Three replicas for every range, three
 bootstrap nodes. Reason: no document named one; Phase 2's scenarios run three and five

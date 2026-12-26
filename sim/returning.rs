@@ -529,6 +529,10 @@ impl Group {
                 }
                 _ => Some(Input::SnapshotFailed { to, retake: true }),
             },
+            SnapshotAction::Stop { to } => {
+                server.streams.remove(&to);
+                None
+            }
         }
     }
 
