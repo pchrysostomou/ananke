@@ -2548,7 +2548,7 @@ impl Bench {
     // D-167
     fn in_the_switch(&mut self, how: SplitBorn) -> Result<(), String> {
         let of = &self.report;
-        let mut whole = Self::new(of.seed, of.shape, of.range_variants);
+        let mut whole = Self::new(of.seed, of.shape, (of.range_variants, of.core_variants));
         let (from, _) = whole.right_half_dropped(how)?;
         let removed = whole.collects(from)?;
         let ends = whole.report.records[removed].at;
