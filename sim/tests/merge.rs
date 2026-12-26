@@ -157,10 +157,8 @@ struct Recovered {
 
 fn recovered(seed: u64, entry: Entry) -> Result<Recovered, String> {
     let crashed = crash_at(seed, entry);
-    // The checks first, since what they name can be why the node came back as it did.
-    crashed.run.check()?;
-    let again = crashed.came_back()?;
     let run = &crashed.run;
+    run.check()?;
     let merges = run.merges();
     let freezes: Vec<_> = merges.freezes().copied().collect();
     let [freeze] = freezes[..] else {
@@ -170,7 +168,7 @@ fn recovered(seed: u64, entry: Entry) -> Result<Recovered, String> {
         return Err(format!("seed {seed}: the freeze did not end: {freeze:?}"));
     };
     let mut after = run.whole();
-    after.healed = again;
+    after.healed = crashed.again;
     Ok(Recovered {
         moment: crashed.crash.moment,
         froze: freeze.lasted(after),
@@ -246,8 +244,7 @@ fn an_abort_is_told_only_once_the_trace_has_it() {
     let seeds = seeds();
     let failed: Vec<String> = sweep(seeds, |seed| {
         let told = asked_as_it_aborts(seed);
-        told.crashed.run.check()?;
-        told.crashed.came_back()?;
+        told.run.check()?;
         let [there, plain] = told.committed;
         if told.early || there != plain {
             return Err(format!(

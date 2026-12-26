@@ -202,13 +202,11 @@ impl Pair {
         self.send(range, Command::Change { voters });
     }
 
-    /// Sends `command` to `range`'s leader and waits for nothing. The request's number.
-    fn send(&mut self, range: u64, command: Command) -> u64 {
+    /// Sends `command` to `range`'s leader and waits for nothing.
+    fn send(&mut self, range: u64, command: Command) {
         let leader = raft::leader_of_range(&self.cluster.sim, range);
-        let (seq, _) = self
-            .cluster
+        self.cluster
             .send_at(range, command, raft::server_addr(leader));
-        seq
     }
 
     /// Ends a run in which a wait ran out. What the checks name comes first: it can be the reason.

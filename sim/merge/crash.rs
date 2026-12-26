@@ -6,10 +6,10 @@
 //! descriptor that the change left, and the checks read the entry from there (D-244).
 //!
 //! **Where the crash lands.** A seed's run is the same each time, step by step. So the run is made
-//! once without a crash, which counts the scheduler's steps from the sending of the entry to its
-//! record on the node. The run itself crashes the node one step before that. The other two moments
-//! are records of the node, its commit of the entry and the entry's own, and the node crashes in the
-//! step that writes them.
+//! once without a crash. It gives the entry's index, from the node's own record of the entry, and it
+//! counts the scheduler's steps from the sending of the entry to the node's commit of it and to that
+//! record. The run itself crashes the node after as many steps: as many as to the commit, one less
+//! than to the record, or as many as to the record.
 // D-NNN
 
 use std::time::Duration;
@@ -59,16 +59,41 @@ impl Entry {
         }
     }
 
-    /// Whether `event` is this entry's own record. `MergeBegin` has none but the descriptor.
-    pub(super) fn is_recorded_by(self, event: &TraceEvent) -> bool {
+    /// This entry's index, if `event` is a replica's own record of it. `MergeBegin` has none but the
+    /// descriptor.
+    pub(super) fn recorded_by(self, event: &TraceEvent) -> Option<u64> {
         match (self, event) {
-            (Self::Begin, TraceEvent::RangeDescriptor { range, state, .. }) => {
-                *range == LEFT && matches!(state, RangeState::Merging { .. })
-            }
-            (Self::Freeze, TraceEvent::RangeSubsumed { range, .. })
-            | (Self::Unfreeze, TraceEvent::RangeUnfrozen { range, .. }) => *range == RIGHT,
-            (Self::Abort, TraceEvent::RangeMergeAborted { range, .. }) => *range == LEFT,
-            _ => false,
+            (
+                Self::Begin,
+                TraceEvent::RangeDescriptor {
+                    range: LEFT,
+                    state: RangeState::Merging { begun: index, .. },
+                    ..
+                },
+            )
+            | (
+                Self::Freeze,
+                TraceEvent::RangeSubsumed {
+                    range: RIGHT,
+                    index,
+                    ..
+                },
+            )
+            | (
+                Self::Abort,
+                TraceEvent::RangeMergeAborted {
+                    range: LEFT, index, ..
+                },
+            )
+            | (
+                Self::Unfreeze,
+                TraceEvent::RangeUnfrozen {
+                    range: RIGHT,
+                    index,
+                    ..
+                },
+            ) => Some(*index),
+            _ => None,
         }
     }
 }
@@ -131,6 +156,17 @@ pub(super) struct Attempt {
     pub(super) frozen: u64,
 }
 
+/// What a run without a crash shows of an entry on one server.
+pub(super) struct Found {
+    /// The entry's index in its range's log.
+    pub(super) index: u64,
+    /// When the server committed it.
+    pub(super) committed: Instant,
+    /// The scheduler's steps from the entry's sending to that commit, and to the server's own
+    /// record of the entry.
+    steps: [u64; 2],
+}
+
 impl Attempt {
     /// The attempt on a pair with clients at work.
     fn up_to(seed: u64, entry: Entry) -> Self {
@@ -186,69 +222,114 @@ impl Attempt {
     }
 
     /// Sends `entry` to its range's leader, and again after every [`AGAIN`], and takes the
-    /// scheduler's steps one by one until `done`, which is told the steps so far, the index of the
-    /// entry once it is proposed, and the step's records. The steps, and that index.
-    fn step_until(
+    /// scheduler's steps one by one until `done` finds what it looks for. It is told the steps so
+    /// far and the last one's records.
+    fn step_until<T>(
         &mut self,
         entry: Entry,
-        mut done: impl FnMut(u64, Option<u64>, &[TraceRecord]) -> bool,
-    ) -> (u64, Option<u64>) {
+        mut done: impl FnMut(u64, &[TraceRecord]) -> Option<T>,
+    ) -> T {
         let command = self.command(entry);
         let limit = self.pair.cluster.sim.now() + STEP;
         let mut seen = self.pair.cluster.sim.trace_len();
-        let (mut asked, mut again) = (Vec::new(), self.pair.cluster.sim.now());
-        let (mut steps, mut index) = (0, None);
+        let (mut steps, mut again) = (0, self.pair.cluster.sim.now());
         while self.pair.cluster.sim.now() < limit {
             if self.pair.cluster.sim.now() >= again {
-                asked.push(self.pair.send(entry.range(), command.clone()));
+                self.pair.send(entry.range(), command.clone());
                 again = self.pair.cluster.sim.now() + AGAIN;
             }
             self.pair.cluster.sim.run_steps(1);
             steps += 1;
             let fresh = self.pair.cluster.sim.trace_from(seen);
             seen += fresh.len();
-            index = index.or_else(|| {
-                fresh.iter().find_map(|record| match &record.event {
-                    TraceEvent::RaftProposed {
-                        range, seq, index, ..
-                    } if *range == entry.range() && asked.contains(seq) => Some(*index),
-                    _ => None,
-                })
-            });
-            if done(steps, index, &fresh) {
-                return (steps, index);
+            if let Some(found) = done(steps, &fresh) {
+                return found;
             }
         }
         self.pair
             .give_up(&format!("{entry:?} was not reached within {STEP:?}"))
     }
 
-    /// Sends `entry` and runs until `server`'s record of it: the steps, and the entry's index.
-    fn until_recorded(&mut self, entry: Entry, server: u64) -> (u64, u64) {
+    /// Sends `entry` and runs until `server`'s own record of it. The index comes from that record
+    /// and not from a proposal: the leader may lose the first copy's entry to another leader.
+    pub(super) fn find(&mut self, entry: Entry, server: u64) -> Found {
         let node = self.pair.cluster.node(server).0;
-        let (steps, index) = self.step_until(entry, |_, _, fresh| {
-            let own = |record: &TraceRecord| record.node == Some(node);
-            fresh
+        let mut commits = Vec::new();
+        self.step_until(entry, |steps, fresh| {
+            let own = fresh.iter().filter(|record| record.node == Some(node));
+            let mut recorded = None;
+            for record in own {
+                match &record.event {
+                    TraceEvent::RaftCommit { range, index, .. } if *range == entry.range() => {
+                        commits.push((*index, record.at, steps));
+                    }
+                    event => recorded = recorded.or(entry.recorded_by(event)),
+                }
+            }
+            let index = recorded?;
+            let (_, committed, commits) = commits
                 .iter()
-                .any(|record| own(record) && entry.is_recorded_by(&record.event))
-        });
-        (
-            steps,
-            index.expect("an entry that took effect was proposed"),
-        )
+                .find(|(up_to, ..)| *up_to >= index)
+                .expect("a replica applies what it has committed");
+            Some(Found {
+                index,
+                committed: *committed,
+                steps: [*commits, steps],
+            })
+        })
     }
 
-    /// Sends `entry` and runs until `server` has committed it. The entry's index.
-    pub(super) fn until_committed(&mut self, entry: Entry, server: u64) -> u64 {
-        let (_, index) = self.step_until(entry, |_, proposed, fresh| {
-            fresh.iter().any(|record| {
-                matches!(&record.event, TraceEvent::RaftCommit { server: of, range, index, .. }
-                    if *of == server
-                        && *range == entry.range()
-                        && proposed.is_some_and(|proposed| *index >= proposed))
-            })
+    /// Starts `victim`, which crashed at its entry at `index` as `crash` says, and asks that the
+    /// crash came at its moment: whether it had recorded the entry before, and the first descriptor
+    /// of the range that it states now. The run ends here if that is not so. When it started.
+    pub(super) fn comes_back(&mut self, crash: Crash, victim: u64, index: u64) -> Instant {
+        let (entry, range) = (crash.entry, crash.entry.range());
+        let node = self.pair.cluster.node(victim).0;
+        let before = self.pair.cluster.sim.trace();
+        let own: Vec<_> = before
+            .iter()
+            .filter(|record| record.node == Some(node))
+            .collect();
+        let committed = own.iter().any(|record| {
+            matches!(&record.event, TraceEvent::RaftCommit { range: of, index: up_to, .. }
+                if *of == range && *up_to >= index)
         });
-        index.expect("an entry that is committed was proposed")
+        let recorded = own
+            .iter()
+            .any(|record| entry.recorded_by(&record.event) == Some(index));
+        let again = self.pair.cluster.sim.now();
+        self.pair.start_again(victim);
+        let sim = &mut self.pair.cluster.sim;
+        let stated = watch(sim, before.len(), STEP, SLICE, |record| {
+            match &record.event {
+                TraceEvent::RangeDescriptor {
+                    range: of,
+                    applied,
+                    state,
+                    ..
+                } if *of == range && record.node == Some(node) => Some((*applied, state.clone())),
+                _ => None,
+            }
+        });
+        let wrong = match stated {
+            _ if !committed || recorded != (crash.moment == Moment::Traced) => format!(
+                "it had committed the entry at {index}: {committed}, and recorded it: {recorded}"
+            ),
+            None => "it stated no descriptor when it started".into(),
+            Some((applied, state))
+                if (applied >= index) == (crash.moment == Moment::Committed)
+                    || entry.leaves(&state, index) != (applied >= index) =>
+            {
+                format!(
+                    "it came back with range {range} {} and {applied} applied, and the entry \
+                     stands at {index}",
+                    state.as_str()
+                )
+            }
+            Some(_) => return again,
+        };
+        self.pair
+            .give_up(&format!("{crash:?} of server {victim}: {wrong}"))
     }
 
     /// Runs until every node's newest descriptor of `entry`'s range is one that the entry at
@@ -312,16 +393,8 @@ impl Pair {
         }
     }
 
-    /// Crashes `server`, and starts it on what its disk holds after `down`.
-    fn crash(&mut self, server: u64, down: Duration) {
-        let node = self.cluster.node(server).0;
-        self.cluster.sim.crash(node);
-        self.run_for(down);
-        self.start_again(server);
-    }
-
     /// Starts `server`, which has crashed, on what its disk holds.
-    pub(super) fn start_again(&mut self, server: u64) {
+    fn start_again(&mut self, server: u64) {
         let (node, config) = self.cluster.node(server);
         self.cluster.sim.restart(node);
         start(&self.cluster.sim, node, config);
@@ -334,32 +407,36 @@ pub struct Crashed {
     pub run: Report,
     /// Its crash.
     pub crash: Crash,
-    /// The server that crashed.
-    pub victim: u64,
-    /// The entry's index in its range's log.
-    pub index: u64,
+    /// When the node started again.
+    pub again: Instant,
 }
 
 /// One attempt at a merge that is given up while the clients work, and a node that crashes at
 /// `entry` as [`Crash::drawn`] says. The attempt goes on once every node has the entry, and the run
 /// ends two seconds after its last entry.
+///
+/// # Panics
+///
+/// If the node comes back with another state than its disk had at that moment, or if an entry does
+/// not take effect on every node.
 #[must_use]
 pub fn crash_at(seed: u64, entry: Entry) -> Crashed {
     let crash = Crash::drawn(seed, entry);
     let mut attempt = Attempt::up_to(seed, entry);
     let victim = attempt.server(crash.place);
     let from = attempt.pair.cluster.sim.trace_len();
-    let index = match crash.moment {
-        Moment::Committed => attempt.until_committed(entry, victim),
-        Moment::Synced => {
-            let (steps, index) = Attempt::up_to(seed, entry).until_recorded(entry, victim);
-            attempt.step_until(entry, |taken, _, _| taken + 1 == steps);
-            index
-        }
-        Moment::Traced => attempt.until_recorded(entry, victim).1,
+    let Found { index, steps, .. } = Attempt::up_to(seed, entry).find(entry, victim);
+    let crashes = match crash.moment {
+        Moment::Committed => steps[0],
+        Moment::Synced => steps[1] - 1,
+        Moment::Traced => steps[1],
     };
+    attempt.step_until(entry, |taken, _| (taken == crashes).then_some(()));
     let crashed = attempt.pair.cluster.sim.now();
-    attempt.pair.crash(victim, crash.down);
+    let node = attempt.pair.cluster.node(victim).0;
+    attempt.pair.cluster.sim.crash(node);
+    attempt.pair.run_for(crash.down);
+    let again = attempt.comes_back(crash, victim, index);
     attempt.settles(entry, index, from, victim, crashed);
     match entry {
         Entry::Begin => attempt.begun = index,
@@ -373,69 +450,6 @@ pub fn crash_at(seed: u64, entry: Entry) -> Crashed {
     Crashed {
         run: attempt.pair.end(),
         crash,
-        victim,
-        index,
-    }
-}
-
-impl Crashed {
-    /// That the crash came at its moment, read off the victim's records: whether it had recorded
-    /// the entry before it crashed, and the first descriptor of the range that it stated after.
-    /// When it started again.
-    ///
-    /// # Errors
-    ///
-    /// What was not so, with the seed.
-    pub fn came_back(&self) -> Result<Instant, String> {
-        let Self {
-            run, crash, victim, ..
-        } = self;
-        let (entry, index) = (crash.entry, self.index);
-        let named =
-            |what: String| format!("seed {}: {crash:?} of server {victim}: {what}", run.seed);
-        let of_victim =
-            |record: &&TraceRecord| record.node.map(|node| u64::from(node.get())) == Some(*victim);
-        let own: Vec<&TraceRecord> = run.records.iter().filter(of_victim).collect();
-        let at = |is: fn(&TraceEvent) -> bool| own.iter().position(|record| is(&record.event));
-        let (Some(crashed), Some(again)) = (
-            at(|event| matches!(event, TraceEvent::NodeCrashed { .. })),
-            at(|event| matches!(event, TraceEvent::NodeRestarted { .. })),
-        ) else {
-            return Err(named("it did not crash and start again".into()));
-        };
-        let committed = own[..crashed].iter().any(|record| {
-            matches!(&record.event, TraceEvent::RaftCommit { range, index: up_to, .. }
-                if *range == entry.range() && *up_to >= index)
-        });
-        let recorded = own[..crashed]
-            .iter()
-            .any(|record| entry.is_recorded_by(&record.event));
-        if !committed || recorded != (crash.moment == Moment::Traced) {
-            return Err(named(format!(
-                "it had committed the entry at {index}: {committed}, and recorded it: {recorded}"
-            )));
-        }
-        let stated = own[again..].iter().find_map(|record| match &record.event {
-            TraceEvent::RangeDescriptor {
-                range,
-                applied,
-                state,
-                ..
-            } if *range == entry.range() => Some((*applied, state)),
-            _ => None,
-        });
-        let Some((applied, state)) = stated else {
-            return Err(named("it stated no descriptor when it started".into()));
-        };
-        let written = applied >= index;
-        if written == (crash.moment == Moment::Committed) || entry.leaves(state, index) != written {
-            return Err(named(format!(
-                "it came back with range {} {} and {applied} applied, and the entry stands at \
-                 {index}",
-                entry.range(),
-                state.as_str(),
-            )));
-        }
-        Ok(own[again].at)
+        again,
     }
 }

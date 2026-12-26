@@ -28,8 +28,8 @@ use ananke_shard::merge::Standing;
 use ananke_shard::range::RangeId;
 use bytes::Bytes;
 
-use super::crash::{Attempt, Crash, Crashed, Entry, Moment, Place};
-use super::{AGAIN, FINE, LANDS, LEFT, Pair, RIGHT, STEP, aborts, unfreezes};
+use super::crash::{Attempt, Crash, Entry, Found, Moment, Place};
+use super::{AGAIN, FINE, LANDS, LEFT, Pair, RIGHT, Report, STEP, aborts, unfreezes};
 use crate::raft::{self, leader_of_range};
 
 /// The range whose write keeps the log busy.
@@ -120,7 +120,7 @@ impl Ready {
             let fresh = sim.trace_from(seen);
             seen += fresh.len();
             if fresh.iter().any(|record| {
-                record.node == Some(node) && Entry::Abort.is_recorded_by(&record.event)
+                record.node == Some(node) && Entry::Abort.recorded_by(&record.event).is_some()
             }) {
                 break;
             }
@@ -171,10 +171,29 @@ fn keep(
     (at, answer)
 }
 
+/// Asks L's leader how the attempt stands until the answer is that it was given up.
+fn ask_until_told(attempt: &mut Attempt) {
+    let limit = attempt.pair.cluster.sim.now() + STEP;
+    loop {
+        let sim = &attempt.pair.cluster.sim;
+        assert!(sim.now() < limit, "seed {}: never told", sim.seed());
+        let leader = raft::server_addr(leader_of_range(sim, LEFT));
+        let question = Command::MergeStatus {
+            left: LEFT,
+            begun: attempt.begun,
+        };
+        let (_, answer) = attempt.pair.cluster.send_at(LEFT, question, leader);
+        attempt.pair.run_for(AGAIN);
+        if given_up(&answer) {
+            return;
+        }
+    }
+}
+
 /// What a run left whose leader crashed between the abort's batch and its record.
 pub struct Told {
-    /// The run and its crash.
-    pub crashed: Crashed,
+    /// The run.
+    pub run: Report,
     /// Whether the question was answered with the abort all the same.
     pub early: bool,
     /// When the leader committed the abort, and when it did in the run without the crash.
@@ -187,8 +206,9 @@ pub struct Told {
 pub fn asked_as_it_aborts(seed: u64) -> Told {
     let mut plain = Ready::new(seed);
     let sent = plain.attempt.pair.cluster.sim.now();
-    let index = plain.attempt.until_committed(Entry::Abort, plain.victim);
-    let committed = plain.attempt.pair.cluster.sim.now();
+    let Found {
+        index, committed, ..
+    } = plain.attempt.find(Entry::Abort, plain.victim);
     let wait = committed.duration_since(sent);
     let steps = Ready::new(seed).around_the_commit(wait, None);
     let mut ready = Ready::new(seed);
@@ -210,27 +230,18 @@ pub fn asked_as_it_aborts(seed: u64) -> Told {
         let free = unfreezes(attempt.begun, attempt.frozen);
         attempt.pair.send(RIGHT, free);
     }
-    let down = Duration::from_millis(200);
-    attempt.pair.run_for(down - LANDS);
-    attempt.pair.start_again(victim);
+    let crash = Crash {
+        entry: Entry::Abort,
+        moment: Moment::Synced,
+        place: Place::LeadsLeft,
+        down: Duration::from_millis(200),
+    };
+    attempt.pair.run_for(crash.down - LANDS);
+    attempt.comes_back(crash, victim, index);
     attempt.settles(Entry::Abort, index, from, victim, crashed);
-    let limit = attempt.pair.cluster.sim.now() + STEP;
-    while !early {
-        let leader = raft::server_addr(leader_of_range(&attempt.pair.cluster.sim, LEFT));
-        let question = Command::MergeStatus {
-            left: LEFT,
-            begun: attempt.begun,
-        };
-        let (_, answer) = attempt.pair.cluster.send_at(LEFT, question, leader);
-        attempt.pair.run_for(AGAIN);
-        if given_up(&answer) {
-            attempt.take(Entry::Unfreeze);
-            break;
-        }
-        assert!(
-            attempt.pair.cluster.sim.now() < limit,
-            "seed {seed}: never told"
-        );
+    if !early {
+        ask_until_told(&mut attempt);
+        attempt.take(Entry::Unfreeze);
     }
     attempt.pair.run_for(Duration::from_secs(2));
     let run = attempt.pair.end();
@@ -244,17 +255,7 @@ pub fn asked_as_it_aborts(seed: u64) -> Told {
         _ => None,
     });
     Told {
-        crashed: Crashed {
-            run,
-            crash: Crash {
-                entry: Entry::Abort,
-                moment: Moment::Synced,
-                place: Place::LeadsLeft,
-                down,
-            },
-            victim,
-            index,
-        },
+        run,
         early,
         committed: [commits, Some(committed)],
     }
