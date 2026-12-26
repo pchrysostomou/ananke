@@ -21,6 +21,8 @@ use super::collection_tests::{
 use super::*;
 use crate::install::tests::{FOLLOWER, completed, finished_with};
 
+mod parked;
+
 /// How far apart the points lie that a job is given at.
 const STEP: Duration = Duration::from_micros(500);
 
