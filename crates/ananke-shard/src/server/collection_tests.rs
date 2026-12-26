@@ -1243,17 +1243,26 @@ fn a_leader_that_keeps_a_read_through_a_change_that_adds_its_asker_trips_check_1
 /// The proof that server 1's own replica of X was dropped, at the generation after the one it
 /// holds. The replica last hears its leader now.
 pub(super) fn silent(env: &SimEnv, host: &mut ServerHost<SimEnv>) -> RemovalProof {
+    dropped_from(env, host, X)
+}
+
+/// The same proof for server 1's replica of `range`.
+pub(super) fn dropped_from(
+    env: &SimEnv,
+    host: &mut ServerHost<SimEnv>,
+    range: RangeId,
+) -> RemovalProof {
     let last_contact = env.clock().now();
-    let quiet = QuietRanges::silent_since(X, last_contact);
+    let quiet = QuietRanges::silent_since(range, last_contact);
     host.quiet = Some(Arc::new(Mutex::new(quiet)));
-    let descriptor = lock(&host.descriptors)[&X].clone();
+    let descriptor = lock(&host.descriptors)[&range].clone();
     RemovalProof {
         excluded_at: descriptor.generation + 1,
         seq: 1,
         candidate: RemovalCandidate {
             descriptor,
             node: host.id,
-            incarnation: lock(&host.stores)[&X].incarnation(),
+            incarnation: lock(&host.stores)[&range].incarnation(),
             last_contact,
         },
     }
@@ -1887,19 +1896,19 @@ fn a_second_proposal_of_a_write_does_not_make_the_server_forget_the_first() {
     });
 }
 
-/// The `snapshot` task of server 1, which shares the tables of `host` and its one range.
+/// The `snapshot` task of server 1, which shares the tables of `host` and hosts its ranges.
 pub(super) fn snapshot_task(
     env: &SimEnv,
     host: &ServerHost<SimEnv>,
     local: &Queue<Local>,
 ) -> install::Task<SimEnv> {
-    let (range, held) = lock(&host.descriptors)
-        .first_key_value()
-        .map(|(range, held)| (*range, held.clone()))
-        .expect("the host holds a range");
-    let store = lock(&host.stores)[&range].clone();
+    let store = lock(&host.stores).values().next().cloned();
+    let store = store.expect("the host holds a range");
     let mut plan = Snapshots::new("/n1", host.id, 4, host.node);
-    plan.host(range, vec![store.prefix().span(), held.start..held.end]);
+    for (range, held) in lock(&host.descriptors).clone() {
+        let prefix = KeyPrefix::group(range.get());
+        plan.host(range, vec![prefix.span(), held.start..held.end]);
+    }
     let mut task = install::Task::new(
         env.clone(),
         host.id,
