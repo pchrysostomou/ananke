@@ -91,6 +91,7 @@ use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
 use crate::round::Cores;
 use crate::snapshot::{self, Identity, Snapshots};
+use crate::summary::NodeSummary;
 use crate::system::{self, FIRST_USER_RANGE, LeaseRecord, META_RANGE, MetaRecord, ROOT_RANGE};
 use crate::variant::{NodeVariant, NodeVariants};
 
@@ -1184,6 +1185,22 @@ impl<E: Environment> ServerHost<E> {
         }
     }
 
+    /// The replicas this node holds, as its cores and its tables have them now. The tables are
+    /// read one after the other, since another task may hold one while it waits for the other.
+    // D-NNN
+    fn summary(&self, cores: &Cores) -> NodeSummary {
+        let live = |held: &RangeDescriptor| held.state == RangeState::Live;
+        let described: BTreeMap<_, _> = lock(&self.descriptors)
+            .iter()
+            .map(|(range, held)| (*range, live(held)))
+            .collect();
+        let held: BTreeSet<_> = lock(&self.stores).keys().copied().collect();
+        NodeSummary::read(cores, self.on_a_reseed, |range| {
+            let held = held.contains(&range);
+            held.then(|| described.get(&range).copied().unwrap_or(false))
+        })
+    }
+
     /// Queues one answer for the node's `answers` task.
     fn answer_later(&self, range: RangeId, to: SocketAddr, client: u64, seq: u64, reply: Reply) {
         let bytes = RangedResponse {
@@ -1668,7 +1685,7 @@ impl<E: Environment> Host for ServerHost<E> {
         }
     }
 
-    fn inspect_local(&self, local: &Self::Local, has_core: bool) -> bool {
+    fn inspect_local(&self, local: &Self::Local, cores: &Cores) -> bool {
         let Local::Request {
             range,
             from,
@@ -1677,6 +1694,12 @@ impl<E: Environment> Host for ServerHost<E> {
         else {
             return false;
         };
+        if request.command == Command::NodeSummary {
+            // D-NNN: no value is the answer of a node whose replicas no frame can name.
+            let reply = Reply::Outcome(Outcome::Value(self.summary(cores).encode()));
+            self.answer_later(*range, *from, request.client, request.seq, reply);
+            return true;
+        }
         if request.command != Command::ProbeReplica {
             return false;
         }
@@ -1685,6 +1708,7 @@ impl<E: Environment> Host for ServerHost<E> {
         let descriptor = lock(&self.descriptors)
             .get(range)
             .map(RangeDescriptor::encode);
+        let has_core = cores.core(*range).is_some();
         let reply = if descriptor.is_none() && (has_core || lock(&self.stores).contains_key(range))
         {
             Reply::NotLeader { leader: None }

@@ -98,6 +98,7 @@ mod returned;
 pub mod round;
 pub mod server;
 pub mod snapshot;
+pub mod summary;
 pub mod system;
 pub mod variant;
 
