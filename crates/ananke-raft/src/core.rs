@@ -2225,8 +2225,10 @@ impl Raft {
                 let mut designated = false;
                 for progress in self.progress.values_mut() {
                     progress.quiet_ticks += 1;
+                    // D-NNN: a follower that says it has more than this log holds is not behind.
+                    // Only two groups under one range id bring that about, and the checks name it.
                     if !progress.needs_snapshot
-                        && last - progress.matched > threshold
+                        && last.saturating_sub(progress.matched) > threshold
                         && progress.quiet_ticks >= quiet
                     {
                         progress.needs_snapshot = true;
