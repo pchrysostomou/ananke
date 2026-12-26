@@ -2888,6 +2888,31 @@ impl Change {
         }
     }
 
+    /// `descriptors` with the value that the change started from: the one that its replica had
+    /// stated, `own`. An installed replica did not say the state. So it had one that the change
+    /// can start from.
+    // D-NNN
+    fn started_from(&self, own: &Own, descriptors: &Descriptors) -> Descriptors {
+        let mut held = own.held.clone();
+        let is_live = |value: &Held| value.state == RangeState::Live;
+        match &self.what {
+            _ if own.names_state => {}
+            ChangeOf::Merge(merged) => held.state = merged.attempt(),
+            ChangeOf::State if descriptors.at(self.range, self.index).is_some_and(is_live) => {
+                held.state = RangeState::Merging {
+                    right: 0,
+                    right_generation: 0,
+                    begun: own.index,
+                };
+            }
+            _ => {}
+        }
+        let mut known = descriptors.clone();
+        let values = known.by_range.entry(self.range).or_default();
+        values.insert(own.index, held);
+        known
+    }
+
     /// Whether it is judged by the values of `range`.
     // D-NNN
     fn reads(&self, range: u64) -> bool {
@@ -2925,6 +2950,18 @@ struct Merged {
     begun: u64,
     right_index: u64,
     right_generation: u64,
+}
+
+impl Merged {
+    /// The state of the left range that the merge ends.
+    // D-NNN
+    fn attempt(&self) -> RangeState {
+        RangeState::Merging {
+            right: self.right,
+            right_generation: self.right_generation,
+            begun: self.begun,
+        }
+    }
 }
 
 /// A replica that a node had, by an install or as the parent of a split, before the trace had
@@ -2990,21 +3027,39 @@ impl SplitLineage {
     }
 
     /// Whether the trace says what `change` starts from: the map has caught up with what its
-    /// replica had stated, and the latest configuration below it has been applied somewhere. For
-    /// a merge the map also has the right range at the generation that the merge found it at.
+    /// replica had stated, and the rest is known.
     // D-224, D-NNN
     fn known_below(&self, change: &Change, descriptors: &Descriptors) -> bool {
-        let (range, below) = (change.range, change.index.saturating_sub(1));
-        let unlanded = |ahead: &Ahead| !descriptors.has_landed(range, ahead);
-        if change.stated.as_ref().is_some_and(unlanded) {
-            return false;
-        }
+        let landed = |ahead: &Ahead| descriptors.has_landed(change.range, ahead);
+        change.stated.as_ref().is_none_or(landed) && self.rest_is_known(change, descriptors)
+    }
+
+    /// Whether the latest configuration below `change` has been applied somewhere. For a merge the
+    /// map also has the right range at the generation that the merge found it at.
+    // D-224, D-NNN
+    fn rest_is_known(&self, change: &Change, descriptors: &Descriptors) -> bool {
         if let ChangeOf::Merge(of) = &change.what
             && !descriptors.reaches(of.right, of.right_index, of.right_generation)
         {
             return false;
         }
-        self.history.applied_to(range, below)
+        (self.history).applied_to(change.range, change.index.saturating_sub(1))
+    }
+
+    /// What the replica of a waiting `change` had stated, where the change waits for that alone and
+    /// the map lacks nothing of it but the state.
+    // D-NNN
+    fn lacks_a_state<'a>(&self, change: &'a Change, descriptors: &Descriptors) -> Option<&'a Own> {
+        let own = &change.stated.as_ref()?.own;
+        let has_the_rest = descriptors.reaches(change.range, own.index, own.held.generation);
+        (has_the_rest && self.rest_is_known(change, descriptors)).then_some(own)
+    }
+
+    /// How many changes wait for nothing but a change of the state that no replica has traced.
+    // D-NNN
+    fn above_a_cut_state(&self, descriptors: &Descriptors) -> usize {
+        let above = |change: &&Change| self.lacks_a_state(change, descriptors).is_some();
+        self.waiting.iter().filter(above).count()
     }
 
     /// Judges the changes that waited for a value of `range` and wait no longer.
@@ -3337,11 +3392,7 @@ impl SplitLineage {
     // D-NNN
     fn check_merge(&mut self, left: u64, index: u64, merged: &Merged, descriptors: &Descriptors) {
         let (right, freeze) = (merged.right, merged.right_index);
-        let attempt = RangeState::Merging {
-            right,
-            right_generation: merged.right_generation,
-            begun: merged.begun,
-        };
+        let attempt = merged.attempt();
         let before = descriptors.before(left, index);
         let Some(before) = before.filter(|before| before.state == attempt) else {
             self.fail(format!(
@@ -3447,10 +3498,14 @@ impl SplitLineage {
     /// split made the range and the map never came to what a node had of it before. Never asked
     /// of a prefix (D-192).
     ///
+    /// A change that waits only for a cut change of the state is judged by what its replica had
+    /// stated. A correct run can end so, where every replica that applied the change below was cut
+    /// ([`Checker::cut_states`]).
+    ///
     /// # Errors
     ///
     /// The violation, in words naming it.
-    // D-224
+    // D-224, D-NNN
     pub fn ended(&self, descriptors: &Descriptors) -> Result<(), String> {
         self.verdict()?;
         if self.waiting.is_empty() && self.early.is_empty() {
@@ -3458,6 +3513,10 @@ impl SplitLineage {
         }
         let mut ended = self.clone();
         for change in &self.waiting {
+            if let Some(own) = self.lacks_a_state(change, descriptors) {
+                ended.judge(change, &change.started_from(own, descriptors));
+                continue;
+            }
             ended.violation = ended.violation.or_else(|| change.at_once.clone());
             ended.judge(change, descriptors);
         }
@@ -4995,6 +5054,16 @@ impl Checker {
             (Fold::Tiling, self.tiling.waited),
             (Fold::NonVoterSplit, self.nonvoters.waited),
         ]
+    }
+
+    /// How many statements of a replica (check 7) and changes of a range (check 18) wait for a
+    /// change of the range's state that no replica has traced. A run may end with some, for a crash
+    /// can have cut the trace of every replica that applied the change. So a run that is to
+    /// end quietly asks that there are none.
+    // D-NNN
+    #[must_use]
+    pub fn cut_states(&self) -> usize {
+        self.descriptors.cut.len() + self.lineage.above_a_cut_state(&self.descriptors)
     }
 
     /// The verdict of a whole run: [`Checker::verdict`], then what checks 9 and 10 still have

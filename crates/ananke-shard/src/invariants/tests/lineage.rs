@@ -136,19 +136,28 @@ fn lineage(records: &[TraceRecord], words: Option<&str>) {
     }
 }
 
-/// `records` pass so far, and would be a violation with `words` if the run ended here. With
-/// `rest` they are right.
-fn waits(mut records: Vec<TraceRecord>, words: &str, rest: Vec<TraceRecord>) {
-    let ended = |records: &[TraceRecord]| {
-        let checker = folded(records);
-        checker.lineage.ended(checker.descriptors())
-    };
+/// What check 18 says of a run that ends after `records`: that it passes, with so many statements
+/// and changes above a cut change of the state, or a violation with these words.
+fn ends(records: &[TraceRecord], end: Result<usize, &str>) {
+    let checker = folded(records);
+    let verdict = checker.ended_of(Fold::SplitLineage);
+    match end {
+        Ok(cut) => assert_eq!((verdict, checker.cut_states()), (Ok(()), cut)),
+        Err(words) => {
+            let said = verdict.expect_err(words);
+            assert!(said.starts_with(words), "{said}");
+        }
+    }
+}
+
+/// `records` pass so far, and if the run ended here it would end so. With `rest` they are right,
+/// and nothing waits.
+fn waits(mut records: Vec<TraceRecord>, end: Result<usize, &str>, rest: Vec<TraceRecord>) {
     lineage(&records, None);
-    let said = ended(&records).expect_err(words);
-    assert!(said.starts_with(words), "{said}");
+    ends(&records, end);
     records.extend(rest);
     lineage(&records, None);
-    assert_eq!(ended(&records), Ok(()));
+    ends(&records, Ok(0));
 }
 
 #[test]
@@ -160,18 +169,20 @@ fn a_split_or_new_voters_above_a_cut_abort_or_unfreeze_wait_for_it() {
         records.insert(5, with_voters(shows(1, 2, 8, (b"a", b"z", 2), &LIVE), of));
         records
     };
-    for (right, wrong, words) in [
-        (split(1), split(2), SPLIT),
-        (voters(&[1, 2, 4]), voters(&[1, 2, 5]), VOTERS),
+    for (right, waiting, wrong, words) in [
+        (split(1), 2, split(2), SPLIT),
+        (voters(&[1, 2, 4]), 3, voters(&[1, 2, 5]), VOTERS),
     ] {
         for before in [merging(4), frozen(4)] {
             let begin = cut(&before, &LIVE);
             let mut records = [begin.clone(), right.clone()].concat();
-            waits(records.clone(), words, traced(&LIVE));
+            waits(records.clone(), Ok(waiting), traced(&LIVE));
             records.extend(traced(&LIVE));
             judged(&records, None);
             assert_eq!(all(&records), Ok(()));
-            let records = [begin, wrong.clone(), traced(&LIVE)].concat();
+            let mut records = [begin, wrong.clone()].concat();
+            ends(&records, Err(words));
+            records.extend(traced(&LIVE));
             lineage(&records, Some(words));
         }
     }
@@ -184,8 +195,10 @@ fn an_installed_replica_waits_only_above_a_value_that_is_not_live() {
     let rest = [traced(&LIVE), vec![nothing(2, 2, 7)]].concat();
     for before in [merging(4), frozen(4)] {
         let records = [installed(&before), split(1)].concat();
-        waits(records, SPLIT, rest.clone());
-        let records = [installed(&before), split(2), rest.clone()].concat();
+        waits(records, Ok(1), rest.clone());
+        let mut records = [installed(&before), split(2)].concat();
+        ends(&records, Err(SPLIT));
+        records.extend(rest.clone());
         lineage(&records, Some(SPLIT));
     }
     lineage(&[installed(&LIVE), split(1)].concat(), None);
@@ -203,10 +216,41 @@ fn a_change_of_state_above_a_cut_one_waits_for_it() {
     ] {
         let change = |node| changes(node, 2, 8, WHOLE, &next);
         let records = [cut(&before, &after), change(1)].concat();
-        waits(records, STATE, traced(&after));
+        waits(records, Ok(2), traced(&after));
         let rest = [traced(&after), vec![nothing(2, 2, 7)]].concat();
-        waits([installed(&before), change(3)].concat(), STATE, rest);
+        waits([installed(&before), change(3)].concat(), Ok(1), rest);
     }
+}
+
+#[test]
+fn a_change_above_a_cut_state_starts_where_its_replica_stated_when_the_run_ends() {
+    // Check 7's map has the range live, and the replica had begun a merge.
+    let again = changes(1, 2, 8, WHOLE, &merging(8));
+    ends(&[cut(&LIVE, &merging(6)), again].concat(), Err(STATE));
+    // An installed replica did not say the state, and all the rest is asked.
+    for before in [LIVE, merging(4)] {
+        let abort = changes(3, 2, 8, (b"a", b"z", 2), &LIVE);
+        ends(&[installed(&before), abort].concat(), Err(STATE));
+    }
+    // A split below the change was cut, and that is no change of the state.
+    let mut above = from_4(&LIVE);
+    above.extend([
+        crashed(1),
+        recovered(1, 2, 6),
+        shows(1, 2, 6, (b"a", b"m", 2), &LIVE),
+        restated(1, &[2]),
+        leads(1, 6),
+    ]);
+    above.extend(split_records(1, 2, 8, 3, b"g", b"a", b"m", 2, 6));
+    ends(&above, Err(SPLIT));
+    // The change waits for a configuration too, which no replica has traced as applied.
+    let mut both = cut(&merging(4), &LIVE);
+    let mut configuration = a_committed_configuration(5, 55, &[1, 2, 3], &[], false);
+    configuration.truncate(2);
+    let at = from_4(&merging(4)).len();
+    both.splice(at..at, configuration);
+    both.extend(split_records(1, 2, 8, 3, b"m", b"a", b"z", 1, 6));
+    ends(&both, Err(SPLIT));
 }
 
 #[test]
@@ -340,13 +384,30 @@ fn a_merge_waits_for_the_begin_and_for_the_right_range() {
         restated(1, &[L]),
     ];
     let both = [two_ranges(1, 1, 1), two_ranges(2, 1, 1)].concat();
-    waits([both, start, merge()].concat(), ATTEMPT, begun(2, 1, 1));
+    let above = [both, start.clone()].concat();
+    waits([above.clone(), merge()].concat(), Ok(2), begun(2, 1, 1));
+    ends(&[above, merged(1, 1, (b"a", b"z", 3))].concat(), Err(MERGE));
+    // The replica was made by an install, whose record does not say the state.
+    let made = vec![
+        installed_as_created(3, L, 5, b"a", b"m", 1),
+        restated(3, &[L]),
+    ];
+    let above = [two_ranges(1, 1, 1), made].concat();
+    let rest = [nothing(1, L, 5)].to_vec();
+    waits(
+        [above.clone(), merged(3, 1, (b"a", b"z", 2))].concat(),
+        Ok(1),
+        [begun(1, 1, 1), rest].concat(),
+    );
+    ends(&[above, merged(3, 1, (b"a", b"z", 3))].concat(), Err(MERGE));
     // Nobody has traced what made range 3.
     let left = created(1, L, b"a", b"m", 1, &[1, 2, 3]);
+    let records = [vec![left.clone(), restated(1, &[L])], start, merge()].concat();
+    ends(&records, Err(ATTEMPT));
     let mut begin = vec![left, restated(1, &[L])];
     begin.extend(changes(1, L, 4, (b"a", b"m", 1), &attempt(1)));
     let right = |end: &[u8]| vec![created(2, R, b"m", end, 1, &[1, 2, 3])];
     let records = [begin, merge()].concat();
-    waits(records.clone(), ATTEMPT, right(b"z"));
+    waits(records.clone(), Err(ATTEMPT), right(b"z"));
     lineage(&[records, right(b"y")].concat(), Some(MERGE));
 }
