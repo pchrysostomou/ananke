@@ -9,10 +9,12 @@
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::time::Duration;
 
+use ananke_env::TraceEvent;
 use ananke_env::sim::{TraceRecord, catch_sim_panic};
 use ananke_raft::core::{Variant as RaftVariant, Variants};
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::variant::NodeVariants;
+use ananke_sim::balance::{self, five};
 use ananke_sim::cores::schedules;
 use ananke_sim::far_behind::{self, Order};
 use ananke_sim::r#move::collecting::{Leaves, crash_collecting};
@@ -549,6 +551,35 @@ fn a_seed_of_a_directed_run_of_the_node_inside_the_driver_gives_the_sequential_t
             far_behind::run(seed, order).records
         });
     }
+}
+
+/// The runs of the rebalancer, one shape for each case, and the one whose leaders go to nodes
+/// that were registered later. Two seconds are enough here: by then a rebalancer has decided a
+/// hand-over in each of them.
+// SHARD.md §11, env 7; §12, what every stage's exit asks. D-257
+#[test]
+fn a_seed_of_the_rebalancer_inside_the_driver_gives_the_sequential_trace() {
+    let afterwards = Duration::from_secs(2);
+    let decided = |records: &[TraceRecord]| {
+        let of_a_rebalancer =
+            |record: &TraceRecord| matches!(record.event, TraceEvent::LeaderTransferDecided { .. });
+        records.iter().any(of_a_rebalancer)
+    };
+    for shape in balance::Shape::ALL {
+        same_records_inside_the_driver(&format!("the rebalancer, {shape:?}"), |seed| {
+            let run = balance::run(seed, shape, RangeVariants::correct(), afterwards);
+            assert!(
+                decided(&run.records),
+                "seed {seed}, {shape:?}: no hand-over"
+            );
+            run.records
+        });
+    }
+    same_records_inside_the_driver("the rebalancer with five nodes", |seed| {
+        let run = five::run(seed, afterwards);
+        assert!(decided(&run.records), "seed {seed}: no hand-over");
+        run.records
+    });
 }
 
 /// Eight walks of a scenario that drives the cores with no simulator give inside the driver

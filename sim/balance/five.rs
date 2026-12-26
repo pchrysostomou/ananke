@@ -35,7 +35,8 @@ const WAIT: Duration = Duration::from_secs(8);
 #[derive(Clone, Debug)]
 pub struct Five {
     seed: u64,
-    records: Vec<TraceRecord>,
+    /// Its trace.
+    pub records: Vec<TraceRecord>,
     began: Instant,
 }
 

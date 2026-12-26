@@ -49039,7 +49039,7 @@ of every stage, was held for a part of what it names and is held for all of it n
 | `sim/split.rs` (iii), the crash at the first sync after the commit, and how often it shows the variant | `a_node_that_crashes_at_its_apply_of_a_split_comes_back_with_both_halves`, `a_split_applied_in_two_batches_brings_the_old_span_back_and_loses_a_write` |
 | the three times of Q39 measured | D-234; the test of (a) prints them |
 | each fold agrees with its one-pass form under the variant that trips it | the tests above for checks 13, 14, 15 and 21, `a_learner_that_makes_the_right_half_of_a_split_is_caught_by_check_8`, those of `sim/tests/node.rs` named `the_range_layers_folds_agree_one_by_one_...` for 7 and for 14's answers, and `deriving_the_stream_again_reuses_the_collected_incarnation_after_restart` for the re-add window; check 25 against `JointBeforeCaughtUp`, in shape (a) of `sim/move.rs`, where it is the first check in violation; the bound on a move against `MoveNeverRetried`, in the move begun again, where it is the only fold in violation; **check 23 is new**, see 1 |
-| every new scenario joins the determinism test (what every stage's exit asks) | `sim/tests/parallel.rs`, whose tests run each scenario alone and among its neighbours; **three of its five tests are new**, see 4 |
+| every new scenario joins the determinism test (what every stage's exit asks) | `sim/tests/parallel.rs`, whose tests run each scenario alone and among its neighbours; **four of its six tests are new**, see 4 |
 
 Each of the stage's twelve variants is caught by the check that §12 names for it. One of them had no
 rate on the sharded sweep, as §12 asks, and has it now, see 2.
@@ -49069,7 +49069,8 @@ rate on the sharded sweep, as §12 asks, and has it now, see 2.
    sweep drew before its harder moves, and six walks over the cores. They are in it now, on the
    correct system and on the seeds of the others, 42 alone and 40 to 43 together. So are four
    directed runs of one node that are older than the tag. A walk over the cores starts no simulator
-   and leaves no trace, so eight of its seeds are compared by what the walk says of itself.
+   and leaves no trace, so eight of its seeds are compared by what the walk says of itself. The
+   seven runs of the rebalancer (D-257) have a test of their own there.
 
    No two traces of a seed differed. The test also reads the trace that a panic leaves after a
    scenario's report (D-198), and there one scenario was wrong: the runs of `sim/split/twice.rs` took
