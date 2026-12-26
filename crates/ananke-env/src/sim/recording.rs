@@ -31,6 +31,12 @@ impl PanicTrace {
         self.partial
     }
 
+    /// Temporary: the records themselves.
+    #[must_use]
+    pub fn records(&self) -> Vec<super::TraceRecord> {
+        self.source.lock().trace[..self.end].to_vec()
+    }
+
     /// Exports the captured prefix using the scenario's decoder.
     ///
     /// # Errors

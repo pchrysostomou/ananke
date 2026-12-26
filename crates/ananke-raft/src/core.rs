@@ -2776,6 +2776,13 @@ impl Raft {
         if self.role != Role::Leader {
             return;
         }
+        if index > self.last_index() {
+            crate::zz::say(format!(
+                "INSTALLED range {} leader {} term {} its log ends at {} commit {} applied {} snap {}; follower {} has a snapshot to {}, incarnation {}",
+                self.config.range, self.id.0, self.term, self.last_index(), self.commit, self.applied, self.snap_index,
+                to.0, index, incarnation,
+            ));
+        }
         // The install may have built a new store, a re-seed's: what was known of
         // the old one is forgotten before the install's match is recorded.
         // D-042: store incarnations.
@@ -3877,6 +3884,14 @@ impl Raft {
             reseeded,
             now,
         } = ack;
+        if success && match_index > self.last_index() {
+            crate::zz::say(format!(
+                "ANSWER range {} leader {} term {} its log ends at {} commit {} applied {} snap {}; follower {} says it matches to {}, prev_index {}, incarnation {}, echo {}, now {}, matched so far {:?}",
+                self.config.range, self.id.0, self.term, self.last_index(), self.commit, self.applied, self.snap_index,
+                from.0, match_index, prev_index, incarnation, echo, now,
+                self.progress.get(&from).map(|p| (p.matched, p.next, p.incarnation)),
+            ));
+        }
         // An answer from a store other than the one recorded: what was known of
         // the follower's log is forgotten first, and the answer then processed
         // as usual — a rejection's hint is where the rebuilt log ends, and the

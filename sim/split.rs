@@ -36,9 +36,11 @@
 //! the node leading R is crashed and `x`'s links to the third node healed, its links to
 //! the crashed node staying cut, and the crashed node restarts after ten maximum
 //! election timeouts. Until then R's remaining replica can win only with `x`'s vote, and
-//! `x`'s R is a placeholder throughout: R has no leader to stream R's snapshot. The
-//! correct placeholder grants nothing (Q22), so R waits for the crashed node; under
-//! `UninitialisedReplicaVotes` it grants, R elects with it, and check 20 sees the grant.
+//! `x`'s R is a placeholder until R has a leader to stream R's snapshot. `x`'s engine has
+//! never held R, so the placeholder votes, keeps its vote, and R elects with it (Q22,
+//! D-NNN). Under `PlaceholderNeverVotes` it grants nothing and R waits for the crashed
+//! node. Under `UninitialisedReplicaVotes` it grants and keeps nothing, and check 20 sees
+//! the first grant.
 //!
 //! **What is asserted per seed**: the shape was built — the cut began before the split
 //! and ended after P's leader and some replica of R compacted past `s`, R had a leader
