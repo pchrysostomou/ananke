@@ -2492,6 +2492,9 @@ stale `matched` nothing to add. The pair costs the sweep nothing it was not
 already paying and is the only run that can ever be the nightly's server; it
 stays, and its rate is reported beside this entry's own.
 
+**Amended by D-250.** A leader no longer compacts past a snapshot that it is streaming, while its
+log holds at most four thresholds of entries behind it. The one more install is for a longer log.
+
 ---
 
 ## D-044 — A refusal is durable, and a refused engine does no work
@@ -8363,6 +8366,8 @@ situation's absence with the reason. No pin is left asserting green alone.
 **Amended by D-236.** A learner's catch-up round is asked of every seed whose step from three
 servers to five finished. On one seed in thousands it may not finish, where the leader's log outruns
 a new server (#382).
+
+**Amended by D-250.** The round is asked of every seed again. A leader does not outrun the snapshot that it streams.
 
 ## PROPOSED D-070 — The premerge says what machine it ran on
 
@@ -37434,6 +37439,9 @@ Replay with `cargo test --profile sweep -p ananke-sim --test collection --test r
 `cargo test -p ananke-shard --lib -- collection::tests install::tests server::tests invariants::tests` and
 `cargo test -p ananke-raft --test paper --test membership`.
 
+**Amended by D-254:** a replica that stands in the way of a new one is asked about after one timeout, and not
+after ten.
+
 ---
 
 ## D-167 — A removal is traced at the switch that makes it durable, and a node crashes at its collection (SHARD.md §5, §7, §8, §10; #313; amends D-141, D-166 and D-214; decided under the owner's delegation)
@@ -40353,6 +40361,8 @@ and `cargo test -p ananke-sim --all-features --test left_out`.
   office. The thesis has the old leader take no new request meanwhile (§3.10). That is a change of its
   own ([#299](https://github.com/pchrysostomou/ananke/issues/299)).
 
+**Amended by D-250.** A leader takes no new write while it hands over.
+
 ---
 
 ## D-212 — A re-seeded follower counts behind a fence, and a re-seed that is not whole is not opened (RAFT.md §1, §2, §3; SHARD.md §5, §7, §8, §11, §12, §13; #348, #99; amends D-035, D-049, D-066, D-077, D-129 and D-196; decided under the owner's delegation)
@@ -42625,6 +42635,8 @@ Replay with `cargo test --profile sweep -p ananke-sim --all-features --lib membe
 the_correct_leader_steps_down_on_a_blocked_reseed_and_commits_through_an_open_one`.
 
 **Amended by D-223.** Seed 4088 runs with `EntryLeavesOutAddresses`, the server on which it was found.
+
+**Amended by D-250.** That is decided: it does not, while its log holds at most four thresholds of entries behind the snapshot.
 
 ---
 
@@ -45794,6 +45806,10 @@ claims ask less than before in exactly these cases:
   second claim that seed 9678 does not meet, the one on the compaction. And the first reading of the
   slot took a late copy of a chunk, of a stream that was installed already, for a stream that asks.
 
+**Amended by D-250.** A leader does not outrun the snapshot that it streams. So the membership sweep asks
+again that every seed finishes the step to five servers, without an exception, and the test of the
+exception's reading is gone with it.
+
 ---
 
 ## D-237 — Three checks that would fail a correct run, or pass a broken one, once the sweeps move replicas (`sim/shard.rs`, `sim/raft.rs`; RAFT.md §2; #365, #376, #386; amends D-092, D-134, D-137 and D-143; decided under the owner's delegation)
@@ -47319,6 +47335,17 @@ the sweep, and belongs to the harder moves that are to come there.
   server whose change was given up out of that queue. No run of the variant gives a change up, so none shows
   that line.
 
+**Put right after the merge.** Three points of the review of this entry's last commit. (1) Seed 507 waited
+1.991148 s, so the longest of those waits is 1.9911 s and not 1.9912 s. (2) The test of the deaf leader is
+older than this entry, and nights before it had run its seeds 100 to 999. New was what the test asks of a
+change that is given up. (3) No test held a leader to counting from the first of several equal requests. One
+that starts the silence over at each of them stayed green in 159 tests, and an operator that asks again and
+again would have kept the change of a silent server open for good.
+`every_answer_that_the_leader_takes_starts_the_silence_over` asks for the same change a second time now, one
+tick before the bound, and names that leader
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51977359902)). `left_to_the_change` in the
+simulation of a collection counts from the first request too.
+
 ---
 
 ## D-246 — A node says which replicas it holds, from its memory and without a write to any log (SHARD.md §7, Q31; Stage E, R3; decided under the owner's delegation)
@@ -47635,4 +47662,1050 @@ in place of one map with the range first in its key: it touches every fold, and 
 
 ---
 
-_Next entry: D-249. Add one before implementing anything not covered above._
+## D-249 — A write takes effect once around a split: a server looks at its record of a write before it refuses the key, and a client believes only the server that it asked (SHARD.md §3, §9, §12, Q10; closes the hole of #327 but for a lost record; amends D-147 and D-195; decided under the owner's delegation)
+
+**What went wrong.** A client gives each of its writes a number, and sends a write again under that number while it has
+no answer. Take one write, W. The server that leads W's range puts W in the range's log and keeps a record of it in
+memory: the client, the number, and the place in the log. A copy of W that comes to this server later is not put in the
+log again (D-147).
+
+A split cuts a range in two, and here W's key goes to the new range, the right half. The network can bring a request
+late, or twice. So a copy of W could come to the server that had done W and had split the range since. Its range no
+longer held the key, and it refused the copy (`RangeMismatch`). That was true of the copy and said nothing of W. The
+client believed it, wrote again under a new number to the right half, and W took effect twice. D-195 found this and left
+it open.
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). There are three rules. Each
+is a function of `ananke_shard::once`, and the server and the simulator's client call it:
+
+| Rule | What it closes | Without it |
+|---|---|---|
+| 1. *The server's* (`may_stand`). It looks for a write in its record before it looks whether its range holds the key. A copy gets the one answer of W, or none | A copy comes to the server that put W in the log | W takes effect twice, in 9 events. Test: `a_late_copy_at_the_proposer_after_a_split_writes_once` |
+| 2. *The client's* (`counts`). It believes a refusal, or a "not the leader", only from the server that it sent to last, and only for the range that it named then | W went to one server and then to the leader, and the first one refuses a copy | The client gives W up as unknown, though the leader can still answer. Test: `a_late_copy_at_a_follower_after_a_split_writes_once` |
+| 3. *The client's* (`Sends::all_went_to`). It takes a new number only if it sent the old one to no other server than the one that refused it | A server said "not the leader", came to lead, did a late copy of W and split. The next server refuses | W takes effect twice, in 12 events. Test: `a_late_send_after_a_split_with_an_earlier_one_open_writes_once` |
+
+**Rule 2 prevents no second effect by itself.** A refusal from another server than the last one means that W was sent
+there too, so rule 3 already forbids a new number. Rule 2 spares a write its end as unknown. Without rules 2 and 3
+together, W takes effect twice in 11 events.
+
+**How long the record lasts.** As long as W's entry can take effect.
+- *The log drops its old entries.* The record stays, and a copy gets no answer. Before, the server put W in the log
+  again.
+- *Another leader's entry takes W's place in the log.* Once that entry is committed, W's is gone for good, and the
+  record ends. Until then W's can come back: another server still has it, comes to lead and commits it. A test of the
+  real cores shows that while a range is being moved. A server that has applied a split knows that all entries before
+  the split are committed. So it can refuse the copy: W's entry is gone, or it stands after the split, where it does
+  nothing.
+- *The server puts W in the log again*, since another entry has its place. It remembers both places, as long as the
+  first can still be committed. That takes five voters, or three and one move.
+- *The server gives its range up.* It keeps the records of the 64 such ranges that it gave up last, and answers no copy
+  of their writes. If it gets the range again, the range gets its record back.
+- *A split.* The record stays with the left half. A copy names that range, so it never comes to the right half.
+- *A restart.* The record is lost. As before, a record that has more than 4,096 writes drops those that stand more
+  than 2,048 entries back.
+
+**Why the client gives up and does not go on under the old number.** Rule 3 can leave a client with no number that it may
+use. It then waits for an answer to W until its time is up, and gives W up as unknown. It could send W to the right half
+under the old number. But that range has no record of what the left half did, so W takes effect twice there too, in 12
+events.
+
+**The model.** `once/model.rs` runs the three functions against every order of events of one split on three servers. Its
+network loses, doubles and delays. No write is done under two numbers, and none is reported done and is nowhere. Each rule
+that is left out leads to its harm, and the model prints the shortest order that does. A change runs the smaller searches,
+1.9 million states in 20 s on one thread. A tier of a thousand seeds or more runs all, 12.2 million, and among them two
+elections, and one election with a log that drops entries and a range that is given up. Four larger searches, of 2.5 to
+28.9 million states each, were run once and found the same.
+
+**The simulator.** Three tests in `sim/split/twice.rs` hold or copy the network's own messages, and are the ones that the
+table names. On 1,000 seeds they find one effect with the rules and two without, and then no single order of the
+operations explains what the clients saw. The older code stays behind two switches of the range layer: `SpanBeforeRecord`
+for the server and `ClientTakesAnyRefusal` for the client. With both on, 78 sweeps of 200 seeds run as before, record for
+record. D-147 has three tests of late copies. They keep asking what they always asked, of the older server, and each has a
+twin on the server as it stands, where the copy gets no answer.
+
+**Fifteen breaks**, one at a time, each red in the tests that are named for it. Nine are of the rules
+([eight](https://github.com/pchrysostomou/ananke/actions/runs/51939894757), [the
+ninth](https://github.com/pchrysostomou/ananke/actions/runs/51941656999)): the order of rule 1; its answer when the log
+has dropped W, in the model and in a run; the record that a range gets back; the records of ranges given up; a leader
+that forgets W; rule 2; rule 3; and the wait of the next paragraph. Six are of the record's end
+([here](https://github.com/pchrysostomou/ananke/actions/runs/51955957487)): a record that ends when an entry that is
+not committed has W's place; the records of given-up ranges dropped by the range's number and not by age; a second
+proposal that takes the first one's place; one that never forgets a place; a write forgotten with its last place alone;
+and a rule that knows puts, and no deletes and swaps.
+
+**The other half of #327.** A node's `meta` task tells the range that keeps the map of ranges what the node has changed,
+and asks again when no answer comes. The issue found that each new change and each answer began its wait anew, so a lost
+request could stay lost until the node was quiet. That is mended since D-209: the first request sets the moment when the
+wait ends, and no later one moves it (`Target::begin` in `server.rs`). No test held this. Two do now:
+`a_server_that_answers_nothing_is_left_after_one_period_however_busy_the_task_is` and
+`an_answer_that_names_nobody_moves_the_target_once_and_at_the_tick`.
+
+**Seeds that older tests name.** The client now acts in another way after some answers, so many runs take another course.
+42 tests that run one named seed, and ask for what it once showed, failed at first. With the older client put back and
+nothing else, all 42 pass. With the older server alone, all 42 fail
+([one run](https://github.com/pchrysostomou/ananke/actions/runs/51940261470)). So the client's rules move every one of
+them, and none fails for another reason. One is green again (next paragraph). The other 41 ask what a seed shows on the
+server as it stands, and need another seed or another sentence. Other changes move the same tests, so all of them are
+settled at once, where those changes meet.
+
+**A seed as it was found.** Some tests run a seed with the older behaviours on, so that no later change can move it. For a
+run of one group that was not so: nothing gave its client the older rules. `raft::run_as_found` does. The 200 seeds and
+nine more runs that were compared are the base's again, record for record, 22.5 million records in all
+([here](https://github.com/pchrysostomou/ananke/actions/runs/51943464833), [the base](https://github.com/pchrysostomou/ananke/actions/runs/51943481611)). Without the older client not one of the 200 is.
+`raft::run` itself is what it was on all 200. Five of the 42 tests run so. One is green for it. The other four ask of a
+second seed what it shows today, and that half is still red.
+
+**What it costs the clients.** Every sweep on 1,000 seeds, on the tree before this entry and on this one. The client that
+follows the rules works in 23 of the 78. In 15 of those no figure moved. All 23 together:
+
+| | Before | After |
+|---|---|---|
+| Writes given up as unknown | 435,634 of 2,136,319 (20.4 %) | 433,500 of 2,137,284 (20.3 %) |
+| Reads given up | 142,022 of 1,934,996 (7.3 %) | 140,413 of 1,933,781 (7.3 %) |
+| From a write's first message until the client knows that its key has moved, on average | 13.1 ms | 13.1 ms |
+| The same for a read | 57.8 ms | 57.9 ms |
+
+Rule 3 itself ended 363 writes as unknown, 322 of them on the sharded sweep and 41 on the node's. So the clients pay
+nothing that shows here. The runs before:
+[1](https://github.com/pchrysostomou/ananke/actions/runs/51948809004), [2](https://github.com/pchrysostomou/ananke/actions/runs/51947686494), [3](https://github.com/pchrysostomou/ananke/actions/runs/51947705442), [4](https://github.com/pchrysostomou/ananke/actions/runs/51947724573);
+after:
+[1](https://github.com/pchrysostomou/ananke/actions/runs/51944899536), [2](https://github.com/pchrysostomou/ananke/actions/runs/51945682359), [3](https://github.com/pchrysostomou/ananke/actions/runs/51945704482), [4](https://github.com/pchrysostomou/ananke/actions/runs/51946302711).
+
+**The sweeps that must catch a broken server** catch it as often as before. A night of 1,000 seeds on this tree and one on
+the base with its later commits print 149 rates under the same names ([here](https://github.com/pchrysostomou/ananke/actions/runs/51950072431),
+[there](https://github.com/pchrysostomou/ananke/actions/runs/51944503378)). The largest fall is from 46 to 31 of 1,000, which is 1.7 standard errors, and among 149 rates
+chance gives that. No broken server that was caught there is missed here.
+
+**The rules on a record's end came last,** after these figures were taken: the second place, the entry that is not
+committed yet, and the age of a range that was given up. They move no run. 18,800 runs of the 78 sweeps are the same
+with and without them, record for record ([without](https://github.com/pchrysostomou/ananke/actions/runs/51956122314),
+[with](https://github.com/pchrysostomou/ananke/actions/runs/51956134887)). So the figures stand.
+
+**What stays open.**
+- *A server that restarts* at any time between its proposal and the copy, also before the split, has lost its record,
+  and those of the ranges that it gave up. It refuses the copy, and W takes effect twice (10 events, which a test of
+  the model holds). So does a server whose record was full (4,096 writes) and has dropped W, or that has given up 64
+  other ranges since. A record of the clients' writes that is part of the range's own state, and goes with it, would
+  close this (#21). It would also close every second effect under one number, which needs no split.
+- *Two clients of the simulator* still send a write that was refused under its old number: `right_writer` in
+  `sim/reseed.rs`, and the client of `sim/ranges.rs`. Neither can hide a fault. The first writes keys that nobody else
+  writes, one value each, and no history holds them. The second runs on ranges that never split.
+- *The model* has no time, no merge, no second split and no full record. Its three voters never change, a range that
+  was given up does not come back, and no snapshot replaces a log. So an entry that was replaced never commits there.
+  The tests of the server have those orders: `an_entry_that_is_gone_from_its_proposers_log_can_commit_after_a_move`,
+  `a_record_outlives_a_replica_whose_log_has_not_come_to_the_write` and
+  `a_second_proposal_of_a_write_does_not_make_the_server_forget_the_first`. No run over the simulated network has them.
+
+**SHARD.md.** §3 has the three rules and what they leave open. §9 and Q10 say that the hole of #327 is closed but for a
+lost record. §12 lists the order in which a server reads.
+
+---
+
+## D-250 — A leader does not outrun the snapshot that it streams, and takes no new write while it hands over
+
+Decided under the owner's delegation of 2026-12-10 ([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+The two rules come together because each of them moves the runs of every sweep, so the pinned tests are looked at once. A third one
+of the same kind, a tick that is due goes before the next read (#380), has an entry of its own.
+
+### 1. A leader does not outrun the snapshot that it streams (#382)
+
+**What was wrong.** A leader takes a snapshot when its log has grown by `snapshot_threshold` entries since the last one, and then
+drops the entries that the snapshot covers. A server that is being fed a snapshot did not count for that. So when it had installed
+the snapshot, the next entry that it needed could be gone, and it was fed the next snapshot. That could repeat without end. On seeds
+9678, 31111 and 36588 the two servers that join were still learners when the scenario's driver stopped.
+
+**Decided.** While a leader streams its last snapshot to a server, it takes no new one of its own accord, until its log holds four
+times `snapshot_threshold` entries behind that snapshot (`STREAM_ROOM`). Then it does as before. With several streams it waits for the
+last of them, under the same bound. No commit waits for any of this.
+
+- A take can be under way when a stream begins. When it is done, the leader does not drop its log past the streamed snapshot either,
+  under the same bound. Without this the rule had a hole: the drop comes with that take's end, not with a new take.
+- The answer that ends an install counts as an answer. A server is silent while it installs, and is far behind the log right after.
+  The leader took such a server for one that is gone, and would have fed it the same snapshot again.
+- A stream that was given up holds nothing back, nor does the next one to the same server until something has come from it. A server
+  that is gone would otherwise hold the log at its bound for ever, since the leader begins a new stream at once.
+- A stream that fails because the leader has no usable checkpoint asks for a new one at once, also while another stream goes on. The
+  log is still not dropped past the snapshot of that other stream. With `SharedSnapshotDir` a take empties the directory that a stream
+  at the same index reads. The stream fails and asks for one more take, and on seed 680 a leader takes several times in a row by this.
+
+**Not chosen.** Way 1 of the issue, to keep taking snapshots and only keep the entries: it writes checkpoints that nobody uses.
+Way 3, to count a learner's rounds and give up: it names the problem and does not repair it.
+
+**What the rule does not promise.** It is about a leader and its own streams. A stream goes on when its leader has lost the office, and
+the next leader knows nothing of it. So an install can still end behind the log of the server that leads by then. That is no row: the
+next leader takes the server on anew and feeds it under the same rule.
+
+**Figures.** On 20,000 seeds of the membership scenario (0 to 9,999 and 20,000 to 29,999) leaders began 139,045 streams and heard of
+97,424 installs. 484 times a leader cut its log past a snapshot that it was still streaming, each time one whose stream it had given
+up, and never at the bound. 7 of the installs ended behind the log of the leader that had streamed them, all of such streams.
+50,000 seeds, as found ([1](https://github.com/pchrysostomou/ananke/actions/runs/51940286814), [2](https://github.com/pchrysostomou/ananke/actions/runs/51952621284)) and [now](https://github.com/pchrysostomou/ananke/actions/runs/51953997725):
+
+| | as found | now |
+|---|---|---|
+| installs that ended behind the log of the leader of that moment | 143,581 | 7,100 |
+| runs in which one server had two or more of them in a row | 14,731 | 3 |
+| the longest such row | 18 | 2 |
+| runs whose step stayed unfinished | 3 | 0 |
+| the slowest step | 9.1 s | 4.2 s |
+| entries behind a snapshot when it was installed, median and most (the bound is 48) | 12 and 33 | 11 and 36 |
+| a leader's longest log | 32 | 42 |
+
+D-236 let the scenario leave the step unfinished on a few seeds. That exception is gone.
+
+### 2. A leader takes no new write while it hands over (#299)
+
+**What was wrong.** An operator can ask a leader to hand over to another server. The leader waits until that server has its whole log and
+asks it to stand (`TimeoutNow`). It went on taking writes meanwhile. A write that came just before the vote request made the leader's
+own log the better one, so it refused its vote: in 1,776 of the 13,973 hand-overs of five sweeps that ended its office. After 918 of the
+13,973 it led again next.
+
+**Decided** (thesis §3.10). From the operator's request on, the leader refuses a write and a change of voters. It answers as a server that
+does not lead, and names the server that it hands over to. After one minimum election timeout by its own ticks it stops handing over,
+whether the other one was still behind or was not elected, and takes writes again.
+
+- The lease does not come back in that term (D-215): the vote request can still be on its way.
+- The leader's own entries go on: the new configuration after the joint one, what a change needs that was accepted before, and the
+  fence behind a follower that lost its store (D-212). See what is not covered.
+- If such a change leaves the other server out, the hand-over ends when the change comes into force, since nobody would take over
+  then. So a leader that becomes the only voter refuses nothing.
+- A second request for the same server does not lengthen the time. One for another server begins a hand-over of its own.
+- A split that is refused for this takes no range id.
+- The trace has two new events, `RaftHandOver` when it begins and `RaftHandOverEnded` when the leader was not replaced.
+- What a node says of its replicas (D-246) follows this. A leader whose time ended before `TimeoutNow` left says no longer that it
+  hands over. The run that lays these answers beside the trace reads the two events, and asks its leader several times now.
+
+**Figures.** 1,000 seeds of each of five sweeps ([run](https://github.com/pchrysostomou/ananke/actions/runs/51938457784)):
+
+| | as found | now |
+|---|---|---|
+| hand-overs that ended the old leader's office | 13,973 | 13,000 |
+| of these, the old leader refused its vote to the server that it had asked | 1,776 | 99 |
+| the old leader led again next | 918 | 171 |
+| time without a leader, on average | 18.0 ms | 13.9 ms |
+
+Clients get as many answers a second as before: 34.4 and now 35.1 on one group, 32.7 and 33.1 on the node, 64.2 and 65.0 in the sharded
+sweep, 37.0 and 37.0 in the membership scenario, and 47.2 and 46.6 in the one of one group.
+
+*Fewer hand-overs end an office*, since a leader gives one up now ([run](https://github.com/pchrysostomou/ananke/actions/runs/51952877195)). As found it waited without end for a
+server that was behind, and asked it whenever it had caught up. On the node 680 offices ended that way, later than the time that a
+hand-over has now, and 338 in the sharded sweep. Now none does: 780 and 457 hand-overs are given up, and the operator has to ask again. A
+hand-over whose server catches up within the time goes as before (842 offices and now 783 on the node, 516 and 500 sharded).
+
+*The 99 that still refuse.* 66 of the requests came after the hand-over's time, when the leader took writes again. The reason of each of
+the other 33 was read from the core ([run](https://github.com/pchrysostomou/ananke/actions/runs/51952877195), [two traces](https://github.com/pchrysostomou/ananke/actions/runs/51954082962)). In 32 another rule did its work, and in most of
+them seconds and terms after the hand-over: 17 had started again and kept the promise of a start (D-215), 2 followed a later leader, 11 had
+voted in that term already, one had the asked server's first entry as a leader before its request, and one answered a later election. The last
+one is below.
+
+The sharded sweep's client that tries three nodes for one write (`ask_once`) is answered as often as before: 497 of 635 writes, and now 517 of
+653 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51953363348)).
+
+### The runs as they were
+Each old behaviour is a variant of the cores: `TakesWhileItStreams` (bit 38) and `WritesDuringAHandOver` (bit 40). They are in
+`RAFT_AS_FOUND`. With both on, every run is the one from before, record for record: 87 kinds of run at 1,000 seeds each
+(this tree's in runs [1](https://github.com/pchrysostomou/ananke/actions/runs/51932044828) and [2](https://github.com/pchrysostomou/ananke/actions/runs/51938910087), the base's in [3](https://github.com/pchrysostomou/ananke/actions/runs/51933439007), [4](https://github.com/pchrysostomou/ananke/actions/runs/51934372890) and [5](https://github.com/pchrysostomou/ananke/actions/runs/51935480814)).
+The first rule alone moves 9,044 of the 73,000 runs of 73 of these kinds, the second 46,932, and both together 52,206. In the sweeps of one group, of the
+node and of ranges each of them alone moves between 74 % and all of the runs. A run with a hand-over always moves by the
+second one, since its trace has a new event.
+
+### What holds each rule
+`a_leader_takes_no_snapshot_while_it_streams_the_last_one`, `a_fed_server_finds_what_it_needs_next_in_the_leaders_log`,
+`a_take_that_was_under_way_does_not_cut_the_log_past_a_stream`, `a_stream_to_a_server_that_is_gone_holds_no_snapshot_back`
+(crates/ananke-raft/tests/snapshot.rs), and the seven tests of crates/ananke-raft/tests/hand_over.rs. A split asked while a leader hands over is in
+`a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id`. Fourteen breaks, one for each part of the two rules, turn
+them red (runs 51930315935, 51931145545, 51931594893, 51960312695). A break of check 13 turns its directed run red (51937410675).
+
+Two tests run these rules beside D-245's in one leader (crates/ananke-raft/tests/silent.rs).
+`a_change_and_a_hand_over_end_each_by_its_own_clock` has the change of a silent server end while the leader hands over, and the other way
+round. `a_silent_server_holds_a_snapshot_back_no_longer_than_its_change` has the log cut in the end where a silent server was being fed.
+Four breaks turn them red ([run](https://github.com/pchrysostomou/ananke/actions/runs/51978385969)).
+
+The operator of the node's sweep now asks for a hand-over every 150 ms, until the server that it names has led once. `IdBlockResumed` needs a server
+that starts again and then does a second split, and the operator asks for that server right after its start. Asked once, the leader gave the hand-over up
+in most runs before the server had the whole log, and the shape was there on 5 of 100 seeds. A leader as found went on for as long as it led: 26 of
+100, and the variant was caught on 80. Asked again, it is there on 36, and the variant is caught on 94
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51959340704)). A leader as found is still asked once. The figures above are of runs whose
+operator asks once. In them the variants' 96 other rates stay within three standard errors
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51952606796), [with the rules](https://github.com/pchrysostomou/ananke/actions/runs/51937069473)).
+
+Three tests of D-215 (crates/ananke-raft/tests/lease.rs) changed the voters right after a hand-over, which is refused now. They let its
+time pass first, and assert what they asserted. Three walks of the sim
+library that are named by their number go on the cores as they were (`Rules::as_found`, sim/returning.rs). The run of check 13
+(sim/ranges/deposed.rs) had the old leader take a change right after it handed over, which no leader does now. Its next leader is elected without a
+hand-over instead: the run cuts the old one off right after it has counted its answers, so it leads for nearly two shortest election timeouts more.
+It judges the first 20 seeds on which one of the other two is elected in that time.
+
+### Not covered
+- **The leader's own entry can still put it ahead of the server that it asked.** On seed 876 of the sharded sweep the leader of range 43 asked
+  server 1, which had its whole log. 4.3 ms later the answer of server 2 said that it had lost its store, and the leader appended the fence's no-op
+  (D-212). So it refused server 1's request. Server 2 votes for nobody on a store that was built anew (D-035), so server 1 had no majority, and the
+  range had an ordinary election. That is one of 13,000 hand-overs. The fence cannot just be left out: it is what lets the follower count again.
+- An operator that names another server again and again can hold writes back for as long as it does so. So can one that asks again for a server that
+  can never lead, such as one on a store that was built anew: writes wait for 100 of every 150 ms until it stops.
+- **A stream that failed just before its change ended.** The snapshot task can report a failed stream right before it is told to end it
+  (D-245). If the same change is asked for again within those few steps, the report reaches the new stream. The log then keeps no room for
+  it, and the server may be fed once more. Nothing else follows, since what a leader knows of a server's log does not come from there.
+  This was read in the code and not run.
+
+---
+
+## D-251 — A placeholder votes where its engine has never held the range (SHARD.md §5, §8, §10, §12, Q22; #220; amends D-033's exception in D-109, D-113 §6 and D-142; decided under the owner's delegation)
+
+**In short.** After a split, a node that was behind can know of the new range and have none of its data. Such a node voted for
+nobody. If another node then lost its disk, the new range could elect no leader and served nobody again. Now such a node votes, if it
+has never held the range: once in a term, and with its vote on the disk before it answers. On a slow disk the range gets its leader and
+may still not come back ("What it does not mend").
+
+**What was wrong.** A split of range P makes a right half R with P's three voters. Each node makes its replica of R when its
+own replica of P applies the split. A node that was behind may never apply it: P's leader sends it a snapshot from after the
+split, and that has P's left half alone. Such a node has nothing of R but a *placeholder*, a note in memory that somebody sent it
+a message of R. A placeholder voted for nobody (Q22, D-109). A node that lost its store votes for nobody either (D-035). So:
+
+| node | has of R | votes |
+|---|---|---|
+| 3 | a replica | yes |
+| 1 | had one and lost its store | no |
+| 2 | a placeholder; P's snapshot took it past the split | no |
+
+Nobody is ever elected, though one store was lost. No key of R is served again, and only a leader of R could give node 2 its
+replica (#220). It takes no lost store at all where both other nodes were taken past the split. That was 43 of the 46 ranges
+that #220 counted in ten thousand seeds.
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+### The rule
+
+1. **Who votes.** A placeholder answers a request for a vote as a Raft server with an empty log does, if its node's engine, which
+   is all that the node has on its disk, has never held the range. It is silent, as before, in three cases: where the engine was built
+   anew after its store was lost (a re-seed, D-035), where the node has a mark that says it held a replica of the range and deleted it
+   (D-211), and while a replica of the range is on the node or being made there. A start can also find something of a range that is
+   neither a replica nor a promise. No node that is right writes that, and the placeholder of such a range is silent too.
+2. **The promise.** The term and the vote are on the disk, under the range's own prefix, before the answer leaves. A node votes
+   once in a term, over a restart too.
+3. **The promise goes on.** Whatever makes a replica on that node, the apply of the split or an install, reads the promise. The
+   replica starts in the later one of the promise's term and its own, with the vote where the term is the promise's. From the
+   reading to the write the placeholder is silent. If no replica comes of it, the placeholder votes again.
+4. **Everything else stays.** A placeholder acknowledges nothing, confirms no read, promises no lease and never stands. It
+   answers an append as a refused server does.
+5. **A record with nothing beside it.** A start that finds a term and a vote of a range, and nothing else of it, has found a
+   promise. That is no replica and no damage. The record stays when the range ends. Range ids are never given twice (Q17), so
+   nobody asks for it again. A replica's removal takes it away with the rest of the range's state, and the mark goes on with the
+   replica's own term and vote.
+
+`Past::may_vote` and `Promise` (`crates/ananke-shard/src/promise.rs`) are points 1 to 3 as functions.
+
+### Why it is right
+
+Let e be an entry of R that is committed in term t, and c a candidate that is elected in a later term.
+
+1. **e is on a majority without the placeholder.** Its node H has acknowledged nothing of R: not now, since a placeholder does
+   not, and not earlier, since its engine has never held R.
+2. **c has a majority of votes.** Two majorities of one configuration share a server X. X acknowledged e, so X is not H. X voted
+   for c. It did so after it had e, or it would have been in c's later term and refused e. So it compared c's log with one that
+   holds e, and c has e. H's vote says nothing of c's log and need not: X has judged it.
+3. **A joint configuration** asks for a majority in each of its two voter sets, for a commit and for a vote. There is such an X
+   in the set that both sides counted by, and Raft's proof of the change of voters needs no more of a voter than 1 and 2.
+4. **When H gets its replica,** it is in the promise's term or a later one. So it refuses appends of a term that it has voted
+   past, and what it acknowledges from then on comes after its vote, as at any server. What an install itself acknowledges was
+   committed before.
+5. **When H loses its store,** the promise is lost with it. The new engine is one that a re-seed built. Its placeholder is
+   silent, and says in its answers that a store was lost. So R's leader counts the node only from a point in its log that lies behind
+   the loss, the fence of D-212. That was there already, for a replica that the lost engine may have had.
+6. **A lease** rests on promises of a majority to elect nobody else. A placeholder makes none, so it is not in that majority, and
+   a new leader needs the vote of somebody who is.
+
+**The model** (`crates/ananke-shard/src/promise/model.rs`) runs these functions with Raft's other rules in every order that its
+bounds allow: nodes that lag, restart and are
+made a replica slowly; one store lost, or two; a change of one voter for a fourth node, with a store lost or without. Two settings
+are searched whole. The other five stop at 700,000 states, which is every order of fewer than 14 to 21 steps. It asks in every state for one leader a term, for every committed entry on every later leader, and for a
+voter that can be elected where at most one store is lost. No order breaks the rule. Without any one of the rules above, and
+without the fence, it finds an order that does:
+
+| without | what goes wrong | steps |
+|---|---|---|
+| the vote | nobody can be elected; no store is lost, or one | 2 |
+| the silence on a rebuilt engine | two leaders in one term | 8 |
+| the silence after the node has left the range | two leaders in one term | 19 |
+| the silence while a replica is made | two leaders in one term | 8 |
+| the promise on the disk | two leaders in one term | 9 |
+| the promise at the split's apply | two leaders in one term | 8 |
+| the promise at an install | two leaders in one term | 11 |
+| the refusal to acknowledge | a leader lacks a committed entry | 10 |
+| the fence of D-212 | a leader lacks a committed entry | 11 |
+
+The run is [51930886555](https://github.com/pchrysostomou/ananke/actions/runs/51930886555).
+
+### Who may write the term and the vote, and when
+
+1. A placeholder's vote, the split's apply that makes the replica, and an install that makes it write the same key. A replica's own
+   writes come after its creation, and its removal keeps the hold below to its end.
+2. All three write under the one hold that a node has for each range (`SwitchOrSplit`, D-214). So two of them never overlap.
+3. A vote takes the hold in the step that decides it, if it is free, and lets go once the vote is synced, written in the trace and in
+   the node's table of promises. A placeholder that finds the hold taken gives no answer, because the task that votes may not wait.
+4. A maker waits for the hold, reads the promise, writes the replica's state with it, and lets go once the range is in the table of
+   the node's replicas. A vote looks at that table after it has the hold. So no vote's write lands after the maker's.
+5. The answer leaves after the sync. A node that dies before it has told nobody.
+
+**What shows it.** Two tests of the host put a vote's write in the way of whoever makes the replica. In
+`a_placeholders_vote_is_written_before_its_answer_and_before_a_maker_reads_it` the test makes it. In
+`a_replica_is_made_with_the_vote_that_is_on_its_way_to_the_disk_whoever_makes_it` the node's own makers do, an install into the
+placeholder and `ServerApplier::split`. Each waits, and R starts in the vote's term and with the vote. The second test fails where the
+split's apply lets the promise go before it has read it, and where either maker reads it before it has the hold. For an install, that
+test is all there is: no directed run reaches `ReplicaForgetsPromise` there, because the install's stream brings the leader's term,
+and then a second candidate of that term is refused its pre-vote.
+
+An append from a term before the promise's is refused with the promise's term, as at any server, so its leader steps down. An append
+raises no promise. A pre-vote is granted for a later term, unless the node has heard a leader within a minimum election timeout or has
+not run for that long (D-215). `a_placeholder_votes_for_nobody_while_it_hears_a_leader` holds these, to the millisecond.
+
+### What the trace says, and what check 20 asks
+
+Check 20 was "a placeholder grants nothing", and every grant was a violation. A correct node's trace now says what its placeholder
+has promised (`RangePromised`): when the placeholder is made, which after a restart is what the disk had, and after each vote's
+write, before the vote. Check 20 is "a placeholder votes once" (SHARD.md §8). It names a grant where the node has lost a store or
+has held the range, a grant with no such promise behind it, a promise that goes back, a promise said beside a replica of the range,
+and a replica that does not go on from the promise. The one on a promise beside a replica is for a trace of the simulator, which
+has one thread. A split says that R's replica is there before it puts R's descriptor where a request is looked up. With several
+threads a request could come between the two, and a correct node would be named.
+
+`UninitialisedReplicaVotes` keeps nothing, so it says nothing, and the check names its first grant as before, a pre-vote or a vote.
+Each of its grants is still named alone. A vote that a restart has lost is named when the node makes the placeholder again, so no
+second candidate has to ask.
+
+### A request that comes while the replica is being made waits
+
+A candidate asks for a vote once in its term. A node that is making its replica of R dropped what came for R meanwhile. Before the
+rule that was a pre-vote, and a new right half asks for that again every heartbeat interval (Q21). With the rule a placeholder grants
+the pre-vote, the candidate stands, and its one request can reach the node while the node's own apply of the split makes the replica.
+Lost there, it cost the election a whole timeout.
+
+So the node keeps the request that comes while R is held, or while R's new core is on its way to the `raft` task
+(`SwitchOrSplit::keep`). It keeps one for each range, the first of the latest term, since that is the one that gets a server's vote.
+The `raft` task steps it into the core as soon as it has that, before the core's first tick. The core starts with the promise, so it
+refuses a second candidate of a term that the placeholder voted in. A request that comes while a placeholder's vote is being written
+is asked anew once the vote is on the disk. Where a maker ends with no replica the request is dropped, and a restart forgets it. A
+pre-vote is not kept, since it comes again. The network can bring any message that late, so the argument above needs nothing new, and
+check 20 judges the core's vote as any other. `VoteRequestNotKept` drops the request as before, and
+`a_request_for_a_vote_waits_for_the_replica_that_is_being_made` runs both.
+
+Over 1,000 seeds of the directed split in which one node is cut off from the split (SHARD.md §12, shape (ii)), in milliseconds from the
+split's first apply to the right half's first leader:
+
+| | median | p90 | p99 | longest | elections of 100 ms or more |
+|---|---|---|---|---|---|
+| the request is kept | 16.3 | 31.3 | 35.8 | 39.7 | 0 |
+| `VoteRequestNotKept` | 16.8 | 140.1 | 202.0 | 213.6 | 152 |
+| no placeholder votes | 32.5 | 47.0 | 52.2 | 54.7 | 0 |
+
+### A leader counts no answer that says more than its own log holds
+
+A sweep of `IdBlockResumed` stopped a node in the core: a leader's `last - matched` went below zero. The variant gives one range id to
+two ranges. On seed 6 of the node's sweep range 3 split at index 35 and made range 22 on nodes 1 to 3, and node 3 led it with a log to
+index 45. Then range 2 split at index 76 and took the id 22 again. The apply wrote the second range's state over the first one's on
+each node, while the core of the first ran on. Node 3's snapshot of 22 was one of the second range, to index 76. Node 2 installed it,
+and node 3's core took 76 for how far node 2 had its own log. No placeholder had voted for 22.
+
+A leader only appends, and what a follower holds of its log came from it. So an answer that says more than the leader's log holds is
+about another log. The leader leaves out all of it, whether it is a follower's answer or the end of a snapshot's stream, and traces
+`RaftAnswerBeyondLog`. Counted, it could commit an entry that the follower never had. The correct node's sweeps assert that there is
+none. Measured before the guard, over 6,000 seeds of the node's sweep under `IdBlockResumed`: 5 with this rule and 1 where no
+placeholder votes, each on an id that two splits had named. So it was there before the rule. The rule may make it more frequent on
+that broken node, and these counts do not show it. The correct node had none on 1,000 seeds of that sweep, 1,000 of the sharded one and 200 of each directed run.
+
+### What the directed runs show
+
+A directed run builds one case on purpose, and its seed varies the times. `sim/split/placeholder.rs` builds the case of the first table
+above. What follows held on all of 1,000 seeds, and the test's bounds on
+[10,000](https://github.com/pchrysostomou/ananke/actions/runs/51962991990) too:
+
+- **#220 itself.** R's leader loses its store, another voter is behind the split, and the one that is left has R. It leads R 149 ms after
+the loss at the median and 206 ms at most, with a placeholder's vote. A client's first write to R is answered after 574 ms at the median and
+766 ms at most. On the 10,000 seeds the longest are 208 ms and 806 ms. The test asserts 500 ms and 1,500 ms. Under `PlaceholderNeverVotes` R
+has no leader in the eight seconds that the run goes on.
+- **A vote that is lost.** Two candidates ask one placeholder in one term, with a restart of its node between them, or the split's apply.
+The correct node votes for the first alone. Under `PlaceholderVoteNotDurable` and `ReplicaForgetsPromise` two servers lead R in one term.
+Under the second one, on 8 of the 1,000 seeds, the first of the two led before the crash. On seed 83 node 1 led term 2 by the vote of node 2's
+placeholder, node 2's own split forgot that vote, and node 2 stood in term 2 again. The test counts the leaders of the whole run.
+
+**A leader's office while its followers have no replica.** A leader gives up its office when it has not heard from a majority of the voters
+in a window of one minimum election timeout, 100 ms here. A follower without a replica counts for that only in a window in which it
+acknowledged a chunk of its snapshot (D-049). Before the first chunk the leader can lose its office, and the next office begins the stream
+anew. So on 602 of the 1,000 seeds R had more than one leader, and 3 at most, as on the 10,000.
+
+**The length of the stream adds no office.** The same run with 64 KiB in R, in chunks of 128 bytes, streams R's snapshot for 4.5 to 5.2 s,
+which is more than 44 windows. Over 1,000 seeds no office began inside the stream that gave R its second replica, and every seed answered a
+write, after 5.2 s at the median and 6.0 s at most. R had one office before that on 412 seeds, two on 547, three on 38 and four on 3. On the
+10,000 seeds it had five at most, and a write was answered after 6.1 s at most. The test asserts that no office begins inside that stream,
+and six offices at most. Where an acknowledged chunk keeps no office (`RefusedNeverCounts`) R had 25 to 30, and no second replica and no
+answer on any seed ([run](https://github.com/pchrysostomou/ananke/actions/runs/51950653285)).
+
+**What comes before the first chunk does add offices.** The leader takes its snapshot and opens the stream. The take goes on when the
+office ends, and the next office streams what it wrote. But a stream has the leader's term in its identity, so each office opens it
+anew (#410). A follower that has no free place for R's snapshot, because it takes in others, acknowledges nothing either. D-238 sees to
+it that a place comes free. That last case is by reading, and no run shows it.
+
+**Two older pairs.** `a_split_that_ignores_a_right_half_makes_one_over_it` and `..._removes_its_keys` run with `PlaceholderNeverVotes` added, as
+the node was before D-214. Without that, check 20 names their variant too: its split takes no hold of R, so it loses a placeholder's vote. That
+is so on 38 and 36 of 200 seeds, and on none for the correct node.
+
+**Shape (iii) looked for the wrong sync.** It crashes node 4 at its first sync after its commit of the split. A placeholder's vote is a sync
+too, and on 32 of seeds 0 to 199 it came first, so node 4 crashed before its apply. The run passes over a sync at whose instant node 4 says
+`RangePromised`. Nothing that it asserts has changed.
+
+### What the meta bound no longer excuses
+
+The bound on how soon meta names every range (D-113 §6) excused a right half that nobody can lead, because of #220 and until it is
+mended. Now it excuses such a range only where the votes of its placeholders do not make a majority either
+(`RightHalf::still_excused`): two voters lost their stores, or one did and the other had left the range, or no voter has it. In the
+first two cases the rule on majorities already counts the range as one that can elect nobody, and the bound asks nothing of it. So
+the exception decides in the third alone, where every voter that could vote has nothing of the range. #220's own shape is asked like
+any range. A voter whose split made no R beside a part of it (D-214) is not among those that vote: its replica of P is quarantined,
+so its node has lost a store. Over 1,000 seeds of the sharded sweep the exception takes no range, and none ends with nobody who can
+lead it. Without the rule 21 ranges on 17 of the same seeds do ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957242894)). The bound itself holds on all of them either way, so what
+shows the narrower exception is a unit test.
+
+### What the pre-vote check reads of a promise
+
+The check asks that a server that is cut off ends the isolation in the term that it began it in. It read that term from the replica's
+creation and from what its core said. A node whose placeholder promised a later term has that one on its disk, and the replica that is
+made there starts in it, but the trace says so only when the core speaks. On seed 441 of the sharded sweep node 1 promised term 2 for its
+range 14, its split made the replica over a floor of term 1, the isolation began 0.8 ms later, and the core said term 2 inside it. The
+check read a raise from 1 to 2 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957242894)).
+
+Now the isolation may end in the promised term too, if that is the later one, and in no other. The promise has to be the same node's and
+the same range's, and made before the isolation by the step that took the request for the vote. Its record has that step's time now, as
+the vote's has. It counts until the replica has said a term of its own, or the store that it was written in is lost.
+
+An install can make the replica inside the isolation, by a stream from a term before the promise's, and its core can say its first term
+after the isolation. Then nothing in the isolation says a term. The check read that as term 0 and would have named a correct node, "from
+1 to 0". Now it asks nothing of a window that ends without a term. No run had come to it: a reviewer found the order by reading.
+
+### What the new tests weigh
+
+The seven new tests of `split` weigh 17,753.2 CPU seconds together, 9 % of the table before them, and
+`a_removal_that_a_crash_cut_from_the_trace_is_told_by_the_start_after_it` weighs 176.7 where it weighed 156.2. They were weighed as
+`scripts/nightly-shards.txt` says, on two machines ([run](https://github.com/pchrysostomou/ananke/actions/runs/51955867279)).
+
+### Where it is not what was asked
+
+The ruling's text also has a placeholder silent where *a part of the range* is on the node: a range that R has split into, which
+came there first (D-214). The rule leaves that out, for three reasons. A node that got such a range from its leader's stream has
+never held R, so 1 and 2 above hold for it. The placeholder could not ask, since it knows R's id and not its span. And with it a
+range without a leader is back: R splits once more, the new range reaches node 2 before R does, node 1 loses its store, and nobody can lead R. The
+model finds that order in nine steps, and no harm without the clause.
+
+### What it does not mend
+
+**A node whose disk is slow** (#410). If every file operation takes some milliseconds on the one node that still has R, R gets its
+leader and may still not come back. This is #220's run with such a delay from the loss on, 200 seeds of eight seconds for each line:
+
+| one file operation | R answered a write | offices until then, or until the end |
+|---|---|---|
+| 5 ms | on 200 seeds, after 2.0 s at the median and 3.8 s at most | 4 to 12 |
+| 10 ms | on 10 seeds | 9 to 28 |
+| 20 ms | on none | 18 to 23 |
+
+At 10 ms an office ends 72 ms after its election at the median, because no chunk was acknowledged in a window. The leader needs 116 ms
+to open the stream. So most offices are over before their first chunk goes out, and the next one opens the stream anew. The snapshot is
+not taken anew for that reason. (Before R's second replica it was taken more than once on 122 seeds at 5 ms and on 108 at 10 ms, and
+why was not looked at.) On 17 seeds at 10 ms and on 2 at 20 ms the run did not get as far as the case it is about. No check
+failed on any seed ([the offices](https://github.com/pchrysostomou/ananke/actions/runs/51950930830), whose page is red for another
+case in it, and [the rest](https://github.com/pchrysostomou/ananke/actions/runs/51951625094)).
+
+Before the rule such a range had no leader at all, so nothing is worse. That is an inference: the old node did not run on a slow disk.
+The delay is on reads and opens too, which the cache of a real disk mostly saves, so these runs do not say how slow a real disk has to be.
+
+So #220 is done with this entry for a node whose disk is not slow, and for a slow one it is not. #410 is the piece that comes next, and
+the run above is its test.
+
+**The first copy of a right half can be the only one.** Until R has committed an entry of its own, nothing says that a second node has R. P's
+snapshot from after the split takes R's keys away on a node that never applied the split, and does not bring them. If that has
+happened to two nodes and the third one loses its store, R is gone, with writes that P had acknowledged. No vote can mend that,
+and nothing did before. What changes is how long it can last: R now has its leader at once, and the leader brings the others
+their copies. The model has the order in three steps (`Found::gone`).
+
+**A disk that was emptied** (#43). A node that starts on one under an id that was in use has no re-seed, no mark and no replica to
+show, and it votes for ranges that its lost disk had held. RAFT.md §1 forbids such a start, and nothing in a cluster sees one. Before
+this entry such a node voted for no right half until an install had made its replica.
+
+**Two impaired voters** (#44). With two stores lost, or with one node on a rebuilt engine from before R and one store lost, one
+voter is left that may vote, as before.
+
+**A group that no start can read** (point 1 above), one with a descriptor of a later version for example. Its placeholder is silent,
+and nothing tells an operator why. Two unit tests hold the search at the start and the silence, and no test holds the line between
+the two.
+
+### Not chosen
+
+- *A voter's vote in memory.* A restart between two candidates of one term gives two votes.
+- *Bringing node 2 its replica without a leader of R.* A replica that is not told by a leader what is committed cannot give a state
+  that anybody may install.
+- *Votes of a rebuilt engine for ranges that are younger than the loss.* The node cannot tell which those are.
+- *A core for each placeholder.* It would write a term for every append that it hears, and hold a log for nothing.
+- *A candidate that asks again every heartbeat interval in its term.* That is Raft's own retry and as safe, and it mends a request
+  that the network lost too. It moves every run, those where no placeholder votes among them.
+
+---
+
+## D-252 — The pinned runs that D-249, D-250 and D-251 moved, looked at one by one (`sim/tests/raft.rs`, `sim/tests/node.rs`, `sim/tests/shard.rs`, `sim/membership.rs`; CLAUDE.md's pin rule; after D-236; decided under the owner's delegation)
+
+A pinned test runs one seed on which a fault was once found, and asserts how that fault came about (CLAUDE.md).
+Three decisions stand together here and move nearly every run with several servers: the client sends a refused
+write to another server after a pause (D-249), a leader does not outrun the snapshot that it streams and takes
+no write while it hands over (D-250), and a placeholder votes (D-251). Forty-three pinned tests failed on the
+three together.
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). Each of them is
+settled as in D-221 and D-236, with what it needs of these three:
+
+- **As it was found.** Where a pin lost its mechanism, the old seed also runs with the rules of the three
+  decisions off, and the test asserts the mechanism there as before. Seven tests of one group have no such run.
+  They assert what the server does as things stand, and where a mechanism left them, another pin holds it: seed
+  5909's pair for 132, seed 680 for 5909's index that is taken twice, and seed 4 for 5 and 10.
+- **As things stand.** The old seed runs with the rules on as well. Where it has lost the mechanism, the test
+  says so, so that a later change which brings it back is seen.
+- **A new seed beside it.** The lowest of seeds 0 to 999 that shows the mechanism as things stand is pinned with
+  it. Where none of the thousand shows it, the pin stands on the run as found, and the text names it.
+
+No bound is wider, no assertion is gone without one in its place, and no sweep has fewer seeds. The correct
+server fails no check in any of these pinned runs.
+
+**A run as found is the run that was found.** With the rules off a run has to be, record for record, the one from
+before them. That was compared on 78 kinds of run at 200 seeds each. On 76 it holds against the tree with D-243 to
+D-248 alone ([before](https://github.com/pchrysostomou/ananke/actions/runs/51968185623),
+[after](https://github.com/pchrysostomou/ananke/actions/runs/51966809914)), and on the other two, where a server
+stays silent, once D-245's rule is off on both sides ([run](https://github.com/pchrysostomou/ananke/actions/runs/51970159950)).
+
+**Two things came out that were no pins.** One is a check that would have failed the correct node on the first
+refused store that a run reached (below, "A refusal of the node's store"). The other is seed 612 of the sharded
+sweep, on which a range had a leader and committed nothing for 2.2 s. An old replica stood in the way of the one
+that the range needed (ananke#415).
+
+### One group of servers
+
+"Main" is the run before D-249 and D-250. All figures: [run
+51968044048](https://github.com/pchrysostomou/ananke/actions/runs/51968044048), seeds 0 to 999.
+
+| Test | Seed | Pinned for | What the run does now | What the test asserts now |
+|---|---|---|---|---|
+| `the_seed_42_trace_is_written_for_the_studio` | 42 | the bytes of the trace | the client's rule moves it first: at 1.544 s a refused client waits out its pause, where it sent the command to another server at once | the new hash |
+| `seed_5909_which_the_nightly_found_stays_green` | 5909 | D-042's reset and re-seed of a refused server | no server refuses its store, as before | the path on the run before D-231, and its absence now, as before |
+| `seed_5909_passes_under_both_bugs_together_which_is_the_finding` | 5909 | D-042's half under the pair, and no wedge | the pair leaves server 3 stale and uncounted, refused at 16.707 s; no run takes an index twice | the stale and the uncounted set of each run, and that no index is taken twice |
+| `seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge` | 132 | that the pair's wedge is out of reach | every run refuses a store; nothing is stale and nobody uncounted | the servers that each run refuses, both sets empty, and the reset and re-seed of servers 1 and 3 where the leader keeps D-042's rule |
+| `seed_119_which_pinned_the_refusal_that_is_not_durable_before_the_layout_refuses_nothing` | 119 | that a refusal is there and no loss | refuses nothing, as before | unchanged; its older half runs as before D-231 |
+| `seed_2605_which_the_nightly_found_is_an_adoption_window_and_still_catches_the_variant` | 8261, 2605 | a timer gap that holds a completed install (D-063), and the catch of `ResetTimerOnAnyRpc` | 8261 has no gap; 2605 under the variant is caught by the timer check itself, over the first of three gaps | the gap of 8261 and the catch by liveness on main's run; no gap as things stand; the timer check's catch |
+| `seed_6325_which_the_nightly_found_stays_green` | 6325, 6 | a crash inside an adoption (D-041) | 6325 as built has no such crash; 6's falls into server 3's and passes as built | 6325's crash on main's run and its absence now; the whole mechanism on seed 9 (41 seeds have it, 43 on main) |
+| `seeds_3085_and_4065_which_the_nightly_found_linearize_inside_the_budget` | 594 | D-080's window of twelve operations open at once | 227 operations on its key and three open: a refused client waits out its pause (D-249) | the window on main's run, and its absence now on all three seeds. No seed has it (main 2) |
+| `the_nightlys_eleven_variant_catches_of_the_trace_timestamp_gap_are_not_catches` | 11 seeds | no straddle, and which leaders leave a follower uncounted | no straddle; the named isolation comes on 6691 alone; 3863, 4713 and 6691 step down with one uncounted | both lists |
+| `the_nightlies_removed_catches_meet_the_sweeps_assertions` | 28 seeds | no catch of the nightlies comes back | five isolations come (6691, 5051, 5879, 5918, 6717); 2305, 5153, 6366, 6717 and 9557 are caught, each by its own variant's bug | the list, and each catch in its words |
+| `membership::tests::seed_4088_loses_the_one_write_its_range_is_asked_for_after_the_heal` | 4088 | a range whose one write after the heal is lost on the way | the clients of D-249 ask for others | unchanged, on the run as found |
+| `seed_687_which_the_premerge_found_stays_green` | 687 | D-044: a loss that a refusal must not forget | no store is refused for lost state, as built or not | both halves on main's run, and the absence now |
+| `seed_5_a_quiesced_store_is_refused_again_on_its_durable_mark` | 5, 10 | a second refusal on the mark | both refuse stores, none on the mark of a loss | that absence, and the mark on seed 4 (78 seeds have it, 62 on main) |
+| `seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_time` | 1, directed | a rise decided before an isolation and traced inside it | seven rises, where five were | seven, and the first of them |
+| `seed_4_of_the_term_raise_schedule_steps_a_message_received_before_its_isolation` | 4, 6, directed | D-050's shape | neither has it; 23 seeds have it, 288 on main | it on main's runs and its absence now, and it on seed 35 |
+| `a_replica_that_never_compacts_outgrows_the_follower_log_bound` | 1596 | the bound on a follower's log | the longest is 240 entries of 768 | the catch on seed 320 (876 entries), and 1596 on main's run. Five seeds are caught, one on main |
+| `seed_21_a_refused_followers_zero_opens_no_window` | 0 | a refused follower's zero | the same with server 1, match 365, under leader 3 of term 13 | those numbers |
+| `seed_102_forgets_a_loss_as_built_and_seed_3905_opens_the_store_that_lost_it` | 102, 3905 | D-044's two halves | 102 has the pair on server 2; 3905 passes as built | both on main's runs; the pair on 102's server 2 and the catch on seed 574 now (the one of 1,000; main none) |
+| `seed_158_which_pinned_the_refusal_that_is_not_durable_before_the_read_moved_loses_nothing_as_built` | 158 | that nothing is lost as built | as built server 3 loses table 61, starts again and finds the same loss | the two refusals and the restart; what it asserted before on main's runs |
+| `seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges` | 680 | no wedge | with a shared directory leader 1 takes index 117 and then 134 again, each under a stream to server 2 that installs nothing; nobody is stale or uncounted | that, for each of the four runs; what it asserted before on main's runs |
+
+D-050's shape is twelve times rarer on its directed schedule, and the rule on a hand-over does it (D-250): 289
+of 1,000 seeds have it without that rule, and 23 with that rule alone
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51970513873)). At 20 seeds one seed has it, seed 2,
+so the test's floor holds there.
+
+### The node
+
+"Before" is the node with what D-249, D-250 and D-251 changed off. Figures: seeds 0 to 999 of each situation,
+before and now, [run 51968804979](https://github.com/pchrysostomou/ananke/actions/runs/51968804979); what each
+seed does with each of the three rules off alone, [run
+51968108961](https://github.com/pchrysostomou/ananke/actions/runs/51968108961).
+
+| Test | Seed | Pinned for | What the run does now | What the test asserts now | Seeds with it, before / now |
+|---|---|---|---|---|---|
+| `seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it` | 12 | a switch of one range made without its repair (D-118) | the variant is not caught on it | the catch as found and on seed 720 (node 3, range 6, index 51); 12 passes; what D-077 promises on seed 233 (below) | 1 / 3 |
+| `seed_145_under_apply_waits_for_every_range_is_a_stall_older_evidence_would_excuse` | 145, 9 | a stall of `k1` that older evidence would excuse (D-102) | 9 leaves `k1` so still, but a split cuts its range (D-249 alone) | the stall as found and on seed 504; 9's stall and its split | 3 / 2 |
+| `seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it` | 1684, 1314 | an install of an older table, which check 24 names | neither installs one | both as found; the absence on both; 3478 has an install to compare again, and check 24 names none | 0 / 0 |
+| `seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder`, and the two tests that compare the folds | 2388, 263 | a voter installed past a split, whose right half comes by its placeholder (D-109) | 2388 has it again on node 1, range 5, split at 39 (D-249 and D-250 together); 263 has it no more | 2388 twice, as found and as it stands; the absence on 263 and 538 | 2 / 1 (seed 810) |
+| `seed_2994_is_an_unrefused_empty_replicas_vote_electing_a_leader_that_holds_the_entry` | 2994 | an empty replica's vote that does no harm (D-101) | the same vote with index 8 for 9 (D-249) | that vote; none of the thousand has the harm | the harm: 0 / 0 |
+| `seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is` | 32, 44 | a half that answers late because nobody asked it (D-121) | 44 has no half past the bound of the heal | the shape as found, on 316, and on 468 with a lost write first; the absence on 32, 300, 612 and 44 | 5 / 4 |
+| `seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal` | 4377 | a range asked for its first write two seconds late (D-235) | no range is asked so late | the shape as found; its absence now | 0 / 0 |
+| `seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second` | 522, 1889, 3 | an install refused beside a split's apply, before it and after it (D-116) | 1889 and 3 refuse none beside a split | 522 as found; 955 before the apply, 229 after it; the absence on the five older seeds | before 0 / 1, after 2 / 1 |
+| `seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it` | 89, 1320 | a replica held by its live install (D-100) | 1320 has no hold | the hold as found and on 755; the absence on 89, 394, 604 and 1320 | 0 / 1 |
+| `seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse` | 204, 8, 32, 4 | a wedge that the run's true end would excuse (D-102), on a whole range and on a range that a split cut | 32 leaves no key pending; 4 leaves `k2` pending so still, but its run reports the wedge of `k0` | both as found; 17 (whole) and 77 (split); that 12, 8, 204, 20, 52 and 32 leave no key pending; what 4 reports, and that range 3 is split there | whole 25 / 24, split 27 / 11 |
+| `the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwrites_by_arrival` | 53, 238 | a descriptor that a late resend puts back (check 16) | neither trips check 16 | the check on 12 and 30 as found, and on 159 and 195; 15, 327, 53 and 238 do not trip it | 5 / 6 |
+
+No rule off alone brings back 12, 44, 89's 1320, 522's two, 4377, 1314, 53 or 238: it takes all three. The
+correct node fails on none of the thousand.
+
+Wedges on a range that a split cut fell from 27 to 11 of the first thousand seeds under `SharedSnapshotDir`, and
+those on whole ranges stayed (25 and 24). With D-249 off alone there are 20, with D-250 off alone 16, and with
+D-251 off alone 14, so D-249 has the largest part in it and no rule does it alone. Counts of this size move by
+four or five by chance, so the order of the three is not proven ([run
+51973871473](https://github.com/pchrysostomou/ananke/actions/runs/51973871473)).
+
+**A refusal of the node's store.** `whole_node_reseed` asks of every refusal that a run reaches that the node is
+refused whole (D-077): one record for each range that configuration placed on it, and no replica serves again
+before its own mark is durable. It compared with the four user ranges. The node hosts ranges 0 and 1 beside them
+since D-096, so the check would have failed the correct node on the first refusal that a run reached. No run of
+the correct node in the first thousand seeds reaches one; one of ten thousand did before D-096 (D-086). Seed 233
+under `SnapshotWithoutCurrentLast` reaches one now. The crash at 26.724 s keeps 13 of 64 bytes of the first
+record of node 1's log segment 31, and the start at 27.141 s refuses the store. The refusal names all six
+ranges, and each is in quarantine before it serves. Range 14, the right half that a split made there at 5.890 s,
+is in no configuration, so no refusal names it (ananke#178); it comes back by a snapshot at 28.144 s, in
+quarantine before it serves. The check asks for the six ranges now, and the test of seed 12 asks it on that run:
+it passes the correct re-seed, names range 0 refused alone under `RefuseOneRangeOnly`, and names range 0 serving
+before its mark under `ServeBeforeRefusedMark` ([run
+51973871473](https://github.com/pchrysostomou/ananke/actions/runs/51973871473)). The variant is not caught on
+seed 233.
+
+### The sharded database
+
+Eleven pins of `sim/tests/shard.rs` were red, and each of D-249, D-250 and D-251 alone moves nearly every one.
+"As found" is said in one place of the file: `before_d249` (the five variants of the three decisions) and
+`before_d231` (those and D-231's three). The seeds as things stand come from a search of seeds 0 to 999 with the
+rules in and out ([the search](https://github.com/pchrysostomou/ananke/actions/runs/51968872562)), and what seed
+128 does from [its trace](https://github.com/pchrysostomou/ananke/actions/runs/51972034674).
+
+| test | seed | pinned for | what the run does now | what the test asserts now |
+|---|---|---|---|---|
+| `a_client_that_ignores_a_mismatch_trips_the_write_bound_on_the_sharded_sweep` | 264, 309 | the write bound sees `ClientIgnoresMismatch`: no write after the heal, and a first one that is late | neither trips it; each decision alone moves both. 4 of 1,000 seeds trip it, as many as with the decisions out | the two arms on seeds 12 and 137; 257, 868, 925, 264 and 309 trip nothing |
+| `seed_156_a_retry_refused_once_the_refill_lands_...` | 156, 0 | the check on a retry's effect sees `RefusedAfterRefill` (D-137) | no retry is refused `NotLive` on either. 2 of 1,000 seeds have it (228, 953) | the whole mechanism on both as found and on 228 as things stand; its absence on 156 and 0 |
+| `seed_286_a_new_runs_empty_block_refuses_a_split_...` | 286, 2805 | a split refused `NoRangeId` on a new run, before range 0 grants it a block | no such refusal on either; stores 1 and 2 are refused on 2805. None of 1,000 has all of it (10 of 8,000 had) | the mechanism on both as found; its absence on both as things stand |
+| `seed_300_a_right_half_made_on_a_quarantined_right_half_...` | 300, 546 | a chain of three splits carries the quarantine down (D-130) | 300 refuses no store; 546's chain ends after two links. 2 of 1,000 have it (516, 792) | the mechanism on both as found and on 516; no chain of three on 300 and 546 |
+| `seed_313_a_restart_restates_the_quarantine_...` | 313, 423 | a quarantine taken at a split's apply is durable (D-130) | 313 makes three such halves and node 3 does not crash after; 423 refuses node 4's store. 2 of 1,000 have it (491, 592) | the mechanism on both as found and on 491; no node of 313 and 423 starts again with such a half |
+| `seed_657_a_leader_refuses_the_reads_it_can_never_confirm` | 657 | `UnconfirmableReadKept` is caught by the bound on registered reads (D-129) | one store is refused, no leader is left so. 2 of 1,000 have it with two stores (262, 538) | the mechanism as found and on 262; its absence on 657 |
+| `seed_7745_a_rejection_sent_back_tells_a_leader_...` | 7745 | a placeholder's rejection sent back ends a leader's reads (D-180) | node 1's placeholder sends none back. No seed of 1,000 has the node that stops itself, now or before; `lost_voter` holds that bound on every seed | all of it as found; the absence now; on 647 the rejection, the reads dropped and refused, and check 25 on the variant |
+| `seeds_128_643_and_986_no_longer_reach_a_leader_that_cannot_confirm_a_read` | 128, 643, 986 | that no leader is left unable to confirm a read | 128 has two stores refused again, node 1's and then node 3's, and nobody is elected after the second; 643 has one and 986 none | the absence on all three, fewer than two stores on 643 and 986, and on 128 the two and no leader after the second |
+| `seed_2272_a_right_half_with_no_possible_majority_is_excused_from_the_meta_bound` | 2272, 7949 | #220's exception from the bound on how soon meta names a range (D-113 §6) | as found the bound names range 36: a placeholder's vote would give the range a leader, so the exception ends, and that server has no such vote. As things stand no right half has the shape on 2272 | as found the bound names range 36 and no other check fails; the old reading (`excused`) still holds of both right halves, node 1's placeholder votes, and `still_excused` is false. As things stand the bound holds on both seeds without the exception, and on 2272 nothing has the shape |
+| `seed_2272_the_meta_bound_trips_again_on_any_condition_of_the_exception_broken` | 2272 | each condition of the exception is held | the trace as found breaks the condition that D-251 added | the exception stands on the same trace where node 2 never made the two right halves; the trace as found and four edits each break one condition, and the bound names range 36 each time |
+| `seed_1137_a_right_half_whose_third_voter_is_quarantined_is_excused_from_the_meta_bound` | 1137 | the exception counts a replica quarantined under D-130 as a voter that cannot vote (D-142) | as found the bound names range 51, which is what the integration found first | as found the failure, and D-142's old reading of the range; where node 2 never made it the exception stands by D-142's reading alone, and ends where the replica came by an install or its quarantine ended |
+
+**The exception from the meta bound.** Each of its conditions, taken out alone, turns a test red
+([three](https://github.com/pchrysostomou/ananke/actions/runs/51974153238),
+[five](https://github.com/pchrysostomou/ananke/actions/runs/51974603127)). For all but one it is the pin of seed
+2272's conditions, with unit cases beside it. The last, that a majority could elect but for #220, is held by two
+unit cases of `sim/shard.rs` with quarantined replicas, and by no pinned trace.
+
+**The write bound on the sweep with moves** (D-239, now with the harder moves of D-253) sees
+`ClientIgnoresMismatch` on 10 of seeds 0 to 2999, 7 with no write and 3 with a late one, and on 3 of the first
+thousand (seeds 12, 432 and 925). D-239 counted 8 and 2 ([the
+run](https://github.com/pchrysostomou/ananke/actions/runs/51975088254)).
+
+**Four more pins were moved by D-251 alone and are green on the joined tree.** Each still shows what its words
+say ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51975088254)).
+- `a_split_that_ignores_a_right_half_makes_one_over_it` and `..._removes_its_keys` run without a placeholder's
+  vote (`before_d_214`). With the variant alone, check 8 still names the split on each of 600 runs, 100 seeds of
+  each of the six cases. Check 20 names a lost vote beside it on 271.
+- `a_removal_that_a_crash_cut_from_the_trace_is_told_by_the_start_after_it`: the crash keeps the new name of
+  `CURRENT` on 17 and 16 of 100 seeds of the two shapes. On each of them check 8 fails without the start's word,
+  as the test asks.
+- `seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it`: as found nothing changed. As
+  things stand seed 41 has two stores refused again, and no right half is installed there before the range it
+  was split from. 126 of 1,000 seeds have that now, and seed 2 is asserted beside, green.
+
+The four files are green at 20 seeds ([the
+run](https://github.com/pchrysostomou/ananke/actions/runs/51973811367), and [`sim/tests/shard.rs`
+again](https://github.com/pchrysostomou/ananke/actions/runs/51975913312) after its last change). `shard.rs`,
+`ranges.rs` and `split.rs` are green at 1,000 in the first of these runs, before that change, which is comments
+and seed 2 in the pin of seed 41. Four tests of `collection.rs` are red there at 1,000, on one seed, 40, and for
+the instrument and not the database: the run holds node 4's first answer within the microsecond in which it is
+still being written. With the mend of that instrument (one more look before it holds the frame) all 30 are green
+at 1,000 ([the run](https://github.com/pchrysostomou/ananke/actions/runs/51975088254)).
+
+---
+
+## D-253 — The sharded sweep also draws the three moves that go wrong most easily (SHARD.md §10, §12; Stage D; follows D-239)
+
+Decided 2026-12-26 under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**Words.** A *range* is a piece of the keyspace that three nodes hold, its *voters*. One of them, the *leader*, takes
+the writes and puts them in the range's *log*. A *split* cuts a range in two and is an entry of that log. A *move*
+takes one voter's place away and gives it to another node, the *node that comes*. That node first *catches up*: the
+leader sends it a *checkpoint*, a copy of the range at some place of the log, and then the entries after it. Only then
+do the voters change. The *operator* is the client that asks for a move, and the *driver* the one that asks for splits
+all through a run. The *sweep* is the random test, one run for each *seed*. It breaks things for a while, the *faults'
+time*.
+
+**Question.** D-239 lets a seed that draws a shape, seven in eight, make one *plain* move. SHARD.md §12 also asks for
+four situations in which earlier work found faults. How often does the plain move come to them, and what has to be
+drawn for the others? No server changes.
+
+### What the plain move reaches, and what is drawn
+
+Over seeds 0 to 999, before anything was drawn for them
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51936096243)):
+
+| | situation | seeds | what is done |
+|---|---|---|---|
+| a | a node that is no voter applies a split, so it must drop the right half's keys and make no replica of it (D-228) | 43 | drawn: `Kind::AfterSplit` |
+| b | the leader crashes while the node that comes catches up, and the change is lost with it (D-032, D-234) | 62 | drawn: `Kind::LeaderLost` |
+| c | a split is asked for while a move is under way, and the leader refuses it (Q23) | 104 | counted, not drawn |
+| d | a node is given a range again whose replica it had deleted, because the range had left it or because a move to it had come to nothing (Q26) | 37 | drawn: `Kind::Back` |
+
+A hundred seeds, the tier of CI, miss a situation that 104 of 1,000 reach once in 58,000 tries. So (c) needs no draw.
+The bar for the other three is 67 of 1,000: a hundred seeds miss that once in 1,000 tries.
+
+- Of 32 seeds that move something, 8 draw (a), 4 draw (b), 4 draw (d) and 16 make the plain move. The shares are set
+  by what each draw was measured to reach, so that all three pass the bar and half stay plain.
+- The new numbers come from the stream `shard-moves` after the plain move's five, so every other draw stays where it was.
+- **After a split.** The operator splits the range and moves the left half at once. It comes in the first half of the
+  faults' time: the driver splits ranges too, and fewer and fewer have the four keys that a split needs. Where every
+  moving seed drew it, 286 of 861 came to (a) so, and 246 with the whole time. Where the drawn range has too few keys,
+  the operator goes on to the next one that has enough. Before it did, half of those moves had no split in front of
+  them, and 51 of 260 came to (a).
+- **Leader lost.** `Fault::CrashFeeding` crashes the node that the operator sent the change to, 0 to 250 ms after it
+  was sent. Half of the nodes that come have caught up 321 ms after the leader took the change.
+- **Back.** The first move comes in the first third of the faults' time, and then the range goes back to the node that
+  it left. That node deletes its replica only after a long silence (Q27), so the operator is refused until then and
+  asks again.
+
+### The operator that is quick enough
+
+A leader takes a new checkpoint every 12 entries, and the node that comes applies the split only if its checkpoint is
+from before it. The first operator waited for the split's answer and began 413 ms after the split, at the median. Then
+107 of 861 seeds came to (a) where every one drew it. Now it first registers the node that comes, for a split changes no
+voters. A process of its own asks for the split, the one that asks for the driver's, so D-092's check holds it too. The
+move begins beside it, with the left half as SHARD.md §5 says that a split leaves it. Nothing is assumed:
+`MoveDriver::begin` begins only if the range's leader has exactly that, and is asked again for a second at most. Of the
+moves that begin within a second of the split, half begin within 39 ms.
+
+### How often each is reached
+
+Seeds 0 to 9,999, the full check ([run](https://github.com/pchrysostomou/ananke/actions/runs/51958264685)):
+
+| | drawn on | reached on | on all seeds | a hundred seeds miss it once in |
+|---|---|---|---|---|
+| a, after a split | 2,229 | 787 | 1,138 | 3,600 |
+| b, the leader lost | 1,073 | 846 | 1,459 | 6,900 |
+| d, back | 1,079 | 705 | 1,274 | 1,500 |
+| c, a split refused | not drawn | | 1,156 | 216,000 |
+
+On (d) the table counts both ways to it. A plain move never brings a range back, so it reaches (d) only by a move that
+came to nothing and was begun again. Of the 105 seeds below 1,000 that draw `Kind::Back`, 67 come to (d): 58 give the
+range back to the node that it had left, and 9 only begin a failed move again
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51965808172)).
+
+Of the 861 seeds below 1,000 that move something, 432 make the plain move. A seed with a harder one is good for the
+plain one's checks too, for each of them begins as a plain move or ends as one. The sweep now takes 5,735.7 CPU
+seconds at 10,000 seeds, by D-206's recipe on three machines
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51957803208)). It was 5,227.5.
+
+- **What is asserted.** From a hundred seeds on, each draw came to its situation on a seed that drew it, and a split
+  was refused while a node caught up. From a thousand on, more than one in three of the seeds that drew each of the
+  three came to it. On every run, no replica applied a split as nothing under a joint configuration, the one in force
+  while the voters change, for a leader refuses such a split.
+- **What a hundred seeds do not hold.** A seed whose draw does nothing still comes to its situation now and then, as a
+  plain move does. A hundred seeds draw (a) about 26 times. An operator that asks for no split came to (a) on 2 of
+  them, and CI is green under it. The tiers of 1,000 and 10,000 seeds are not: on 1,000 it is 12 of 213, against 82.
+- **The breaks.** Each draw switched off, each count blind: seven breaks, each red by the assertion made for it, and
+  the control green ([run](https://github.com/pchrysostomou/ananke/actions/runs/51944253663)). Then four in which the
+  draw stays and its part goes, at 1,000 seeds: no split is asked for, the split's left half is given a wrong
+  generation, the range never goes back, another node than the leader crashes. Each is red by the bar of a thousand
+  seeds ([run](https://github.com/pchrysostomou/ananke/actions/runs/51968274370)). A leader that lets a split through under a joint configuration is red by the last
+  assertion, on seed 96 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957659855)). On the tree that joins
+  D-249 to D-253 the correct draw comes to (a) on 103 of 213 seeds and the one with a wrong generation on 37
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51981464793)). A bar of one in six let that pass, so it is
+  one in three.
+
+### What the harder moves found
+
+- **No seed of the 10,000 is red.** Two were in trial runs, 184 and 493, before the timer check measured a hold for a
+  deletion from the deletion's turn (#407, the entry before this one). Seed 184's node held the replica at 8,760.9 ms,
+  ended installs of three other ranges at 8,770.3, 8,919.5 and 9,053.2, and deleted at 9,062.6. Seed 493's held at
+  8,153.1 ms, ended three installs too, and deleted at 8,736.8, which is 583.5 ms in all and 81.5 ms from the turn
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957659855)). Both pass now, also where every seed
+  draws (a).
+- **The room that the timer check has left** (#412). The 10,000 seeds have 7,177 holds for a deletion, and 331 of them
+  waited behind another job. Four last longer than 230 ms from their turn, by the node's clock, against the 300 ms of
+  the check ([run](https://github.com/pchrysostomou/ananke/actions/runs/51960005995)). On the seeds that the check is
+  asked of, the ones scheduled uniformly, the longest is 258.1 ms, on seed 1549. That is the figure of the plain move,
+  so 41.9 ms are left. But **one hold on a seed that is not asked is past the bound**: 382.2 ms, on seed 2614. Its
+  node held range 43 at 8,513.9 ms. The turn is 8,528.0, where a take from before the hold ended. Two takes that began
+  in the hold stood before the deletion too, and ended at 8,679.3 and 8,819.3. The deletion came at 8,910.0. The node
+  did nothing wrong, and #412 describes this case.
+- **The variants**, at 1,000 seeds with the plain move and with these
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51958723401)): of the thirteen that print a rate none is
+  caught clearly less often. `RefuseOneRangeOnly` lost the most, from 314 to 306, and `RefillNotResent` gained the
+  most, from 291 to 432. One test of the 22 was red, see the next point.
+- **A leader that stopped at a wrong answer.** `IdBlockResumed` hands out range ids that an earlier run of the node had
+  given. On its seed 129, which draws (d), range 2 splits twice, at entries 61 and 139 of its log, and both right halves
+  get the id 19 ([run](https://github.com/pchrysostomou/ananke/actions/runs/51960508466)). Then a follower of the first
+  one acknowledges more than the second one's leader has. `last - progress.matched` in `crates/ananke-raft/src/core.rs`
+  went below zero, and the run ended in a panic before check 18 could read it. Here the difference was first made to
+  stop at zero. D-251 goes further, and the server has its rule alone: the leader leaves such an answer out, so the
+  difference cannot go below zero, and the line in the core is as it was. What follows was measured with the
+  difference that stops at zero. No correct node gives an id twice, and none goes through this. The seed is caught by
+  check 18 like the others ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962088176); its page is red
+  for a third case that never ran, since its patch did not apply), and
+  `an_answer_that_says_more_than_the_log_holds_stops_no_leader` holds the core: with neither of the two it is red
+  ([run](https://github.com/pchrysostomou/ananke/actions/runs/51962187785)). A follower that acknowledges all that it
+  has, and not only what it was sent, comes to that line too. With one, the old line panics on six seeds of the first
+  1,000 of the membership sweep. The new one lets the run go on, and the check on a commit's majority names eleven,
+  those six among them ([run](https://github.com/pchrysostomou/ananke/actions/runs/51966969115)).
+
+**Check 22.** A leader may take a change of voters only after it has applied the first entry of its own term. The first lines of
+`Raft::on_change` alone decide that. By reading, none of Stage D's twelve broken servers changes them, what the leader
+counts as applied, or the records that the check reads. `ChangeWhileFrozen` breaks the clause, and Stage E builds it.
+
+**SHARD.md §12** asked for splits applied as nothing under a joint configuration. No correct run has any, so they are asserted zero.
+
+### Not covered
+
+- No replica that was deleted answered after its node had the range again (Q26), on any of the 10,000 seeds.
+- A node that comes and stands still in the middle of its move (#378) is not drawn.
+- That no variant breaks check 22 is shown by reading, and by no run.
+
+---
+
+## D-254 — A node asks at once about an old replica that stands in the way of a new one (SHARD.md §5, §7, §8, Q27; amends D-166; decided under the owner's delegation)
+
+**Question.** A range X is moved off a node. The node keeps its replica of X until X's leader has confirmed that the
+node is out (D-166), and until then it makes no other replica over those keys (SHARD.md §5, the overlap rule). It asks
+only after ten longest election timeouts (2 s) without a word of a leader, and it sends each question once. If the
+question or its answer is lost on the network, it waits another ten. Meanwhile the range R that has those keys today is
+refused on that node again and again. If R needs the node for a majority, R commits nothing. How long may that last?
+
+**What was found.** Seed 612 of the sharded sweep. Range 27 was on node 1 alone. Node 2 had lost its store, and node 3
+was to get range 27 by a snapshot. But node 3 still held an old replica of range 36, which had been moved off it before
+it had applied the split that made range 27. So it refused every snapshot of range 27. It had heard range 36's leader
+last at 6.015 s, and it asked at 8.160 s, by a read of the meta range. Node 1 answered at 8.184 s, and the network lost
+that one packet, as it loses one in twenty. The next question was due at about 10.3 s. For 2.2 s after the last fault
+range 27 committed nothing, and the sweep's bound on a write (2 s) named it
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51976969125)). That is
+[#415](https://github.com/pchrysostomou/ananke/issues/415).
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)):
+
+1. **A refusal asks.** A node refuses to make a new replica because one of its own lies over that span. Then it asks
+   about that one at its next tick, if for one longest election timeout (200 ms) it has neither heard a leader of its
+   range nor asked about it.
+2. **The wait doubles.** While the old replica stays in the way and no leader is heard, the next question comes two
+   timeouts after the last one, then four, then eight, and at the latest the ten that it always was. A leader's word
+   starts this over. A new question makes the answer to the last one worthless. With one timeout between them, a node
+   whose answers take longer than that would ask for ever and never delete, where before it did.
+3. **Nothing else changes.** It is the same question on the same way, with the same proof, the same hold of the old
+   replica's core and the same look at the silence before the deletion (D-166, D-211). Nobody asks about a system
+   range. A replica in nobody's way still waits ten timeouts: D-234 measured how long that takes, and left it so.
+4. **Only a new replica asks.** Where the node holds R already and refuses a snapshot for it, what lies in the way is
+   as a rule the replica that belongs there: the right half of a split, beside its parent's snapshot from before that
+   split. A newer snapshot of the parent ends that by itself.
+
+The code is `QuietRanges::in_the_way` (crates/ananke-shard/src/collection.rs) and `ask_about` (install.rs). The overlap
+rule and the question take the ranges in the way from one function, so they cannot name different ones.
+
+### Why a short silence is enough
+
+D-166 rests on the silence *from the question to the deletion*. It never uses how long the node had heard nothing
+before it asked. Its argument was gone through again with that in mind:
+
+- **A later leader** was elected after the question had reached the leader that answers. So whatever it sends reaches
+  the node after the question, and a node that has heard a leader since it asked deletes nothing.
+- **A change that takes the node back in** is a reason to refuse the question, or takes it back. One that is asked for
+  after the answer finds no replica there, or its first message ends the silence.
+- **The replica's vote and term** go into the node's mark of the range, which is written while the core is held
+  (D-211). A node that has left a range gives no vote for it from a placeholder either (D-251).
+- **A node that has just started** counts the silence from its first tick. What it heard before the crash came before
+  that, and so before the question.
+- **Pieces of a snapshot that came before the question** can still wait in the node's queue. Whoever sent them led
+  before the question. If that leader is out of office, it commits nothing any more with the node's answer. If it is
+  the one that answers, its configuration does not name the node, so the node's answer counts for nothing.
+
+**What has less room is Q26's window.** A node that left a range can be given it back. A late success of the deleted
+replica would then be taken for the new one's. For that a message had to be more than ten timeouts old. Now one
+timeout and the way of a question are enough. By reading, no commit is lost by it. Such a success counts only in the
+same leader's term. The entry that it names lies below the change that takes the node back, and each entry there needs
+a majority of the old voters too, of which the node was none. The sweep asserts on every seed that no replica that was
+deleted is counted, and none was on 1,000 seeds with
+the harder moves drawn and 1,000 with the plain one ([run](https://github.com/pchrysostomou/ananke/actions/runs/51979731579)).
+
+### What was measured
+
+**The sweeps**, 1,000 seeds each: (a) the sharded sweep with its harder moves drawn, (b) the same with the plain move
+alone, (c) the sweep of whole nodes. Before the change ([run](https://github.com/pchrysostomou/ananke/actions/runs/51978095788))
+and with it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51979731579)). They
+print a red seed and do not fail for it, so both pages are green.
+
+| | (a) before | (a) with it | (b) before | (b) with it | (c) before and with it |
+|---|---|---|---|---|---|
+| Red seeds | 0 | 0 | 1, seed 612 | 0 | 0 |
+| Questions of a node | 2,038 | 2,063 | 1,545 | 1,602 | 1,250 |
+| Questions that a leader refused, since the asker is still named or in a change | 0 | 11 | 2 | 12 | 52 |
+| Replicas deleted | 719 | 713 | 563 | 560 | 0 |
+| Snapshots refused for a replica over their span | 501 | 503 | 538 | 519 | 6 |
+
+A node asks a little more often, and sometimes while its range still names it. The leader refuses that question, and
+nothing is deleted. The longest time from the last heal to a range's first commit is the same as before in each class of
+ranges. Range 27 of seed 612 was the only one in (a) and (b) that had a leader and never committed after the heal. With
+the change there is none. In (c) there is one, before and with it.
+
+**The directed run**, 1,000 seeds in each arm ([run](https://github.com/pchrysostomou/ananke/actions/runs/51986233471)).
+Node n holds an old replica of X over the span of R, and R's leader streams R to it. The times are in milliseconds from
+the first refusal to R's replica on n. The last column is the longest time from a question to its proof.
+
+| What happens | The node | Seeds with a refusal | Least | Middle | Longest | Bound | Past it | Proof |
+|---|---|---|---|---|---|---|---|---|
+| nothing lost | as decided | 930 | 239 | 275 | 546 | 1 s | 0 | 61 |
+| nothing lost | waits, as before | 930 | 239 | 1,018 | 2,168 | 1 s | 504 | 60 |
+| the first answer lost | as decided | 1,000 | 472 | 751 | 1,052 | 2 s | 0 | 52 |
+| the first answer lost | waits, as before | 1,000 | 1,977 | 2,978 | 4,178 | 2 s | 992 | 50 |
+| R needs the node | as decided | 950 | 240 | 410 | 879 | 1.3 s | 0 | 67 |
+| R needs the node | waits, as before | 950 | 257 | 1,217 | 2,327 | 1.3 s | 402 | 64 |
+| R needs the node, the first answer lost | as decided | 1,000 | 503 | 898 | 1,646 | 2.5 s | 0 | 69 |
+| R needs the node, the first answer lost | waits, as before | 1,000 | 1,977 | 3,158 | 4,338 | 2.5 s | 796 | 56 |
+
+On the other seeds the usual question fell due just after the heal, before R's first snapshot came, and nothing was
+refused.
+
+**Why the bounds are longer where R needs the node** ([run](https://github.com/pchrysostomou/ananke/actions/runs/51985488365)). R's leader hears no
+majority there while the node refuses R's snapshot. It gives up its office, and the next leader begins the snapshot anew
+([#410](https://github.com/pchrysostomou/ananke/issues/410)). Between the first refusal and its replica on the node R had
+up to two elections, and up to four where an answer was lost. Where it has its majority without the node, it had none on
+any seed. On seed 300, the slowest, the node refused four leaders of R, 161, 580, 983 and 1,308 ms after the heal, and took
+the snapshot of the fifth at 1,808 ms. Its usual question had gone out 23 ms before the heal and was lost with the cut, so
+the first refusal asked nobody (point 1). The second one's question lost its answer, and the fourth one asked again. Each
+bound is about half as long again as the longest time of its arm. No question on these 4,000 seeds came later than points 1
+and 2 say. The test also asks that the node that waits misses its bound on one seed in four, and on one in two where an
+answer is lost.
+
+### What holds it
+
+| What | Test |
+|---|---|
+| One timeout after a word or a question, to the nanosecond; ten for a replica in nobody's way; no question about the meta range | `a_replica_in_the_way_is_asked_about_after_one_timeout_without_a_word_or_a_question` |
+| The waits of 1, 2, 4, 8, 10 and 10 timeouts, and a word that starts them over | `each_question_about_a_replica_that_stays_in_the_way_waits_twice_as_long` |
+| Answers that take 300 ms, 600 ms, 1.2 s and 1.9 s: the first question that has the time gets its proof | `a_slow_answer_about_a_replica_in_the_way_still_counts` |
+| A replica that leads is asked about by nobody | `a_leader_in_the_way_is_never_asked_about` |
+| Both places at which the overlap rule is asked; the range itself, a system range and the variant ask nobody | `a_refused_new_replica_has_its_node_ask_about_the_old_one_in_its_way_at_the_next_tick` |
+| A refused snapshot for a replica that the node holds asks nobody | `an_install_onto_a_held_replica_is_refused_...` |
+| An old replica in the way of a new one, with and without a lost answer, and where R commits nothing without the node: R's replica is there within 1 s of the first refusal, within 2 s where the answer is lost, and within 1.3 s and 2.5 s where R needs the node. The node that waits misses each of them on many seeds | `an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once` |
+| Seed 612. As it was found, one question without an answer and no commit of range 27. As things stand, a refusal, a question, its proof, the deletion, the new replica and a commit, in this order | `an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep` |
+
+`RangeVariant::ReplicaInTheWayWaits` is the node as it was before, outside §10's count. A run as it was found has it on.
+
+Four broken versions ran on the crate's own tests ([run](https://github.com/pchrysostomou/ananke/actions/runs/51980200838)):
+one asks at every refusal, however lately it heard a leader or asked, one waits ten timeouts, one does not double the
+wait, and one deletes without a look at the silence. The third is red in three tests and each other one in four. The
+page is red for the last one alone, whose case had named another test than the four that fail. On the directed run
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51984383575)) only the one that waits ten is red.
+No leader of X is heard there, so the first and the last change nothing, and a wait that does not double asks sooner.
+
+### Not covered
+
+- **A lost question about a replica in nobody's way** still costs ten timeouts more. No range waits for it there.
+- **An answer that takes longer than ten timeouts** proves nothing, as before.
+- A snapshot that is refused for a replica that the node holds asks nobody (point 4). If what lies in the way there is
+  a replica that the node has left, it goes after ten timeouts. The refusals in the
+  table above hold both kinds, and nothing tells them apart.
+
+**SHARD.md.** §5 says at the overlap rule that a refusal asks. §7, step 5, has the two waits, and no longer calls the
+ten timeouts unmeasured. Q27 and the note on its trigger say the same. §10 names the variant.
+
+---
+
+_Next entry: D-255. Add one before implementing anything not covered above._
