@@ -23,9 +23,9 @@
 
 use std::collections::BTreeMap;
 
-use ananke_env::TraceEvent;
+use ananke_env::{RecoveredAs, TraceEvent};
 use ananke_raft::core::{Input, Output, Persist, Raft, RaftConfig, Role, SnapshotAction, Variants};
-use ananke_raft::invariants;
+use ananke_raft::invariants::{self, Answer};
 use ananke_raft::message::Message;
 use ananke_raft::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 use bytes::Bytes;
@@ -121,6 +121,10 @@ struct Group {
     events: Vec<TraceEvent>,
     /// The server that traced each of them.
     tracers: Vec<u64>,
+    /// The answers that were delivered: before which event, to whom, and what they say. A core
+    /// steps with the delivery.
+    // D-237
+    answers: Vec<(usize, u64, Answer)>,
     /// The entry at each index that a server learned first to be committed, with the server.
     committed: BTreeMap<Index, (u64, Entry)>,
     /// The first index at which another server learned of another entry.
@@ -159,6 +163,7 @@ impl Group {
             wire: Vec::new(),
             events: Vec::new(),
             tracers: Vec::new(),
+            answers: Vec::new(),
             committed: BTreeMap::new(),
             twice: None,
             compared: BTreeMap::new(),
@@ -184,7 +189,10 @@ impl Group {
         group
     }
 
-    /// A core over what the disk of `id` holds.
+    /// A core over what the disk of `id` holds. The server says what it starts on, and with that
+    /// the number of its store. By that number check 13 tells an answer that a lost store left on
+    /// the way from one of the next store.
+    // D-237
     fn start(&mut self, id: u64) {
         let store = self.stores[&id].clone();
         self.numbers += 1;
@@ -207,8 +215,22 @@ impl Group {
         if store.settled {
             core.settle();
         }
+        let recovered = TraceEvent::RaftRecovered {
+            server: id,
+            range: core.config().range,
+            term: core.term(),
+            applied: 0,
+            last_index: core.last_index(),
+            incarnation: store.incarnation,
+            state: if core.quarantined() {
+                RecoveredAs::Quarantined
+            } else {
+                RecoveredAs::Neither
+            },
+        };
         self.cores.insert(id, core);
         self.compared.insert(id, 0);
+        self.trace(id, recovered);
     }
 
     /// The process of `id` ends and starts again on its store. What was under way to it is
@@ -222,6 +244,16 @@ impl Group {
     /// built, empty, marked, and with an incarnation of its own. What it sent before stays
     /// under way.
     fn lose(&mut self, id: u64) {
+        let range = self.core(id).config().range;
+        self.trace(
+            id,
+            TraceEvent::RaftRefused {
+                server: id,
+                reason: "the store lost its state".to_owned(),
+            },
+        );
+        self.emptied(id);
+        self.trace(id, TraceEvent::RaftReseeded { server: id, range });
         self.numbers += 1;
         let initial = self.stores[&id].initial.clone();
         self.stores.insert(
@@ -233,16 +265,6 @@ impl Group {
             },
         );
         self.restart(id);
-        let range = self.core(id).config().range;
-        self.trace(
-            id,
-            TraceEvent::RaftRefused {
-                server: id,
-                reason: "the store lost its state".to_owned(),
-            },
-        );
-        self.emptied(id);
-        self.trace(id, TraceEvent::RaftReseeded { server: id, range });
     }
 
     fn trace(&mut self, id: u64, event: TraceEvent) {
@@ -301,7 +323,7 @@ impl Group {
                     self.trace(id, event);
                 }
                 Output::Snapshot(SnapshotAction::Take | SnapshotAction::Record) => {}
-                Output::Snapshot(SnapshotAction::Install { .. }) => {
+                Output::Snapshot(SnapshotAction::Install { .. } | SnapshotAction::Stop { .. }) => {
                     panic!("no log here is compacted, so none is streamed")
                 }
                 Output::ReadReady {
@@ -466,6 +488,10 @@ impl Group {
             }
             _ => None,
         };
+        let answer = Answer::of(self.core(to).config().range, from, &message);
+        let before = self.events.len();
+        self.answers
+            .extend(answer.map(|answer| (before, to, answer)));
         let now = self.clock;
         self.step(
             to,
@@ -518,15 +544,21 @@ impl Group {
     }
 
     /// What check 13 says of the run: no joint entry brings in a server whose log its leader
-    /// knows to be short of the round's target (SHARD.md §8, D-216). Stores are lost here, so a
-    /// loss that no leader has heard of is not held against it.
+    /// knows to be short of the round's target (SHARD.md §8, D-216). It goes by the answers that
+    /// were delivered (D-237). Stores are lost here, so a loss that no leader has heard of is not
+    /// held against it.
     fn check_13(&self) -> Result<(), String> {
         let minimum = self.cores.values().next().expect("a server");
         let minimum = minimum.config().election_ticks.0;
-        let mut checker = invariants::Checker::for_membership(self.voters, minimum)
-            .learners_can_lose_their_logs();
-        let traced = self.tracers.iter().zip(&self.events);
-        checker.extend(traced.map(|(&id, event)| invariants::Traced::new(Some(id), event)));
+        let mut checker =
+            invariants::Checker::for_membership(self.voters, minimum).with_deliveries();
+        let mut answers = self.answers.iter().peekable();
+        for (at, (&id, event)) in self.tracers.iter().zip(&self.events).enumerate() {
+            while let Some((_, to, answer)) = answers.next_if(|(before, ..)| *before <= at) {
+                checker.delivered(*to, *answer);
+            }
+            checker.push(invariants::Traced::new(Some(id), event));
+        }
         checker.incoming_voters()
     }
 

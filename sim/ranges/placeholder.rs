@@ -35,6 +35,7 @@ use ananke_env::{Environment, Instant, NodeId, RangeCause, StartOver, TraceEvent
 use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
+use ananke_raft::core::Variant;
 use ananke_raft::invariants::{Checker, IncomingJudged};
 use ananke_raft::message::{Message, SnapshotStatus};
 use ananke_raft::store::mark_store_lost;
@@ -47,7 +48,8 @@ use bytes::Bytes;
 
 use super::fixture::{self, Cluster};
 use super::{FIRST_RANGE, NODES, ROOT_RANGE};
-use crate::raft::{self, messages_of, server_addr};
+use crate::collection::{least_silence, silence};
+use crate::raft::{self, TICK, messages_of, server_addr};
 use crate::reseed::{self, ReadersHeard};
 
 /// The node that leads the ranges these runs are about. It joined, so no configuration
@@ -485,12 +487,11 @@ pub(super) fn sound(seed: u64, records: &[TraceRecord], taken_on: usize) -> Resu
 /// The Raft checks of a run whose ranges change their voters, check 13 among them, folded over
 /// `records`.
 fn raft_checks(records: &[TraceRecord]) -> Checker {
-    let mut checker = Checker::for_membership(
+    let checker = Checker::for_membership(
         usize::try_from(NODES).expect("small"),
         fixture::config(LEADER).raft.election_ticks.0,
     );
-    checker.extend(crate::traced(records));
-    checker
+    crate::answers::judged(checker, records)
 }
 
 /// How often check 13 had an incoming voter to judge in a run of this module.
@@ -612,10 +613,11 @@ pub const JOINED: u64 = FIRST_RANGE;
 /// The range [`cut`] leaves node 5 a replica of.
 pub const HELD: u64 = FIRST_RANGE + 1;
 /// How long node 5 is cut off from range 0: several times what a node with a route takes to
-/// be fed the range in.
+/// be fed the range in. The leader's patience with a server that says nothing is as long
+/// (D-245), so under [`Arm::Dropped`] the cut lasts until it is over.
 const CUT: Duration = Duration::from_secs(2);
 
-/// Node 5 inside [`cut`]'s cut.
+/// Node 5 inside [`cut`]'s cut, and its leader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arm {
     /// The correct node. It starts with no route to its leader, and answers it where the
@@ -630,8 +632,13 @@ pub enum Arm {
     /// [`RangeVariant::UnroutedAnswerDropped`], the node before D-230. Of its answers without a
     /// route a placeholder's rejection alone goes back, as D-180 had it.
     Before,
-    /// That and [`NodeVariant::PlaceholderRefusalDropped`], the node before D-180.
+    /// That and [`NodeVariant::PlaceholderRefusalDropped`], the node before D-180. Its leader
+    /// hears nothing of it, and gives up the change that was to add it (D-245).
     Dropped,
+    /// The same node, and a leader that never gives a change up
+    /// ([`Variant::SilentServerHoldsTheChange`]), the leader before D-245.
+    // D-245
+    Awaited,
 }
 
 impl Arm {
@@ -644,7 +651,18 @@ impl Arm {
     /// Whether node 5 can answer its leader more than a placeholder's rejection inside the cut.
     // D-230
     fn answers(self) -> bool {
-        !matches!(self, Arm::Before | Arm::Dropped)
+        self != Arm::Before && self.is_heard()
+    }
+
+    /// Whether node 5 can say anything to its leader inside the cut.
+    fn is_heard(self) -> bool {
+        !matches!(self, Arm::Dropped | Arm::Awaited)
+    }
+
+    /// Whether the leader gives up the change that was to add node 5 to [`JOINED`].
+    // D-245
+    fn gives_up(self) -> bool {
+        self == Arm::Dropped
     }
 }
 
@@ -687,6 +705,10 @@ pub struct Traffic {
     pub held_returned: usize,
     /// Node 5's requests for its leader's address.
     pub lookups: usize,
+    /// How long after the last answer that it had of node 5 for [`JOINED`], or after it accepted
+    /// the change, the leader gave the change up. `None` where it did not.
+    // D-245
+    pub gave_up_after: Option<Duration>,
 }
 
 /// Node 5 back up while it is cut off from every bootstrap node, for `seed`.
@@ -697,6 +719,10 @@ pub struct Traffic {
 /// [`JOINED`], and node 4's appends of both ranges reach it through the cut, which heals
 /// after two seconds.
 ///
+/// Under [`Arm::Dropped`] node 4 gives the change up at about that time, and the cut heals once
+/// it has. The run then goes on for as long as the cut lasted, which is far longer than the other
+/// arms need to be fed after it (D-245).
+///
 /// Node 4 comes into [`HELD`] while node 5 is down, so the configuration that node 5 has of it
 /// does not name node 4. Under [`Arm::Named`] it comes in before the crash.
 ///
@@ -704,7 +730,14 @@ pub struct Traffic {
 ///
 /// What of this did not come about, with the seed.
 pub fn cut(seed: u64, arm: Arm) -> Result<Cut, String> {
-    let mut run = Run::new(seed)?;
+    let mut run = Run::of(seed, HOLDER, |config| {
+        if config.id.0 <= NODES {
+            config.raft.snapshot_threshold = SNAPSHOT_THRESHOLD;
+        }
+        if arm == Arm::Awaited {
+            config.raft.variants = Variant::SilentServerHoldsTheChange.into();
+        }
+    })?;
     let stay = raft::leader_of_range(&run.cluster.sim, JOINED);
     run.write(JOINED, WRITES)?;
     let voters = [stay, stay % NODES + 1, LEADER];
@@ -735,20 +768,32 @@ pub fn cut(seed: u64, arm: Arm) -> Result<Cut, String> {
         if !arm.answers() {
             config.range_variants = RangeVariants::of(&[RangeVariant::UnroutedAnswerDropped]);
         }
-        if arm == Arm::Dropped {
+        if !arm.is_heard() {
             config.node = NodeVariants::of(&[NodeVariant::PlaceholderRefusalDropped]);
         }
     });
     let voters = vec![stay, LEADER, HOLDER];
     run.done(JOINED, Command::Change { voters })?;
     run.sim().run_for(CUT);
+    if arm.gives_up() {
+        run.until(from, "node 4 never gave the change up", |record| {
+            matches!(
+                record.event,
+                TraceEvent::RaftChangeGivenUp { range: JOINED, .. }
+            )
+        })?;
+    }
     let healed = run.sim().trace_len();
     run.sim().heal();
-    run.until(from, "node 5 was never fed the range", |record| {
-        installed(std::slice::from_ref(record), JOINED).is_some()
-    })?;
-    // Past the change the install lets through, so that its entries are in the checks.
-    run.sim().run_for(Duration::from_millis(500));
+    if arm.gives_up() {
+        run.sim().run_for(CUT);
+    } else {
+        run.until(from, "node 5 was never fed the range", |record| {
+            installed(std::slice::from_ref(record), JOINED).is_some()
+        })?;
+        // Past the change the install lets through, so that its entries are in the checks.
+        run.sim().run_for(Duration::from_millis(500));
+    }
     Ok(Cut {
         seed,
         arm,
@@ -774,6 +819,12 @@ impl Cut {
     /// acknowledges nothing until then either. The node before D-180 sends nothing at all, and no
     /// stream is opened. Check 25 catches both, at an answer that node 5 dropped.
     ///
+    /// The leader of the node before D-180 hears nothing of it. It gives the change up ten maximum
+    /// election timeouts after it accepted it (D-245), and sends node 5 nothing of [`JOINED`]
+    /// from there on, so node 5 is not fed after the heal either. The leader before D-245 waits
+    /// for as long as it leads, and node 5 is fed once range 0 has answered it. No other arm has
+    /// a change that is given up.
+    ///
     /// The two arms with a route from the start send all of it over that route, are fed inside
     /// the cut, and ask range 0 for nothing.
     ///
@@ -782,8 +833,9 @@ impl Cut {
     /// Every clause that does not hold, with the seed.
     pub fn check(&self) -> Result<Traffic, String> {
         let Self { seed, arm, .. } = *self;
-        // Two in [`HELD`], and two more in [`JOINED`], by a change each.
-        let voters = PLACED + 2;
+        // Two in [`HELD`], and two more in [`JOINED`], by a change each. The change that is given
+        // up takes nobody on.
+        let voters = PLACED + 2 - usize::from(arm.gives_up());
         if arm.answers() {
             sound(seed, &self.records, voters)?;
         } else {
@@ -795,6 +847,12 @@ impl Cut {
         if fed_inside != arm.answers() {
             wrong.push(format!(
                 "node 5 was fed range {JOINED} inside the cut: {fed_inside}"
+            ));
+        }
+        if created.is_some() == arm.gives_up() {
+            wrong.push(format!(
+                "node 5 was fed range {JOINED} in the end: {}",
+                created.is_some()
             ));
         }
         let traffic = match self.traffic() {
@@ -815,6 +873,7 @@ impl Cut {
             held_answers,
             held_returned,
             lookups,
+            gave_up_after,
         } = traffic;
         let mut hold = |clause: bool, what: &str| {
             if !clause {
@@ -838,7 +897,7 @@ impl Cut {
             (held_returned > 0) == (arm == Arm::Correct),
             "a replica's answers go back where there is no route",
         );
-        let heard = arm != Arm::Dropped;
+        let heard = arm.is_heard();
         hold(
             (rejections > 0) == heard && (received > 0) == heard,
             "the leader hears the placeholder reject its appends",
@@ -846,6 +905,10 @@ impl Cut {
         hold(
             (streams > 0) == heard && (chunks > 0) == heard,
             "the rejection draws a stream",
+        );
+        hold(
+            gave_up_after.is_some() == arm.gives_up(),
+            "the leader gives up the change of a node that is silent",
         );
         if wrong.is_empty() {
             Ok(traffic)
@@ -865,7 +928,10 @@ impl Cut {
     ///   append with a configuration, or the end of a snapshot's file (D-223);
     /// - once node 5 has a route, by a configuration that names node 4 or by range 0's answer,
     ///   and at all times in the two arms that have one, nothing is sent back for want of it;
-    /// - in the two arms before D-230 every message is a placeholder's rejection until then.
+    /// - in the arms before D-230 every message is a placeholder's rejection until then.
+    ///
+    /// Of the leader it asks that a change of [`JOINED`] is given up once at the most, for node 5's
+    /// silence, and that node 5 is sent nothing more of the range then (D-245).
     ///
     /// D-127's `Waiting` is held to none of it where it is not traced: the `net` task sends that
     /// one itself, to the chunk's sender, beside the answer that the chunk gets.
@@ -879,6 +945,8 @@ impl Cut {
         let mut routed = self.arm.has_a_route().then(Instant::default);
         let mut may_have_a_route = routed.is_some();
         let mut heard = false;
+        // Since when the leader has waited for a word of node 5.
+        let mut waits: Option<Instant> = None;
         for (i, record) in self.records.iter().enumerate() {
             // A frame may be sent before the restart and arrive after it.
             if let TraceEvent::MessageSent {
@@ -889,7 +957,13 @@ impl Cut {
             } = &record.event
                 && (*from, *to) == (leader, holder)
             {
-                frames.insert(*id, messages_of(payload));
+                let messages = messages_of(payload);
+                if traffic.gave_up_after.is_some() && messages.iter().any(|(of, _)| *of == JOINED) {
+                    return Err(format!(
+                        "node 4 goes on with a change that it gave up: {record:?}"
+                    ));
+                }
+                frames.insert(*id, messages);
             }
             if i < self.inside.start {
                 continue;
@@ -1010,6 +1084,38 @@ impl Cut {
                         .count();
                     traffic.received += inside * refusals;
                     heard |= refusals > 0;
+                    let messages = frames.get(id).into_iter().flatten();
+                    if messages.filter(|(range, _)| *range == JOINED).count() > 0 {
+                        waits = waits.map(|_| record.at);
+                    }
+                }
+                TraceEvent::RaftChangeAccepted {
+                    range: JOINED,
+                    voters,
+                    ..
+                } if on(record, LEADER) && voters.contains(&HOLDER) => {
+                    waits = Some(record.decided);
+                }
+                TraceEvent::RaftChangeGivenUp {
+                    range: JOINED,
+                    silent,
+                    ..
+                } => {
+                    let (Some(since), None, HOLDER, true) =
+                        (waits, traffic.gave_up_after, *silent, on(record, LEADER))
+                    else {
+                        return Err(format!("a change that nobody waits for: {record:?}"));
+                    };
+                    // The clocks of these runs do not drift.
+                    let after = record.decided.duration_since(since);
+                    let least = least_silence(&self.records, record.node, since);
+                    if after < least || after > silence() + TICK {
+                        return Err(format!(
+                            "node 4 gave the change up {after:?} after its last word of node 5, and \
+                             {least:?} is the least"
+                        ));
+                    }
+                    traffic.gave_up_after = Some(after);
                 }
                 TraceEvent::RaftSnapshotStreams {
                     server: LEADER,
