@@ -9,6 +9,7 @@
 //! entries again that have taken effect, and asks for changes of voters that a merge forbids.
 // D-NNN
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use ananke_env::sim::{SimConfig, TraceRecord};
@@ -17,6 +18,7 @@ use ananke_raft::ServerId;
 use ananke_raft::apply::Command;
 use ananke_shard::client::Cache;
 use ananke_shard::descriptor::RangeDescriptor;
+use ananke_shard::invariants::merge::proposals::{Proposals, proposals};
 use ananke_shard::invariants::merge::{AfterHeal, Merges, merges};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
@@ -30,12 +32,16 @@ use crate::ranges::fixture::{self, Cluster};
 use crate::ranges::{FIRST_RANGE, NODES};
 use crate::split::watch;
 
+pub mod coordinated;
+
 /// The range that would take its neighbour in.
 pub const LEFT: u64 = FIRST_RANGE;
 /// Its neighbour to the right, which is frozen for it.
 pub const RIGHT: u64 = FIRST_RANGE + 1;
 /// The clients.
 const CLIENTS: u64 = 3;
+/// The chance that the network loses a message, and that it repeats one, while they work.
+const FAULTS: f64 = 0.05;
 /// The keys they draw from: `k0` and `k1` in [`LEFT`], `k2` and `k3` in [`RIGHT`].
 const KEYS: u64 = 4;
 /// After this long without an effect the driver proposes an entry again.
@@ -60,7 +66,10 @@ impl Pair {
     /// ranges' sweep.
     #[must_use]
     pub fn new(seed: u64) -> Self {
-        let mut pair = Self::quiet(seed, 0.05);
+        Self::with_clients(Self::quiet(seed, FAULTS))
+    }
+
+    fn with_clients(mut pair: Self) -> Self {
         for n in 1..=CLIENTS {
             let at = pair.cluster.sim.add_node();
             pair.client(at, n, raft::Cluster::Node.initial_cache(n), None);
@@ -72,6 +81,12 @@ impl Pair {
     /// `faults` each.
     #[must_use]
     pub fn quiet(seed: u64, faults: f64) -> Self {
+        Self::with_wait(seed, faults, None)
+    }
+
+    /// The same, where a coordinator waits for `wait` ticks. Without one no node begins a merge that an
+    /// operator asks for.
+    fn with_wait(seed: u64, faults: f64, wait: Option<NonZeroU64>) -> Self {
         let mut config = SimConfig::new(seed);
         config.net.p_drop = faults;
         config.net.p_duplicate = faults;
@@ -79,7 +94,11 @@ impl Pair {
         config.net.delay_max = Duration::from_millis(10);
         config.fs.latency_min = Duration::from_micros(100);
         config.fs.latency_max = Duration::from_millis(2);
-        let nodes = (1..=NODES).map(fixture::config);
+        let nodes = (1..=NODES).map(|node| {
+            let mut config = fixture::config(node);
+            config.merge_wait = wait;
+            config
+        });
         Self {
             cluster: Cluster::with_sim(config, nodes, fixture::start),
             stats: SharedStats::default(),
@@ -113,15 +132,32 @@ impl Pair {
         self.cluster.sim.run_for(long);
     }
 
-    /// `MergeBegin` in [`LEFT`]'s log. Returns its index, which names the attempt.
-    pub fn begin(&mut self) -> u64 {
+    /// The entry that begins an attempt with [`RIGHT`] as it stands.
+    fn begin_entry(&self) -> Command {
         let right = self.descriptor(RIGHT);
-        let command = Command::MergeBegin {
+        Command::MergeBegin {
             right: RIGHT,
             right_generation: right.generation,
             boundary: right.start,
             voters: right.voters.iter().map(|voter| voter.0).collect(),
-        };
+        }
+    }
+
+    /// The entry that freezes [`RIGHT`] as it stands, for the attempt that it is given.
+    fn subsume_entry(&self) -> impl Fn(u64) -> Command + use<> {
+        let (left, right) = (self.descriptor(LEFT), self.descriptor(RIGHT));
+        move |begun| Command::Subsume {
+            into: LEFT,
+            into_start: left.start.clone(),
+            begun,
+            right_generation: right.generation,
+            voters: right.voters.iter().map(|voter| voter.0).collect(),
+        }
+    }
+
+    /// `MergeBegin` in [`LEFT`]'s log. Returns its index, which names the attempt.
+    pub fn begin(&mut self) -> u64 {
+        let command = self.begin_entry();
         self.takes_effect(LEFT, &command, |event| match event {
             TraceEvent::RangeDescriptor {
                 range: LEFT,
@@ -134,14 +170,7 @@ impl Pair {
 
     /// `Subsume` in [`RIGHT`]'s log, for the attempt `begun`. Returns its index.
     pub fn freeze(&mut self, begun: u64) -> u64 {
-        let right = self.descriptor(RIGHT);
-        let command = Command::Subsume {
-            into: LEFT,
-            into_start: self.descriptor(LEFT).start,
-            begun,
-            right_generation: right.generation,
-            voters: right.voters.iter().map(|voter| voter.0).collect(),
-        };
+        let command = self.subsume_entry()(begun);
         self.takes_effect(RIGHT, &command, |event| match event {
             TraceEvent::RangeSubsumed {
                 range: RIGHT,
@@ -323,6 +352,7 @@ impl Report {
         let merges = self.merges();
         merges.verdict().map_err(named)?;
         merges.change_verdict().map_err(named)?;
+        self.proposals().verdict().map_err(named)?;
         crate::lin::check(&crate::lin::History::from_trace(&self.records))
             .map_err(|violation| named(violation.to_string()))
     }
@@ -331,6 +361,12 @@ impl Report {
     #[must_use]
     pub fn merges(&self) -> Merges {
         merges(&self.records)
+    }
+
+    /// The proposals by which coordinators end their attempts.
+    #[must_use]
+    pub fn proposals(&self) -> Proposals {
+        proposals(&self.records)
     }
 
     /// The part of the run in which a freeze is timed: all of it, since no node is cut off or

@@ -1,0 +1,214 @@
+//! A merge that its coordinator carries out, in the cluster of [`super`]: an operator asks for it,
+//! and from then on nobody proposes an entry by hand (SHARD.md §6).
+//!
+//! Nothing applies a `Merge` yet, so each attempt ends in an abort and the right range is freed. The
+//! shapes differ in what goes wrong on the way: a leader is cut off from the other servers at one
+//! step, or an entry of the attempt arrives once more after its end.
+// D-NNN
+
+use std::collections::BTreeSet;
+use std::num::NonZeroU64;
+use std::time::Duration;
+
+use ananke_env::sim::TraceRecord;
+use ananke_env::{NodeId, RangeState, TraceEvent};
+use ananke_raft::apply::Command;
+
+use super::{AGAIN, LANDS, LEFT, Pair, RIGHT, Report, SLICE};
+use crate::raft;
+use crate::split::watch;
+
+/// How many ticks a coordinator waits, and the leader of a frozen range until it asks: half a second.
+pub const WAIT: NonZeroU64 = NonZeroU64::new(50).unwrap();
+/// The most that one step of an attempt may take before the run is given up as stuck.
+const STUCK: Duration = Duration::from_secs(10);
+
+/// A step of an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// `MergeBegin` has applied on some node.
+    Begun,
+    /// `Subsume` has.
+    Frozen,
+    /// `MergeAbort` has.
+    GivenUp,
+}
+
+/// What goes wrong in a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// Nothing.
+    Alone,
+    /// The leader of a range is cut off at a step, until the right range is free on another node.
+    Lost(u64, At),
+    /// A copy of `MergeBegin` arrives after the attempt has ended.
+    LateBegin,
+    /// A copy of `Subsume` does.
+    LateSubsume,
+}
+
+/// What `at` says of the attempt at `begun`, if `event` says that it took this step.
+fn takes(at: At, event: &TraceEvent, begun: u64) -> bool {
+    match (at, event) {
+        (
+            At::Begun,
+            TraceEvent::RangeDescriptor {
+                range: LEFT,
+                state: RangeState::Merging { begun: of, .. },
+                ..
+            },
+        )
+        | (
+            At::Frozen,
+            TraceEvent::RangeSubsumed {
+                range: RIGHT,
+                begun: of,
+                ..
+            },
+        )
+        | (
+            At::GivenUp,
+            TraceEvent::RangeMergeAborted {
+                range: LEFT,
+                begun: of,
+                ..
+            },
+        ) => *of == begun,
+        _ => false,
+    }
+}
+
+impl Pair {
+    /// Three nodes that merge, each with [`WAIT`], and three clients at work.
+    #[must_use]
+    pub fn merging(seed: u64) -> Self {
+        Self::with_clients(Self::with_wait(seed, super::FAULTS, Some(WAIT)))
+    }
+
+    /// Runs until `found` finds something in a record from `from` on.
+    fn until<T>(
+        &mut self,
+        from: usize,
+        waited_for: &str,
+        found: impl FnMut(&TraceRecord) -> Option<T>,
+    ) -> T {
+        match watch(&mut self.cluster.sim, from, STUCK, SLICE, found) {
+            Some(found) => found,
+            None => self.give_up(&format!("{waited_for} did not come within {STUCK:?}")),
+        }
+    }
+
+    /// Runs until `free` nodes have ended every freeze of [`RIGHT`] that a record from `from` on shows
+    /// on them.
+    fn freed(&mut self, from: usize, free: usize) {
+        let mut ended: BTreeSet<Option<NodeId>> = BTreeSet::new();
+        self.until(from, "the end of the freeze", |record| {
+            match record.event {
+                TraceEvent::RangeSubsumed { range: RIGHT, .. } => {
+                    ended.remove(&record.node);
+                }
+                TraceEvent::RangeUnfrozen { range: RIGHT, .. } => {
+                    ended.insert(record.node);
+                }
+                _ => {}
+            }
+            (ended.len() >= free).then_some(())
+        });
+    }
+
+    /// An operator asks [`LEFT`]'s leader to take [`RIGHT`] in, again after every [`AGAIN`] until the
+    /// attempt has begun. Returns its index.
+    fn asks(&mut self) -> u64 {
+        let from = self.cluster.sim.trace_len();
+        let limit = self.cluster.sim.now() + STUCK;
+        while self.cluster.sim.now() < limit {
+            self.send(LEFT, Command::RequestMerge { right: RIGHT });
+            let begun = watch(&mut self.cluster.sim, from, AGAIN, SLICE, begins);
+            if let Some(begun) = begun {
+                return begun;
+            }
+        }
+        self.give_up("no attempt began")
+    }
+
+    /// Cuts the leader of `range` off from the other servers once the attempt `begun` has come to `at`.
+    fn loses(&mut self, from: usize, begun: u64, range: u64, at: At) {
+        self.until(from, "the step at which a leader fails", |record| {
+            takes(at, &record.event, begun).then_some(())
+        });
+        let leader = raft::leader_of_range(&self.cluster.sim, range);
+        let node = self.cluster.node(leader).0;
+        self.cluster.isolate(node);
+    }
+}
+
+/// The attempt that a descriptor of [`LEFT`] shows.
+fn begins(record: &TraceRecord) -> Option<u64> {
+    match record.event {
+        TraceEvent::RangeDescriptor {
+            range: LEFT,
+            state: RangeState::Merging { begun, .. },
+            ..
+        } => Some(begun),
+        _ => None,
+    }
+}
+
+/// One attempt that an operator asks for, in `shape`, while the clients work. Then a second in which
+/// both ranges serve.
+#[must_use]
+pub fn attempt(seed: u64, shape: Shape) -> Report {
+    let mut pair = Pair::merging(seed);
+    pair.run_for(Duration::from_millis(300));
+    let from = pair.cluster.sim.trace_len();
+    let (begin, subsume) = (pair.begin_entry(), pair.subsume_entry());
+    let begun = pair.asks();
+    if let Shape::Lost(range, at) = shape {
+        pair.loses(from, begun, range, at);
+        pair.freed(from, 1);
+        pair.cluster.sim.heal();
+    }
+    pair.freed(from, pair.cluster.nodes.len());
+    let from = pair.cluster.sim.trace_len();
+    match shape {
+        Shape::Alone | Shape::Lost(..) => {}
+        Shape::LateBegin => {
+            pair.repeats(LEFT, &begin, from, |record| begins(record).map(|_| ()));
+            pair.until(from, "the end of the late attempt", |record| {
+                let ends = |of: &TraceEvent| {
+                    matches!(of, TraceEvent::RangeMergeAborted { range: LEFT, .. })
+                };
+                ends(&record.event).then_some(())
+            });
+        }
+        Shape::LateSubsume => {
+            pair.repeats(RIGHT, &subsume(begun), from, |record| {
+                takes(At::Frozen, &record.event, begun).then_some(())
+            });
+            pair.freed(from, pair.cluster.nodes.len());
+        }
+    }
+    pair.run_for(Duration::from_secs(1));
+    pair.end()
+}
+
+impl Pair {
+    /// Brings `entry` to the leader of `range`, again after every [`AGAIN`] until `shown` finds its
+    /// effect on a node.
+    fn repeats(
+        &mut self,
+        range: u64,
+        entry: &Command,
+        from: usize,
+        mut shown: impl FnMut(&TraceRecord) -> Option<()>,
+    ) {
+        for _ in 0..STUCK.as_millis() / AGAIN.as_millis() {
+            self.send(range, entry.clone());
+            if watch(&mut self.cluster.sim, from, AGAIN, SLICE, &mut shown).is_some() {
+                self.run_for(LANDS);
+                return;
+            }
+        }
+        self.give_up(&format!("a late {entry:?} took no effect"))
+    }
+}
