@@ -28,6 +28,7 @@ use ananke_shard::invariants::MOVE_BOUND;
 use ananke_shard::movement::{MoveDriver, MoveStart, PATIENCE};
 
 use super::*;
+use crate::raft::Unheld;
 
 /// The admin number that drawn move `i` binds, `MOVE_ADMIN + i`: past every action's number, and
 /// short of the restart arm's.
@@ -120,6 +121,10 @@ pub enum Unended {
     InsideTheBound,
     /// Its operator had no time to begin it, or to begin it again.
     OutOfTime,
+    /// One of the first two, and only since a voter that holds no replica of the range votes for
+    /// nobody. The majority rule counts one that has a placeholder at most (#220), and by that rule
+    /// the move would have no reason.
+    Placeholders,
 }
 
 /// One beginning of a move, on the operator's clock.
@@ -297,11 +302,13 @@ fn faulted(event: &TraceEvent) -> Option<BTreeSet<u64>> {
 /// This holds the bound on a move ([`MOVE_BOUND`]) from its other side. The bound follows the run
 /// record by record, and a move's time stands still while it finds that too few voters could elect
 /// a leader. Where it finds that of a healthy range, it says nothing for ever. This rule reads the
-/// run once it is over and takes nothing from the bound. Who can vote is
-/// `raft::Report::ranges_excused`'s word. A move's time runs from the last fault that came to one
-/// of its parties or left it: its operator, the voters that its range had, and the node that
-/// comes. The range can lack a majority then and get one back later, with a replica that a
-/// snapshot makes again. The time runs from that record on, as the bound's does.
+/// run once it is over and takes nothing from the bound. Who can vote is the majority rule's word
+/// (`raft::Report::ranges_without_a_leader`), but for a voter that holds no replica: that one can
+/// not, for the bound and for this rule and for no other check (#220). A move's time runs from the
+/// last fault that came to one of its parties or left it: its operator, the voters that its range
+/// had, and the node that comes. The range can lack a majority then and get one back later, with a
+/// replica that a split's apply or a snapshot makes. The time runs from that record on, as the
+/// bound's does.
 ///
 /// # Errors
 ///
@@ -309,7 +316,6 @@ fn faulted(event: &TraceEvent) -> Option<BTreeSet<u64>> {
 // D-NNN
 pub(super) fn unended(report: &Report) -> Result<Vec<Unended>, String> {
     let over = report.checked.ended;
-    let leaderless = report.checked.ranges_excused();
     let mut voters: BTreeMap<u64, (u64, &[u64])> = BTreeMap::new();
     let mut open: BTreeMap<(u64, u64, u64), Begun> = BTreeMap::new();
     for record in report.records() {
@@ -365,13 +371,21 @@ pub(super) fn unended(report: &Report) -> Result<Vec<Unended>, String> {
     let mut reasons = Vec::new();
     for ((range, from, to), begun) in &open {
         let since = begun.touched.unwrap_or(begun.at);
-        reasons.push(if leaderless.contains_key(range) {
-            Unended::Leaderless
-        } else if over <= since + MOVE_BOUND
-            || (report.checked.majority_back_since(*range, since))
-                .is_some_and(|back| over <= back + MOVE_BOUND)
-        {
-            Unended::InsideTheBound
+        let reason = |unheld: Unheld| {
+            let checked = &report.checked;
+            if checked.ranges_without_a_leader(unheld).contains(range) {
+                Some(Unended::Leaderless)
+            } else if over <= since + MOVE_BOUND
+                || (checked.majority_back_since(*range, since, unheld))
+                    .is_some_and(|back| over <= back + MOVE_BOUND)
+            {
+                Some(Unended::InsideTheBound)
+            } else {
+                None
+            }
+        };
+        reasons.push(if let Some(why) = reason(Unheld::DoesNot) {
+            reason(Unheld::Counts).map_or(Unended::Placeholders, |_| why)
         } else {
             return Err(format!(
                 "the move of range {range} from node {from} to node {to} began at {:?} and has no \
@@ -426,18 +440,21 @@ struct First {
 /// A range that was cut from another starts with its parent's voters (§5; check 8 holds it to
 /// them), so a joiner among a range's first voters is one that a move took to a range whose span
 /// had this one's. A later descriptor names a joiner only where a move of the range itself began.
+/// What a joiner holds was made after the move that explains it had begun.
 ///
 /// # Errors
 ///
 /// A move of a system range, or to a node that range 0 never took in; a bootstrap on a joiner; a
-/// descriptor that names one, or a replica or a placeholder there, with no such move.
+/// descriptor that names one, or a replica or a placeholder there, with no such move; a replica or
+/// a placeholder there that is older than the move.
 // D-NNN
 pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
     let mut first: BTreeMap<u64, First> = BTreeMap::new();
     let mut registered: BTreeSet<u64> = BTreeSet::new();
-    let mut placed: BTreeSet<(u64, u64)> = BTreeSet::new();
-    let mut moved: Vec<(u64, u64)> = Vec::new();
-    for record in records {
+    // Where in the trace the first move that explains it began.
+    let mut placed: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+    let mut moved: Vec<(usize, u64, u64)> = Vec::new();
+    for (at, record) in records.iter().enumerate() {
         match &record.event {
             TraceEvent::NodeAdded { node } => {
                 registered.insert(*node);
@@ -447,7 +464,7 @@ pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
                 to,
                 phase: RebalancePhase::Began,
                 ..
-            } => moved.push((*range, *to)),
+            } => moved.push((at, *range, *to)),
             TraceEvent::RangeCreated {
                 range,
                 start,
@@ -482,7 +499,7 @@ pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
             _ => {}
         }
     }
-    for (range, to) in moved {
+    for (at, range, to) in moved {
         if RangeId(range).is_system() {
             return Err(format!(
                 "a move of the system range {range} to node {to} began"
@@ -493,7 +510,7 @@ pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
                 "a move of range {range} to node {to} began, which range 0 never took in"
             ));
         }
-        placed.insert((range, to));
+        placed.entry((range, to)).or_insert(at);
     }
     // The range that another was cut from comes before it: its span starts no later, and of two
     // that start together the wider one is the elder.
@@ -501,20 +518,22 @@ pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
     elders.sort_by(|(_, a), (_, b)| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     for (at, (range, own)) in elders.iter().enumerate() {
         for &voter in own.voters.iter().filter(|voter| **voter > BOOTSTRAP) {
-            let inherited = elders[..at]
-                .iter()
-                .any(|(elder, wider)| own.end <= wider.end && placed.contains(&(**elder, voter)));
-            if inherited {
-                placed.insert((**range, voter));
-            } else if !placed.contains(&(**range, voter)) {
+            let explains = (elders[..at].iter())
+                .filter(|(_, wider)| own.end <= wider.end)
+                .map(|(elder, _)| **elder)
+                .chain([**range])
+                .filter_map(|range| placed.get(&(range, voter)).copied())
+                .min();
+            let Some(began) = explains else {
                 return Err(format!(
                     "range {range} has node {voter} among its first voters, and no move took it \
                      there or to a range that this one was cut from"
                 ));
-            }
+            };
+            placed.insert((**range, voter), began);
         }
     }
-    for record in records {
+    for (at, record) in records.iter().enumerate() {
         let node = record.node.map_or(0, |node| u64::from(node.get()));
         let (range, held) = match &record.event {
             TraceEvent::RangeCreated { range, cause, .. } => {
@@ -528,16 +547,21 @@ pub fn placements(records: &[TraceRecord]) -> Result<(), String> {
             TraceEvent::RangeReplicaCreated { range } => (*range, "a placeholder"),
             _ => (0, ""),
         };
-        if !held.is_empty() && node > BOOTSTRAP && !placed.contains(&(range, node)) {
+        if !held.is_empty() && node > BOOTSTRAP {
+            let why = match placed.get(&(range, node)) {
+                None => "no move took that range there, or one that it was cut from",
+                Some(began) if at < *began => "that was before the move that explains it had begun",
+                Some(_) => continue,
+            };
             return Err(format!(
                 "node {node}, which joins and holds nothing but what a move brings, made {held} \
-                 of range {range}: no move took that range there, or one that it was cut from"
+                 of range {range}: {why}"
             ));
         }
         if let TraceEvent::RangeDescriptor { range, voters, .. } = &record.event
             && let Some(voter) = voters
                 .iter()
-                .find(|voter| **voter > BOOTSTRAP && !placed.contains(&(*range, **voter)))
+                .find(|voter| **voter > BOOTSTRAP && !placed.contains_key(&(*range, **voter)))
         {
             return Err(format!(
                 "node {node} has node {voter} among the voters of range {range}, and no move took \
@@ -658,6 +682,35 @@ mod tests {
         record(ms, node, TraceEvent::RangeReplicaCreated { range })
     }
 
+    /// `node` makes a replica of range 2 at its first start.
+    fn created(ms: u64, node: u64, voters: &[u64]) -> TraceRecord {
+        let event = TraceEvent::RangeCreated {
+            range: 2,
+            start: user_key(&key(0)),
+            end: user_key(&key(16)),
+            generation: 1,
+            voters: voters.to_vec(),
+            cause: RangeCause::Bootstrap,
+            parent: None,
+            floor_index: 0,
+            floor_term: 0,
+            incarnation: 1,
+        };
+        record(ms, node, event)
+    }
+
+    /// [`moved`], where of range 2's voters `holders` hold a replica and the others a placeholder.
+    fn moved_with(holders: &[u64]) -> Vec<TraceRecord> {
+        let first = (1..=3).map(|node| {
+            if holders.contains(&node) {
+                created(0, node, &[1, 2, 3])
+            } else {
+                placeholder(0, node, 2)
+            }
+        });
+        first.chain(moved()).collect()
+    }
+
     /// Range 2, moved from node 3 to node 4.
     fn moved() -> Vec<TraceRecord> {
         let began = TraceEvent::RebalanceMove {
@@ -724,6 +777,30 @@ mod tests {
         let mut unregistered = moved();
         unregistered.remove(1);
         says(&unregistered, "which range 0 never took in");
+        // A range beside the one that moved, a move of a system range, and a joiner's own bootstrap.
+        let mut beside = moved();
+        beside.push(stated(200, 1, 7, (16, 20), &[1, 2, 4]));
+        says(&beside, "range 7 has node 4 among its first voters");
+        let mut system = moved();
+        let began = TraceEvent::RebalanceMove {
+            range: META_RANGE,
+            from: 3,
+            to: 4,
+            phase: RebalancePhase::Began,
+        };
+        system.push(record(20, 1, began));
+        says(&system, "a move of the system range 1");
+        let mut own = moved();
+        own.push(created(210, 4, &[1, 2, 4]));
+        says(&own, "bootstrapped range 2");
+        // The range and its half have their placeholders on node 4 before the move began.
+        for range in [2, 7] {
+            let mut early = moved();
+            early.push(stated(200, 1, 7, (8, 16), &[1, 2, 4]));
+            assert_eq!(placements(&early), Ok(()));
+            early.insert(2, placeholder(15, 4, range));
+            says(&early, "before the move that explains it had begun");
+        }
     }
 
     /// A move that has no end when its run is over has a reason that the run shows. A healthy
@@ -754,7 +831,7 @@ mod tests {
         let mut report = run(0);
         report.schedule.moves = vec![drawn];
         report.driver.moves = vec![fate(Last::Open)];
-        report.checked.records = moved();
+        report.checked.records = moved_with(&[1, 2, 3]);
         // Node 3 is a voter of the range as the move begins, and node 5 has nothing to do with it.
         report
             .checked
@@ -773,15 +850,7 @@ mod tests {
             said.contains("the move of range 2 from node 3 to node 4 began"),
             "{said}"
         );
-        // One voter of three cannot vote: the other two elect a leader. The run has a replica of
-        // the range, as every run of the sweep has. The rule on who can vote asks of no other range.
-        let leads = TraceEvent::RaftLeader {
-            server: 1,
-            range: 2,
-            term: 1,
-            last_index: 0,
-        };
-        report.checked.records.push(record(5, 1, leads));
+        // One voter of three cannot vote: the other two elect a leader.
         let refused = |server| TraceEvent::RaftReplicaRefused { server, range: 2 };
         report.checked.records.push(record(500, 1, refused(1)));
         assert!(report.moves_without_an_end().is_err());
@@ -824,6 +893,43 @@ mod tests {
         // One that is still at work when the run is over has said nothing at all.
         report.driver.moves.clear();
         assert_eq!(report.moves_without_an_end(), Ok(vec![Unended::OutOfTime]));
+    }
+
+    /// Of three voters two hold no replica, and nobody is elected (#220). The move has no end for
+    /// that reason alone, and the majority rule goes on calling the range live for the other checks
+    /// about time. Once a second voter is given the range the move has the bound's time from there. A
+    /// range of which two voters hold a replica is asked for its move's end from the start.
+    // D-NNN
+    #[test]
+    fn a_move_is_let_go_while_two_of_three_voters_hold_no_replica() {
+        let mut report = run(0);
+        report.driver.moves.clear();
+        report.schedule.moves.clear();
+        let began = Instant::from_nanos(20_000_000);
+        let late = began + MOVE_BOUND + Duration::from_nanos(1);
+        for holders in [&[1, 2][..], &[1, 3], &[2, 3]] {
+            report.checked.records = moved_with(holders);
+            report.checked.ended = late;
+            let said = report.moves_without_an_end().expect_err("two can elect");
+            assert!(said.contains("the move of range 2 from node 3"), "{said}");
+            assert!(report.moves_let_go().is_err(), "{holders:?}");
+        }
+        for holder in 1..=3 {
+            report.checked.records = moved_with(&[holder]);
+            report.checked.ended = late;
+            let why = Ok(vec![Unended::Placeholders]);
+            assert_eq!(report.moves_without_an_end(), why, "node {holder}");
+            assert_eq!(report.moves_let_go(), Ok(true));
+            assert!(report.checked.ranges_excused().is_empty());
+            let second = 1 + u64::from(holder == 1);
+            let given = created(3_000, second, &[1, 2, 3]);
+            let back = given.at + MOVE_BOUND;
+            report.checked.records.push(given);
+            report.checked.ended = back;
+            assert_eq!(report.moves_without_an_end(), why, "node {holder}");
+            report.checked.ended = back + Duration::from_nanos(1);
+            assert!(report.moves_without_an_end().is_err(), "node {holder}");
+        }
     }
 
     /// A joiner's address is in no node's configuration on a schedule that moves.

@@ -4203,6 +4203,21 @@ impl Report {
         moves::unended(self).map_err(|why| format!("seed {}: {why}", self.seed))
     }
 
+    /// Whether a move of this run passes only because a voter that holds no replica of the range
+    /// votes for nobody (#220): the bound on a move, or [`Report::moves_without_an_end`], would name
+    /// it if that voter counted, as it does for the other checks about time. No check of a run reads
+    /// this. A sweep holds the number of such seeds down, so that the reading hides no fault.
+    ///
+    /// # Errors
+    ///
+    /// The run's own violation, where a move of it does not pass.
+    // D-NNN
+    pub fn moves_let_go(&self) -> Result<bool, String> {
+        let unended = self.moves_without_an_end()?;
+        Ok(unended.contains(&moves::Unended::Placeholders)
+            || ananke_shard::invariants::move_bound_counting_placeholders(self.records()).is_err())
+    }
+
     /// The run's verdict: the raft sweep's checks over this trace, its write bound per
     /// range the run ended with (`raft::Report::check_by_final_range`), then the shape, the
     /// meta convergence bound, D-092's retries, a reason for each move without an end and #45's
