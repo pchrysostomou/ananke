@@ -1280,3 +1280,132 @@ fn a_late_message_of_an_older_takes_stream_costs_the_newer_takes_install_no_key(
     assert!(lost_by_the_variant > 0, "the variant lost no key");
     assert!(refused_by_the_comparison > 0, "no older table was refused");
 }
+
+/// One stream of the older take as a leader sends it, each chunk and its answer in the test's
+/// hands. The two counters are those that a leader ends a stream by.
+// D-238
+struct Fed {
+    sender: Sender,
+    counted: Counted,
+}
+
+impl Fed {
+    /// The stream's first chunk is outstanding. The leader's store is made here, too.
+    async fn open<E: Environment>(env: &E) -> Self {
+        let prefix = KeyPrefix::group(R2.get());
+        let (store, _) = RaftStore::open_dir(env.clone(), small_tables(LEADER_DIR), prefix)
+            .await
+            .expect("the store opens");
+        fill(&store, 1).await;
+        take(env, &store, LEADER_DIR, TAKES[0]).await;
+        let dir = Path::new(LEADER_DIR).join(crate::snapshot::version_name(R2, AT.0, TAKES[0]));
+        let sender = Sender::open(env, &dir, ServerId(1), AT.0, AT.1, 2).await;
+        Self {
+            sender: sender.expect("the take opens").of_take(TAKES[0]),
+            counted: Counted::default(),
+        }
+    }
+
+    /// Sends the chunk outstanding to `receiver` and does with the answer what a leader does.
+    /// Whether that was the stream's last chunk, and the step that its answer asked for. `spoilt`
+    /// gives a last chunk a file name that is no path, so that it cannot be written.
+    async fn step<E: Environment>(
+        &mut self,
+        env: &E,
+        (receiver, answered): (&mut Task<E>, &Follower<E>),
+        spoilt: bool,
+    ) -> (bool, Step) {
+        let mut chunk = self.sender.chunk(env, 700).await.expect("a chunk");
+        let mut last = false;
+        if let Message::InstallSnapshot { file, done, .. } = &mut chunk {
+            last = *done;
+            if last && spoilt {
+                *file = Bytes::from_static(b"\xff");
+            }
+        }
+        receiver.chunk(R2, asker(FOLLOWER), chunk).await;
+        let answers = arriving(env, answered).await;
+        let [
+            Message::InstallSnapshotResponse {
+                status,
+                file,
+                offset,
+                ..
+            },
+        ] = &answers[..]
+        else {
+            panic!("one answer to one chunk: {answers:?}");
+        };
+        let step = step_for(*status, self.counted.restarts, NodeVariants::correct());
+        self.counted = booked(step, self.counted);
+        match step {
+            Step::Resume => {
+                self.sender.on_more(file, *offset);
+            }
+            Step::Restart => self.sender.restart(),
+            _ => {}
+        }
+        (last, step)
+    }
+
+    /// Goes on until the stream's last chunk has its answer. The steps on the way, that one last.
+    async fn go_on_to_its_last_chunk<E: Environment>(
+        &mut self,
+        env: &E,
+        (receiver, answered): (&mut Task<E>, &Follower<E>),
+        spoilt: bool,
+    ) -> Vec<Step> {
+        let mut steps = Vec::new();
+        for _ in 0..ROUNDS {
+            let (last, step) = self.step(env, (&mut *receiver, answered), spoilt).await;
+            steps.push(step);
+            if last {
+                return steps;
+            }
+        }
+        panic!("the stream has no end: {steps:?}");
+    }
+}
+
+/// Where the receiver's store of the range is, and how many of its keys it has.
+// D-238
+async fn installed<E: Environment>(receiver: &Task<E>) -> Option<(Index, usize)> {
+    let store = lock(&receiver.stores).get(&R2).cloned()?;
+    let mut keys = 0;
+    for i in 0..KEYS {
+        let value = store.engine().get(&key(&name(i))).await.expect("a read");
+        keys += usize::from(value.is_some());
+    }
+    Some((store.applied(), keys))
+}
+
+/// The last chunk of a stream cannot be written, and the follower has the leader start over. It
+/// then takes the stream as one that it has nothing of. It says `Installed` once it has installed
+/// the snapshot, and not before. The node before said it to the next chunk, with nothing there,
+/// and to the first chunk of every later stream of that snapshot.
+// D-238: a last chunk that could not be written completes nothing (#393).
+#[test]
+fn a_stream_whose_last_chunk_cannot_be_written_is_not_installed_before_it_is_sent_again() {
+    on_a_node(|env| async move {
+        let (mut receiver, _store, _local, answered) =
+            receiver_at(&env, 7000, Has::Placeholder).await;
+        let mut fed = Fed::open(&env).await;
+        let mut steps = fed
+            .go_on_to_its_last_chunk(&env, (&mut receiver, &answered), true)
+            .await;
+        assert_eq!(steps.pop(), Some(Step::Restart), "the last chunk");
+        let chunks = steps.len();
+        assert!(chunks > 2, "a stream of several chunks: {steps:?}");
+        assert_eq!(steps, vec![Step::Resume; chunks], "every chunk before it");
+        assert_eq!(installed(&receiver).await, None);
+
+        let mut again = fed
+            .go_on_to_its_last_chunk(&env, (&mut receiver, &answered), false)
+            .await;
+        assert_eq!(again.pop(), Some(Step::Done), "the last chunk, sent again");
+        assert_eq!(again, vec![Step::Resume; chunks], "every chunk before that");
+        assert_eq!(installed(&receiver).await, Some((AT.0, KEYS)));
+    });
+}
+
+mod slots;

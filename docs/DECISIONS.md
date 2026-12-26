@@ -46045,4 +46045,198 @@ Replay with `cargo test -p ananke-sim --all-features --lib shard::`, `--lib raft
 
 ---
 
-_Next entry: D-238. Add one before implementing anything not covered above._
+## D-238 — A receive slot whose stream gets no further goes to the next stream that asks, and a last chunk that could not be written completes nothing (RAFT.md §1; SHARD.md §4, §11; #393, #394, #395; amends D-075 and D-226, follows D-225 and D-230; decided under the owner's delegation)
+
+**Decided 2026-12-25** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)).
+
+**In short.** A node takes in only a few snapshots at once. Some places were never given back. A node that
+had lost its store could then wait for ever for a range. Now a place whose snapshot gets no further goes to
+the next one that asks. And a follower that could not write the end of a snapshot no longer says that it has
+installed it.
+
+**Words.**
+
+- A *node* runs many *ranges*, and each range is a Raft group. A *placeholder* is what a node has of a range that
+  it is to hold and has no replica of yet.
+- A leader sends a snapshot as a *stream* of *chunks*. It sends one chunk, waits for the answer, and sends the next.
+  If no answer comes it sends the same chunk again, and after `CHUNK_RESENDS` times it *gives the stream up*.
+- The follower collects the chunks of one stream in an *assembly*. It has *slots* for only so many of these at
+  once, its *receive cap*. A stream that finds every slot taken is told `Waiting`, and asks again.
+- The *planner* (`Snapshots`) says which stream has a slot. The *`snapshot` task* does the reading and writing.
+- A *variant* is a known fault behind a switch. `StuckSlotIsKept` is the node from before this decision.
+
+### What was wrong
+
+**A slot that nobody frees.** Three things gave a slot back: the end of its stream, a chunk of the same range
+from a leader of a later term that finds every slot taken (D-075, D-226), and the removal of the range from the
+node. In three cases none of them comes:
+
+1. *The leader is gone, and the next one has nothing to send* (#394). The follower can go on from the next
+   leader's log. So no chunk of that range comes again.
+2. *The range has left the node* (#395). Its leader gave the stream up while the node was cut off, and the voters
+   were changed meanwhile. The collector removes only a range that has a core, and a placeholder has none.
+3. *The leader hears no answer*, because its address does not lead back or the network lets nothing through in
+   that direction (D-230). It gives its stream up and begins it again, for as long as it leads.
+
+With as many such slots as the cap has, the node gets no snapshot of any other range until its process starts
+anew. In a directed run that was so on 31 of 40 seeds ([51835180275](https://github.com/pchrysostomou/ananke/actions/runs/51835180275)).
+
+**`Installed` for nothing** (#393). The planner took a stream for complete as its last chunk came. If the chunk
+could not be written, the leader was told to start over, but the planner was not told. So it took the next first
+chunk for a last one that comes twice, and answered `Installed`. It did so for every later stream of that
+snapshot as well (40 of 40, [51834304511](https://github.com/pchrysostomou/ananke/actions/runs/51834304511)).
+
+### The rule
+
+1. **A slot whose stream has got no further for longer than it may goes to the next stream that asks and finds
+   every slot taken.** Of several such slots, the one that has stood still longest goes.
+2. **A stream gets further when its slot holds more bytes of a snapshot than it ever has.** A chunk that repeats
+   what is there does not count. The first chunk of a stream does not count either, also of a newer snapshot:
+   a leader sends that one without having heard anything. So the leader of case 3 cannot keep its slot by
+   sending. From the second chunk on, a leader has heard an answer.
+3. **How long: twice what a leader allows itself.** That is every sending of one chunk, `CHUNK_RESENDS` + 1, times
+   the time between two of them. The second half is for the network and for clocks that run apart. It is
+   computed in one place (`Task::slot_patience`) and is 500 ms at the default.
+4. **Two slots are never given away.** One is that of a stream that is complete: its install waits, or is being
+   made. The other is that of a stream whose next chunk has reached the node and waits in its queue: the node
+   was too busy to take it.
+   A stream that is complete always ends, and its slot goes back then. By reading: the task makes an install onto
+   a placeholder at once. For one onto a replica it tells the `raft` task that the stream is ready, and that one
+   answers with the repair, which every way out of the install follows by freeing the slot. If the range is held for
+   something else at that moment, the word waits with the range's other work and is taken when the hold ends
+   (`Node::local`, `replay_held`). If the range has left the node by then, its removal has given its slots back.
+5. **The time that the task spends on an install counts against no stream.** The task takes in nothing meanwhile.
+   Rule 4 alone does not cover that. If an answer was lost before the install, only copies of the old chunk wait
+   in the queue. The stream gets further only when their answer has gone out and the next chunk has come.
+6. **If a stream's last chunk cannot be written, the planner forgets that it was complete.**
+
+A stream that lost its slot finds what one finds that never had a slot. It is told `Waiting`, which counts toward
+no bound of its leader. When it gets a slot again its next chunk is from the middle, so it is told once to start
+over (D-226). If that chunk happens to begin a file, it is told so at the stream's end, where the install lacks
+the files before. One loss costs no start-over at all: that behind the first chunk. This chunk is the whole of
+the first file, the record of the store's format (D-060), and no install on a node reads it. A leader takes a new
+snapshot at the third such answer to one stream. To lose a slot a stream must
+stand still for longer than its leader goes on unanswered, and a stream that is begun again counts from zero. So
+the loss costs a round and no data, and by itself never a new snapshot.
+
+The files that it had written stay where they are, as after D-075's change of hands. The next assembly in that
+directory empties it first (D-226), and so does the removal of a range that has a core. In case 2 neither comes, and by
+reading nobody else looks there, a start of the process included: the files of such a stream stay, as they did before.
+
+Each time the node traces `RaftSnapshotSlotPassed`, with the stream that lost the slot and the one that got it.
+
+### Not chosen
+
+- **To end an assembly when the range hears a leader of a later term.** RAFT.md §1 said so, and no code did it. It
+  would free the slot of case 1 and not of case 2, where no message about the range ever comes again, nor of
+  case 3.
+- **A timer for each slot.** It would free slots that nobody asks for, and move every run.
+- **To count from the last chunk that was heard.** The leader of case 3 is heard all the time.
+- **To give each pass of a stream a count of its own**, so that a leader that begins again after a cut need not come
+  as far as before. That is the smaller form of rule 2, and it leaves a slot taken for good. Node 1 had two streams to
+  a node with two slots, over a link that went down for 300 ms after every 200 ms or 400 ms, so that neither stream
+  ever ended. With the smaller form, as on the node before, node 2's two ranges did not come back in 15 s on any of 60
+  seeds. With the rule both did, on 60 and on 54 seeds ([51858848446](https://github.com/pchrysostomou/ananke/actions/runs/51858848446)).
+  Nor does it save the slots of streams that their leaders go on with. On 9,000 seeds of the node sweep the rule took
+  seven of these, in 3 runs, and the smaller form six, in the same 3 runs (same link). They went just behind a cut, and
+  all but one of them before a pass had got past its first two chunks. Their streams had a slot again after 16 to 805 ms,
+  or needed none any more, and started over once at most.
+
+### What changed in the documents
+
+RAFT.md §1, old: "and on a leader change the node observes for a range, the node ends the assembly the old leader
+held, since a chunk of one range is no evidence about who leads another (Q14; D-075, proposed)."
+
+New: "and a slot that has come to hold no more of a snapshot than it ever did, for twice as long as a leader goes on
+with a chunk that nobody answers, goes to the next stream that asks and finds every slot taken (Q14; D-075, D-238)."
+
+SHARD.md does not repeat the old sentence. Comments in `snapshot.rs` and `variant.rs` said that nothing there has a
+clock. The planner still reads none. It is told the time with each chunk.
+
+### What holds each rule
+
+Each break was made on its own and turned the test beside it red. `StuckSlotIsKept` is a break that its tests make
+themselves. The unbroken tree is green in every library test of `ananke-shard` ([51852425424](https://github.com/pchrysostomou/ananke/actions/runs/51852425424)). The breaks ran there, in
+[51849094565](https://github.com/pchrysostomou/ananke/actions/runs/51849094565) and in [51852890689](https://github.com/pchrysostomou/ananke/actions/runs/51852890689),
+and those of the review in [51861195875](https://github.com/pchrysostomou/ananke/actions/runs/51861195875),
+[51861633863](https://github.com/pchrysostomou/ananke/actions/runs/51861633863) and [51862398773](https://github.com/pchrysostomou/ananke/actions/runs/51862398773).
+
+| Taken out | A test that turns red |
+|---|---|
+| **1.** the slot stays (`StuckSlotIsKept`) | `a_slot_goes_from_the_stream_that_has_stood_still_longest_to_one_that_asks`, and `a_leader_that_hears_no_answer_loses_its_slot_to_the_next_stream_that_asks` on the real task |
+| the youngest goes, not the oldest | the first of these |
+| it goes before a superseded leader's | `a_superseded_leaders_slot_goes_before_one_whose_stream_stands_still` |
+| **2.** every chunk counts | `a_stream_gets_further_when_its_slot_holds_more_of_a_snapshot_than_ever`, and the real task's test |
+| the first chunk of a newer snapshot counts | `a_stream_gets_further_when_its_slot_holds_more_of_a_snapshot_than_ever` |
+| each pass counts for itself, or a file that comes again counts twice | `a_stream_that_is_begun_again_has_to_come_further_than_before`, on the real task |
+| **3.** the bound is not doubled, or one sending is left out | `a_leader_that_hears_no_answer_loses_its_slot_to_the_next_stream_that_asks` |
+| **4.** a complete stream's slot goes | `a_stream_whose_install_waits_keeps_its_slot` |
+| the queue is not asked, or a chunk of another stream keeps the slot | `a_chunk_in_the_nodes_queue_keeps_the_slot_of_its_stream` |
+| **5.** the install's time counts | `the_time_of_an_install_counts_against_no_stream`, `a_long_install_costs_no_other_stream_its_slot` |
+| **6.** the planner is not told | `a_stream_whose_last_chunk_cannot_be_written_is_not_installed_before_it_is_sent_again` |
+| a removal leaves the slots taken (`Snapshots::forget`) | `a_range_that_leaves_the_node_gives_its_slots_back` |
+| a slot that is passed on has no time of its own | `a_stream_that_lost_its_slot_starts_over_once_and_installs` |
+| **1.** in a whole run, with #395's case | `a_range_comes_back_to_a_node_whose_slots_are_held_for_ranges_that_left_it`, and its pair under `StuckSlotIsKept` |
+| **1.** with #394's case | `a_slot_whose_range_goes_on_by_the_next_leaders_log_goes_to_a_stream_that_asks`, on the real task |
+
+No test held the removal before this decision (1,042 tests).
+
+### The runs that show it, and what moved
+
+**The case of #395** (`sim/ranges/slots.rs`). Node 3 has lost its store, takes in two snapshots at once and is to get
+three ranges back. Streams of two of them get the slots, and node 3 is cut off. The two ranges leave it meanwhile. After
+the cut the leader of the third one asks.
+
+| Node 3 | Seeds | The third range |
+|---|---|---|
+| as decided here | 1,000 | back on every seed, 130 to 329 ms after the cut |
+| `StuckSlotIsKept` | 100 | never back in 10 s, on every seed. Its leader is told to wait 180 to 189 times |
+| as decided here, and nobody leaves | 100 | all three back on every seed, the last one 452 to 688 ms after the cut |
+
+([51855567654](https://github.com/pchrysostomou/ananke/actions/runs/51855567654).) The test asks for the third range within 500 ms. A slot may stand still for just so long, and the
+cut has lasted longer than that, so the slot has to go at the first ask.
+
+The case of #394 is a test on the real task and no run. A run of it needs a leader that has compacted its log and a next
+one that has not, so a set-up of its own.
+
+**What moved.** Each run once with the rule and once under `StuckSlotIsKept`, by the hash of its trace, 1,000 seeds of
+each sweep ([head](https://github.com/pchrysostomou/ananke/actions/runs/51854267223), [base](https://github.com/pchrysostomou/ananke/actions/runs/51853038327)):
+
+| Sweep | The variant is the base | Moved by the rule | Slots that changed hands | Longest time from a range's first answer to its install, now and before |
+|---|---|---|---|---|
+| node | 1,000 | 5 | 6 | 21.2 s, 21.2 s |
+| sharded | 1,000 | 0 | 0 | 7.6 s, 7.6 s |
+| re-seed | 1,000 | 0 | 0 | 1.5 s, 1.5 s |
+| re-seed, node started again | 1,000 | 0 | 0 | 7.2 s, 7.2 s |
+| split of a replayed range | 1,000 | 0 | 0 | 1.0 s, 1.0 s |
+| split before a re-seed | 1,000 | 0 | 0 | 1.0 s, 1.0 s |
+| split after a re-seed | 1,000 | 0 | 0 | 1.0 s, 1.0 s |
+| quorum on the node | 1,000 | 0 | 0 | 0.05 s, 0.05 s |
+
+In one of the thousand runs of the node sweep a slot went although the stream's leader was still sending it: twice, on
+seed 80. Every range of that run that a snapshot was begun for was installed by its end. On seed 650 a leader had given
+its stream up and began it again later. At the end of that run two ranges count as answered and not installed, and
+before the rule none did. Both were installed. A last `Waiting` went out 3.1 ms after the one install and 32 ms after the
+other, and the count read it as a new beginning. Both ranges apply entries afterwards
+([51856229831](https://github.com/pchrysostomou/ananke/actions/runs/51856229831)). The one range that counts so on seed 615 and did not before is the same case
+([51858848446](https://github.com/pchrysostomou/ananke/actions/runs/51858848446)). The sweeps do not show that a range comes back sooner. The case above
+does. Since runs move, `StuckSlotIsKept` stays in the set of faults that the as-found node has.
+
+### What is not covered
+
+- A stream that begins again at a newer snapshot each time, and gets past its first chunk each time, keeps its
+  slot. Its leader hears answers.
+- The time that the task spends on other work than an install counts, such as a removal. Rule 4 covers the chunks
+  that came meanwhile.
+- A stream that its leader began again has to come as far as before within the bound, or it can lose its slot.
+- A leader that lets more than the bound pass between two chunks, again and again, loses the slot each time that
+  another stream asks. With one such stream more than there are slots they take the slots from each other, and none
+  ends. The node before ended them one after the other. Two streams at one slot, each asking 0.5 s behind the other's
+  chunk, changed hands 15 times in 8 s and did not end, and before they had both ended after 6.1 s ([51858848446](https://github.com/pchrysostomou/ananke/actions/runs/51858848446)).
+  So slow is only a leader whose own `snapshot` task is busy, with installs or with more streams than it can serve.
+- By reading: two builds in one cluster change nothing here. No message has changed.
+
+---
+
+_Next entry: D-239. Add one before implementing anything not covered above._

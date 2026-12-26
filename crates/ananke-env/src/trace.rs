@@ -1232,6 +1232,22 @@ pub enum TraceEvent {
         /// Whether the next stream is from a fresh take.
         retake: bool,
     },
+    /// A node gave the receive slot of one snapshot stream to another: every slot was taken,
+    /// `by`'s stream asked for one, and `from`'s had got no further for longer than a leader
+    /// goes on with a chunk that nobody answers, and as long again (RAFT.md §1).
+    // D-238: a slot whose stream stands still goes to one that asks.
+    RaftSnapshotSlotPassed {
+        /// The receiving node.
+        server: u64,
+        /// The range whose stream lost the slot.
+        range: u64,
+        /// The sender of that stream.
+        from: u64,
+        /// The range whose stream has the slot now.
+        by_range: u64,
+        /// The sender of that one.
+        by: u64,
+    },
     /// A leader's `matched` for a follower rose for the first time under the store
     /// incarnation the follower's answer carried: the first rise after the leader
     /// recorded that incarnation, whether as its first record or by a change
