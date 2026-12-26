@@ -1256,16 +1256,19 @@ fn seed_132_which_pinned_the_combined_variant_before_the_layout_reaches_no_wedge
 /// at 13.979 s, under no live stream. The pair is still caught on none of seeds 0..1000.
 ///
 /// D-249 and D-250 moved the four runs, so what is said above stands on the runs before them.
-/// As things stand the stream half is back and D-042's half is not: leader 1 takes index 117 again,
-/// twice, while it streams that index to server 2, which never installs it.
+/// As things stand the stream half is back and D-042's half is not. Leader 1 takes an index again
+/// while it streams that index to server 2: 117 at 6.082 s and 134 at 7.146 s. Server 2 installs
+/// neither. It takes again because its stream failed: a take at an index empties the directory that
+/// the stream reads. D-250's rule holds back the takes that a leader makes of its own accord, and
+/// these its streams ask for.
 // D-221: D-042's half under IgnoreIncarnation alone, on server 1.
 // D-231: D-042's half on server 3, under the pair as well.
-// D-249, D-250: two re-takes under a stream that never ends, and no wedge.
+// D-249, D-250: two re-takes under a stream that installs nothing, and no wedge.
 #[test]
 fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
     // D-249, D-250: as things stand the stream half is back. Under a shared directory leader 1 takes
-    // index 117 again, twice, while it streams that index to server 2, which never installs it.
-    // Nobody is stale or uncounted on any of the four runs, so there is no wedge.
+    // index 117 again and then index 134, each while it streams that index to server 2, which
+    // installs neither. Nobody is stale or uncounted on any of the four runs, so there is no wedge.
     for variants in [
         Variants::of(&[Variant::IgnoreIncarnation, Variant::SharedSnapshotDir]),
         Variants::from(Variant::SharedSnapshotDir),
@@ -1276,21 +1279,19 @@ fn seed_680_which_pinned_the_combined_variant_before_d056_no_longer_wedges() {
         let ignores = variants.contains(Variant::IgnoreIncarnation);
         let shares = variants.contains(Variant::SharedSnapshotDir);
         let under = report.retakes_under_streams();
+        let retakes: Vec<_> = under
+            .iter()
+            .map(|r| (r.leader, r.follower, r.index, r.same_dir, r.installed_after))
+            .collect();
+        let expected = [(1, 2, 117, true, false), (1, 2, 134, true, false)];
         assert_eq!(
             (
                 report.check().err(),
                 took_an_index_twice(&report.snapshot_takes()),
-                under.len()
+                retakes.as_slice()
             ),
-            (None, shares, if shares { 2 } else { 0 }),
+            (None, shares, if shares { &expected[..] } else { &[] }),
             "seed 680 under {variants:?} is caught, or its re-takes have moved: {under:?}"
-        );
-        assert!(
-            under.iter().all(|r| {
-                (r.leader, r.follower, r.index, r.same_dir, r.installed_after)
-                    == (1, 2, 117, true, false)
-            }),
-            "seed 680 under {variants:?} re-takes under another stream: {under:?}"
         );
         if !shares {
             assert_no_stream_wedge(&report);
@@ -1739,10 +1740,18 @@ fn refused_on_its_marker_after_a_loss(report: &raft::Report, server: u64, mark: 
         "a restart after that",
         &|r| matches!(r.event, TraceEvent::NodeRestarted { node } if u64::from(node.get()) == server),
     );
-    let refused = next(restarted, "a refusal on the mark", &|r| {
-        matches!(&r.event, TraceEvent::RaftRefused { server: of, reason }
-            if *of == server && marker_says(reason) == Some(mark))
-    });
+    let on_a_mark = |r: &TraceRecord| match &r.event {
+        TraceEvent::RaftRefused { server: of, reason } if *of == server => {
+            marker_says(reason).map(str::to_owned)
+        }
+        _ => None,
+    };
+    let marks: Vec<String> = records.iter().filter_map(on_a_mark).collect();
+    let refused = next(
+        restarted,
+        &format!("a refusal on a mark that says {mark:?} (its marks: {marks:?})"),
+        &|r| on_a_mark(r).as_deref() == Some(mark),
+    );
     let worked = records[quiesced..refused].iter().find(|r| {
         on(r)
             && matches!(
@@ -2773,8 +2782,11 @@ fn seed_1_of_the_term_raise_schedule_now_straddles_its_isolations_by_decision_ti
 /// first thousand seeds reach it.
 ///
 /// D-249 and D-250 moved seeds 4 and 6 off the shape, so both stand on the runs before them,
-/// and the shape is asserted on seed 35 as things stand. It is
-/// rarer than it was: 23 of seeds 0..1000 have it, and 288 had it before.
+/// and the shape is asserted on seed 35 as things stand. It is rarer than it was: 23 of seeds
+/// 0..1000 have it, and 288 had it before. The rule on a hand-over does it (D-250): 289 have it
+/// without that rule, and 23 with that rule alone. The schedule raises its terms by hand-overs. The
+/// shape needs a third server that is busy when the vote request reaches it, and under that rule
+/// the leader sends it no new write meanwhile. That reason is by reading and not measured.
 // D-221: the change that D-215 leaves on the seed.
 // D-231: the seed as it was, and seed 6 as things stand.
 // PROPOSED(D-078): a follower compacts its log to its own applied index.
@@ -3597,8 +3609,9 @@ fn a_server_whose_refusal_is_not_durable_is_caught() {
 /// D-231.) The variant is caught on 78 of seeds 0..1000, on 76 of them by this fold and because
 /// the refusal is read. It was 62, on 59 of them by this fold.
 ///
-/// D-249 and D-250 moved seed 0, and the shape is there with server 1, whose match was 365. The
-/// variant is caught by this fold on 74 of seeds 0..1000, and on 76 before.
+/// D-249 and D-250 moved seed 0, and the shape is there with server 1, whose match was 365, under
+/// leader 3 of term 13. The variant is caught by this fold on 74 of seeds 0..1000, and on 76
+/// before.
 // D-221: seed 21 as it was found.
 // D-231: seed 0 on the server as it stands.
 // D-249, D-250: seed 0 with server 1.
@@ -3613,24 +3626,35 @@ fn seed_21_a_refused_followers_zero_opens_no_window() {
     );
     a_refused_followers_zero_opens_no_window(
         &raft::run_as_found(21, Variant::RefusalNotDurable),
+        (1, 11),
         2,
         293,
     );
-    a_refused_followers_zero_opens_no_window(&raft::run(0, Variant::RefusalNotDurable), 1, 365);
+    a_refused_followers_zero_opens_no_window(
+        &raft::run(0, Variant::RefusalNotDurable),
+        (3, 13),
+        1,
+        365,
+    );
 }
 
-/// The shape of seed 21's pin on `report`: leader 1 of term 11 traces a second first rise of
+/// The shape of seed 21's pin on `report`: the leader of that term traces a second first rise of
 /// `follower`'s match under incarnation 1, at `matched`.
-fn a_refused_followers_zero_opens_no_window(report: &raft::Report, follower: u64, matched: u64) {
-    let (seed, leader, incarnation) = (report.seed, 1, 1);
+fn a_refused_followers_zero_opens_no_window(
+    report: &raft::Report,
+    (leader, term): (u64, u64),
+    follower: u64,
+    matched: u64,
+) {
+    let (seed, incarnation) = (report.seed, 1);
     let records = &report.records;
     let why = raft::match_starts_are_first_rises(records)
         .err()
         .unwrap_or_else(|| panic!("seed {seed} is no longer caught by the fold: read its trace"));
     assert!(
         why.contains(&format!(
-            "leader 1 of term 11 of group 2 traced a second first rise of {follower}'s match \
-             under incarnation 1"
+            "leader {leader} of term {term} of group 2 traced a second first rise of {follower}'s \
+             match under incarnation 1"
         )),
         "the violation seed {seed} is pinned for: {why}"
     );
