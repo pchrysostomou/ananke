@@ -21,7 +21,7 @@
 //! **What bounds it.** The [`Budget`]: three sends, two elections, a log of four entries, and at
 //! most one each of a compaction, a range given up and a restart. The tests take these troubles in
 //! turn. Searches with a larger limit have run two elections, a compaction and a range given up
-//! together (18,959,811 states), three elections (9,011,835), four sends with two elections
+//! together (20,196,389 states), three elections (9,011,835), four sends with two elections
 //! (2,489,860), and another client's write with two (28,919,634), with the same verdict. Not in it:
 //! time, a merge, a second split, and a record trimmed for its size. Its three voters never change, a
 //! range that was given up does not come back, and no snapshot replaces a log. Here an entry that
@@ -30,7 +30,7 @@
 //!
 //! **What waits for the night.** A debug build takes about 10 µs for a state. So a change runs the
 //! searches that together have 1.8 million states, and a tier of a thousand seeds or more runs all
-//! of them, 12.1 million ([`at_night`]). Every test asks its question at both. Each says what it
+//! of them, 12.2 million ([`at_night`]). Every test asks its question at both. Each says what it
 //! leaves to the night.
 
 use std::collections::{BTreeMap, VecDeque};
