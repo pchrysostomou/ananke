@@ -48595,11 +48595,12 @@ rate on the sharded sweep, as §12 asks, and has it now, see 2.
    it is the only fold that is, and it says the words of the clause that the variant breaks. Check 22
    is among the folds compared, so it too runs under these three.
 2. **`SplitCreatesRightOnNonVoter` was not run on the sharded sweep.** Until D-253 no move came close
-   enough to a split for a learner to apply one. `a_learner_that_makes_a_right_half_is_caught_by_check_8_on_the_sharded_sweep`
-   catches it on 4 of 20, 19 of 100 and 152 of 1,000 seeds, each time by check 8's clause on a node
-   that is no voter, and as the first violation. One seed is asked of a hundred, and more than one in
-   ten of a thousand (D-061). A plain move alone would bring 37 to 62 of a thousand, so the second
-   number also holds the draw of D-253.
+   enough to a split for a learner to apply one.
+   `a_learner_that_makes_a_right_half_is_caught_by_check_8_on_the_sharded_sweep` catches it on 4 of 20,
+   19 of 100 and 152 of 1,000 seeds, each time by check 8's clause on a node that is no voter, and as
+   the first violation. One seed is asked of a hundred, and more than one in ten of a thousand (D-061).
+   A plain move alone would bring 37 to 62 of a thousand, so the second number also holds the draw of
+   D-253.
 3. **A leader that reads a deleted replica's answer was printed, and nothing failed.** §12 wanted the
    first such seed pinned. The first ten thousand have none (D-253). The sweep now asserts that, so
    the first one that comes fails and is pinned then. D-165 says so in a note.
@@ -48615,11 +48616,10 @@ rate on the sharded sweep, as §12 asks, and has it now, see 2.
    No two traces of a seed differed. The test also reads the trace that a panic leaves after a
    scenario's report (D-198), and there one scenario was wrong: the runs of `sim/split/twice.rs` took
    their header before their last node was there, so their own export did not name the writer's node or
-   its clock. They take it after that node now. Four of the runs that came in start one node of three. Its
-   batches go to addresses that nobody ever bound, and the export shows no packet for such a message,
-   so there the test asks by name for a request of the node's own client. The binary takes 45 s on one
-   thread, of which the scenarios that it had before take 26 s
-   ([run](https://github.com/pchrysostomou/ananke/actions/runs/51982681137)).
+   its clock. They take it after that node now. Four of the runs that came in start one node of three.
+   Its batches go to addresses that nobody ever bound, and the export shows no packet for such a
+   message, so there the test asks by name for a request of the node's own client. The binary takes 45 s
+   on one thread, of which the scenarios that it had before take 26 s ([run](https://github.com/pchrysostomou/ananke/actions/runs/51982681137)).
 
 ### What §12 asked for and no longer does
 
@@ -48640,13 +48640,10 @@ rate on the sharded sweep, as §12 asks, and has it now, see 2.
 | a run adds the number of runs before it to its seed: `restart_receiver`, `waits::waited`, `returning::walk` | the determinism test that has the scenario, by its name |
 | a run of one node names no decoder: `alone`, `refused_whole`; the header of `split/twice.rs` from before its last node, as it was | the determinism test, by the scenario's name, where it reads the trace that a panic leaves |
 
-The runs, each with a green control but the last two of the determinism test: [the comparison](https://github.com/pchrysostomou/ananke/actions/runs/51979139308), whose last break is in the next one;
-[the learner and the deleted replica's answer](https://github.com/pchrysostomou/ananke/actions/runs/51980309478);
-[the draw](https://github.com/pchrysostomou/ananke/actions/runs/51980645213);
-[the determinism test](https://github.com/pchrysostomou/ananke/actions/runs/51984409089), with
-[its runs that name no decoder](https://github.com/pchrysostomou/ananke/actions/runs/51985709281) and
-[the header as it was](https://github.com/pchrysostomou/ananke/actions/runs/51982123029); and the correct sweep
-at a thousand seeds with [the rates](https://github.com/pchrysostomou/ananke/actions/runs/51979286043).
+The runs, each with a green control but the last two of the determinism test: [the comparison](https://github.com/pchrysostomou/ananke/actions/runs/51979139308), whose
+last break is in the next one; [the learner and the deleted replica's answer](https://github.com/pchrysostomou/ananke/actions/runs/51980309478); [the draw](https://github.com/pchrysostomou/ananke/actions/runs/51980645213); [the
+determinism test](https://github.com/pchrysostomou/ananke/actions/runs/51984409089), with [its runs that name no decoder](https://github.com/pchrysostomou/ananke/actions/runs/51985709281) and [the header as it was](https://github.com/pchrysostomou/ananke/actions/runs/51982123029); and the correct
+sweep at a thousand seeds with [the rates](https://github.com/pchrysostomou/ananke/actions/runs/51979286043).
 
 The premerge of `main` at the merge of pull request 408 took 25 jobs, 673 s in its longest step and
 9,568 s in all of them ([run](https://github.com/pchrysostomou/ananke/actions/runs/51951692060)). The last
