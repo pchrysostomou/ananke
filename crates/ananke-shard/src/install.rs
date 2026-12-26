@@ -2057,9 +2057,9 @@ impl<E: Environment> Task<E> {
             let open = open_splits::decode(open);
             let refused = if offset != 0 {
                 Some(StartOver::Identity)
-            } else if open.is_err() {
-                Some(StartOver::Unusable)
-            } else if self.stagings.may_hold(dir) && self.empty(dir).await.is_err() {
+            } else if open.is_err()
+                || (self.stagings.may_hold(dir) && self.empty(dir).await.is_err())
+            {
                 Some(StartOver::Unusable)
             } else {
                 None

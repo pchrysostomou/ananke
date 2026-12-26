@@ -1747,7 +1747,7 @@ async fn stream_to_end(
             last_index,
             last_term,
             take,
-            open: Bytes::new(),
+            open: _,
             file,
             offset,
             total,
