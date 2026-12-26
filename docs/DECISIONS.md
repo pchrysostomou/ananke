@@ -46764,4 +46764,118 @@ equivalence test lists the check against `RebalancerIgnoresLeaders`, which was m
 
 ---
 
+## D-NNN — A write takes effect once around a split: a server looks at its record of a write before it refuses the key, and a client believes only the server that it asked (SHARD.md §3, §9, §12, Q10; closes the hole of #327 but for a restart; amends D-147 and D-195; decided under the owner's delegation)
+
+**What went wrong.** A client gives each of its writes a number, and sends a write again under that number while it has
+no answer. Take one write, W. The server that leads W's range puts W in the range's log and keeps a record of it in
+memory: the client, the number, and the place in the log. A copy of W that comes to this server later is not put in the
+log again (D-147).
+
+A split cuts a range in two, and here W's key goes to the new range, the right half. The network can bring a request
+late, or twice. So a copy of W could come to the server that had done W and had split the range since. Its range no
+longer held the key, and it refused the copy (`RangeMismatch`). That was true of the copy and said nothing of W. The
+client believed it, wrote again under a new number to the right half, and W took effect twice. D-195 found this and left
+it open.
+
+**Decided 2026-12-26** under the owner's delegation of 2026-12-10
+([7602855745](https://github.com/pchrysostomou/ananke/issues/266#issuecomment-7602855745)). There are three rules. Each
+is a function of `ananke_shard::once`, and the server and the simulator's client call it:
+
+| Rule | What it closes | Without it |
+|---|---|---|
+| 1. *The server's* (`may_stand`). It looks for a write in its record before it looks whether its range holds the key. A copy gets the one answer of W, or none | A copy comes to the server that put W in the log | W takes effect twice, in 9 events. Test: `a_late_copy_at_the_proposer_after_a_split_writes_once` |
+| 2. *The client's* (`counts`). It believes a refusal, or a "not the leader", only from the server that it sent to last, and only for the range that it named then | W went to one server and then to the leader, and the first one refuses a copy | The client gives W up as unknown, though the leader can still answer. Test: `a_late_copy_at_a_follower_after_a_split_writes_once` |
+| 3. *The client's* (`Sends::all_went_to`). It takes a new number only if it sent the old one to no other server than the one that refused it | A server said "not the leader", came to lead, did a late copy of W and split. The next server refuses | W takes effect twice, in 12 events. Test: `a_late_send_after_a_split_with_an_earlier_one_open_writes_once` |
+
+**Rule 2 prevents no second effect by itself.** A refusal from another server than the last one means that W was sent
+there too, so rule 3 already forbids a new number. Rule 2 spares a write its end as unknown. Without rules 2 and 3
+together, W takes effect twice in 11 events.
+
+**How long the record lasts.**
+- *The log drops its old entries.* The record stays, and a copy gets no answer. Before, the server put W in the log again.
+- *Another leader's entry takes W's place in the log.* The record ends. A server that has applied a split knows that all
+  entries before the split are settled. So W's entry is gone, or it stands after the split, where it does nothing.
+- *The server gives its range up.* It keeps the records of the last 64 such ranges and answers no copy of their writes. If
+  it gets the range again, the range gets its record back.
+- *A split.* The record stays with the left half. A copy names that range, so it never comes to the right half.
+- *A restart.* The record is lost. As before, a record holds 4,096 writes at most.
+
+**Why the client gives up and does not go on under the old number.** Rule 3 can leave a client with no number that it may
+use. It then waits for an answer to W until its time is up, and gives W up as unknown. It could send W to the right half
+under the old number. But that range has no record of what the left half did, so W takes effect twice there too, in 12
+events.
+
+**The model.** `once/model.rs` runs the three functions against every order of events of one split on three servers. Its
+network loses, doubles and delays. No write is done under two numbers, and none is reported done and is nowhere. Each rule
+that is left out leads to its harm, and the model prints the shortest order that does. A change runs the smaller searches,
+1.8 million states in 20 s on one thread. A tier of a thousand seeds or more runs all, 12.1 million, and among them two
+elections, and one election with a log that drops entries and a range that is given up. Four larger searches, of 2.5 to
+28.9 million states each, were run once and found the same.
+
+**The simulator.** Three tests in `sim/split/twice.rs` hold or copy the network's own messages, and are the ones that the
+table names. On 1,000 seeds they find one effect with the rules and two without, and then no single order of the
+operations explains what the clients saw. The older code stays behind two switches of the range layer: `SpanBeforeRecord`
+for the server and `ClientTakesAnyRefusal` for the client. With both on, 78 sweeps of 200 seeds run as before, record for
+record. D-147 has three tests of late copies. They keep asking what they always asked, of the older server, and each has a
+twin on the server as it stands, where the copy gets no answer.
+
+**Nine breaks**, one at a time, each red in the tests that are named for it
+([eight](https://github.com/pchrysostomou/ananke/actions/runs/51939894757),
+[the ninth](https://github.com/pchrysostomou/ananke/actions/runs/51941656999)): the order of rule 1; its answer when the
+log has dropped W, in the model and in a run; the record that a range gets back; the records of ranges given up; a leader
+that forgets W; rule 2; rule 3; and the wait of the next paragraph.
+
+**The other half of #327.** A node's `meta` task tells the range that keeps the map of ranges what the node has changed,
+and asks again when no answer comes. The issue found that each new change and each answer began its wait anew, so a lost
+request could stay lost until the node was quiet. That is mended since D-209: the first request sets the moment when the
+wait ends, and no later one moves it (`Target::begin` in `server.rs`). No test held this. Two do now:
+`a_server_that_answers_nothing_is_left_after_one_period_however_busy_the_task_is` and
+`an_answer_that_names_nobody_moves_the_target_once_and_at_the_tick`.
+
+**Seeds that older tests name.** The client now acts in another way after some answers, so many runs take another course.
+42 tests that run one named seed, and ask for what it once showed, failed at first. With the older client put back and
+nothing else, all 42 pass. With the older server alone, all 42 fail
+([one run](https://github.com/pchrysostomou/ananke/actions/runs/51940261470)). So the client's rules move every one of
+them, and none fails for another reason. One is green again (next paragraph). The other 41 ask what a seed shows on the
+server as it stands, and need another seed or another sentence. Other changes move the same tests, so all of them are
+settled at once, where those changes meet.
+
+**A seed as it was found.** Some tests run a seed with the older behaviours on, so that no later change can move it. For a
+run of one group that was not so: nothing gave its client the older rules. `raft::run_as_found` does. The 200 seeds and
+nine more runs that were compared are the base's again, record for record, 22.5 million records in all
+([here](https://github.com/pchrysostomou/ananke/actions/runs/51943464833), [the base](https://github.com/pchrysostomou/ananke/actions/runs/51943481611)). Without the older client not one of the 200 is.
+`raft::run` itself is what it was on all 200. Five of the 42 tests run so. One is green for it. The other four ask of a
+second seed what it shows today, and that half is still red.
+
+**What it costs the clients.** Every sweep on 1,000 seeds, on the tree before this entry and on this one. The client that
+follows the rules works in 23 of the 78. In 15 of those no figure moved. All 23 together:
+
+| | Before | After |
+|---|---|---|
+| Writes given up as unknown | 435,634 of 2,136,319 (20.4 %) | 433,500 of 2,137,284 (20.3 %) |
+| Reads given up | 142,022 of 1,934,996 (7.3 %) | 140,413 of 1,933,781 (7.3 %) |
+| From a write's first message until the client knows that its key has moved, on average | 13.1 ms | 13.1 ms |
+| The same for a read | 57.8 ms | 57.9 ms |
+
+Rule 3 itself ended 363 writes as unknown, 322 of them on the sharded sweep and 41 on the node's. So the clients pay
+nothing that shows here. The runs before:
+[1](https://github.com/pchrysostomou/ananke/actions/runs/51948809004), [2](https://github.com/pchrysostomou/ananke/actions/runs/51947686494), [3](https://github.com/pchrysostomou/ananke/actions/runs/51947705442), [4](https://github.com/pchrysostomou/ananke/actions/runs/51947724573);
+after:
+[1](https://github.com/pchrysostomou/ananke/actions/runs/51944899536), [2](https://github.com/pchrysostomou/ananke/actions/runs/51945682359), [3](https://github.com/pchrysostomou/ananke/actions/runs/51945704482), [4](https://github.com/pchrysostomou/ananke/actions/runs/51946302711).
+
+**What stays open.**
+- *A server that restarts* between the split and the copy has lost its record. It refuses the copy, and W takes effect
+  twice (10 events, which a test of the model holds). A record of the clients' writes that is part of the range's own
+  state, and goes with it, would close this (#21). It would also close every second effect under one number, which needs
+  no split.
+- *Two clients of the simulator* still send a write that was refused under its old number: `right_writer` in
+  `sim/reseed.rs`, and the client of `sim/ranges.rs`. Neither can hide a fault. The first writes keys that nobody else
+  writes, one value each, and no history holds them. The second runs on ranges that never split.
+- *The model* has no time, no merge and no second split.
+
+**SHARD.md.** §3 has the three rules and what they leave open. §9 and Q10 say that the hole of #327 is closed but for a
+restart. §12 lists the order in which a server reads.
+
+---
+
 _Next entry: D-243. Add one before implementing anything not covered above._
