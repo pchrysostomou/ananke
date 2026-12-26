@@ -1437,9 +1437,11 @@ fn a_real_leader_stops_the_stream_of_a_change_that_it_gives_up() {
         .find(|r| gives_up(&r.event))
         .expect("the change is given up")
         .at;
+    // The leader takes the word between two of its ticks, so the 200th behind it comes after 1.99
+    // to 2 s, and the word was some milliseconds on its way.
     let silence = ended.duration_since(spoke);
     assert!(
-        (2_000..=2_020).contains(&silence.as_millis()),
+        (1_990..=2_020).contains(&silence.as_millis()),
         "ten timeouts of silence: {silence:?}"
     );
     assert!(written < ended, "the last write came before it");
