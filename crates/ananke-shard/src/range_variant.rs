@@ -74,7 +74,7 @@
 //!   [`RangeVariant::AppliedCopyDropped`] (D-210). A set with all three runs the node as it
 //!   was before the two decisions, schedule for schedule.
 //!
-//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the thirteen
+//! The set is a `u64` (D-105), as Raft's is since D-215: §10's twenty-eight and the twenty
 //! instruments beside them are more than a `u32` has bits for, and the node's own set,
 //! planned at twenty, reached fifty-four and outgrew its `u32` inside Stage B. The bits
 //! reach no wire frame and no trace event (D-045), so the numbering is free to change;
@@ -194,13 +194,13 @@ pub enum RangeVariant {
     IncarnationPerRangeStream,
     /// A placeholder grants votes: a node that holds no replica of a range answers
     /// that range's `PreVote` and `RequestVote` granted, every one it receives, with
-    /// nothing durable, where SHARD.md §5 has a placeholder grant nothing (Q22) and
-    /// D-033's usual rules were written for a server with a store to hold a vote in.
-    /// Check 20 sees the first grant: a `RaftVote` granted for a range its node has
-    /// traced no `RangeCreated` of (SHARD.md §8, §10). A placeholder that keeps no
-    /// vote can give one term's vote to two candidates, and a right half whose other
-    /// replicas are down elects with it.
+    /// nothing durable, also where its engine has held the range or was built anew, where
+    /// SHARD.md §5 has it silent (Q22). Check 20 sees the first grant: a `RaftVote` granted
+    /// for a range its node has traced no `RangeCreated` of, with no `RangePromised` before it
+    /// (SHARD.md §8, §10). A placeholder that keeps no vote can give one term's vote to two
+    /// candidates.
     // D-109
+    // D-NNN: a correct one votes too, and says what it keeps.
     UninitialisedReplicaVotes,
     /// A node installs every snapshot it is streamed, where SHARD.md §5's overlap rule
     /// (Q27) installs one only if its span overlaps no other initialised replica on the
@@ -254,8 +254,9 @@ pub enum RangeVariant {
     /// at the restatement after the drop: R is owed from node 1's apply of the split and
     /// kept across its restarts, the owner's reading R of D-107. A node that is no bootstrap
     /// node drops every replica at its restart, one that a move put there too. No check but
-    /// check 23's fourth clause sees that (D-211, D-216). A test instrument outside
-    /// §10's count: §10's variant for the clause is
+    /// check 23's fourth clause sees that (D-211, D-216). The start does not read what its
+    /// placeholders had promised either: the node is broken, and check 20 may name it first
+    /// (D-NNN). A test instrument outside §10's count: §10's variant for the clause is
     /// [`RangeVariant::SplitNotAtomicWithDescriptor`], and this one asserts it from Stage C
     /// (PROPOSED D-141).
     // PROPOSED(D-141)
@@ -447,6 +448,25 @@ pub enum RangeVariant {
     /// stream that it cannot answer too, as D-180 had it. An instrument outside §10's count.
     // D-230
     UnroutedAnswerDropped,
+    /// A placeholder votes for nobody, as before D-NNN. So one lost store can leave a range
+    /// without a leader for good, where another node was behind (issue #220). An instrument
+    /// outside §10's count, for the runs that were found on it.
+    // D-NNN: a placeholder votes where its engine has never held the range.
+    PlaceholderNeverVotes,
+    /// A placeholder gives its vote and keeps it in memory alone. A node that restarts between two
+    /// candidates of one term votes for both. An instrument outside §10's count.
+    // D-NNN
+    PlaceholderVoteNotDurable,
+    /// A split's apply and an install begin a replica in their own term and with no vote, whatever
+    /// the node's placeholder has promised. The replica can vote again in a term in which the
+    /// placeholder voted. An instrument outside §10's count.
+    // D-NNN
+    ReplicaForgetsPromise,
+    /// A node drops the request for a vote that comes while it makes a replica of the range. The
+    /// candidate asks once in a term, so an election that two voters could decide at once waits
+    /// for a whole election timeout. An instrument outside §10's count.
+    // D-NNN
+    VoteRequestNotKept,
 }
 
 impl RangeVariant {
@@ -489,6 +509,10 @@ impl RangeVariant {
         RangeVariant::SplitCreatesRightOnNonVoter,
         RangeVariant::UnroutedAnswerDropped,
         RangeVariant::MoveNeverRetried,
+        RangeVariant::PlaceholderNeverVotes,
+        RangeVariant::PlaceholderVoteNotDurable,
+        RangeVariant::ReplicaForgetsPromise,
+        RangeVariant::VoteRequestNotKept,
     ];
 
     /// The bit this variant takes in a [`RangeVariants`]. The match is exhaustive on
@@ -567,6 +591,11 @@ impl RangeVariant {
             RangeVariant::SplitCreatesRightOnNonVoter => 1 << 23,
             // D-234
             RangeVariant::MoveNeverRetried => 1 << 36,
+            // D-NNN: a placeholder's vote. 37 to 39 are kept for others.
+            RangeVariant::PlaceholderNeverVotes => 1 << 40,
+            RangeVariant::PlaceholderVoteNotDurable => 1 << 41,
+            RangeVariant::ReplicaForgetsPromise => 1 << 42,
+            RangeVariant::VoteRequestNotKept => 1 << 43,
         }
     }
 
@@ -612,7 +641,11 @@ impl RangeVariant {
             | RangeVariant::EntryLeavesOutAddresses
             | RangeVariant::StartIgnoresAddresses
             | RangeVariant::LeaderTrustsItsFile
-            | RangeVariant::UnroutedAnswerDropped => false,
+            | RangeVariant::UnroutedAnswerDropped
+            | RangeVariant::PlaceholderNeverVotes
+            | RangeVariant::PlaceholderVoteNotDurable
+            | RangeVariant::ReplicaForgetsPromise
+            | RangeVariant::VoteRequestNotKept => false,
         }
     }
 
@@ -657,6 +690,10 @@ impl RangeVariant {
             RangeVariant::SplitCreatesRightOnNonVoter => "SplitCreatesRightOnNonVoter",
             RangeVariant::MoveNeverRetried => "MoveNeverRetried",
             RangeVariant::UnroutedAnswerDropped => "UnroutedAnswerDropped",
+            RangeVariant::PlaceholderNeverVotes => "PlaceholderNeverVotes",
+            RangeVariant::PlaceholderVoteNotDurable => "PlaceholderVoteNotDurable",
+            RangeVariant::ReplicaForgetsPromise => "ReplicaForgetsPromise",
+            RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
         }
     }
 }
@@ -802,9 +839,10 @@ mod tests {
         // D-141's one for check 8's right half, D-165's one for a repeated incarnation,
         // D-195's two, for the client as built and for K3 as first ruled, D-214's one
         // for a split's apply as built, D-209's two and D-210's one for the `meta`
-        // task and its commands as they were, D-223's three for a voter's address, and
-        // D-230's one for an answer without a route, none of them §10's.
-        assert_eq!(RangeVariant::BUGS.len(), 37);
+        // task and its commands as they were, D-223's three for a voter's address,
+        // D-230's one for an answer without a route, and D-NNN's four for a placeholder's
+        // vote, none of them §10's.
+        assert_eq!(RangeVariant::BUGS.len(), 41);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -825,7 +863,8 @@ mod tests {
         // (the right halves a restart drops), D-165's repeated incarnation, D-195's
         // client as built and K3 as first ruled, D-214's split as built, D-210's and
         // D-209's, which keep the `meta` task and its commands as they were, D-223's
-        // three for a voter's address, and D-230's one for an answer without a route.
+        // three for a voter's address, D-230's one for an answer without a route, and D-NNN's
+        // three for a placeholder's vote.
         let instruments: Vec<&str> = RangeVariant::BUGS
             .iter()
             .filter(|variant| !variant.in_section_10())
@@ -850,7 +889,11 @@ mod tests {
                 "EntryLeavesOutAddresses",
                 "StartIgnoresAddresses",
                 "LeaderTrustsItsFile",
-                "UnroutedAnswerDropped"
+                "UnroutedAnswerDropped",
+                "PlaceholderNeverVotes",
+                "PlaceholderVoteNotDurable",
+                "ReplicaForgetsPromise",
+                "VoteRequestNotKept",
             ],
             "the range layer's instruments outside §10's count"
         );
