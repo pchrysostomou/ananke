@@ -36,9 +36,11 @@
 //! the node leading R is crashed and `x`'s links to the third node healed, its links to
 //! the crashed node staying cut, and the crashed node restarts after ten maximum
 //! election timeouts. Until then R's remaining replica can win only with `x`'s vote, and
-//! `x`'s R is a placeholder throughout: R has no leader to stream R's snapshot. The
-//! correct placeholder grants nothing (Q22), so R waits for the crashed node; under
-//! `UninitialisedReplicaVotes` it grants, R elects with it, and check 20 sees the grant.
+//! `x`'s R is a placeholder until R has a leader to stream R's snapshot. `x`'s engine has
+//! never held R, so the placeholder votes, keeps its vote, and R elects with it (Q22,
+//! D-251). Under `PlaceholderNeverVotes` it grants nothing and R waits for the crashed
+//! node. Under `UninitialisedReplicaVotes` it grants and keeps nothing, and check 20 sees
+//! the first grant.
 //!
 //! **What is asserted per seed**: the shape was built — the cut began before the split
 //! and ended after P's leader and some replica of R compacted past `s`, R had a leader
@@ -52,16 +54,17 @@
 //! §10's. It is the directed run for an install onto an empty replica that holds a
 //! descriptor, which creates nothing (D-116 §4).
 //!
-//! **Q10's late copy** ([`run_late_copy`]) is no shape of §10's either. It is the directed
-//! run for SHARD.md §3's "Why a resend takes a fresh `seq`" as far as a split reaches it: a
-//! write W proposed by P's leader `L` above P's split, so refused at apply, resent under a
-//! fresh `seq` and applied in R, and then exact copies of W's bytes delivered to `L` with
-//! W's entry still in its log, to `L` past its compaction, to P's next leader and to node 4,
-//! which holds no P. On the correct node every copy that reaches a replica of P is refused
-//! at receipt, before the leader's record of W is read, and node 4, holding no core of P,
-//! answers its copy at receipt as a node with no replica does, `RangeMismatch` carrying
-//! nothing (D-195; before it, the node dropped the copy unanswered); the record shows
-//! only with the receipt check off (`TrustStaleDescriptor`). The hole Q10 names, a copy
+//! **Q10's late copy** ([`run_late_copy`]) is no shape of §10's either. It is the directed run
+//! for SHARD.md §3's "Why a resend takes a fresh `seq`" as far as a split reaches it: a write W
+//! proposed by P's leader `L` above P's split, so refused at apply, resent under a fresh `seq`
+//! and applied in R, and then exact copies of W's bytes delivered to `L` with W's entry still in
+//! its log, to `L` past its compaction, to P's next leader and to node 4, which holds no P. On
+//! the correct node `L`, which proposed W, meets its copies with silence, since it reads its
+//! record of W before its span (#327); P's next leader has no such record and refuses its copy at
+//! receipt; and node 4, holding no core of P, answers its copy at receipt as a node with no
+//! replica does, `RangeMismatch` carrying nothing (D-195; before it, the node dropped the copy
+//! unanswered). Under `SpanBeforeRecord` `L` refuses its copies at receipt too, and the record
+//! shows only with the receipt check off (`TrustStaleDescriptor`). The hole Q10 names, a copy
 //! after R merges back into P, is Stage E's.
 //!
 //! **D-195's directed clients** ([`run_unheld_client`]) put the sweeps' client on the same
@@ -74,16 +77,20 @@
 //!
 //! Two shapes have files of their own and start with a move of P: [`crash`], shape (iii), whose
 //! follower crashes at its apply of the split, and [`restated`], whose leader crashes between the
-//! sync of that apply and the trace of it.
+//! sync of that apply and the trace of it. What a placeholder's vote is for, and what its node has
+//! to keep of it, is in [`placeholder`], on (ii)'s four nodes.
 // D-109: `sim/split.rs` (ii).
 // D-110: `sim/split.rs` (i).
 // D-116: the run cut off from the first start.
 // PROPOSED(D-147): Q10's late copy as far as a split reaches it.
 // D-179: shape (iii).
 // D-232: the leader that comes back with a split no node has traced.
+// D-251: a placeholder that votes.
 
 pub mod crash;
+pub mod placeholder;
 pub mod restated;
+pub mod twice;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -105,6 +112,7 @@ use ananke_raft::invariants;
 use ananke_raft::message::Message;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::once;
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
@@ -158,6 +166,14 @@ pub enum Shape {
     Resplit,
     /// (ii), *vote*.
     Vote,
+    /// `x` has P's log to catch up with, the split in it, in frames that can be held back: the
+    /// second of [`placeholder`]'s runs with two candidates.
+    // D-251
+    Behind,
+    /// (ii) with a right half whose snapshot goes in some hundreds of chunks, on cores with these
+    /// variants of Raft's: [`placeholder::run_long`].
+    // D-251
+    Long(Variants),
 }
 
 impl Shape {
@@ -168,20 +184,52 @@ impl Shape {
             Shape::Overlap => "(i)",
             Shape::Resplit => "(i) with R split again",
             Shape::Vote => "(ii)",
+            Shape::Behind => "(ii) with P's log kept",
+            Shape::Long(_) => "(ii) with a long right half",
         }
     }
 }
 
 /// What the writer writes to the left half: `keys` keys of `bytes`-byte values, or
-/// (ii)'s one key `k0` of short values.
+/// (ii)'s one key `k0` of short values. And to the right half, by `right` in the same way.
 #[derive(Clone, Copy, Debug)]
 struct Load {
     keys: u64,
     bytes: usize,
+    right: (u64, usize),
+    /// Whether the writer forgets a leader that says it has no replica of the range, as a client
+    /// does (SHARD.md §3). It does so in [`Shape::Long`] alone: every other shape's runs stay as
+    /// they were.
+    // D-251
+    leaves: bool,
 }
 
 /// (ii)'s load: one left key, short values.
-const VOTE_LOAD: Load = Load { keys: 1, bytes: 0 };
+const VOTE_LOAD: Load = Load {
+    keys: 1,
+    bytes: 0,
+    right: (1, 0),
+    leaves: false,
+};
+/// What the writer writes in [`Shape::Long`]: the right half has 64 KiB.
+// D-251
+const LONG_LOAD: Load = Load {
+    right: (16, 4 * 1024),
+    leaves: true,
+    ..VOTE_LOAD
+};
+/// The snapshot chunk of [`Shape::Long`]: the right half's snapshot is more than 500 of them, and
+/// that of any other range about ten.
+// D-251
+const LONG_CHUNK: usize = 128;
+
+/// What the writer writes in [`Shape::Behind`]: an append that carries one of P's writes is
+/// longer than [`placeholder::VOTE_FRAME`], and a request for a vote is not.
+// D-251
+const BEHIND_LOAD: Load = Load {
+    bytes: 1024,
+    ..VOTE_LOAD
+};
 /// (i)'s: sixteen left keys of two KiB each, so P's left half is about two of
 /// [`OVERLAP_CHUNK`] and its chunk frames run past [`FRAME_LIMIT`]; R's one key keeps its
 /// short values.
@@ -189,6 +237,7 @@ const VOTE_LOAD: Load = Load { keys: 1, bytes: 0 };
 const OVERLAP_LOAD: Load = Load {
     keys: 16,
     bytes: 2 * 1024,
+    ..VOTE_LOAD
 };
 /// The snapshot threshold: low, so both halves compact past the split within the cut.
 pub const SNAPSHOT_THRESHOLD: u64 = 12;
@@ -241,10 +290,18 @@ pub fn server_config_with(
         bootstrap: (1..=BOOTSTRAP).map(ServerId).collect(),
         raft: RaftConfig {
             tick_nanos: u64::try_from(TICK.as_nanos()).expect("small"),
-            snapshot_threshold: SNAPSHOT_THRESHOLD,
+            snapshot_threshold: match shape {
+                Shape::Behind => u64::MAX,
+                _ => SNAPSHOT_THRESHOLD,
+            },
             snapshot_chunk: match shape {
                 Shape::Overlap | Shape::Resplit => OVERLAP_CHUNK,
-                Shape::Vote => RaftConfig::default().snapshot_chunk,
+                Shape::Long(_) => LONG_CHUNK,
+                Shape::Vote | Shape::Behind => RaftConfig::default().snapshot_chunk,
+            },
+            variants: match shape {
+                Shape::Long(variants) => variants,
+                _ => Variants::default(),
             },
             ..RaftConfig::default()
         },
@@ -783,7 +840,8 @@ type RightOff = Arc<Mutex<bool>>;
 
 /// The writer: puts to the left half's key and the right half's in turn, so both halves
 /// of P go on taking entries and compact past the split. It routes by what a
-/// `RangeMismatch` tells it and follows `NotLeader`, and keeps nothing else.
+/// `RangeMismatch` tells it and follows `NotLeader`, and keeps nothing else. A server that says it
+/// has no replica is asked again, but where [`Load::leaves`] is set.
 async fn writer<E: Environment>(env: E, routes: Routes, load: Load, right_off: RightOff) {
     let Ok(sock) = env.net().bind(client_addr(1)).await else {
         return;
@@ -793,14 +851,15 @@ async fn writer<E: Environment>(env: E, routes: Routes, load: Load, right_off: R
     let mut round = 0u64;
     loop {
         // (ii)'s one left key, or (i)'s `k0-00` to `k0-15` in turn.
-        let left = if load.keys == 1 {
-            LEFT_KEY.to_string()
-        } else {
-            format!("{LEFT_KEY}-{:02}", round % load.keys)
+        let in_turn = |key: &str, keys: u64| match keys {
+            1 => key.to_string(),
+            _ => format!("{key}-{:02}", round % keys),
         };
+        let left = in_turn(LEFT_KEY, load.keys);
+        let right = in_turn(RIGHT_KEY, load.right.0);
         round += 1;
-        for (key, bytes) in [(left.as_str(), load.bytes), (RIGHT_KEY, 0)] {
-            if key == RIGHT_KEY && *lock(&right_off) {
+        for (key, bytes) in [(&left, load.bytes), (&right, load.right.1)] {
+            if *key == right && *lock(&right_off) {
                 continue;
             }
             let key = Bytes::copy_from_slice(key.as_bytes());
@@ -852,9 +911,16 @@ async fn writer<E: Environment>(env: E, routes: Routes, load: Load, right_off: R
                     }
                     Reply::RangeMismatch { descriptors } => {
                         let encoded = user_key(&key);
-                        if let Some(owner) = descriptors
+                        let named: Vec<_> = descriptors
                             .iter()
                             .filter_map(|bytes| RangeDescriptor::decode(bytes.clone()).ok())
+                            .collect();
+                        // A replica names its own range, and a node without one never does.
+                        if load.leaves && named.iter().all(|d| d.range.get() != range) {
+                            leaders.remove(&range);
+                        }
+                        if let Some(owner) = named
+                            .into_iter()
                             .filter(|d| d.start <= encoded && encoded < d.end)
                             .max_by_key(|d| d.generation)
                         {
@@ -1013,8 +1079,9 @@ struct Prefix {
     report: Report,
 }
 
-/// Builds the shared part of `shape` for `seed`.
-fn prefix(
+/// Builds the shared part of `shape` for `seed` up to the first apply of P's split, with `x` cut
+/// off since [`BEFORE_SPLIT`] before the split was asked for.
+fn cut_and_split(
     seed: u64,
     range_variants: RangeVariants,
     node: NodeVariants,
@@ -1024,6 +1091,8 @@ fn prefix(
         Shape::Overlap => (overlap_config(seed), OVERLAP_LOAD, "split-overlap"),
         Shape::Resplit => (resplit_config(seed), OVERLAP_LOAD, "split-resplit"),
         Shape::Vote => (config(seed), VOTE_LOAD, "split-vote"),
+        Shape::Behind => (config(seed), BEHIND_LOAD, "split-behind"),
+        Shape::Long(_) => (config(seed), LONG_LOAD, "split-long"),
     };
     let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
@@ -1091,6 +1160,26 @@ fn prefix(
         return Err(Box::new(report));
     };
     report.split = Some((index, right));
+    Ok(Prefix {
+        sim,
+        nodes,
+        client,
+        right_off,
+        report,
+    })
+}
+
+/// Builds the shared part of `shape` for `seed`: [`cut_and_split`], and then P's leader and R have
+/// compacted past the split.
+fn prefix(
+    seed: u64,
+    range_variants: RangeVariants,
+    node: NodeVariants,
+    shape: Shape,
+) -> Result<Prefix, Box<Report>> {
+    let mut built = cut_and_split(seed, range_variants, node, shape)?;
+    let (index, right) = built.report.split.expect("P has split");
+    let Prefix { sim, report, .. } = &mut built;
     let deadline = sim.now() + COMPACT_BUDGET;
     loop {
         let records = sim.trace();
@@ -1108,17 +1197,11 @@ fn prefix(
                 "P's leader and R did not both compact past {index} within {COMPACT_BUDGET:?}"
             ));
             report.records = records;
-            return Err(Box::new(report));
+            return Err(Box::new(report.clone()));
         }
         sim.run_for(SLICE);
     }
-    Ok(Prefix {
-        sim,
-        nodes,
-        client,
-        right_off,
-        report,
-    })
+    Ok(built)
 }
 
 /// Runs shape (ii) for `seed` under `range_variants`.
@@ -1431,7 +1514,7 @@ pub enum CopyTo {
     /// the window the leader's record of W deduplicates in (D-026; D-104's note on D-097).
     LeaderInWindow,
     /// (ii) `L` again, still P's leader, after it compacted its log past W's entry: past
-    /// that window.
+    /// that window under `SpanBeforeRecord`. The correct server's record has no such end (#327).
     LeaderPastCompaction,
     /// (iii) P's next leader `F`, after a transfer, which never proposed W and holds no
     /// record of it.
@@ -1453,6 +1536,13 @@ impl CopyTo {
             CopyTo::NextLeader => "(iii) to P's next leader",
             CopyTo::NoReplica => "(iv) to node 4",
         }
+    }
+
+    /// Whether the copy goes to `L`, the server that proposed W.
+    // D-249
+    #[must_use]
+    pub fn is_to_the_proposer(self) -> bool {
+        matches!(self, CopyTo::LeaderInWindow | CopyTo::LeaderPastCompaction)
     }
 }
 
@@ -2299,7 +2389,8 @@ async fn late_copy_client<E: Environment>(env: E, shared: SharedClient, step: St
 }
 
 /// One operation of the late-copy client, or of the client that `shared` names, to `first` if
-/// given and otherwise where its cache says, until it returns.
+/// given and otherwise where its cache says, until it returns. It takes a refusal, and a write's
+/// new number, by the rules of [`once`], under every variant set.
 async fn operate<E: Environment>(
     env: &E,
     sock: &<E::Net as Network>::Socket,
@@ -2334,8 +2425,10 @@ async fn operate<E: Environment>(
         op: op.clone(),
     });
     let deadline = env.clock().now() + OPERATION_BUDGET;
+    let mut sends = once::Sends::default();
     loop {
         let seq = lock(shared).seq;
+        sends.sent(seq, target);
         env.trace(TraceEvent::ClientSend {
             client,
             seq,
@@ -2368,16 +2461,30 @@ async fn operate<E: Environment>(
         } else {
             deadline.min(env.clock().now() + crate::raft::TRY_TIMEOUT)
         };
+        // Whether the write was refused while another server can have it: from then on no refusal
+        // counts, and the write sends nothing more.
+        let mut open = false;
         let reply = loop {
             let recv = pin!(sock.recv());
             let timer = pin!(env.clock().sleep_until(try_deadline));
             match race(env, recv, timer).await {
-                Either::Left(Ok((_, bytes))) => {
+                Either::Left(Ok((from, bytes))) => {
                     if let Ok(answer) = RangedResponse::decode(bytes)
                         && answer.response.client == client
                         && answer.response.seq == seq
+                        && once::counts(
+                            &answer.response.reply,
+                            !open && from == server_addr(target),
+                            answer.range.get() == range,
+                        )
                     {
-                        break Some(answer.response.reply);
+                        let reply = answer.response.reply;
+                        open = op.is_write()
+                            && matches!(reply, Reply::RangeMismatch { .. })
+                            && !sends.all_went_to(target);
+                        if !open {
+                            break Some(reply);
+                        }
                     }
                 }
                 Either::Left(Err(error)) => return Err(format!("recv failed: {error}")),
@@ -2982,6 +3089,9 @@ pub enum ClientCase {
         /// The server the write is first sent to.
         first: u64,
     },
+    /// [`twice::run`]: a copy of the write comes after the split, to the server that is named.
+    // D-249
+    Twice(twice::Refuser),
 }
 
 /// The range K4's exhaustion case names in the clients' cache: one no server holds, as a
@@ -3301,6 +3411,9 @@ pub fn run_unheld_client(
         ClientCase::LateDuplicateAtFollower { first } => {
             return run_unheld_copy_at_follower(seed, (range_variants, node), first);
         }
+        ClientCase::Twice(refuser) => {
+            return twice::run(seed, (range_variants, node), refuser);
+        }
         _ => {}
     }
     let DirectedNodes {
@@ -3405,8 +3518,9 @@ pub fn run_unheld_client(
         }
         ClientCase::CopyToLeader
         | ClientCase::LateDuplicate
-        | ClientCase::LateDuplicateAtFollower { .. } => {
-            unreachable!("T5, T6 and T7 are their own runs")
+        | ClientCase::LateDuplicateAtFollower { .. }
+        | ClientCase::Twice(_) => {
+            unreachable!("T5, T6, T7 and the late copies after a split are their own runs")
         }
     };
     let stats: [crate::raft::SharedStats; 2] = Default::default();
