@@ -1980,11 +1980,24 @@ fn a_leader_whose_clock_all_but_stands_still_tells_no_voter_that_it_is_out() {
 /// An old replica stands over the span of a new range's replica, and its node learns that its
 /// range dropped it by asking. It asks as soon as it has refused the new one, and again where the
 /// answer is lost.
+///
+/// **The bound** is on the time from the first refusal to the new replica. The question goes out at
+/// the next tick, and its proof took 66 ms at most. Then the new range's next stream has to come: its
+/// leader begins one a minimum election timeout after the refused one ended. On 100 seeds an arm that
+/// took 543 ms at most, and the bound is five longest election timeouts, 1 s. Where the first answer
+/// is lost, the node asks again at the first refusal two timeouts later. That took 1.3 s at most, and
+/// the bound is ten timeouts, 2 s. The node that waits (`ReplicaInTheWayWaits`) has only the question
+/// of every ten timeouts. It passes the first bound on more than half of the seeds, and the second
+/// on nearly all.
 // D-254
 #[test]
 fn an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once() {
     for (needed, lost) in [(false, false), (false, true), (true, false), (true, true)] {
         let shape = Shape::InTheWay { needed, lost };
+        let within = match lost {
+            false => collection::silence() / 2,
+            true => collection::silence(),
+        };
         for waits in [false, true] {
             let variants = match waits {
                 false => RangeVariants::correct(),
@@ -1993,12 +2006,25 @@ fn an_old_replica_in_the_way_of_a_new_one_is_asked_about_at_once() {
             let runs = swept(shape, variants, |report| {
                 report.built()?;
                 report.check()?;
-                report.in_the_way()
+                match report.in_the_way()? {
+                    Some(run) if !waits && run.made > within => Err(format!(
+                        "the new replica came {:?} after the first refusal, and not within \
+                         {within:?}: {run:?}",
+                        run.made
+                    )),
+                    run => Ok(run),
+                }
             });
             let met: Vec<_> = runs.iter().flatten().collect();
+            let late = met.iter().filter(|run| run.made > within).count();
+            assert!(
+                !waits || late > 0,
+                "{}: the node that waits had the new replica within {within:?} on every seed",
+                shape.name()
+            );
             println!(
-                "{}, {}: {} of {} seeds refused; to the new replica {} ms; questions {}; from the \
-                 one that counted to its proof {} ms",
+                "{}, {}: {} of {} seeds refused, {late} past {within:?}; to the new replica {} ms; \
+                 questions {}; from the one that counted to its proof {} ms",
                 shape.name(),
                 if waits { "waits" } else { "correct" },
                 met.len(),

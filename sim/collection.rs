@@ -105,6 +105,13 @@
 //! the new one. That holds after the return too, since it can leave X once more. [`Back`] has the
 //! schedules, among them the one in which a leader whose clock all but stands still may not tell a
 //! voter that it is out (D-211).
+//!
+//! **An old replica in the way of a new one** ([`Shape::InTheWay`], D-254). X splits while `n` is
+//! cut off, and moves off it. At the heal `n` still holds X as it was before the split, so it
+//! refuses the right half, which its leader streams to it. It asks at once whether X dropped it,
+//! deletes the old replica on the answer and takes the right half. Where the right half's other
+//! follower is down, the right half commits nothing until then. In two of the four arms the first
+//! answer to `n` after the heal is lost, and `n` asks again.
 // D-166
 
 use std::collections::{BTreeMap, BTreeSet};

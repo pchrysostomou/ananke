@@ -14,10 +14,18 @@ use super::*;
 pub struct InTheWay {
     /// From the first refusal to the new replica.
     pub made: Duration,
-    /// The questions about X that `n` asked between the two.
+    /// The questions about X that `n` asked from the heal to the proof. The first can come some
+    /// milliseconds before the refusal's record: the refused stream's files go in between.
     pub questions: usize,
     /// From the question whose answer proved the removal to the proof.
     pub answered: Duration,
+}
+
+/// X's first key, which its descriptor has from the bootstrap on: the split leaves it to X.
+fn first_key() -> Bytes {
+    let spans = crate::ranges::ranges();
+    let x = spans.into_iter().find(|span| span.id == RangeId(X));
+    x.expect("the bootstrap places X").start
 }
 
 /// The client and the number of the question about X that `record` sends, if it is one of `n`'s:
@@ -31,7 +39,7 @@ fn question(record: &TraceRecord, n: u64) -> Option<(u64, u64)> {
     }
     let request = CollectionRead::decode(payload.clone()).ok()?.request;
     match request.command {
-        Command::Lookup { key } if key.is_empty() => Some((request.client, request.seq)),
+        Command::Lookup { key } if key == first_key() => Some((request.client, request.seq)),
         _ => None,
     }
 }
@@ -40,7 +48,7 @@ impl Report {
     /// How long the old replica stood in the way, in a run of [`Shape::InTheWay`]. None where it
     /// was gone before the first stream of the right half came.
     pub fn in_the_way(&self) -> Result<Option<InTheWay>, String> {
-        let n = self.asker;
+        let (n, healed) = (self.asker, self.at(Mark::Healed));
         let first = |from: usize, found: &dyn Fn(&TraceEvent) -> bool| {
             (from..self.records.len())
                 .find(|&at| node_of(&self.records[at]) == Some(n) && found(&self.records[at].event))
@@ -69,7 +77,7 @@ impl Report {
         let &(_, last) = asked.last().ok_or("a proof without a question")?;
         Ok(Some(InTheWay {
             made: (self.records[made].at).duration_since(self.records[refused].at),
-            questions: asked.iter().filter(|(_, at)| *at > refused).count(),
+            questions: asked.iter().filter(|(_, at)| *at >= healed).count(),
             answered: (self.records[proven].at).duration_since(self.records[last].at),
         }))
     }
@@ -102,10 +110,12 @@ impl Bench {
             self.sim.crash(self.node(m));
         }
         let healed = self.now();
+        self.mark(Mark::Healed, healed);
         self.sim.heal();
-        if lost {
-            self.loses_an_answer(healed, l, n)?;
-        }
+        let lost = match lost {
+            true => Some(self.loses_an_answer(healed, l, n)?),
+            false => None,
+        };
         let what = format!("node {n} has a replica of range {right}");
         self.until(healed, silence() * 4, &what, |record| {
             (node_of(record) == Some(n)
@@ -121,39 +131,40 @@ impl Bench {
         };
         self.writes(X, &up(4))?;
         self.writes(right, &up(n))?;
-        Ok(())
+        let came = |record: &TraceRecord| matches!(record.event, TraceEvent::MessageDelivered { id, .. } if Some(id) == lost);
+        match self.report.records.iter().any(came) {
+            true => Err("the answer that was to be lost came".into()),
+            false => Ok(()),
+        }
     }
 
     /// `n`'s next question about X is answered by `l`, which leads the meta range, and the answer
-    /// never comes: it stays on its way for good.
-    fn loses_an_answer(&mut self, from: usize, l: u64, n: u64) -> Result<(), String> {
+    /// never comes: it stays on its way for good. The number of its message.
+    fn loses_an_answer(&mut self, from: usize, l: u64, n: u64) -> Result<MessageId, String> {
         let what = "the question whose answer is lost";
-        let (mut next, asked) =
-            self.until(from, silence() * 2, what, |record| question(record, n))?;
-        let deadline = self.sim.now() + STEP;
-        while self.sim.now() < deadline {
-            for record in &self.report.records[next..] {
-                let TraceEvent::MessageSent {
-                    from, to, payload, ..
-                } = &record.event
-                else {
-                    continue;
-                };
-                let answered = *from == server_addr(l)
-                    && *to == server_addr(n)
-                    && RangedResponse::decode(payload.clone())
-                        .is_ok_and(|a| (a.response.client, a.response.seq) == asked);
-                if answered {
-                    return match self.sim.hold_frames(self.node(l), self.node(n)) {
-                        0 => Err("the answer was not on its way".into()),
-                        _ => Ok(()),
-                    };
-                }
-            }
-            next = self.report.records.len();
-            self.sim.run_steps(1);
-            self.pump();
+        let (asked, id) = self.until(from, silence() * 2, what, |record| question(record, n))?;
+        let what = "the answer that is lost";
+        let (_, answer) = self.until(asked, STEP, what, |record| {
+            let TraceEvent::MessageSent {
+                id: message,
+                from,
+                to,
+                payload,
+            } = &record.event
+            else {
+                return None;
+            };
+            (*from == server_addr(l)
+                && *to == server_addr(n)
+                && RangedResponse::decode(payload.clone())
+                    .is_ok_and(|answer| (answer.response.client, answer.response.seq) == id))
+            .then_some(*message)
+        })?;
+        // By the next look its last byte is written, and it cannot have arrived yet.
+        self.sim.run_for(SLICE);
+        match self.sim.hold_frames(self.node(l), self.node(n)) {
+            0 => Err("the answer was not on its way".into()),
+            _ => Ok(answer),
         }
-        Err(format!("no answer to {asked:?}"))
     }
 }
