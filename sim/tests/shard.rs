@@ -1712,10 +1712,11 @@ fn write_bound_under_a_client_that_ignores_a_mismatch(
 ///
 /// All seven pins run the schedule without moves, as they were found, and so did the counts above.
 ///
-/// **The sweep behind them moves replicas** (D-239), and there the bound trips on 2 of the first
-/// thousand seeds and on 8 of seeds 0 to 2999, of 1,500 uniform ones, each time because no write
-/// completed. At this rate a thousand seeds would miss it about one time in 14, and three thousand
-/// about one time in 3,000. So the sweep takes three thousand at both larger tiers.
+/// **The sweep behind them moves replicas** (D-239, D-253), and there the bound trips on 3 of the
+/// first thousand seeds and on 10 of seeds 0 to 2999, of 1,500 uniform ones: 7 have no write and 3
+/// a late one (D-252). D-239 counted 2 and 8, each with no write. At the rate of now a thousand
+/// seeds would miss it about one time in 28, and three thousand about one time in 22,000. So the
+/// sweep takes three thousand at both larger tiers.
 // D-113: §10's second catch, and the reading from the heal on a variant.
 // D-221: a pin for each arm, and the two together over the thousand.
 #[test]
@@ -3250,13 +3251,19 @@ fn a_right_half_installed_before_its_parent(report: &shard::Report) -> bool {
 /// 2's, and node 2's is the first and the one this pins.
 ///
 /// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
-/// replica of, the clients' traffic and the schedule changed: node 2's store is not refused on it
-/// now. So the pin runs the seed as it was found ([`as_found`]: such a request dropped, as before
+/// replica of, the clients' traffic and the schedule changed: node 2's store was not refused on it
+/// then. So the pin runs the seed as it was found ([`as_found`]: such a request dropped, as before
 /// D-195), and asserts a right half installed on a refused node before the range it was split from,
 /// of any node and range (`a_right_half_installed_before_its_parent`), absent from the correct
 /// node's run on the same schedule, so that the day that run reaches it again this says so and the
 /// pin is upgraded back to it (CLAUDE.md).
+///
+/// **Re-audited under D-252**: that run refuses two stores again, node 2's and then node 1's, and
+/// installs no right half on either before the range that it was split from. Other seeds do as
+/// things stand, 126 of the first thousand. Seed 2 is the first of them. It is asserted beside, and
+/// it passes every check: the install of the range takes no key of the right half beside it.
 // D-195: run as found; the situation asserted absent from the correct node's run.
+// D-252: and asserted of seed 2 as things stand.
 #[test]
 fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
     let report = pinned_as_found(41);
@@ -3269,6 +3276,14 @@ fn seed_41_an_install_onto_a_reseeded_replica_keeps_the_right_half_beside_it() {
         "a right half installed on a refused node before the range it was split from",
         a_right_half_installed_before_its_parent,
     );
+    // D-252: the situation as things stand.
+    let has_it = pinned(2);
+    assert!(
+        a_right_half_installed_before_its_parent(&has_it),
+        "seed 2 installs no right half on a refused node before the range it was split from: \
+         re-audit the pin (CLAUDE.md)"
+    );
+    has_it.check().unwrap();
     report.check().unwrap();
     let refused = report.refusals();
     assert_eq!(refused.len(), 2, "two stores refused: {refused:?}");
