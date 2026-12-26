@@ -78,7 +78,6 @@ use ananke_raft::invariants::IncomingJudged;
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
-use ananke_sim::answers::Judge;
 use ananke_sim::collection;
 use ananke_sim::folds::{self, ApplyLagFold, CrossRangeHoldFold, NodeCoverage, NodeCoverageFold};
 use ananke_sim::raft::{self, Cluster};
@@ -148,19 +147,6 @@ fn found_after_d195(
         node_as_found(node),
         ranges_as_found(range),
     )
-}
-
-/// The cores of a pin's run whose seed was found before D-231, and on all that came before it: what
-/// D-231 changed is off, and nothing else.
-// D-231
-fn before_d231(cores: impl Into<Variants>) -> Variants {
-    [
-        Variant::ConfirmedReadWaitsForSuccess,
-        Variant::JointEntryBesideAnOpenFence,
-        Variant::LostStoreEndsTheOpenRound,
-    ]
-    .iter()
-    .fold(cores.into(), |set, variant| set.with(*variant))
 }
 
 /// A pin's situation, which D-195's answers moved seed `seed` off: `found` is the pin's run as
@@ -533,11 +519,6 @@ struct Coverage {
     /// asserted beside the checker's verdict (PROPOSED D-141): the seeds on which it
     /// tripped, with the violation, which the sweep's verdict fails.
     right_half_not_restated: Vec<(u64, String)>,
-    /// The live ranges that no client asked for a write in time after the last heal, judged
-    /// from their first write and not from the heal (`raft::Report::first_writes_asked_late`):
-    /// the seed, the range and the time from the heal.
-    // D-235
-    first_writes_asked_late: Vec<(u64, u64, Duration)>,
     /// The restatements past a split the clause excused, by a voter that had not applied
     /// it and whose P an install had put there since its last refusal, or that had applied it
     /// beside a part of the right half (D-214) (`Excused`), and the seeds on which one was;
@@ -686,7 +667,6 @@ impl std::fmt::Debug for Coverage {
             .field("descriptors_stated", &self.descriptors_stated)
             .field("takes_restated", &self.takes_restated)
             .field("takes_restated_seeds", &self.takes_restated_seeds)
-            .field("first_writes_asked_late", &self.first_writes_asked_late)
             .field("right_half_not_restated", &self.right_half_not_restated)
             .field("right_half_excused", &self.right_half_excused)
             .field("right_half_excused_seeds", &self.right_half_excused_seeds)
@@ -758,13 +738,6 @@ impl Coverage {
         let takes_restated = report.takes_restated();
         self.takes_restated += takes_restated;
         self.takes_restated_seeds += u64::from(takes_restated > 0);
-        // D-235
-        let late = report.first_writes_asked_late();
-        self.first_writes_asked_late.extend(
-            late.into_iter()
-                .map(|(range, took)| (report.seed, range, took)),
-        );
-        self.first_writes_asked_late.sort_unstable();
         // D-107: check 8's right-half clause, folded over the correct node.
         // PROPOSED(D-141): under reading R, asserted by the sweep's verdict
         // (`raft::Report::right_half_held`); printed here with what it excused, and the
@@ -1108,7 +1081,6 @@ impl Coverage {
             descriptors_stated,
             takes_restated,
             takes_restated_seeds,
-            first_writes_asked_late,
             right_half_not_restated,
             right_half_excused,
             right_half_excused_seeds,
@@ -1253,8 +1225,6 @@ impl Coverage {
         self.descriptors_stated += descriptors_stated;
         self.takes_restated += takes_restated;
         self.takes_restated_seeds += takes_restated_seeds;
-        self.first_writes_asked_late.extend(first_writes_asked_late);
-        self.first_writes_asked_late.sort_unstable();
         self.right_half_not_restated.extend(right_half_not_restated);
         self.right_half_not_restated.sort();
         self.right_half_excused += right_half_excused;
@@ -1752,8 +1722,6 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
     let coverage = std::sync::Mutex::new(Coverage::default());
     // D-216: how often the checks that can have nothing to judge had something.
     let judged = std::sync::Mutex::new(Judged::default());
-    // D-237: how long the nodes hold a core for an install.
-    let install_holds = std::sync::Mutex::new(Vec::new());
     let verdicts = sweep(seeds, |seed| {
         let report = correct(seed);
         let had = invariants::judged(&report.records);
@@ -1769,11 +1737,7 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
             .and_then(|()| report.right_half_held())
             .and_then(|()| report.writes_keep_their_seq())
             .and_then(|()| report.sends_back_to_a_refuser().map(|_| ()))
-            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts))
-            // D-237: and every install that replaced a replica had held its core from its decision.
-            .and_then(|()| report.install_holds_have_their_start());
-        let held = report.install_holds();
-        tally(&install_holds).extend(held.into_iter().map(|hold| (hold, seed)));
+            .and_then(|()| lease::promises_kept(seed, &report.records, &report.schedule.drifts));
         let mut mine = Coverage::default();
         mine.add(&report);
         tally(&coverage).merge(mine);
@@ -1782,10 +1746,6 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         }
         outcome
     });
-    println!(
-        "{}",
-        raft::holds_of_a_sweep("node", &install_holds.into_inner().expect("the holds"))
-    );
     let coverage = coverage.into_inner().expect("the coverage");
     let (median_lag, per_range_median) = medians(&coverage.lags_by_range);
     let worst_range_lag = per_range_median.values().copied().max();
@@ -1881,25 +1841,6 @@ fn every_seed_passes_on_the_correct_node_under_the_raft_sweeps_arms() {
         "no restart restated a replica's own take over {seeds} seeds: the restatement has gone \
          back to tracing every record as an install, or no node restarts onto a take of its \
          own, and `SnapshotWithoutCurrentLast` has nothing to be told apart from"
-    );
-    // D-235. After the last heal a range has 2 s to complete a client's write. The clients draw
-    // their keys, so once in some ten thousand runs a range is asked for no write in that time.
-    // It is then judged from its first write, and from its answers until then. A range that
-    // the checks see so has to stay the exception.
-    println!(
-        "node: live ranges judged from their first write after the last heal and not from the \
-         heal, since no client asked them for one in time (D-235): {} over {seeds} seeds, as \
-         (seed, range, time from the heal): {:?}",
-        coverage.first_writes_asked_late.len(),
-        coverage.first_writes_asked_late,
-    );
-    assert!(
-        coverage.first_writes_asked_late.len()
-            <= usize::try_from(2 + seeds / 2_000).expect("a few"),
-        "the clients left {} live ranges without a write for too long after the last heal over \
-         {seeds} seeds, more than two and one in 2,000 seeds: {:?}",
-        coverage.first_writes_asked_late.len(),
-        coverage.first_writes_asked_late,
     );
     // Check 8's right-half clause under the owner's reading R of D-107 (2026-11-14) is
     // asserted by the sweep's verdict above (`raft::Report::right_half_held`; PROPOSED
@@ -3607,7 +3548,7 @@ fn node_records(seed: u64, taken: &[RangeVariant]) -> Vec<TraceRecord> {
 /// (`the_range_layers_folds_agree_one_by_one_and_checks_18_and_8_trip_under_id_block_resumed`).
 /// Its right half's clause, under the owner's reading R, stops no run and is asserted
 /// absent here beside the stopping folds, as the correct node's sweep asserts it
-/// (PROPOSED D-141); its pinned seeds, 2388 as it was found and 263
+/// (PROPOSED D-141); its pinned seeds, 2388 as it was found and 538
 /// ([`right_half_runs`]), planted, are compared fold by fold whatever the tier, out of the tier's own
 /// comparison at the gate's twenty and inside it from CI's hundred, asserting the clause's
 /// words there: the comparison is held in violation, where a fold fed in chunks that lost
@@ -3990,17 +3931,15 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_the_sharded_
 ///
 /// D-209, D-210, D-215 and D-219 moved 12 and 30 off the shape. They are compared as they were
 /// found, and beside them the two lowest seeds that trip check 16 on the node as it stands
-/// ([`META_REORDER_PINNED`]), of five in the first thousand: 53, 238, 500, 684 and 981.
+/// ([`META_REORDER_PINNED`]), of five in the first thousand: 15, 327, 449, 664 and 680.
 // PROPOSED(D-127): 48 and 66 moved off the shape; 12, 20 and 30 trip among the hundred.
 // Q27 moves seed 20 off its second split. Seed 30 keeps the index-ordered resend.
 // D-221: run as found.
 const META_REORDER_FOUND: [u64; 2] = [12, 30];
 
-/// [`META_REORDER_FOUND`]'s shape on the node as it stands. Seeds 15 and 327 until D-231 moved their
-/// schedules: neither trips check 16 now, which is asserted.
+/// [`META_REORDER_FOUND`]'s shape on the node as it stands.
 // D-221
-// D-231: moved from seeds 15 and 327.
-const META_REORDER_PINNED: [u64; 2] = [53, 238];
+const META_REORDER_PINNED: [u64; 2] = [15, 327];
 
 /// Check 16 against `MetaOverwritesByArrival` (SHARD.md §12, Stage C's exit): a resend
 /// of a split parent's old descriptor that the variant's meta range stores after the
@@ -4040,8 +3979,7 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
     );
     // Before Q27, seed 20 split range 4 and reapplied its first generation
     // at meta index 57 after generation 2 at 55. After Q27 only range 3 split. D-209, D-210 and
-    // D-215 each brought range 4's split back, and no first generation was applied after it (D-221).
-    // D-231 takes that split away again.
+    // D-215 each bring range 4's split back, and no first generation is applied after it (D-221).
     let old = node_records(20, &[RangeVariant::MetaOverwritesByArrival]);
     let parents: BTreeSet<_> = old
         .iter()
@@ -4050,20 +3988,10 @@ fn the_range_layers_folds_agree_one_by_one_and_check_16_trips_under_meta_overwri
             _ => None,
         })
         .collect();
-    assert_eq!(parents, BTreeSet::from([3]));
+    assert_eq!(parents, BTreeSet::from([3, 4]));
     invariants::folded(&old)
         .verdict_of(Fold::MetaNeverGoesBack)
         .unwrap();
-    // D-231: and it moves the two seeds pinned before it off the shape.
-    for seed in [15, 327] {
-        let moved = node_records(seed, &[RangeVariant::MetaOverwritesByArrival]);
-        let words = invariants::folded(&moved).verdict_of(Fold::MetaNeverGoesBack);
-        assert_eq!(
-            words,
-            Ok(()),
-            "seed {seed} trips check 16 again: compare it there (CLAUDE.md)"
-        );
-    }
     // D-221: the seeds as they were found, and the node as it stands.
     let pins = [
         META_REORDER_FOUND.map(|seed| (seed, true)),
@@ -4863,13 +4791,11 @@ type RightHalfPin = (u64, u32, u64, u64, u64);
 // D-221: run as found.
 const RIGHT_HALF_FOUND: RightHalfPin = (2388, 1, 5, 35, 30);
 
-/// [`RIGHT_HALF_FOUND`]'s shape on the node as it stands: the lowest seed that has it. Seed 538
-/// until D-231 moved its schedule.
+/// [`RIGHT_HALF_FOUND`]'s shape on the node as it stands: the lowest seed that has it.
 // D-221
-// D-231: moved from seed 538.
-const RIGHT_HALF_PINNED: RightHalfPin = (263, 3, 2, 72, 38);
+const RIGHT_HALF_PINNED: RightHalfPin = (538, 1, 3, 46, 38);
 
-/// The two pins with their runs: seed 2388 as it was found, and seed 263 on the node as it stands.
+/// The two pins with their runs: seed 2388 as it was found, and seed 538 on the node as it stands.
 // D-221
 fn right_half_runs() -> [(RightHalfPin, raft::Report); 2] {
     let found = found_after_d195(
@@ -4962,38 +4888,30 @@ fn without_the_right_half(
 /// as installed and not as an apply of it: both asserted, the wait printed (on seed 45's node 2
 /// on D-141's own tree, moved to seed 2388 at the Stage C integration).
 ///
-/// **D-209 and D-219 moved seed 2388 off the shape** (D-221): no voter is installed past any split
-/// there now, which is asserted. The pin runs that seed as it was found, and beside it the lowest
-/// seed that has the shape on the node as it stands.
-///
-/// **D-231 moved that seed, 538**: a leader serves a confirmed read after a rejection too, and the
-/// run parts at the first such read. No voter is installed past a split there now, which is
-/// asserted. The lowest is seed 263: node 3, range 2 split at 72, right half 38. In the first
-/// thousand 799 has the shape too, as many as before.
+/// **D-209 and D-219 moved seed 2388 off the shape** (D-221): range 5 does not split there now, and
+/// no voter is installed past any split, which is asserted. The pin runs that seed as it was found.
+/// Beside it stands seed 538, on the node as it stands: node 1, range 3 split at 46, right half 38.
+/// It is the lowest of the first thousand, and 844 has the shape too.
 // D-107: the right half's clause's STOP, pinned where the thousand found it.
 // D-109: and closed by a placeholder, on the same seed.
 // PROPOSED(D-127): moved from seed 45, whose schedule D-127 moved.
 // PROPOSED(D-141): and read under reading R.
-// D-221: seed 2388 as found, and a seed on the node as it stands.
-// D-231: seed 263 is that seed, in place of 538.
+// D-221: seed 2388 as found, and seed 538 on the node as it stands.
 #[test]
 fn seed_2388_a_voter_installed_past_a_split_gets_its_right_half_through_its_placeholder() {
     for (pin, report) in right_half_runs() {
         gets_its_right_half_through_its_placeholder(pin, &report);
     }
-    // D-221, D-231: the seeds that a later decision moved off the shape.
-    for seed in [RIGHT_HALF_FOUND.0, 538] {
-        let now = correct(seed);
-        now.check()
-            .unwrap_or_else(|violation| panic!("seed {seed} no longer passes: {violation}"));
-        let checker = invariants::folded(&now.records);
-        assert!(
-            checker.owners().installed_voters().is_empty(),
-            "seed {seed} installs a voter past a split again on the node as it stands: run the pin \
-             there (CLAUDE.md): {:?}",
-            checker.owners().installed_voters()
-        );
-    }
+    let now = correct(RIGHT_HALF_FOUND.0);
+    now.check()
+        .unwrap_or_else(|violation| panic!("seed 2388 no longer passes: {violation}"));
+    let checker = invariants::folded(&now.records);
+    assert!(
+        checker.owners().installed_voters().is_empty(),
+        "seed 2388 installs a voter past a split again on the node as it stands: run the pin there \
+         (CLAUDE.md): {:?}",
+        checker.owners().installed_voters()
+    );
 }
 
 /// The mechanism of seed 2388's pin, step by step, on one of [`right_half_runs`].
@@ -5216,12 +5134,6 @@ fn gets_its_right_half_through_its_placeholder(
 /// finds before the next stream begins in it, so it answers that stream's first chunk later.
 /// Node 3 refuses range 54's install behind its split's apply now, which is asserted. On seed 47 node 2
 /// refuses range 46's install before its split's apply makes the range, the lowest of seeds 0 to 2999.
-///
-/// **D-231 moved those three seeds**: a leader serves a confirmed read after a rejection too, and
-/// each run parts at the first such read. None of them refuses an install beside a split now, which
-/// is asserted. The lowest seed of each order is pinned in their place: on seed 1889 node 3 refuses
-/// range 54's install before its split's apply makes the range, and on seed 3 node 1 refuses range
-/// 22's after it.
 // D-116
 // PROPOSED(D-127): re-pinned from seed 219, whose schedule D-127 moved.
 // D-195: run as found, until D-166.
@@ -5229,7 +5141,6 @@ fn gets_its_right_half_through_its_placeholder(
 // D-214: with the split's apply as built under the variant.
 // D-221: the correct half as found, and a seed for each order on the node as it stands.
 // D-226: seeds 47 and 568, and seed 8 with its order turned.
-// D-231: seeds 1889 and 3 in their place.
 #[test]
 fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_second() {
     let (seed, node, index, right) = (522u64, 1u32, 50u64, 14u64);
@@ -5424,16 +5335,6 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         )) && why.contains(&format!("created by a split at floor index {index}")),
         "seed {seed}: with the longer quiet: {why}"
     );
-    // D-221: absent from the node as it stands.
-    let refuses_none = |what: &str, now: &raft::Report| {
-        checked(now).unwrap_or_else(|violation| panic!("{what} fails: {violation}"));
-        assert_eq!(
-            refused_beside_a_split(now),
-            BTreeSet::new(),
-            "{what}: a node refuses an install of a range that its split makes again: run the \
-             correct half there (CLAUDE.md)"
-        );
-    };
     let mut refusals = Vec::new();
     for (quiet, after) in [(1_500, true), (12_500, false)] {
         let quiet = Duration::from_micros(quiet);
@@ -5447,15 +5348,18 @@ fn seed_522_a_split_and_an_install_create_one_range_twice_and_check_8_sees_the_s
         let (refused, at) = made_once_beside_a_refusal(&found, node, right, after);
         assert_eq!(at, index, "seed {seed}, {quiet:?}: the split's index");
         refusals.push(refused);
+        // D-221: absent from the node as it stands.
         let now = run(quiet, cores, nodes, RangeVariants::correct());
-        refuses_none(&format!("seed {seed}, {quiet:?}"), &now);
-    }
-    // D-231: and from the seeds that had one of the two orders before it.
-    for seed in [47, 8, 568] {
-        refuses_none(&format!("seed {seed}"), &correct(seed));
+        checked(&now).unwrap_or_else(|violation| panic!("seed {seed} fails: {violation}"));
+        assert_eq!(
+            refused_beside_a_split(&now),
+            BTreeSet::new(),
+            "seed {seed}, {quiet:?}: a node refuses an install of a range that its split makes \
+             again: run the correct half there (CLAUDE.md)"
+        );
     }
     // D-221: each order on the node as it stands, on the drawn schedule.
-    for (seed, node, right, after) in [(1889, 3, 54, false), (3, 1, 22, true)] {
+    for (seed, node, right, after) in [(47, 2, 46, false), (8, 3, 54, true), (568, 2, 6, true)] {
         let (refused, at) = made_once_beside_a_refusal(&correct(seed), node, right, after);
         println!(
             "seed {seed}: the correct node {node} created {right} once, by the split at {at}, and \
@@ -7240,133 +7144,83 @@ fn a_server_that_installs_without_current_last_is_caught_on_the_node() {
 /// **D-195 moved the seed off the shape**: with a node answering a request for a range it holds no
 /// replica of, the clients' traffic and the schedule changed: the variant is not caught on it now.
 /// So the pin runs the seed as it was found ([`as_found`]: such a request dropped, as before
-/// D-195). Until D-231 it asserted the catch absent from the variant's run on the node as it stands.
-///
-/// **D-231 brought the shape back**: a leader serves a confirmed read after a rejection too, and the
-/// run parts at the first such read. So the pin is upgraded (CLAUDE.md) and asserts the same
-/// mechanism on the node as it stands, with that run's numbers: node 1 crashes at 12.814 s with range
-/// 3's switch to index 61 durable and untraced, and its restart restates that record beside those of
-/// ranges 1 and 2.
+/// D-195), and asserts the catch, of any server's restart onto any range's switch, absent from the
+/// variant's run on the node as it stands, so that the day that run reaches it again this says so
+/// and the pin is upgraded back to it (CLAUDE.md).
 // PROPOSED(D-118): the restatement restates each record's `taken`.
-// D-195: run as found.
-// D-231: and on the node as it stands.
+// D-195: run as found; the situation asserted absent from the correct node's run.
 #[test]
 fn seed_12_restarts_onto_one_ranges_switch_without_its_repair_and_state_machine_safety_reports_it()
 {
     const SEED: u64 = 12;
-    restarts_onto_a_switch_without_its_repair(
-        &buggy_as_found(SEED, Variant::SnapshotWithoutCurrentLast),
-        SwitchWithoutRepair {
-            server: 2,
-            range: 22,
-            crashed: 12_789_000_000,
-            before: (50, 50),
-            after: (59, 59),
-            unheld: 51,
-            others: &[(1, (40, false)), (3, (54, true))],
+    const SERVER: u64 = 2;
+    const RANGE: u64 = 22;
+    let report = buggy_as_found(SEED, Variant::SnapshotWithoutCurrentLast);
+    // D-195: the situation, absent from the node as it stands.
+    let now = buggy(SEED, Variant::SnapshotWithoutCurrentLast);
+    assert_decided([&VariantOutcome::reported(checked(&now))]);
+    moved_by_d195(
+        SEED,
+        &report,
+        &now,
+        "the variant's restart onto a range's switch, named by state machine safety",
+        |report| {
+            checked(report).is_err_and(|violation| {
+                mechanism(&violation) == "state machine safety"
+                    && violation.contains("recovered an applied index")
+                    && violation.contains("its log does not hold")
+            })
         },
     );
-    // D-231: the node as it stands.
-    restarts_onto_a_switch_without_its_repair(
-        &buggy(SEED, Variant::SnapshotWithoutCurrentLast),
-        SwitchWithoutRepair {
-            server: 1,
-            range: 3,
-            crashed: 12_814_000_000,
-            before: (60, 60),
-            after: (61, 61),
-            unheld: 61,
-            others: &[(1, (24, false)), (2, (36, true))],
-        },
-    );
-
-    // The pair.
-    checked(&correct(SEED)).expect("the correct node passes the seed the variant is caught on");
-}
-
-/// The numbers of a run that has seed 12's shape: a server crashed between the durability of one
-/// range's switch and its trace, under `SnapshotWithoutCurrentLast`.
-// D-118
-#[derive(Clone, Copy, Debug)]
-struct SwitchWithoutRepair {
-    /// The server, and the range whose switch it is.
-    server: u64,
-    range: u64,
-    /// The crash, in nanoseconds.
-    crashed: u64,
-    /// The range's applied index and last index at the start before the crash, and at the one after.
-    before: (u64, u64),
-    after: (u64, u64),
-    /// The index that the restated log does not hold.
-    unheld: u64,
-    /// Other ranges of the server, with the record that each restates at that start: its index and
-    /// whether the replica took it itself.
-    others: &'static [(u64, (u64, bool))],
-}
-
-/// The mechanism of seed 12's pin, on a run with these numbers.
-// PROPOSED(D-118)
-fn restarts_onto_a_switch_without_its_repair(report: &raft::Report, pin: SwitchWithoutRepair) {
-    let seed = report.seed;
-    let SwitchWithoutRepair {
-        server,
-        range,
-        crashed,
-        before,
-        after,
-        unheld,
-        others,
-    } = pin;
-    let violation = checked(report).expect_err(
+    let violation = checked(&report).expect_err(
         "the variant's switch is restated as the record says, a taken snapshot and an applied \
          index past its log",
     );
     assert_eq!(mechanism(&violation), "state machine safety", "{violation}");
     assert!(
-        violation.contains(&format!(
-            "server {server} recovered an applied index of {} in group {range} but its log does \
-             not hold index {unheld}",
-            after.0
-        )),
-        "seed {seed}: the catch moved, so re-audit the pin: {violation}"
+        violation.contains(
+            "server 2 recovered an applied index of 59 in group 22 but its log does not hold \
+             index 51"
+        ),
+        "seed {SEED}: the catch moved, so re-audit the pin: {violation}"
     );
     assert_eq!(
         report.aimed_installs, 1,
-        "seed {seed}: the arm no longer reaches the final chunk of the range it aims at, so \
+        "seed {SEED}: the arm no longer reaches the final chunk of the range it aims at, so \
          re-audit the pin"
     );
 
     // The crash and the two starts around it, in record order.
-    let on = |record: &&TraceRecord| record.node.is_some_and(|n| u64::from(n.get()) == server);
+    let on = |record: &&TraceRecord| record.node.is_some_and(|n| u64::from(n.get()) == SERVER);
     let crash = report
         .records
         .iter()
         .position(|record| {
-            matches!(record.event, TraceEvent::NodeCrashed { node } if u64::from(node.get()) == server)
-                && record.at == ananke_env::Instant::from_nanos(crashed)
+            matches!(record.event, TraceEvent::NodeCrashed { node } if u64::from(node.get()) == SERVER)
+                && record.at == ananke_env::Instant::from_nanos(12_789_000_000)
         })
-        .unwrap_or_else(|| panic!("seed {seed}: node {server} did not crash at {crashed} ns"));
+        .unwrap_or_else(|| panic!("seed {SEED}: node {SERVER} did not crash at 12.789 s"));
     let recovered = |records: &[TraceRecord]| {
         records.iter().rev().find_map(|record| match record.event {
             TraceEvent::RaftRecovered {
-                server: s,
-                range: g,
+                server,
+                range,
                 applied,
                 last_index,
                 ..
-            } if (s, g) == (server, range) => Some((applied, last_index)),
+            } if (server, range) == (SERVER, RANGE) => Some((applied, last_index)),
             _ => None,
         })
     };
     assert_eq!(
         recovered(&report.records[..crash]),
-        Some(before),
-        "seed {seed}: the incarnation the arm crashed did not start range {range} at {before:?}"
+        Some((50, 50)),
+        "seed {SEED}: the incarnation the arm crashed did not start range {RANGE} at 50"
     );
     assert_eq!(
         recovered(&report.records[crash..]),
-        Some(after),
-        "seed {seed}: the restart did not come back at the leader's applied index"
+        Some((59, 59)),
+        "seed {SEED}: the restart did not come back at the leader's applied index"
     );
 
     // No record of the switch is traced before the crash, which is the window: the store
@@ -7374,19 +7228,19 @@ fn restarts_onto_a_switch_without_its_repair(report: &raft::Report, pin: SwitchW
     let started = report.records[..crash]
         .iter()
         .rposition(|record| {
-            matches!(record.event, TraceEvent::RaftRecovered { server: s, range: g, .. }
-                if (s, g) == (server, range))
+            matches!(record.event, TraceEvent::RaftRecovered { server, range, .. }
+                if (server, range) == (SERVER, RANGE))
         })
         .expect("the incarnation the arm crashed started this range");
     let incarnation = &report.records[started..crash];
     assert!(
         !incarnation.iter().any(|record| matches!(
             record.event,
-            TraceEvent::RaftSnapshot { server: s, range: g, .. }
-                | TraceEvent::RaftApply { server: s, range: g, .. }
-                if (s, g) == (server, range)
+            TraceEvent::RaftSnapshot { server, range, .. }
+                | TraceEvent::RaftApply { server, range, .. }
+                if (server, range) == (SERVER, RANGE)
         )),
-        "seed {seed}: range {range}'s switch was traced before the crash, so the crash did not \
+        "seed {SEED}: range {RANGE}'s switch was traced before the crash, so the crash did not \
          land between its durability and its trace"
     );
     // The ranges beside it are live: the node went on applying its other ranges in that
@@ -7395,44 +7249,50 @@ fn restarts_onto_a_switch_without_its_repair(report: &raft::Report, pin: SwitchW
         .iter()
         .filter(on)
         .filter_map(|record| match record.event {
-            TraceEvent::RaftApply { range: g, .. } if g != range => Some(g),
+            TraceEvent::RaftApply { range, .. } if range != RANGE => Some(range),
             _ => None,
         })
         .collect();
     assert!(
         beside.len() >= 2,
-        "seed {seed}: node {server} applied only {beside:?} beside range {range} before the \
+        "seed {SEED}: node {SERVER} applied only {beside:?} beside range {RANGE} before the \
          crash, so the install was not of one range among live ones"
     );
 
     // The restart restates each range's record as that range's store holds it.
-    let restated = |of: u64| {
+    let restated = |range: u64| {
         report.records[crash..]
             .iter()
             .find_map(|record| match record.event {
                 TraceEvent::RaftSnapshot {
-                    server: s,
-                    range: g,
+                    server,
+                    range: r,
                     last_index,
                     taken,
                     ..
-                } if (s, g) == (server, of) => Some((last_index, taken)),
+                } if (server, r) == (SERVER, range) => Some((last_index, taken)),
                 _ => None,
             })
     };
     assert_eq!(
-        restated(range),
-        Some((after.0, true)),
-        "seed {seed}: range {range} did not restate the leader's record as the record says"
+        restated(RANGE),
+        Some((59, true)),
+        "seed {SEED}: range {RANGE} did not restate the leader's record as the record says"
     );
-    for (other, record) in others {
-        assert_eq!(
-            restated(*other),
-            Some(*record),
-            "seed {seed}: range {other}'s record was not restated as its own store holds it: one \
-             flag for the node reads every range's store through one range's"
-        );
-    }
+    assert_eq!(
+        restated(1),
+        Some((40, false)),
+        "seed {SEED}: range 1's record, `taken: false`, was not restated as such: one flag for \
+         the node reads every range's store through one range's"
+    );
+    assert_eq!(
+        restated(3),
+        Some((54, true)),
+        "seed {SEED}: range 3's record, `taken: true`, was not restated as such"
+    );
+
+    // The pair.
+    checked(&correct(SEED)).expect("the correct node passes the seed the variant is caught on");
 }
 
 /// **Seed 358 of the correct node: a term taken from a frame received before an isolation
@@ -7923,65 +7783,6 @@ fn seed_8885_stops_before_its_schedules_total_and_no_key_is_left_with_only_a_tai
         .expect("the correct node passes seed 8885 on this tree");
 }
 
-/// Seed 4377 of the correct node's sweep, whose range 4 no client asks for a write until
-/// 2.03 s after the last heal, and which the check of the recovery time failed for it.
-///
-/// The range elects its leader 0.18 s after the heal. The clients ask it for 15 reads, and it
-/// answers them all. Its first write comes then and takes 33 ms. Counted from the heal that is
-/// 2.06 s, over the bound of 2 s, and until D-235 the run failed with "range 4 took
-/// 2.061575238s after the last heal to complete a client write". Those were the clients' two
-/// seconds and not the range's, so the range is judged from that write, and from its answers.
-// D-235
-#[test]
-fn seed_4377_is_asked_for_a_ranges_first_write_two_seconds_after_the_heal() {
-    const RANGE: u64 = 4;
-    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
-    let report = correct(4377);
-    report
-        .check()
-        .expect("the correct node passes seed 4377, whose range 4 is asked for no write in time");
-    let took = report.writes_after_heal_by_starting_range()[&RANGE]
-        .expect("range 4 completes a write after the last heal");
-    assert!(took > bound, "{took:?} after the heal, within {bound:?}");
-    assert_eq!(report.first_writes_asked_late(), [(RANGE, took)]);
-    // What the clients asked range 4 for from the heal until then, and when it answered.
-    let mut calls: BTreeMap<(u64, u64), (ananke_env::Instant, bool)> = BTreeMap::new();
-    let mut answers: BTreeMap<(u64, u64), ananke_env::Instant> = BTreeMap::new();
-    for record in &report.records {
-        if record.at < report.last_heal || record.at > report.last_heal + took {
-            continue;
-        }
-        match &record.event {
-            TraceEvent::ClientInvoke { client, seq, op }
-                if (report.key_range)(op.key()) == RANGE =>
-            {
-                calls.insert((*client, *seq), (record.at, op.is_write()));
-            }
-            TraceEvent::ClientReturn { client, seq, .. } => {
-                answers.insert((*client, *seq), record.at);
-            }
-            _ => {}
-        }
-    }
-    let unanswered: Vec<_> = calls
-        .keys()
-        .filter(|it| !answers.contains_key(it))
-        .collect();
-    assert!(
-        unanswered.is_empty(),
-        "range 4 answers all it is asked for: {unanswered:?}"
-    );
-    let writes: Vec<_> = calls.iter().filter(|(_, (_, write))| *write).collect();
-    assert_eq!((writes.len(), calls.len()), (1, 16), "one write, 15 reads");
-    let (operation, (call, _)) = writes[0];
-    assert!(
-        *call > report.last_heal + bound,
-        "the write is asked for {:?} after the heal, within {bound:?}",
-        call.duration_since(report.last_heal)
-    );
-    assert!(answers[operation].duration_since(*call) < Duration::from_millis(50));
-}
-
 /// Seed 2809 of the correct node's sweep on fdc5fc0, which the exemption's range
 /// evidence **alone** fails, and why a write its client is still waiting for is no
 /// evidence on any range (PROPOSED D-102).
@@ -8088,150 +7889,122 @@ fn seed_2809_ends_with_a_split_halfs_one_write_in_flight_and_passes() {
 /// Its range 2 is wedged on `k0` and `k1` now, which no split cut, and that is asserted. Seed 52 has
 /// the second shape: range 3 split at `k3`, its left half wedged on `k2` while the right half completes
 /// writes to `k3`. It is the lowest of seeds 0 to 2999 with it, of 58.
-///
-/// **D-231 moved seeds 20 and 52**: a leader serves a confirmed read after a rejection too, and each
-/// run parts at the first such read. The variant leaves no key with only pending writes on either
-/// now, nor on 204, 8 and 12, which is asserted. The lowest of seeds 0 to 2999 with each shape is
-/// pinned in their place: seed 32 for the first, of 49, range 5's `k6` and `k7`; and seed 4 for the
-/// second, of 45, range 3 split at `k3` with its left half wedged on `k2`. Seed 76 has the first
-/// shape now, on range 5 too, and the second still not, which is asserted.
 // PROPOSED(D-102): the exemption keeps the wedges the true end alone would excuse.
 // D-109: the split range's shape moved from seed 8 to seed 76.
 // PROPOSED(D-127): re-pinned from seeds 12 and 76, whose schedules D-127 moved.
 // D-221: seeds 204 and 8 as found, and one seed for each shape on the node as it stands.
 // D-226: seeds 20 and 52, where the second was seed 204.
-// D-231: seeds 32 and 4 in their place.
 #[test]
 fn seeds_204_and_8_under_a_shared_snapshot_dir_stay_wedges_the_true_end_alone_would_excuse() {
+    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
     let as_found = |seed| {
         let (node, ranges) = (NodeVariants::correct(), RangeVariants::correct());
         found_after_d195(seed, Variant::SharedSnapshotDir, node, ranges)
     };
     // Each shape as it was found, and on the node as it stands.
-    let twelve = [as_found(204), buggy(32, Variant::SharedSnapshotDir)];
-    let seventy_six = [as_found(8), buggy(4, Variant::SharedSnapshotDir)];
+    let twelve = [as_found(204), buggy(20, Variant::SharedSnapshotDir)];
+    let seventy_six = [as_found(8), buggy(52, Variant::SharedSnapshotDir)];
     for (report, keys, range) in [
         (&twelve[0], &["k0", "k1"][..], 2u64),
         (&twelve[1], &["k6", "k7"][..], 5),
         (&seventy_six[0], &["k2"][..], 3),
         (&seventy_six[1], &["k2"][..], 3),
     ] {
-        is_a_wedge_the_true_end_alone_would_excuse(report, keys, range);
+        let seed = report.seed;
+        assert!(report.uniform(), "seed {seed} is a uniform schedule");
+        // The masking shape: every post-heal write to the wedged keys is pending and
+        // was called inside the bound of the end.
+        let tails = keys_with_only_a_tail(report);
+        assert!(
+            keys.iter().all(|key| tails.contains(&(*key).to_owned())),
+            "seed {seed}: the post-heal writes to {keys:?} are not all pending inside the \
+             bound of the end, so the true end alone would not excuse them: {tails:?}"
+        );
+        // The range serving them committed nothing for longer than the bound.
+        let last = last_commit_of(report, range).expect("the range committed once");
+        let stalled = report.ended.duration_since(last);
+        println!(
+            "seed {seed}: range {range}, serving {keys:?}, last committed {stalled:?} before \
+             the end"
+        );
+        assert!(
+            stalled > bound,
+            "seed {seed}: range {range} last committed {stalled:?} before the end, inside the \
+             bound: not the wedge this pin is for"
+        );
+        assert_eq!(
+            report.liveness(),
+            Err(format!(
+                "liveness: no client write to {} completed after the last heal at {:?}",
+                keys[0], report.last_heal
+            )),
+            "seed {seed}: the wedge is not reported"
+        );
+        assert!(wedged(report), "seed {seed}: the wedge is not attributed");
     }
     // The first shape: the read bound reports first, and the attribution reads the wedge. No split
     // cut the range.
     for (report, range) in twelve.iter().zip([2u64, 5]) {
-        the_read_bound_reports_the_wedge_of_a_whole_range(report, range);
+        let seed = report.seed;
+        let violation = report
+            .check()
+            .expect_err("the seed fails under the variant");
+        assert!(
+            read_bound_reports_a_wedge(report, &violation),
+            "seed {seed}'s read-bound trip is not attributed to the wedge: {violation}"
+        );
+        assert_eq!(
+            splits_of(report, range),
+            Vec::<String>::new(),
+            "seed {seed}"
+        );
     }
     // The second: the split, and the sibling that the starting map would have counted.
     for (report, (range, at)) in seventy_six.iter().zip([(3u64, "k3"), (3, "k3")]) {
-        a_live_sibling_would_have_excused_the_wedge(report, range, at);
-    }
-    // Seed 76 carried the second shape until PROPOSED D-127 moved its schedule: what is wedged there
-    // on the node as it stands no split cut.
-    // D-231
-    let now = buggy(76, Variant::SharedSnapshotDir);
-    for key in keys_with_only_a_tail(&now) {
-        let range = (now.key_range)(&bytes::Bytes::from(key.clone().into_bytes()));
+        let seed = report.seed;
         assert_eq!(
-            splits_of(&now, range),
-            Vec::<String>::new(),
-            "seed 76 leaves {key} pending on a range that a split cut again: its shape may be back, \
-             so re-audit the pin (CLAUDE.md)"
+            splits_of(report, range),
+            [at],
+            "seed {seed}: range {range}'s splits"
         );
-    }
-    // The other seeds that carried a shape until a decision moved their schedules: the variant leaves
-    // no key with only a tail there, and so no wedge that the true end alone would excuse.
-    // PROPOSED(D-127), D-221, D-226, D-231
-    for seed in [12, 8, 204, 20, 52] {
-        let tails = keys_with_only_a_tail(&buggy(seed, Variant::SharedSnapshotDir));
         assert!(
-            tails.is_empty(),
-            "seed {seed} leaves {tails:?} pending inside the bound of the end again under the \
-             variant: its shape may be back, so re-audit the pin (CLAUDE.md)"
+            a_sibling_wrote_after_the_heal(report, at),
+            "seed {seed}'s right half completed no post-heal write to {at}, so the starting map \
+             had nothing to excuse the wedge with"
+        );
+        let violation = report
+            .check()
+            .expect_err("the seed fails under the variant");
+        assert_eq!(
+            mechanism(&violation),
+            "liveness",
+            "seed {seed} fails first on something else: {violation}"
         );
     }
-}
-
-/// The post-heal writes to `keys` are all pending inside the bound of the run's end, the range that
-/// serves them is wedged for longer than that, and the wedge is reported.
-// PROPOSED(D-102)
-fn is_a_wedge_the_true_end_alone_would_excuse(report: &raft::Report, keys: &[&str], range: u64) {
-    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
-    let seed = report.seed;
-    assert!(report.uniform(), "seed {seed} is a uniform schedule");
-    // The masking shape: every post-heal write to the wedged keys is pending and
-    // was called inside the bound of the end.
-    let tails = keys_with_only_a_tail(report);
-    assert!(
-        keys.iter().all(|key| tails.contains(&(*key).to_owned())),
-        "seed {seed}: the post-heal writes to {keys:?} are not all pending inside the \
-         bound of the end, so the true end alone would not excuse them: {tails:?}"
-    );
-    // The range serving them committed nothing for longer than the bound.
-    let last = last_commit_of(report, range).expect("the range committed once");
-    let stalled = report.ended.duration_since(last);
-    println!(
-        "seed {seed}: range {range}, serving {keys:?}, last committed {stalled:?} before \
-         the end"
-    );
-    assert!(
-        stalled > bound,
-        "seed {seed}: range {range} last committed {stalled:?} before the end, inside the \
-         bound: not the wedge this pin is for"
-    );
-    assert_eq!(
-        report.liveness(),
-        Err(format!(
-            "liveness: no client write to {} completed after the last heal at {:?}",
-            keys[0], report.last_heal
-        )),
-        "seed {seed}: the wedge is not reported"
-    );
-    assert!(wedged(report), "seed {seed}: the wedge is not attributed");
-}
-
-/// The read bound reports the run first, it is attributed to the wedge, and no split cut `range`.
-// PROPOSED(D-102)
-fn the_read_bound_reports_the_wedge_of_a_whole_range(report: &raft::Report, range: u64) {
-    let seed = report.seed;
-    let violation = report
-        .check()
-        .expect_err("the seed fails under the variant");
-    assert!(
-        read_bound_reports_a_wedge(report, &violation),
-        "seed {seed}'s read-bound trip is not attributed to the wedge: {violation}"
-    );
-    assert_eq!(
-        splits_of(report, range),
-        Vec::<String>::new(),
-        "seed {seed}"
-    );
-}
-
-/// The one split of `range` is at `at`, whose right half completes writes after the heal, and the
-/// liveness clause reports the run first.
-// PROPOSED(D-102)
-fn a_live_sibling_would_have_excused_the_wedge(report: &raft::Report, range: u64, at: &str) {
-    let seed = report.seed;
-    assert_eq!(
-        splits_of(report, range),
-        [at],
-        "seed {seed}: range {range}'s splits"
-    );
-    assert!(
-        a_sibling_wrote_after_the_heal(report, at),
-        "seed {seed}'s right half completed no post-heal write to {at}, so the starting map \
-         had nothing to excuse the wedge with"
-    );
-    let violation = report
-        .check()
-        .expect_err("the seed fails under the variant");
-    assert_eq!(
-        mechanism(&violation),
-        "liveness",
-        "seed {seed} fails first on something else: {violation}"
-    );
+    // D-221, D-226: seeds 8 and 204 on the node as it stands: what is wedged there no split cut.
+    for seed in [8, 204] {
+        let now = buggy(seed, Variant::SharedSnapshotDir);
+        for key in keys_with_only_a_tail(&now) {
+            let range = (now.key_range)(&bytes::Bytes::from(key.clone().into_bytes()));
+            assert_eq!(
+                splits_of(&now, range),
+                Vec::<String>::new(),
+                "seed {seed} leaves {key} pending on a range that a split cut again: its shape may \
+                 be back, so re-audit the pin (CLAUDE.md)"
+            );
+        }
+    }
+    // Seeds 12 and 76 carried the two shapes until PROPOSED D-127 moved their schedules: on
+    // neither does the variant leave a wedge the true end alone would excuse now.
+    // PROPOSED(D-127)
+    for seed in [12, 76] {
+        let report = buggy(seed, Variant::SharedSnapshotDir);
+        assert!(
+            keys_with_only_a_tail(&report).is_empty() || !wedged(&report),
+            "seed {seed} leaves a wedge the true end alone would excuse again under the \
+             variant: its shape may be back, so re-audit the pin"
+        );
+    }
 }
 
 /// The keys at which `range` split on the run.
@@ -8599,67 +8372,6 @@ fn older_table(report: &raft::Report) -> Option<OlderTable> {
     })
 }
 
-/// The mechanism of seed 1684's pin: an install of the snapshot `(node, range, index)` puts down the
-/// table of the one at `older`, after its leader had taken the snapshot at `index` `takes` times into
-/// one directory. Check 24 names the run, and without the record in which the node says what it holds
-/// nothing but this variant's load does, on a seed that has one (`load`), and nothing at all on one
-/// that has none. `(term, keys)` are in check 24's words.
-// D-216
-// D-221
-// D-231: the number of takes is each pin's own.
-fn check_24_names_an_older_table(
-    report: &mut raft::Report,
-    (node, range, index): (u64, u64, u64),
-    (older, takes): (u64, usize),
-    (term, keys): (u64, u64),
-    load: bool,
-) {
-    let seed = report.seed;
-    let shape = older_table(report)
-        .unwrap_or_else(|| panic!("seed {seed}: no install holds an older snapshot's table"));
-    assert_eq!(
-        (shape.install, shape.older),
-        ((node, range, index), older),
-        "seed {seed}: {shape:?}"
-    );
-    assert!(
-        shape.takes.len() == takes && shape.takes.iter().all(|dir| *dir == shape.takes[0]),
-        "seed {seed}: not {takes} takes at {index} into one directory before the stream: {shape:?}"
-    );
-
-    // Check 24 names the run.
-    let why = report.check().expect_err("the install is wrong");
-    assert_eq!(mechanism(&why), "installed state", "seed {seed}: {why}");
-    assert!(
-        why.contains(&format!(
-            "node {node} installed range {range}'s snapshot at index {index} of term {term} and \
-             holds {keys} user"
-        )),
-        "{why}"
-    );
-    println!("seed {seed}: {why}");
-
-    // Without the record in which the node says what it holds, no check sees the older table. On a
-    // seed with a load the read bound speaks, as the variant's load: the clients' writes complete,
-    // and the correct node passes the seed (below). Without the records of that too, the run passes
-    // every check.
-    report.records.remove(shape.installed);
-    let bound = report.check().err();
-    assert_eq!(bound.is_some(), load, "seed {seed}: {bound:?}");
-    if let Some(bound) = bound {
-        assert!(
-            read_bound_is_the_variants_load(report, &bound),
-            "another check sees seed {seed}: {bound}"
-        );
-        report
-            .records
-            .retain(|record| !matches!(record.event, TraceEvent::RaftServerFailed { .. }));
-    }
-    report
-        .check()
-        .unwrap_or_else(|violation| panic!("another check sees seed {seed}: {violation}"));
-}
-
 /// Seed 1684 under `SharedSnapshotDir`: **an install puts down an older snapshot's table, and
 /// check 24 names it** (#364, D-216).
 ///
@@ -8701,49 +8413,43 @@ fn check_24_names_an_older_table(
 ///
 /// **The pin was seed 3478** until D-221. There no other check failed the run. That run cannot be
 /// made any more: a node that holds a silent replica asks the range's leader about it since D-166,
-/// which moved the seed, and no variant takes the question out. Without D-231's rules check 24
-/// compares installs on that seed and names none. With them it has none to compare. Both are
-/// asserted.
-///
-/// **D-231 moved the run as well**: a leader serves a confirmed read after a rejection too. With
-/// `StreamOfNoTake` and `OpenIgnoresEntry` alone no install of seed 1684 holds an older table, which
-/// is asserted, so what D-231 changed is off in the pin's run too. Beside it stands the lowest of
-/// seeds 0 to 4999 with the mechanism on the cores as they stand, seed 1314: node 3 takes range 2's
-/// snapshot at 38 seventy times into the one directory, and node 2 installs the table of the one at
-/// 27. No node fails on the read bound there, so without the one record the run passes every check,
-/// as seed 3478's did. The others are 1368, 1977 and 3622, with ten takes or more each; none has two.
+/// which moved the seed, and no variant takes the question out. On the node as it stands check 24
+/// compares installs on that seed and names none, which is asserted.
 // D-216
 // D-221: from seed 3478, on the node as it stood.
 // D-226: run as found; the situation asserted absent from the node as it stands.
-// D-231: and seed 1314, on the cores as they stand.
 // D-233: as found over the engine without the comparison; the refusal asserted with it.
 #[test]
 fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_names_it() {
     const SEED: u64 = 1684;
-    const BESIDE: u64 = 1314;
-    let shared: Variants = Variant::SharedSnapshotDir.into();
-    // A node that does not empty its staging directory at a restart, as before D-226.
-    let over = |seed, cores: Variants, engines: fn(u64) -> EngineVariant| {
+    let over = |engines: fn(u64) -> EngineVariant| {
         raft::run_on_engine(
             engines,
             Cluster::Node,
-            seed,
-            raft::Schedule::draw_on_the_node(seed),
-            cores,
+            SEED,
+            raft::Schedule::draw_on_the_node(SEED),
+            Variant::SharedSnapshotDir,
             NodeVariants::of(&[NodeVariant::StreamOfNoTake]),
             RangeVariants::correct(),
         )
     };
-    let mut report = over(SEED, before_d231(shared), |_| {
-        EngineVariant::OpenIgnoresEntry
-    });
+    let mut report = over(|_| EngineVariant::OpenIgnoresEntry);
     let shape = older_table(&report)
         .unwrap_or_else(|| panic!("seed {SEED}: no install holds an older snapshot's table"));
+    assert_eq!(
+        (shape.install, shape.older),
+        ((3, 3, 227), 209),
+        "seed {SEED}: {shape:?}"
+    );
+    assert!(
+        shape.takes.len() == 2 && shape.takes[0] == shape.takes[1],
+        "seed {SEED}: the takes at 227 before the stream: {shape:?}"
+    );
 
     // Node 3 over the engine as it stands, and the others as found. The two runs are the same,
     // record for record, until node 3 has read the store that it is about to install. As found it
     // installs it. Over the engine as it stands it refuses it, and asks for the stream again.
-    let compared = over(SEED, before_d231(shared), |id| match id {
+    let compared = over(|id| match id {
         3 => EngineVariant::Correct,
         _ => EngineVariant::OpenIgnoresEntry,
     });
@@ -8803,7 +8509,7 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
     );
     // So it is where every node compares: no install puts an older table down. There node 2
     // refuses another one ten seconds earlier, whose user keys were the right ones.
-    let all = over(SEED, before_d231(shared), |_| EngineVariant::Correct);
+    let all = over(|_| EngineVariant::Correct);
     for (who, now) in [("node 3", &compared), ("every node", &all)] {
         assert!(older_table(now).is_none(), "{who} compares: an older table");
         assert!(!invariants::installs_compared(&now.records).is_empty());
@@ -8812,38 +8518,45 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
             .unwrap_or_else(|violation| panic!("seed {SEED}, {who} compares: {violation}"));
     }
 
-    check_24_names_an_older_table(&mut report, (3, 3, 227), (209, 2), (13, 2), true);
-    // D-231: the mechanism on the cores as they stand, where the first seed has it no more.
-    let mut beside = over(BESIDE, shared, |_| EngineVariant::OpenIgnoresEntry);
-    check_24_names_an_older_table(&mut beside, (2, 2, 38), (27, 70), (6, 2), false);
-    let moved = older_table(&over(SEED, shared, |_| EngineVariant::OpenIgnoresEntry));
+    // Check 24 names the run.
+    let why = report.check().expect_err("the install is wrong");
+    assert_eq!(mechanism(&why), "installed state", "seed {SEED}: {why}");
     assert!(
-        moved.is_none(),
-        "seed {SEED} has the shape again on the cores as they stand: run the pin there \
-         (CLAUDE.md): {moved:?}"
+        why.contains(
+            "node 3 installed range 3's snapshot at index 227 of term 13 and holds 2 user"
+        ),
+        "{why}"
     );
+    println!("seed {SEED}: {why}");
 
-    // The correct node installs on both seeds as well, and passes them.
-    for seed in [SEED, BESIDE] {
-        let stands = correct(seed);
-        assert!(!invariants::installs_compared(&stands.records).is_empty());
-        stands
-            .check()
-            .unwrap_or_else(|violation| panic!("the correct node fails seed {seed}: {violation}"));
-    }
+    // Without the record in which node 3 says what it holds, the read bound speaks, as the
+    // variant's load: the clients' writes complete, and the correct node passes the seed (below).
+    // Without the records of that too, the run passes every check.
+    report.records.remove(shape.installed);
+    let load = report.check().expect_err("node 2 fails on the read bound");
+    assert!(
+        read_bound_is_the_variants_load(&report, &load),
+        "another check sees seed {SEED}: {load}"
+    );
+    report
+        .records
+        .retain(|record| !matches!(record.event, TraceEvent::RaftServerFailed { .. }));
+    report
+        .check()
+        .unwrap_or_else(|violation| panic!("another check sees seed {SEED}: {violation}"));
 
-    // On the node as it stands, these seeds, and the one that was the pin before them: installs to
-    // compare, and none that check 24 names. D-231 left seed 3478 none to compare, so it runs
-    // without D-231's rules as well.
-    for (seed, cores, compares) in [
-        (SEED, shared, true),
-        (BESIDE, shared, true),
-        (3478, before_d231(shared), true),
-        (3478, shared, false),
-    ] {
-        let moved = buggy(seed, cores);
-        let compared = invariants::installs_compared(&moved.records).len();
-        assert_eq!(compared > 0, compares, "seed {seed}: {compared} installs");
+    // The correct node installs on the seed as well, and passes it.
+    let stands = correct(SEED);
+    assert!(!invariants::installs_compared(&stands.records).is_empty());
+    stands
+        .check()
+        .unwrap_or_else(|violation| panic!("the correct node fails seed {SEED}: {violation}"));
+
+    // On the node as it stands, this seed, and the one that was the pin before it: installs to
+    // compare, and none that check 24 names.
+    for seed in [SEED, 3478] {
+        let moved = buggy(seed, Variant::SharedSnapshotDir);
+        assert!(!invariants::installs_compared(&moved.records).is_empty());
         assert!(older_table(&moved).is_none(), "seed {seed} has the shape");
         invariants::folded(&moved.records)
             .verdict_of(Fold::InstalledState)
@@ -8886,15 +8599,9 @@ fn seed_1684_under_a_shared_snapshot_dir_installs_an_older_table_and_check_24_na
 /// range 5 answers a write 1.04 s after the heal now, which is asserted. Seed 612 stands there: range
 /// 30, asked for no write until late, answers 2.14 s after the heal and 60 ms after its first. It is
 /// the lowest of seeds 0 to 2999 with the shape. Without a lost write 1289 is the next.
-///
-/// **D-231 moved seed 612**: a leader serves a confirmed read after a rejection too, and the run
-/// parts at the first such read. No half answers past the bound of the heal there now, which is
-/// asserted. Seed 44 stands there, on range 30 as well, with no lost write. It is the lowest of seeds
-/// 0 to 4999 with the shape, of 23; 369 and 832 are the next.
 // PROPOSED(D-121): a half's recovery is read from its first post-heal write.
 // D-221: seed 32 as found, and one seed on the node as it stands.
 // D-226: that one is seed 612, which was seed 468.
-// D-231: that one is seed 44, which was seed 612.
 #[test]
 fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_is() {
     let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
@@ -8905,14 +8612,118 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
     );
     for (range, lost, report) in [
         (3, 0usize, found_after_d195(32, cores, node, ranges)),
-        (30, 0, correct(44)),
+        (30, 0, correct(612)),
     ] {
-        is_a_half_past_the_bound_of_the_heal(&report, range, lost);
+        let seed = report.seed;
+        assert!(report.uniform(), "seed {seed} is a uniform schedule");
+        report
+            .check()
+            .unwrap_or_else(|violation| panic!("the correct node fails: {violation}"));
+        // The range is one a split cut, and it serves one key the clients wrote after the heal.
+        assert!(
+            report.records.iter().any(|r| matches!(
+                &r.event,
+                TraceEvent::RangeSplit { range: parent, right, .. }
+                    if *parent == range || *right == range
+            )),
+            "seed {seed}: no split cut range {range}"
+        );
+        let writes: Vec<&ananke_sim::lin::Op> = report
+            .history
+            .ops
+            .iter()
+            .filter(|op| {
+                op.op.is_write()
+                    && op.call >= report.last_heal
+                    && report.final_range_of(op.op.key()) == range
+            })
+            .collect();
+        let keys: BTreeSet<&[u8]> = writes.iter().map(|op| op.op.key().as_ref()).collect();
+        assert_eq!(
+            keys.len(),
+            1,
+            "seed {seed}: range {range} does not serve one key written after the heal"
+        );
+        // Its first completed write is past the bound of the heal: from the heal it fails.
+        let first_return = writes
+            .iter()
+            .filter_map(|op| op.ret)
+            .min()
+            .expect("the half completes a post-heal write");
+        let from_heal = first_return.duration_since(report.last_heal);
+        assert!(
+            from_heal > bound,
+            "seed {seed}: range {range}'s first write returned {from_heal:?} after the heal, \
+             inside the bound: not the shape this pin is for"
+        );
+        // Each write asked of it that no leader proposed is an invocation and not in the
+        // history. Read from those, seed 300 fails the bound.
+        let asked: Vec<(u64, u64, ananke_env::Instant)> = report
+            .records
+            .iter()
+            .filter(|r| r.at >= report.last_heal && r.at < first_return)
+            .filter_map(|r| match &r.event {
+                TraceEvent::ClientInvoke { client, seq, op }
+                    if op.is_write() && report.final_range_of(op.key()) == range =>
+                {
+                    Some((*client, *seq, r.at))
+                }
+                _ => None,
+            })
+            .collect();
+        let unproposed = asked
+            .iter()
+            .filter(|(client, seq, _)| {
+                !report
+                    .history
+                    .ops
+                    .iter()
+                    .any(|op| op.process == *client && op.seq == *seq)
+            })
+            .count();
+        assert_eq!(
+            unproposed, lost,
+            "seed {seed}: the writes no leader proposed before the first return moved: {asked:?}"
+        );
+        let first_asked = asked.iter().map(|(_, _, at)| *at).min().expect("asked");
+        let from_asked = first_return.duration_since(first_asked);
+        // What the reading says: the half answered within the bound of its first write in
+        // the history.
+        let recovery = report.recoveries_by_final_range()[&range];
+        let took = recovery
+            .first_completed
+            .expect("the half completed a write")
+            .duration_since(recovery.first_call.max(report.last_heal));
+        println!(
+            "seed {seed}: range {range}: {from_heal:?} from the heal, {from_asked:?} from the \
+             first write asked of it, {took:?} from its first write in the history"
+        );
+        assert!(took <= bound, "seed {seed}: the half reads {took:?}");
+        assert_eq!(
+            from_asked > bound,
+            lost > 0,
+            "seed {seed}: read from the invocations, {from_asked:?}"
+        );
+        if lost > 0 {
+            let reads = report
+                .records
+                .iter()
+                .filter(|r| r.at >= first_asked && r.at < first_return)
+                .filter(|r| match &r.event {
+                    TraceEvent::RaftRead { range: read, .. } => *read == range,
+                    _ => false,
+                })
+                .count();
+            assert!(
+                reads > 0,
+                "seed {seed}: range {range} served no read between the lost write and the first \
+                 return, so nothing here says it was live"
+            );
+        }
     }
-    // Seed 300's shape, and seed 105's, absent from the seeds that had one before: no range a split
-    // cut serves one key written after the heal and returns its first post-heal write past the bound
-    // of the heal.
-    for report in [32, 300, 468, 612].map(correct) {
+    // Seed 300's shape, and seed 105's, absent from seeds 32, 300 and 468 now: no range a split cut serves one
+    // key written after the heal and returns its first post-heal write past the bound of the heal.
+    for report in [correct(32), correct(300), correct(468)] {
         let seed = report.seed;
         report
             .check()
@@ -8949,120 +8760,6 @@ fn seed_32_is_a_half_past_the_bound_of_the_heal_and_live_and_seed_300_no_longer_
              of the heal again: upgrade the pin back to its mechanism (PROPOSED D-121)"
             );
         }
-    }
-}
-
-/// The mechanism of seed 32's pin: `range` is a half of a split that answers its first write after the
-/// heal past the bound of the heal, and inside the bound of that write. `lost` writes to it were
-/// proposed by no leader before.
-// PROPOSED(D-121)
-fn is_a_half_past_the_bound_of_the_heal(report: &raft::Report, range: u64, lost: usize) {
-    let bound = raft::election_max() * raft::LIVENESS_TIMEOUTS;
-    let seed = report.seed;
-    assert!(report.uniform(), "seed {seed} is a uniform schedule");
-    report
-        .check()
-        .unwrap_or_else(|violation| panic!("the correct node fails: {violation}"));
-    // The range is one a split cut, and it serves one key the clients wrote after the heal.
-    assert!(
-        report.records.iter().any(|r| matches!(
-            &r.event,
-            TraceEvent::RangeSplit { range: parent, right, .. }
-                if *parent == range || *right == range
-        )),
-        "seed {seed}: no split cut range {range}"
-    );
-    let writes: Vec<&ananke_sim::lin::Op> = report
-        .history
-        .ops
-        .iter()
-        .filter(|op| {
-            op.op.is_write()
-                && op.call >= report.last_heal
-                && report.final_range_of(op.op.key()) == range
-        })
-        .collect();
-    let keys: BTreeSet<&[u8]> = writes.iter().map(|op| op.op.key().as_ref()).collect();
-    assert_eq!(
-        keys.len(),
-        1,
-        "seed {seed}: range {range} does not serve one key written after the heal"
-    );
-    // Its first completed write is past the bound of the heal: from the heal it fails.
-    let first_return = writes
-        .iter()
-        .filter_map(|op| op.ret)
-        .min()
-        .expect("the half completes a post-heal write");
-    let from_heal = first_return.duration_since(report.last_heal);
-    assert!(
-        from_heal > bound,
-        "seed {seed}: range {range}'s first write returned {from_heal:?} after the heal, \
-         inside the bound: not the shape this pin is for"
-    );
-    // Each write asked of it that no leader proposed is an invocation and not in the
-    // history. Read from those, seed 300 fails the bound.
-    let asked: Vec<(u64, u64, ananke_env::Instant)> = report
-        .records
-        .iter()
-        .filter(|r| r.at >= report.last_heal && r.at < first_return)
-        .filter_map(|r| match &r.event {
-            TraceEvent::ClientInvoke { client, seq, op }
-                if op.is_write() && report.final_range_of(op.key()) == range =>
-            {
-                Some((*client, *seq, r.at))
-            }
-            _ => None,
-        })
-        .collect();
-    let unproposed = asked
-        .iter()
-        .filter(|(client, seq, _)| {
-            !report
-                .history
-                .ops
-                .iter()
-                .any(|op| op.process == *client && op.seq == *seq)
-        })
-        .count();
-    assert_eq!(
-        unproposed, lost,
-        "seed {seed}: the writes no leader proposed before the first return moved: {asked:?}"
-    );
-    let first_asked = asked.iter().map(|(_, _, at)| *at).min().expect("asked");
-    let from_asked = first_return.duration_since(first_asked);
-    // What the reading says: the half answered within the bound of its first write in
-    // the history.
-    let recovery = report.recoveries_by_final_range()[&range];
-    let took = recovery
-        .first_completed
-        .expect("the half completed a write")
-        .duration_since(recovery.first_call.max(report.last_heal));
-    println!(
-        "seed {seed}: range {range}: {from_heal:?} from the heal, {from_asked:?} from the \
-         first write asked of it, {took:?} from its first write in the history"
-    );
-    assert!(took <= bound, "seed {seed}: the half reads {took:?}");
-    assert_eq!(
-        from_asked > bound,
-        lost > 0,
-        "seed {seed}: read from the invocations, {from_asked:?}"
-    );
-    if lost > 0 {
-        let reads = report
-            .records
-            .iter()
-            .filter(|r| r.at >= first_asked && r.at < first_return)
-            .filter(|r| match &r.event {
-                TraceEvent::RaftRead { range: read, .. } => *read == range,
-                _ => false,
-            })
-            .count();
-        assert!(
-            reads > 0,
-            "seed {seed}: range {range} served no read between the lost write and the first \
-             return, so nothing here says it was live"
-        );
     }
 }
 
@@ -10552,16 +10249,10 @@ fn seed_633_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
 /// finds before the next stream begins in it, so it answers that stream's first chunk later.
 /// That no stretch is held there is asserted. Seed 604 stands there, server 2's replica of range 1. It
 /// is the only one of seeds 0 to 1999 with one hold; 2050 and 2562 are the next.
-///
-/// **D-231 moved seed 604 off the hold**: a leader serves a confirmed read after a rejection too, and
-/// the run parts at the first such read. That no stretch is held there is asserted. Seed 1320 stands
-/// there, server 1's replica of range 30: the lowest of seeds 0 to 4999 with one hold, of three; the
-/// others are 2892 and 4124.
 // D-100: the hold reached, on the seed the sweep's counter named.
 // PROPOSED(D-127): moved from seed 633, whose schedule D-127 moved off the hold.
 // D-221: seed 89 as found, and one seed on the node as it stands.
 // D-226: that one is seed 604, which was seed 394.
-// D-231: that one is seed 1320, which was seed 604.
 #[test]
 fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
     let (cores, node, ranges) = (
@@ -10570,8 +10261,8 @@ fn seed_89_is_a_live_installs_hold_and_the_fourth_arm_answers_for_it() {
         RangeVariants::correct(),
     );
     is_a_live_installs_hold(&found_after_d195(89, cores, node, ranges));
-    is_a_live_installs_hold(&correct(1320));
-    for seed in [89, 394, 604] {
+    is_a_live_installs_hold(&correct(604));
+    for seed in [89, 394] {
         let now = correct(seed);
         now.check()
             .unwrap_or_else(|violation| panic!("seed {seed} no longer passes: {violation}"));
@@ -11352,18 +11043,10 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
     // D-216: how often the checks that can have nothing to judge had something.
     let incoming = std::sync::Mutex::new(IncomingJudged::default());
     let judged = std::sync::Mutex::new(Judged::default());
-    // D-237: how long the nodes hold a core for an install.
-    let install_holds = std::sync::Mutex::new(Vec::new());
-    // D-247: and for a deletion.
-    let deletion_holds = std::sync::Mutex::new(Vec::new());
     let verdicts = sweep(seeds(), |seed| {
         let report = membership_node(seed, Variants::default());
         let had = invariants::judged(&report.records);
         *tally(&judged) += had;
-        let of_the_run = raft::install_holds(&report.records);
-        tally(&install_holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
-        let of_the_run = raft::deletion_holds(&report.records, &report.run);
-        tally(&deletion_holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
         let mut mine = NodeMembershipCoverage::default();
         mine.add(&report);
         // The timer check and the majority rule, which this scenario's report does not have.
@@ -11389,26 +11072,13 @@ fn every_seed_passes_the_membership_scenario_on_the_correct_node() {
          virtual second against a TRACE_CAP of {}",
         membership::TRACE_CAP
     );
-    let incoming = incoming.into_inner().unwrap();
-    eprintln!("node membership: {incoming}");
+    eprintln!("node membership: {}", incoming.into_inner().unwrap());
     eprintln!("node membership: {}", judged.into_inner().unwrap());
     eprintln!("node membership: {}", coverage.judged);
-    let install_holds = install_holds.into_inner().unwrap();
-    eprintln!(
-        "{}",
-        raft::holds_of_a_sweep("node membership", &install_holds)
-    );
-    let deletion_holds = deletion_holds.into_inner().unwrap();
-    eprintln!(
-        "{}",
-        raft::deletions_of_a_sweep("node membership", &deletion_holds)
-    );
     if let Err(violation) = verdict(&verdicts) {
         panic!("{violation}");
     }
     coverage.assert_complete();
-    // D-237: check 13 had the answers that the run delivered, and not the leaders' word alone.
-    assert!(incoming.answers > 0, "{incoming}");
 }
 
 /// The negative control on the node: a server that counts one merged majority while
@@ -11541,18 +11211,18 @@ fn compare_moves_raft_checks(
 ) -> Result<(), String> {
     let said =
         |checker: &ananke_raft::invariants::Checker| [checker.verdict(), checker.incoming_voters()];
-    let mut incremental = Judge::new(r#move::raft_checker());
+    let mut incremental = r#move::raft_checker();
     let mut fed = 0;
     for step in 1..=FOLD_PREFIXES {
         let stop = records.len() * step / FOLD_PREFIXES;
         while fed < stop {
             let next = (fed + FOLD_CHUNK).min(stop);
-            incremental.extend(&records[fed..next]);
+            incremental.extend(ananke_sim::traced(&records[fed..next]));
             fed = next;
         }
-        let mut whole = Judge::new(r#move::raft_checker());
-        whole.extend(&records[..stop]);
-        let (in_chunks, over_the_prefix) = (said(incremental.checker()), said(whole.checker()));
+        let mut whole = r#move::raft_checker();
+        whole.extend(ananke_sim::traced(&records[..stop]));
+        let (in_chunks, over_the_prefix) = (said(&incremental), said(&whole));
         if in_chunks != over_the_prefix {
             return Err(format!(
                 "seed {seed}: under {system}, over the first {stop} of {} records, the Raft \
@@ -11562,7 +11232,7 @@ fn compare_moves_raft_checks(
             ));
         }
     }
-    let found = said(incremental.checker());
+    let found = said(&incremental);
     if found == expected {
         return Ok(());
     }
@@ -11579,7 +11249,7 @@ fn named_without_the_strict_question(
     run: &HeldMove,
     words: &str,
 ) -> Result<(), String> {
-    let mut checker = r#move::raft_checker().with_deliveries();
+    let mut checker = r#move::raft_checker().learners_can_lose_their_logs();
     checker.extend(ananke_sim::traced(&run.records));
     match checker.incoming_voters() {
         Err(same) if same == words => Ok(()),
@@ -11628,8 +11298,6 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
         "return after removal: node 4 had a replica of range {FIRST_RANGE} at generation 2, and \
          its start neither holds it nor says that the node left the range then or since"
     );
-    // D-237: how long the nodes hold a core for an install.
-    let holds = std::sync::Mutex::new(Vec::new());
     let outcomes: Vec<Result<(Judged, IncomingJudged), String>> = sweep(seeds, |seed| {
         let folds = |run: &r#move::ReceiverRestart, system: &str, expected: &[(Fold, &str)]| {
             if seed >= compared {
@@ -11648,8 +11316,6 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
             Err(format!("seed {seed}: {system}: in violation: {tripped:?}"))
         };
         let run = r#move::restart_receiver(seed, RangeVariants::correct());
-        let of_the_run = raft::install_holds(&run.records);
-        tally(&holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
         let incoming = run.checked()?;
         folds(&run, "the correct node", &[])?;
         let judged = invariants::judged(&run.records);
@@ -11697,11 +11363,6 @@ fn a_node_that_a_move_put_a_replica_on_states_it_at_its_next_start() {
         "move, the receiver's restart: {seeds} seeds, RestartDropsRightHalves caught by check \
          23's fourth clause alone on every one; the correct node: {judged}"
     );
-    let holds = holds.into_inner().unwrap();
-    println!(
-        "{}",
-        raft::holds_of_a_sweep("move, the receiver's restart", &holds)
-    );
     println!("move, the receiver's restart: the correct node: {incoming}");
 }
 
@@ -11718,17 +11379,10 @@ type Holds = (
 /// 13 with node 4's log to judge, the hold's write answered while the stayer was down, and node
 /// 3's replica of X collected after it. How long the write took, how long after node 3 left X it
 /// collected it, what the nodes left and came back to, and what the checks had to judge, check
-/// 13 last. With `compare` the folds are compared too, and none is in violation. `holds` gets the
-/// holds that the nodes took for an install.
-fn the_correct_move_holds(
-    seed: u64,
-    compare: bool,
-    holds: &std::sync::Mutex<Vec<(raft::InstallHold, u64)>>,
-) -> Result<Holds, String> {
+/// 13 last. With `compare` the folds are compared too, and none is in violation.
+fn the_correct_move_holds(seed: u64, compare: bool) -> Result<Holds, String> {
     let system = "the correct move";
     let run = r#move::crash_stayer(seed, RangeVariants::correct());
-    let of_the_run = raft::install_holds(&run.records);
-    tally(holds).extend(of_the_run.into_iter().map(|hold| (hold, seed)));
     asked_for(system, &run, &[&[1, 2, 4]])?;
     // D-216: the move took one voter on, whose log check 13 compared.
     let incoming = run.checked()?;
@@ -11937,12 +11591,10 @@ struct HeldArms {
 fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_crash() {
     let seeds = seeds();
     let compared = range_folds_compared();
-    // D-237: how long the nodes hold a core for an install.
-    let holds = std::sync::Mutex::new(Vec::new());
     let outcomes: Vec<Result<HeldArms, String>> = sweep(seeds, |seed| {
         let compare = seed < compared;
         let (latency, collected, departed, returns, judged) =
-            the_correct_move_holds(seed, compare, &holds)?;
+            the_correct_move_holds(seed, compare)?;
         let removal_first = the_removal_first_move_is_caught(seed, compare)?;
         the_early_joint_move_is_caught(seed, compare)?;
         Ok(HeldArms {
@@ -11995,10 +11647,6 @@ fn replacing_a_voter_preserves_the_factor_and_serves_a_write_during_the_stayer_c
         incoming += arm.judged.1;
     }
     println!("move (a): the correct move: {judged}");
-    println!(
-        "{}",
-        raft::holds_of_a_sweep("move (a)", &holds.into_inner().unwrap())
-    );
     println!("move (a): the correct move: {incoming}");
     println!(
         "move (a): RemoveBeforeCaughtUp: check 15 and an unanswered write on {seeds} seeds; both \
