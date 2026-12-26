@@ -5074,6 +5074,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     // each with the range it is from (D-098, D-209).
     let meta_answers: Queue<RangedResponse> = Queue::new();
     let meta_jobs = Queue::new();
+    let merges = Merges::new(listen, merge_wait);
     let silence = Duration::from_nanos(
         raft.tick_nanos
             .saturating_mul(raft.election_ticks.1)
@@ -5607,7 +5608,6 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     let switching: Arc<install::SwitchOrSplit> = Arc::default();
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
     let (peer_lookup, root_answers) = PeerLookup::new(meta_jobs.clone(), resend);
-    let merges = Merges::new(listen, merge_wait);
     // D-223: a configuration carries its voters' addresses, so a node that starts can reach
     // the voters of its ranges before range 0 has a leader.
     if !range_variants.contains(RangeVariant::EntryLeavesOutAddresses) {

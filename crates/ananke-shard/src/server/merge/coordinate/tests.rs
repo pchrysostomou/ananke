@@ -333,7 +333,7 @@ fn how_the_right_range_stands_can_refuse_a_request() {
 /// node has lost its office is forgotten with it.
 #[test]
 fn a_request_ends_with_the_wait_or_the_office() {
-    let mut led = led(3);
+    let led = led(3);
     let request = Command::RequestMerge { right: RIGHT.get() };
     asked_of(&led.host, &led.core, led.left.range, 1, request.clone());
     for _ in 0..2 {
@@ -348,7 +348,9 @@ fn a_request_ends_with_the_wait_or_the_office() {
     };
     assert_eq!((answer.response.seq, answer.response.reply), (1, own));
     asked_of(&led.host, &led.core, led.left.range, 2, request);
-    led.core.step(Input::Campaign);
+    for asked in lock(&led.host.merges.state).requests.values_mut() {
+        asked.term -= 1;
+    }
     led.tick();
     assert!(led.host.answers.is_empty());
     assert!(lock(&led.host.merges.state).requests.is_empty());
@@ -369,7 +371,9 @@ fn every_tick_looks_for_attempts() {
     assert_eq!((to, range), (1, RIGHT));
     // In a new term it knows nothing of what the old one had heard.
     led.answers(1, seq, DONE);
-    led.core.step(Input::Campaign);
+    for attempt in lock(&led.host.merges.state).attempts.values_mut() {
+        attempt.term -= 1;
+    }
     led.tick();
     assert_eq!(led.attempts(), [9]);
     assert_eq!(led.one(1, &subsume).1, RIGHT, "it begins again");
@@ -474,8 +478,14 @@ fn a_leader_without_a_wait_gives_an_attempt_up_once_it_may_propose() {
     let mut led = led(0);
     led.merges(9);
     let applied = led.core.clone();
+    led.core = Raft::new(
+        ServerId(1),
+        Configuration::of(&[ServerId(1)]),
+        RaftConfig::default(),
+        7,
+    );
     led.core.step(Input::Campaign);
-    assert!(!led.core.applied_own_term());
+    assert!(led.core.role() == Role::Leader && !led.core.applied_own_term());
     led.tick();
     assert!(led.proposal().is_none());
     led.core = applied;
