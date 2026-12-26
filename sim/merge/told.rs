@@ -19,8 +19,12 @@
 //! 4. A put to L comes, and L's core writes it into that group, behind the abort. The core is held
 //!    until its write is durable. The second follower's answer arrives meanwhile and is held too.
 //! 5. The group is synced. If the scheduler polls the `raft` task before the `apply` task, the held
-//!    answer confirms the question in between. The network keeps what the leader sends from the
-//!    commit on, so no follower knows of it before the crash.
+//!    answer confirms the question in between.
+//!
+//! The network keeps what the leader sends to the followers from the commit on, also what still
+//! waits in its socket when it crashes. So nobody else knows that the abort is committed until
+//! another server leads L, 100 ms after the crash at the earliest. An R that is freed at once on an
+//! early answer is free before any node has a record of the abort.
 // D-NNN
 
 use std::sync::{Arc, Mutex};
@@ -283,6 +287,7 @@ pub fn asked_as_it_aborts(seed: u64) -> Told {
     let Ready {
         mut attempt,
         victim,
+        followers,
         answer,
         ..
     } = ready;
@@ -297,7 +302,13 @@ pub fn asked_as_it_aborts(seed: u64) -> Told {
     });
     attempt.pair.cluster.sim.crash(node);
     // An answer that has left the node still arrives.
-    attempt.pair.run_for(LANDS);
+    let sim = &mut attempt.pair.cluster.sim;
+    while sim.now() < crashed + LANDS {
+        sim.run_for(FINE);
+        for follower in followers {
+            sim.hold_frames(node, follower);
+        }
+    }
     let early = given_up(&answer);
     if early {
         let free = unfreezes(attempt.begun, attempt.frozen);

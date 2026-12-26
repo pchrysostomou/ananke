@@ -266,11 +266,13 @@ fn an_abort_is_told_only_once_the_trace_has_it() {
     let seeds = seeds();
     let shown = sweep(seeds, |seed| {
         let told = asked_as_it_aborts(seed);
-        told.run.check()?;
+        let checked = told.run.check();
         if told.early {
-            return Err(format!("seed {seed}: told before the record"));
+            return Err(format!(
+                "seed {seed}: told before the record, and the checks say {checked:?}"
+            ));
         }
-        Ok(told.between)
+        checked.map(|()| told.between)
     });
     let failed: Vec<&String> = shown.iter().filter_map(|one| one.as_ref().err()).collect();
     assert!(
