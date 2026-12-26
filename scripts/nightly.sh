@@ -61,7 +61,7 @@ if [ "$shard" = rest ]; then
     while IFS= read -r test; do
         set -- "$@" --skip "$test"
     done <<< "$tests"
-    "${test_command[@]}" "${workspace[@]}" -- "$@"
+    "${test_command[@]}" "${workspace[@]}" $([[ $tier == ci ]] && echo --no-fail-fast) -- "$@"
     echo "$tier: the rest green at ${ANANKE_SEEDS:-20} seeds"
     exit 0
 fi
