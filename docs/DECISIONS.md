@@ -46441,8 +46441,8 @@ built do. Of a seed's time check 13 takes 2.6 %.
 **The nightly's rows** (`scripts/nightly-shards.txt`, in CPU seconds). Three rows of this change's tests
 were weighed anew, each alone at 1,000 seeds beside the reference test. The correct sweep takes 1.37
 times as long as before the moves, 3,975.6 then and 5,448.5 with them (run 51857822409), and with check
-13 5,531.7 (run 51934711996). The write bound's sweep runs 3,000 seeds now and went from 179.3 to 551.3
-(run 51929281070). The left-out server that never stands is a new test, 395.7 (run 51932542152).
+13 5,531.8 (run 51934711996). The write bound's sweep runs 3,000 seeds now and went from 179.3 to 551.3
+(run 51929281070). The left-out server that never stands is a new test, 395.8 (run 51932542152).
 
 ### What older entries left to this change
 
@@ -46488,8 +46488,9 @@ times as long as before the moves, 3,975.6 then and 5,448.5 with them (run 51857
 - An operator that never says an end is not named on a range whose leader is still in office while two
   of its voters are in quarantine.
 - A seed moves one replica, and none of ranges 0 and 1.
-- The sweep hands no receive slot on (D-238). None was handed on in 200 seeds, and a node that never
-  hands one on passes 300 (run 51933174546). The runs that D-238 built hold that rule.
+- The sweep hands no receive slot on (D-238). None was handed on in 200 seeds. A node that hands one on at
+  once, without any patience, passes 300 (run 51933174546), and so does one that never does (run
+  51939782340). The runs that D-238 built hold that rule.
 - Nodes collect in this sweep now, and D-166 asked for a bound first on a deletion that waits behind
   installs in the queue of the `snapshot` task. It has none yet
   ([#407](https://github.com/pchrysostomou/ananke/issues/407)). None of seeds 0 to 9,999 fails for it. A later change that moves
