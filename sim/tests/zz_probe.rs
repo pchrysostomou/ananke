@@ -189,3 +189,18 @@ fn count_correct_shard() {
         shard::run(seed).records().to_vec()
     });
 }
+
+/// Further seeds without the rule: the same panic in the base.
+#[test]
+fn further_seeds_without_the_rule() {
+    let from: u64 = std::env::var("ZZ_FROM").ok().and_then(|text| text.parse().ok()).unwrap_or(1000);
+    count("node, further, IdBlockResumed and PlaceholderNeverVotes", 5000, |seed| {
+        on_the_node(
+            from + seed,
+            RangeVariants::of(&[
+                RangeVariant::IdBlockResumed,
+                RangeVariant::PlaceholderNeverVotes,
+            ]),
+        )
+    });
+}
