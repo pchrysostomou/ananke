@@ -42,6 +42,7 @@ pub mod lease;
 pub mod left_out;
 pub mod lin;
 pub mod membership;
+pub mod merge;
 pub mod r#move;
 pub mod parallel;
 #[cfg(test)]
