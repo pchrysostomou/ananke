@@ -21680,7 +21680,7 @@ mod refusers {
     /// - The range stays frozen: the put is sent three times and the get eleven times, each until its
     ///   deadline and not after it, and the operation behind it asks meta first.
     /// - A get sent first to the leader that the client had heard of, which refuses it: it goes to
-    ///   the other voters.
+    ///   the other voters before it comes back.
     /// - A get where the range has been taken in since: meta names the range that took it in.
     /// - A get that is refused, and nobody answers its lookup: it is sent nowhere else.
     /// - A put where the range has been taken in since: that server's refusal is final now, and the
@@ -21828,7 +21828,7 @@ mod refusers {
         assert_eq!(writes_keep_their_seq(&records), Ok(()));
 
         let (records, _, ran, _) = run(frozen_at_first, Some(2), vec![Scripted::op(get())]);
-        assert_eq!(ran[0].1, [2, 3, 1], "{:?}", sends(&records));
+        assert_eq!(ran[0].1, [2, 3, 1, 2], "{:?}", sends(&records));
 
         let (records, counted, _, sent) =
             run(taken_in_meanwhile, Some(2), vec![Scripted::op(get())]);
