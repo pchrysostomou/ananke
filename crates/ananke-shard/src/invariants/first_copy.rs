@@ -12,6 +12,8 @@ use bytes::Bytes;
 
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+mod tests;
 
 /// What the trace has said of the log of one replica.
 #[derive(Clone, Debug, Default)]
@@ -229,7 +231,12 @@ impl FirstCopies {
                 let Some(node) = node else { return };
                 if self.splits.get(right).is_none() {
                     let log = self.logs.entry((node, *range)).or_default();
-                    let term = if log.applied == *index { log.term } else { 0 };
+                    // The split is traced before the apply of its entry, which waits until then.
+                    let term = match log.waits.get(index) {
+                        Some(term) => *term,
+                        None if log.applied == *index => log.term,
+                        None => 0,
+                    };
                     let has = |((server, of), log): (&(u64, u64), &Log)| {
                         (of == range && log.waits.get(index) == Some(&term)).then_some(*server)
                     };
