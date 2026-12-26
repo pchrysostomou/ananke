@@ -1,12 +1,13 @@
 //! The rebalancer's task on three nodes and sixty ranges (`sim/balance.rs`; SHARD.md §7, Q29, Q31):
 //! the leaders spread out from one node, whatever happens to range 0's leader or to another node
-//! meanwhile, and then the cluster rests.
+//! meanwhile, and then the cluster rests. And on five nodes, two of them empty at first: replicas and
+//! leaders spread out to those (Q30).
 // D-256
 
 use std::time::Duration;
 
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
-use ananke_sim::balance::{Report, Shape, five, run};
+use ananke_sim::balance::{Report, Shape, five, grown, run};
 use ananke_sim::{seeds, sweep, verdict};
 
 /// How long after the rebalancers began, or after the last fault, the leaders are even. Measured on
@@ -120,4 +121,25 @@ fn a_leader_goes_to_a_node_that_was_no_bootstrap_node() {
         report.check(BOUND)
     });
     verdict(&runs).expect("leaders go to nodes that were registered later");
+}
+
+/// How long after the rebalancers began a cluster that has grown rests.
+const GROWN_BOUND: Duration = Duration::from_secs(30);
+
+/// Two empty nodes join three that hold everything: each of the five ends with 36 replicas and 12
+/// leaders, give or take one, and rests.
+#[test]
+fn replicas_and_leaders_spread_out_to_nodes_that_join() {
+    let runs = sweep(share(), |seed| {
+        let report = grown::run(seed, RangeVariants::correct(), GROWN_BOUND + REST);
+        println!(
+            "G {seed} records {} settled {:?} moves {} given up {}",
+            report.records.len(),
+            report.settled_in().map(|after| after.as_millis()),
+            report.moves().len(),
+            report.abandoned(),
+        );
+        report.check(GROWN_BOUND)
+    });
+    verdict(&runs).expect("replicas and leaders spread out and rest");
 }

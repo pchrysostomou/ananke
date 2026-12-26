@@ -17,7 +17,7 @@ use ananke_env::sim::{SimConfig, TraceRecord};
 use ananke_raft::apply::Command;
 use ananke_shard::server::RebalanceConfig;
 
-use super::{Decision, Driver, EVERY, even, leads};
+use super::{Decision, Driver, EVERY, capped, even, leads};
 use crate::r#move::checked;
 use crate::raft::server_addr;
 use crate::ranges::fixture::{Cluster, config, start};
@@ -97,6 +97,8 @@ impl Five {
     /// The first that fails, with the seed.
     pub fn check(&self, bound: Duration) -> Result<(), String> {
         checked(self.seed, &self.records)?;
+        // This rebalancer may move nothing.
+        capped(&self.records, 0).map_err(|said| format!("seed {}: {said}", self.seed))?;
         let (led, (count, last)) = (self.leads(), self.decided());
         let there = (NODES + 1..=ALL).all(|node| led.get(&node).is_some_and(|led| *led > 0));
         if even(&led) && there && last < bound {

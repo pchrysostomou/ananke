@@ -17,14 +17,18 @@ use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::RebalanceConfig;
 use ananke_shard::variant::NodeVariants;
 
+use super::changes::Changes;
 use super::five::ALL;
-use super::{Decision, Driver, EVERY, lead, user_ranges};
+use super::{Decision, Driver, EVERY, capped, even, lead, rests, user_ranges};
 use crate::r#move::checked;
 use crate::ranges::fixture::{Cluster, start};
 use crate::ranges::{SNAPSHOT_THRESHOLD, server_config_of};
 
 /// How long after the nodes' start the rebalancers begin. Nodes 4 and 5 are registered by then.
 pub const WAIT: Duration = Duration::from_secs(3);
+
+/// How many moves may be under way at once: what the rebalancers here are given (Q30).
+pub const AT_ONCE: usize = 4;
 
 /// A move of a replica, as the rebalancer that asked for it traced it (`RebalanceMove`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,13 +198,36 @@ impl Grown {
         ]
     }
 
-    /// Every check of the range layer and of Raft.
+    /// The moves that a rebalancer gave up, because they were not done within its patience.
+    #[must_use]
+    pub fn abandoned(&self) -> usize {
+        let gave_up = |moved: &Moved| matches!(moved.ended, Some((_, RebalancePhase::Abandoned)));
+        self.moves().iter().filter(|moved| gave_up(moved)).count()
+    }
+
+    /// Every check of the range layer and of Raft; the cap on moves; rest, `bound` after the last
+    /// thing that was done to the cluster, with leaders and replicas spread evenly; and an end for
+    /// each move and each change of voters.
     ///
     /// # Errors
     ///
     /// The first that fails, with the seed.
-    pub fn check(&self) -> Result<(), String> {
-        checked(self.seed, &self.records).map(|_| ())
+    pub fn check(&self, bound: Duration) -> Result<(), String> {
+        checked(self.seed, &self.records)?;
+        let said = |what: String| format!("seed {}: {what}", self.seed);
+        capped(&self.records, AT_ONCE).map_err(said)?;
+        if let Some(open) = self.moves().iter().find(|moved| moved.ended.is_none()) {
+            return Err(said(format!("a move has no end: {open:?}")));
+        }
+        Changes::of(&self.records).verdict().map_err(said)?;
+        rests(&self.records, ALL, [self.began, self.calm], bound).map_err(said)?;
+        let held = self.replicas();
+        let apart = || {
+            said(format!(
+                "a node rests with two replicas more than another: {held:?}"
+            ))
+        };
+        even(&held).then_some(()).ok_or_else(apart)
     }
 }
 
