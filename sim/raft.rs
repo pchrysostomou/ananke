@@ -15117,11 +15117,13 @@ mod tests {
     /// check, 400 ms. Here it begins at 300 ms. Such a hold is too long to excuse its replica
     /// either, which heard a leader last at 0 ms, so the silence of the core is a gap beside it.
     /// An end takes the hold's own gap away, at the deletion or at the release, and leaves the
-    /// silence. The end of another replica's hold does not end it. An append of the leader starts
-    /// the clock of the silence again, and does not put the hold's gap off, since a held core
-    /// takes none. That the replica is a learner excuses it from the silence and not from the
-    /// hold. A crash cuts the hold and does not end it: one of 400 ms by then is no gap, and a
-    /// longer one is, whatever becomes of the next hold. A crash of another node does neither.
+    /// silence. The end of another replica's hold does not end it. A deletion of another range that
+    /// the same node made first puts this one's turn off, and the 400 ms begin there (D-NNN). An
+    /// append of the leader starts the clock of the silence again, and does not put the hold's gap
+    /// off, since a held core takes none. That the replica is a learner excuses it from the silence
+    /// and not from the hold. A crash cuts the hold and does not end it: one of 400 ms by then is
+    /// no gap, and a longer one is, whatever becomes of the next hold. A crash of another node does
+    /// neither.
     // D-166
     #[test]
     fn a_collections_hold_that_nothing_ends_is_a_gap_past_the_bound() {
@@ -15178,7 +15180,6 @@ mod tests {
             assert_eq!(times(ended), [silent(710)]);
         }
         for (node, end) in [
-            (1, range_removed(OTHER_RANGE)),
             (2, range_removed(SINGLE_GROUP)),
             (1, let_go(1, OTHER_RANGE)),
             (2, let_go(2, SINGLE_GROUP)),
@@ -15186,6 +15187,14 @@ mod tests {
             let another = vec![hold(300), on(500, node, end), quiet(710)];
             assert_eq!(times(another), [silent(500), endless]);
         }
+        // D-NNN: the node's own deletion of another range stood before this one, so the turn came
+        // at 500 ms, and the hold is a gap 400 ms after that.
+        let behind = |by: u64| {
+            let other = on(500, 1, range_removed(OTHER_RANGE));
+            vec![hold(300), other, quiet(900), quiet(by)]
+        };
+        assert_eq!(times(behind(900)), [silent(500)]);
+        assert_eq!(times(behind(901)), [silent(500), (ms(300), ms(901), true)]);
 
         let [sent, delivered] = append_at(ms(395));
         assert_eq!(
