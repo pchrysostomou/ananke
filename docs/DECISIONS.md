@@ -43021,13 +43021,15 @@ shown below its index, and that change can be read from the two.
    order and accuses nobody. So a merge, an unfreeze and an abort that only a descriptor shows count here too. An R
    that is live above its freeze has been unfrozen, whatever attempt the `Unfreeze` named. The merge excludes an
    unfreeze of the freeze that it names, and one of any freeze for its attempt: a statement of L does not say `f`.
-5. **A change of voters is judged by every descriptor shown at or below its `applied`,** a start's included. One case
-   is let through: the accepting node has already shown its replica live at a later index. A node traces an apply
-   and puts the new descriptor in its table before its Raft core learns the index. In between, a node that asks its
-   table takes a change for a range that is live again, and the record still has the index below.
+5. **A change of voters is judged by every descriptor shown at or below its `applied`,** a start's included. Where
+   the accepting node has already shown its own replica at a later index, that index counts. A node traces an apply
+   and puts the new descriptor in its table before its Raft core learns the index. In between it goes by its table,
+   and the record still has the index below.
 6. **The bound on a freeze is the caller's.** Each freeze is counted alone, from its first record or the last heal, to
    the first record of its end, or to the end of the run. A start's statement can be either record. A replica that
-   comes to `Subsume` after the end opens nothing. M5 measures the bound (Q39).
+   comes to `Subsume` after the end opens nothing. M5 measures the bound (Q39). The last heal and the run's end are
+   one value with two named fields, and the heal may not lie after the end: the wrong way round every freeze would
+   pass. A run without a freeze passes too, so the caller counts the freezes.
 
 *Not chosen:* to take any descriptor of L above `h` that is not merging, as the handover of M1 proposed. L after the
 merge is one, so an unfreeze beside a merged L would pass. Nor to wait with the verdict for a later record of the
@@ -43037,10 +43039,12 @@ abort: the run can end before one comes.
 
 - *An unfreeze proposed too early that applies after the abort.* No record says when it was proposed. This is as before.
 - *A node that lost L's merging state and states L as live, with no abort.* It looks like a cut abort. If the merge
-  then takes effect, the two exclude each other. If not, check 7 has two descriptors for one index.
+  then takes effect, the two exclude each other. If not, only check 7 sees it, and today check 7 fails a correct cut
+  abort the same way. When M3b lets such a statement wait, the wait has to end: well, at an abort of the attempt that
+  an apply traces; as a violation, where a replica shows L still merging in the attempt above the statement's index,
+  or where the run ends.
 - *An abort whose batch lacks the abort record.* The trace does not show that record. R stays frozen, and the bound
   sees it, or the coordinator unfreezes it all the same, which harms nothing.
-- *A change accepted in the moment after `h` or `f` has applied, before the core knows.* The record has the index below.
 - *A replica of R that a merge left behind on one node.* The freeze has ended by the first apply of the merge. §6 has
   that node replace or collect it, and nothing here asks whether it did.
 
@@ -43050,29 +43054,44 @@ The answer about an abort (`MergeStatus`) may leave a node only after the abort'
 reads the abort record from the engine can run between the batch and the trace. If the node crashes right then, the
 answer is on its way, and R can be unfrozen before the next start states L. M5 brings that order.
 
+A node that is handed a change of voters asks its table and steps its core in one go, as it does for a split today. If
+an apply could come in between, the node would show the range merging or frozen and take the change after that. M4
+keeps that.
+
 ### What holds it
 
 | Rule | Test, in `invariants::merge::tests` |
 |---|---|
 | 3, and check 12's first clause | `an_unfreeze_needs_an_abort_of_its_attempt_before_it` |
 | 1, 2 | `an_abort_that_a_crash_left_unrecorded_is_read_from_the_next_start` |
+| 2, where two nodes start at once | `a_start_goes_on_while_another_node_closes_its_own` |
 | 4 | `a_freeze_does_not_end_by_a_merge_and_by_an_unfreeze`, `an_attempt_does_not_end_by_a_merge_and_by_an_abort`, `an_unfreeze_is_judged_by_the_freeze_that_it_ended` |
-| each clause has a verdict of its own (D-191) | `each_clause_keeps_its_own_first_violation` |
-| 5 | `no_change_is_accepted_where_a_range_merges_or_is_frozen` |
-| 6 | `a_freeze_lasts_no_longer_than_the_bound_it_is_given` |
+| 3 and 4, where two ranges have the same index | `a_merge_that_names_an_index_does_not_exclude_another_range_s_unfreeze_there`, `an_unfreeze_at_an_index_does_not_exclude_another_range_s_merge_that_names_it`, `a_merge_ends_no_freeze_of_another_range_s_attempt_at_its_index` |
+| each clause has a verdict of its own (D-191), and the first one is the fold's | `each_clause_keeps_its_own_first_violation`, `the_verdict_is_the_violation_that_the_records_show_first` |
+| 5 | `no_change_is_accepted_where_a_range_merges_or_is_frozen`, `a_node_ahead_of_its_core_is_judged_by_what_it_has_shown` |
+| 6 | `a_freeze_lasts_no_longer_than_the_bound_it_is_given`, `a_replica_that_ends_a_freeze_later_does_not_lengthen_it`, `a_late_unfreeze_does_not_end_the_next_freeze_of_its_range` |
+| 6, a run whose end lies before its last heal | `the_bound_is_not_asked_of_a_run_that_ends_before_its_last_heal`, `a_freeze_is_not_timed_in_a_run_that_ends_before_its_last_heal` |
 | the orders that the two reviews of D-208 found | `the_orders_of_the_two_reviews_are_judged` |
 
 Every list in them is fed record by record, and after each record the fold has to say what the fold over the whole list
 up to there says (D-046). Each rule has a break of its own under which its test fails (D-203). The pull request has the
 runs.
 
+A generator of random histories, which is not in the tree, tried the folds as well. It has four ranges on three nodes,
+with crashes that cut records, installs, late copies, second attempts, splits, and ranges that are merged away. On
+30,000 correct histories no clause failed, and each freeze ended where the generator had it end (run
+[51926629543](https://github.com/pchrysostomou/ananke/actions/runs/51926629543)).
+
 ### What is not covered
 
 - **No run of the system has been judged.** The first are M4's and M5's. If one breaks a rule here on the correct
   system, the order of its records decides whether the rule or the code is wrong.
 - **The checker does not ask these folds yet.** M3b or M4 joins them, with their places in the order of the folds.
-- **Check 7** still refuses a start's statement that a crash left without its record, since a merge's states keep the
-  generation. M3b puts that right.
+- **A start's statement that the trace refutes later.** Node 1 states L live at 12, and then node 2 shows L at 14,
+  still merging in the same attempt. No correct replica shows that, and these folds let it pass. It is for M3b's check 7.
+- **Checks 7 and 9** fail a correct run in which a crash cut the record of a begin, a freeze, an abort or an unfreeze.
+  D-224 lets a deed wait only where its replica has stated a later generation, and these four keep it. M3b puts both
+  right, and looks at checks 10, 18 and 19 for the same.
 
 ### SHARD.md
 
@@ -43082,7 +43101,7 @@ runs.
   statement of a start now, the two keys, and what counts where a record was cut. It folds `RangeDescriptor` too.
 - **§8, check 22.** It was "A `RaftChangeAccepted` whose range's descriptor at its `applied` is `Merging` or
   `Subsumed`, or whose leader has traced no `RaftApply` of an entry of its own term, is a violation", folded "with
-  check 7's map". It reads every descriptor shown, and has the exception of rule 5.
+  check 7's map". It reads every descriptor shown, and goes by the later of the two indexes of rule 5.
 - **§8, the checks about time.** It was "a subsumed range is merged or unfrozen within a bound". It says from when the
   bound is counted, and that each freeze is asked by itself.
 

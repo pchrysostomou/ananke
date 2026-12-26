@@ -1681,9 +1681,9 @@ when its consequence lands.
 22. **Changes are accepted only on a live range, by a leader that has applied its term's
     first entry** (a rule fold, §6). Fold `RaftChangeAccepted` with every descriptor that
     the trace has shown, those that a start states included, `RaftLeader`, and each
-    leader's `RaftApply`s. Two things are violations: a `RaftChangeAccepted` whose range's
-    descriptor at its `applied` is `Merging` or `Subsumed`, where the accepting node has
-    not shown its own replica live at a later index (D-NNN), and one whose leader has
+    leader's `RaftApply`s. Two things are violations: a `RaftChangeAccepted` where the
+    range is `Merging` or `Subsumed` at the later of its `applied` and the last index at
+    which the accepting node has shown its own replica (D-NNN), and one whose leader has
     traced no `RaftApply` of an entry of its own term. Cheap, exact.
 23. **A range comes back to a node no older than it left** (a rule fold, D-211). Fold
     `RangeCollectionAnswered`, `RangeRemoved`, `RangesRestated`, `RangeCreated`,

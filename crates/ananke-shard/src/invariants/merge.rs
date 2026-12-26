@@ -57,14 +57,38 @@ pub struct Frozen {
 }
 
 impl Frozen {
-    /// How long the range stayed frozen after `healed`, the run's last heal: to the end of the
-    /// freeze, or to `until`, the end of the run, for one that is still open.
+    /// How long the range stayed frozen after the run's last heal: to the end of the freeze, or
+    /// to the end of the run for one that is still open.
+    ///
+    /// # Panics
+    ///
+    /// If the last heal is after the run's end.
     #[must_use]
-    pub fn lasted(&self, healed: Instant, until: Instant) -> Duration {
+    pub fn lasted(&self, run: AfterHeal) -> Duration {
+        run.assert_in_order();
         self.ended
-            .unwrap_or(until)
-            .checked_duration_since(self.since.max(healed))
+            .unwrap_or(run.until)
+            .checked_duration_since(self.since.max(run.healed))
             .unwrap_or_default()
+    }
+}
+
+/// The part of a run in which a freeze is timed. The two instants have names here, since every
+/// freeze would last no time at all if a caller took one for the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AfterHeal {
+    /// The run's last heal.
+    pub healed: Instant,
+    /// The run's end.
+    pub until: Instant,
+}
+
+impl AfterHeal {
+    fn assert_in_order(self) {
+        assert!(
+            self.healed <= self.until,
+            "the last heal is after the run's end: {self:?}"
+        );
     }
 }
 
@@ -295,23 +319,24 @@ impl Merges {
         }
     }
 
-    /// Check 22's clause. The core learns of an apply after the node has traced it, so a node
-    /// can take a change for a range that it has shown live while its core still names the index
-    /// below. Such a change is not one on a merging range.
+    /// Check 22's clause. A node traces an apply and puts the new descriptor in its table before
+    /// its core learns the index, and it takes or refuses a change by its table. So the later of
+    /// two indexes counts: the core's `applied`, and the last one at which the node has shown its
+    /// own replica.
     fn accept(&mut self, node: Option<u64>, range: u64, applied: u64) {
-        let held_up = |index: u64| {
-            self.shown
-                .get(&range)
-                .and_then(|shown| shown.range(..=index).next_back())
-                .map(|(_, held)| &held.state)
-                .filter(|state| **state != RangeState::Live)
-        };
         let own = node.and_then(|node| self.own.get(&(node, range)));
         let ahead = own.map_or(applied, |own| applied.max(*own));
-        if let (Some(state), Some(_)) = (held_up(applied), held_up(ahead)) {
+        let held_up = self
+            .shown
+            .get(&range)
+            .and_then(|shown| shown.range(..=ahead).next_back())
+            .map(|(_, held)| &held.state)
+            .filter(|state| **state != RangeState::Live);
+        if let Some(state) = held_up {
             let what = format!(
                 "membership change on a merging or frozen range: node {node:?} accepted a change \
-                 of range {range} at applied index {applied}, where the range is {state:?}"
+                 of range {range} at applied index {applied}, where the range is {state:?} at \
+                 index {ahead}"
             );
             self.change.get_or_insert(what);
         }
@@ -324,25 +349,32 @@ impl Merges {
     }
 
     /// Whether every freeze that `asked` takes ended within `bound`, counted from the later of the
-    /// freeze and `healed`, the run's last heal. `until` is the end of the run. A freeze that is
-    /// open there breaks the bound only if the bound has passed. The caller measures the bound
-    /// (Q39), and leaves out a range that has no majority of replicas able to vote.
+    /// freeze and the run's last heal. A freeze that is open at the run's end breaks the bound only
+    /// if the bound has passed. The caller measures the bound (Q39), and leaves out a range that
+    /// has no majority of replicas able to vote.
+    ///
+    /// A run without a freeze passes, and so does one of whose freezes `asked` takes none. So the
+    /// caller counts [`Merges::freezes`] as well.
     ///
     /// # Errors
     ///
     /// The first freeze, by range and index, that lasted longer.
+    ///
+    /// # Panics
+    ///
+    /// If the last heal is after the run's end, also in a run without a freeze.
     pub fn bound_verdict(
         &self,
         bound: Duration,
-        healed: Instant,
-        until: Instant,
+        run: AfterHeal,
         asked: impl Fn(&Frozen) -> bool,
     ) -> Result<(), String> {
-        let over = |frozen: &&Frozen| asked(frozen) && frozen.lasted(healed, until) > bound;
+        run.assert_in_order();
+        let over = |frozen: &&Frozen| asked(frozen) && frozen.lasted(run) > bound;
         self.freezes().find(over).map_or(Ok(()), |frozen| {
             Err(format!(
                 "a frozen range is merged or unfrozen within {bound:?}: {frozen:?} lasted {:?}",
-                frozen.lasted(healed, until)
+                frozen.lasted(run)
             ))
         })
     }
@@ -416,6 +448,9 @@ mod tests {
     const K: u64 = 2;
     const L: u64 = 4;
     const R: u64 = 7;
+    /// Two ranges far from these.
+    const P: u64 = 8;
+    const Q: u64 = 9;
 
     type Step = Vec<TraceRecord>;
 
@@ -562,6 +597,20 @@ mod tests {
         ]
     }
 
+    /// `range` takes `right` in by its attempt at `begun`, on a freeze at `index`.
+    fn takes_in(node: u64, range: u64, right: u64, begun: u64, index: u64) -> Step {
+        let frozen = TraceEvent::RangeSubsumed {
+            range: right,
+            into: range,
+            begun,
+            index,
+            generation: 5,
+            voters: vec![1, 2, 3],
+        };
+        let merged = merge_of(node, range, right, begun, index, begun + 3);
+        vec![record(node, frozen), merged]
+    }
+
     /// A crash of `node`, and its next start, which states `held` of `range`.
     fn restarts(node: u64, range: u64, index: u64, held: Held) -> Step {
         let closed = TraceEvent::RangesRestated {
@@ -601,19 +650,27 @@ mod tests {
             .collect()
     }
 
+    fn run(healed: u64, until: u64) -> AfterHeal {
+        AfterHeal {
+            healed: at(healed),
+            until: at(until),
+        }
+    }
+
     fn within(merges: &Merges, bound: u64, healed: u64, until: u64) -> bool {
         merges
-            .bound_verdict(ms(bound), at(healed), at(until), |_| true)
+            .bound_verdict(ms(bound), run(healed, until), |_| true)
             .is_ok()
     }
 
     /// Everything that a fold says, for a run that ends at `until`.
     fn said(merges: &Merges, until: Instant) -> impl PartialEq + std::fmt::Debug + use<> {
+        let healed = at(0);
         (
             merges.verdict(),
             [AbortBeforeUnfreeze, MergeOrUnfreeze, MergeOrAbort].map(|of| merges.verdict_of(of)),
             merges.change_verdict(),
-            merges.bound_verdict(ms(1), at(0), until, |_| true),
+            merges.bound_verdict(ms(1), AfterHeal { healed, until }, |_| true),
             merges.freezes().copied().collect::<Vec<_>>(),
         )
     }
@@ -807,6 +864,20 @@ mod tests {
     }
 
     #[test]
+    fn the_verdict_is_the_violation_that_the_records_show_first() {
+        let steps = [
+            begins(1, 10),
+            freezes(2, 10, 20),
+            merges_in(1, 10, 20, 13),
+            vec![abort_of(2, L, R, 10, 12)],
+            unfreezes(2, 10, 20, 22),
+        ];
+        let fold = fold(steps);
+        assert_eq!(broken(&fold), [MergeOrUnfreeze, MergeOrAbort]);
+        assert_eq!(fold.verdict(), fold.verdict_of(MergeOrAbort));
+    }
+
+    #[test]
     fn no_change_is_accepted_where_a_range_merges_or_is_frozen() {
         let accepted = |steps: Vec<Step>| fold(steps).change_verdict().is_ok();
         // Node 2 has not come to the attempt, or to the freeze.
@@ -822,6 +893,26 @@ mod tests {
         assert!(over(accepts(2, L, 12)));
         assert!(over(accepts(1, L, 11)));
         assert!(!over(accepts(2, L, 11)));
+    }
+
+    #[test]
+    fn a_node_ahead_of_its_core_is_judged_by_what_it_has_shown() {
+        let accepted = |steps: Vec<Step>| fold(steps).change_verdict().is_ok();
+        // It has shown its own replica merging or frozen, and its core is one entry behind.
+        assert!(!accepted(vec![begins(1, 10), accepts(1, L, 9)]));
+        assert!(!accepted(vec![freezes(2, 10, 20), accepts(2, R, 19)]));
+        // It has shown it live again, after the merge and after the unfreeze.
+        let merged = merges_in(1, 10, 20, 13);
+        assert!(accepted(vec![begins(1, 10), merged, accepts(1, L, 12)]));
+        let unfrozen = unfreezes(2, 10, 20, 22);
+        assert!(accepted(vec![
+            freezes(2, 10, 20),
+            unfrozen,
+            accepts(2, R, 21)
+        ]));
+        // Its core has passed what it showed last, and another node has shown the attempt.
+        let before = vec![shows(2, L, 5, left(RangeState::Live))];
+        assert!(!accepted(vec![before, begins(1, 10), accepts(2, L, 10)]));
     }
 
     #[test]
@@ -852,7 +943,7 @@ mod tests {
         for open in [frozen_and(vec![]), fold([begins(1, 10), stated])] {
             assert!(within(&open, 3, 0, 4));
             assert!(!within(&open, 2, 0, 4));
-            let nobody = open.bound_verdict(ms(2), at(0), at(4), |_| false);
+            let nobody = open.bound_verdict(ms(2), run(0, 4), |_| false);
             assert_eq!(nobody, Ok(()));
         }
         // A second freeze for one attempt has a time of its own, from step 4.
@@ -864,8 +955,98 @@ mod tests {
         let again = frozen_and(again);
         assert!(within(&again, 6, 0, 10));
         assert!(!within(&again, 5, 0, 10));
-        let lasted = again.freezes().map(|freeze| freeze.lasted(at(0), at(10)));
+        let lasted = again.freezes().map(|freeze| freeze.lasted(run(0, 10)));
         assert_eq!(lasted.collect::<Vec<_>>(), [ms(2), ms(6)]);
+        // A run without a freeze passes any bound, so its caller counts them.
+        let none = fold([begins(1, 10)]);
+        assert!(within(&none, 0, 0, 100));
+        assert_eq!(none.freezes().count(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "the last heal is after the run's end")]
+    fn the_bound_is_not_asked_of_a_run_that_ends_before_its_last_heal() {
+        // Also where there is no freeze to time.
+        within(&fold([begins(1, 10)]), 5, 1000, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "the last heal is after the run's end")]
+    fn a_freeze_is_not_timed_in_a_run_that_ends_before_its_last_heal() {
+        let open = fold([begins(1, 10), freezes(2, 10, 20)]);
+        for freeze in open.freezes() {
+            assert_eq!(freeze.lasted(run(1000, 2)), ms(0));
+        }
+    }
+
+    #[test]
+    fn a_replica_that_ends_a_freeze_later_does_not_lengthen_it() {
+        let first = [begins(1, 10), freezes(2, 10, 20)];
+        let unfrozen = [
+            aborts(1, 10, 12),
+            unfreezes(2, 10, 20, 22),
+            unfreezes(3, 10, 20, 22),
+        ];
+        let merged = [
+            Vec::new(),
+            merges_in(1, 10, 20, 13),
+            merges_in(3, 10, 20, 13),
+        ];
+        // From step 1 to step 3. The other replica comes to the end at step 4.
+        for ends in [unfrozen, merged] {
+            let freeze = fold(first.iter().cloned().chain(ends));
+            assert_eq!(broken(&freeze), []);
+            assert!(within(&freeze, 2, 0, 100));
+        }
+    }
+
+    #[test]
+    fn a_late_unfreeze_does_not_end_the_next_freeze_of_its_range() {
+        // Replica 3 comes to the first freeze and its end while the second freeze stands.
+        let mut steps = given_up_and_tried_again();
+        steps.truncate(6);
+        steps.extend([freezes(3, 10, 20), unfreezes(3, 10, 20, 22)]);
+        let fold = fold(steps);
+        assert_eq!(broken(&fold), []);
+        assert!(!within(&fold, 5, 0, 100));
+    }
+
+    #[test]
+    fn a_merge_ends_no_freeze_of_another_range_s_attempt_at_its_index() {
+        let steps = [begins(1, 10), freezes(2, 10, 20), takes_in(1, P, Q, 10, 15)];
+        let fold = fold(steps);
+        assert_eq!(broken(&fold), []);
+        assert!(!within(&fold, 5, 0, 100));
+    }
+
+    #[test]
+    fn a_merge_that_names_an_index_does_not_exclude_another_range_s_unfreeze_there() {
+        // L gives R up. K takes L in by a freeze at 20 of L's log, and then R is unfrozen from
+        // its own freeze at 20.
+        let given_up = [begins(1, 10), freezes(2, 10, 20), aborts(1, 10, 12)];
+        let ends = [takes_in(1, K, L, 50, 20), unfreezes(2, 10, 20, 22)];
+        assert_eq!(broken(&fold(given_up.into_iter().chain(ends))), []);
+    }
+
+    #[test]
+    fn an_unfreeze_at_an_index_does_not_exclude_another_range_s_merge_that_names_it() {
+        let given_up = [begins(1, 10), freezes(2, 10, 20), aborts(1, 10, 12)];
+        let ends = [unfreezes(2, 10, 20, 22), takes_in(1, K, L, 50, 20)];
+        assert_eq!(broken(&fold(given_up.into_iter().chain(ends))), []);
+    }
+
+    #[test]
+    fn a_start_goes_on_while_another_node_closes_its_own() {
+        let steps = [
+            begins(1, 10),
+            freezes(2, 10, 20),
+            vec![record(1, TraceEvent::NodeCrashed { node: id(1) })],
+            restarts(3, L, 11, left(merging(10))),
+            // The rest of node 1's start. It states the abort that its crash cut.
+            restarts(1, L, 12, left(RangeState::Live)).split_off(1),
+            unfreezes(2, 10, 20, 22),
+        ];
+        assert_eq!(broken(&fold(steps)), []);
     }
 
     /// The orders of events that the two reviews of the merge's design worked out by hand, each
