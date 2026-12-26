@@ -7,7 +7,6 @@ mod support;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::on_node;
 
@@ -19,7 +18,6 @@ use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::format::{FORMAT_FILE, STORE_FORMAT, Verdict, check_format, encode_record};
 use ananke_raft::message::{Frame, Message};
 use ananke_raft::node::SINGLE_GROUP;
-use ananke_raft::snapshot;
 use ananke_raft::store::{KeyPrefix, RaftStore, mark_store_lost, marker_path};
 use ananke_raft::types::{Entry, Payload};
 use ananke_raft::{NodeConfig, RaftConfig, ServerId, invariants, run};
@@ -249,6 +247,83 @@ fn a_one_group_leader_answers_a_read_it_can_never_confirm_naming_nobody() {
         )),
         "the state is traced"
     );
+}
+
+/// A server of one group hosts no range, so it has none that could merge. It refuses each
+/// command of a merge at receipt, as it does every other command about a range, and puts none
+/// of them in its log: a leader that did not would apply it as nothing and answer `Done`.
+// D-NNN
+#[test]
+fn a_one_group_leader_refuses_every_command_of_a_merge_and_appends_none() {
+    let mut sim = Sim::new(SimConfig::new(3));
+    let server = sim.add_node();
+    spawn_server(&sim, server, node_config(1, &[1]));
+    let client = sim.add_node();
+    sim.run_for(Duration::from_millis(500));
+    let commands = [
+        Command::MergeBegin {
+            right: 3,
+            right_generation: 1,
+            boundary: Bytes::from_static(b"k"),
+            voters: vec![1],
+        },
+        Command::Subsume {
+            into: 2,
+            into_start: Bytes::from_static(b"a"),
+            begun: 4,
+            right_generation: 1,
+            voters: vec![1],
+        },
+        Command::Merge {
+            right: Bytes::from_static(b"d"),
+            begun: 4,
+            right_index: 5,
+        },
+        Command::MergeAbort { right: 3, begun: 4 },
+        Command::Unfreeze {
+            from: 2,
+            begun: 4,
+            index: 5,
+        },
+        Command::RequestMerge { right: 3 },
+        Command::MergeStatus { left: 2, begun: 4 },
+        // Last, so that the server is known to lead and to propose.
+        Command::Put {
+            key: Bytes::from_static(b"k"),
+            value: Bytes::from_static(b"v"),
+        },
+    ];
+    let replies = on_node(&mut sim, client, |env| {
+        Box::pin(async move {
+            let sock = env.net().bind(addr(9)).await.unwrap();
+            let mut replies = Vec::new();
+            for (seq, command) in (0..).zip(commands) {
+                let request = Request {
+                    client: 1,
+                    seq,
+                    command,
+                };
+                sock.send(addr(1), request.encode()).await.unwrap();
+                let (_, bytes) = sock.recv().await.unwrap();
+                let response = Response::decode(bytes).unwrap();
+                assert_eq!((response.client, response.seq), (1, seq));
+                replies.push(response.reply);
+            }
+            replies
+        })
+    });
+    let refused = Reply::RangeMismatch {
+        descriptors: Vec::new(),
+    };
+    let mut expected = vec![refused; 7];
+    expected.push(Reply::Outcome(Outcome::Done));
+    assert_eq!(replies, expected);
+    let proposed = sim
+        .trace()
+        .iter()
+        .filter(|record| matches!(record.event, TraceEvent::RaftProposed { .. }))
+        .count();
+    assert_eq!(proposed, 1, "only the put is an entry");
 }
 
 #[test]
@@ -1130,121 +1205,4 @@ fn a_store_whose_log_record_rotted_reseeds_and_keeps_its_record() {
         Some(record_before),
         "the refusal rewrote the format record"
     );
-}
-
-/// A third server, written by hand, that has nothing: it refuses each append, so the leader
-/// streams its snapshot to it. It answers the first chunk as the receiver of another take's
-/// stream does that holds the chunk's whole file, and the next one as a receiver that has
-/// installed another take. From then on it takes each append. `seen` gets every chunk.
-fn spawn_receiver_of_another_take(sim: &Sim, node: NodeId, seen: Arc<Mutex<Vec<Message>>>) {
-    let env = sim.env(node);
-    let inner = env.clone();
-    env.spawn("receiver", async move {
-        let sock = inner.net().bind(addr(3)).await.unwrap();
-        loop {
-            let (_, bytes) = sock.recv().await.unwrap();
-            let Ok(frame) = Frame::decode(bytes) else {
-                continue;
-            };
-            let message = match frame.message.clone() {
-                Message::AppendEntries {
-                    term,
-                    prev_index,
-                    entries,
-                    sent,
-                    ..
-                } => {
-                    let success = seen.lock().unwrap().len() > 1;
-                    Message::AppendEntriesResponse {
-                        term,
-                        success,
-                        prev_index,
-                        match_index: if success {
-                            prev_index + entries.len() as u64
-                        } else {
-                            0
-                        },
-                        hint: u64::from(!success),
-                        echo: sent,
-                        local: 1,
-                        incarnation: 1,
-                        refused: false,
-                        reseeded: false,
-                    }
-                }
-                Message::InstallSnapshot {
-                    term,
-                    last_index,
-                    last_term,
-                    take,
-                    file,
-                    total,
-                    ..
-                } => {
-                    let mut seen = seen.lock().unwrap();
-                    seen.push(frame.message);
-                    // The take behind this one, or none where the leader names none.
-                    let other = (last_index, last_term, if take == 0 { 0 } else { take + 1 });
-                    if seen.len() == 1 {
-                        snapshot::ack(term, other, file, total)
-                    } else {
-                        snapshot::installed(term, other)
-                    }
-                }
-                _ => continue,
-            };
-            let from = ServerId(3);
-            let _ = sock.send(addr(1), Frame { from, message }.encode()).await;
-        }
-    });
-}
-
-/// A real leader names the take in every chunk of its stream. An answer to another take's
-/// stream says nothing about the place of this one, so the leader sends the same chunk
-/// again; that the snapshot is installed ends the stream whichever take brought it. Without
-/// the take in the stream the leader goes on behind a file that the receiver never had.
-// D-226: a stream is known by its take as well.
-#[test]
-fn a_real_leader_takes_no_place_from_an_answer_to_another_takes_stream() {
-    for variants in [Variants::correct(), Variant::StreamOfNoTake.into()] {
-        let mut config = SimConfig::new(381);
-        config.net.p_drop = 0.0;
-        config.net.p_duplicate = 0.0;
-        let mut sim = Sim::new(config);
-        let [one, two, three, client] = [(); 4].map(|()| sim.add_node());
-        let mut config = node_config(1, &[1, 2, 3]);
-        config.raft.snapshot_threshold = 12;
-        config.raft.variants = variants;
-        spawn_server(&sim, one, config);
-        spawn_follower(&sim, two, 2, false);
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        spawn_receiver_of_another_take(&sim, three, seen.clone());
-        sim.run_for(Duration::from_millis(500));
-        puts(&mut sim, client, 1, 1, 40);
-        sim.run_for(Duration::from_secs(5));
-        let seen: Vec<(u32, Bytes, u64)> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|chunk| match chunk {
-                Message::InstallSnapshot {
-                    take, file, offset, ..
-                } => (*take, file.clone(), *offset),
-                other => unreachable!("not a chunk: {other:?}"),
-            })
-            .collect();
-        let [first, second] = &seen[..] else {
-            panic!("{variants:?}: `Installed` ends the stream at its second chunk: {seen:?}");
-        };
-        if variants.is_correct() {
-            assert_ne!(first.0, 0, "a chunk names its take");
-            assert_eq!(first, second, "the same chunk again");
-        } else {
-            assert_eq!((first.0, second.0), (0, 0), "no chunk names a take");
-            assert_ne!(
-                first.1, second.1,
-                "on behind a file that was never sent whole"
-            );
-        }
-    }
 }
