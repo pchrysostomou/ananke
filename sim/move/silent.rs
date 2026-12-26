@@ -14,6 +14,10 @@
 //! - [`feed_slowly`]: node 4 takes X's snapshot in chunks of [`SLOW_CHUNK`] bytes. That lasts longer
 //!   than the leader waits for a server that is silent, and node 4 is admitted all the same. While
 //!   the snapshot's table goes over, only node 4's answers to the chunks reach the leader.
+//! - [`leave_only_meta`]: X is on nodes 1, 2 and 4 by now, node 3 leads meta, and X is to move from
+//!   node 4 to node 5. Once the leader has taken the change the operator reaches node 3 alone, so
+//!   meta and no voter of X. The move completes meanwhile. Or node 5 is cut off too, and X's
+//!   descriptor stays as it was until node 5 is back. Neither says that the move came to nothing.
 //!
 //! [`Silent::check`] is every check of the whole run, as for shape (a), the bound on a move among
 //! them.
@@ -27,21 +31,24 @@ use std::time::Duration;
 use ananke_env::sim::TraceRecord;
 use ananke_env::{Clock, Environment, RebalancePhase, TraceEvent};
 use ananke_raft::ServerId;
-use ananke_raft::apply::Command;
+use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::invariants::IncomingJudged;
 use ananke_raft::message::Message;
+use ananke_shard::client::RangedResponse;
 use ananke_shard::descriptor::RangeDescriptor;
 use ananke_shard::movement::{MoveDriver, MoveStart, PATIENCE};
 use ananke_shard::range_variant::RangeVariants;
 use bytes::Bytes;
 
-use super::{INCOMING, LOOK, OUTGOING, checked, compact_first_range, id, ready_cluster_to};
+use super::{
+    INCOMING, LOOK, OUTGOING, checked, compact_first_range, described, id, ready_cluster_to,
+};
 use crate::collection::{least_silence, silence};
 use crate::raft::{admin_addr, leader_of_range, messages_of, server_addr};
 use crate::ranges::fixture::{Cluster, start};
-use crate::ranges::{FIRST_RANGE, NODES};
+use crate::ranges::{FIRST_RANGE, META_RANGE, NODES, ROOT_RANGE};
 
 /// The other node that holds nothing.
 pub const OTHER: u64 = 5;
@@ -68,6 +75,8 @@ pub struct Silent {
     pub leader: u64,
     /// How the operator said that each of its moves ended, in order. `None` where it said no end.
     pub moves: Vec<Option<RebalancePhase>>,
+    /// X's descriptor from which the operator began its last move.
+    pub initial: RangeDescriptor,
     /// What X's leader answered to the split, where the run asks for one.
     pub split: Option<Reply>,
     /// The place among the records at which the operator started.
@@ -213,6 +222,56 @@ impl Silent {
         }
     }
 
+    /// What meta told the operator of X in [`leave_only_meta`] once its patience was over: the
+    /// descriptor in each answer, in order. The first word of any node but node 3 ends the list,
+    /// and until then the operator has said no end of its move. It reads meta once in each look. So
+    /// every look with an answer here, but for the last, left the move as it was.
+    ///
+    /// # Errors
+    ///
+    /// The operator said an end, and had heard nobody but node 3 since its patience was over. The
+    /// message names the seed.
+    pub fn told_by_meta_alone(&self) -> Result<Vec<RangeDescriptor>, String> {
+        let operator = admin_addr(OPERATOR + 1);
+        let (mut over, mut on_the_way, mut told) = (None, BTreeMap::new(), Vec::new());
+        for record in &self.records[self.asked..] {
+            match &record.event {
+                TraceEvent::RebalanceMove {
+                    to: OTHER, phase, ..
+                } => match phase {
+                    RebalancePhase::Began => over = Some(record.at + silence() / 2),
+                    _ => break,
+                },
+                TraceEvent::MessageSent {
+                    id, to, payload, ..
+                } if *to == operator => {
+                    on_the_way.insert(*id, payload);
+                }
+                TraceEvent::MessageDelivered { id, from, to, .. }
+                    if *to == operator && over.is_some_and(|over| record.at >= over) =>
+                {
+                    if *from != server_addr(OUTGOING) {
+                        return Ok(told);
+                    }
+                    let answer = RangedResponse::decode(on_the_way[id].clone());
+                    if let Ok(answer) = answer
+                        && answer.range.get() == META_RANGE
+                        && let Reply::Outcome(Outcome::Value(Some(value))) = answer.response.reply
+                        && let Ok(descriptor) = RangeDescriptor::decode(value)
+                    {
+                        told.push(descriptor);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(format!(
+            "seed {}: the operator ended its move and had heard nobody but node 3 since its \
+             patience was over: meta told it {told:?}",
+            self.seed
+        ))
+    }
+
     /// How X's leader fed node 4, from the acceptance to node 4's replica.
     ///
     /// # Errors
@@ -353,13 +412,14 @@ fn table_sent(record: &TraceRecord, leader: u64) -> bool {
         })
 }
 
-/// Moves X from node 3 to node `to` and says how that ended. The operator gives the move up after
-/// `patience`.
+/// Moves X from node `from` to node `to` and says how that ended. The operator gives the move up
+/// after `patience`.
 async fn operate<E: Environment>(
     env: E,
     number: u64,
     initial: &RangeDescriptor,
-    (to, patience): (u64, Duration),
+    (from, to): (u64, u64),
+    patience: Duration,
     said: &Mutex<Option<RebalancePhase>>,
 ) -> io::Result<()> {
     let roots = (1..=NODES)
@@ -367,7 +427,7 @@ async fn operate<E: Environment>(
         .collect();
     let address = admin_addr(number);
     let mut driver = MoveDriver::bind(env.clone(), address, 800 + number, roots, ANSWER).await?;
-    let (from, to) = (ServerId(OUTGOING), ServerId(to));
+    let (from, to) = (ServerId(from), ServerId(to));
     let mut attempt = loop {
         match driver.begin(initial, from, to, patience).await? {
             MoveStart::Started(attempt) => break attempt,
@@ -389,7 +449,7 @@ async fn operate<E: Environment>(
 /// A cluster of five and its operator.
 struct Run {
     cluster: Cluster,
-    /// What meta said of X before the first move.
+    /// What meta said of X before the first move, or since.
     initial: RangeDescriptor,
     leader: u64,
     asked: usize,
@@ -413,12 +473,17 @@ impl Run {
     /// Has the operator move X from node 3 to node `to`, from what meta said at first. It gives
     /// the move up after `patience`.
     fn begin(&mut self, to: u64, patience: Duration) {
+        self.begin_from(OUTGOING, to, patience);
+    }
+
+    /// The same from node `from`.
+    fn begin_from(&mut self, from: u64, to: u64, patience: Duration) {
         let said = Arc::new(Mutex::new(None));
         let number = OPERATOR + u64::try_from(self.moves.len()).expect("small");
         let (env, seed) = (self.cluster.operator(), self.cluster.sim.seed());
         let (initial, word) = (self.initial.clone(), said.clone());
         env.clone().spawn("operator of a silent move", async move {
-            operate(env, number, &initial, (to, patience), &word)
+            operate(env, number, &initial, (from, to), patience, &word)
                 .await
                 .unwrap_or_else(|why| panic!("seed {seed}: the move of X to node {to}: {why}"));
         });
@@ -455,15 +520,38 @@ impl Run {
             .unwrap_or_else(|| panic!("seed {seed}: {what}, in {STEP:?}"))
     }
 
-    /// Runs on until X's leader has accepted the first move's change.
-    fn accepted(&mut self) -> usize {
+    /// Runs on until X's leader has accepted the change of the move to node `to`.
+    fn accepted(&mut self, to: u64) -> usize {
         let leader = self.leader;
         self.step(self.asked, "X's leader accepted no change", |record| {
             record.node.map(id) == Some(leader)
                 && matches!(&record.event, TraceEvent::RaftChangeAccepted {
                     range: FIRST_RANGE, voters, ..
-                } if voters.contains(&INCOMING))
+                } if voters.contains(&to))
         })
+    }
+
+    /// Gives node 3 the lead of `range`. Its leader may refuse at first.
+    fn hand_over(&mut self, range: u64) {
+        let (seed, from) = (self.cluster.sim.seed(), self.cluster.sim.trace_len());
+        let leader = server_addr(leader_of_range(&self.cluster.sim, range));
+        let leads = |record: &TraceRecord| {
+            matches!(record.event, TraceEvent::RaftLeader { server: OUTGOING, range: of, .. }
+                if of == range)
+        };
+        let led = (0..10).any(|_| {
+            let to = Command::Transfer { to: OUTGOING };
+            let _ = self.cluster.send_at(range, to, leader);
+            self.until(from, ANSWER, leads).is_some()
+        });
+        assert!(led, "seed {seed}: node 3 does not lead range {range}");
+    }
+
+    /// Cuts the operator off from every node but node 3.
+    fn leave_node_3(&mut self) {
+        let hidden = [1, 2, INCOMING, OTHER].map(|node| self.cluster.node(node).0);
+        let operator = self.cluster.operator;
+        self.cluster.sim.partition(&[operator], &hidden);
     }
 
     /// Runs on until the operator has said how its last move ended, for [`STEP`] at the most.
@@ -484,6 +572,7 @@ impl Run {
             moves: (self.moves.iter())
                 .map(|said| *said.lock().unwrap())
                 .collect(),
+            initial: self.initial,
             split,
             asked: self.asked,
             records: self.cluster.sim.trace(),
@@ -491,7 +580,7 @@ impl Run {
     }
 }
 
-/// #317 on one seed, with `core` in every core: node 4 crashes within [`LOOK`] of the acceptance.
+/// #317 on one seed, with `core` in every core: node 4 crashes within `LOOK` of the acceptance.
 /// Once the operator has given the move up and the leader the change, X moves from node 3 to node
 /// 5, and is split after that. The run waits for the leader for twice as long as it may take. Node
 /// 4 starts again at the end.
@@ -503,7 +592,7 @@ impl Run {
 pub fn crash_incoming(seed: u64, core: Variants) -> Silent {
     let mut run = Run::new(seed, core, RaftConfig::default().snapshot_chunk);
     run.begin(INCOMING, PATIENCE);
-    let accepted = run.accepted();
+    let accepted = run.accepted(INCOMING);
     let (node, config) = run.cluster.node(INCOMING);
     run.cluster.sim.crash(node);
     run.ended();
@@ -534,7 +623,7 @@ pub fn complete_late(seed: u64, hidden: bool) -> Silent {
     let chunk = RaftConfig::default().snapshot_chunk;
     let mut run = Run::new(seed, Variants::correct(), chunk);
     run.begin(INCOMING, silence() / 2);
-    run.accepted();
+    run.accepted(INCOMING);
     let node = run.cluster.node(INCOMING).0;
     run.cluster.isolate(node);
     run.ended();
@@ -584,6 +673,58 @@ pub fn complete_late(seed: u64, hidden: bool) -> Silent {
     run.finish(None)
 }
 
+/// The operator reaches meta and no voter of X, on one seed. Node 3 gets the lead of range 0 and of
+/// meta first, and X moves from node 3 to node 4. Once meta has heard of that, X is to move from
+/// node 4 to node 5. As its leader accepts this, the operator is cut off from every node but node 3,
+/// for so much longer than its patience that it reads meta twice in between. The patience is half of
+/// the time that the leader waits, and the move completes within it. With `held` node 5 is cut off
+/// from the other nodes as well, and so the move completes only afterwards. The operator reaches the
+/// other nodes again as soon as X's leader has the new descriptor.
+///
+/// # Panics
+///
+/// A step of the run did not happen on a live cluster. The message names the seed.
+#[must_use]
+pub fn leave_only_meta(seed: u64, held: bool) -> Silent {
+    let chunk = RaftConfig::default().snapshot_chunk;
+    let mut run = Run::new(seed, Variants::correct(), chunk);
+    run.hand_over(ROOT_RANGE);
+    run.hand_over(META_RANGE);
+    run.begin(INCOMING, PATIENCE);
+    run.ended();
+    // X's leader tells meta, and asks again after a while if nobody answers.
+    let heard = (0..10).any(|_| {
+        run.initial = described(&mut run.cluster);
+        run.initial.voters.contains(&ServerId(INCOMING))
+    });
+    assert!(heard, "seed {seed}: meta has not heard that X is on node 4");
+    let from = run.cluster.sim.trace_len();
+    run.begin_from(INCOMING, OTHER, silence() / 2);
+    run.accepted(OTHER);
+    run.leave_node_3();
+    if held {
+        let node = run.cluster.node(OTHER).0;
+        run.cluster.isolate(node);
+    }
+    // One look takes the time of two answers that do not come, and the wait before the next one.
+    run.cluster.sim.run_for(silence() / 2 + ANSWER * 5);
+    if held {
+        // This takes every cut away, so the operator's is made again at once.
+        run.cluster.sim.heal();
+        run.leave_node_3();
+    }
+    let leader = run.leader;
+    run.step(from, "X did not move to node 5", |record| {
+        record.node.map(id) == Some(leader)
+            && matches!(&record.event, TraceEvent::RangeDescriptor {
+                range: FIRST_RANGE, voters, ..
+            } if voters.contains(&OTHER))
+    });
+    run.cluster.sim.heal();
+    run.ended();
+    run.finish(None)
+}
+
 /// The slow server on one seed: X's snapshot goes to node 4 in chunks of [`SLOW_CHUNK`] bytes. From
 /// node 4's first answer to a chunk of the table until the table's last chunk is on its way, every
 /// longer frame from node 4 to the leader is lost. An answer to an append is one: 83 bytes, and an
@@ -596,7 +737,7 @@ pub fn complete_late(seed: u64, hidden: bool) -> Silent {
 pub fn feed_slowly(seed: u64) -> Silent {
     let mut run = Run::new(seed, Variants::correct(), SLOW_CHUNK);
     run.begin(INCOMING, PATIENCE);
-    let accepted = run.accepted();
+    let accepted = run.accepted(INCOMING);
     let leader = run.leader;
     let answered = run.step(
         accepted,

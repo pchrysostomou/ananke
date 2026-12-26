@@ -635,6 +635,13 @@ fn compact_first_range(cluster: &mut Cluster) -> RangeDescriptor {
         )),
         "seed {seed}: X's leader {leader} did not compact its log"
     );
+    described(cluster)
+}
+
+/// What meta says X is.
+fn described(cluster: &mut Cluster) -> RangeDescriptor {
+    let seed = cluster.sim.seed();
+    let key = Bytes::from_static(b"k0");
     match cluster.call(META_RANGE, Command::Lookup { key }) {
         Reply::Outcome(Outcome::Value(Some(bytes))) => RangeDescriptor::decode(bytes)
             .unwrap_or_else(|why| panic!("seed {seed}: meta's record of X: {why}")),

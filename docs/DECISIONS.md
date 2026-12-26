@@ -46780,8 +46780,10 @@ range meanwhile (#317), and a server that it had fed kept a replica that nobody 
 1. **The leader gives a change up** if its joint entry is not in the log and a server that it is to add has
    been silent for ten maximum election timeouts. The time runs for each of those servers by itself, in the
    leader's own ticks, from the moment the change is accepted. An answer to an append starts it over,
-   whatever the answer says, and so does word that a chunk of a snapshot was taken. So a server that is slow
-   is never cut off. The time is the one after which a replica asks whether its range has left it (D-166).
+   whatever the answer says, and so does word that the snapshot streamed to the server has got further than
+   before. So a server that is slow is never cut off, unless its answers to appends are lost as well while a
+   stream that started over covers the same ground for ten timeouts. The time is the one after which a
+   replica asks whether its range has left it (D-166).
 2. **Only silence ends a change.** A server that answers and never catches up keeps it (#382), and so does a
    voter in force that is silent. A collector's question is no answer, though it shows that the node is up:
    it says nothing of the log.
@@ -46888,9 +46890,14 @@ the sweep, and belongs to the harder moves that are to come there.
 - With `joint_before_caught_up` (the mistake of D-169) a change has no learners and the rule does not touch
   it.
 - **A leader that stood still.** A process that was stopped for a while steps the ticks that it owes in one
-  go, and they count as silence. Check quorum takes the office of a leader that owes more than about two of
-  its windows, so up to about 40 of the 200 ticks can be lost in this way. This was reasoned and not run. It
-  costs a move that is begun again.
+  go, and they count as silence. Check quorum takes the office of a leader that hears nobody for two of its
+  windows of ten ticks, so at most 20 of the 200 ticks can be lost in this way. A leader that is a majority
+  alone has no such check and can lose all 200. It costs a move that is begun again.
+- **A switch that lasts longer than the leader waits.** While a node switches to the snapshot that it has
+  taken whole, the range's core there answers no append, and the stream's answer is that it waits, which is
+  not further than before. The switch takes tens of milliseconds in the simulator. On a real disk, with a
+  large range, one of more than two seconds can end the change after everything was sent. This was reasoned
+  and not run.
 - **`SharedSnapshotDir`** sends one stream at a time and queues the rest. The one-group server takes a
   server whose change was given up out of that queue. No run of the variant gives a change up, so none shows
   that line.
