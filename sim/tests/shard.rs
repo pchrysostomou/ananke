@@ -23,11 +23,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ananke_env::sim::TraceRecord;
-use ananke_env::{Instant, NodeId, RangeCause, RecoveredAs, TraceEvent};
-use ananke_raft::apply::SplitRefusal;
+use ananke_env::{Instant, NodeId, RangeCause, RecoveredAs, StartOver, TraceEvent};
+use ananke_raft::apply::{Command, SplitRefusal};
 use ananke_raft::core::{Variant, Variants};
 use ananke_raft::invariants::IncomingJudged;
-use ananke_shard::client::RangedRequest;
+use ananke_shard::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
 use ananke_shard::invariants::{self, Fold, Judged};
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
@@ -6552,6 +6552,152 @@ fn a_rejection_sent_back_ends_the_reads_that_wait(seed: u64, holder: u64, leader
          dropped the answer"
     );
     assert!(why.contains(&named), "{why}");
+}
+
+/// Seed 612 of the sweep whose only move is the plain one: node 3's old replica of range 36 stands in
+/// the way of range 27's new one, and the one question about it gets no answer.
+///
+/// Range 36 was moved off node 3 before node 3 had applied the split that made range 27. Nobody feeds
+/// the old replica any more, and range 27's keys are still its own. Node 1 is the one holder of range
+/// 27: node 2 lost its store, and node 3 refuses every snapshot of range 27 for the old replica. It
+/// heard range 36's leader last at 6.015 s and asked at 8.160 s. The network lost the answer, and the
+/// next question would have come after the run. So range 27 committed nothing, and the sweep's bound on
+/// a write after the last heal named it. That is the run with `ReplicaInTheWayWaits`.
+///
+/// As things stand node 3 asks at the tick after the refusal. The answer proves that range 36 left it
+/// out, the old replica goes, range 27's comes, and range 27 commits.
+// D-254
+#[test]
+fn an_old_replica_in_the_way_is_asked_about_at_once_on_the_sharded_sweep() {
+    const SEED: u64 = 612;
+    const NODE: u64 = 3;
+    const OLD: u64 = 36;
+    const NEW: u64 = 27;
+    /// Range 36's first key, where its node asks the meta range about it.
+    const OLD_KEY: &[u8] = b"k02";
+    let ran = |range| {
+        shard::run_with(
+            SEED,
+            shard::Schedule::moving_plainly(SEED),
+            Variants::default(),
+            NodeVariants::correct(),
+            range,
+        )
+    };
+    let refused = |event: &TraceEvent| {
+        matches!(event, TraceEvent::RaftSnapshotStartOver { server: NODE, range: NEW, reason, .. }
+            if *reason == StartOver::Overlaps)
+    };
+    // The client and the number of the question that a record sends about the old replica.
+    let question = |event: &TraceEvent| {
+        let TraceEvent::MessageSent { from, payload, .. } = event else {
+            return None;
+        };
+        if *from != raft::server_addr(NODE) || !is_ranged(payload) {
+            return None;
+        }
+        let request = CollectionRead::decode(payload.clone()).ok()?.request;
+        matches!(&request.command, Command::Lookup { key } if key == OLD_KEY)
+            .then_some((request.client, request.seq))
+    };
+    let removed = |record: &TraceRecord| {
+        record.node == node_id(NODE)
+            && matches!(record.event, TraceEvent::RangeRemoved { range: OLD, .. })
+    };
+    let made = |record: &TraceRecord| {
+        record.node == node_id(NODE)
+            && matches!(
+                record.event,
+                TraceEvent::RangeCreated {
+                    range: NEW,
+                    cause: RangeCause::Snapshot,
+                    ..
+                }
+            )
+    };
+    let committed = |event: &TraceEvent| matches!(event, TraceEvent::RaftCommit { range: NEW, .. });
+
+    let found = ran(RangeVariants::of(&[RangeVariant::ReplicaInTheWayWaits]));
+    let why = found.check().unwrap_err();
+    assert!(
+        why.contains("no client write to k07 completed after the last heal"),
+        "{why}"
+    );
+    let records = found.records();
+    let (asked, id) = records
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, record)| Some((at, question(&record.event)?)))
+        .expect("node 3 asked about its old replica");
+    let answers: Vec<_> = records[asked..]
+        .iter()
+        .filter_map(|record| match &record.event {
+            TraceEvent::MessageSent {
+                id: message,
+                to,
+                payload,
+                ..
+            } if *to == raft::server_addr(NODE) => RangedResponse::decode(payload.clone())
+                .is_ok_and(|answer| (answer.response.client, answer.response.seq) == id)
+                .then_some(*message),
+            _ => None,
+        })
+        .collect();
+    let lost = |message| {
+        records[asked..].iter().any(
+            |record| matches!(record.event, TraceEvent::MessageDropped { id, .. } if id == message),
+        )
+    };
+    assert!(
+        !answers.is_empty() && answers.iter().all(|answer| lost(*answer)),
+        "seed {SEED}: an answer to node {NODE}'s question came: {answers:?}"
+    );
+    assert!(
+        records[asked..].iter().any(|record| refused(&record.event)),
+        "seed {SEED}: node {NODE} refused no snapshot of range {NEW} after its question"
+    );
+    assert!(
+        !records.iter().any(|record| removed(record) || made(record)),
+        "seed {SEED}: node {NODE}'s old replica went"
+    );
+    assert!(
+        !records[asked..]
+            .iter()
+            .any(|record| committed(&record.event)),
+        "seed {SEED}: range {NEW} committed after the question"
+    );
+
+    let now = ran(RangeVariants::correct());
+    now.check().unwrap();
+    let records = now.records();
+    let after = |from: usize, what: &str, is: &dyn Fn(&TraceRecord) -> bool| {
+        records[from..]
+            .iter()
+            .position(is)
+            .map(|at| from + at)
+            .unwrap_or_else(|| {
+                panic!("seed {SEED} as things stand: {what}, not after record {from}")
+            })
+    };
+    let told = after(0, "node 3 refuses range 27", &|record| {
+        refused(&record.event)
+    });
+    let asked = after(told, "node 3 asks about range 36", &|record| {
+        question(&record.event).is_some()
+    });
+    let held = after(asked, "a proof that range 36 left node 3 out", &|record| {
+        matches!(
+            record.event,
+            TraceEvent::RangeCollectionHeld {
+                server: NODE,
+                range: OLD
+            }
+        )
+    });
+    let gone = after(held, "node 3 deletes its replica of range 36", &removed);
+    let made = after(gone, "node 3 takes range 27's snapshot", &made);
+    after(made, "range 27 commits", &|record| committed(&record.event));
 }
 
 fn node_id(node: u64) -> Option<NodeId> {
