@@ -10,6 +10,9 @@ use ananke_env::{ApplyEffect, Instant, RangeCause, TraceEvent};
 use ananke_raft::steps::{Map, Set};
 use bytes::Bytes;
 
+#[cfg(test)]
+mod model;
+
 /// What the trace has said of the log of one replica.
 #[derive(Clone, Debug, Default)]
 struct Log {
