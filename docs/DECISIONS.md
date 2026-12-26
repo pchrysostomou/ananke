@@ -45755,7 +45755,7 @@ exactly these cases:
   it asks for no fence, and with three slots in the place of one. Two tests hold the first two readings on
   records written by hand, `a_joiner_is_outrun_only_while_each_snapshot_it_gets_is_behind_the_log` and
   `only_a_follower_whose_fence_is_open_is_taken_from_the_uncounted`, with five breaks and three
-  ([51918616394](https://github.com/pchrysostomou/ananke/actions/runs/51918616394), TAIL3). Two jobs of the first page are red. The membership sweep had a second claim that
+  ([51918616394](https://github.com/pchrysostomou/ananke/actions/runs/51918616394), [51921851258](https://github.com/pchrysostomou/ananke/actions/runs/51921851258)). Two jobs of the first page are red. The membership sweep had a second claim that
   seed 9678 does not meet, the one on the compaction. And the first reading of the slot took a late copy of a
   chunk, of a stream that was installed already, for a stream that asks.
 
