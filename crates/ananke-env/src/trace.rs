@@ -735,7 +735,8 @@ pub enum TraceEvent {
         to: u64,
     },
     /// A Raft leader stopped handing over and was not replaced: one minimum election timeout
-    /// has passed by its own ticks. It takes writes again.
+    /// has passed by its own ticks, or the other server is no voter any more. It takes writes
+    /// again.
     // D-NNN: a leader takes no new write while it hands over.
     RaftHandOverEnded {
         /// The leader.

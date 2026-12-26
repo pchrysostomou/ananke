@@ -46925,8 +46925,17 @@ second one, since its trace has a new event.
 ### What holds each rule
 `a_leader_takes_no_snapshot_while_it_streams_the_last_one`, `a_fed_server_finds_what_it_needs_next_in_the_leaders_log`,
 `a_take_that_was_under_way_does_not_cut_the_log_past_a_stream`, `a_stream_to_a_server_that_is_gone_holds_no_snapshot_back`
-(crates/ananke-raft/tests/snapshot.rs), and the five tests of crates/ananke-raft/tests/hand_over.rs. Eleven breaks, one for each part of the two rules, turn
-them red (runs 51930315935, 51931145545, 51931594893). A break of check 13 turns its directed run red (51937410675).
+(crates/ananke-raft/tests/snapshot.rs), and the seven tests of crates/ananke-raft/tests/hand_over.rs. A split asked while a leader hands over is in
+`a_split_asked_while_a_change_is_under_way_is_refused_at_proposal_and_takes_no_id`. Fourteen breaks, one for each part of the two rules, turn
+them red (runs 51930315935, 51931145545, 51931594893, RUNREV). A break of check 13 turns its directed run red (51937410675).
+
+The operator of the node's sweep now asks for a hand-over every 150 ms, until the server that it names has led once. `IdBlockResumed` needs a server
+that starts again and then does a second split, and the operator asks for that server right after its start. Asked once, the leader gave the hand-over up
+in most runs before the server had the whole log, and the shape was there on 5 of 100 seeds. A leader as found went on for as long as it led: 26 of
+100, and the variant was caught on 80. Asked again, it is there on 36, and the variant is caught on 94
+([run](https://github.com/pchrysostomou/ananke/actions/runs/51959340704)). A leader as found is still asked once. The figures above are of runs whose
+operator asks once. In them the variants' 96 other rates stay within three standard errors
+([before](https://github.com/pchrysostomou/ananke/actions/runs/51952606796), [with the rules](https://github.com/pchrysostomou/ananke/actions/runs/51937069473)).
 
 Three tests of D-215 (crates/ananke-raft/tests/lease.rs) changed the voters right after a hand-over, which is refused now. They let its
 time pass first, and assert what they asserted. Three walks of the sim
@@ -46938,12 +46947,10 @@ It judges the first 20 seeds on which one of the other two is elected in that ti
 ### Not covered
 - **The leader's own entry can still put it ahead of the server that it asked.** On seed 876 of the sharded sweep the leader of range 43 asked
   server 1, which had its whole log. 4.3 ms later the answer of server 2 said that it had lost its store, and the leader appended the fence's no-op
-  (D-212). So it and server 2 refused server 1's request, and the range had an ordinary election. That is one of 13,000 hand-overs. The fence cannot
-  just be left out: it is what lets the follower count again.
-- An operator that names another server again and again can hold writes back for as long as it does so.
-- **One shape of the node's sweep is rarer.** A server that starts again and then does a second split is what `IdBlockResumed` needs. That is reached on 5 of 100
-  seeds, and was on 26. The variant is caught on 56 of 100, and was on 80. The second rule does it ([run](https://github.com/pchrysostomou/ananke/actions/runs/51957274317)). The other 96 rates of the
-  variants stay within three standard errors ([before](https://github.com/pchrysostomou/ananke/actions/runs/51952606796), [now](https://github.com/pchrysostomou/ananke/actions/runs/51937069473)).
+  (D-212). So it refused server 1's request. Server 2 votes for nobody on a store that was built anew (D-035), so server 1 had no majority, and the
+  range had an ordinary election. That is one of 13,000 hand-overs. The fence cannot just be left out: it is what lets the follower count again.
+- An operator that names another server again and again can hold writes back for as long as it does so. So can one that asks again for a server that
+  can never lead, such as one on a store that was built anew: writes wait for 100 of every 150 ms until it stops.
 
 ---
 

@@ -9040,6 +9040,23 @@ mod tests {
         core.tell_address(ServerId(2), None);
         ack(&mut core, 1, 2, 2);
         assert!(core.membership().new_voters.is_some(), "the word was all");
+
+        // D-NNN
+        // (i) A leader that hands over takes no split either, with no change under way. The core
+        // gets the command without an id in it and turns it away, as a follower's does.
+        let mut core = elected(&[ServerId(1), ServerId(2)]);
+        core.step(Input::Transfer(ServerId(2)));
+        assert!(!core.changing());
+        let unnamed = Command::Split {
+            key: Bytes::from_static(b"k5"),
+            right: 0,
+        };
+        assert_eq!(
+            ask(&core, 11),
+            (Some(Input::Propose(unnamed.encode())), None, 8),
+            "a split asked while the leader hands over takes no id"
+        );
+        assert!(rejected(&core.step(Input::Propose(unnamed.encode()))));
     }
 
     /// What [`split_with_no_descriptor`] found once the split's apply was done: its effect

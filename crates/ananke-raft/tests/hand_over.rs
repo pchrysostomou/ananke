@@ -65,12 +65,17 @@ impl Three {
     /// Steps the leader with `input` and delivers every message. The server that the leader
     /// names where it refuses.
     fn steps(&mut self, input: Input) -> Option<Option<ServerId>> {
+        self.steps_at(1, input)
+    }
+
+    /// The same, where server `first` is the one that `input` goes to.
+    fn steps_at(&mut self, first: u64, input: Input) -> Option<Option<ServerId>> {
         if input == Input::Tick {
             self.now += RaftConfig::default().tick_nanos;
         }
         let now = self.now;
         let mut refused = None;
-        let mut left = vec![(1, input)];
+        let mut left = vec![(first, input)];
         while !left.is_empty() {
             let (id, input) = left.remove(0);
             for output in self.servers.get_mut(&id).unwrap().step(input) {
@@ -245,4 +250,79 @@ fn a_hand_over_ends_when_its_server_is_no_voter_any_more() {
         assert_eq!(three.traced, [begun(2), ended(2)]);
         assert_eq!(three.writes(), None);
     }
+}
+
+/// The other server is asked only once it has the leader's whole log. Here the answer that says
+/// that it has it also commits the joint entry, so the leader appends the new configuration in the
+/// same step. The other server has to have that entry too: without it, it asks for votes with the
+/// shorter log, and the old leader refuses its own.
+#[test]
+fn the_other_server_is_asked_with_the_whole_log_also_where_its_answer_adds_an_entry() {
+    let mut three = Three::new(Variant::Correct);
+    three.silent = [2, 3].into();
+    assert_eq!(
+        three.steps(Input::Change([1, 2].map(ServerId).to_vec())),
+        None
+    );
+    let joint = three.leader().last_index();
+    three.hands_over(2);
+    assert_eq!(three.asked, [] as [u64; 0], "it lacks the joint entry");
+    three.silent.clear();
+    // The leader is stepped here by hand, to look at both logs the moment it asks.
+    let mut its = None;
+    let mut left = vec![(1, Input::Tick)];
+    for _ in 0..8 {
+        while !left.is_empty() && its.is_none() {
+            let (id, input) = left.remove(0);
+            for output in three.servers.get_mut(&id).unwrap().step(input) {
+                match output {
+                    Output::Send {
+                        message: Message::TimeoutNow { .. },
+                        ..
+                    } => its = Some(three.servers[&2].last_index()),
+                    Output::Send { to, message } => {
+                        let from = ServerId(id);
+                        let now = three.now;
+                        left.push((to.0, Input::Message { from, message, now }));
+                    }
+                    Output::Apply { through } if id == 1 => left.push((1, Input::Applied(through))),
+                    _ => {}
+                }
+            }
+        }
+        left.push((1, Input::Tick));
+    }
+    assert_eq!(three.leader().last_index(), joint + 1, "the new one is in");
+    assert_eq!(its, Some(joint + 1), "asked, and it has both");
+}
+
+/// A hand-over ends with the office in which it was asked for. Server 3 is elected while server 1
+/// still hands over to server 2, and hands over to server 1 at once. Server 1 then takes writes
+/// from its first moment on.
+#[test]
+fn a_hand_over_ends_with_its_office() {
+    let mut three = Three::new(Variant::Correct);
+    three.hands_over(2);
+    assert_eq!(three.writes(), Some(Some(ServerId(2))));
+    // The others have heard nothing from the leader for one election timeout, and server 3
+    // stands. The leader's own ticks stand still meanwhile.
+    let ticks = RaftConfig::default().election_ticks;
+    for _ in 0..ticks.0 {
+        let _ = three.servers.get_mut(&2).unwrap().step(Input::Tick);
+    }
+    for _ in 0..2 * ticks.1 {
+        if three.servers[&3].role() != Role::Leader {
+            three.steps_at(3, Input::Tick);
+        }
+    }
+    assert_eq!(three.servers[&3].role(), Role::Leader);
+    assert_eq!(three.leader().role(), Role::Follower);
+    let term = three.servers[&3].term();
+    let from = ServerId(3);
+    let now = three.now;
+    let message = Message::TimeoutNow { term };
+    three.steps(Input::Message { from, message, now });
+    assert_eq!(three.leader().role(), Role::Leader);
+    assert_eq!(three.leader().hands_over_to(), None);
+    assert_eq!(three.writes(), None, "a new office, and no hand-over in it");
 }

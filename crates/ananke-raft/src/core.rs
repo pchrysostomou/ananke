@@ -4144,6 +4144,16 @@ impl Raft {
             self.maybe_commit();
             self.maybe_compact();
             self.serve_reads();
+            // What came before this can have appended an entry of the leader's own: the joint
+            // entry, or `C_new`. The other server needs that one too before it can win.
+            // D-NNN: a leader takes no new write while it hands over. As found it went by the
+            // answer alone.
+            let as_found = Variant::WritesDuringAHandOver;
+            let caught_up = if self.config.variants.contains(as_found) {
+                caught_up
+            } else {
+                matched == self.last_index()
+            };
             if self.transferee == Some(from) && caught_up {
                 self.send_timeout_now(from);
             }

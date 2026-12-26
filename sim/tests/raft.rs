@@ -4828,6 +4828,9 @@ struct MembershipCoverage {
     seeds_with_a_match_start: u64,
     seeds_with_a_learner_round: u64,
     seeds_with_a_change_accepted: u64,
+    /// The seeds whose first change did not end, also where the scheduler may starve a server.
+    // D-236, D-NNN
+    unfinished_grows: Vec<u64>,
     compactions: usize,
     seeds_with_a_compaction_fallback: u64,
     longest_compaction_wait: Duration,
@@ -4897,6 +4900,9 @@ impl MembershipCoverage {
         self.longest_compaction_wait = self.longest_compaction_wait.max(report.compaction_waited);
         self.uniform_seeds += u64::from(report.uniform());
         self.grows_completed += u64::from(report.grow_completed);
+        if !report.grow_completed {
+            self.unfinished_grows.push(report.seed);
+        }
         self.shrinks_completed += u64::from(report.shrink_completed);
         self.partitions += report.partitions.len();
         self.completed += report.clients.completed;
@@ -5083,6 +5089,14 @@ impl MembershipCoverage {
         ] {
             assert_eq!(seen, seeds, "a membership run saw no {what}: {self:?}");
         }
+        // A grow ends on every seed. The run's own check asks that only where the scheduler is
+        // fair, and one that stops in the joint configuration has seen all the events above.
+        // D-236 let a grow stay unfinished where the leader's log outran the joiner. No leader
+        // lets it do that any more (D-NNN): none of 50,000 seeds has such a grow.
+        assert!(
+            self.unfinished_grows.is_empty(),
+            "a membership run left its grow unfinished: {self:?}"
+        );
         // PROPOSED(D-078): D-029's revert floor on a follower, which is what D-065
         // said this change would make routine, observed on this scenario rather than
         // argued. A follower compacts to its own applied index; when the
