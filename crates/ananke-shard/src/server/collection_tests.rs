@@ -1867,7 +1867,6 @@ fn a_second_proposal_of_a_write_does_not_make_the_server_forget_the_first() {
     });
 }
 
-}
 
 fn zz_copy(seq: u64) -> Local {
     let put = Command::Put {
