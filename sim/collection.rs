@@ -467,6 +467,12 @@ pub enum Moved {
     Ended(RebalancePhase),
     /// The driver found the source, the destination or the descriptor ineligible.
     Ineligible,
+    /// The destination still held a replica.
+    // D-234
+    Occupied,
+    /// The range's leader had another descriptor.
+    // D-234
+    Changed,
     /// The driver could not reach what it had to read.
     Unavailable,
 }
@@ -1110,6 +1116,14 @@ async fn move_replica<E: Environment>(
         Ok(MoveStart::Started(attempt)) => attempt,
         Ok(MoveStart::Ineligible) => {
             *lock(&ending) = Some(Moved::Ineligible);
+            return;
+        }
+        Ok(MoveStart::Occupied) => {
+            *lock(&ending) = Some(Moved::Occupied);
+            return;
+        }
+        Ok(MoveStart::Changed) => {
+            *lock(&ending) = Some(Moved::Changed);
             return;
         }
         Ok(MoveStart::Unavailable) | Err(_) => {
