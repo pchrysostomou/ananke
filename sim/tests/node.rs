@@ -4843,6 +4843,91 @@ fn the_range_layers_folds_agree_one_by_one_and_check_14_trips_under_collection_a
     }
 }
 
+/// Check 23 against the three variants that break what it holds (SHARD.md §8, §12), over the runs
+/// of `sim/collection.rs` in which a range comes back to a node that left it. Each run has one
+/// variant, and trips the clause that the variant breaks:
+///
+/// - `ReturnsBelowRemoval` makes a replica from before the removal, by each of the four ways in
+///   which a checkpoint of that age reaches the node: the clause on a replica's creation.
+/// - `LeaseAnswersACollector` answers a collector by the leader's lease alone: the clause on the
+///   removal that rests on such an answer.
+/// - `ReturnsInTheStreamsTerm` starts the new replica below the term that the old one had stated:
+///   the clause on its first term.
+///
+/// So the check is compared in violation on every compared seed, by each of the three, and it is
+/// the only fold in violation there. Check 22 is one of the folds that are compared, so this is
+/// its comparison under these three variants too. The correct half of each pair is the correct
+/// node on the same run, which trips no fold.
+// D-NNN
+#[test]
+fn the_range_layers_folds_agree_one_by_one_and_check_23_trips_under_its_three_variants() {
+    let compared = range_folds_compared();
+    let made = "made a replica of range 2 at generation 1 (cause: snapshot), and it had left the \
+                range at generation 2";
+    for (variant, how, says) in [
+        (
+            RangeVariant::ReturnsBelowRemoval,
+            collection::Back::TakenInTheMove,
+            made,
+        ),
+        (
+            RangeVariant::ReturnsBelowRemoval,
+            collection::Back::TakenBefore,
+            made,
+        ),
+        (
+            RangeVariant::ReturnsBelowRemoval,
+            collection::Back::LateStream,
+            made,
+        ),
+        (
+            RangeVariant::ReturnsBelowRemoval,
+            collection::Back::LateAppend,
+            made,
+        ),
+        (
+            RangeVariant::LeaseAnswersACollector,
+            collection::Back::SlowLeader,
+            "left range 2 at generation 2 on an answer that its leader gave by its lease",
+        ),
+        (
+            RangeVariant::ReturnsInTheStreamsTerm,
+            collection::Back::LaterTerm,
+            "'s new replica of range 2 starts in term",
+        ),
+    ] {
+        let shape = collection::Shape::Back(how);
+        let taken = RangeVariants::of(&[variant]);
+        let system = format!("{variant:?} on {}", shape.name());
+        let found = range_folds_under(&system, compared, |seed| {
+            collection::run(seed, shape, taken).records
+        });
+        for (seed, outcome) in found.iter().enumerate() {
+            let by_it = outcome
+                .tripped
+                .get(&Fold::ReturnAfterRemoval)
+                .is_some_and(|words| words.contains(says));
+            assert!(
+                by_it && outcome.tripped.len() == 1,
+                "seed {seed}: check 23 is not in violation alone, and by \"{says}\", under \
+                 {system}: {:?}",
+                outcome.tripped
+            );
+        }
+        let system = format!("the correct node on {}", shape.name());
+        let correct = range_folds_under(&system, compared, |seed| {
+            collection::run(seed, shape, RangeVariants::correct()).records
+        });
+        for (seed, outcome) in correct.iter().enumerate() {
+            assert!(
+                outcome.tripped.is_empty(),
+                "seed {seed}: {system} tripped {:?}",
+                outcome.tripped
+            );
+        }
+    }
+}
+
 /// Checks 7, 8 and 9 against `SplitNotAtomicWithDescriptor` (SHARD.md §12) on shape (iii) of
 /// `sim/split.rs`, where node 4 crashes after the first of the two batches in which the variant
 /// applies a split, the one with P's applied index. Without the second one node 4 comes back with
