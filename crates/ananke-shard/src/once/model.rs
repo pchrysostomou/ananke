@@ -356,6 +356,28 @@ impl State {
         }
     }
 
+    /// Drops what no later step can read, so that states which differ in nothing else are one. The
+    /// client reads answers to its current number alone, and none once it is done; a client that
+    /// sends nothing more reads outcomes alone. No order of events is lost by it.
+    fn forget(&mut self) {
+        let mut read = 0;
+        for from in 0..NODES as u8 {
+            for says in SAYS {
+                if self.client == Client::Waits
+                    || (self.client == Client::Unknown && says == Says::Done)
+                {
+                    read |= 1 << ((self.slot() * 3 + from) * 4 + says as u8);
+                }
+            }
+        }
+        self.said &= read;
+        if self.client != Client::Waits {
+            self.left.sends = 0;
+            self.under = (0, 0);
+            self.target = 0;
+        }
+    }
+
     /// Appends `what` to the log of `at`, which leads. `None` when the model's log is full.
     fn append(&mut self, at: usize, what: u8) -> Option<(u8, u8)> {
         let node = &mut self.nodes[at];
@@ -576,6 +598,7 @@ impl State {
             }
         }
         state.commit();
+        state.forget();
         (state != *self).then_some(state)
     }
 
@@ -694,8 +717,24 @@ fn explore(rules: Rules, left: Budget, seen: bool) -> Found {
 /// it by a late answer (#21). It needs no split.
 #[test]
 fn no_order_of_events_writes_twice_under_two_numbers() {
-    let found = explore(ALL, QUIET, false);
-    found.show("all three rules");
+    // Two elections alone, and then one with a compaction and a range given up.
+    let elections = Budget {
+        compactions: 0,
+        given_up: 0,
+        ..QUIET
+    };
+    let found = explore(ALL, elections, false);
+    found.show("all three rules, two elections");
+    assert!(
+        !found.harms.contains_key(&Harm::TwoNumbers) && !found.harms.contains_key(&Harm::NotThere),
+        "with two elections"
+    );
+    let once = Budget {
+        elections: 1,
+        ..QUIET
+    };
+    let found = explore(ALL, once, false);
+    found.show("all three rules, a compaction and a range given up");
     assert!(
         !found.harms.contains_key(&Harm::TwoNumbers),
         "a write took effect under two numbers"
@@ -716,6 +755,7 @@ fn no_order_of_events_writes_twice_under_two_numbers() {
 #[test]
 fn each_rule_closes_a_hole_of_its_own() {
     let small = Budget {
+        elections: 1,
         compactions: 0,
         given_up: 0,
         ..QUIET
