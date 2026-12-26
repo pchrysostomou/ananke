@@ -7,7 +7,8 @@
 //! only once the trace shows that the one before took effect on every replica. The network loses,
 //! repeats and delays messages, so the driver proposes an entry again until then. It also sends
 //! entries again that have taken effect, and asks for changes of voters that a merge forbids.
-//! In [`crash`] a node crashes at one of the entries.
+//! In [`crash`] a node crashes at one of the entries, and in [`fed`] a snapshot brings a replica the
+//! state that one of them left.
 // D-NNN
 
 use std::time::Duration;
@@ -33,6 +34,7 @@ use crate::ranges::{FIRST_RANGE, NODES};
 use crate::split::watch;
 
 pub mod crash;
+pub mod fed;
 pub mod told;
 
 /// The range that would take its neighbour in.
@@ -66,11 +68,16 @@ impl Pair {
     #[must_use]
     pub fn new(seed: u64) -> Self {
         let mut pair = Self::quiet(seed, 0.05);
-        for n in 1..=CLIENTS {
-            let at = pair.cluster.sim.add_node();
-            pair.client(at, n, raft::Cluster::Node.initial_cache(n), None);
-        }
+        pair.clients_work();
         pair
+    }
+
+    /// Adds the three clients.
+    fn clients_work(&mut self) {
+        for n in 1..=CLIENTS {
+            let at = self.cluster.sim.add_node();
+            self.client(at, n, raft::Cluster::Node.initial_cache(n), None);
+        }
     }
 
     /// The nodes without a client, on a network that loses and repeats a message with chance

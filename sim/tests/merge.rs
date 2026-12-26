@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use ananke_sim::merge::crash::{Entry, Moment, crash_at};
+use ananke_sim::merge::fed::fed;
 use ananke_sim::merge::told::asked_as_it_aborts;
 use ananke_sim::merge::{LEFT, RIGHT, Report, doubled_write, frozen_and_freed_twice};
 use ananke_sim::{seeds, sweep};
@@ -290,4 +291,49 @@ fn an_abort_is_told_only_once_the_trace_has_it() {
         between * 4 >= shown.len(),
         "the leader came to the question in between in {between} of {seeds} runs"
     );
+}
+
+/// A snapshot brings a replica the state that `entry` left, on every seed.
+fn a_snapshot_over(entry: Entry) {
+    let seeds = seeds();
+    let failed: Vec<String> = sweep(seeds, |seed| {
+        let run = fed(seed, entry);
+        run.check()?;
+        let merges = run.merges();
+        let Some(ended) = merges.freezes().next().and_then(|freeze| freeze.ended) else {
+            return Err(format!("seed {seed}: the freeze did not end"));
+        };
+        let serves = [LEFT, RIGHT].map(|range| run.serves_after(range, ended));
+        if serves.contains(&None) {
+            return Err(format!(
+                "seed {seed}: the ranges served {serves:?} after the thaw"
+            ));
+        }
+        Ok(())
+    })
+    .into_iter()
+    .filter_map(Result::err)
+    .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {seeds} seeds:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// **A snapshot brings a replica of L the merge that it was away for** (SHARD.md §6). It states L as
+/// merging at the snapshot's index, refuses a change of voters as L's leader, serves a put, and takes
+/// the abort.
+#[test]
+fn a_replica_that_a_snapshot_brings_into_a_merge_refuses_a_change_and_takes_the_abort() {
+    a_snapshot_over(Entry::Begin);
+}
+
+/// **A snapshot brings a replica of R the freeze that it was away for** (SHARD.md §6). It states R as
+/// frozen at the snapshot's index, refuses a change of voters and a put as R's leader, and takes the
+/// unfreeze.
+#[test]
+fn a_replica_that_a_snapshot_brings_into_a_freeze_refuses_clients_and_takes_the_unfreeze() {
+    a_snapshot_over(Entry::Freeze);
 }

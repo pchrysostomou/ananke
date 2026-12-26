@@ -50,7 +50,7 @@ impl Entry {
     }
 
     /// Whether `state` is the one that this entry at `index` leaves its range in.
-    fn leaves(self, state: &RangeState, index: u64) -> bool {
+    pub(super) fn leaves(self, state: &RangeState, index: u64) -> bool {
         match (self, state) {
             (Self::Begin, RangeState::Merging { begun: at, .. })
             | (Self::Freeze, RangeState::Subsumed { index: at, .. }) => *at == index,
@@ -197,7 +197,7 @@ impl Attempt {
         }
     }
 
-    fn command(&self, entry: Entry) -> Command {
+    pub(super) fn command(&self, entry: Entry) -> Command {
         match entry {
             Entry::Begin => self.pair.begins(),
             Entry::Freeze => self.pair.freezes(self.begun),
@@ -207,7 +207,7 @@ impl Attempt {
     }
 
     /// The server that `place` names now.
-    fn server(&self, place: Place) -> u64 {
+    pub(super) fn server(&self, place: Place) -> u64 {
         let [left, right] =
             [LEFT, RIGHT].map(|range| leader_of_range(&self.pair.cluster.sim, range));
         match place {
@@ -222,7 +222,7 @@ impl Attempt {
     /// Sends `entry` to its range's leader, and again after every [`AGAIN`], and takes the
     /// scheduler's steps one by one until `done` finds what it looks for. It is told the steps so
     /// far and the last one's records.
-    fn step_until<T>(
+    pub(super) fn step_until<T>(
         &mut self,
         entry: Entry,
         mut done: impl FnMut(u64, &[TraceRecord]) -> Option<T>,
@@ -391,7 +391,7 @@ impl Pair {
     }
 
     /// Starts `server`, which has crashed, on what its disk holds.
-    fn start_again(&mut self, server: u64) {
+    pub(super) fn start_again(&mut self, server: u64) {
         let (node, config) = self.cluster.node(server);
         self.cluster.sim.restart(node);
         start(&self.cluster.sim, node, config);
