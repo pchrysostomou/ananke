@@ -2494,9 +2494,18 @@ fn a_learner_that_makes_a_right_half_is_caught_by_check_8_on_the_sharded_sweep()
         found.len(),
         said(&found, " made right half ")
     );
+    // 152 of 1,000 seeds, so a hundred seeds without one come about once in ten million times. Of a
+    // thousand more than one in ten is asked, which 152 miss about once in a million times. A plain
+    // move alone brings a learner to a split on 37 to 62 of them (`print_reached`), so the floor also
+    // tells whether the moves just after a split are still drawn.
     assert!(
         found.len() < 100 || caught > 0,
         "no learner made a right half on {} seeds",
+        found.len()
+    );
+    assert!(
+        found.len() < 1_000 || 10 * caught > found.len(),
+        "a learner made a right half on {caught} of {} seeds, not on more than one in ten",
         found.len()
     );
 }
